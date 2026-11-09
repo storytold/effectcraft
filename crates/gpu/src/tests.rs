@@ -28,6 +28,7 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
+mod command_budget;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
