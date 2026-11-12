@@ -4,7 +4,7 @@
 //! so nothing collides, and the whole import is one undo step.
 
 use effectcraft_color::Label;
-use effectcraft_project::{ItemId, ItemKind, LayerSource, Project, essential};
+use effectcraft_project::{ItemId, ItemKind, LayerSource, Project, essential, swatches};
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, str_p};
@@ -58,6 +58,16 @@ fn root_comps(project: &Project) -> Vec<ItemId> {
     project.comps().map(|(id, _)| *id).filter(|id| !nested.contains(id)).collect()
 }
 
+/// What merging another project's or a template's swatches did, for the command's result.
+pub(crate) fn swatches_json(a: &swatches::Absorbed) -> Value {
+    json!({
+        "merged": a.merged,
+        "added": a.added,
+        "renamed": a.renamed.iter().map(|(was, now)| json!({"was": was, "now": now})).collect::<Vec<_>>(),
+        "skipped": a.skipped,
+    })
+}
+
 fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
     let (mut sub, saved_by) = read_project(s, &path)?;
@@ -78,8 +88,12 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let preserved = crate::roto::rekey_imported_object_mattes(&mut sub, base, freezes, s.expr.as_deref(), s.services.as_ref(), &s.stored_paths);
     let roots: Vec<ItemId> = root_comps(&sub);
     let folder_name = file.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Imported Project".into());
-    let (folder, items) = s.edit("Import Project", None, |proj, st| {
+    let (folder, items, absorbed) = s.edit("Import Project", None, |proj, st| {
         let folder = proj.add_item(&folder_name, Label::Yellow, None, ItemKind::Folder);
+        // Its swatches join the project's: the same swatch is used once, a clash is renamed, and
+        // the imported links follow (#3362).
+        let absorbed = swatches::absorb(&mut proj.swatches, std::mem::take(&mut sub.swatches));
+        swatches::relink(sub.items.values_mut(), &absorbed.map);
         let mut items = vec![];
         for (id, mut it) in std::mem::take(&mut sub.items) {
             if it.parent.is_none() {
@@ -91,7 +105,7 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
         proj.next_id = proj.next_id.max(sub.next_id);
         proj.fix_next_id();
         st.project_selection = vec![folder];
-        Ok((folder, items))
+        Ok((folder, items, absorbed))
     })?;
     // The edit queues newly added effects. A still-valid imported freeze already has its mattes.
     s.roto_pending
@@ -114,6 +128,12 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     if !missing.is_empty() {
         warnings.push(format!("{} footage file{} missing", missing.len(), if missing.len() == 1 { " is" } else { "s are" }));
     }
+    for (was, now) in &absorbed.renamed {
+        warnings.push(format!("its swatch “{was}” is now “{now}” (the project has one in other colours)"));
+    }
+    if !absorbed.skipped.is_empty() {
+        warnings.push(format!("{} of its swatches and palettes were left out (the project holds as many as it can)", absorbed.skipped.len()));
+    }
     s.toast(if warnings.is_empty() { format!("Imported {folder_name}") } else { format!("Imported {folder_name}: {}", warnings.join("; ")) });
     Ok(json!({
         "folder": folder.0,
@@ -123,6 +143,7 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
         "primaryComp": primary,
         "missingMedia": missing,
         "warnings": warnings,
+        "swatches": swatches_json(&absorbed),
     }))
 }
 

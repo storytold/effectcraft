@@ -2505,6 +2505,43 @@ fn a_keyframe_edit_reaches_only_the_keys_around_it() {
     }
 }
 
+/// A swatch edit recolours what links to it through the values the edit writes into the project
+/// (#3362), so the viewer needs nothing of the swatch table: the comp that links the swatch keeps
+/// none of its frames and renders the new colour, a comp that doesn't keeps all of them.
+#[test]
+fn a_swatch_edit_drops_the_frames_of_the_comp_that_links_it_and_no_other() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::render::render_frame;
+    use serde_json::json;
+    let mut s = Session::default();
+    let mut comp = |name: &str| {
+        let c =
+            ItemId(s.execute("comp.new", json!({"name": name, "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap()["comp"].as_u64().unwrap());
+        let l = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layers": [l], "effect": "ec.generate.fill"})).unwrap();
+        (c, l)
+    };
+    let (linked, ll) = comp("Linked");
+    let (plain, _) = comp("Plain");
+    s.execute("swatch.new", json!({"name": "Navy", "color": "#203060"})).unwrap();
+    s.execute("swatch.link", json!({"layer": ll, "path": "effects/ec.generate.fill/color", "swatch": "Navy", "comp": linked.0})).unwrap();
+    let p0 = s.project.clone();
+    s.execute("swatch.edit", json!({"swatch": "Navy", "color": "#20b0a0"})).unwrap();
+    let p1 = s.project.clone();
+    let n = 20;
+    for (name, comp, kept) in [("Linked", linked, false), ("Plain", plain, true)] {
+        let f = Frames::default();
+        let k = |content: u64, frame: i64| FrameKey { content, comp: comp.0, ..key(0, frame, 0) };
+        let id0 = f.content_of(&p0, 1, comp);
+        (0..n).for_each(|i| insert(&f, k(id0, i)));
+        let cached = f.cached_frames(&k(f.content_of(&p1, 2, comp), 0));
+        assert_eq!((0..n).all(|i| cached.contains(&i)), kept, "{name}: {cached:?}");
+        let fr = p1.comp(comp).unwrap().frame_rate;
+        let same = render_frame(&p0, comp, fr.tick_of(0), 1.0).data == render_frame(&p1, comp, fr.tick_of(0), 1.0).data;
+        assert_eq!(same, kept, "{name}: the edit's pixels");
+    }
+}
+
 /// A key edit of an effect parameter re-renders only around the keys it changed, as a Transform
 /// key edit does (#3324): Exposure keyed at frames 30, 60 and 90, its middle key changed. Write-on
 /// reads its Brush Position at every earlier time (a dab per Brush Spacing since the layer's

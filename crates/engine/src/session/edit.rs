@@ -43,12 +43,13 @@ impl Session {
     /// The shared body of [`Session::edit`] and [`Session::edit_text_doc`].
     ///
     /// Runs `f` on a clone of the project and editor state, then synchronizes derived data (global
-    /// light and Essential Graphics), queues invalidated Warp Stabilizer/camera-tracker work and
-    /// Roto Brush instances needing re-propagation in the `*_pending` lists. If the clone has the same
-    /// content the project and history are left as they were (only editor-state changes from `f`
-    /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
-    /// undo step under `label`, unless it merges with the current merge key (then the redo branch
-    /// is dropped). An `Err` from `f` propagates with the session unchanged.
+    /// light, swatch-linked colours and Essential Graphics), queues invalidated Warp
+    /// Stabilizer/camera-tracker work and Roto Brush instances needing re-propagation in the
+    /// `*_pending` lists. If the clone has the same content the project and history are left as
+    /// they were (only editor-state changes from `f` are kept) and no revision is bumped;
+    /// otherwise the previous project is recorded as an undo step under `label`, unless it merges
+    /// with the current merge key (then the redo branch is dropped). An `Err` from `f` propagates
+    /// with the session unchanged.
     fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -59,8 +60,16 @@ impl Session {
         f(&mut p, &mut st)?;
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
+        // Colours linked to swatches take their swatch's colour; a value written while linked
+        // unlinks (#3362). Before the Essential Properties below, which copy their source's value,
+        // and again after them: a control whose targets they keep equal has written the others.
+        effectcraft_project::swatches::sync(&before, &mut p);
+        let synced = (!p.swatches.list.is_empty()).then(|| p.clone());
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
+        if let Some(synced) = synced {
+            effectcraft_project::swatches::sync(&synced, &mut p);
+        }
         // Every template instance has an identity, so a caller can tell when its instance is gone.
         effectcraft_project::essential::assign_instance_ids(&mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
