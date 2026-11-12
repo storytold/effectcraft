@@ -16,6 +16,7 @@ pub mod render_queue;
 pub mod render_templates;
 pub mod sequence;
 pub mod styles;
+pub mod swatches;
 pub mod tracking;
 
 use std::collections::BTreeMap;
@@ -71,6 +72,9 @@ pub struct Project {
     /// Render Queue preferences (Notify, storage overflow folders).
     #[serde(default, skip_serializing_if = "render_queue::RenderQueuePrefs::is_default")]
     pub render_prefs: render_queue::RenderQueuePrefs,
+    /// Project palettes and swatches, the theme each palette shows and linked solids ([`swatches`]).
+    #[serde(default, skip_serializing_if = "swatches::Swatches::is_empty")]
+    pub swatches: swatches::Swatches,
     /// The identities of the template instances in this state ([`essential::InstanceIds`]). Not
     /// saved: a project that is opened starts with new ones.
     #[serde(skip)]

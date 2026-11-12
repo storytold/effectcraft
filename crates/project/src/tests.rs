@@ -766,3 +766,228 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
 }
+
+/// A palette `id` named `name` with themes `themes` (ids `id + 1…`), and its swatch `sid` named
+/// `swatch` in `color`, with a colour per theme from `theme_colors` (theme index → colour).
+fn palette(
+    id: u64,
+    key: &str,
+    name: &str,
+    themes: &[&str],
+    (sid, swatch, color): (u64, &str, [f64; 4]),
+    theme_colors: &[(usize, [f64; 4])],
+) -> crate::swatches::Swatches {
+    use crate::swatches::{Palette, Swatch, Swatches, Theme};
+    let themes: Vec<Theme> = themes.iter().enumerate().map(|(i, n)| Theme { id: id + 1 + i as u64, name: (*n).into() }).collect();
+    let tc = theme_colors.iter().map(|(i, c)| (themes[*i].id, *c)).collect();
+    Swatches {
+        palettes: vec![Palette { id, key: key.into(), name: name.into(), themes }],
+        list: vec![Swatch { id: sid, key: format!("{key}-{swatch}"), palette: id, name: swatch.into(), space: crate::ColorSpace::Srgb, color, themes: tc }],
+        ..Default::default()
+    }
+}
+
+#[test]
+fn same_content_sees_swatch_edits() {
+    let a = Project { swatches: palette(1, "k", "Brand", &["Light", "Dark"], (9, "Navy", [0.0, 0.0, 1.0, 1.0]), &[]), ..Project::default() };
+    let mut b = a.clone();
+    b.swatches.active.insert(1, 3);
+    assert!(!a.same_content(&b), "a theme switch is an edit");
+    let mut c = a.clone();
+    c.swatches.list[0].color = [1.0, 0.0, 0.0, 1.0];
+    assert!(!a.same_content(&c), "a swatch is content");
+}
+
+#[test]
+fn a_swatch_shows_its_palettes_theme_and_falls_back_to_its_own_colour() {
+    let mut sw = palette(1, "k", "Brand", &["Light", "Dark", "Event"], (9, "Navy", [0.1, 0.2, 0.4, 1.0]), &[(1, [0.9, 0.9, 0.9, 1.0])]);
+    assert_eq!(sw.resolve(9), Some([0.1, 0.2, 0.4, 1.0]), "the base");
+    sw.active.insert(1, 3);
+    assert_eq!(sw.resolve(9), Some([0.9, 0.9, 0.9, 1.0]), "Dark");
+    sw.active.insert(1, 4);
+    assert_eq!(sw.resolve(9), Some([0.1, 0.2, 0.4, 1.0]), "Event has none: its own colour");
+    sw.active.insert(1, 77);
+    assert_eq!(sw.resolve(9), Some([0.1, 0.2, 0.4, 1.0]), "a theme that isn't the palette's: the base");
+    assert_eq!(sw.resolve(10), None);
+    assert_eq!(sw.named("Brand/Navy", None).len(), 1);
+    assert_eq!(sw.named("navy", None).len(), 1, "ignoring case when nothing matches exactly");
+}
+
+#[test]
+fn absorbing_swatches_matches_by_key_then_by_name_and_colour_and_renames_clashes() {
+    use crate::swatches::absorb;
+    let navy = [0.1, 0.2, 0.4, 1.0];
+    let target = palette(1, "brand", "Brand", &["Light", "Dark"], (9, "Navy", navy), &[(1, [0.9, 0.9, 0.9, 1.0])]);
+    // Same key: the same swatch, whatever its colours now.
+    let mut t = target.clone();
+    let mut inc = palette(100, "brand", "Renamed", &["Light", "Dark"], (109, "Navy", [1.0, 0.0, 0.0, 1.0]), &[]);
+    inc.list[0].key = "brand-Navy".into();
+    let a = absorb(&mut t, inc);
+    assert_eq!((a.map.get(&109), a.merged.len(), t.list.len(), t.palettes.len()), (Some(&9), 1, 1, 1));
+    // No key, same palette name, name and colours in every theme: the same swatch.
+    let mut t = target.clone();
+    let mut inc = palette(100, "", "Brand", &["Light", "Dark"], (109, "Navy", navy), &[(1, [0.9, 0.9, 0.9, 1.0])]);
+    inc.list[0].key.clear();
+    let a = absorb(&mut t, inc);
+    assert_eq!(a.map.get(&109), Some(&9));
+    // Same name in other colours: added under a new name.
+    let mut t = target.clone();
+    let mut inc = palette(100, "", "Brand", &["Light", "Dark"], (109, "Navy", [0.0, 0.0, 0.0, 1.0]), &[]);
+    inc.list[0].key.clear();
+    let a = absorb(&mut t, inc);
+    assert_eq!(a.renamed, vec![("Navy".to_string(), "Navy 2".to_string())]);
+    assert_eq!(t.list.len(), 2);
+    // Themes match by name, so a palette whose base is another theme lands in the right ones.
+    let mut t = target.clone();
+    let mut inc = palette(100, "", "Brand", &["Dark", "Light"], (109, "Navy", [0.9, 0.9, 0.9, 1.0]), &[(1, navy)]);
+    inc.list[0].key.clear();
+    let a = absorb(&mut t, inc);
+    assert_eq!(a.map.get(&109), Some(&9), "Light = navy, Dark = 0.9: the project's own Navy");
+    // A new palette comes over with its themes and active theme.
+    let mut t = target.clone();
+    let mut inc = palette(100, "sponsor", "Sponsor", &["A", "B"], (109, "Accent", navy), &[]);
+    inc.active.insert(100, 102);
+    inc.solids.insert(555, 109);
+    let a = absorb(&mut t, inc);
+    assert_eq!(a.added, vec!["Accent".to_string()]);
+    assert_eq!((t.palettes.len(), t.active.get(&100), t.solids.get(&555)), (2, Some(&102), Some(&109)));
+}
+
+#[test]
+fn offsetting_ids_moves_every_swatch_reference() {
+    let mut sw = palette(1, "k", "Brand", &["Light", "Dark"], (9, "Navy", [0.0, 0.0, 1.0, 1.0]), &[(1, [1.0, 1.0, 1.0, 1.0])]);
+    sw.active.insert(1, 3);
+    sw.solids.insert(40, 9);
+    crate::swatches::offset(&mut sw, 1000);
+    assert_eq!(sw.palettes[0].id, 1001);
+    assert_eq!(sw.palettes[0].themes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1002, 1003]);
+    assert_eq!((sw.list[0].id, sw.list[0].palette), (1009, 1001));
+    assert!(sw.list[0].themes.contains_key(&1003));
+    assert_eq!(sw.active.get(&1001), Some(&1003));
+    assert_eq!(sw.solids.get(&1040), Some(&1009));
+}
+
+#[test]
+fn an_unlinked_property_prints_as_before_swatches() {
+    // Keys saved before swatches existed hash this text (analysis keys of 0.22–0.24).
+    let mut p = crate::Property::new(7, "color", "Color", effectcraft_keyframe::Value::Color([1.0, 0.0, 0.0, 1.0]));
+    let text = format!("{p:?}");
+    assert!(!text.contains("swatch"), "{text}");
+    assert!(text.ends_with("shown_dims: 0, static_only: false }"), "{text}");
+    p.swatch = Some(3);
+    assert!(format!("{p:?}").ends_with("static_only: false, swatch: 3 }"));
+}
+
+/// [`project_with_layer`] whose layer holds a colour property (returned by uid) linked to swatch
+/// 9 ("Navy" in palette 1), with `stored` as its value. Ids are set past the swatches' (`next_id`).
+fn project_with_linked_colour(stored: [f64; 4]) -> (Project, crate::ItemId, crate::Uid) {
+    let (mut p, cid) = project_with_layer();
+    p.next_id = 100;
+    let uid = p.alloc();
+    let mut pr = crate::Property::new(uid, "color", "Color", Value::Color(stored));
+    pr.swatch = Some(9);
+    if let Some(l) = p.comp_mut(cid).and_then(|c| c.layers.first_mut()) {
+        l.props.children.push(crate::Node::Prop(pr));
+    }
+    p.swatches = palette(1, "k", "Brand", &["Light"], (9, "Navy", [0.1, 0.2, 0.4, 1.0]), &[]);
+    (p, cid, uid)
+}
+
+fn colour_of(p: &Project, cid: crate::ItemId, uid: crate::Uid) -> Option<(Value, Option<crate::swatches::SwatchId>)> {
+    let pr = p.comp(cid)?.layers.first()?.props.find(uid)?;
+    Some((pr.value.clone(), pr.swatch))
+}
+
+#[test]
+fn opening_a_project_gives_linked_colours_their_swatchs_colour() {
+    let (p, cid, uid) = project_with_linked_colour([1.0, 0.0, 0.0, 1.0]);
+    let (q, notes) = Project::from_json_repaired(&p.to_json()).expect("opens");
+    assert_eq!(colour_of(&q, cid, uid), Some((Value::Color([0.1, 0.2, 0.4, 1.0]), Some(9))));
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("swatch"), "{notes:?}");
+    // A sound project has nothing to say.
+    let (q, notes) = Project::from_json_repaired(&q.to_json()).expect("opens");
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(colour_of(&q, cid, uid), Some((Value::Color([0.1, 0.2, 0.4, 1.0]), Some(9))));
+}
+
+#[test]
+fn opening_a_project_drops_links_to_swatches_and_solids_that_are_not_there() {
+    let (mut p, cid, uid) = project_with_linked_colour([1.0, 0.0, 0.0, 1.0]);
+    p.swatches.list.clear();
+    // A solid link to an item that is not there, and one to a swatch that is not there.
+    let solid = p.items.iter().find(|(_, i)| matches!(i.kind, ItemKind::Solid(_))).map(|(id, _)| id.0).unwrap();
+    p.swatches.solids.insert(777, 9);
+    p.swatches.solids.insert(solid, 9);
+    let (q, notes) = Project::from_json_repaired(&p.to_json()).expect("opens");
+    assert_eq!(colour_of(&q, cid, uid), Some((Value::Color([1.0, 0.0, 0.0, 1.0]), None)), "unlinked, keeps its colour");
+    assert!(q.swatches.solids.is_empty(), "{:?}", q.swatches.solids);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+}
+
+#[test]
+fn opening_a_project_moves_next_id_past_its_palette_theme_and_swatch_ids() {
+    let (mut p, _, _) = project_with_linked_colour([0.1, 0.2, 0.4, 1.0]);
+    p.swatches = palette(500, "k", "Brand", &["Light", "Dark"], (900, "Navy", [0.1, 0.2, 0.4, 1.0]), &[]);
+    p.swatches.list[0].themes.insert(700, [0.0; 4]);
+    p.next_id = 10;
+    let (q, _) = Project::from_json_repaired(&p.to_json()).expect("opens");
+    assert!(q.next_id > 900, "{}", q.next_id);
+}
+
+#[test]
+fn opening_a_project_cuts_palettes_themes_and_swatches_to_the_most_a_project_holds() {
+    use crate::swatches::{MAX_SWATCHES, MAX_THEMES, Swatch, Theme};
+    let (mut p, _, _) = project_with_linked_colour([0.1, 0.2, 0.4, 1.0]);
+    p.swatches.palettes[0].themes = (0..=MAX_THEMES as u64).map(|i| Theme { id: 1000 + i, name: format!("T{i}") }).collect();
+    let template = p.swatches.list[0].clone();
+    p.swatches.list = (0..=MAX_SWATCHES as u64).map(|i| Swatch { id: 20_000 + i, name: format!("S{i}"), ..template.clone() }).collect();
+    let (q, notes) = Project::from_json_repaired(&p.to_json()).expect("opens");
+    assert_eq!((q.swatches.list.len(), q.swatches.palettes[0].themes.len()), (MAX_SWATCHES, MAX_THEMES));
+    assert!(!notes.is_empty());
+    assert!(q.next_id > 20_000 + MAX_SWATCHES as u64, "ids of what was cut still count, so none is reused");
+}
+
+#[test]
+fn absorbing_swatches_reports_what_a_full_project_cannot_take() {
+    use crate::swatches::{MAX_SWATCHES, Palette, Swatch, absorb};
+    let navy = [0.1, 0.2, 0.4, 1.0];
+    let mut target = palette(1, "brand", "Brand", &["Light"], (9, "Navy", navy), &[]);
+    let template = target.list[0].clone();
+    target.list = (0..MAX_SWATCHES as u64).map(|i| Swatch { id: 20_000 + i, key: format!("x{i}"), name: format!("S{i}"), ..template.clone() }).collect();
+    // A new swatch in a known palette, and a new palette with a swatch of its own.
+    let mut inc = palette(100, "brand", "Brand", &["Light"], (109, "Extra", navy), &[]);
+    let other = palette(200, "other", "Other", &["Light"], (209, "Lost", navy), &[]);
+    inc.palettes.extend(other.palettes);
+    inc.list.extend(other.list);
+    let a = absorb(&mut target, inc);
+    assert_eq!(target.list.len(), MAX_SWATCHES);
+    assert!(a.skipped.contains(&"Extra".to_string()), "{:?}", a.skipped);
+    assert!(a.skipped.contains(&"Lost".to_string()), "{:?}", a.skipped);
+    // Palettes are capped like swatches are.
+    let mut full = palette(1, "brand", "Brand", &["Light"], (9, "Navy", navy), &[]);
+    full.palettes = (0..MAX_SWATCHES as u64).map(|i| Palette { id: 20_000 + i, key: format!("p{i}"), name: format!("P{i}"), themes: vec![] }).collect();
+    let a = absorb(&mut full, palette(100, "new", "New", &["Light"], (109, "Navy", navy), &[]));
+    assert_eq!(full.palettes.len(), MAX_SWATCHES);
+    assert!(!a.skipped.is_empty());
+}
+
+#[test]
+fn deleting_a_base_theme_makes_the_next_one_the_base_and_keeps_the_others_as_they_looked() {
+    let (a, b, c) = ([0.1, 0.1, 0.1, 1.0], [0.5, 0.5, 0.5, 1.0], [0.9, 0.9, 0.9, 1.0]);
+    // Light (base) = a, Dark = b, Event shows Light's colour.
+    let mut sw = palette(1, "k", "Brand", &["Light", "Dark", "Event"], (9, "Navy", a), &[(1, b)]);
+    sw.active.insert(1, 4);
+    sw.delete_theme(1, 2).unwrap();
+    assert_eq!(sw.palettes[0].themes.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["Dark", "Event"]);
+    assert_eq!(sw.list[0].color, b, "Dark's colour is the swatch's own now");
+    assert_eq!(sw.color_in(&sw.list[0], Some(4)), a, "Event still shows what Light showed");
+    assert_eq!(sw.active.get(&1), Some(&4));
+    // Deleting a theme that is not the base leaves the base alone.
+    let mut sw = palette(1, "k", "Brand", &["Light", "Dark"], (9, "Navy", a), &[(1, c)]);
+    sw.active.insert(1, 3);
+    sw.delete_theme(1, 3).unwrap();
+    assert_eq!((sw.list[0].color, sw.list[0].themes.len(), sw.active.get(&1)), (a, 0, None));
+    // The last theme stays.
+    assert!(sw.delete_theme(1, 2).is_err());
+}

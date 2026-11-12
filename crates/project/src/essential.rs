@@ -489,7 +489,9 @@ fn build_group(project: &Project, comp: ItemId, eg: &EssentialGraphics, old: Opt
                     let Some((_, src)) = source_prop(project, comp, c) else { continue };
                     let prev = prev.and_then(Node::as_prop);
                     let uid = prev.map(|p| p.uid).unwrap_or_else(&mut *alloc);
-                    let mut p = Property { uid, match_id: m, name: c.name.clone(), keys: vec![], expr: None, ..src.clone() };
+                    // An instance control is the instance's own value: it never carries the
+                    // source's swatch link (#3362), so an override can't lose to the link.
+                    let mut p = Property { uid, match_id: m, name: c.name.clone(), keys: vec![], expr: None, swatch: None, ..src.clone() };
                     // Instance properties follow the source's look but are always editable.
                     p.static_only = false;
                     if let Some(prev) = prev.filter(|pp| over.contains(&pp.uid)) {
@@ -766,6 +768,8 @@ pub fn with_overrides(project: &Project, comp: ItemId, overrides: &[Override]) -
                         // only the value is set.
                         pr.keys = keys_in_layer_time(&o.keys, start, stretch);
                         pr.value = o.value.clone();
+                        // The instance's value replaces a swatch link, as any written value does.
+                        pr.swatch = None;
                         any = true;
                     }
                 }
@@ -789,9 +793,9 @@ pub fn with_overrides(project: &Project, comp: ItemId, overrides: &[Override]) -
 
 // ------------------------------------------------------------------------------ id remapping
 
-/// Shift every id (items, layers, property uids, Essential Graphics controls) of `p` by
-/// `offset`, keeping all references consistent: used when merging a template or another project
-/// into a project. Ids from a damaged file saturate instead of overflowing.
+/// Shift every id (items, layers, property uids, Essential Graphics controls, palettes, themes and
+/// swatches) of `p` by `offset`, keeping all references consistent: used when merging a template
+/// or another project into a project. Ids from a damaged file saturate instead of overflowing.
 pub fn offset_ids(p: &mut Project, offset: u64) {
     let items = std::mem::take(&mut p.items);
     for (_, mut it) in items {
@@ -827,6 +831,7 @@ pub fn offset_ids(p: &mut Project, offset: u64) {
         }
         p.items.insert(it.id, it);
     }
+    crate::swatches::offset(&mut p.swatches, offset);
     p.render_queue.clear();
     p.next_id = p.next_id.saturating_add(offset);
 }
@@ -871,6 +876,8 @@ fn offset_layer(l: &mut Layer, o: u64) {
                     for k in &mut p.keys {
                         fix(&mut k.value);
                     }
+                    // Swatch ids come from the same counter as the rest (#3362).
+                    p.swatch = p.swatch.map(|id| id.saturating_add(o));
                     if is_essential && control_of(&p.match_id).is_some() {
                         p.match_id = match_id(control_of(&p.match_id).unwrap_or(0).saturating_add(o));
                         // Media replacement values are item ids.

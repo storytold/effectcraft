@@ -124,6 +124,7 @@ impl Default for Project {
             render_queue: Vec::new(),
             render_templates: Default::default(),
             render_prefs: Default::default(),
+            swatches: Default::default(),
             instance_ids: Default::default(),
         }
     }
@@ -338,6 +339,12 @@ impl Project {
                 }
             }
         }
+        // Palettes, themes and swatches take their ids from the same counter.
+        let s = &self.swatches;
+        let swatch_ids = s.palettes.iter().flat_map(|p| std::iter::once(p.id).chain(p.themes.iter().map(|t| t.id))).chain(s.list.iter().map(|x| x.id));
+        for id in swatch_ids {
+            m = m.max(id.saturating_add(1));
+        }
         self.next_id = m;
     }
     /// Whether `other` holds the same content. An allocated id counts (an edit may hand it out
@@ -359,6 +366,7 @@ impl Project {
             && self.render_queue == other.render_queue
             && self.render_templates == other.render_templates
             && self.render_prefs == other.render_prefs
+            && self.swatches == other.swatches
     }
     /// The project file's text: the project with the version that wrote it (`savedBy`), checked
     /// to read back, so a save never writes a file that can't be opened. Values JSON can't hold
@@ -414,6 +422,7 @@ impl Project {
                 item.parent = None;
             }
         }
+        crate::swatches::repair(&mut p, &mut notes);
         Ok((p, notes))
     }
 }

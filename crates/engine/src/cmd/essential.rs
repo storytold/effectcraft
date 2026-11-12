@@ -836,7 +836,9 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     let name = str_p(p, "name").map(str::to_string).unwrap_or_else(|| if eg.name.is_empty() { comp_name.clone() } else { eg.name.clone() });
     // The project subset: the comp and everything it uses, at the root.
     let deps = essential::dependencies(&s.project, cid);
-    let mut sub = Project { settings: s.project.settings.clone(), next_id: s.project.next_id, ..Project::default() };
+    // The swatches its comps and solids link to go along, so the links work where it is imported.
+    let swatches = effectcraft_project::swatches::used_by(&s.project, &deps);
+    let mut sub = Project { settings: s.project.settings.clone(), next_id: s.project.next_id, swatches, ..Project::default() };
     let mut entries: Vec<(String, Vec<u8>)> = vec![];
     let mut media = vec![];
     for id in &deps {
@@ -971,8 +973,11 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     let base = s.project.next_id;
     essential::offset_ids(&mut sub, base);
     let new_comp = ItemId(tcomp.0 + base);
-    let ids = s.edit("Import Template", None, |proj, st| {
+    let (ids, absorbed) = s.edit("Import Template", None, |proj, st| {
         let folder = proj.add_item(&name, effectcraft_color::Label::Yellow, None, ItemKind::Folder);
+        // Its swatches join the project's, as for Import Project (#3362).
+        let absorbed = effectcraft_project::swatches::absorb(&mut proj.swatches, std::mem::take(&mut sub.swatches));
+        effectcraft_project::swatches::relink(sub.items.values_mut(), &absorbed.map);
         let mut ids = vec![];
         for (id, mut it) in std::mem::take(&mut sub.items) {
             if it.parent.is_none() {
@@ -984,7 +989,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         proj.next_id = proj.next_id.max(sub.next_id);
         proj.fix_next_id();
         st.project_selection = vec![new_comp];
-        Ok(ids)
+        Ok((ids, absorbed))
     })?;
     let mut layer = Value::Null;
     let mut instance = Value::Null;
@@ -996,7 +1001,7 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         instance = r["instance"].clone();
     }
     s.toast(format!("Imported template “{name}”"));
-    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name});
+    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed)});
     if !instance.is_null() {
         out["instance"] = instance;
     }
