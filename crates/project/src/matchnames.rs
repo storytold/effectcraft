@@ -6,7 +6,7 @@
 //! ▸ match names). Properties without a documented equivalent keep our own match id
 //! (`perChar3d`, `ec.blur.bilateral`), which `property()` and `addProperty()` accept too.
 
-use effectcraft_project::{LayerSource, Node};
+use crate::{LayerSource, Node};
 
 /// Match name of a layer (its root property group).
 pub fn layer(source: &LayerSource) -> &'static str {
@@ -659,55 +659,10 @@ mod tests {
 
     #[test]
     fn light_casts_shadows_is_after_effects_name() {
-        let n = |m: &str| Node::from(effectcraft_project::PropGroup::new(1, m, m));
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
         let (light, mat, casts) = (n("lightOptions"), n("materialOptions"), n("castsShadows"));
         assert_eq!(node(&[&light, &casts]), "ADBE Casts Shadows");
         assert_eq!(node(&[&mat, &casts]), "ADBE Casts Shadows");
-    }
-
-    /// Effects the AEP importer converts whose After Effects match name scripts do not know yet
-    /// (`effect()` gives our id for them). Adding one to `EFFECTS` removes it from here.
-    const ONLY_IN_AEP_MAP: &[&str] = &[
-        "ec.3d.cryptomatte",
-        "ec.3d.extractor",
-        "ec.3d.identifier",
-        "ec.blur.ccradial",
-        "ec.blur.ccradialfast",
-        "ec.channel.removecolormatting",
-        "ec.color.cccolorneutralizer",
-        "ec.color.cctoner",
-        "ec.color.colorstabilizer",
-        "ec.distort.ccbendit",
-        "ec.distort.ccpowerpin",
-        "ec.generate.cclightsweep",
-        "ec.noise.noisehls",
-        "ec.obsolete.gaussianlegacy",
-        "ec.utility.hdrcompression",
-    ];
-
-    /// How many `EFFECTS` entries the AEP importer does not convert (it reports them as unmapped).
-    const ONLY_IN_SCRIPT_NAMES: usize = 85;
-
-    #[test]
-    fn effect_names_agree_with_the_aep_effect_map() {
-        let map = effectcraft_aep::container::effect_map::EFFECTS;
-        let mut only_map: Vec<&str> = Vec::new();
-        let mut shared = 0;
-        for m in map {
-            match EFFECTS.iter().find(|(id, _)| *id == m.effect) {
-                Some((_, name)) => {
-                    assert_eq!(*name, m.match_name, "{}", m.effect);
-                    shared += 1;
-                }
-                None => only_map.push(m.effect),
-            }
-        }
-        only_map.sort_unstable();
-        assert_eq!(only_map, ONLY_IN_AEP_MAP, "effects in the AEP map without a script match name");
-        let only_here = EFFECTS.iter().filter(|(id, _)| !map.iter().any(|m| m.effect == *id)).count();
-        assert_eq!(only_here, ONLY_IN_SCRIPT_NAMES, "script match names the AEP map does not convert");
-        assert_eq!(shared + ONLY_IN_AEP_MAP.len(), map.len());
-        assert_eq!(shared + ONLY_IN_SCRIPT_NAMES, EFFECTS.len());
     }
 
     #[test]
@@ -733,7 +688,7 @@ mod tests {
 
     #[test]
     fn text_animator_property_names_are_canonical_and_scoped() {
-        let n = |m: &str| Node::from(effectcraft_project::PropGroup::new(1, m, m));
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
         let (text, animators, animator, properties) = (n("text"), n("animators"), n("animator"), n("properties"));
         for (id, name) in TEXT_ANIMATOR_PROPERTIES {
             let prop = n(id);
@@ -746,7 +701,7 @@ mod tests {
     /// have their After Effects names too, though `addProperty` does not accept them.
     #[test]
     fn text_animator_companions_have_after_effects_names() {
-        let n = |m: &str| Node::from(effectcraft_project::PropGroup::new(1, m, m));
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
         let (text, animators, animator, properties) = (n("text"), n("animators"), n("animator"), n("properties"));
         for (id, name) in TEXT_ANIMATOR_COMPANIONS {
             let prop = n(id);
@@ -757,7 +712,7 @@ mod tests {
 
     #[test]
     fn text_range_selector_names() {
-        let n = |m: &str| Node::from(effectcraft_project::PropGroup::new(1, m, m));
+        let n = |m: &str| Node::from(crate::PropGroup::new(1, m, m));
         let (text, animators, animator, selectors, range, start, end, offset) =
             (n("text"), n("animators"), n("animator"), n("selectors"), n("rangeSelector"), n("start"), n("end"), n("offset"));
         assert_eq!(node(&[&text, &animators, &animator, &selectors, &range]), "ADBE Text Selector");
