@@ -1493,6 +1493,11 @@ impl<'a> Renderer<'a> {
         };
         let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
+        Some(self.place_effect_source(ctx, layer, source.as_ref(), times))
+    }
+
+    /// Place layer-space content into a sparse buffer in composition space.
+    pub(crate) fn place_effect_source(&self, ctx: &EvalCtx, layer: &Layer, source: &Buf, times: &[Tick]) -> Buf {
         let x0 = -source.offset[0] / source.scale;
         let y0 = -source.offset[1] / source.scale;
         let x1 = (source.img.width as f64 - source.offset[0]) / source.scale;
@@ -1516,7 +1521,7 @@ impl<'a> Renderer<'a> {
             .unwrap_or(kurbo::Rect::ZERO);
         let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
         if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
-            return Some(empty());
+            return empty();
         }
         // Off-comp paint can cast a shadow or be moved into view by an effect. Retain it,
         // but budget for the logical domain too: a later cover must not allocate the large
@@ -1526,7 +1531,7 @@ impl<'a> Renderer<'a> {
         // Reserve raster-window padding and bound each conversion before casting to u32.
         let fit = self.opts.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
         if !fit.is_finite() || fit <= 0.0 {
-            return Some(empty());
+            return empty();
         }
         let (factor, _, _) = solid_size((extent.width() * fit).ceil() as u32, (extent.height() * fit).ceil() as u32, 1.0);
         let scale = fit * factor;
@@ -1537,7 +1542,7 @@ impl<'a> Renderer<'a> {
             (bounds.x1 * scale).ceil() / scale,
             (bounds.y1 * scale).ceil() / scale,
         );
-        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return Some(empty()) };
+        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return empty() };
         let mut img = Image::new(width, height);
         let weight = 1.0 / times.len() as f32;
         for time in times {
@@ -1550,7 +1555,7 @@ impl<'a> Renderer<'a> {
             effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight);
         }
         self.pipe.quantize(&mut img);
-        Some(Buf { img, offset, scale })
+        Buf { img, offset, scale }
     }
 
     /// Fully processed layer buffer (source → masks → effects → layer styles, flattened).
