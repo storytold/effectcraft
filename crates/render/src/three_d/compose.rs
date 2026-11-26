@@ -469,7 +469,13 @@ fn matte_for(r: &Renderer, ctx: &EvalCtx, layer: &Layer, out: (u32, u32)) -> Opt
             solo.blend_mode = BlendMode::Normal;
             let its = prepare_all(r, ctx, &solo, 0, out, true);
             if !its.is_empty() {
-                let lights = scene_lights(ctx);
+                // An alpha matte reads only the plane's alpha, which no light changes (a
+                // shadow-only plane has none either way: nothing casts on a matte), so shading
+                // every motion-blur sample of every pixel for it is work thrown away.
+                let lights = match tm.kind {
+                    MatteKind::Alpha | MatteKind::AlphaInverted => vec![],
+                    MatteKind::Luma | MatteKind::LumaInverted => scene_lights(ctx),
+                };
                 composite(&mut img, &its, &lights, &[], m.id.0 as u32);
             }
         } else if let Some(mb) = r.layer_buf(ctx, m) {
