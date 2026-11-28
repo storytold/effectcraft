@@ -281,7 +281,7 @@ pub(crate) type FxHit = (GpuImage, [f64; 2], f64, Arc<ReadFiles>);
 /// key of the processed pixels and the colour conversion: the same frame drawn again (a paused
 /// viewer, a re-render after an edit to another layer) reuses the texture instead of running the
 /// layer's effects again, as the CPU path reuses its layer cache. The least recently used
-/// results go over the budget; the newest is always kept.
+/// results go over the budget; a result larger than the whole budget is not kept.
 #[derive(Default)]
 pub(crate) struct FxResults {
     map: HashMap<u64, FxResult>,
@@ -303,9 +303,12 @@ impl FxResults {
     }
 
     /// Keep `tex`, made of `files`, under `key`, then drop the least recently used results over
-    /// `budget` bytes.
+    /// `budget` bytes. A result larger than `budget` is not kept (the caller still draws it).
     pub(crate) fn insert(&mut self, key: u64, (tex, offset, scale, files): FxHit, budget: usize) {
         let bytes = (tex.width as usize).saturating_mul(tex.height as usize).saturating_mul(16);
+        if bytes > budget {
+            return;
+        }
         self.clock += 1;
         if let Some(old) = self.map.insert(key, FxResult { tex, offset, scale, files, bytes, last_use: self.clock }) {
             self.bytes = self.bytes.saturating_sub(old.bytes);

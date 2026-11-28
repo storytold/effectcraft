@@ -250,7 +250,9 @@ fn resident_planes(
         if let Some(c) = pipe.to_blend() {
             img = ops::convert(e, &img, &c);
         }
-        if let Some(k) = k {
+        // (reads called off may have come back empty: draw the result, but don't keep it, as the
+        // CPU path keeps nothing in the layer cache then)
+        if let Some(k) = k.filter(|_| !r.footage.called_off()) {
             let mut files = (*input_files).clone();
             files.extend(&fx_files);
             // Another worker can take the texture as soon as it is kept: its commands are

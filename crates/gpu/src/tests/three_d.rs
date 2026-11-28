@@ -10,8 +10,9 @@ use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build;
 use effectcraft_project::{BitDepth, Comp, ItemKind, Layer, LayerSource, LightKind, MatteKind, TrackMatte};
+use effectcraft_render::reads::{FileStamp, ReadFile, ReadLog};
 use effectcraft_render::three_d::PlaneDof;
-use effectcraft_render::{Backend, RenderOpts, Renderer};
+use effectcraft_render::{Backend, FootageSource, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::tests::{Pattern, Scene, check, compare_at, diff, gpu, n, opts, set, tolerance};
@@ -390,6 +391,8 @@ fn resident_three_d_results_follow_the_layer_cache() {
     }
     let mut s = blurred_crossing(BitDepth::Bpc32);
     let cache = effectcraft_render::LayerCache::default();
+    // (results another test kept for the same scene would be hits here)
+    g.context().trim_uploads();
     let frame = |s: &Scene, label: &str| {
         let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
         r.accel = Some(g);
@@ -422,6 +425,56 @@ fn resident_three_d_results_follow_the_layer_cache() {
     let hits = g.ctx.fx_result_hits();
     let (_, _) = frame(&s, "after a clear");
     assert_eq!(g.ctx.fx_result_hits(), hits, "nothing kept before the clear is reused");
+}
+
+/// [`Pattern`] reading one source file, `pattern.png`, and calling its reads off when `off`.
+struct PatternFile {
+    off: bool,
+}
+
+impl FootageSource for PatternFile {
+    fn frame(&self, item: effectcraft_project::ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<Arc<effectcraft_raster::Image>> {
+        Pattern.frame(item, f, t)
+    }
+    fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+        reads.note(ReadFile::new("pattern.png", FileStamp::Native { len: 1, modified: Some(1) }));
+        f()
+    }
+    fn called_off(&self) -> bool {
+        self.off
+    }
+}
+
+/// A frame drawn from kept resident results lists the source files they were made of, as one
+/// drawn from the layer cache does; and nothing made while the footage reads were called off is
+/// kept.
+#[test]
+fn resident_three_d_results_keep_their_files() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    let s = blurred_crossing(BitDepth::Bpc32);
+    let cache = effectcraft_render::LayerCache::default();
+    // (results another test kept for the same scene would be hits here)
+    g.context().trim_uploads();
+    let frame = |src: &PatternFile| {
+        let log = ReadLog::new();
+        let mut r = Renderer::new(&s.p, src, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        r.cache = Some(&cache);
+        r.reads = Some(&log);
+        let hits = g.ctx.fx_result_hits();
+        g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+        (g.ctx.fx_result_hits() - hits, log.into_files())
+    };
+    // Called off: drawn, but not kept.
+    let (_, _) = frame(&PatternFile { off: true });
+    let (hits, _) = frame(&PatternFile { off: false });
+    assert_eq!(hits, 0, "nothing made while the reads were called off is reused");
+    let (hits, files) = frame(&PatternFile { off: false });
+    assert!(hits > 0, "the kept results are reused");
+    assert!(files.get("pattern.png").is_some(), "the frame lists the file its kept results were made of");
 }
 
 /// 3D planes with effect stacks: the stacks run resident on the GPU and their results go into
