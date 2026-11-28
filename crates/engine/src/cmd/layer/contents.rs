@@ -1,4 +1,4 @@
-use super::create::{apply_text_params, text_range_p};
+use super::create::{TextStrokeOrder, apply_text_params, text_range_p};
 use super::{
     EngineError, GroupKind, Ids, ItemId, KV, LayerId, MaskMode, Node, Project, PropGroup, Result, Session, TextDoc, Value, b_p, bad, build, json, layer_mut,
     layer_p, merge_p, str_p,
@@ -170,6 +170,7 @@ fn shape_item_target(proj: &mut Project, cid: ItemId, lid: LayerId, group_uid: O
 /// takes the new first line (up to 40 characters) when that line is non-empty. Replies `null`.
 pub(super) fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.setText")?;
+    let order = TextStrokeOrder::parse("layer.setText", p)?;
     // The Character panel's recent fonts (Settings ▸ Type ▸ Number of Recent Fonts to Display).
     if let Some(f) = str_p(p, "font") {
         s.prefs.push_recent_font(f);
@@ -208,10 +209,16 @@ pub(super) fn set_text(s: &mut Session, p: &Value) -> Result<Value> {
             _ => TextDoc::default(),
         };
         let before = effectcraft_project::text_layer_name(&doc.text);
-        apply_text_params("layer.setText", p, &mut doc, range.clone())?;
-        pr.set_value_at(lt, KV::Text(Box::new(doc.clone())));
-        // Text layers are named after their text until renamed (#3233).
+        let edited = apply_text_params("layer.setText", p, &mut doc, range.clone(), order)?;
         let after = effectcraft_project::text_layer_name(&doc.text);
+        // Choosing only an all-glyph order must not add a Source Text key at the CTI.
+        if edited || order.is_none() {
+            pr.set_value_at(lt, KV::Text(Box::new(doc)));
+        }
+        if let Some(order) = order {
+            order.apply_to_layer("layer.setText", l)?;
+        }
+        // Text layers are named after their text until renamed (#3233).
         if str_p(p, "text").is_some() && !after.is_empty() && l.name_follows_text(&before) {
             l.name = after;
             l.name_follows_text = Some(true);

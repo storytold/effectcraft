@@ -154,13 +154,44 @@ pub(super) fn new_adjustment(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Parameters of `layer.setText` / `layer.newText` that aren't text attributes.
-const NOT_ATTRS: &[&str] = &["layer", "layers", "comp", "merge", "text", "range", "position", "edit"];
+const NOT_ATTRS: &[&str] = &["layer", "layers", "comp", "merge", "text", "range", "position", "edit", "strokeOrder"];
+
+/// The Character panel's named choice changes the layer option and, for a per-character
+/// choice, the document flag. The latter is preserved while a layer-wide choice is active.
+#[derive(Clone, Copy)]
+pub(super) struct TextStrokeOrder {
+    fill_stroke: u32,
+    stroke_over_fill: Option<bool>,
+}
+
+impl TextStrokeOrder {
+    pub(super) fn parse(cmd: &str, params: &Value) -> Result<Option<Self>> {
+        let Some(v) = params.get("strokeOrder") else { return Ok(None) };
+        let (fill_stroke, stroke_over_fill) = match v.as_str() {
+            Some("fillOverStroke") => (0, Some(false)),
+            Some("strokeOverFill") => (0, Some(true)),
+            Some("allFillsOverAllStrokes") => (1, None),
+            Some("allStrokesOverAllFills") => (2, None),
+            _ => return Err(bad(cmd, "strokeOrder: expected fillOverStroke|strokeOverFill|allFillsOverAllStrokes|allStrokesOverAllFills")),
+        };
+        Ok(Some(Self { fill_stroke, stroke_over_fill }))
+    }
+
+    pub(super) fn apply_to_layer(self, cmd: &str, layer: &mut Layer) -> Result<()> {
+        let prop = layer.props.prop_mut("text/moreOptions/fillStroke").ok_or_else(|| bad(cmd, "text layer has no Fill & Stroke property"))?;
+        prop.value = KV::Enum(self.fill_stroke);
+        Ok(())
+    }
+}
 
 /// Apply `layer.setText` keys to `d`: `text` replaces characters `r` (or everything), then each
-/// character / paragraph / document attribute applies to `r` (or everything).
-pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option<std::ops::Range<usize>>) -> Result<()> {
+/// character / paragraph / document attribute applies to `r` (or everything). Returns whether
+/// the command requested a document edit in addition to any layer-wide option.
+pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option<std::ops::Range<usize>>, order: Option<TextStrokeOrder>) -> Result<bool> {
     let mut r = r;
-    if let Some(t) = str_p(p, "text") {
+    let text = str_p(p, "text");
+    let mut edited = text.is_some();
+    if let Some(t) = text {
         match r.clone() {
             Some(rr) => {
                 d.replace_range(rr.clone(), t, None);
@@ -169,16 +200,21 @@ pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option
             None => d.set_text(t),
         }
     }
-    let Some(obj) = p.as_object() else { return Ok(()) };
+    let Some(obj) = p.as_object() else { return Ok(false) };
     for (k, v) in obj {
-        if NOT_ATTRS.contains(&k.as_str()) {
+        if NOT_ATTRS.contains(&k.as_str()) || (order.is_some() && k == "strokeOverFill") {
             continue;
         }
         if !d.set_attr(k, v, r.clone()).map_err(|e| bad(cmd, e))? {
             return Err(bad(cmd, format!("unknown text attribute {k}")));
         }
+        edited = true;
     }
-    Ok(())
+    if let Some(stroke_over_fill) = order.and_then(|order| order.stroke_over_fill) {
+        d.stroke_over_fill = stroke_over_fill;
+        edited = true;
+    }
+    Ok(edited)
 }
 
 pub(super) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
@@ -209,7 +245,8 @@ pub(super) fn new_text(s: &mut Session, p: &Value) -> Result<Value> {
         o.remove("name");
     }
     let layer_name = str_p(p, "name").map(str::to_string);
-    apply_text_params("layer.newText", &q, &mut doc, None)?;
+    let order = TextStrokeOrder::parse("layer.newText", p)?;
+    apply_text_params("layer.newText", &q, &mut doc, None, order)?;
     let mut pos = position_p(p, "layer.newText")?;
     if let Some([x, y, w, h]) = bx {
         let (w, h) = (w.abs().max(1.0), h.abs().max(1.0));
@@ -230,6 +267,9 @@ pub(super) fn new_text(s: &mut Session, p: &Value) -> Result<Value> {
         l.name_follows_text = Some(layer_name.as_deref().is_none_or(str::is_empty));
         if let Some(pr) = l.props.prop_mut("text/sourceText") {
             pr.value = KV::Text(Box::new(doc.clone()));
+        }
+        if let Some(order) = order {
+            order.apply_to_layer("layer.newText", &mut l)?;
         }
         if let Some(pos) = pos
             && let Some(pr) = l.props.prop_mut("transform/position")

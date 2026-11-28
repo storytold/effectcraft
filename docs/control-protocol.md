@@ -62,6 +62,12 @@ export formats, parity summary), `jobs.list` (Progress panel jobs, e.g. the back
 Every engine command is reachable through `engine.execute`, and every interactive widget of every
 panel registers an element id; both are enforced by `crates/ui-egui/tests/it/ui_agent_audit.rs`.
 
+For `engine.execute` text commands, `layer.newText` and `layer.setText` accept
+`strokeOrder`: `fillOverStroke`, `strokeOverFill`, `allFillsOverAllStrokes`, or
+`allStrokesOverAllFills`. This sets the whole layer's order even with a character `range`,
+and takes precedence over the Boolean `strokeOverFill`. Without `strokeOrder` the legacy
+Boolean still sets the per-character flag without changing the layer's order.
+
 ### Waiting for a render
 
 On native desktop builds, `engine.execute` with `renderQueue.render` and `wait: true`
