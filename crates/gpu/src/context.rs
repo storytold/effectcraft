@@ -2025,8 +2025,11 @@ impl<'g> Enc<'g> {
         &mut self
             .enc
             .get_or_insert_with(|| {
+                // Register only after creation succeeds: a driver panic must not leave an
+                // open pool id without an encoder that can close it.
+                let enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") });
                 let id = g.pool.lock().map(|mut p| p.open()).unwrap_or(0);
-                (g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") }), id)
+                (enc, id)
             })
             .0
     }
