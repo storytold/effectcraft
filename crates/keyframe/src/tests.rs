@@ -406,6 +406,24 @@ fn spatial_undershoot_follows_the_start_tangent() {
     assert!((p[1] + dist).abs() < 1e-6, "stopped at the keyframe instead of undershooting by {}: {p:?}", -dist);
 }
 
+/// An ease too large to represent must not turn a finite endpoint into a non-finite position.
+#[test]
+fn overflowing_spatial_ease_stays_at_the_reached_endpoint() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(2.0), Value::Vec2([100.0, 0.0]));
+    a.spatial_auto = false;
+    a.spatial_out = [0.0, -50.0, 0.0];
+    a.out_interp = Interp::Bezier;
+    b.spatial_auto = false;
+    b.spatial_in = [0.0, -50.0, 0.0];
+    b.in_interp = Interp::Bezier;
+    b.in_ease = vec![Ease { speed: 0.0, influence: 0.5 }];
+    for (speed, endpoint) in [(f64::MAX, b.value.clone()), (-f64::MAX, a.value.clone())] {
+        a.out_ease = vec![Ease { speed, influence: 0.5 }];
+        assert_eq!(evaluate(&[a.clone(), b.clone()], s(1.0), true), Some(endpoint));
+    }
+}
+
 /// #880: a motion path whose arc length overflows (huge coordinates, as the Position field
 /// accepts) or is NaN evaluates without panicking: scrubbing over it crashed the app.
 #[test]

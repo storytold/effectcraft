@@ -345,10 +345,11 @@ impl SpatialSeg {
         let base = Self::point(&self.p, u);
         let d = Self::point_d(&self.p, u);
         let m = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
-        if m <= 1e-12 || m.is_nan() {
+        if !dist.is_finite() || !m.is_finite() || m <= 1e-12 {
             return base;
         }
-        [base[0] + d[0] / m * dist, base[1] + d[1] / m * dist, base[2] + d[2] / m * dist]
+        let point = [base[0] + d[0] / m * dist, base[1] + d[1] / m * dist, base[2] + d[2] / m * dist];
+        if point.iter().all(|v| v.is_finite()) { point } else { base }
     }
 }
 
