@@ -1203,3 +1203,43 @@ fn a_picked_project_with_losses_asks_and_the_next_waits() {
     assert!(app.session.project.items.is_empty(), "nothing imported before the answer");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #2689: a menu-created layer is named in the interface's language, a language with no row keeps
+/// English, and the dialogs still open with a localized prefill.
+#[test]
+fn a_menu_created_layer_takes_the_interface_language() {
+    struct RestoreLanguage(&'static str);
+    impl Drop for RestoreLanguage {
+        fn drop(&mut self) {
+            crate::i18n::set_current(self.0);
+        }
+    }
+    let _language = RestoreLanguage(crate::i18n::ui::current());
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("comp.new", json!({"name": "A", "width": 64, "height": 64, "frameRate": 24, "duration": 1})).expect("comp.new");
+    crate::i18n::set_current("ja");
+    invoke(&mut app, &ctx, "layer.newNull", json!({})).expect("layer.newNull");
+    assert_eq!(app.session.active_comp().expect("comp").layers[0].name, "ヌル 1");
+    invoke(&mut app, &ctx, "shape.newPath", json!({"vertices": [[0.0, 0.0], [10.0, 10.0]]})).expect("shape.newPath");
+    assert_eq!(app.session.active_comp().expect("comp").layers[0].name, "シェイプレイヤー 1");
+
+    crate::i18n::set_current("zh-hans");
+    invoke(&mut app, &ctx, "layer.newNull", json!({})).expect("layer.newNull");
+    assert_eq!(app.session.active_comp().expect("comp").layers[0].name, "Null 1");
+
+    crate::i18n::set_current("ja");
+    invoke(&mut app, &ctx, "layer.newSolid", json!({})).expect("layer.newSolid");
+    assert_eq!(app.dialog, Some(crate::Dialog::SolidSettings));
+    assert_eq!(app.dialog_state.solid_name, "平面 1");
+    invoke(&mut app, &ctx, "layer.newCamera", json!({})).expect("layer.newCamera");
+    assert_eq!(app.dialog, Some(crate::Dialog::CameraSettings));
+    assert_eq!(app.dialog_state.camera.name, "カメラ 1");
+    invoke(&mut app, &ctx, "layer.newLight", json!({})).expect("layer.newLight");
+    assert_eq!(app.dialog, Some(crate::Dialog::LightSettings));
+    assert_eq!(app.dialog_state.light.name, "ライト 1");
+    invoke(&mut app, &ctx, "comp.new", json!({})).expect("comp.new");
+    assert_eq!(app.dialog, Some(crate::Dialog::NewComp));
+    let expected = app.session.project.unique_item_name("コンポ 1", |_| false);
+    assert_eq!(app.dialog_state.comp.name, expected);
+}
