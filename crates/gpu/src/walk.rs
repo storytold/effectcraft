@@ -144,7 +144,9 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
         return Some(());
     }
     let out = (canvas.width, canvas.height);
-    let drawn = match resident_planes(e, r, ctx, run) {
+    // (without the kernel the run draws on the CPU, which makes the planes' pixels itself)
+    let resident = if e.g.has_kernel("classic3d") { resident_planes(e, r, ctx, run) } else { None };
+    let drawn = match resident {
         Some((shapes, textures)) if !shapes.is_empty() => {
             r.prepare_3d_run_with(ctx, run, out, &shapes).and_then(|prep| crate::classic3d::draw_run_with(e, &prep, canvas, &textures))
         }
