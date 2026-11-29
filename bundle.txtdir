@@ -1,0 +1,61 @@
+crates\engine\src\cmd\edit.rs:193:    let ids = super::unlocked(s, cid, ids, "edit.clear")?;
+crates\engine\src\cmd\edit.rs:1006:        cmd!("edit.clear", "Clear", ["Edit"], Some("Delete"), "{layers?}", layers_or_keys, delete),
+crates\engine\src\tests\crypto_pick.rs:532:            s.execute_checked("edit.clear", json!({"layers": [lid]})).unwrap();
+crates\engine\src\tests\effects.rs:326:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\mask_warp.rs:312:    s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
+crates\engine\src\tests\mask_warp.rs:386:    s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
+crates\engine\src\tests\mask_warp.rs:478:    s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
+crates\engine\src\tests\mask_warp.rs:508:    s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
+crates\engine\src\tests\mask_warp.rs:636:    s.execute("edit.clear", json!({"layers": [solid.0]})).unwrap();
+crates\engine\src\tests\menu_cmds.rs:1032:    let e = s.execute("edit.clear", json!({"layers": [b]})).unwrap_err().to_string();
+crates\engine\src\tests\menu_cmds.rs:1036:    s.execute("edit.clear", json!({"layers": [a, b]})).unwrap();
+crates\engine\src\tests\menu_cmds.rs:1050:    s.execute("edit.clear", json!({"layers": [parent]})).unwrap();
+crates\engine\src\tests\menu_cmds.rs:2035:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\paint.rs:330:    assert_eq!(s.execute("edit.clear", json!({})).unwrap(), json!({"removed": 1}));
+crates\engine\src\tests\paint.rs:340:    assert_eq!(s.execute("edit.clear", json!({})).unwrap(), json!({"removed": 2}));
+crates\engine\src\tests\project_items.rs:191:        s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\session.rs:486:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\text_edit.rs:336:    s.execute("edit.clear", json!({"layers": [t]})).unwrap();
+crates\engine\src\tests\text_edit.rs:1329:        s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\three_d.rs:144:    s.execute("edit.clear", json!({"layers": [sky]})).unwrap();
+crates\engine\src\tests\timeline.rs:440:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\timeline.rs:1067:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\timeline.rs:1070:    s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\timeline.rs:1116:        s.execute("edit.clear", json!({})).unwrap();
+crates\engine\src\tests\viewer.rs:1207:    for command in ["keys.delete", "edit.clear"] {
+crates\ui-egui\src\frames\tests.rs:1217:    s.execute("edit.clear", json!({"layers": [solid]})).unwrap();
+crates\ui-egui\src\frames\tests.rs:1541:        ("delete", none, |s, _, l| _ = run(s, "edit.clear", json!({"layers": [l[1]]})), Keep::Part),
+crates\ui-egui\src\frames\tests.rs:1555:        ("delete music", |s, c, l| l.push(music(s, c)), |s, _, l| _ = run(s, "edit.clear", json!({"layers": [l[2]]})), Keep::All),
+crates\ui-egui\src\i18n.rs:583:    ("edit.clear", "Clear", "清除"),
+crates\ui-egui\src\i18n.rs:1222:    ("edit.clear", "Clear", "Rensa"),
+crates\ui-egui\src\i18n.rs:1865:    ("edit.clear", "Clear", "清除"),
+crates\ui-egui\src\i18n.rs:2504:    ("edit.clear", "Clear", "消去"),
+crates\ui-egui\src\i18n.rs:3146:    ("edit.clear", "Clear", "Очистити"),
+crates\ui-egui\src\i18n.rs:3789:    ("edit.clear", "Clear", "Borrar"),
+crates\ui-egui\src\i18n.rs:4430:    ("edit.clear", "Clear", "Limpar"),
+crates\ui-egui\src\i18n.rs:5079:    ("edit.clear", "Clear", "Очистить"),
+crates\ui-egui\src\i18n.rs:5720:    ("edit.clear", "Clear", "Effacer"),
+crates\ui-egui\src\i18n.rs:6361:    ("edit.clear", "Clear", "Löschen"),
+crates\ui-egui\src\i18n.rs:7001:    ("edit.clear", "Clear", "Wyczyść"),
+crates\ui-egui\src\i18n.rs:7640:    ("edit.clear", "Clear", "Vymazat"),
+crates\ui-egui\src\i18n.rs:8278:    ("edit.clear", "Clear", "გასუფთავება"),
+crates\ui-egui\src\menus\entries.rs:127:    if e.command == "edit.clear" && app.ui.focused == PanelKind::Project {
+crates\ui-egui\src\menus\entries.rs:131:    if e.command == "edit.clear" && app.ui.focused == PanelKind::RenderQueue {
+crates\ui-egui\src\menus\invoke.rs:270:    if id == "edit.clear" && params.as_object().is_some_and(|p| p.is_empty()) && app.ui.focused == PanelKind::Project {
+crates\ui-egui\src\menus\invoke.rs:277:    if id == "edit.clear" && params.as_object().is_some_and(|p| p.is_empty()) && app.ui.focused == PanelKind::RenderQueue {
+crates\ui-egui\src\menus\shortcuts.rs:430:            let _ = invoke(app, ctx, "edit.clear", json!({}));
+crates\ui-egui\src\panels\timeline\tests.rs:392:        app.session.execute("edit.clear", json!({})).unwrap();
+crates\ui-egui\src\panels\timeline.rs:5784:    item(ui, "Delete", "edit.clear", json!({"layers": layers}));
+crates\ui-egui\tests\it\ui_crypto_pick.rs:595:    h.state_mut().session.execute_checked("edit.clear", json!({"layers": [ids.layer]})).unwrap();
+crates\ui-egui\tests\it\ui_crypto_pick_undo.rs:550:            h.state_mut().session.execute_checked("edit.clear", json!({"comp": f.comp, "layers": [layer]})).unwrap();
+crates\ui-egui\tests\it\ui_effect_controls.rs:1406:    h.state_mut().session.execute("edit.clear", json!({"layers": [a]})).unwrap();
+crates\ui-egui\tests\it\ui_gradient_editor.rs:416:    h.state_mut().session.execute("edit.clear", json!({"layers": [l]})).unwrap();
+crates\ui-egui\tests\it\ui_gradient_editor.rs:429:    h.state_mut().session.execute("edit.clear", json!({"layers": [l]})).unwrap();
+crates\ui-egui\tests\it\ui_project_delete.rs:385:    let cleared = effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "edit.clear", json!({}));
+crates\ui-egui\tests\it\ui_timeline_group_select.rs:77:    h.state_mut().session.execute("edit.clear", json!({})).unwrap();
+crates\ui-egui\tests\it\ui_viewer.rs:1707:    s.execute("edit.clear", json!({"layers": ["Plate"]})).unwrap();
+crates\ui-egui\tests\it\ui_viewer.rs:1838:    s.execute("edit.clear", json!({"layers": ["Plate"]})).unwrap();
+crates\ui-egui\tests\it\ui_viewer.rs:1898:    s.execute("edit.clear", json!({"layers": ["Plate"]})).unwrap();
+crates\ui-egui\tests\it\ui_viewer.rs:3452:    h.state_mut().session.execute("edit.clear", json!({"layers": [plate]})).unwrap();
+crates\ui-egui\tests\it\ui_workflow_selection.rs:143:    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "edit.clear", json!({})).unwrap();
+crates\ui-egui\tests\it\ui_workflow_selection.rs:410:    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "edit.clear", json!({})).unwrap();
