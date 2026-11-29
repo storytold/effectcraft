@@ -1244,28 +1244,33 @@ impl Frames {
             Some(ItemKind::Comp(b)) => b,
             _ => c,
         };
-        if let Some((base_id, base)) = bases.get(&comp.0)
-            && comp_content_with(project, comp, base, base_comps, false) == comp_content_with(base, comp, base, |_, c| c, false)
-            && let Ok(mut cache) = self.cache.lock()
-        {
+        // The carry plan only reads the two project snapshots: compute it before taking the
+        // shared frame cache, which viewers and render workers wait on.
+        let carried = bases.get(&comp.0).and_then(|(base_id, base)| {
+            if comp_content_with(project, comp, base, base_comps, false) != comp_content_with(base, comp, base, |_, c| c, false) {
+                return None;
+            }
             let outside = comp_content_with(project, comp, base, base_tree, true) != *base_id;
             // An edit keeps the frames it can't reach; a trim keeps the ones it only moved.
-            let carried = dirty_frames(base, project, comp, &heard, outside)
+            let (dirty, shift) = dirty_frames(base, project, comp, &heard, outside)
                 .map(|dirty| (dirty, 0))
-                .or_else(|| project.trim_carry(base, comp, &heard).map(|c| (frames_of(project, comp, &c.dirty), c.shift)));
-            if let Some((dirty, shift)) = carried {
+                .or_else(|| project.trim_carry(base, comp, &heard).map(|c| (frames_of(project, comp, &c.dirty), c.shift)))?;
+            Some((*base_id, base.clone(), dirty, shift))
+        });
+        if let Some((base_id, base, dirty, shift)) = carried {
+            if let Ok(mut cache) = self.cache.lock() {
                 // A trim only keeps the frames of the comp it made: a frame moved past its
                 // duration (the work area ended before it) would be reused when the comp is
                 // extended, where it shows what the trim clipped.
                 let frames = project.comp(comp).map_or(0, |c| c.frame_rate.frame_at(c.duration));
-                cache.carry_shifted(*base_id, plain, shift, |f| f < frames && !dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(&f)));
-                #[cfg(not(target_arch = "wasm32"))]
-                if let Ok(mut q) = self.disk_carries.lock() {
-                    if q.len() >= MAX_KEEPERS {
-                        q.pop_front();
-                    }
-                    q.push_back(DiskCarry { comp: comp.0, from: base.clone(), to: project.clone(), dirty, shift });
+                cache.carry_shifted(base_id, plain, shift, |f| f < frames && !dirty.iter().any(|(lo, hi)| (*lo..=*hi).contains(&f)));
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(mut q) = self.disk_carries.lock() {
+                if q.len() >= MAX_KEEPERS {
+                    q.pop_front();
                 }
+                q.push_back(DiskCarry { comp: comp.0, from: base, to: project.clone(), dirty, shift });
             }
         }
         if bases.len() > MAX_KEEPERS {

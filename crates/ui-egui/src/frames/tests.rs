@@ -3676,6 +3676,60 @@ fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
     assert!(comp_has_effects(&s.project, root));
 }
 
+/// #3316 review: a solid's Set Channels samples a precomp beyond the precomp layer's own span.
+/// A trim that changes the precomp's nested expression changes those samples, so the sampler's
+/// frames must go even where the precomp layer itself no longer shows.
+#[test]
+fn trim_comp_to_work_area_invalidates_layers_sampling_a_dirty_precomp() {
+    use effectcraft_engine::project::{LayerId, Value};
+    use effectcraft_engine::render::{NoFootage, Renderer};
+    use serde_json::json;
+
+    let mut s = effectcraft_host::session();
+    let id = |v: serde_json::Value, k: &str| v[k].as_u64().unwrap();
+    let pre = ItemId(id(s.execute("comp.new", json!({"name": "Pre", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap(), "comp"));
+    let dot = LayerId(id(s.execute("layer.newSolid", json!({"comp": pre.0, "color": "#ffffff", "width": 8, "height": 8})).unwrap(), "layer"));
+    s.execute("prop.setExpression", json!({"comp": pre.0, "layer": dot.0, "path": "transform/opacity", "expression": "comp(\"Main\").duration * 20"})).unwrap();
+    let main = ItemId(id(s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap(), "comp"));
+    let pre_layer = LayerId(id(s.execute("layer.addItem", json!({"comp": main.0, "item": pre.0})).unwrap(), "layer"));
+    let sampler = LayerId(id(s.execute("layer.newSolid", json!({"comp": main.0, "color": "#0000ff", "width": 8, "height": 8})).unwrap(), "layer"));
+    let plain = LayerId(id(s.execute("layer.newSolid", json!({"comp": main.0, "color": "#00ff00", "width": 8, "height": 8})).unwrap(), "layer"));
+    // The precomp shows on 30..60, the sampler reads it on 30..75 (past its end), then a plain
+    // solid fills 75..90.
+    for (layer, from, to) in [(pre_layer, 1.0, 2.0), (sampler, 1.0, 2.5), (plain, 2.5, 3.0)] {
+        s.execute("layer.timing", json!({"comp": main.0, "layers": [layer.0], "in": from, "out": to})).unwrap();
+    }
+    let fx = s.execute("effect.apply", json!({"comp": main.0, "layers": [sampler.0], "effect": "Set Channels"})).unwrap()["effects"][0].as_u64().unwrap();
+    let layer = Arc::make_mut(&mut s.project).comp_mut(main).unwrap().layer_mut(sampler).unwrap();
+    let g = layer.props.find_group_mut(fx).unwrap();
+    g.get_mut("sourceLayer4").unwrap().value = Value::Layer(Some(pre_layer.0));
+    g.get_mut("setAlphaTo").unwrap().value = Value::Enum(3);
+    let fr = s.project.comp(main).unwrap().frame_rate;
+    Arc::make_mut(&mut s.project).comp_mut(main).unwrap().work_area = (fr.tick_of(30), fr.tick_of(90));
+    let p0 = s.project.clone();
+    let host = s.expr.clone().unwrap();
+    let render = |p: &Project, i: i64| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&*host);
+        r.comp_frame(main, fr.tick_of(i))
+    };
+    let f = Frames::default();
+    let k = |content: u64, frame: i64| FrameKey { content, comp: main.0, ..key(0, frame, 0) };
+    let id0 = f.content_of(&p0, 1, main);
+    (30..90).for_each(|i| insert(&f, k(id0, i)));
+
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let p1 = s.project.clone();
+    let id1 = f.content_of(&p1, 2, main);
+    let kept = f.cached_frames(&k(id1, 0));
+    assert!(!kept.contains(&35) && !kept.contains(&44), "the sampler's frames must go: {kept:?}");
+    assert!(kept.contains(&50) && kept.contains(&59), "the plain layer's frames stay: {kept:?}");
+    assert_ne!(render(&p0, 65), render(&p1, 35), "frame 35 of the trim reads the precomp past its end");
+    for i in kept {
+        assert_eq!(render(&p0, i + 30), render(&p1, i), "kept frame {i} draws other pixels now");
+    }
+}
+
 /// #3316: Trim Comp to Work Area moves the cached frames to their new frame numbers instead of
 /// dropping them, in RAM and on disk, and undo moves them back.
 #[test]
