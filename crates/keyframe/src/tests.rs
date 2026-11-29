@@ -127,6 +127,26 @@ fn keyed_orientation_matches_after_effects() {
     assert_eq!(evaluate_orientation(&[], s(0.5)), None);
 }
 
+#[test]
+fn orientation_uses_only_unmuted_keys_for_rotations_and_auto_ease() {
+    let mut keys: Vec<_> = [15.0, 0.0, 90.0, 20.0, 80.0, 60.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, angle)| {
+            let mut k = Keyframe::new(s(i as f64), Value::Vec3([0.0, angle, 0.0])).eased();
+            k.auto_bezier = true;
+            k.muted = matches!(i, 0 | 2 | 5);
+            k
+        })
+        .collect();
+    let active: Vec<_> = keys.iter().filter(|k| !k.muted).cloned().collect();
+    for t in [0.0, 1.5, 2.0, 2.5, 3.5, 5.0] {
+        assert_eq!(evaluate_orientation(&keys, s(t)), evaluate_orientation(&active, s(t)), "at {t}");
+    }
+    keys.iter_mut().for_each(|k| k.muted = true);
+    assert_eq!(evaluate_orientation(&keys, s(2.0)), None);
+}
+
 /// M13.15: agents set gradients as plain JSON, not only the tagged form `get` returns.
 #[test]
 fn gradients_coerce_from_plain_json() {
