@@ -950,3 +950,44 @@ fn a_trim_invalidates_a_layer_sampling_a_dirty_nested_comp() {
     let q = trimmed(&env);
     assert!(q.trim_carry(&env, cid, &env.heard_layers()).is_none());
 }
+
+/// #3316 review: a comp-time effect is drawn at shutter samples outside the layer's own span, so
+/// the trim widens its dirty span by the comp's shutter margin, as the expression path does.
+#[test]
+fn a_trim_widens_comp_time_effect_spans_by_the_shutter_margin() {
+    use crate::GroupKind;
+    use crate::build::{self, Ids};
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    let mut comp = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    (comp.shutter_angle, comp.shutter_phase) = (720.0, 360.0);
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let solid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 64, height: 36, pixel_aspect: 1.0 }));
+    let mut timecode = build::layer(&mut p, &comp, "Timecode", LayerSource::Solid { item: solid }, (64, 36), None);
+    (timecode.start_time, timecode.in_point, timecode.out_point) = (fr.tick_of(60), fr.tick_of(60), fr.tick_of(75));
+    let mut ids = Ids(&mut p.next_id);
+    let mut g = ids.group("1", "Timecode");
+    g.kind = GroupKind::Effect { effect: "ec.text.timecode".into() };
+    timecode.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.comp_mut(cid).unwrap().layers.push(timecode);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let mut q = p.clone();
+    {
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+    }
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    // The layer moves to 30..45; with this shutter its samples reach three frames before it.
+    assert!(dirty(27) && dirty(30) && dirty(45), "the shutter reaches before the layer: {:?}", carry.dirty);
+    assert!(!dirty(26), "the margin is bounded: {:?}", carry.dirty);
+}

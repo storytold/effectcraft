@@ -106,16 +106,20 @@ impl Project {
             }
             time_dependent.extend(more);
         }
+        // A comp-time effect is drawn at the shutter samples too: frames just outside the layer's
+        // span can sample it, as the expression path already accounts for.
+        let (before, after) = new_c.shutter_margin();
         for l in new_c.layers.iter().filter(|l| time_dependent.contains(&l.id)) {
             if l.environment || l.environment_background {
                 return None;
             }
-            dirty.push((l.in_point, l.out_point));
+            if l.in_point < l.out_point {
+                dirty.push((l.in_point - before, l.out_point + after));
+            }
         }
         // A cut layer's shutter samples across the new edge where the other comp had none (a
         // layer reading its own other frames can reach further: then all of it is dirty).
         let silent = self.silent_layers(comp, untrimmed, heard);
-        let (before, after) = new_c.shutter_margin();
         let trim_start = if new_is_trimmed { Tick::ZERO } else { a };
         let trim_end = trim_start + trimmed.duration;
         for l in untrimmed.layers.iter().filter(|l| !silent.contains(&l.id)) {
