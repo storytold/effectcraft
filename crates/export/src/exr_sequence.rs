@@ -27,6 +27,7 @@ pub(crate) async fn write(cx: &Cx<'_>, comp: &Comp, selection: &ExrSelection, si
     let pipe = Pipe::of(&cx.project.settings);
     let chroma = Some(pipe.output_linear_space().exr_chromaticities());
     let mut bytes = 0u64;
+    let mut needs_renderer = cx.choice().is_none() && (selection.composite || !layers.is_empty());
     let mut reused_frames = false;
     // Keep one frame's source buffers live at a time. Ordinary stills use the parallel path.
     for i in 0..st.total {
@@ -34,6 +35,10 @@ pub(crate) async fn write(cx: &Cx<'_>, comp: &Comp, selection: &ExrSelection, si
         if cx.settings.skip_existing && cx.frame_exists(&path) {
             reused_frames = true;
         } else {
+            if needs_renderer {
+                cx.settle_serial_renderer(comp, i, st.total, |k| !cx.settings.skip_existing || !cx.frame_exists(&sequence_path(cx.path, f0 + k as i64)));
+                needs_renderer = false;
+            }
             let mut channels = if selection.multipart { exr_out::Channels::new_multipart(size) } else { exr_out::Channels::new(size) };
             if selection.composite {
                 let img = cx.frame_async(comp, i).await;

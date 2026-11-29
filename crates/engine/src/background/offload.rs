@@ -37,7 +37,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::ShapePath;
-use effectcraft_project::render_queue::{RenderQueueItem, RenderStatus};
+use effectcraft_project::render_queue::RenderStatus;
 use effectcraft_project::tracking::TrackerSettings;
 use effectcraft_project::{ItemId, ItemKind, LayerId, Project, PropGroup, Uid};
 use effectcraft_render::{Accelerator, Backend, RenderOpts};
@@ -45,7 +45,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::mask_track::MaskMethod;
-use crate::render_queue::{ItemUpdate, JobShared, JobState};
+use crate::render_queue::{ItemUpdate, JobShared, JobState, RenderOutput};
 use crate::tracking::PointValues;
 use crate::{Event, Session};
 
@@ -64,10 +64,9 @@ pub struct WorkerRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum WorkerJob {
-    /// Render Queue: per item, one (item with that output module, resolved output path) per
-    /// output module.
+    /// Render Queue: per item, one export per output module or per segment.
     Render {
-        items: Vec<Vec<(RenderQueueItem, String)>>,
+        items: Vec<Vec<RenderOutput>>,
     },
     Warp {
         comp: ItemId,

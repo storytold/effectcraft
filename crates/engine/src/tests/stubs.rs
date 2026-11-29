@@ -403,6 +403,80 @@ fn saved_exr_pass_selection_exports_and_skips_incompatible_post_render_actions()
 }
 
 #[test]
+fn only_reuse_in_the_primary_exr_modules_segments_blocks_post_render_actions() {
+    use effectcraft_project::render_queue::{OutputModule, RenderQueueItem, RenderStatus, TimeSpan, sequence_path};
+
+    struct ReuseExporter {
+        reuse_in_module: String,
+        reused: Mutex<Vec<String>>,
+    }
+
+    impl Exporter for ReuseExporter {
+        fn formats(&self) -> Vec<OutputFormat> {
+            vec![OutputFormat::ExrSequence]
+        }
+
+        fn export(&self, job: &ExportJob, _: &mut dyn FnMut(u64, u64) -> bool) -> Result<ExportResult, String> {
+            let comp = job.project.comp(job.item.comp).unwrap();
+            let first = job.item.settings.first_frame(comp);
+            let reused_frames = job.item.output.output == self.reuse_in_module && first > 0;
+            let path = sequence_path(job.path, first);
+            if reused_frames {
+                self.reused.lock().unwrap().push(path.clone());
+            }
+            Ok(ExportResult { path, reused_frames, ..Default::default() })
+        }
+    }
+
+    for action in [PostRenderAction::ImportAndReplace, PostRenderAction::SetProxy] {
+        for reuse_in_primary in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let mut s = comp();
+            let inner = s.active_comp_id().unwrap();
+            s.execute("comp.new", json!({"name": "Outer"})).unwrap();
+            let outer = s.active_comp_id().unwrap();
+            s.execute("layer.addItem", json!({"item": inner.0})).unwrap();
+            let module = |name: &str| OutputModule {
+                output: dir.path().join(format!("{name}_[#####].exr")).to_string_lossy().into_owned(),
+                ..OutputModule::for_format(OutputFormat::ExrSequence)
+            };
+            let primary = module("primary");
+            let secondary = module("secondary");
+            let exporter = Arc::new(ReuseExporter {
+                reuse_in_module: if reuse_in_primary { primary.output.clone() } else { secondary.output.clone() },
+                reused: Mutex::default(),
+            });
+            s.exporter = Some(exporter.clone());
+            s.importer = Some(Arc::new(MockImporter));
+            s.prefs.export.segment_sequences = true;
+            s.prefs.export.segment_sequence_files = 2;
+            let mut item = RenderQueueItem::new(1, inner);
+            item.settings.time_span = TimeSpan::Custom { start: Tick::ZERO, end: FrameRate::FPS_30.tick_of(4) };
+            item.settings.skip_existing = true;
+            item.output = primary;
+            item.extra_outputs.push(secondary);
+            item.post_render = action;
+            Arc::make_mut(&mut s.project).render_queue.push(item);
+
+            s.start_render(true).unwrap();
+            let item = &s.project.render_queue[0];
+            assert_eq!(item.status, RenderStatus::Done);
+            assert!(item.last_output.as_deref().is_some_and(|path| path.contains("primary_001")));
+            let reused = exporter.reused.lock().unwrap();
+            assert_eq!(reused.len(), 1);
+            assert!(reused[0].contains(if reuse_in_primary { "primary_002" } else { "secondary_002" }));
+
+            let applied = match action {
+                PostRenderAction::ImportAndReplace => matches!(s.project.comp(outer).unwrap().layers[0].source, LayerSource::Footage { .. }),
+                PostRenderAction::SetProxy => s.project.item(inner).unwrap().proxy.is_some(),
+                _ => unreachable!(),
+            };
+            assert_eq!(applied, !reuse_in_primary, "{action:?}, reuse in primary: {reuse_in_primary}");
+        }
+    }
+}
+
+#[test]
 fn templates_save_apply_default_and_persist() {
     let (mut s, _) = rq();
     let t = s.execute("renderQueue.templates", json!({})).unwrap();

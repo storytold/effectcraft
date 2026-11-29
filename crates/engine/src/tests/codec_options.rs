@@ -339,6 +339,6 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
     for (depth, tag) in [(ExrBitDepth::Half, "_16bpc"), (ExrBitDepth::Float, "_32bpc")] {
         item.output.exr_bit_depth = depth;
         let outs = s.outputs_of(&item, None).unwrap();
-        assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
+        assert!(outs.iter().all(|o| o.path.contains(tag)), "{depth:?}: {outs:?}");
     }
 }

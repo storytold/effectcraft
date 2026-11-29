@@ -555,18 +555,22 @@ fn a_job_renders_on_one_compositor() {
 struct TimedAccel {
     delay: std::time::Duration,
     green: bool,
+    available: bool,
     frames: AtomicUsize,
 }
 
 impl TimedAccel {
     fn new(delay_ms: u64, green: bool) -> TimedAccel {
-        TimedAccel { delay: std::time::Duration::from_millis(delay_ms), green, frames: AtomicUsize::new(0) }
+        TimedAccel { delay: std::time::Duration::from_millis(delay_ms), green, available: true, frames: AtomicUsize::new(0) }
     }
 }
 
 impl Accelerator for TimedAccel {
     fn name(&self) -> String {
         "timed".into()
+    }
+    fn available(&self) -> bool {
+        self.available
     }
     fn comp_frame(&self, r: &Renderer, comp: ItemId, t: Tick) -> Option<Image> {
         self.frames.fetch_add(1, Ordering::SeqCst);
@@ -630,6 +634,46 @@ fn a_transfer_bound_gpu_job_renders_on_the_cpu() {
     assert_eq!(again.frames.load(Ordering::SeqCst), 0);
     assert!(frames.iter().all(|f| f.get_pixel(10, 44).0 == [255, 0, 0, 255]));
     assert!(log.contains("Renderer: Software Rendering (as the queue item's first output module)"), "{log}");
+}
+
+#[test]
+fn selected_exr_and_the_next_module_share_autos_cpu_compositor() {
+    if measurement_overridden() {
+        return;
+    }
+    let (mut p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    p.settings.gpu_acceleration = true;
+    let settings = custom(0.0, 0.48);
+    let exr = OutputModule { exr_selection: Some(ExrSelection::default()), ..OutputModule::for_format(OutputFormat::ExrSequence) };
+    let png_module = OutputModule::for_format(OutputFormat::PngSequence);
+    let shared = Mutex::new(None);
+    let options = || JobOptions { renderer: Some(&shared), ..Default::default() };
+
+    // The accelerator's GPU frames are green, but Auto must reject them because it
+    // reports unavailable during measurement. CPU frames contain the red block.
+    let first = TimedAccel { available: false, ..TimedAccel::new(0, true) };
+    let (report, files) = run_on(&p, cid, &settings, &exr, "/r/first_[#####].exr", options(), (Some(&first), false));
+    assert_eq!(report.expect("selected EXR").frames, 12);
+    assert_eq!(*shared.lock().unwrap(), Some(effectcraft_render::Backend::Cpu));
+    {
+        let files = files.lock().unwrap();
+        assert_eq!(files.len(), 12);
+        for (_, bytes) in files.iter() {
+            let image = image::load_from_memory_with_format(bytes, image::ImageFormat::OpenExr).expect("EXR").to_rgba32f();
+            let [r, g, _, _] = image.get_pixel(10, 44).0;
+            assert!(r > g, "the selected EXR pixels must use the CPU compositor");
+        }
+    }
+
+    // This accelerator could win its own probe. The ordinary second module must use the
+    // choice already made while writing the EXR and never render a GPU frame.
+    let next = GreenAccel::default();
+    let (report, files) = run_on(&p, cid, &settings, &png_module, "/r/second_[#####].png", options(), (Some(&next), false));
+    let frames = report.expect("PNG module").frames;
+    assert_eq!(next.frames.load(Ordering::SeqCst), 0);
+    for i in 0..frames as usize {
+        assert_eq!(png(&files, i).get_pixel(10, 44).0, [255, 0, 0, 255]);
+    }
 }
 
 #[test]

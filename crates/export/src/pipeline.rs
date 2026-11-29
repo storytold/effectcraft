@@ -621,6 +621,21 @@ impl<'a> Cx<'a> {
         out
     }
 
+    /// Settle the shared compositor before a serial output renders its first frame.
+    /// Probe ordinary composition frames and drop the pixels immediately. Selected EXR
+    /// produces its requested passes separately, one frame at a time.
+    pub(crate) fn settle_serial_renderer(&self, comp: &Comp, first: u64, end: u64, mut pending: impl FnMut(u64) -> bool) {
+        let end = end.min(first.saturating_add((1 + PROBE_FRAMES + PROBE_CPU_FRAMES) as u64));
+        let frames: Vec<_> = std::iter::once(first).chain((first + 1..end).filter(|&i| pending(i))).collect();
+        self.timed(Stage::Render, || {
+            drop(self.probe(&frames, &|i, on| drop(self.frame_on(comp, i, on))));
+        });
+        // None of these frames was written. The real composite renders record their own times.
+        if let Some(ft) = &self.frame_times {
+            ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        }
+    }
+
     /// Choose the job's compositor by timing both on the first frames of `ks` (#3335), as the
     /// viewer's Auto does per comp: frame 0 warms each up (layer cache misses, uploads, kernel
     /// builds) untimed, then the GPU renders the next [`PROBE_FRAMES`] under its in-flight cap

@@ -298,6 +298,14 @@ impl RenderJob {
     }
 }
 
+/// One planned export, keeping its output module even when that module is split into segments.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenderOutput {
+    pub(crate) item: RenderQueueItem,
+    pub(crate) path: String,
+    pub(crate) module: usize,
+}
+
 /// Everything the worker needs, detached from the session.
 struct Work {
     project: Arc<Project>,
@@ -306,9 +314,8 @@ struct Work {
     accel: Option<Arc<dyn effectcraft_render::Accelerator>>,
     exporter: Arc<dyn Exporter>,
     storage: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
-    /// Per queue item: one (item with that output module, resolved path) per output module
-    /// (and per segment, see [`Session::segments`]).
-    items: Vec<Vec<(RenderQueueItem, String)>>,
+    /// Per queue item: one export per output module or per segment.
+    items: Vec<Vec<RenderOutput>>,
     /// Settings ▸ General ▸ Switches Affect Nested Comps.
     nested_switches: bool,
     /// Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once.
@@ -397,7 +404,7 @@ fn unix_now() -> u64 {
 pub(crate) async fn run_items(
     s: &Session,
     exporter: Arc<dyn Exporter>,
-    items: Vec<Vec<(RenderQueueItem, String)>>,
+    items: Vec<Vec<RenderOutput>>,
     shared: &JobShared,
     notify: &mut dyn FnMut(&JobShared),
 ) {
@@ -425,7 +432,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
-        let Some((item, _)) = modules.first() else { continue };
+        let Some(RenderOutput { item, .. }) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
             lock(&shared.updates).push(ItemUpdate::Finished {
                 id: item.id,
@@ -452,7 +459,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
-        for (mi, (mitem, path)) in modules.iter().enumerate() {
+        let mut reused_exr_frames = false;
+        for (index_in_item, RenderOutput { item: mitem, path, module }) in modules.iter().enumerate() {
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
             let job = ExportJob {
@@ -463,7 +471,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 item: mitem,
                 path,
                 storage: w.storage.as_deref(),
-                label: format!("#{index} {name} (output module {})", mi + 1),
+                label: format!("#{index} {name} (output module {})", module + 1),
                 nested_switches: w.nested_switches,
                 caches: Some(&caches),
                 renderer: Some(&renderer),
@@ -485,11 +493,16 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
-            // (the item's timing and output are those of the first output module's export; the
-            // others, and the later segments of a split output, are not part of it)
             match rr {
-                Ok(res) if mi == 0 => r = Ok(res),
-                Ok(_) => {}
+                Ok(res) => {
+                    if *module == 0 && mitem.output.format == OutputFormat::ExrSequence {
+                        reused_exr_frames |= res.reused_frames;
+                    }
+                    // The item's output path and timing still refer to its first export.
+                    if index_in_item == 0 {
+                        r = Ok(res);
+                    }
+                }
                 Err(e) => {
                     r = Err(e);
                     break;
@@ -503,7 +516,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                 status: RenderStatus::Done,
                 seconds,
                 output: Some(res.path),
-                reused_exr_frames: item.output.format == OutputFormat::ExrSequence && res.reused_frames,
+                reused_exr_frames,
                 timing: res.timing,
             },
             Err(e) if e == CANCELLED => {
@@ -631,12 +644,12 @@ impl Session {
         self.render_job.as_ref().map(|j| j.shared.snapshot())
     }
 
-    /// The (item, resolved output path) of each output of `it`: one per output module and, with
+    /// The planned exports for `it`: one per output module and, with
     /// Segment Sequences / Segment Movie Files, per segment. `formats`: the ones that can be
     /// written (`None`: all). Fails with the status the item gets instead.
-    pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<(RenderQueueItem, String)>, RenderStatus> {
+    pub(crate) fn outputs_of(&self, it: &RenderQueueItem, formats: Option<&[OutputFormat]>) -> Result<Vec<RenderOutput>, RenderStatus> {
         let mut modules = vec![];
-        for om in it.output_modules() {
+        for (module, om) in it.output_modules().enumerate() {
             let mut m = it.clone();
             m.output = om.clone();
             match self.resolve_output(&m) {
@@ -646,7 +659,7 @@ impl Session {
                     let bits =
                         if om.format == OutputFormat::ExrSequence { om.exr_bit_depth.bits() } else { output_bits(om.format, self.project.settings.bit_depth) };
                     let p = self.prefs.output_name(&p, bits);
-                    modules.extend(self.segments(&m, &p));
+                    modules.extend(self.segments(&m, &p).into_iter().map(|(item, path)| RenderOutput { item, path, module }));
                 }
                 Some(_) => return Err(RenderStatus::Failed(format!("{} export is not available", om.format.label()))),
                 None if self.project.comp(it.comp).is_none() => return Err(RenderStatus::Failed("composition missing".into())),
@@ -658,7 +671,7 @@ impl Session {
 
     /// What the next Render would write: for each queued item its [`Session::outputs_of`], and
     /// the status of each queued item that has none.
-    pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<(RenderQueueItem, String)>>, Vec<(u64, RenderStatus)>) {
+    pub(crate) fn queued_outputs(&self, formats: &[OutputFormat]) -> (Vec<Vec<RenderOutput>>, Vec<(u64, RenderStatus)>) {
         let (mut items, mut problems) = (Vec::new(), Vec::new());
         for it in self.project.render_queue.iter().filter(|i| i.is_queued()) {
             match self.outputs_of(it, Some(formats)) {
@@ -688,7 +701,7 @@ impl Session {
         if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
             return Err(refusal);
         }
-        items.retain(|modules| modules.first().is_none_or(|(it, _)| !refused.iter().any(|r| r.item == it.id)));
+        items.retain(|modules| modules.first().is_none_or(|o| !refused.iter().any(|r| r.item == o.item.id)));
         problems.extend(refused.iter().map(|r| (r.item, RenderStatus::Failed(r.reason.clone()))));
         if !problems.is_empty() {
             let p = Arc::make_mut(&mut self.project);
@@ -714,8 +727,8 @@ impl Session {
                 [first, ..] => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
             });
         }
-        let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
-        let without_composite = items.iter().filter_map(|m| m.first()).filter(|(i, _)| !includes_composite(&i.output)).map(|(i, _)| i.id).collect();
+        let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|o| o.item.id)).collect();
+        let without_composite = items.iter().filter_map(|m| m.first()).filter(|o| !includes_composite(&o.item.output)).map(|o| o.item.id).collect();
         if let Some(off) = offload {
             let id = crate::offload::next_id();
             let inbox = Arc::new(crate::offload::Inbox::default());
@@ -754,7 +767,7 @@ impl Session {
             let thread = std::thread::Builder::new()
                 .name("render-queue".into())
                 .spawn(move || {
-                    let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|(item, _)| item.id)).collect();
+                    let pending: Vec<u64> = work.items.iter().filter_map(|modules| modules.first().map(|o| o.item.id)).collect();
                     if let Err(error) = crate::guard::guarded("render worker", || {
                         effectcraft_render::passes::block_on(run_work(work, &sh, &mut |_| {}));
                         Ok(())
