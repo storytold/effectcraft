@@ -332,3 +332,53 @@ fn onion_skin_ghosts_show_on_the_gpu_preview_path() {
     h.step();
     assert_eq!(h.state().onion_ghosts_ready(), 0, "switching it off releases the ghosts");
 }
+
+#[test]
+fn onion_skin_ghosts_stay_off_a_previous_frame_during_an_uncached_seek() {
+    let _device = crate::gpu_test::lock();
+    if !any_adapter() {
+        eprintln!("no wgpu adapter: skipping");
+        return;
+    }
+    let mut s = Session::default();
+    let comp =
+        s.execute("comp.new", json!({"name": "Onion", "width": 2000, "height": 2000, "frameRate": 10, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    for _ in 0..24 {
+        let lid = s.execute("layer.newSolid", json!({"comp": comp, "color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layers": [lid], "effect": "Gaussian Blur"})).unwrap();
+        s.execute("prop.set", json!({"layer": lid, "path": "effects/#1/blurriness", "value": 60.0})).unwrap();
+    }
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_pixels_per_point(1.0).wgpu().build_eframe(move |_| EffectcraftApp::new(s));
+    settle(&mut h);
+    let white = |h: &mut Harness<'_, EffectcraftApp>| h.render().expect("render").pixels().filter(|p| p.0[..3] == [255, 255, 255]).count();
+    let base = white(&mut h);
+    assert!(base > 2000, "{base}");
+    h.state_mut().session.execute("view.onionSkin", json!({"value": true, "before": 1, "after": 1})).unwrap();
+    for _ in 0..3000 {
+        h.step();
+        if h.state().onion_ghosts_ready() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert_eq!(h.state().onion_ghosts_ready(), 2);
+    h.step();
+    assert!(white(&mut h) < base / 2, "the ghosts tint the picture");
+    h.state_mut().session.execute("time.set", json!({"time": 1.2})).unwrap();
+    h.step();
+    assert!(h.state().frames.inflight() > 0, "the new frame is still rendering");
+    let during = white(&mut h);
+    assert!(during * 10 >= base * 9, "ghosts of the new playhead are not drawn around the previous picture: {during} of {base} white pixels");
+    for _ in 0..3000 {
+        h.step();
+        if h.state().frames.inflight() == 0 && h.state().onion_ghosts_ready() == 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    for _ in 0..4 {
+        h.step();
+    }
+    assert!(white(&mut h) < base / 2, "the ghosts return with the new frame");
+}

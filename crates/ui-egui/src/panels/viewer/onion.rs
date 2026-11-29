@@ -82,8 +82,8 @@ pub(super) fn draw(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egui
     if o.under != under_pass {
         return;
     }
-    let Some(scale) = app.viewer_shown.as_ref().filter(|(_, k)| k.comp == cid.0).map(|(_, k)| k.scale as f64 / 1000.0) else { return };
     let frame = comp.frame_rate.frame_at(app.session.time());
+    let Some(scale) = app.viewer_shown.as_ref().filter(|(_, k)| k.comp == cid.0 && k.frame == frame).map(|(_, k)| k.scale as f64 / 1000.0) else { return };
     let mut ghosts = o.ghosts(frame, 0, last_frame(comp));
     ghosts.sort_by_key(|g| std::cmp::Reverse((g.frame - frame).unsigned_abs()));
     app.onion_tex.retain(|(f, b), _| ghosts.iter().any(|g| g.frame == *f && g.before == *b));
