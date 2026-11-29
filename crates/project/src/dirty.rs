@@ -264,17 +264,38 @@ fn expression_spans_at(
         return spans.clone();
     }
     let Some(c) = p.comp(comp) else { return Some(vec![]) };
+    let mut spans = Vec::new();
+    // A precomp whose nested comp draws differently draws differently wherever it shows. A layer
+    // can also sample those nested frames through an effect (Set Channels, Set Matte…) past the
+    // precomp layer's own span: it is reached below too.
+    let mut dirty_precomps = Vec::new();
+    for l in &c.layers {
+        let LayerSource::Comp { item } = l.source else { continue };
+        let Some(n) = p.comp(item) else { continue };
+        let inner = expression_spans_at(p, item, seen, depth + 1)?;
+        if inner.is_empty() {
+            continue;
+        }
+        if l.environment || l.environment_background {
+            return None;
+        }
+        dirty_precomps.push(l.id);
+        spans.extend(shown(l, c, n, Some(inner)));
+    }
     let mut reached: Vec<LayerId> = c.layers.iter().filter(|l| any_expression(&l.props)).map(|l| l.id).collect();
     loop {
-        let more: Vec<LayerId> =
-            c.layers.iter().filter(|l| !reached.contains(&l.id) && l.referenced_layers().iter().any(|r| reached.contains(r))).map(|l| l.id).collect();
+        let more: Vec<LayerId> = c
+            .layers
+            .iter()
+            .filter(|l| !reached.contains(&l.id) && l.referenced_layers().iter().any(|r| *r != l.id && (reached.contains(r) || dirty_precomps.contains(r))))
+            .map(|l| l.id)
+            .collect();
         if more.is_empty() {
             break;
         }
         reached.extend(more);
     }
     let (before, after) = c.shutter_margin();
-    let mut spans = Vec::new();
     for l in &c.layers {
         if !reached.contains(&l.id) {
             continue;
@@ -285,15 +306,6 @@ fn expression_spans_at(
         if l.in_point < l.out_point {
             spans.push((l.in_point - before, l.out_point + after));
         }
-    }
-    for l in &c.layers {
-        let LayerSource::Comp { item } = l.source else { continue };
-        let Some(n) = p.comp(item) else { continue };
-        let inner = expression_spans_at(p, item, seen, depth + 1)?;
-        if inner.is_empty() {
-            continue;
-        }
-        spans.extend(shown(l, c, n, Some(inner)));
     }
     seen.insert(comp, Some(spans.clone()));
     Some(spans)

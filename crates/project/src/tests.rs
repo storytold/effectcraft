@@ -879,3 +879,74 @@ fn a_trim_keeps_shifted_frames_and_marks_comp_time() {
     assert!(!dirty(10), "dirty spans {:?}", back.dirty);
     assert_eq!(plain_id, p.comp(cid).unwrap().layers[0].id);
 }
+
+/// #3316 review: an effect samples a precomp's nested comp past the precomp layer's own span
+/// (Set Channels reads it at every comp time it covers), so a trim that changes the nested comp's
+/// expressions must invalidate the sampler's whole span, not only where the precomp shows.
+#[test]
+fn a_trim_invalidates_a_layer_sampling_a_dirty_nested_comp() {
+    use crate::build::{self, Ids};
+    use crate::{Expression, GroupKind};
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    let main = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(main.clone().into()));
+    let inner = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    let inner_id = p.add_item("Inner", Label::None, None, ItemKind::Comp(inner.clone().into()));
+    let solid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 64, height: 36, pixel_aspect: 1.0 }));
+    let mut dot = build::layer(&mut p, &inner, "Dot", LayerSource::Solid { item: solid }, (64, 36), None);
+    dot.props.prop_mut("transform/opacity").unwrap().expr = Some(Expression { text: "comp(\"Main\").duration * 20".into(), enabled: true });
+    p.comp_mut(inner_id).unwrap().layers.push(dot);
+
+    let timing = |l: &mut crate::Layer, from: i64, to: i64| {
+        (l.start_time, l.in_point, l.out_point) = (fr.tick_of(from), fr.tick_of(from), fr.tick_of(to));
+    };
+    let mut pre = build::layer(&mut p, &main, "Pre", LayerSource::Comp { item: inner_id }, (64, 36), None);
+    timing(&mut pre, 30, 60);
+    let pre_id = pre.id;
+    let mut sampler = build::layer(&mut p, &main, "Sampler", LayerSource::Solid { item: solid }, (64, 36), None);
+    timing(&mut sampler, 30, 75);
+    let sampler_id = sampler.id;
+    let mut ids = Ids(&mut p.next_id);
+    let mut fx = ids.group("setchannels", "Set Channels");
+    fx.kind = GroupKind::Effect { effect: "ec.channel.setchannels".into() };
+    fx.children.push(ids.prop("sourceLayer4", "Source Layer 4", Value::Layer(Some(pre_id.0))).into());
+    sampler.props.group_mut("effects").unwrap().children.push(fx.into());
+    let mut plain = build::layer(&mut p, &main, "Plain", LayerSource::Solid { item: solid }, (64, 36), None);
+    timing(&mut plain, 75, 90);
+    p.comp_mut(cid).unwrap().layers.extend([pre, sampler, plain]);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let trimmed = |p: &Project| {
+        let mut q = p.clone();
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+        q
+    };
+    let q = trimmed(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the trim");
+    assert_eq!(carry.shift, 30);
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(0) && dirty(30) && dirty(44), "the sampler reads the dirty precomp past its end: {:?}", carry.dirty);
+    assert!(!dirty(50) && !dirty(59), "the plain layer draws the same: {:?}", carry.dirty);
+
+    let back = p.trim_carry(&q, cid, &p.heard_layers()).expect("the undo");
+    assert_eq!(back.shift, -30);
+    let dirty = |f: i64| back.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(30) && dirty(35) && dirty(74), "the undo: {:?}", back.dirty);
+    assert!(!dirty(80) && !dirty(89), "the undo: {:?}", back.dirty);
+
+    // An environment layer lights every 3D frame: no frame of the comp can be kept.
+    let mut env = p.clone();
+    env.comp_mut(cid).unwrap().layer_mut(sampler_id).unwrap().environment = true;
+    let q = trimmed(&env);
+    assert!(q.trim_carry(&env, cid, &env.heard_layers()).is_none());
+}
