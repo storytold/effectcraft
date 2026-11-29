@@ -619,17 +619,24 @@ pub fn shape_simple_op(ids: &mut Ids, kind: &str) -> Option<PropGroup> {
                 .with(ids.prop("seed", "Random Seed", Value::Scalar(0.0)))
                 .with(tr)
         }
-        "merge" => indexed(ids.group("merge", "Merge Paths 1")).with(ids.prop("mode", "Mode", Value::Enum(0)).with_ui(popup(&[
-            "Merge",
-            "Add",
-            "Subtract",
-            "Intersect",
-            "Exclude Intersections",
-        ]))),
+        "merge" => indexed(ids.group("merge", "Merge Paths 1"))
+            .with(ids.prop("mode", "Mode", Value::Enum(0)).with_ui(popup(&["Merge", "Add", "Subtract", "Intersect", "Exclude Intersections"])))
+            .with(merge_keep_group_paint(ids, false)),
         _ => return None,
     };
     Some(g)
 }
+
+/// Merge Paths' hidden Keep Group Paint: whether the fills and strokes inside the groups above it
+/// keep rendering. Off, as in After Effects, the merge takes them in with their paths and only the
+/// paint below it renders (#2175). A Merge Paths saved before #2175 has no such property and gets it
+/// on, so its artwork renders as it did when it was saved ([`upgrade_shape_contents`]).
+fn merge_keep_group_paint(ids: &mut Ids, on: bool) -> Property {
+    ids.prop(MERGE_KEEP_GROUP_PAINT, "Keep Group Paint", Value::Bool(on)).with_ui(ParamUi::Hidden)
+}
+
+/// Match id of Merge Paths' hidden Keep Group Paint ([`merge_keep_group_paint`]).
+pub const MERGE_KEEP_GROUP_PAINT: &str = "keepGroupPaint";
 
 /// Wiggle Paths' Spatial Phase.
 fn wiggle_spatial_phase(ids: &mut Ids) -> Property {
@@ -637,9 +644,10 @@ fn wiggle_spatial_phase(ids: &mut Ids) -> Property {
 }
 
 /// Adds the properties that shape path operations have gained since a project was saved (Wiggle
-/// Paths' Spatial Phase), at their defaults, to the operations in `contents` and its nested
-/// groups. Returns whether anything was added. It walks the nested groups with a work list and
-/// does not recurse.
+/// Paths' Spatial Phase at its default; Merge Paths' Keep Group Paint on, which keeps the
+/// rendering it was saved with, #2175), to the operations in `contents` and its nested groups.
+/// Returns whether anything was added. It walks the nested groups with a work list and does not
+/// recurse.
 pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
     let mut changed = false;
     let mut todo = vec![contents];
@@ -649,6 +657,10 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
             if g.match_id == "wiggle" && !g.children.iter().any(|c| c.match_id() == "spatialPhase") {
                 let at = g.children.iter().position(|c| c.match_id() == "phase").map_or(g.children.len(), |i| i + 1);
                 g.children.insert(at, wiggle_spatial_phase(ids).into());
+                changed = true;
+            }
+            if g.match_id == "merge" && !g.children.iter().any(|c| c.match_id() == MERGE_KEEP_GROUP_PAINT) {
+                g.children.push(merge_keep_group_paint(ids, true).into());
                 changed = true;
             }
             todo.push(g);

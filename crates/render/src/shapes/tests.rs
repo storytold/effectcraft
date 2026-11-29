@@ -128,6 +128,51 @@ fn merge_paths_with_no_paint_below_renders_nothing() {
     }
 }
 
+/// #1174, for projects saved before #2175: a Merge Paths below a group that holds the shape and its
+/// paint kept the group's paint rendering. Saved that way (Mode alone, no Keep Group Paint), and
+/// opened (Keep Group Paint added on), the group rectangle still renders, also with a paint above
+/// the merge in its own group, which it drops as it did.
+#[test]
+fn merge_paths_saved_before_2175_keeps_the_group_paint() {
+    for (mode, opened) in [(0u32, false), (1, false), (0, true), (1, true)] {
+        let (p, cid) = shape_comp(|ids| {
+            let rect = build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0);
+            let fill = build::shape_fill(ids, RED);
+            let mut contents = ids.group("contents", "Contents");
+            contents.children.push(build::shape_group(ids, "Group 1", vec![rect, fill]).into());
+            contents.children.push(build::shape_rect(ids, [20.0, 20.0], [60.0, 0.0], 0.0).into());
+            contents.children.push(build::shape_fill(ids, GREEN).into());
+            let mut merge = op(ids, "merge", &[("mode", Value::Enum(mode))]);
+            merge.children.retain(|c| c.match_id() != build::MERGE_KEEP_GROUP_PAINT);
+            contents.children.push(merge.into());
+            if opened {
+                assert!(build::upgrade_shape_contents(ids, &mut contents));
+                let merge = contents.groups().find(|g| g.match_id == "merge").unwrap();
+                assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(true));
+                assert!(!build::upgrade_shape_contents(ids, &mut contents), "once");
+            }
+            contents.groups().cloned().collect()
+        });
+        let img = frame(&p, cid);
+        let c = img.get(100, 50);
+        assert!(c[0] > 0.99 && c[1] < 0.01 && c[3] > 0.99, "mode {mode}, opened {opened}: group rectangle must still render, got {c:?}");
+        assert!((coverage(&img) - 40.0 * 40.0).abs() < 20.0, "mode {mode}, opened {opened}: {}", coverage(&img));
+        assert!(alpha(&img, 160, 50) < 0.01, "mode {mode}, opened {opened}: the Fill above the merge in its own group is dropped");
+    }
+}
+
+/// A Merge Paths made now has Keep Group Paint off and isn't upgraded: the saved-project
+/// compatibility above leaves new merges alone (#2175).
+#[test]
+fn new_merge_paths_has_keep_group_paint_off() {
+    let mut next = 1;
+    let mut ids = Ids(&mut next);
+    let merge = build::shape_simple_op(&mut ids, "merge").unwrap();
+    assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(false));
+    let mut contents = ids.group("contents", "Contents").with(merge);
+    assert!(!build::upgrade_shape_contents(&mut ids, &mut contents));
+}
+
 #[test]
 fn merge_subtract_and_intersect() {
     let sub = |mode: u32| {

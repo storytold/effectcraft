@@ -1852,6 +1852,78 @@ fn add_merge_paths_goes_below_the_paths_and_paints_the_result() {
     assert_eq!(contents.groups().find(|g| g.match_id == "merge").unwrap().get("mode").unwrap().value, KV::Enum(0), "Mode Merge");
 }
 
+/// Opaque pixels of the active comp's first frame.
+fn opaque_pixels(s: &Session) -> u32 {
+    let img = s.render(s.active_comp_id().unwrap(), Tick::ZERO, Default::default());
+    let mut n = 0u32;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            n += u32::from(img.get(x as i64, y as i64)[3] > 0.5);
+        }
+    }
+    n
+}
+
+/// Removes every property `id` from a project file's property trees; returns how many it removed.
+fn strip_prop(v: &mut Value, id: &str) -> usize {
+    let mut removed = 0;
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Array(a) => {
+                let before = a.len();
+                a.retain(|c| c.get("match").and_then(Value::as_str) != Some(id));
+                removed += before - a.len();
+                todo.extend(a.iter_mut());
+            }
+            Value::Object(o) => todo.extend(o.values_mut()),
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// A project saved before #2175 with two groups and then Merge Paths in a shape layer's
+/// Contents, each group a rectangle with its own Fill and no paint below the merge: Merge Paths had
+/// Mode alone then, and the renderer kept the groups' paint. Reopened, and saved and reopened
+/// again, it renders that artwork still; a Merge Paths made now renders the AE way, nothing without
+/// a paint below it (#2175).
+#[test]
+fn saved_merge_paths_below_painted_groups_keeps_its_artwork() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for x in [-30, 30] {
+        let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+        let uid = group["uid"].as_u64().unwrap();
+        let rect = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect", "group": uid})).unwrap()["path"].as_str().unwrap().to_string();
+        s.execute("prop.set", json!({"layer": l, "path": format!("{rect}/position"), "value": [x, 0]})).unwrap();
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": "fill", "group": uid})).unwrap();
+    }
+    let painted = opaque_pixels(&s);
+    assert!(painted > 0, "the groups render");
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge"})).unwrap();
+    assert_eq!(contents_names(&s, l), ["Group 1", "Group 1", "Merge Paths 1"]);
+    assert_eq!(opaque_pixels(&s), 0, "a new Merge Paths takes the groups' paint in with their paths");
+
+    // The file as the version before #2175 wrote it.
+    let mut old: Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    assert_eq!(strip_prop(&mut old, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT), 1);
+    let dir = std::env::temp_dir().join(format!("ec-saved-merge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.ecproj").to_string_lossy().to_string();
+    std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(opaque_pixels(&s2), painted, "the saved artwork still renders");
+    let again = dir.join("again.ecproj").to_string_lossy().to_string();
+    s2.execute("file.save", json!({"path": again})).unwrap();
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": again})).unwrap();
+    assert_eq!(opaque_pixels(&s3), painted, "and still does once saved again");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The gradient Add ▸ Merge Paths brings runs across what the merge takes in, in the space of the
 /// group it goes into, painted or not (#2175).
 #[test]

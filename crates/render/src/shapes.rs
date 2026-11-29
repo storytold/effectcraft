@@ -59,6 +59,10 @@ struct Draw {
     blend: BlendMode,
     /// Front / Bevel / Side / Back colours of the paint's extrusion (Advanced 3D).
     surfaces: SurfaceColors,
+    /// Paint item of the contents group this draw was collected in (as opposed to one bubbled up
+    /// from a nested group). A Merge Paths saved before #2175 (Keep Group Paint on) drops only
+    /// these paints above it, as the renderer did then (#1174).
+    local: bool,
 }
 
 /// Straight RGB colours of an extrusion's surfaces, by [`effectcraft_model::extrude::Surface`]
@@ -315,6 +319,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     opacity: opacity(g),
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
+                    local: true,
                 });
             }
             "stroke" => {
@@ -328,6 +333,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     opacity: opacity(g),
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
+                    local: true,
                 });
             }
             "gfill" | "gstroke" => {
@@ -351,6 +357,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     opacity: opacity(g),
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
+                    local: true,
                 });
             }
             "trim" => {
@@ -412,8 +419,15 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 live = vec![arena.len() - 1];
                 // As in After Effects, the merged path replaces its inputs and only the paint items
                 // below it paint it: every draw so far paints inputs of this merge, in its own group
-                // or in the groups above it, so none of them renders (#2175).
-                draws.clear();
+                // or in the groups above it, so none of them renders (#2175). A Merge Paths saved
+                // before that (Keep Group Paint on, or no such property) keeps the paint inside the
+                // groups above it, so saved artwork renders as it did (#1174).
+                let keep_groups = ctx.group_value(layer, g, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT).is_none_or(|v| v.as_bool());
+                if keep_groups {
+                    draws.retain(|d| !d.local);
+                } else {
+                    draws.clear();
+                }
             }
             "group" => {
                 let Some(inner) = g.sub("contents") else { continue };
@@ -425,6 +439,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                 for mut d in cd {
                     d.xf = m * d.xf;
                     d.opacity *= op;
+                    d.local = false;
                     draws.push(d);
                 }
                 live.extend(cl);
