@@ -683,7 +683,7 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     }
     let s = s.clamp(0.0, max.max(0.0));
     crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
-    let name = crate::i18n::tr(if vertical { "Vertical scroll bar" } else { "Horizontal scroll bar" }).to_string();
+    let name = if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string();
     crate::a11y::name(&resp, &name);
     crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
     let thumb = if vertical {
