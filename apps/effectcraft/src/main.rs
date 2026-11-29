@@ -111,43 +111,34 @@ fn report_launch_profile_error(error: &str) {
     }
 }
 
-/// Whether this launch only asks for the version: the plain `--version`/`-V` query, or the
-/// Launcher's profile preamble followed by it. The shared smoke test and the macOS verifier ask
-/// the second form, and it answers without validating or touching the profile root.
-fn version_query(argv: &[std::ffi::OsString]) -> bool {
-    build_flavor::version_query(argv) || launch_profile::version_query(argv)
-}
-
 /// Select the immutable launch profile, its data roots and its window identity before any startup
 /// service or side effect. `None` means the version query answered and the process is done.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
-    // The trusted Launcher protocol is decided before logging, the crash helper, fonts or prefs.
+    // The launch profile is decided before logging, the crash helper, fonts or prefs.
     let argv: Vec<_> = std::env::args_os().skip(1).collect();
-    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && version_query(&argv) {
+    // A bare version query is independent of profile-directory environment.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
         use std::io::Write as _;
         let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
         return None;
     }
-    let early = launch_profile::parse(argv)
-        .and_then(|launch| {
-            build_flavor::require_profile(build_flavor::COMPILED, &launch.profile)?;
-            initialize_nightly_process_identity().map_err(|error| error.to_string())?;
-            Ok(launch)
-        })
-        .and_then(|launch| {
-            launch_profile::prepare(launch, |root| launch_profile::validate_root(root, |key| std::env::var_os(key), std::env::current_exe().ok().as_deref()))
-        })
-        .unwrap_or_else(|error| {
-            report_launch_profile_error(&error);
-            std::process::exit(2)
-        });
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+        return None;
+    }
     let identity =
         if early.profile.is_nightly() { effectcraft_ui_egui::channel::LaunchIdentity::NightlyV1 } else { effectcraft_ui_egui::channel::LaunchIdentity::Stable };
-    let installed = launch_profile::install(early.profile)
+    let installed = initialize_nightly_process_identity()
+        .map_err(|error| error.to_string())
         .and_then(|()| effectcraft_ui_egui::channel::select_identity(identity))
         // One place redirects every data root: the settings folder (host) and, through it, logs,
         // Plug-ins, window state, recovery and the crash reports.
-        .and_then(|()| match launch_profile::current().root() {
+        .and_then(|()| match early.profile.root() {
             None => Ok(()),
             Some(root) => {
                 let root = root.to_path_buf();
@@ -166,7 +157,7 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
         std::process::exit(2);
     }
     effectcraft_ui_egui::channel::set_build_identity(env!("EFFECTCRAFT_BUILT_VERSION"), build_commit());
-    Some(early.args)
+    Some(early.passthrough_args)
 }
 
 /// Whether a stable-only startup service may run: the updater, the control channel and the
@@ -322,8 +313,7 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
 /// reports startup failure through `startup_failed`. Returns the event loop's result.
 fn main() -> eframe::Result {
     // This program's own crash-reporter helper re-runs it with no profile tokens, so its mode is
-    // answered before the launch-profile bootstrap, which would refuse it as a bare Nightly start
-    // (a dialog, a 3 s readiness timeout and no crash reporting on every launch).
+    // answered before the launch-profile bootstrap so it never initializes a Nightly profile root.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     if crash_report::maybe_run(&raw, |description| {
         file_dialogs::message("EffectCraft diagnostic report", description.to_owned());
@@ -437,7 +427,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     // A Nightly session records its own health in its private profile: a live lease plus an
     // unclean-exit record that the next owner reports. Stable has no such record.
     let (nightly_session, session_health_warning) =
-        match nightly_session::Session::begin_with_health(launch_profile::current().root(), env!("EFFECTCRAFT_BUILT_VERSION"), build_commit()) {
+        match nightly_session::Session::begin_with_health(launch_profile::current_root(), env!("EFFECTCRAFT_BUILT_VERSION"), build_commit()) {
             Ok(state) => state,
             Err(error) => {
                 log::warn!("Nightly session health is unavailable: {error}");
@@ -852,24 +842,30 @@ mod tests {
         fn argv(values: &[&str]) -> Vec<std::ffi::OsString> {
             values.iter().map(std::ffi::OsString::from).collect()
         }
+        fn is_nightly_version_query(query: Vec<std::ffi::OsString>) -> bool {
+            crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, query).is_ok_and(|launch| launch.is_version_query())
+        }
         let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
-        assert!(super::version_query(&argv(&["--version"])));
-        assert!(super::version_query(&argv(&["-V"])));
-        for form in [&["--launch-profile", "nightly-v1", "--profile-root", root][..], &["--profile-root", root, "--launch-profile", "nightly-v1"][..]] {
+        assert!(is_nightly_version_query(argv(&["--version"])));
+        assert!(is_nightly_version_query(argv(&["-V"])));
+        for form in [
+            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
+            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
+            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
+        ] {
             for flag in ["--version", "-V"] {
                 let mut query = argv(form);
                 query.push(flag.into());
-                assert!(super::version_query(&query), "{query:?}");
+                assert!(is_nightly_version_query(query.clone()), "{query:?}");
             }
         }
         for query in [
-            argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
             argv(&["--demo"]),
             argv(&[]),
         ] {
-            assert!(!super::version_query(&query), "{query:?}");
+            assert!(!is_nightly_version_query(query.clone()), "{query:?}");
         }
     }
 

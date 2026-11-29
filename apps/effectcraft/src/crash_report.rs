@@ -131,7 +131,7 @@ pub fn helper_args(id: &str, log: Option<&Path>, reports: &Path, interactive: bo
 }
 
 /// Whether these arguments ask for the internal helper rather than a session. `main` must answer
-/// this before the launch-profile bootstrap, which refuses a Nightly start with no profile.
+/// this before the launch-profile bootstrap so the helper never prepares a Nightly profile root.
 pub fn is_helper(args: &[OsString]) -> bool {
     args.first().map(OsString::as_os_str) == Some(OsStr::new(FLAG))
 }
@@ -460,20 +460,18 @@ mod tests {
         assert!(path.is_file(), "report did not arrive: {}", path.display());
     }
 
-    /// The helper re-runs this program with no profile tokens, so the Nightly flavor refuses that
-    /// argv as a bare start: `main` must answer the helper before the launch-profile bootstrap.
+    /// The helper re-runs this program with no profile tokens, so `main` must answer the helper
+    /// before the launch-profile bootstrap initializes a Nightly profile root.
     #[test]
     fn the_helper_command_line_is_recognized_before_the_launch_profile_bootstrap() {
         let dir = folder();
         let args = helper_args("7-9", None, dir.as_path(), true);
         assert!(is_helper(&args));
         assert!(args.iter().all(|arg| arg != "--launch-profile" && arg != "--profile-root"));
-        let parsed = crate::launch_profile::parse(args.to_vec()).unwrap();
-        assert_eq!(parsed.profile, crate::launch_profile::Profile::Stable, "no profile tokens in the helper's argv");
-        assert!(
-            crate::build_flavor::require_profile(crate::build_flavor::BuildFlavor::NightlyV1, &parsed.profile).is_err(),
-            "a Nightly build refuses the helper's argv as a session"
-        );
+        let stable = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::Stable, args.to_vec()).unwrap();
+        assert_eq!(stable.profile, craft_nightly::Profile::Stable, "no profile tokens in the helper's argv");
+        let nightly = crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, args.to_vec()).unwrap();
+        assert!(nightly.profile.is_nightly(), "otherwise Nightly bootstrap would self-isolate the helper");
         // A session's own command line is never the helper's, before or after `--`.
         for session in [vec![], vec![OsString::from("--")], vec![OsString::from("--"), OsString::from(FLAG)]] {
             assert!(!is_helper(&session), "{session:?}");
