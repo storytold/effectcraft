@@ -657,10 +657,24 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// (the view is about as long as its track), at least 16 points but never longer than the track
 /// (a panel only a few points tall still draws, #231). Returns the new scroll.
 ///
-/// For assistive technology it is a scroll bar named by its orientation ("Vertical scroll bar" /
-/// "Horizontal scroll bar") whose value is the share scrolled, as a percentage (see
-/// [`scroll_percent`]).
+/// With keyboard focus (it is a Tab stop) the arrows along its axis step it, Page Up / Page Down
+/// move a page and Home / End go to either end (see [`key_scroll`]).
+///
+/// For assistive technology it is a scroll bar whose value is the share scrolled, as a percentage
+/// (see [`scroll_percent`]), named by its orientation ("Vertical scroll bar" / "Horizontal scroll
+/// bar"). Where a screen holds several bars of one orientation, use [`scroll_bar_named`].
 pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+    bar(ui, auto, (key, None), track, scroll, max, t)
+}
+
+/// [`scroll_bar`] with an accessible `name` the caller supplies, already translated, for a bar
+/// that its orientation alone does not tell from another. `label` is `(key, name)`: the key the
+/// bar is registered for automation under, and its name.
+pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: (&str, &str), track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+    bar(ui, auto, (label.0, Some(label.1)), track, scroll, max, t)
+}
+
+fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
     if !track.is_positive() {
         // (A panel too short for its bar.)
         return scroll.clamp(0.0, max.max(0.0));
@@ -671,9 +685,9 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     let thumb_len = (len * len / (len + max.max(0.0)).max(1.0)).max(16.0).min(len).max(0.0);
     let travel = (len - thumb_len).max(1.0);
     let thumb_at = |s: f32| track.min[a] + (len - thumb_len) * if max > 0.0 { (s / max).clamp(0.0, 1.0) } else { 0.0 };
-    // Dragged with the mouse only: a Tab stop that no key could move would be a trap. The panels
-    // scroll with their own keys (the arrows, Page Up / Page Down) and the wheel.
-    let resp = ui.interact(track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) }), egui::Id::unique(key), Sense::DRAG);
+    // A Tab stop, so the keys below can move it (a stop that no key could move would be a trap);
+    // the mouse drags it or presses the track.
+    let resp = ui.interact(track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) }), egui::Id::unique(key), Sense::click_and_drag());
     let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed());
     let mut s = scroll;
     if let Some(p) = resp.interact_pointer_pos().filter(|p| pressed && !(thumb_at(scroll)..=thumb_at(scroll) + thumb_len).contains(&p[a])) {
@@ -681,9 +695,22 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     } else if resp.dragged() {
         s += resp.drag_delta()[a] * max / travel;
     }
+    if resp.has_focus() {
+        // Only the keys that move this bar are consumed, so the rest still reach the panel.
+        for key in SCROLL_KEYS {
+            if let Some(next) = key_scroll(key, vertical, s, max, len)
+                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
+            {
+                s = next;
+            }
+        }
+    }
     let s = s.clamp(0.0, max.max(0.0));
     crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
-    let name = if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string();
+    let name = name.map_or_else(
+        || if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string(),
+        str::to_string,
+    );
     crate::a11y::name(&resp, &name);
     crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
     let thumb = if vertical {
@@ -693,11 +720,44 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
     };
     ui.painter().rect_filled(track, 2.0, t.field_bg);
     ui.painter().rect_filled(thumb, 2.0, if resp.hovered() || resp.dragged() { t.text_dim } else { t.text_faint });
+    focus_outline(ui, &resp, t);
     auto.add(key, track, &format!("{s}/{max}"));
     if s != scroll {
         ui.ctx().request_repaint();
     }
     s
+}
+
+/// The keys a focused [`scroll_bar`] answers to.
+const SCROLL_KEYS: [egui::Key; 8] = [
+    egui::Key::ArrowUp,
+    egui::Key::ArrowDown,
+    egui::Key::ArrowLeft,
+    egui::Key::ArrowRight,
+    egui::Key::PageUp,
+    egui::Key::PageDown,
+    egui::Key::Home,
+    egui::Key::End,
+];
+
+/// How far one arrow key press moves a [`scroll_bar`], in points.
+const SCROLL_KEY_STEP: f32 = 40.0;
+
+/// Where `key` takes a [`scroll_bar`] from `scroll` of `max`, whose track is `page` points long:
+/// the arrows along its own axis step, Page Up / Page Down move a page, Home / End go to either end.
+/// `None` for a key that does not move it, such as a Left arrow on a vertical bar.
+fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) -> Option<f32> {
+    use egui::Key::*;
+    let to = match (key, vertical) {
+        (ArrowDown, true) | (ArrowRight, false) => scroll + SCROLL_KEY_STEP,
+        (ArrowUp, true) | (ArrowLeft, false) => scroll - SCROLL_KEY_STEP,
+        (PageDown, _) => scroll + page,
+        (PageUp, _) => scroll - page,
+        (Home, _) => 0.0,
+        (End, _) => max,
+        _ => return None,
+    };
+    Some(to.clamp(0.0, max.max(0.0)))
 }
 
 /// How far a [`scroll_bar`] is scrolled, as a whole percentage of `max` (0 when there is nothing
@@ -1478,5 +1538,24 @@ mod tests {
         assert_eq!(scroll_percent(-5.0, 900.0), 0);
         assert_eq!(scroll_percent(10.0, 0.0), 0);
         assert_eq!(scroll_percent(f32::NAN, 100.0), 0);
+    }
+
+    /// A focused scroll bar steps with the arrows on its own axis, pages, and jumps to either end,
+    /// never leaving its range; keys that are not its own do nothing.
+    #[test]
+    fn scroll_bar_keys_move_it_within_its_range() {
+        use egui::Key::*;
+        assert_eq!(key_scroll(ArrowDown, true, 100.0, 900.0, 300.0), Some(140.0));
+        assert_eq!(key_scroll(ArrowUp, true, 100.0, 900.0, 300.0), Some(60.0));
+        assert_eq!(key_scroll(ArrowRight, false, 100.0, 900.0, 300.0), Some(140.0));
+        assert_eq!(key_scroll(ArrowLeft, false, 10.0, 900.0, 300.0), Some(0.0), "clamped at the start");
+        assert_eq!(key_scroll(PageDown, true, 800.0, 900.0, 300.0), Some(900.0), "clamped at the end");
+        assert_eq!(key_scroll(PageUp, false, 450.0, 900.0, 300.0), Some(150.0));
+        assert_eq!(key_scroll(Home, true, 450.0, 900.0, 300.0), Some(0.0));
+        assert_eq!(key_scroll(End, false, 450.0, 900.0, 300.0), Some(900.0));
+        assert_eq!(key_scroll(ArrowLeft, true, 100.0, 900.0, 300.0), None, "the other axis' arrows are not its own");
+        assert_eq!(key_scroll(ArrowUp, false, 100.0, 900.0, 300.0), None);
+        assert_eq!(key_scroll(A, true, 100.0, 900.0, 300.0), None);
+        assert_eq!(key_scroll(End, true, 0.0, 0.0, 300.0), Some(0.0), "nothing to scroll");
     }
 }
