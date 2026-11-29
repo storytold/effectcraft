@@ -656,6 +656,10 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// press the track beside it to centre the thumb there. The thumb's length is the share in view
 /// (the view is about as long as its track), at least 16 points but never longer than the track
 /// (a panel only a few points tall still draws, #231). Returns the new scroll.
+///
+/// For assistive technology it is a scroll bar named by its orientation ("Vertical scroll bar" /
+/// "Horizontal scroll bar") whose value is the share scrolled, as a percentage (see
+/// [`scroll_percent`]).
 pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
     if !track.is_positive() {
         // (A panel too short for its bar.)
@@ -678,6 +682,10 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
         s += resp.drag_delta()[a] * max / travel;
     }
     let s = s.clamp(0.0, max.max(0.0));
+    crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
+    let name = crate::i18n::tr(if vertical { "Vertical scroll bar" } else { "Horizontal scroll bar" }).to_string();
+    crate::a11y::name(&resp, &name);
+    crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
     let thumb = if vertical {
         Rect::from_min_size(pos2(track.min.x, thumb_at(s)), vec2(track.width(), thumb_len))
     } else {
@@ -690,6 +698,12 @@ pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scro
         ui.ctx().request_repaint();
     }
     s
+}
+
+/// How far a [`scroll_bar`] is scrolled, as a whole percentage of `max` (0 when there is nothing
+/// to scroll), for its accessible value.
+fn scroll_percent(scroll: f32, max: f32) -> u32 {
+    if max > 0.0 && scroll.is_finite() { (scroll / max * 100.0).round().clamp(0.0, 100.0) as u32 } else { 0 }
 }
 
 /// The width a scrolled panel keeps clear on its right for the [`scroll_bar`] (its track, and a
@@ -1452,5 +1466,17 @@ mod tests {
             let r = got.expect("the field was drawn");
             assert!((r.center().y - field.center().y).abs() < 0.5 && r.height() >= h - 2.5, "{h}: {r:?} in {field:?}");
         }
+    }
+
+    /// The scroll bars' accessible value is a clamped whole percentage, 0 with nothing to scroll.
+    #[test]
+    fn scroll_percent_is_a_clamped_share() {
+        assert_eq!(scroll_percent(0.0, 900.0), 0);
+        assert_eq!(scroll_percent(450.0, 900.0), 50);
+        assert_eq!(scroll_percent(900.0, 900.0), 100);
+        assert_eq!(scroll_percent(5000.0, 900.0), 100);
+        assert_eq!(scroll_percent(-5.0, 900.0), 0);
+        assert_eq!(scroll_percent(10.0, 0.0), 0);
+        assert_eq!(scroll_percent(f32::NAN, 100.0), 0);
     }
 }
