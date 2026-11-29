@@ -1,28 +1,15 @@
-use crate::{EffectcraftApp, FullScreen, FullScreenView, FullScreenWindow, panels};
+use crate::{EffectcraftApp, FullScreen, FullScreenView, panels};
+// craft-window's `full_screen` and `NativeWindow::set_animations` once the craft-libs rev has them.
+use super::full_screen_window::{FullScreenSync, set_animations};
 use serde_json::json;
 
-/// Windows: whether the OS plays its minimize and maximize animations on the window. Failing leaves
-/// them on, which only looks worse.
-#[cfg(windows)]
-fn set_window_transitions(frame: &eframe::Frame, on: bool) {
-    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-    let Ok(handle) = frame.window_handle() else { return };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else { return };
-    let target = handle.hwnd.get();
-    // Stopping at the window makes the enumeration report a failure.
-    let _ = winsafe::EnumThreadWindows(winsafe::GetCurrentThreadId(), |hwnd| {
-        if hwnd.ptr() as isize != target {
-            return true;
-        }
-        if let Err(e) = hwnd.DwmSetWindowAttribute(winsafe::DwmAttr::TransitionsForceDisabled(!on)) {
-            log::warn!("could not set the window animations: {e}");
-        }
-        false
-    });
+/// Turns the window's OS animations off or back on (Windows; elsewhere there is nothing to turn).
+/// Failing leaves them as they were, which only looks worse.
+fn set_window_animations(frame: &eframe::Frame, on: bool) {
+    if cfg!(windows) && !set_animations(frame, on) {
+        log::warn!("could not turn the window animations {}", if on { "on" } else { "off" });
+    }
 }
-
-#[cfg(not(windows))]
-fn set_window_transitions(_frame: &eframe::Frame, _on: bool) {}
 
 /// The toast View ▸ Enter Full Screen shows: the menus are hidden, so this is the way out.
 const EXIT_HINT: &str = "Press Esc to exit Full Screen";
@@ -113,93 +100,25 @@ impl EffectcraftApp {
     /// The pass draws Full Screen. The mode starts wherever a command runs, also during a pass,
     /// and the window follows after the pass is painted: until then the workspace stays as it is.
     pub(crate) fn full_screen_shown(&self) -> bool {
-        self.full_screen.is_some() && self.full_screen_window.is_some_and(|w| !w.waiting)
+        self.full_screen.is_some() && self.full_screen_window.is_shown()
     }
 
-    /// The window's OS animations stay off around Full Screen: Windows otherwise animates leaving
-    /// it, from the bottom of the screen up to maximized. On again two passes after the window
-    /// changed, so one was composited without them.
+    /// The window's OS animations stay off around Full Screen (`FullScreenWindow::animations`).
     pub(super) fn full_screen_transitions(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
-        let pass = ctx.cumulative_pass_nr();
-        match self.transitions_off_until {
-            None if self.full_screen_window.is_some() => {
-                set_window_transitions(frame, false);
-                self.transitions_off_until = Some(u64::MAX);
-            }
-            None => {}
-            Some(_) if self.full_screen_window.is_some() => self.transitions_off_until = Some(u64::MAX),
-            Some(u64::MAX) => {
-                self.transitions_off_until = Some(pass + 2);
-                ctx.request_repaint();
-            }
-            Some(until) if pass >= until => {
-                set_window_transitions(frame, true);
-                self.transitions_off_until = None;
-            }
-            Some(_) => ctx.request_repaint(),
+        if let Some(on) = self.full_screen_window.animations(ctx) {
+            set_window_animations(frame, on);
         }
     }
 
     /// Bring the OS window in line with [`Self::full_screen`], and the mode in line with a window
-    /// the OS took out of full screen.
-    ///
-    /// A maximized window on Windows goes full screen first and is un-maximized there, one pass
-    /// later, by putting it back on the monitor it already covers. winit keeps the maximized style
-    /// on a window that goes full screen from maximized, so the shell draws the taskbar black
-    /// instead of hiding it and the window comes back over the taskbar (winit#4756, PhotoCraft's
-    /// `screen_mode_commands`). Un-maximizing first, while the window has its title bar, plays the
-    /// restore animation over the full screen window. Leaving needs no maximize: winit puts back
-    /// the placement it saved on the way in, maximized or not, and the normal size with it.
+    /// the OS took out of full screen. `FullScreenWindow` moves the window, with the Windows
+    /// workarounds for a maximized window.
     pub(crate) fn sync_full_screen(&mut self, ctx: &egui::Context) {
         if self.full_screen.is_some() && !self.full_screen_possible() {
             self.exit_full_screen();
         }
-        let (full, maximized, outer, monitor) = ctx.input(|i| {
-            let v = i.viewport();
-            (v.fullscreen, v.maximized.unwrap_or(false), v.outer_rect, v.monitor_size)
-        });
-        let is_full = full.unwrap_or(false);
-        match (self.full_screen.is_some(), self.full_screen_window) {
-            (true, None) => {
-                if !is_full {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                }
-                let still_maximized = cfg!(windows) && !is_full && maximized;
-                if cfg!(windows) && !is_full {
-                    ctx.request_repaint();
-                }
-                let waiting = cfg!(windows) && full == Some(false);
-                self.full_screen_window = Some(FullScreenWindow { was_full_screen: is_full, still_maximized, seen_full_screen: is_full, waiting });
-            }
-            (true, Some(mut window)) => {
-                if window.seen_full_screen && full == Some(false) {
-                    self.exit_full_screen();
-                    self.full_screen_window = None;
-                } else {
-                    window.seen_full_screen |= is_full;
-                    window.waiting &= !is_full;
-                    let covered = outer.filter(|o| is_full && monitor.is_some_and(|m| (o.size() - m).length() < 1.0));
-                    if let Some(screen) = covered.filter(|_| window.still_maximized) {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(screen.min));
-                        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(screen.size()));
-                        window.still_maximized = false;
-                    }
-                    self.full_screen_window = Some(window);
-                }
-            }
-            (false, Some(window)) => {
-                self.full_screen_window = None;
-                // Left on the pass before the un-maximize: a window still maximized wouldn't take
-                // the saved placement.
-                if window.still_maximized {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
-                }
-                if !window.was_full_screen {
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
-                }
-            }
-            (false, None) => {}
+        if self.full_screen_window.sync(ctx, self.full_screen.is_some()) == FullScreenSync::LeftByOs {
+            self.exit_full_screen();
         }
     }
 

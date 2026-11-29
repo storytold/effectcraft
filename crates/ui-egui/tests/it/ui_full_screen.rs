@@ -1,7 +1,8 @@
 //! #2861: Full Screen hides the interface and blows the viewer's panel up to the screen, from
 //! View ▸ Enter Full Screen and from a preview with Full Screen on.
 
-use craft_ui::docking::Action;
+use craft_behavior::dock::Action;
+use craft_behavior::placement::Placement;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
@@ -21,7 +22,7 @@ fn app() -> EffectcraftApp {
 
 fn harness() -> Harness<'static, EffectcraftApp> {
     let app = app();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.run_steps(3);
     h
 }
@@ -448,7 +449,7 @@ fn full_screen_without_a_comp_only_changes_the_window() {
 fn floating_windows_close_in_full_screen_and_reopen_where_they_were() {
     let mut app = app();
     effectcraft_ui_egui::menus::invoke(&mut app, &egui::Context::default(), "window.panelWindow", json!({"panel": "Project", "window": true})).unwrap();
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     // Stand-in OS windows: what each pass shows, and where a window opening now would open.
     let shown: Rc<RefCell<HashMap<ViewportId, [f32; 2]>>> = Rc::default();
     let shared = shown.clone();
@@ -475,23 +476,24 @@ fn floating_windows_close_in_full_screen_and_reopen_where_they_were() {
     assert_eq!(shown.borrow().len(), 1, "the panel has its OS window");
 
     // The window moves after it opened.
-    let moved = [300.0, 200.0, 500.0, 400.0];
-    h.state_mut().apply_dock(Action::SetNative { panel: PanelKind::Project, rect: Some(moved) }).unwrap();
+    let mut moved = Placement::new([500.0, 400.0], 1.0);
+    moved.position_px = Some([300, 200]);
+    h.state_mut().apply_dock(Action::set_native(PanelKind::Project, Some(moved.clone()))).unwrap();
     h.run_steps(3);
-    let layout = h.state().ui.dock.layout.clone();
+    let layout = h.state().ui.dock.layout().clone();
 
     invoke(&mut h, "view.fullScreen");
     h.step();
     shown.borrow_mut().clear();
     h.run_steps(3);
     assert!(shown.borrow().is_empty(), "no OS window shows over the video: {:?}", shown.borrow());
-    assert_eq!(h.state().ui.dock.layout, layout, "the workspace is untouched");
+    assert_eq!(*h.state().ui.dock.layout(), layout, "the workspace is untouched");
 
     invoke(&mut h, "view.fullScreen");
     h.run_steps(3);
     let reopened: Vec<[f32; 2]> = shown.borrow().values().copied().collect();
-    assert_eq!(reopened, [[moved[0], moved[1]]], "it reopens where it was");
-    assert_eq!(h.state().ui.dock.layout.floating.first().and_then(|w| w.native), Some(moved), "and the layout keeps its place");
+    assert_eq!(reopened, [[300.0, 200.0]], "it reopens where it was");
+    assert_eq!(h.state().ui.dock.layout().floating.first().and_then(|w| w.native.clone()), Some(moved), "and the layout keeps its place");
 }
 
 /// A window that reaches the screen after the video first shows (off Windows, where no pass waits
