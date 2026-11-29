@@ -4,3 +4,46 @@ reviews:
     # Dependabot bumps are checked by CI; skip CodeRabbit reviews on them.
     ignore_usernames:
       - "dependabot[bot]"
+  path_instructions:
+    # Japanese localization follows AGENTS.md and the clean-room standard: translate the English
+    # source meaning using observable behaviour only. Do not copy another product's wording or
+    # screenshots of its interface, and do not operate a proprietary application or read its
+    # install when writing code. A native Japanese reviewer confirms the final term.
+    #
+    # Keep these three entries synchronized: i18n.rs sits outside i18n/**, and native_menu.rs
+    # contains a small number of app-specific Japanese labels outside both catalogs.
+    - path: "crates/ui-egui/src/i18n.rs"
+      instructions: |
+        When a pull request changes a Japanese row, ask for the English source, the observable
+        behaviour that defines the intended label, and the native Japanese reviewer who confirmed
+        the term. Do not ask for another product's wording or screenshots of its interface. A
+        behaviour specification is acceptable evidence; a code-writing agent must not operate a
+        proprietary application or read its install. For a typo or whitespace-only edit that does
+        not change wording, do not request new evidence. If the row is a brand, format or technical
+        identifier, check that it stays consistent with scripts and project data. Strings that
+        exist only in this application, such as EffectCraftについて... and the crash dialog, may
+        use an EffectCraft screenshot as evidence; review their wording rather than any match to
+        another product.
+    - path: "crates/ui-egui/src/i18n/**"
+      instructions: |
+        When a pull request changes a Japanese row, ask for the English source, the observable
+        behaviour that defines the intended label, and the native Japanese reviewer who confirmed
+        the term. Do not ask for another product's wording or screenshots of its interface. A
+        behaviour specification is acceptable evidence; a code-writing agent must not operate a
+        proprietary application or read its install. For a typo or whitespace-only edit that does
+        not change wording, do not request new evidence. If the row is a brand, format or technical
+        identifier, check that it stays consistent with scripts and project data. Strings that
+        exist only in this application, such as EffectCraftについて... and the crash dialog, may
+        use an EffectCraft screenshot as evidence; review their wording rather than any match to
+        another product.
+    - path: "crates/ui-egui/src/native_menu.rs"
+      instructions: |
+        When a pull request changes a Japanese label, ask for the English source, the observable
+        behaviour that defines the intended label, and the native Japanese reviewer who confirmed
+        the term. Do not ask for another product's wording or screenshots of its interface. A
+        behaviour specification is acceptable evidence; a code-writing agent must not operate a
+        proprietary application or read its install. For a typo or whitespace-only edit that does
+        not change wording, do not request new evidence. If the label is a brand, format or
+        technical identifier, check that it stays consistent with scripts and project data. Labels
+        that exist only in this application may use an EffectCraft screenshot as evidence; review
+        their wording rather than any match to another product.
