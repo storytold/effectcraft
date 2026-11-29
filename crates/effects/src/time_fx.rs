@@ -942,16 +942,15 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
                 _ => TwStep::Mix(i0, i1, frac),
             }
         } else {
-            // Pixel Motion: vectors from the warp layer if any, else from the layer.
+            // Pixel Motion: vectors from the warp layer if any, else from the layer. The field of
+            // the whole frame pair is built only where it is used: a Matte Layer without a Warp
+            // Layer moves foreground and background on their own fields instead.
             let key = f0 as i64;
-            let flow = match flows.iter().position(|(k, _)| *k == Some(key)) {
+            let keyed = |flows: &mut Vec<(Option<i64>, Flow)>, frames: &[Image]| match flows.iter().position(|(k, _)| *k == Some(key)) {
                 Some(k) => k,
                 None => {
-                    let f = match &warps {
-                        Some(w) => timewarp_flow(&w[i0], &w[i1], &pm),
-                        None => timewarp_flow(&frames[i0], &frames[i1], &pm),
-                    };
-                    flows.push((Some(key), f));
+                    let src = warps.as_deref().unwrap_or(frames);
+                    flows.push((Some(key), timewarp_flow(&src[i0], &src[i1], &pm)));
                     flows.len() - 1
                 }
             };
@@ -960,19 +959,21 @@ pub fn timewarp_plan(ctx: &EffectCtx) -> Option<TimewarpPlan> {
                     // Foreground and background each move on their own vectors.
                     let (fa, fb) = (times_mask(&frames[i0], m0, false), times_mask(&frames[i1], m1, false));
                     let (ga, gb) = (times_mask(&frames[i0], m0, true), times_mask(&frames[i1], m1, true));
-                    let mut own = |a: &Image, b: &Image| {
-                        if warps.is_some() {
-                            return flow;
-                        }
-                        flows.push((None, timewarp_flow(a, b, &pm)));
-                        flows.len() - 1
+                    let (fg_flow, bg_flow) = if warps.is_some() {
+                        let flow = keyed(&mut flows, &frames);
+                        (flow, flow)
+                    } else {
+                        let mut own = |a: &Image, b: &Image| {
+                            flows.push((None, timewarp_flow(a, b, &pm)));
+                            flows.len() - 1
+                        };
+                        (own(&fa, &fb), own(&ga, &gb))
                     };
-                    let (fg_flow, bg_flow) = (own(&fa, &fb), own(&ga, &gb));
                     let fg = [add(&mut frames, fa), add(&mut frames, fb), fg_flow];
                     let bg = [add(&mut frames, ga), add(&mut frames, gb), bg_flow];
                     TwStep::Layered { fg, bg, w: frac, show }
                 }
-                _ => TwStep::Motion { a: i0, b: i1, w: frac, flow },
+                _ => TwStep::Motion { a: i0, b: i1, w: frac, flow: keyed(&mut flows, &frames) },
             }
         };
         steps.push((step, wgt));
@@ -1538,6 +1539,44 @@ mod tests {
         let h = Clock { static_layer: true };
         let out = run("ec.time.timedisplacement", &[], 0.0, &h);
         assert!((out.img.data[0][0] - 0.4).abs() < 1e-5);
+    }
+
+    /// The plan builds only the motion fields its steps read: with a Matte Layer and no Warp
+    /// Layer, foreground and background move on their own fields, and the whole frame pair's
+    /// field (the most expensive search) is not built at all (#3453 review).
+    #[test]
+    fn timewarp_plan_builds_only_the_motion_fields_it_uses() {
+        let plan = |vals: &[(&str, Value)]| {
+            let s = crate::find("ec.time.timewarp").unwrap();
+            let mut params = crate::Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [96.0, 64.0]))).collect() };
+            params.values.extend(vals.iter().map(|(k, v)| (k.to_string(), v.clone())));
+            let env = EffectEnv { host: Some(&Moving), frame_rate: 10.0, comp_time: 1.1, ..Default::default() };
+            let ctx = EffectCtx { params: &params, time: 1.1, layer_size: [96.0, 64.0], seed: 1, adjustment: false, env };
+            timewarp_plan(&ctx).unwrap()
+        };
+        let pm = ("method", Value::Enum(2));
+        let blur = [("motionBlur/enableMotionBlur", Value::Bool(true)), ("motionBlur/shutterSamples", num(3.0))];
+        let cases: [Vec<(&str, Value)>; 4] = [
+            vec![pm.clone()],
+            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8)))],
+            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), blur[0].clone(), blur[1].clone()],
+            vec![pm.clone(), ("matteLayer", Value::Layer(Some(8))), ("warpLayer", Value::Layer(Some(7)))],
+        ];
+        for vals in cases {
+            let p = plan(&vals);
+            let mut used = vec![false; p.flows.len()];
+            for (step, _) in &p.steps {
+                match step {
+                    TwStep::Motion { flow, .. } => used[*flow] = true,
+                    TwStep::Layered { fg, bg, .. } => {
+                        used[fg[2]] = true;
+                        used[bg[2]] = true;
+                    }
+                    _ => {}
+                }
+            }
+            assert!(!used.is_empty() && used.iter().all(|u| *u), "{vals:?}: fields used {used:?}");
+        }
     }
 
     /// Timewarp's Pixel Motion searched only about 32 px between adjacent source frames, so
