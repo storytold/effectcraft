@@ -1200,6 +1200,32 @@ fn text_layout_attributes() {
     assert_eq!(n("style.lineJoin == 'bevel' ? 1 : 0"), 1.0);
 }
 
+/// The layout flags follow the document sampled at the current time when Source Text is keyframed:
+/// point text, then a vertical text box.
+#[test]
+fn text_layout_attributes_follow_keyframed_documents() {
+    let mut f = fx();
+    let title = f.title;
+    let l = f.layer_mut(title);
+    let p = l.props.prop_mut("text/sourceText").unwrap();
+    let Value::Text(base) = &p.value else { panic!() };
+    let point = (**base).clone();
+    let boxed = TextDoc { box_size: Some([100.0, 50.0]), vertical: true, ..point.clone() };
+    let mut first = Keyframe::new(secs(0.0), Value::Text(Box::new(point)));
+    first.out_interp = effectcraft_keyframe::Interp::Hold;
+    p.keys = vec![first, Keyframe::new(secs(1.0), Value::Text(Box::new(boxed)))];
+    let at = |code: &str, t: f64| f.num(&format!("thisComp.layer('Title').text.sourceText.{code}"), t);
+    for (t, boxed) in [(0.0, 0.0), (0.5, 0.0), (1.0, 1.0), (1.5, 1.0)] {
+        assert_eq!(at("isParagraphText ? 1 : 0", t), boxed, "paragraph at {t}");
+        assert_eq!(at("isPointText ? 1 : 0", t), 1.0 - boxed, "point at {t}");
+        assert_eq!(at("isVerticalText ? 1 : 0", t), boxed, "vertical at {t}");
+        assert_eq!(at("isHorizontalText ? 1 : 0", t), 1.0 - boxed, "horizontal at {t}");
+        // Both flags in one expression, as a caption rig reads them each frame.
+        let src = "var s = thisComp.layer('Title').text.sourceText; (s.isParagraphText ? 1 : 0) + (s.isVerticalText ? 10 : 0)";
+        assert_eq!(f.num(src, t), boxed * 11.0, "both at {t}");
+    }
+}
+
 #[test]
 fn gauss_random_distribution() {
     let f = fx();

@@ -174,6 +174,13 @@ fn native_host(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
             t: secs(num(args, 4, ctx)?),
             pre: arg(args, 5).to_boolean(),
         },
+        17 => Req::DocLayout {
+            comp: id(args, 1, ctx)?,
+            layer: id(args, 2, ctx)?,
+            path: string(args, 3, ctx)?,
+            t: secs(num(args, 4, ctx)?),
+            pre: arg(args, 5).to_boolean(),
+        },
         11 => Req::Footage { name: string(args, 1, ctx)? },
         12 => Req::FootageData { name: string(args, 1, ctx)? },
         13 => Req::Sample {
