@@ -728,15 +728,23 @@ pub const COLORAMA_PRESETS: [&str; 9] = ["Hue Cycle", "Ramp Grayscale", "Fire", 
 /// stop, turning white black under every ramp (#3925).
 pub const COLORAMA_CYCLE_END: f32 = 0.999;
 
+/// Where one repetition of the Output Cycle ends under the preset palette `preset`: the ramp
+/// presets (Ramp Grayscale to Ramp Blue) end on their last stop, at [`COLORAMA_CYCLE_END`]. The
+/// cyclic presets and Custom go all the way round to 1, so their stops keep the thresholds they
+/// had: a posterized Hue Cycle still turns red 0.5 cyan, not the stop before it.
+pub fn colorama_cycle_end(preset: u32) -> f32 {
+    if (1..=6).contains(&preset) { COLORAMA_CYCLE_END } else { 1.0 }
+}
+
 /// The Output Cycle position (before Phase Shift) of input phase `p` (0..1) under `cycles`
-/// Cycle Repetitions. Each repetition runs from the cycle's start to [`COLORAMA_CYCLE_END`], and
-/// the top of the input range ends the last repetition instead of starting one more, so the
-/// brightest input reaches the last stop for any whole number of cycles. The GPU shader
-/// (`fx_color.wgsl`, case 5) does the same sum.
-fn colorama_cycle_phase(p: f32, cycles: f32) -> f32 {
+/// Cycle Repetitions. Each repetition runs from the cycle's start to `end`
+/// ([`colorama_cycle_end`]), and the top of the input range ends the last repetition instead of
+/// starting one more, so the brightest input reaches a ramp's last stop for any whole number of
+/// cycles. The GPU shader (`fx_color.wgsl`, case 5) does the same sum.
+fn colorama_cycle_phase(p: f32, cycles: f32, end: f32) -> f32 {
     let t = p * cycles;
     let rep = t.floor().min((cycles.ceil() - 1.0).max(0.0));
-    (t - rep) * COLORAMA_CYCLE_END
+    (t - rep) * end
 }
 /// Colorama's Modify options: which channels of the pixel take the palette colour.
 const COLORAMA_MODIFY: [&str; 12] =
@@ -848,6 +856,7 @@ fn colorama(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let preset = pr.e("outputCycle/usePresetPalette");
     let palette = if preset as usize == COLORAMA_PRESETS.len() - 1 { ColoramaPalette::parse(pr.s("outputCycle/palette")) } else { None }
         .unwrap_or_else(|| ColoramaPalette::preset(preset));
+    let end = colorama_cycle_end(preset);
     let blend = 1.0 - pr.f("blend") as f32 / 100.0;
     // Add Phase.
     let add = ctx.layer_param("inputPhase/addPhase", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
@@ -884,7 +893,7 @@ fn colorama(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 _ => (p + q).rem_euclid(1.0),
             };
         }
-        let ph = (colorama_cycle_phase(p, cycles) + shift).rem_euclid(1.0);
+        let ph = (colorama_cycle_phase(p, cycles, end) + shift).rem_euclid(1.0);
         let pc = palette.eval(ph, smooth);
         let (h, s, l) = rgb_to_hsl(c[0], c[1], c[2]);
         let (ph_, ps, pl) = rgb_to_hsl(pc[0], pc[1], pc[2]);

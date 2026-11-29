@@ -515,6 +515,21 @@ fn colorama_ramp_presets_keep_their_brightest_input() {
     assert!(close(preset(0, white), [1.0, 0.0, 0.0, 1.0], 0.01), "{:?}", preset(0, white));
 }
 
+/// #3925 review: ending a cycle short of 1 is for the ramps only. A posterized Hue Cycle keeps
+/// its thresholds: an input exactly on a stop takes that stop, not the one before it.
+#[test]
+fn colorama_posterized_hue_cycle_keeps_its_thresholds() {
+    let stops = ColoramaPalette::preset(0).stops;
+    for (k, (at, want)) in stops.iter().enumerate() {
+        let o = px(
+            "ec.color.colorama",
+            &[("outputCycle/usePresetPalette", Value::Enum(0)), ("inputPhase/mode", Value::Enum(1)), ("outputCycle/interpolatePalette", Value::Bool(false))],
+            [*at, 0.0, 0.0, 1.0],
+        );
+        assert!(close(o, *want, 1e-3), "red {at} (stop {k}) gave {o:?}, not {want:?}");
+    }
+}
+
 #[test]
 fn colorama_palettes_modify_selection_masking_and_add_phase() {
     let grey = [0.5, 0.5, 0.5, 1.0];
