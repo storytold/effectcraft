@@ -149,6 +149,19 @@ mod tests {
     }
 
     #[test]
+    fn a_non_directory_profile_stops_startup_without_installing_a_profile() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(temp.path()).unwrap().join("ordinary-file");
+        std::fs::write(&root, b"existing file").unwrap();
+        let argv = craft_nightly::launch_arguments(&root, &[]);
+        assert!(craft_nightly::current().is_none());
+        let result = crate::launch_profile::prepare(craft_nightly::BuildFlavor::NightlyV1, argv);
+        assert!(matches!(result, Err(ProfileError::NotADirectory(_))));
+        assert!(craft_nightly::current().is_none());
+        assert_eq!(std::fs::read(root).unwrap(), b"existing file");
+    }
+
+    #[test]
     fn nightly_profile_validates_reopens_and_enforces_folder_only_and_extra_fences() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
@@ -182,6 +195,9 @@ mod tests {
             std::fs::create_dir(resolved.join(name)).unwrap();
         }
         assert_eq!(validate_and_prepare_root(&profile, &spec).unwrap(), resolved);
+        for name in ["settings.json", "nightly-session.lock", "nightly-session.json"] {
+            assert_eq!(std::fs::read(resolved.join(name)).unwrap(), b"saved profile data", "{name} changed when reopening");
+        }
 
         // Replacing a folder-only entry with a regular file is refused.
         let logs = resolved.join("Logs");
