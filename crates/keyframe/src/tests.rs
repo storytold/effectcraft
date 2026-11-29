@@ -196,6 +196,45 @@ fn typed_gradient_round_trips_one_stop_and_rgba() {
     assert_eq!(cur.coerce_json(&serde_json::json!({"colors": [[0.25, [0.1, 0.2, 0.3, 0.7]]]})), None, "plain JSON needs two colours");
 }
 
+/// The sampler walks gradient stops in ascending position, so a gradient whose stops arrive in
+/// another order has to be sorted when it is read: it must look like the same stops in order.
+#[test]
+fn plain_gradient_opacity_stops_in_any_order_sample_alike() {
+    let g = Value::Gradient(Gradient::default());
+    let make = |ops: serde_json::Value| g.coerce_json(&serde_json::json!({"colors": ["#ffffff", "#ffffff"], "opacities": ops}));
+    let (reversed, ascending) = (make(serde_json::json!([[1, 1], [0, 0]])), make(serde_json::json!([[0, 0], [1, 1]])));
+    assert_eq!(reversed, ascending);
+    let Some(Value::Gradient(r)) = reversed else { panic!("plain gradient") };
+    assert!((r.sample(0.5)[3] - 0.5).abs() < 1e-6, "{r:?}");
+}
+
+/// The typed form (what prop.get returns, and what scripts may send back) sorts both tracks.
+#[test]
+fn tagged_gradient_stops_in_any_order_sample_alike() {
+    let g = Value::Gradient(Gradient::default());
+    let unordered = Gradient { colors: vec![(1.0, [0.0, 0.0, 1.0, 1.0]), (0.0, [1.0, 0.0, 0.0, 1.0])], opacities: vec![(1.0, 1.0), (0.0, 0.0)] };
+    let Some(Value::Gradient(t)) = g.coerce_json(&Value::Gradient(unordered).to_json()) else { panic!("tagged gradient") };
+    assert_eq!(t.colors, vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])]);
+    assert_eq!(t.opacities, vec![(0.0, 0.0), (1.0, 1.0)]);
+    let mid = t.sample(0.5);
+    assert!((mid[0] - 0.5).abs() < 1e-6 && (mid[3] - 0.5).abs() < 1e-6, "{mid:?}");
+}
+
+/// Sorting is stable: opacity stops at one position keep the order they were given in, in both
+/// forms, so a hard edge (full, then none, at 0.5) stays a hard edge after an earlier stop moves.
+#[test]
+fn gradient_opacity_stops_at_one_position_keep_their_order() {
+    let g = Value::Gradient(Gradient::default());
+    let given = [(0.5, 1.0_f32), (0.5, 0.0), (0.0, 1.0)];
+    let plain = serde_json::json!({"colors": ["#ffffff", "#ffffff"], "opacities": given});
+    let tagged = Value::Gradient(Gradient { colors: vec![(0.0, [1.0; 4]), (1.0, [1.0; 4])], opacities: given.to_vec() }).to_json();
+    for (form, json) in [("plain", plain), ("tagged", tagged)] {
+        let Some(Value::Gradient(r)) = g.coerce_json(&json) else { panic!("{form} gradient") };
+        assert_eq!(r.opacities, vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.0)], "{form}");
+        assert_eq!((r.sample(0.25)[3], r.sample(0.75)[3]), (1.0, 0.0), "{form}");
+    }
+}
+
 #[test]
 fn linear_and_hold() {
     let keys = vec![Keyframe::new(s(0.0), Value::Scalar(0.0)), Keyframe::new(s(2.0), Value::Scalar(100.0))];

@@ -282,7 +282,9 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
     };
     let mut colors = colors;
     colors.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    let mut opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    // The sampler reads stops in ascending position. The sort is stable: stops at one position keep their order.
+    opacities.sort_by(|a, b| a.0.total_cmp(&b.0));
     Some(Gradient { colors: colors.into_iter().map(|(p, c)| (p, [c[0], c[1], c[2], 1.0])).collect(), opacities })
 }
 
@@ -479,6 +481,15 @@ impl Value {
             Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
                 .ok()
                 .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))
+                .map(|v| match v {
+                    // Stops given out of order sample as if in order, as the plain form's do.
+                    Value::Gradient(mut g) => {
+                        g.colors.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        g.opacities.sort_by(|a, b| a.0.total_cmp(&b.0));
+                        Value::Gradient(g)
+                    }
+                    v => v,
+                })
                 .or_else(|| gradient_json(j).map(Value::Gradient)),
         }
     }
