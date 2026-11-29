@@ -1184,6 +1184,15 @@ fn mask_invert_and_create_path() {
     let path = "thisLayer.mask('Mask 1').maskPath.createPath([[0,0],[10,0],[10,10]], [], [], false)";
     assert_eq!(f.num(&format!("{path}.points().length"), 0.0), 3.0);
     assert_eq!(f.num(&format!("{path}.isClosed() ? 1 : 0"), 0.0), 0.0);
+    // With no arguments it is the default closed 100 by 100 square, on the method and the global alike.
+    for call in ["thisLayer.mask('Mask 1').maskPath.createPath()", "createPath()"] {
+        assert_eq!(f.num(&format!("{call}.points().length"), 0.0), 4.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.isClosed() ? 1 : 0"), 0.0), 1.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][0]"), 0.0), 100.0, "{call}");
+        assert_eq!(f.num(&format!("{call}.points()[2][1]"), 0.0), 100.0, "{call}");
+    }
+    // Explicit points, even none, are kept.
+    assert_eq!(f.num("createPath([]).points().length", 0.0), 0.0);
 }
 
 #[test]

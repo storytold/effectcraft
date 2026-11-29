@@ -482,6 +482,8 @@ function __pathAt(p, pct, tangent) {
 }
 
 function createPath(points, inTangents, outTangents, isClosed) {
+  // Called without points it is the default closed 100 by 100 square, as in After Effects.
+  if (points === undefined) points = [[0, 0], [0, 100], [100, 100], [100, 0]];
   points = points || [];
   var zero = points.map(function () { return [0, 0]; });
   return new __Path(points, inTangents || zero, outTangents || zero, isClosed === undefined ? true : isClosed);
