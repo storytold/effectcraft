@@ -207,7 +207,9 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
 
 /// Reopen the last visit's project and editor state. Returns whether there was one.
 pub fn restore(s: &mut Session) -> bool {
-    let restored = match session_restore::restore(s, &config()) {
+    // The frame loop has not set the language yet: translate into the one Settings selects.
+    let translate = effectcraft_ui_egui::i18n::notice_translator(s);
+    let restored = match session_restore::restore(s, &config(), &translate) {
         Ok(Some(restored)) => restored,
         Ok(None) => return false,
         Err(e) => {

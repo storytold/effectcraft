@@ -156,14 +156,24 @@ pub(crate) fn catalog_characters(language: &str) -> Vec<char> {
 
 /// Translate one interface string: the current language's row for `text`, or `text` itself.
 pub(crate) fn tr(text: &str) -> &str {
-    catalog(current()).and_then(|c| c.get(text)).copied().unwrap_or(text)
+    tr_in(current(), text)
+}
+
+/// [`tr`] for a given language instead of the one the frame loop set.
+pub(crate) fn tr_in<'a>(language: &str, text: &'a str) -> &'a str {
+    catalog(language).and_then(|c| c.get(text)).copied().unwrap_or(text)
 }
 
 /// Translate an interface string that carries values: each `{}` takes the next argument. A missing
 /// argument leaves its placeholder out and extra ones are ignored, so this cannot panic; the tests
 /// keep the placeholder count equal to the English source's.
 pub(crate) fn tr_args(text: &str, args: &[&dyn Display]) -> String {
-    let template = tr(text);
+    tr_args_in(current(), text, args)
+}
+
+/// [`tr_args`] for a given language instead of the one the frame loop set.
+pub(crate) fn tr_args_in(language: &str, text: &str, args: &[&dyn Display]) -> String {
+    let template = tr_in(language, text);
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
     let mut n = 0;

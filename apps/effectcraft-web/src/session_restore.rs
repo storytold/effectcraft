@@ -1,5 +1,7 @@
 //! Restore the session snapshot recorded in the browser's config store.
 
+use std::fmt::Display;
+
 use effectcraft_engine::Session;
 use effectcraft_engine::config::ConfigStore;
 use effectcraft_engine::project::{Project, ProjectError, REVERSE_LAYOUT_AE};
@@ -22,7 +24,11 @@ impl Restored {
     }
 }
 
-pub(crate) fn restore(s: &mut Session, config: &dyn ConfigStore) -> Result<Option<Restored>, ProjectError> {
+/// Turns an English notice text, with a `{}` for each value, into the interface language, and
+/// inserts the values unchanged.
+pub(crate) type Translate<'a> = &'a dyn Fn(&str, &[&dyn Display]) -> String;
+
+pub(crate) fn restore(s: &mut Session, config: &dyn ConfigStore, translate: Translate<'_>) -> Result<Option<Restored>, ProjectError> {
     let (Some(json), Some(meta)) = (config.read(SNAPSHOT), config.read(SNAPSHOT_META)) else { return Ok(None) };
     let meta: SnapshotMeta = serde_json::from_str(&meta).unwrap_or_default();
     let mut project = Project::from_json(&json)?;
@@ -43,12 +49,14 @@ pub(crate) fn restore(s: &mut Session, config: &dyn ConfigStore) -> Result<Optio
         (true, false) => "Check the restored time-reversed layers.",
         (false, false) => "Updated time-reversed layers. Check the other reversed layers.",
     };
-    let mut message = summary.to_string();
+    let mut message = translate(summary, &[]);
     if !moved.is_empty() {
-        message.push_str(&format!("\nNow start one frame later: {}.", moved.join(", ")));
+        message.push('\n');
+        message.push_str(&translate("Now start one frame later: {}.", &[&moved.join(", ")]));
     }
     if !unchanged.is_empty() {
-        message.push_str(&format!("\nLeft unchanged. Check their first and last frames: {}.", unchanged.join(", ")));
+        message.push('\n');
+        message.push_str(&translate("Left unchanged. Check their first and last frames: {}.", &[&unchanged.join(", ")]));
     }
     s.toast(message);
     Ok(Some(restored))
@@ -105,6 +113,16 @@ mod tests {
         Ok((config, comp, [moved, unchanged]))
     }
 
+    /// English: each `{}` takes the next value.
+    fn english(text: &str, args: &[&dyn Display]) -> String {
+        args.iter().fold(text.to_string(), |text, arg| text.replacen("{}", &arg.to_string(), 1))
+    }
+
+    /// A translator that marks every text it was asked for, so a line that skipped it shows.
+    fn marked(text: &str, args: &[&dyn Display]) -> String {
+        format!("[xx] {}", english(text, args))
+    }
+
     fn notices(session: &mut Session) -> Vec<String> {
         session
             .drain_events()
@@ -122,7 +140,7 @@ mod tests {
         let before = Project::from_json(&config.read(SNAPSHOT).ok_or("missing snapshot")?)?;
         let before = before.comp(comp).ok_or("missing saved comp")?;
         let mut session = Session::new();
-        let restored = restore(&mut session, &config)?.ok_or("snapshot was not restored")?;
+        let restored = restore(&mut session, &config, &marked)?.ok_or("snapshot was not restored")?;
         let after = session.project.comp(comp).ok_or("missing restored comp")?;
         let old_start = before.layer(moved).ok_or("missing saved moved layer")?.start_time;
         let new_start = after.layer(moved).ok_or("missing restored moved layer")?.start_time;
@@ -134,10 +152,12 @@ mod tests {
         assert!(session.is_dirty());
         assert_ne!(restored.stored_revision(session.revision), session.revision);
         let messages = notices(&mut session);
-        assert!(
-            matches!(messages.as_slice(), [message] if message.contains("one frame later: Edit ▸ Moved layer")
-                && message.contains("first and last frames: Edit ▸ Ambiguous layer")),
-            "{messages:?}"
+        // Each fixed line went through the translator; the layer names reached it unchanged.
+        assert_eq!(
+            messages,
+            [
+                "[xx] Updated time-reversed layers. Check the other reversed layers.\n[xx] Now start one frame later: Edit ▸ Moved layer.\n[xx] Left unchanged. Check their first and last frames: Edit ▸ Ambiguous layer."
+            ]
         );
         Ok(())
     }
@@ -147,7 +167,7 @@ mod tests {
         let (config, comp, ids) = snapshot(false)?;
         let before = Project::from_json(&config.read(SNAPSHOT).ok_or("missing snapshot")?)?;
         let mut session = Session::new();
-        let restored = restore(&mut session, &config)?.ok_or("snapshot was not restored")?;
+        let restored = restore(&mut session, &config, &english)?.ok_or("snapshot was not restored")?;
         let before = before.comp(comp).ok_or("missing saved comp")?;
         let after = session.project.comp(comp).ok_or("missing restored comp")?;
         for id in ids {
