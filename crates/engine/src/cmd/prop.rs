@@ -108,6 +108,11 @@ fn sync_polystar_type(layer: &mut Layer, uid: Uid, time: Tick, next: &mut Uid) -
     };
     let Some(kind) = group.get("type") else { return Ok(vec![]) };
     let needs_inner = kind.is_animated() || kind.has_expression() || kind.value_at(time) == effectcraft_keyframe::Value::Enum(0);
+    // Older projects only record the controls. Keep that baseline before this edit changes them.
+    let had_inner = group.get("innerRadius").is_some();
+    if had_inner != needs_inner {
+        group.polystar_created_as_star.get_or_insert(had_inner);
+    }
     if !needs_inner {
         let mut removed = vec![];
         group.children.retain(|node| {

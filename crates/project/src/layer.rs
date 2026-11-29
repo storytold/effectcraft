@@ -248,7 +248,7 @@ fn audio_only(n: &Node, root: bool) -> bool {
 fn same_picture_props(a: &PropGroup, b: &PropGroup) -> bool {
     fn head(a: &PropGroup, b: &PropGroup) -> bool {
         // Every field (no `..`: a new field must be considered here).
-        let PropGroup { uid, match_id, name, kind, enabled, label, children: _ } = a;
+        let PropGroup { uid, match_id, name, kind, enabled, label, polystar_created_as_star: _, children: _ } = a;
         *uid == b.uid && *match_id == b.match_id && *name == b.name && *kind == b.kind && *enabled == b.enabled && *label == b.label
     }
     fn children(a: &PropGroup, b: &PropGroup, root: bool) -> bool {

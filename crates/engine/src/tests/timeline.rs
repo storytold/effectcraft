@@ -1238,6 +1238,60 @@ fn modified_shape_contents_reveal_changed_leaves_alongside_layer_position() {
 }
 
 #[test]
+fn modified_shape_contents_reveals_converted_polystar_type_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "star"})).unwrap();
+    let path = "contents/star/type";
+    let uid = prop(&s, layer, path).uid;
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([{"layer": layer, "prop": uid}]));
+
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    let restored = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(restored["props"], json!([]));
+}
+
+#[test]
+fn modified_shape_contents_leaves_untouched_polystar_polygon_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([]));
+}
+
+#[test]
+fn modified_shape_contents_uses_saved_controls_for_legacy_polystars() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+
+    // Save the same property tree an older project stored, without the original Type.
+    let comp = s.active_comp_id().unwrap();
+    let mut project = (*s.project).clone();
+    let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+    props.group_mut("contents/star").unwrap().polystar_created_as_star = None;
+    s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+
+    let reveal = |s: &mut Session| s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone();
+    assert_eq!(reveal(&mut s), json!([]));
+    let path = "contents/star/type";
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+    assert!(!s.undo(), "reapplying the saved Type should leave the project untouched");
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    let type_uid = prop(&s, layer, path).uid;
+    assert_eq!(reveal(&mut s), json!([{"layer": layer, "prop": type_uid}]));
+    s.execute("prop.set", json!({"layer": layer, "path": "contents/star/innerRadius", "value": 37})).unwrap();
+    let radius_uid = prop(&s, layer, "contents/star/innerRadius").uid;
+    assert_eq!(reveal(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+}
+
+#[test]
 fn modified_shape_contents_reveal_user_added_dash_pairs() {
     let (mut s, _) = setup();
     let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();

@@ -665,15 +665,20 @@ fn changed_shape_contents(contents: &PropGroup, out: &mut Vec<Uid>) {
     let mut defaults = BTreeMap::new();
     let mut items: Vec<_> = contents.children.iter().rev().filter_map(Node::as_group).collect();
     while let Some(item) = items.pop() {
-        // Both variants are stored as "star"; a static Polygon has no inner radius.
-        let kind = if item.match_id == "star" && item.get("innerRadius").is_none() { "polygon" } else { item.match_id.as_str() };
-        let default = defaults.entry(kind).or_insert_with(|| {
+        let kind = item.match_id.as_str();
+        let polygon_default = kind == "star" && !item.polystar_created_as_star.unwrap_or_else(|| item.get("innerRadius").is_some());
+        let default = defaults.entry((kind, polygon_default)).or_insert_with(|| {
             let mut next = 0;
             let mut ids = Ids(&mut next);
-            super::layer::default_shape_item(&mut ids, kind).or_else(|| {
+            let mut group = super::layer::default_shape_item(&mut ids, kind).or_else(|| {
                 // Surface properties are added separately to Front, Bevel, Side and Back.
                 Some(build::shape_surface(&mut ids, kind)?.with(build::shape_surface_prop(&mut ids, "color")?))
-            })
+            })?;
+            if polygon_default {
+                // Keep the Star template's inner controls: a Polygon can gain and edit them later.
+                group.get_mut("type")?.value = KV::Enum(1);
+            }
+            Some(group)
         });
         if let Some(default) = default {
             changed_from(item, default, out);
