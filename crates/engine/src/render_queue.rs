@@ -401,13 +401,7 @@ fn unix_now() -> u64 {
 /// Render `items` with the session's footage, expressions and GPU (a worker's render). A
 /// future: with deferred GPU readbacks (a browser job worker) each frame awaits the device
 /// between its passes.
-pub(crate) async fn run_items(
-    s: &Session,
-    exporter: Arc<dyn Exporter>,
-    items: Vec<Vec<RenderOutput>>,
-    shared: &JobShared,
-    notify: &mut dyn FnMut(&JobShared),
-) {
+pub(crate) async fn run_items(s: &Session, exporter: Arc<dyn Exporter>, items: Vec<Vec<RenderOutput>>, shared: &JobShared, notify: &mut dyn FnMut(&JobShared)) {
     let work = Work {
         project: s.project.clone(),
         footage: s.footage.clone(),
@@ -511,14 +505,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         }
         let seconds = t1.elapsed().as_secs_f64();
         let up = match r {
-            Ok(res) => ItemUpdate::Finished {
-                id: item.id,
-                status: RenderStatus::Done,
-                seconds,
-                output: Some(res.path),
-                reused_exr_frames,
-                timing: res.timing,
-            },
+            Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), reused_exr_frames, timing: res.timing },
             Err(e) if e == CANCELLED => {
                 ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, reused_exr_frames: false, timing: None }
             }
