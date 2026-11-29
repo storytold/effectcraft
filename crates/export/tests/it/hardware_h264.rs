@@ -47,13 +47,15 @@ struct Stand {
     declines: Option<String>,
     /// Added to the delay the job reports, so it differs from the `dts` lead it produces.
     delay_error: u32,
+    /// Holds every packet back and reports its delay only once `finish` is called.
+    delay_late: bool,
     target: PathBuf,
     calls: Arc<Calls>,
 }
 
 impl Stand {
     fn new(target: &Path) -> Stand {
-        Stand { lead: 0, fail_at: None, bad_config: false, declines: None, delay_error: 0, target: target.to_owned(), calls: Arc::default() }
+        Stand { lead: 0, fail_at: None, bad_config: false, declines: None, delay_error: 0, delay_late: false, target: target.to_owned(), calls: Arc::default() }
     }
 }
 
@@ -62,6 +64,8 @@ struct StandJob {
     den: i64,
     lead: u32,
     delay_error: u32,
+    delay_late: bool,
+    closing: bool,
     frame: u64,
     ready: Vec<HardwarePacket>,
     fail_at: Option<u64>,
@@ -88,6 +92,8 @@ impl HardwareVideo for Stand {
             den: i64::from(r.rate[1]),
             lead: self.lead,
             delay_error: self.delay_error,
+            delay_late: self.delay_late,
+            closing: false,
             frame: 0,
             ready: vec![],
             fail_at: self.fail_at,
@@ -115,7 +121,7 @@ impl HardwareJob for StandJob {
         if self.bad_config { vec![1, 2, 3] } else { self.enc.avcc() }
     }
     fn delay(&self) -> u32 {
-        self.lead + self.delay_error
+        if self.delay_late && !self.closing { 0 } else { self.lead + self.delay_error }
     }
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<(), ExportError> {
         if self.fail_at == Some(self.frame) {
@@ -129,11 +135,12 @@ impl HardwareJob for StandJob {
         Ok(())
     }
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        Ok(std::mem::take(&mut self.ready))
+        Ok(if self.delay_late { vec![] } else { std::mem::take(&mut self.ready) })
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
         self.calls.part_only_at_finish.store(!staged(&self.target).is_empty() && !self.target.exists(), Ordering::SeqCst);
         self.calls.finished.fetch_add(1, Ordering::SeqCst);
+        self.closing = true;
         let mut ps = std::mem::take(&mut self.ready);
         let tail = self.enc.flush();
         ps.extend(self.packets(tail));
@@ -320,4 +327,20 @@ fn a_file_beside_the_output_survives_a_finished_failed_or_cancelled_hardware_exp
         assert_eq!(std::fs::read(&sibling).expect("the sibling is still there"), b"somebody else's file", "{how}");
         assert!(staged(&path).iter().all(|p| *p == sibling), "{how}: only the sibling is left");
     }
+}
+
+#[test]
+fn a_delay_that_changes_after_the_job_opened_fails_the_export() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hw.mp4");
+    let mut stand = Stand::new(&path);
+    stand.lead = 2;
+    stand.delay_late = true;
+    let r = run(12, &h264(), Some(&stand), &path, |_| true);
+
+    match r {
+        Err(ExportError::Encode(why)) => assert!(why.contains("delay of 0 frames"), "{why}"),
+        other => panic!("expected an error, got {other:?}"),
+    }
+    assert!(!path.exists() && staged(&path).is_empty());
 }

@@ -48,7 +48,7 @@ pub trait HardwareJob: Send {
     /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
     fn codec_config(&self) -> Vec<u8>;
-    /// Frames the encoder holds back (B-frame reordering).
+    /// Frames the encoder holds back (B-frame reordering). Read once, when the job is opened.
     fn delay(&self) -> u32;
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()>;
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>>;
@@ -98,6 +98,7 @@ pub(crate) struct HardwareH264 {
     h: u32,
     rate: FrameRate,
     codes: Codes,
+    delay: u32,
     finished: bool,
     checked: bool,
 }
@@ -111,11 +112,12 @@ impl HardwareH264 {
                 return Err(ExportError::Encode(format!("the hardware encoder's codec configuration is invalid: {e}")));
             }
         };
-        Ok(HardwareH264 { job, config, w, h, rate, codes, finished: false, checked: false })
+        let delay = job.delay();
+        Ok(HardwareH264 { job, config, w, h, rate, codes, delay, finished: false, checked: false })
     }
 
     fn packets(&mut self, ps: Vec<HardwarePacket>) -> Result<Vec<Packet>> {
-        let expected = i64::from(self.job.delay()) * self.rate.den;
+        let expected = i64::from(self.delay) * self.rate.den;
         let mut out = Vec::with_capacity(ps.len());
         for p in ps {
             let cto = p.pts.checked_sub(p.dts).and_then(|d| i32::try_from(d).ok());
@@ -123,9 +125,7 @@ impl HardwareH264 {
             if !self.checked && i64::from(cto) != expected {
                 return Err(ExportError::Encode(format!(
                     "the hardware encoder reported a delay of {} frames, but its first frame has pts {} and dts {}; pts - dts must be {expected}",
-                    self.job.delay(),
-                    p.pts,
-                    p.dts
+                    self.delay, p.pts, p.dts
                 )));
             }
             self.checked = true;
@@ -159,7 +159,7 @@ impl VideoEncoder for HardwareH264 {
         self.packets(ps)
     }
     fn media_start(&self) -> Option<i64> {
-        (self.job.delay() > 0).then(|| i64::from(self.job.delay()) * self.rate.den)
+        (self.delay > 0).then(|| i64::from(self.delay) * self.rate.den)
     }
 }
 
