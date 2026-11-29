@@ -1174,7 +1174,7 @@ fn seed_random_timeless() {
 /// numbers (the shadow options are 0 Off, 1 On, 2 Only).
 #[test]
 fn layer_3d_attributes() {
-    let f = fx();
+    let mut f = fx();
     let on_b = |code: &str| match f.ev(f.b, ROT, code, 0.0) {
         Ok(v) => v.as_f64(),
         Err(e) => panic!("{code}: {e}"),
@@ -1193,6 +1193,15 @@ fn layer_3d_attributes() {
     assert_eq!(on_b("thisLayer.castsShadows"), 0.0);
     assert_eq!(on_b("thisLayer.acceptsLights"), 1.0);
     assert_eq!(on_b("thisLayer.materialOption.ambient.value"), 100.0);
+    // Rotation X/Y/Z and Orientation stay properties: a keyed rotation can be sampled at another time.
+    f.layer_mut(f.b).props.prop_mut("transform/rotationX").unwrap().keys =
+        vec![Keyframe::new(secs(0.0), Value::Scalar(0.0)), Keyframe::new(secs(1.0), Value::Scalar(100.0))];
+    let at = |code: &str, t: f64| f.ev(f.b, ROT, code, t).unwrap().as_f64();
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(time - 0.25)", 0.75), 50.0);
+    assert_eq!(at("thisLayer.rotationX.valueAtTime(0.5)", 0.0), 50.0);
+    assert_eq!(at("thisLayer.rotationX", 0.5), 50.0);
+    assert_eq!(at("thisLayer.rotationX + 1", 0.5), 51.0);
+    assert_eq!(at("thisLayer.orientation.valueAtTime(0)[1]", 0.0), 2.0);
 }
 
 #[test]
