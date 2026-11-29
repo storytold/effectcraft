@@ -17,7 +17,9 @@
 //! Here a maximized window goes full screen first and is un-maximized there, on the pass it covers the monitor, by
 //! putting it back on the monitor it already covers. Un-maximizing first, while the window has its title bar, would
 //! play the restore animation over the full screen window and show its normal size for a frame. Leaving needs no
-//! maximize: winit puts back the placement it saved on the way in, maximized or not, and the normal size with it.
+//! maximize: winit puts back the placement it saved on the way in, maximized or not. Known gap: the un-maximize in
+//! full screen replaces the window's normal rect, so after a maximized window's round trip, un-maximizing it gives a
+//! window the size of the monitor instead of its earlier normal size.
 //! craft-ui-shell's screen modes keep full screen and maximized apart the other way round (restore, then full
 //! screen); both stay until the winit in Cargo.lock has the fix.
 
