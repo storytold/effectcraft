@@ -188,23 +188,34 @@ pub(super) fn drag_ratio(start: [f64; 2], cur: [f64; 2], axes: [bool; 2], unifor
     [0, 1].map(|k| if axes[k] && start[k].abs() > 1e-3 { cur[k] / start[k] } else { 1.0 })
 }
 
-/// Snap a handle drag (#252): the handle (`h`, layer pixels from the anchor point `a` as the
-/// drag began; `l2c` that layer space → comp) at scale ratio `f` goes through `snap` (a comp
+/// The handle being dragged on a layer's transform box (#252): where it sits and how the drag may
+/// move it, which `snap_handle` needs besides the scale ratio and the snapping itself.
+pub(super) struct HandleDrag<'a> {
+    /// The handle, layer pixels from the anchor point as the drag began.
+    pub handle: [f64; 2],
+    /// The anchor point, layer pixels.
+    pub anchor: [f64; 2],
+    /// Layer space → comp space.
+    pub l2c: &'a Mat3,
+    /// The axes the handle scales (an edge handle scales one, a corner both).
+    pub axes: [bool; 2],
+    /// Shift: keep the aspect ratio.
+    pub uniform: bool,
+}
+
+impl<'a> HandleDrag<'a> {
+    pub(super) fn new(handle: [f64; 2], anchor: [f64; 2], l2c: &'a Mat3, axes: [bool; 2], uniform: bool) -> Self {
+        Self { handle, anchor, l2c, axes, uniform }
+    }
+}
+
+/// Snap a handle drag (#252): the handle `d` at scale ratio `f` goes through `snap` (a comp
 /// point → its correction), and the ratio that puts the handle where it snapped comes back.
 /// A `uniform` drag slides the handle along its line from the anchor point to the nearer snapped
 /// line, one that takes it no further than `tol` (the snap distance, comp pixels) along the other
 /// axis; otherwise each scaled axis takes the snapped point.
-#[allow(clippy::too_many_arguments)]
-pub(super) fn snap_handle(
-    f: [f64; 2],
-    h: [f64; 2],
-    a: [f64; 2],
-    l2c: &Mat3,
-    axes: [bool; 2],
-    uniform: bool,
-    tol: f64,
-    snap: impl FnOnce([f64; 2]) -> [f64; 2],
-) -> [f64; 2] {
+pub(super) fn snap_handle(f: [f64; 2], d: &HandleDrag, tol: f64, snap: impl FnOnce([f64; 2]) -> [f64; 2]) -> [f64; 2] {
+    let HandleDrag { handle: h, anchor: a, l2c, axes, uniform } = *d;
     let at = |f: [f64; 2]| {
         let q = l2c.apply(gv2(a[0] + f[0] * h[0], a[1] + f[1] * h[1]));
         [q.x, q.y]

@@ -1393,7 +1393,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 let f = drag_ratio(start_local, [lp.x - anchor[0], lp.y - anchor[1]], axes, uniform);
                 // The handle snaps (to the comp's and other layers' edges, corners and centres),
                 // so a layer scales exactly to them, e.g. to the comp's size.
-                let f = snap_handle(f, handle, anchor, &l2c, axes, uniform, vt::SNAP_PX / map.zoom.max(1e-3) as f64, |p| {
+                let f = snap_handle(f, &HandleDrag::new(handle, anchor, &l2c, axes, uniform), vt::SNAP_PX / map.zoom.max(1e-3) as f64, |p| {
                     vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods)
                 });
                 let landed = l2c.apply(gv2(anchor[0] + f[0] * handle[0], anchor[1] + f[1] * handle[1]));
@@ -1905,12 +1905,12 @@ mod view;
 
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
-#[cfg(test)]
-use geometry::{box_corners, project_clipped};
 use geometry::{
-    cam_state, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box, rotate_value, selected_others,
+    HandleDrag, cam_state, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box, rotate_value, selected_others,
     snap_handle, turn_delta,
 };
+#[cfg(test)]
+use geometry::{box_corners, project_clipped};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
