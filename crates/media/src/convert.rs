@@ -38,6 +38,21 @@ impl AlphaOp {
     pub(crate) fn float_curve(self) -> FloatCurve {
         self.float
     }
+    /// A source sample, with float RGB encoded the same way as a floating-point image.
+    pub(crate) fn rgba(self, rgb: [f32; 3], alpha: f32, floating: bool, coverage: f32) -> Px {
+        let rgb = if floating && self.mode == AlphaMode::Premultiplied {
+            let inv = if alpha > 0.0 { 1.0 / alpha } else { 0.0 };
+            rgb.map(|v| self.float(v * inv) * alpha)
+        } else if floating {
+            rgb.map(|v| self.float(v))
+        } else {
+            rgb
+        };
+        let pixel = self.apply(rgb, alpha);
+        // Interpret the source against its original alpha and matte before applying the
+        // mask. Ignore Alpha deliberately ignores both source and mask coverage.
+        if self.mode == AlphaMode::Ignore { pixel } else { pixel.map(|v| v * coverage) }
+    }
     /// A linear float value as the compositor takes it.
     #[inline(always)]
     fn float(self, v: f32) -> f32 {
@@ -57,7 +72,13 @@ impl AlphaOp {
                 // premultiplied against a matte colour m: c = s·a + m·(1−a) → s·a = c − m·(1−a)
                 let k = 1.0 - a;
                 let m = self.matte;
-                [(c[0] - m[0] * k).max(0.0), (c[1] - m[1] * k).max(0.0), (c[2] - m[2] * k).max(0.0), a]
+                let unmatte = |value: f32, matte: f32| {
+                    let value = value - matte * k;
+                    // `max` may retain negative zero depending on the platform. Keep
+                    // clamped premultiplied samples bit-identical, including transparent RGB.
+                    if value > 0.0 { value } else { 0.0 }
+                };
+                [unmatte(c[0], m[0]), unmatte(c[1], m[1]), unmatte(c[2], m[2]), a]
             }
         }
     }
