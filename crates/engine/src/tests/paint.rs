@@ -620,3 +620,62 @@ fn puppet_pin_recording_makes_keys_at_the_frame_rate() {
     assert_eq!(r["frames"], 9, "50 %: half the frames");
     assert!(s.execute("puppet.recordPin", json!({"layer": id, "pin": pin, "samples": []})).is_err());
 }
+
+/// #2866: a project saved before the Puppet effect kept a solver version opens with the first solve,
+/// so its rigs look as they did: each moving pin holds its nearest mesh vertex (at the pin's offset
+/// from it), and the frame draws differently from the same rig on the current solve. Saving and
+/// opening it again keeps that, and rigs made now get the current solve.
+#[test]
+fn a_puppet_rig_saved_before_the_solver_version_keeps_its_look() {
+    use effectcraft_effects::puppet::{SOLVER_CURRENT, SOLVER_ORIGINAL, SOLVER_VERSION};
+    let (mut s, id) = setup();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [12, 31]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [87, 33]})).unwrap();
+    s.set_time(Tick::from_seconds_f64(1.0));
+    s.execute("puppet.movePin", json!({"layer": id, "pin": "Puppet Pin 2", "position": [97, 5]})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let version = |s: &Session| layer(s, id).effects().unwrap().groups().next().unwrap().get(SOLVER_VERSION).map(|p| p.value.as_enum());
+    assert_eq!(version(&s), Some(SOLVER_CURRENT), "a new rig");
+    let at = |v: &Value| [v[0].as_f64().unwrap(), v[1].as_f64().unwrap()];
+    let deformed = |s: &mut Session, t: f64| -> Vec<[f64; 2]> {
+        let info = s.execute("puppet.info", json!({"layer": id, "time": t})).unwrap();
+        info["meshes"][0]["deformed"].as_array().unwrap().iter().map(at).collect()
+    };
+    let current = deformed(&mut s, 1.0);
+    let current_frame = s.render(cid, Tick::from_seconds_f64(1.0), RenderOpts::default());
+
+    // The project as an earlier version saved it: no solver version.
+    let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(id)).unwrap();
+    let fx = l.props.sub_mut("effects").unwrap().children.iter_mut().find_map(|n| match n {
+        effectcraft_project::Node::Group(g) => Some(g),
+        _ => None,
+    });
+    fx.unwrap().children.retain(|c| c.match_id() != SOLVER_VERSION);
+    let dir = std::env::temp_dir().join(format!("ec-2866-saved-rig-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.ecproj").to_string_lossy().to_string();
+    std::fs::write(&path, s.project.to_file_json().unwrap()).unwrap();
+    let mut old = Session::default();
+    old.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(version(&old), Some(SOLVER_ORIGINAL));
+
+    let rest = deformed(&mut old, 0.0);
+    let first = deformed(&mut old, 1.0);
+    let (r2, p2) = ([87.0, 33.0], [97.0, 5.0]);
+    let v =
+        (0..rest.len()).min_by(|a, b| (rest[*a][0] - r2[0]).hypot(rest[*a][1] - r2[1]).total_cmp(&(rest[*b][0] - r2[0]).hypot(rest[*b][1] - r2[1]))).unwrap();
+    let held = [p2[0] + rest[v][0] - r2[0], p2[1] + rest[v][1] - r2[1]];
+    assert!((first[v][0] - held[0]).hypot(first[v][1] - held[1]) < 1e-3, "the pin's nearest vertex is at {:?}, not {held:?}", first[v]);
+    let apart = current.iter().zip(&first).map(|(a, b)| (a[0] - b[0]).hypot(a[1] - b[1])).fold(0.0, f64::max);
+    assert!(apart > 0.5, "the first solve put the mesh within {apart} px of the current one");
+    let first_frame = old.render(cid, Tick::from_seconds_f64(1.0), RenderOpts::default());
+    assert!(first_frame.data != current_frame.data, "the frame draws as on the current solve");
+
+    // Saved again and opened: still the first solve.
+    old.execute("file.save", json!({"path": path})).unwrap();
+    let mut again = Session::default();
+    again.execute("file.open", json!({"path": path})).unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+    assert_eq!(version(&again), Some(SOLVER_ORIGINAL));
+    assert_eq!(deformed(&mut again, 1.0), first);
+}

@@ -73,15 +73,15 @@ pub struct Handles {
 
 /// Sparse symmetric matrix in row maps (assembly), then CSR for the solve.
 #[derive(Clone)]
-struct Sparse {
+pub(super) struct Sparse {
     rows: Vec<BTreeMap<usize, f64>>,
 }
 
 impl Sparse {
-    fn new(n: usize) -> Sparse {
+    pub(super) fn new(n: usize) -> Sparse {
         Sparse { rows: vec![BTreeMap::new(); n] }
     }
-    fn add(&mut self, i: usize, j: usize, v: f64) {
+    pub(super) fn add(&mut self, i: usize, j: usize, v: f64) {
         *self.rows[i].entry(j).or_insert(0.0) += v;
     }
 }
@@ -107,7 +107,7 @@ impl Csr {
 
 /// Solve `A x = b` restricted to the free unknowns (`free[i]`), with the fixed unknowns at
 /// their values in `x`. Jacobi-preconditioned conjugate gradients, starting from `x`.
-fn solve(a: &Sparse, b: &[f64], x: &mut [f64], free: &[bool]) {
+pub(super) fn solve(a: &Sparse, b: &[f64], x: &mut [f64], free: &[bool]) {
     let n = b.len();
     let idx: Vec<usize> = (0..n).filter(|i| free[*i]).collect();
     if idx.is_empty() {
@@ -725,7 +725,7 @@ fn add_bending(a: &mut Sparse, rest: &[[f64; 2]], tris: &[[usize; 3]], lambda: f
     }
 }
 
-fn mean_edge2(rest: &[[f64; 2]], tris: &[[usize; 3]]) -> f64 {
+pub(super) fn mean_edge2(rest: &[[f64; 2]], tris: &[[usize; 3]]) -> f64 {
     if tris.is_empty() {
         return 1.0;
     }

@@ -161,6 +161,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.key.advancedspill", "ultraSettings/tolerance") => Value::Scalar(100.0),
         // Transition: Block Dissolve's blocks had hard edges.
         ("ec.transition.blockdissolve", "softEdges") => Value::Bool(false),
+        // Distort: Puppet rigs keep the solve and drawing they were made with (#2866).
+        ("ec.distort.puppet", "solverVersion") => Value::Enum(crate::puppet::SOLVER_ORIGINAL),
         _ => return None,
     })
 }

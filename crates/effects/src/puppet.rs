@@ -18,8 +18,11 @@
 //! finer along a smooth interpolation of the solve (bilinear sampling, averaged where the mesh
 //! squeezes the image; 16 coverage samples per pixel for the outline; Overlap pins' In Front
 //! deciding which triangles draw on top).
+//!
+//! Instances saved with the first solve keep it ([`SOLVER_VERSION`], [`legacy`]).
 
 pub mod arap;
+mod legacy;
 pub mod mesh;
 
 use std::collections::HashMap;
@@ -36,6 +39,20 @@ pub use mesh::{Mesh, MeshOpts};
 
 /// Effect id of the Puppet effect.
 pub const ID: &str = "ec.distort.puppet";
+
+/// The hidden parameter saving which solve and drawing an instance uses, so a rig keeps its look
+/// when the solver changes. Instances saved before it existed open with [`SOLVER_ORIGINAL`]
+/// (`migrate::legacy_default`); new ones get [`SOLVER_CURRENT`].
+pub const SOLVER_VERSION: &str = "solverVersion";
+/// The first solve: pins hold their nearest vertex, straight triangles (see [`legacy`]).
+pub const SOLVER_ORIGINAL: u32 = 1;
+/// Pins hold the point under them, the area-keeping solve, smooth drawing.
+pub const SOLVER_CURRENT: u32 = 2;
+
+/// Whether `params` are of an instance on the first solve.
+fn original(params: &Params) -> bool {
+    params.get(SOLVER_VERSION).map(Value::as_enum) == Some(SOLVER_ORIGINAL)
+}
 
 /// Puppet pin types (the five Puppet tools).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -95,7 +112,10 @@ pub fn specs() -> Vec<EffectSpec> {
         id: ID,
         name: "Puppet",
         category: "Distort",
-        params: vec![p("refinement", "Mesh Rotation Refinement", Value::Scalar(20.0), slider(0.0, 100.0, 0.0, 100.0, 0))],
+        params: vec![
+            p("refinement", "Mesh Rotation Refinement", Value::Scalar(20.0), slider(0.0, 100.0, 0.0, 100.0, 0)),
+            p(SOLVER_VERSION, "Solver Version", Value::Enum(SOLVER_CURRENT), ParamUi::Hidden),
+        ],
         render,
         gpu: false,
         float: true,
@@ -432,6 +452,12 @@ pub fn held_point(mesh: &Mesh, rest: [f64; 2]) -> Option<([usize; 3], [f64; 3])>
     locate(mesh, rest).filter(|(_, bary)| bary.iter().all(|l| *l < 1.0 - 1e-6))
 }
 
+/// [`held_point`] for an instance with `params`: on the first solve every moving pin holds its
+/// nearest vertex, so `None`.
+pub fn held_point_in(params: &Params, mesh: &Mesh, rest: [f64; 2]) -> Option<([usize; 3], [f64; 3])> {
+    if original(params) { None } else { held_point(mesh, rest) }
+}
+
 /// Map a point of the deformed mesh back to rest space (barycentric through the triangle that
 /// contains it, or the nearest vertex's offset).
 pub fn unmap(mesh: &Mesh, deformed: &[[f64; 2]], p: [f64; 2]) -> [f64; 2] {
@@ -470,6 +496,9 @@ fn bary(a: [f64; 2], b: [f64; 2], c: [f64; 2], p: [f64; 2]) -> Option<[f64; 3]> 
 }
 
 fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
+    if original(ctx.params) {
+        return legacy::render(ctx, buf);
+    }
     let meshes = parse(ctx.params);
     if meshes.is_empty() {
         return buf;
@@ -561,16 +590,48 @@ fn held_points(mesh: &Mesh, pins: &[Pin]) -> Vec<([usize; 3], [f64; 3])> {
     pins.iter().filter(|p| p.kind.moves()).filter_map(|p| held_point(mesh, p.rest)).collect()
 }
 
+/// Most held points [`hold_points`] solves together exactly. The system over them is dense, so this
+/// bounds one solve to `HOLD_EXACT_MAX²` values and about `HOLD_EXACT_MAX³` steps, however many
+/// pins a rig has.
+const HOLD_EXACT_MAX: usize = 128;
+/// Passes over the points of a group too large to solve exactly (see [`hold_points`]).
+const HOLD_SWEEPS: usize = 32;
+
+/// One held point's row of `A` (see [`hold_points`]): its triangle's vertices, their coefficients
+/// `l_k (q − r_k)` (the same for x and y), and the offset to cancel.
+type HoldRow = ([usize; 3], [[f64; 2]; 3], [f64; 2]);
+
+/// `a_i · a_j` for two rows of `A`: rows meet only through the vertices they share.
+fn rows_meet(i: &HoldRow, j: &HoldRow) -> f64 {
+    let mut d = 0.0;
+    for (ki, vi) in i.0.iter().enumerate() {
+        for (kj, vj) in j.0.iter().enumerate() {
+            if vi == vj {
+                d += i.1[ki][0] * j.1[kj][0] + i.1[ki][1] * j.1[kj][1];
+            }
+        }
+    }
+    d
+}
+
 /// Bend the vertex gradients so the smoothed map takes each held point where the solve did: the
 /// least change to the gradients that cancels the curve's offset from the linear map at every held
 /// point at once. A point's offset is linear in its triangle's three gradients, so the change is
-/// `Aᵀ y` with `A Aᵀ y` the offsets, one small system over the held points (points that share a
-/// vertex pull on the same gradient, and are solved together rather than one after another). The
-/// map along an edge still depends only on its two vertices, so the change leaves no cracks.
+/// `Aᵀ y` with `A Aᵀ y` the offsets (points that share a vertex pull on the same gradient, and are
+/// solved together rather than one after another). Points meet only through shared vertices, so
+/// the system splits into groups of points linked that way, each solved on its own; a group of up
+/// to [`HOLD_EXACT_MAX`] points exactly, a larger one by [`HOLD_SWEEPS`] passes that correct one
+/// point at a time (each pass takes every point nearer its spot, towards the same answer), so the
+/// work grows only linearly with the pin count. The map along an edge still depends only on its
+/// two vertices, so the change leaves no cracks.
 fn hold_points(mesh: &Mesh, grads: &mut [[f64; 4]], held: &[([usize; 3], [f64; 3])]) {
-    // Each point's row of `A`: its triangle's vertices with their coefficients `l_k (q − r_k)`,
-    // the same for x and y, and the offset to cancel.
-    let rows: Vec<([usize; 3], [[f64; 2]; 3], [f64; 2])> = held
+    hold_points_within(mesh, grads, held, HOLD_EXACT_MAX);
+}
+
+/// [`hold_points`] with groups of up to `max_exact` points solved exactly. Returns the most points
+/// one dense system held.
+fn hold_points_within(mesh: &Mesh, grads: &mut [[f64; 4]], held: &[([usize; 3], [f64; 3])], max_exact: usize) -> usize {
+    let rows: Vec<HoldRow> = held
         .iter()
         .filter_map(|(t, l)| {
             let v = [*mesh.verts.get(t[0])?, *mesh.verts.get(t[1])?, *mesh.verts.get(t[2])?];
@@ -582,40 +643,93 @@ fn hold_points(mesh: &Mesh, grads: &mut [[f64; 4]], held: &[([usize; 3], [f64; 3
             (norm >= 1e-12 && o.iter().all(|x| x.is_finite())).then_some((*t, a, o))
         })
         .collect();
-    let n = rows.len();
-    // `A Aᵀ` beside the offsets: rows meet only through the vertices they share.
-    let mut m: Vec<Vec<f64>> = rows
+    // Groups of points linked through shared vertices: union-find, each link pointing to a lower
+    // point, with each vertex's first point.
+    fn find(root: &mut [usize], mut i: usize) -> usize {
+        while let Some(&p) = root.get(i)
+            && p != i
+        {
+            let up = root.get(p).copied().unwrap_or(p);
+            if let Some(r) = root.get_mut(i) {
+                *r = up;
+            }
+            i = up;
+        }
+        i
+    }
+    let mut root: Vec<usize> = (0..rows.len()).collect();
+    let mut first: HashMap<usize, usize> = HashMap::new();
+    for (i, (t, _, _)) in rows.iter().enumerate() {
+        for v in t {
+            let j = *first.entry(*v).or_insert(i);
+            let (a, b) = (find(&mut root, i), find(&mut root, j));
+            if let Some(r) = root.get_mut(a.max(b)) {
+                *r = a.min(b);
+            }
+        }
+    }
+    let mut groups: Vec<Vec<&HoldRow>> = vec![vec![]; rows.len()];
+    for (i, row) in rows.iter().enumerate() {
+        let r = find(&mut root, i);
+        if let Some(g) = groups.get_mut(r) {
+            g.push(row);
+        }
+    }
+    // Groups share no vertex, so each changes gradients no other group reads.
+    let mut largest = 0;
+    for group in groups.iter().filter(|g| !g.is_empty()) {
+        if group.len() <= max_exact {
+            hold_exactly(grads, group);
+            largest = largest.max(group.len());
+        } else {
+            hold_by_sweeps(grads, group);
+        }
+    }
+    largest
+}
+
+/// Add `y_x`, `y_y` times a row of `A` to the gradients it reads.
+fn step_gradients(grads: &mut [[f64; 4]], (t, a, _): &HoldRow, y: [f64; 2]) {
+    for k in 0..3 {
+        let step = [y[0] * a[k][0], y[0] * a[k][1], y[1] * a[k][0], y[1] * a[k][1]];
+        if let Some(gk) = grads.get_mut(t[k])
+            && step.iter().all(|x| x.is_finite())
+        {
+            for (g, d) in gk.iter_mut().zip(step) {
+                *g += d;
+            }
+        }
+    }
+}
+
+/// One group's `A Aᵀ y = o`, solved exactly (dense, so only for small groups).
+fn hold_exactly(grads: &mut [[f64; 4]], group: &[&HoldRow]) {
+    let n = group.len();
+    let mut m: Vec<Vec<f64>> = group
         .iter()
-        .map(|(ti, ai, oi)| {
-            let mut r: Vec<f64> = rows
-                .iter()
-                .map(|(tj, aj, _)| {
-                    let mut d = 0.0;
-                    for (ki, vi) in ti.iter().enumerate() {
-                        for (kj, vj) in tj.iter().enumerate() {
-                            if vi == vj {
-                                d += ai[ki][0] * aj[kj][0] + ai[ki][1] * aj[kj][1];
-                            }
-                        }
-                    }
-                    d
-                })
-                .collect();
-            r.extend(oi);
+        .map(|ri| {
+            let mut r: Vec<f64> = group.iter().map(|rj| rows_meet(ri, rj)).collect();
+            r.extend(ri.2);
             r
         })
         .collect();
     let Some(y) = solve_dense(&mut m, n) else { return };
-    for ((t, a, _), y) in rows.iter().zip(y) {
-        for k in 0..3 {
-            let step = [y[0] * a[k][0], y[0] * a[k][1], y[1] * a[k][0], y[1] * a[k][1]];
-            if let Some(gk) = grads.get_mut(t[k])
-                && step.iter().all(|x| x.is_finite())
-            {
-                for (g, d) in gk.iter_mut().zip(step) {
-                    *g += d;
-                }
-            }
+    for (row, y) in group.iter().zip(y) {
+        step_gradients(grads, row, y);
+    }
+}
+
+/// One group's points held by cyclic projection: each step makes one point's offset zero by the
+/// least change to its gradients. The passes converge on the exact answer, slowly where points
+/// pull nearly the same way; a fixed number of them bounds the work.
+fn hold_by_sweeps(grads: &mut [[f64; 4]], group: &[&HoldRow]) {
+    let own: Vec<f64> = group.iter().map(|r| rows_meet(r, r)).collect();
+    for _ in 0..HOLD_SWEEPS {
+        for (row, own) in group.iter().zip(&own) {
+            let (t, a, _) = row;
+            let Some(g) = t.iter().map(|v| grads.get(*v).copied()).collect::<Option<Vec<_>>>().filter(|_| *own >= 1e-12) else { continue };
+            let off = [0, 1].map(|c| (0..3).map(|k| a[k][0] * g[k][2 * c] + a[k][1] * g[k][2 * c + 1]).sum::<f64>());
+            step_gradients(grads, row, off.map(|o| -o / own));
         }
     }
 }
@@ -1013,12 +1127,13 @@ pub fn pin_count(fx: &PropGroup) -> usize {
 
 /// The deformed mesh for overlays: mesh, deformed vertices (layer space) per mesh group uid.
 pub fn overlay(buf: &Buf, params: &Params) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
-    let refine = refinement_rounds(params);
+    let first = original(params);
+    let refine = if first { legacy::rounds(params) } else { refinement_rounds(params) };
     parse(params)
         .into_iter()
         .map(|m| {
             let mesh = mesh_for(buf, &m);
-            let def = solve_shared(&mesh, &m.pins, refine).to_vec();
+            let def = if first { legacy::solve(&mesh, &m.pins, refine) } else { solve_shared(&mesh, &m.pins, refine).to_vec() };
             (m.uid, mesh, def, m.pins)
         })
         .collect()

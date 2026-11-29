@@ -125,11 +125,12 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
                 // Choose the position that keeps everything where it is, so adding a pin to a bent
                 // mesh moves nothing (After Effects, #318). A moving pin holds a point at `position`,
                 // which is where that point is now (on the mesh, the click itself; just off it, the
-                // rest point can still be on the mesh). Otherwise it holds its nearest vertex at
-                // `position + (vertex - rest)` (puppet::solve).
+                // rest point can still be on the mesh). Otherwise, and always on a rig saved with
+                // the first solve, it holds its nearest vertex at `position + (vertex - rest)`
+                // (puppet::solve).
                 let now = kind
                     .moves()
-                    .then(|| match puppet::held_point(mesh, rest) {
+                    .then(|| match puppet::held_point_in(&params, mesh, rest) {
                         Some((tri, bary)) => tri.iter().zip(bary).try_fold([0.0, 0.0], |a, (v, l)| def.get(*v).map(|d| [a[0] + l * d[0], a[1] + l * d[1]])),
                         None => (0..mesh.verts.len().min(def.len()))
                             .min_by(|a, b| dist2(mesh.verts[*a], rest).total_cmp(&dist2(mesh.verts[*b], rest)))

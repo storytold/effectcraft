@@ -643,9 +643,12 @@ fn a_sheet_dragged_over_the_mesh_stays_whole() {
 
 #[test]
 fn a_pin_with_no_number_for_a_position_draws_nothing_and_does_not_crash() {
-    let fx = puppet_fx(&[(PinKind::Position, [14.0, 30.0], [14.0, 30.0]), (PinKind::Position, [50.0, 30.0], [f64::NAN, 10.0])]);
-    let out = run(&fx, test_image());
-    assert!(out.img.data.iter().all(|p| p.iter().all(|c| c.is_finite())));
+    let mut fx = puppet_fx(&[(PinKind::Position, [14.0, 30.0], [14.0, 30.0]), (PinKind::Position, [50.0, 30.0], [f64::NAN, 10.0])]);
+    for version in [SOLVER_CURRENT, SOLVER_ORIGINAL] {
+        fx.get_mut(SOLVER_VERSION).unwrap().value = Value::Enum(version);
+        let out = run(&fx, test_image());
+        assert!(out.img.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "solver {version}");
+    }
 }
 
 /// The stress test for how the mesh shares out a pull: a bar of four squares with a pin at the
@@ -1204,4 +1207,70 @@ fn two_points_held_in_one_triangle_both_stay_put() {
         let off = off[0].hypot(off[1]);
         assert!(off < 1e-6, "point {l:?}: drawn {off} px from where it holds");
     }
+}
+
+/// A strip of squares `side` px wide, `cols` long, split into triangles that each share vertices
+/// with the next, bent by a non-affine map so the smoothed drawing strays from the linear one.
+fn bent_strip(cols: usize, side: f64) -> (Mesh, Vec<[f64; 2]>) {
+    let mut verts = vec![];
+    for i in 0..=cols {
+        verts.push([i as f64 * side, 0.0]);
+        verts.push([i as f64 * side, side]);
+    }
+    let mut tris = vec![];
+    for i in 0..cols {
+        let (t0, b0, t1, b1) = (2 * i, 2 * i + 1, 2 * i + 2, 2 * i + 3);
+        tris.push([t0, b0, t1]);
+        tris.push([t1, b0, b1]);
+    }
+    let def = verts.iter().map(|v| [v[0], v[1] + v[0] * v[0] / (4.0 * side)]).collect();
+    (Mesh { verts, tris, outline: vec![] }, def)
+}
+
+/// How far the smoothed map (see `smooth_mesh_holding`) draws the farthest of `held` from where the
+/// solve put it, with gradients `g`.
+fn farthest_held(mesh: &Mesh, g: &[[f64; 4]], held: &[([usize; 3], [f64; 3])]) -> f64 {
+    let v = &mesh.verts;
+    held.iter()
+        .map(|(t, l)| {
+            let q = [0, 1].map(|c| l[0] * v[t[0]][c] + l[1] * v[t[1]][c] + l[2] * v[t[2]][c]);
+            let mut off = [0.0, 0.0];
+            for k in 0..3 {
+                let (i, e) = (t[k], [q[0] - v[t[k]][0], q[1] - v[t[k]][1]]);
+                off[0] += l[k] * (g[i][0] * e[0] + g[i][1] * e[1]);
+                off[1] += l[k] * (g[i][2] * e[0] + g[i][3] * e[1]);
+            }
+            off[0].hypot(off[1])
+        })
+        .fold(0.0, f64::max)
+}
+
+/// The points pins hold inside triangles are solved together exactly in groups of points that
+/// share vertices, up to a budget per group, so no dense system is larger than the budget however
+/// many pins a rig has. Past the budget a group is corrected point by point for a bounded number of
+/// passes, which still takes every point most of the way to its spot. Groups each within the
+/// budget stay exact, however many points they have between them.
+#[test]
+fn held_points_are_exact_within_the_budget_and_near_their_spots_past_it() {
+    let (mesh, def) = bent_strip(12, 100.0);
+    let at = |tris: std::ops::Range<usize>| -> Vec<([usize; 3], [f64; 3])> { tris.map(|k| (mesh.tris[k], [0.5, 0.3, 0.2])).collect() };
+    // (farthest point from its spot, most points in one dense system)
+    let held_by = |held: &[([usize; 3], [f64; 3])], budget: usize| {
+        let mut g = vertex_gradients(&mesh, &def);
+        let dense = hold_points_within(&mesh, &mut g, held, budget);
+        assert!(g.iter().flatten().all(|x| x.is_finite()));
+        assert!(dense <= budget, "a dense system of {dense} points, over the budget of {budget}");
+        (farthest_held(&mesh, &g, held), dense)
+    };
+    // One group of 6 points: triangles next to each other share vertices.
+    let group = at(0..6);
+    let unheld = farthest_held(&mesh, &vertex_gradients(&mesh, &def), &group);
+    assert!(unheld > 1.0, "the bend should draw the points off their spots: {unheld} px");
+    let (exact, _) = held_by(&group, 6);
+    assert!(exact < 1e-6, "at the budget: {exact} px off");
+    let (swept, _) = held_by(&group, 5);
+    assert!(swept < unheld / 10.0, "just past the budget: {swept} px off, {unheld} px uncorrected");
+    // Two groups of 4 that share no vertex, 8 points in all, with a budget of 4: both exact.
+    let apart: Vec<_> = at(0..4).into_iter().chain(at(14..18)).collect();
+    assert!(held_by(&apart, 4).0 < 1e-6);
 }
