@@ -5126,7 +5126,9 @@ mod tests {
         let movie = generated_h264_movie(96, 96, 2);
         let in_flight = *movie.b_frames.iter().find(|&&i| (31..40).contains(&i)).expect("an in-flight B picture");
         let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
-        let media = open_isobmff_with_workers("cancelled-switch.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        // One worker leaves the B picture in the presentation reorder buffer without making
+        // the submitted-picture boundary depend on how quickly background workers finish.
+        let media = open_isobmff_with_workers("cancelled-switch.mp4", source.clone(), 1).expect("shared route").expect("opens");
         source.reads[0].store(0, Ordering::Relaxed);
         // Leave draft pictures in flight.
         let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
