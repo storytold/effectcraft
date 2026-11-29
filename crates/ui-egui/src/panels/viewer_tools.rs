@@ -662,6 +662,11 @@ fn toggle_popup(ui: &egui::Ui, id: &str) {
     ui.data_mut(|d| d.insert_temp(pid, !open));
 }
 
+/// Clear the open flag [`toggle_popup`] flips, for a control that acts without its popup.
+fn close_popup(ui: &egui::Ui, id: &str) {
+    ui.data_mut(|d| d.insert_temp(egui::Id::unique(id).with("open"), false));
+}
+
 /// A magnification ratio dropdown (the Composition and Layer panels' footers): `zoom` is the
 /// shown magnification and `current` the stored one (None = fit), both in points per pixel.
 /// Returns the chosen magnification (`Some(None)` = Fit).
@@ -686,8 +691,11 @@ pub(crate) fn magnification_menu(
         crate::i18n::tr("Middle click: Fit")
     ));
     app.auto.add_response(auto_id, &response, "Magnification");
-    // A middle click goes straight back to Fit (keeping Fit up to 100% when that is on).
+    // A middle click goes straight back to Fit (keeping Fit up to 100% when that is on). It also
+    // closes the list if a click had opened it: returning here skips `popup`, and a press on the
+    // box doesn't count as outside the list, so nothing else would close it.
     if response.clicked_by(egui::PointerButton::Middle) {
+        close_popup(ui, &pop);
         return Some((None, fit_up));
     }
     if response.clicked() {
