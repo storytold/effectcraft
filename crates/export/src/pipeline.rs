@@ -627,9 +627,9 @@ impl<'a> Cx<'a> {
     pub(crate) fn settle_serial_renderer(&self, comp: &Comp, first: u64, end: u64, mut pending: impl FnMut(u64) -> bool) {
         let end = end.min(first.saturating_add((1 + PROBE_FRAMES + PROBE_CPU_FRAMES) as u64));
         let frames: Vec<_> = std::iter::once(first).chain((first + 1..end).filter(|&i| pending(i))).collect();
-        self.timed(Stage::Render, || {
-            drop(self.probe(&frames, &|i, on| drop(self.frame_on(comp, i, on))));
-        });
+        // Selected passes are not timed here. Reporting the discarded probe alone as render
+        // time would omit every render that produced the selected EXR pixels.
+        drop(self.probe(&frames, &|i, on| drop(self.frame_on(comp, i, on))));
         // None of these frames was written. The real composite renders record their own times.
         if let Some(ft) = &self.frame_times {
             ft.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
