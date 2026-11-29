@@ -1481,6 +1481,23 @@ fn set_text_selected_changes_nothing_when_no_selected_layer_qualifies() {
     }
 }
 
+/// An explicit `layers` list reaches those layers, not the selection, and skips locked and
+/// non-text ones (the Character eyedropper's armed layers, #2862).
+#[test]
+fn set_text_layers_reach_the_listed_text_layers_whatever_is_selected() {
+    let (mut s, a, b, solid) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    let d = s.execute("layer.newText", json!({"text": "Four", "size": 44})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [d], "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, c]})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute_checked("layer.setText", json!({"layers": [a, b, solid, d], "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0), "the listed text layers change");
+    assert_ne!(doc(&s, c).size, 24.0, "a selected layer that is not listed stays");
+    assert_ne!(doc(&s, d).size, 24.0, "a listed locked layer stays");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+}
+
 #[test]
 fn set_text_with_a_range_stays_on_the_edited_layer() {
     let (mut s, a, b, _) = two_selected();

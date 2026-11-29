@@ -75,6 +75,23 @@ pub fn text_target(app: &EffectcraftApp) -> Option<TextTarget> {
     effectcraft_engine::render::text::source_text(&ectx, layer).map(|d| TextTarget { layer: layer.id.0, doc: d, range: None })
 }
 
+/// The layers an eyedropper armed on `tt` samples into: none past the edited one with a character
+/// range, else the selected text layers, in selection order, as a whole-layer change reaches them
+/// (`layer.setText` leaves the locked ones alone).
+fn pick_layers(app: &EffectcraftApp, tt: &TextTarget) -> Vec<u64> {
+    let Some(comp) = app.session.active_comp().filter(|_| tt.range.is_none()) else {
+        return Vec::new();
+    };
+    app.session
+        .state
+        .selected_layers
+        .iter()
+        .filter_map(|id| comp.layer(*id))
+        .filter(|l| matches!(l.source, effectcraft_engine::project::LayerSource::Text))
+        .map(|l| l.id.0)
+        .collect()
+}
+
 /// A small toggle button at `r` showing `label` (semibold 13 when `bold`, else 12), filled with
 /// the accent while `on`; returns whether it was clicked. It only reports the click: the caller
 /// decides the new state.
@@ -362,7 +379,7 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 app.ui.status.clear();
             } else if let Some(tt) = &target {
                 app.ui.fx_pick = None;
-                app.ui.text_color_pick = Some(TextColorPick { layer: tt.layer, field: key.into(), range: tt.range });
+                app.ui.text_color_pick = Some(TextColorPick { layer: tt.layer, field: key.into(), range: tt.range, layers: pick_layers(app, tt) });
                 app.ui.status = crate::i18n::tr_args("Click in the Composition panel to sample text {}", &[&label]);
             }
         }

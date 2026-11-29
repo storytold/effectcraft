@@ -1,7 +1,7 @@
 use super::create::{apply_text_params, text_range_p};
 use super::{
     EngineError, GroupKind, Ids, ItemId, KV, LayerId, LayerSource, MaskMode, Node, Project, PropGroup, Result, Session, TextDoc, Value, b_p, bad, build, json,
-    layer_mut, layer_p, merge_p, str_p,
+    layer_mut, layer_p, layers_or, merge_p, str_p,
 };
 
 /// Add a tool-shaped mask in one document edit, then request its Timeline controls separately.
@@ -162,8 +162,16 @@ fn shape_item_target(proj: &mut Project, cid: ItemId, lid: LayerId, group_uid: O
 /// The layers `layer.setText` changes: `layer` (or the first selected layer). With `selected` (the
 /// Character, Paragraph and Properties panels pass it) and that layer selected, every selected,
 /// unlocked text layer instead, as in After Effects (#2862), and none when no layer qualifies. A
-/// `range` belongs to one layer's text, so it never reaches the others.
+/// `range` belongs to one layer's text, so it never reaches the others. An explicit `layers` list
+/// (the Character eyedropper passes the layers it was armed on) changes those of them that are
+/// unlocked text layers, whatever is selected now.
 fn set_text_layers(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
+    if p.get("layers").is_some_and(Value::is_array) && p.get("range").is_none() {
+        let (cid, ids) = layers_or(s, p, &[])?;
+        let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+        let text = |id: &LayerId| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text) && !l.switches.locked);
+        return Ok((cid, ids.into_iter().filter(text).collect()));
+    }
     let (cid, lid) = layer_p(s, p, "layer.setText")?;
     if b_p(p, "selected") != Some(true) || p.get("range").is_some() || !s.state.selected_layers.contains(&lid) {
         return Ok((cid, vec![lid]));
