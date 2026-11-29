@@ -416,8 +416,8 @@ fn move_target(s: &Session, e: &TextEdit, doc: &TextDoc, to: &str) -> Result<(us
     Ok(match to {
         "left" if collapse => (lo, None),
         "right" if collapse => (hi, None),
-        "left" => (e.caret.saturating_sub(1), None),
-        "right" => ((e.caret + 1).min(n), None),
+        "left" => (effectcraft_keyframe::text_doc::prev_cluster(&doc.text, e.caret), None),
+        "right" => (effectcraft_keyframe::text_doc::next_cluster(&doc.text, e.caret).min(n), None),
         "wordLeft" => (effectcraft_keyframe::text_doc::word_left(&doc.text, e.caret), None),
         "wordRight" => (effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret), None),
         "lineStart" | "home" => (lay().line_span(e.caret).0, None),
@@ -502,7 +502,13 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let r = match range_p(p) {
         Some(r) => r.start.min(n)..r.end.min(n),
         None if !e.is_empty() => e.range(),
-        None if forward => e.caret..if word { effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret) } else { (e.caret + 1).min(n) },
+        None if forward => {
+            e.caret..if word {
+                effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret)
+            } else {
+                effectcraft_keyframe::text_doc::next_cluster(&doc.text, e.caret).min(n)
+            }
+        }
         None => (if word { effectcraft_keyframe::text_doc::word_left(&doc.text, e.caret) } else { e.caret.saturating_sub(1) })..e.caret,
     };
     if r.is_empty() {
