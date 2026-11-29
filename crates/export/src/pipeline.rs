@@ -275,8 +275,7 @@ pub(crate) struct Cx<'a> {
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<Vec<String>>,
-    /// What encodes the video when hardware encoding was on: `Ok` the hardware encoder's
-    /// description, `Err` why software did.
+    /// With a hardware hook: `Ok` the hardware encoder's description, `Err` why software ran.
     hardware: Mutex<Option<std::result::Result<String, String>>>,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
@@ -981,7 +980,6 @@ impl<'a> Cx<'a> {
         Ok(file)
     }
 
-    /// Record what encodes the video (see [`Cx::hardware`]) and say so in the log.
     pub(crate) fn note_hardware(&self, what: std::result::Result<String, String>) {
         match &what {
             Ok(d) => log::info!(target: "effectcraft_export", "{}: hardware encoder: {d}", self.job.options.label),
@@ -990,9 +988,15 @@ impl<'a> Cx<'a> {
         *self.hardware.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(what);
     }
 
-    /// Whether a hardware encoder encodes the video.
     pub(crate) fn uses_hardware(&self) -> bool {
         matches!(*self.hardware.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Some(Ok(_)))
+    }
+
+    /// Only the file this creates is removed if the export does not finish.
+    pub fn create_staged(&self, path: &str) -> crate::Result<(out::Out<'_>, String)> {
+        let (file, staged) = out::create_staged(path)?;
+        self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(staged.clone());
+        Ok((file, staged))
     }
 
     /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
@@ -1106,9 +1110,7 @@ impl<'a> Cx<'a> {
     }
 }
 
-/// The render log's account of the encoder, with the codec settings of the Output Module: a
-/// built-in software encoder, or (`hardware`, see [`Cx::note_hardware`]) the hardware encoder
-/// that ran or why software did.
+/// The render log's account of the encoder, with the Output Module's codec settings.
 pub(crate) fn describe_encoder(om: &OutputModule, hardware: Option<&std::result::Result<String, String>>) -> String {
     use effectcraft_project::render_queue::{ProResProfile, WebmVideoCodec};
     let rate = |om: &OutputModule| match om.codec.rate_control {

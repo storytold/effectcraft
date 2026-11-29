@@ -118,7 +118,6 @@ pub(crate) trait VideoEncoder: Send {
 
 // ---------------------------------------------------------------- H.264
 
-/// A key frame every two seconds.
 pub(crate) fn keyint(rate: FrameRate) -> u32 {
     (rate.as_f64() * 2.0).round().max(1.0) as u32
 }
@@ -416,10 +415,12 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
-    // A hardware job writes beside the target and renames when it is whole, so a failed one never
-    // leaves a movie at the output path.
-    let part = (job.uses_hardware() && job.sink.is_none()).then(|| format!("{path}.part"));
-    let mut file = job.timed(Stage::Write, || job.create(part.as_deref().unwrap_or(&path)))?;
+    // Renamed onto the target when whole, so a failed hardware job leaves no movie there.
+    let staged = job.uses_hardware() && job.sink.is_none();
+    let (mut file, part) = job.timed(Stage::Write, || match staged {
+        true => job.create_staged(&path).map(|(file, part)| (file, Some(part))),
+        false => job.create(&path).map(|file| (file, None)),
+    })?;
     let opts = WriterOptions::new(brand);
     let movie_ts = opts.movie_timescale.max(1) as i128;
     let t = Instant::now();

@@ -1,5 +1,5 @@
-//! H.264 on the machine's video hardware, through a hook the app implements (the export crate
-//! builds for the web and starts no processes itself).
+//! H.264 on video hardware through a hook the app implements: this crate builds for the web and
+//! starts no processes itself.
 
 use craft_media::isobmff::{AvcConfig, SampleEntry};
 use effectcraft_project::render_queue::OutputFormat;
@@ -8,69 +8,55 @@ use effectcraft_time::FrameRate;
 use crate::encode::{Codes, Packet, VideoEncoder, Yuv420, keyint, tag_nclx_limited};
 use crate::{Cx, ExportError, Result};
 
-/// What the hardware encoder is asked for: 8-bit 4:2:0 H.264 High, limited range, with the
-/// colour code points of [`crate::encode::output_codes`].
+/// 8-bit 4:2:0 H.264 High, limited range.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HardwareRequest {
     pub width: u32,
     pub height: u32,
-    /// Frame rate as numerator and denominator; packet times are in 1 / `rate[0]` seconds.
+    /// Numerator and denominator; packet times are in 1 / `rate[0]` seconds.
     pub rate: [u32; 2],
     pub bitrate_kbps: u32,
-    /// Frames between key frames.
     pub keyint: u32,
     pub primaries: u8,
     pub transfer: u8,
     pub matrix: u8,
 }
 
-/// One encoded frame. `pts` and `dts` are in 1 / `rate[0]` seconds; `dts` is negative while the
-/// encoder holds frames back. The first packet's `pts - dts` is [`HardwareJob::delay`] frames
-/// (`delay * rate[1]`): the export starts the movie that far in, so another offset is an error.
+/// `pts` and `dts` are in 1 / `rate[0]` seconds. The first packet's `pts - dts` must be
+/// [`HardwareJob::delay`] frames (`delay * rate[1]`): the movie starts that far in.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HardwarePacket {
-    /// Length-prefixed NAL units, one MP4 sample.
+    /// One MP4 sample: length-prefixed NAL units.
     pub data: Vec<u8>,
     pub pts: i64,
     pub dts: i64,
     pub key: bool,
 }
 
-/// The answer to [`HardwareVideo::open`].
 pub enum HardwareOffer {
     Job(Box<dyn HardwareJob>),
-    /// Hardware cannot take this export (no helper installed, a size the device cannot do): the
-    /// built-in encoder runs and the render log says why.
+    /// The built-in encoder runs instead, and the render log says why.
     Declined(String),
 }
 
-/// Starts hardware encodes. A refusal that is not a decline (the helper broke) is an `Err`, which
-/// fails the export: it never switches to software silently.
+/// A decline falls back to software; an `Err` fails the export, never a silent switch.
 pub trait HardwareVideo: Send + Sync {
     fn open(&self, request: &HardwareRequest) -> Result<HardwareOffer>;
 }
 
-/// One open hardware encode. The export calls [`HardwareJob::cancel`] on a job it abandons.
 pub trait HardwareJob: Send {
-    /// What encodes, for the render log ("VA-API (Intel Iris Xe Graphics), helper 0.1.0").
+    /// For the render log, e.g. "VA-API (Intel Iris Xe Graphics), helper 0.1.0".
     fn description(&self) -> String;
-    /// The `avcC` record.
     fn codec_config(&self) -> Vec<u8>;
-    /// Frames the encoder holds back (B-frame reordering); 0 for none. The first packet must
-    /// have `pts - dts` equal to `delay * rate[1]`.
+    /// Frames the encoder holds back (B-frame reordering).
     fn delay(&self) -> u32;
-    /// An 8-bit 4:2:0 picture, planes tightly packed.
     fn submit(&mut self, y: &[u8], u: &[u8], v: &[u8]) -> Result<()>;
-    /// The packets that are ready.
     fn take_packets(&mut self) -> Result<Vec<HardwarePacket>>;
-    /// End the stream and return the remaining packets.
     fn finish(&mut self) -> Result<Vec<HardwarePacket>>;
-    /// Stop the job and free the device. Also called after a failed `finish`, so it must be
-    /// harmless when the job has already ended or failed, and when called twice.
+    /// Also called after a failed `finish`, and possibly twice: it must be harmless then.
     fn cancel(&mut self);
 }
 
-/// Note why a hook is not used for a format other than H.264.
 pub(crate) fn note_format(cx: &Cx) {
     let format = cx.output.format;
     if cx.options.hardware.is_some() && format != OutputFormat::H264 {
@@ -78,8 +64,6 @@ pub(crate) fn note_format(cx: &Cx) {
     }
 }
 
-/// The hardware encoder for an H.264 export, or `None` for software (Off, or declined and
-/// noted in the log).
 pub(crate) fn open(cx: &Cx, w: u32, h: u32, rate: FrameRate, codes: Codes) -> Result<Option<HardwareH264>> {
     let Some(hook) = cx.options.hardware else { return Ok(None) };
     let (Ok(num), Ok(den)) = (u32::try_from(rate.num), u32::try_from(rate.den)) else {
@@ -115,7 +99,6 @@ pub(crate) struct HardwareH264 {
     rate: FrameRate,
     codes: Codes,
     finished: bool,
-    /// The first packet has been checked against [`HardwareJob::delay`].
     checked: bool,
 }
 

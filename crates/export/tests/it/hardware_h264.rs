@@ -1,6 +1,5 @@
-//! Hardware H.264 through the `HardwareVideo` hook, with a stand-in that runs the built-in
-//! encoder behind the hook's interface, so the muxing, the frame times, the `.part` file and the
-//! fallbacks are checked without a helper process or a GPU.
+//! Hardware H.264 through the `HardwareVideo` hook, with a stand-in that runs the built-in encoder
+//! behind it, so no helper process or GPU is needed.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,7 +18,7 @@ const H: u32 = 48;
 const BG: [f32; 3] = [0.1, 0.1, 0.4];
 const RED_FROM: u64 = 5;
 
-/// 64×48 at 10 fps, dark blue until frame 5, then a red bar through the centre.
+/// Dark blue until frame 5, then a red bar through the centre.
 fn project(frames: u64) -> (Project, ItemId) {
     let mut p = Project::default();
     let mut comp = Comp::new(W, H, FrameRate::new(10, 1), Tick::from_seconds_f64(frames as f64 / 10.0));
@@ -37,16 +36,13 @@ struct Calls {
     opened: AtomicUsize,
     cancelled: AtomicUsize,
     finished: AtomicUsize,
-    /// At `finish`, the movie was at `<target>.part` and not yet at the target.
     part_only_at_finish: AtomicBool,
 }
 
 struct Stand {
     /// Frames `dts` runs behind `pts` at the start, which is what the job reports as its delay.
     lead: u32,
-    /// `submit` of this frame fails.
     fail_at: Option<u64>,
-    /// The job's `avcC` record is not one.
     bad_config: bool,
     declines: Option<String>,
     /// Added to the delay the job reports, so it differs from the `dts` lead it produces.
@@ -104,8 +100,7 @@ impl HardwareVideo for Stand {
 }
 
 impl StandJob {
-    /// The built-in encoder's `dts` runs one frame behind `pts` when it reorders; a longer lead
-    /// moves `dts` further back, as a deeper hardware pipeline does.
+    /// The built-in encoder's `dts` lead is one frame; a longer lead moves `dts` further back.
     fn packets(&self, ps: Vec<craft_video::h264::Packet>) -> Vec<HardwarePacket> {
         let extra = i64::from(self.lead.saturating_sub(1)) * self.den;
         ps.into_iter().map(|p| HardwarePacket { data: p.data, pts: p.pts, dts: p.dts - extra, key: p.keyframe }).collect()
@@ -137,8 +132,7 @@ impl HardwareJob for StandJob {
         Ok(std::mem::take(&mut self.ready))
     }
     fn finish(&mut self) -> Result<Vec<HardwarePacket>, ExportError> {
-        let part = PathBuf::from(format!("{}.part", self.target.display()));
-        self.calls.part_only_at_finish.store(part.exists() && !self.target.exists(), Ordering::SeqCst);
+        self.calls.part_only_at_finish.store(!staged(&self.target).is_empty() && !self.target.exists(), Ordering::SeqCst);
         self.calls.finished.fetch_add(1, Ordering::SeqCst);
         let mut ps = std::mem::take(&mut self.ready);
         let tail = self.enc.flush();
@@ -174,12 +168,16 @@ fn h264() -> OutputModule {
     OutputModule { bitrate_kbps: 4000, ..OutputModule::for_format(OutputFormat::H264) }
 }
 
-fn part(path: &Path) -> PathBuf {
-    PathBuf::from(format!("{}.part", path.display()))
+fn staged(path: &Path) -> Vec<PathBuf> {
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let found = std::fs::read_dir(path.parent().unwrap_or(Path::new("."))).into_iter().flatten().flatten();
+    found
+        .map(|e| e.path())
+        .filter(|p| p.file_name().is_some_and(|n| n.to_string_lossy().starts_with(&format!("{name}.")) && n.to_string_lossy().ends_with(".part")))
+        .collect()
 }
 
-/// The frame times the muxer wrote (a B-frame delay without its offsets or edit shows as red
-/// arriving early or late).
+/// A delay without its offsets or edit shows as red arriving early or late.
 #[test]
 fn hardware_packets_are_muxed_with_the_right_frame_times() {
     for lead in [0u32, 1, 2] {
@@ -191,7 +189,7 @@ fn hardware_packets_are_muxed_with_the_right_frame_times() {
 
         assert_eq!(r.frames, 12);
         assert!(stand.calls.part_only_at_finish.load(Ordering::SeqCst), "the movie is written beside its target and renamed");
-        assert!(path.exists() && !part(&path).exists());
+        assert!(path.exists() && staged(&path).is_empty());
         assert_eq!(stand.calls.cancelled.load(Ordering::SeqCst), 0);
         assert!(r.timing.encoder.contains("Stand-in API (Stand-in GPU), helper 9.9"), "{}", r.timing.encoder);
 
@@ -222,7 +220,7 @@ fn a_hardware_job_that_fails_midway_leaves_no_movie_and_no_part_file() {
         other => panic!("expected the helper's error, got {other:?}"),
     }
     assert_eq!(std::fs::read(&path).expect("earlier render stays"), b"an earlier render", "the output path is untouched until a movie is whole");
-    assert!(!part(&path).exists());
+    assert!(staged(&path).is_empty());
     assert_eq!(stand.calls.cancelled.load(Ordering::SeqCst), 1, "the helper job is closed");
     assert_eq!(stand.calls.finished.load(Ordering::SeqCst), 0);
 }
@@ -237,11 +235,9 @@ fn cancelling_a_hardware_export_closes_the_helper_job_and_removes_the_part_file(
     assert!(matches!(r, Err(ExportError::Cancelled)), "{r:?}");
     assert_eq!(stand.calls.cancelled.load(Ordering::SeqCst), 1);
     assert_eq!(stand.calls.finished.load(Ordering::SeqCst), 0);
-    assert!(!path.exists() && !part(&path).exists());
+    assert!(!path.exists() && staged(&path).is_empty());
 }
 
-/// A hook that declines leaves the software encoder's file exactly as without a hook, and the
-/// render log's encoder line says why.
 #[test]
 fn a_declined_hardware_export_is_the_software_export_and_says_why() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -253,7 +249,7 @@ fn a_declined_hardware_export_is_the_software_export_and_says_why() {
     let r = run(12, &h264(), Some(&stand), &auto, |_| true).expect("export with a declining hook");
 
     assert_eq!(std::fs::read(&off).expect("off"), std::fs::read(&auto).expect("auto"));
-    assert!(!part(&auto).exists());
+    assert!(staged(&auto).is_empty());
     assert!(r.timing.encoder.contains("software") && r.timing.encoder.contains("No video helper installed"), "{}", r.timing.encoder);
 }
 
@@ -269,8 +265,6 @@ fn hardware_is_not_asked_for_formats_other_than_h264() {
     assert!(r.timing.encoder.contains("H.264 only"), "{}", r.timing.encoder);
 }
 
-/// A job whose first packet's offset is not the delay it reported would present its frames at
-/// the wrong times without a sign: the export fails and says what it saw.
 #[test]
 fn a_first_packet_offset_that_differs_from_the_reported_delay_fails_the_export() {
     for (lead, delay_error) in [(1u32, 1u32), (2, 1), (0, 2)] {
@@ -287,7 +281,7 @@ fn a_first_packet_offset_that_differs_from_the_reported_delay_fails_the_export()
             }
             other => panic!("lead {lead}, delay off by {delay_error}: expected an error, got {other:?}"),
         }
-        assert!(!path.exists() && !part(&path).exists());
+        assert!(!path.exists() && staged(&path).is_empty());
     }
 }
 
@@ -304,5 +298,26 @@ fn a_job_with_an_invalid_codec_config_is_cancelled_and_fails_the_export() {
         other => panic!("expected the configuration error, got {other:?}"),
     }
     assert_eq!(stand.calls.cancelled.load(Ordering::SeqCst), 1, "the helper job is not left open");
-    assert!(!path.exists() && !part(&path).exists());
+    assert!(!path.exists() && staged(&path).is_empty());
+}
+
+/// A file already beside the output, even at the old fixed staging name, is not this job's.
+#[test]
+fn a_file_beside_the_output_survives_a_finished_failed_or_cancelled_hardware_export() {
+    for how in ["finished", "failed", "cancelled"] {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("hw.mp4");
+        let sibling = dir.path().join("hw.mp4.part");
+        std::fs::write(&sibling, b"somebody else's file").expect("sibling");
+        let mut stand = Stand::new(&path);
+        if how == "failed" {
+            stand.fail_at = Some(60);
+        }
+        let r = run(80, &h264(), Some(&stand), &path, |done| how != "cancelled" || done < 40);
+
+        assert_eq!(r.is_ok(), how == "finished", "{how}: {r:?}");
+        assert_eq!(path.exists(), how == "finished", "{how}");
+        assert_eq!(std::fs::read(&sibling).expect("the sibling is still there"), b"somebody else's file", "{how}");
+        assert!(staged(&path).iter().all(|p| *p == sibling), "{how}: only the sibling is left");
+    }
 }

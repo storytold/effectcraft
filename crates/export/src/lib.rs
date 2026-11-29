@@ -152,10 +152,7 @@ pub struct JobOptions<'a> {
     /// in the memory accountant's common budget, so together with the other caches they stay
     /// within it. `None`: [`CACHE_BUDGET`].
     pub cache_budget: Option<usize>,
-    /// Settings ▸ Hardware Encoding: a hook that can encode H.264 on the machine's video
-    /// hardware. `None` (Off, and the web): the built-in software encoder, as before. With a
-    /// hook, an H.264 export that it cannot take (no device, a size it cannot do) falls back
-    /// to software and the render log says why; a hook's job that fails fails the export.
+    /// Encodes H.264 on video hardware. `None` (Off, the web): the built-in software encoder.
     pub hardware: Option<&'a dyn HardwareVideo>,
 }
 
