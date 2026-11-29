@@ -637,16 +637,23 @@ fn wiggle_spatial_phase(ids: &mut Ids) -> Property {
     ids.prop("spatialPhase", "Spatial Phase", Value::Scalar(0.0)).with_ui(ParamUi::Angle)
 }
 
-/// Adds the properties that shape path operations have gained since a project was saved (Wiggle
-/// Paths' Spatial Phase), at their defaults, to the operations in `contents` and its nested
-/// groups. Returns whether anything was added. It walks the nested groups with a work list and
-/// does not recurse.
+/// Upgrade older shape items throughout `contents`, including nested groups. Returns whether
+/// anything changed. The work list avoids recursion on deeply nested projects.
 pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
     let mut changed = false;
     let mut todo = vec![contents];
     while let Some(group) = todo.pop() {
         for n in &mut group.children {
             let Node::Group(g) = n else { continue };
+            // Older Polystars have no creation variant. Use the saved static Type before an edit
+            // can overwrite it. Even a Polygon has inner controls while Type is animated.
+            if g.match_id == "star"
+                && g.polystar_created_as_star.is_none()
+                && let Some(Property { value: Value::Enum(kind @ (0 | 1)), .. }) = g.get("type")
+            {
+                g.polystar_created_as_star = Some(*kind == 0);
+                changed = true;
+            }
             if g.match_id == "wiggle" && !g.children.iter().any(|c| c.match_id() == "spatialPhase") {
                 let at = g.children.iter().position(|c| c.match_id() == "phase").map_or(g.children.len(), |i| i + 1);
                 g.children.insert(at, wiggle_spatial_phase(ids).into());

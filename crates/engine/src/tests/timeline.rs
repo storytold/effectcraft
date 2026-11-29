@@ -1265,12 +1265,13 @@ fn modified_shape_contents_leaves_untouched_polystar_polygon_hidden() {
     assert_eq!(revealed["props"], json!([]));
 }
 
-#[test]
-fn modified_shape_contents_uses_saved_controls_for_legacy_polystars() {
+fn open_legacy_polygon(edit_type: impl FnOnce(&mut Session, u64, u64)) -> (Session, u64, u64) {
     let (mut s, _) = setup();
     let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
 
+    let type_uid = prop(&s, layer, "contents/star/type").uid;
+    edit_type(&mut s, layer, type_uid);
     // Save the same property tree an older project stored, without the original Type.
     let comp = s.active_comp_id().unwrap();
     let mut project = (*s.project).clone();
@@ -1278,17 +1279,54 @@ fn modified_shape_contents_uses_saved_controls_for_legacy_polystars() {
     props.group_mut("contents/star").unwrap().polystar_created_as_star = None;
     s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
 
-    let reveal = |s: &mut Session| s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone();
-    assert_eq!(reveal(&mut s), json!([]));
+    (s, layer, type_uid)
+}
+
+fn modified_shape_props(s: &mut Session) -> Value {
+    s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone()
+}
+
+#[test]
+fn modified_shape_contents_uses_saved_type_for_legacy_polystars() {
+    let (mut s, layer, type_uid) = open_legacy_polygon(|_, _, _| {});
+    assert_eq!(modified_shape_props(&mut s), json!([]));
     let path = "contents/star/type";
     s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
     assert!(!s.undo(), "reapplying the saved Type should leave the project untouched");
     s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
-    let type_uid = prop(&s, layer, path).uid;
-    assert_eq!(reveal(&mut s), json!([{"layer": layer, "prop": type_uid}]));
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}]));
     s.execute("prop.set", json!({"layer": layer, "path": "contents/star/innerRadius", "value": 37})).unwrap();
     let radius_uid = prop(&s, layer, "contents/star/innerRadius").uid;
-    assert_eq!(reveal(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_deleting_its_last_type_key() {
+    for key_value in [1, 0] {
+        let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+            s.execute("prop.addKey", json!({"layer": layer, "prop": uid, "time": 0, "value": key_value})).unwrap();
+        });
+        let type_row = json!([{"layer": layer, "prop": uid}]);
+        assert_eq!(modified_shape_props(&mut s), type_row);
+        s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 0}]})).unwrap();
+        assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(1));
+        // Deleting the last key keeps its value. Only a switch to Star is still a modification.
+        let expected = if key_value == 0 { type_row } else { json!([]) };
+        assert_eq!(modified_shape_props(&mut s), expected, "last Type key was {key_value}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_clearing_its_type_expression() {
+    let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": "1"})).unwrap();
+    });
+    let type_row = json!([{"layer": layer, "prop": uid}]);
+    assert_eq!(modified_shape_props(&mut s), type_row);
+    s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": ""})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    assert!(s.undo());
+    assert_eq!(modified_shape_props(&mut s), type_row);
 }
 
 #[test]
