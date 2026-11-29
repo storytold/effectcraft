@@ -115,7 +115,13 @@ fn report_launch_profile_error(error: &str) {
 /// service or side effect. `None` means the version query answered and the process is done.
 fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     // The launch profile is decided before logging, the crash helper, fonts or prefs.
-    let argv = std::env::args_os().skip(1);
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    // A bare version query is independent of profile-directory environment.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+        return None;
+    }
     let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
         report_launch_profile_error(&error.to_string());
         std::process::exit(2)
