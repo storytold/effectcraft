@@ -603,7 +603,9 @@ fn evaluate_orientation_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick) -> Opti
             }
             if k.auto_bezier && j > 0 && j + 1 < keys.len() {
                 let span = (secs(keys[j + 1].borrow().time) - secs(keys[j - 1].borrow().time)).max(1e-12);
-                let (Value::Vec3(p), Value::Vec3(n)) = (&keys[j - 1].borrow().value, &keys[j + 1].borrow().value) else { return Ease { speed: arc / dur, influence: 1.0 / 6.0 } };
+                let (Value::Vec3(p), Value::Vec3(n)) = (&keys[j - 1].borrow().value, &keys[j + 1].borrow().value) else {
+                    return Ease { speed: arc / dur, influence: 1.0 / 6.0 };
+                };
                 return Ease { speed: effectcraft_geom::orientation_arc_deg((*p).into(), (*n).into()) / span, influence: 1.0 / 6.0 };
             }
             let list = if out { &k.out_ease } else { &k.in_ease };
