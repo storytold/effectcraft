@@ -290,7 +290,8 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         return invoke(app, ctx, "project.delete", json!({}));
     }
     if id == "edit.clear" && params.as_object().is_some_and(|p| p.is_empty()) && app.ui.focused == PanelKind::RenderQueue {
-        let selected = crate::panels::render_queue::Selection::read(ctx).items();
+        let order: Vec<u64> = app.session.project.render_queue.iter().map(|i| i.id).collect();
+        let selected = crate::panels::render_queue::Selection::read(ctx).in_order(&order);
         return match selected.first() {
             Some(_) => run_engine(app, ctx, "renderQueue.remove", json!({"items": selected})),
             None => Err("select a Render Queue item first".into()),

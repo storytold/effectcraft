@@ -1211,13 +1211,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     });
 
     let (on_row, moved) = list_keys(app, &ctx, &queue, (&mut open, &mut sel.anchor), editing.is_none(), &tops, list.height());
-    let picked = match moved {
-        Some(moved) => {
-            sel.only(moved);
-            sel.in_order(&order)
-        }
-        None => picked,
-    };
+    if let Some(moved) = moved {
+        sel.only(moved);
+    }
+    let picked = sel.in_order(&order);
     if delete_selected(app, ui, editing.is_none() && !rendering, on_row, &picked, &mut actions) {
         sel = Selection::default();
     }

@@ -59,7 +59,7 @@ fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
 /// Indices of the items named by `items` (ids; queue order, each once), else the one item of
 /// [`item_index`].
 fn item_indices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<usize>> {
-    let Some(v) = p.get("items").filter(|v| !v.is_null()) else { return Ok(vec![item_index(s, p, cmd)?]) };
+    let Some(v) = p.get("items") else { return Ok(vec![item_index(s, p, cmd)?]) };
     let ids = v.as_array().ok_or_else(|| bad(cmd, "items: [id, …]"))?;
     let q = &s.project.render_queue;
     let mut out: Vec<usize> = Vec::with_capacity(ids.len().min(q.len()));
@@ -82,11 +82,7 @@ fn item_indices(s: &Session, p: &Value, cmd: &str) -> Result<Vec<usize>> {
 fn items_json(s: &Session, p: &Value, ix: &[usize]) -> Value {
     let q = &s.project.render_queue;
     let one = |i: usize| q.get(i).map(|it| item_json(s, it, i)).unwrap_or(Value::Null);
-    if p.get("items").is_some_and(|v| !v.is_null()) {
-        json!({"items": ix.iter().map(|i| one(*i)).collect::<Vec<_>>()})
-    } else {
-        ix.first().map(|i| one(*i)).unwrap_or(Value::Null)
-    }
+    if p.get("items").is_some() { json!({"items": ix.iter().map(|i| one(*i)).collect::<Vec<_>>()}) } else { ix.first().map(|i| one(*i)).unwrap_or(Value::Null) }
 }
 
 /// `output` moved into `folder`, keeping its file name (or name template).

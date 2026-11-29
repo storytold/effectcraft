@@ -163,3 +163,15 @@ fn bad_item_lists_change_nothing() {
         assert_eq!(s.project.render_queue, before, "{cmd} {p} changed nothing");
     }
 }
+
+#[test]
+fn a_null_items_selector_is_an_error_not_the_single_item_fallback() {
+    let (mut s, comps) = three_comps();
+    s.execute("renderQueue.add", json!({"comps": [comps[0]]})).unwrap();
+    let before = s.project.render_queue.clone();
+    assert_eq!(before.len(), 1);
+    for (cmd, p) in [("renderQueue.remove", json!({"items": null})), ("renderQueue.setRenderSettings", json!({"items": null, "quality": "draft"}))] {
+        assert!(s.execute(cmd, p.clone()).is_err(), "{cmd} {p}");
+        assert_eq!(s.project.render_queue, before, "{cmd} {p} changed nothing");
+    }
+}

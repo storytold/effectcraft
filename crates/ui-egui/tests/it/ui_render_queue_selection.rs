@@ -118,6 +118,33 @@ fn an_arrow_at_the_anchor_collapses_a_range_before_delete() {
     assert_eq!(queued(&h), ["Beta", "Gamma"], "only the row the arrow landed on is removed");
 }
 #[test]
+fn clicking_a_row_and_delete_in_one_input_pass_removes_the_clicked_row() {
+    let mut h = harness();
+    click(&mut h, "renderQueue.item.1.row", Modifiers::NONE);
+    let p = center(&h, "renderQueue.item.2.row");
+    h.input_mut().events.push(Event::PointerMoved(p));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.input_mut().events.push(Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.step();
+    h.run_steps(3);
+    assert_eq!(queued(&h), ["Alpha", "Gamma"], "Delete acts on the row just clicked");
+}
+#[test]
+fn edit_clear_removes_the_selected_rows_that_still_exist() {
+    let mut h = harness();
+    click(&mut h, "renderQueue.item.1.row", Modifiers::NONE);
+    click(&mut h, "renderQueue.item.3.row", Modifiers::COMMAND);
+    assert_eq!(selected(&h), ["Alpha", "Gamma"]);
+    let first = h.state().session.project.render_queue[0].id;
+    h.state_mut().session.execute("renderQueue.remove", json!({"item": first})).unwrap();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "edit.clear", json!({})).unwrap();
+    assert_eq!(queued(&h), ["Beta"], "the stale id does not stop the remaining selected row from clearing");
+}
+#[test]
 fn the_render_checkbox_and_render_settings_reach_every_selected_item() {
     let mut h = harness();
     click(&mut h, "renderQueue.item.1.row", Modifiers::NONE);
