@@ -29,6 +29,7 @@ use crate::Gpu;
 mod adjust;
 mod adv3d;
 mod bench_share;
+mod crypto_bench;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
@@ -760,6 +761,68 @@ fn box_blur_horizontal_rows_match_cpu_beyond_256() {
     }
 }
 
+/// #3464: Drop Shadow's Softness reaches 30000. While the padded buffer holds the blur the GPU
+/// runs it and matches the CPU (1000, the old maximum, on a 70 × 44 layer). Once the pixel
+/// budget cuts the padding only the CPU blurs past the buffer's edge, so the GPU declines the
+/// effect; the render then takes it on the CPU at 8 and 32 bpc, with and without Shadow Only.
+#[test]
+fn drop_shadow_large_softness_matches_cpu() {
+    effect_case("ec.perspective.dropshadow", &[("distance", n(6.0)), ("softness", n(1000.0)), ("opacity", n(100.0))]);
+    let Some(g) = gpu() else { return };
+    for only in [false, true] {
+        let vals = [("distance", n(6.0)), ("softness", n(30000.0)), ("opacity", n(100.0)), ("shadowOnly", Value::Bool(only))];
+        let spec = effectcraft_effects::find("ec.perspective.dropshadow").unwrap();
+        let mut params = effectcraft_effects::Params {
+            values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, [70.0, 44.0]))).collect(),
+        };
+        for (k, v) in &vals {
+            params.values.insert(k.to_string(), v.clone());
+        }
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [70.0, 44.0], seed: 11, adjustment: false, env: Default::default() };
+        let buf = effectcraft_effects::Buf { img: pattern(7, 70, 44), offset: [0.0, 0.0], scale: 1.0 };
+        let step = effectcraft_render::FxStep { spec, ctx };
+        assert!(effectcraft_render::Accelerator::effects(g, &[step], &buf, None).is_none(), "the GPU hands a cut margin to the CPU");
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+            let mut s = Scene::new(depth);
+            let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
+            s.push(bg);
+            let mut l = s.footage(70, 44);
+            s.effect(&mut l, "ec.perspective.dropshadow", &vals);
+            s.push(l);
+            check(&format!("drop shadow 30000 only {only} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+/// #3460: a box radius far past the image (Gaussian Blur's at Blurriness 30000 is about 15000 px)
+/// starts each running sum as the CPU does, the pixels inside once and the repeated edges
+/// counted, so the GPU matches it along rows and columns, with and without repeated edges.
+#[test]
+fn box_passes_with_a_radius_far_past_the_image_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let img = pattern(5, 96, 40);
+    let up = g.ctx.upload_image(&img).expect("upload");
+    let tol = tolerance(BitDepth::Bpc32);
+    for repeat in [true, false] {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let r = [15_000usize; 3];
+        let out = crate::effects::box_passes(&mut e, &up, &r, &r, repeat);
+        let got = e.download(&out).expect("download");
+        let want = effectcraft_raster::box_blur(&img, 15_000, 15_000, 3, repeat);
+        assert_eq!((got.width, got.height), (want.width, want.height));
+        let d = diff(&want, &got, tol);
+        assert_eq!(d.over, 0, "repeat {repeat}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+    }
+}
+
+/// #3460: Gaussian Blur's highest Blurriness, 30000, renders the same on the GPU as on the CPU,
+/// with the padding cut to the effect pixel budget and with Repeat Edge Pixels.
+#[test]
+fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
+    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0))]);
+    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))]);
+}
+
 #[test]
 fn gpu_effects_match_cpu() {
     // Sigma 3 px and up and even radii, so the half-scale pass stays on the GPU too (#1939).
@@ -1058,11 +1121,37 @@ fn retired_attempt_releases_kept_resources(retire_before: bool) {
     assert_eq!(g.ctx.pool_retained_bytes(), 0, "CPU fallback must not retain working textures");
     drop(earlier);
     assert_eq!(g.ctx.pool_retained_bytes(), 0, "late leases cannot refill a retired pool");
+    let waits = g.ctx.pool_waits();
+    g.ctx.pool_charge_dying(1 << 20);
+    g.ctx.pool_frame_end();
+    assert_eq!(g.ctx.pool_waits(), waits, "CPU fallback must not submit cleanup work to the retired queue");
 }
 
 #[test]
 fn within_memory_releases_caches_when_already_retired() {
     retired_attempt_releases_kept_resources(true);
+}
+
+/// #4079: a failed submission must not strand an open pool record or reuse the failed device.
+#[test]
+fn a_submission_panic_closes_the_encoder_and_retires_the_frame() {
+    hold_gpu_lock();
+    let made = Gpu::try_headless();
+    let Some(g) = require_gpu("submission failure cleanup", made.as_ref()) else { return };
+    let result = g.within_memory(|| {
+        let mut enc = crate::context::Enc::new(&g.ctx);
+        let img = enc.image(16, 16);
+        enc.display(&img);
+        assert!(g.ctx.pool_open_encoders() > 0);
+        enc.submit_with(|_| panic!("synthetic submission failure"));
+        assert_eq!(g.ctx.pool_open_encoders(), 0, "a removed encoder cannot close itself in Drop");
+        img
+    });
+    assert!(matches!(result, Err(crate::FrameError::Retired(_))));
+    assert_eq!(g.ctx.pool_retained_bytes(), 0, "CPU fallback releases the failed frame's textures");
+    let called = std::cell::Cell::new(false);
+    assert!(g.within_memory(|| called.set(true)).is_err());
+    assert!(!called.get(), "later frames must not reuse the failed context");
 }
 
 #[test]
@@ -1471,19 +1560,89 @@ fn upload_budget_bounds_the_layer_textures_kept() {
         let img = g.render(&r, s.cid, Tick::from_seconds_f64(k as f64 / 30.0)).expect("the GPU renders the frame");
         (img.data, g.ctx.transfer_stats().upload_bytes - before)
     };
+    // The shared context's budget comes back when the test ends, also when a frame fails (#3737
+    // review): the GPU lock is held until this thread ends, so no other test sees the change.
+    struct Restore<'a>(&'a crate::GpuContext, usize);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set_upload_budget(self.1);
+        }
+    }
+    let _restore = Restore(&g.ctx, g.ctx.upload_budget());
+    // A budget that holds both 640 KB footprints, whatever EFFECTCRAFT_GPU_UPLOAD_MB says.
+    g.ctx.set_upload_budget(64 << 20);
     let fits = effectcraft_render::cache::LayerCache::new(64 << 20);
     let (a, _) = frame(&fits, 0);
-    let (b, up) = frame(&fits, 1);
-    assert_eq!(up, 0, "static layers re-uploaded within the default budget");
+    let (b, up_fits) = frame(&fits, 1);
     // A budget smaller than the two 640 KB footprints: each upload evicts the other.
-    let default = g.ctx.upload_budget();
     g.ctx.set_upload_budget(1 << 20);
     let tight = effectcraft_render::cache::LayerCache::new(64 << 20);
     let _ = frame(&tight, 0);
     let (c, up) = frame(&tight, 1);
-    g.ctx.set_upload_budget(default);
+    assert_eq!(up_fits, 0, "static layers re-uploaded within a budget that fits them");
     assert!(up > 0, "over budget, the footprints must upload again");
     assert!(a == b && b == c, "the upload budget changed the frame");
+}
+
+/// #3731: layers of footage at 8 bpc (a layer buffer each, uploaded through the upload cache)
+/// upload once while they fit the budget and again every frame when they do not. The budget comes
+/// from the memory rule, so a child process sets `EFFECTCRAFT_GPU_UPLOAD_MB=1` (smaller than the
+/// layers) and must see the uploads repeat, the default must not. (At 32 bpc the layers share
+/// the footage picture, which the budget does not bound.)
+#[test]
+fn upload_budget_comes_from_the_memory_rule() {
+    const ENV: &str = "EFFECTCRAFT_GPU_UPLOAD_TEST_CHILD";
+    // What the child prints once its checks passed: a child without a GPU exits successfully too.
+    const CHECKED: &str = "upload budget child: checked";
+    let tight = std::env::var_os(ENV).is_some();
+    if !tight && std::env::var_os("EFFECTCRAFT_GPU_UPLOAD_MB").is_some() {
+        return; // the caller set a budget of their own
+    }
+    let mut child_checked = None;
+    if !tight {
+        // The child uses the GPU: tests of this process wait until it is done (#3737 review).
+        hold_gpu_lock();
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .env(ENV, "1")
+            .env("EFFECTCRAFT_GPU_UPLOAD_MB", "1")
+            .args(["--exact", "tests::upload_budget_comes_from_the_memory_rule", "--nocapture"])
+            .output()
+            .expect("spawn child test process");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "child test failed:\n{stdout}\n{stderr}");
+        child_checked = Some((stdout.contains(CHECKED), format!("{stdout}\n{stderr}")));
+    }
+    let Some(g) = gpu() else { return };
+    // This process has a GPU, so the child must have run its checks, not skipped them.
+    if let Some((checked, output)) = child_checked {
+        assert!(checked, "the child did not run its checks:\n{output}");
+    }
+    let mut s = Scene::new(BitDepth::Bpc8);
+    for i in 0..3 {
+        let mut l = s.footage(600, 400); // 3.8 MB as RGBA f32 each
+        set(&mut l, "transform/position", v3(30.0 + 10.0 * i as f64, 30.0));
+        s.push(l);
+    }
+    let cache = effectcraft_render::cache::LayerCache::new(256 << 20);
+    let frame = |k: u64| {
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        r.cache = Some(&cache);
+        let before = g.ctx.transfer_stats().upload_bytes;
+        g.render(&r, s.cid, Tick::from_seconds_f64(k as f64 / 30.0)).expect("the GPU renders the frame");
+        g.ctx.transfer_stats().upload_bytes - before
+    };
+    let _ = frame(0);
+    let up = frame(1);
+    if tight {
+        assert_eq!(g.ctx.upload_budget(), 1 << 20, "EFFECTCRAFT_GPU_UPLOAD_MB=1");
+        assert!(up > 0, "layers over the budget must upload again");
+        println!("{CHECKED}");
+    } else {
+        assert_eq!(g.ctx.upload_budget(), g.ctx.upload_budget_from_rule());
+        assert_eq!(up, 0, "layers within the budget re-uploaded");
+    }
 }
 
 /// Layers with effect stacks run them resident on the GPU (`walk::draw_resident_fx`): GPU

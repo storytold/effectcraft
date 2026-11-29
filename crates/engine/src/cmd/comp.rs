@@ -168,11 +168,15 @@ fn close(s: &mut Session, p: &Value) -> Result<Value> {
 fn close_others(s: &mut Session, p: &Value) -> Result<Value> {
     let id = comp_id(s, p)?;
     let closed = s.state.open_comps.iter().filter(|c| **c != id).count();
+    let switches = s.state.active_comp != Some(id);
     s.state.open_comps.retain(|c| *c == id);
-    if !s.state.open_comps.contains(&id) {
+    if switches {
+        // As clicking the tab: the open event routes the comp to the viewers (a locked viewer keeps
+        // the comp it shows).
+        s.open_comp(id);
+    } else if !s.state.open_comps.contains(&id) {
         s.state.open_comps.push(id);
     }
-    s.activate_comp(id);
     Ok(json!({"closed": closed}))
 }
 

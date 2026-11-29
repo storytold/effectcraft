@@ -16,13 +16,22 @@ fn close_others_keeps_one_timeline_and_every_composition() {
     assert_eq!(s.state.open_comps.len(), 3, "all three open");
     assert!(s.is_enabled("comp.closeOthers"));
     // Closing others from a tab that is not the active one keeps that tab and makes it active.
+    s.drain_events();
     let r = s.execute("comp.closeOthers", json!({"comp": b})).unwrap();
     assert_eq!(r["closed"], 2);
+    // The kept tab becomes active the way a click on it does, so the viewers route it (a locked
+    // Composition viewer keeps the comp it shows).
+    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenComp(id) if id.0 == b)));
     assert_eq!(s.state.open_comps.iter().map(|c| c.0).collect::<Vec<_>>(), vec![b]);
     assert_eq!(s.state.active_comp.map(|c| c.0), Some(b));
     for id in [a, b, c] {
         assert!(s.project.items.keys().any(|k| k.0 == id), "composition {id} stays in the project");
     }
+    // Keeping the comp that is already active changes nothing for the viewers: no open event.
+    let d = comp(&mut s, "D");
+    s.drain_events();
+    s.execute("comp.closeOthers", json!({"comp": d})).unwrap();
+    assert!(!s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenComp(_))));
     // Nothing else is open: the command is not available.
     assert!(!s.is_enabled("comp.closeOthers"));
 }
