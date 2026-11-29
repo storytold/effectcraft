@@ -513,18 +513,34 @@ pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
 }
 
 /// Reverse a run of keys in time within `[first, last]` (Time-Reverse Keyframes): key `i` moves
-/// to `first + last - t` and in/out sides swap.
-pub fn time_reverse(keys: &mut [Keyframe]) {
+/// to `first + last - t` and in/out sides swap (see [`mirror_key_sides`] for `arc_speed`).
+pub fn time_reverse(keys: &mut [Keyframe], arc_speed: bool) {
     let (Some(first), Some(last)) = (keys.first().map(|k| k.time), keys.last().map(|k| k.time)) else { return };
     for k in keys.iter_mut() {
         // Imported Tick values may span i64's full range; keep the intermediate exact.
         let reversed = i128::from(first.0) + i128::from(last.0) - i128::from(k.time.0);
         k.time = Tick(reversed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
-        std::mem::swap(&mut k.in_interp, &mut k.out_interp);
-        std::mem::swap(&mut k.in_ease, &mut k.out_ease);
-        std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+        mirror_key_sides(k, arc_speed);
     }
     keys.reverse();
+}
+
+/// Swap a key's incoming and outgoing sides for playing it backwards in time. Numeric component
+/// eases are signed value derivatives, so their speeds change sign and the mirrored curve keeps its
+/// shape. `arc_speed` marks a property whose 2D/3D eases are speeds along a motion path or a
+/// rotation arc (spatial properties, 3D Orientation); those, like the progress eases of paths and
+/// gradients, stay positive.
+pub fn mirror_key_sides(k: &mut Keyframe, arc_speed: bool) {
+    std::mem::swap(&mut k.in_interp, &mut k.out_interp);
+    std::mem::swap(&mut k.in_ease, &mut k.out_ease);
+    std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+    let along_arc = arc_speed && matches!(k.value, Value::Vec2(_) | Value::Vec3(_));
+    if !along_arc && k.value.dims() > 0 {
+        // A zero speed stays 0.0 rather than becoming -0.0 in saved projects.
+        for e in k.in_ease.iter_mut().chain(&mut k.out_ease).filter(|e| e.speed != 0.0) {
+            e.speed = -e.speed;
+        }
+    }
 }
 
 /// Evaluate a keyframed property at `t`. `spatial` selects motion-path semantics for 2D/3D values.

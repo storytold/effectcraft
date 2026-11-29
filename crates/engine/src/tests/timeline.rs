@@ -405,6 +405,46 @@ fn time_reverse_keyframes() {
     undo_redo_roundtrip(&mut s, after, |s| assert_eq!(prop(s, l, "transform/opacity").keys[0].value, KV::Scalar(0.0)));
 }
 
+/// #4273: Time-Reverse Keyframes and Paste Reversed Keyframes play manually eased Opacity,
+/// Position and Orientation backwards without changing the curve: each sample of the reversed keys
+/// equals the original at the mirrored time.
+#[test]
+fn reversed_keys_keep_manual_eases() {
+    let (mut s, l) = setup();
+    s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
+    let paths = ["transform/opacity", "transform/position", "transform/orientation"];
+    let ends = [(json!(0), json!(100)), (json!([0, 0, 0]), json!([200, 50, 0])), (json!([0, 0, 0]), json!([80, 0, 0]))];
+    for (path, (a, b)) in paths.iter().zip(ends) {
+        animate(&mut s, l, path, &[(0.0, a), (1.0, b)]);
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    let before: Vec<Property> = paths.iter().map(|p| prop(&s, l, p)).collect();
+    let mirrored = |s: &Session, layer: u64| {
+        for (path, orig) in paths.iter().zip(&before) {
+            let rev = prop(s, layer, path);
+            for i in 1..20 {
+                let t = effectcraft_time::Tick::from_seconds_f64(f64::from(i) / 20.0);
+                let (a, b) = (orig.value_at(t).components(), rev.value_at(effectcraft_time::Tick::from_seconds_f64(1.0) - t).components());
+                assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-2), "{path} at {i}/20: {a:?} vs reversed {b:?}");
+            }
+        }
+    };
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.timeReverse", json!({})).unwrap();
+    mirrored(&s, l);
+    // Paste Reversed onto a second 3D layer mirrors the copied keys the same way.
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.copy", json!({})).unwrap();
+    let m = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [m], "switch": "threeD", "value": true})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [m]})).unwrap();
+    s.execute("edit.pasteReversedKeyframes", json!({})).unwrap();
+    mirrored(&s, m);
+}
+
 #[test]
 fn pen_tool_draws_edits_and_closes_a_mask() {
     let (mut s, l) = setup();

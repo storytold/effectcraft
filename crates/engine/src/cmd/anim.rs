@@ -518,6 +518,12 @@ fn info(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(out))
 }
 
+/// Whether the property's 2D/3D eases are speeds along a motion path or a rotation arc: spatial
+/// properties, and 3D Orientation, which `Property::value_at` routes to the shortest-arc slerp.
+pub(super) fn eases_along_arc(pr: &Property) -> bool {
+    pr.spatial || (pr.match_id == "orientation" && matches!(pr.value, KValue::Vec3(_)))
+}
+
 /// Keyframe Assistant ▸ Time-Reverse Keyframes: mirror the selected keys of each property.
 fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
@@ -538,7 +544,7 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
-            effectcraft_keyframe::time_reverse(&mut picked);
+            effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
             pr.keys = rest;
             for k in picked {
