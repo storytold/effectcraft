@@ -842,24 +842,30 @@ mod tests {
         fn argv(values: &[&str]) -> Vec<std::ffi::OsString> {
             values.iter().map(std::ffi::OsString::from).collect()
         }
+        fn is_nightly_version_query(query: Vec<std::ffi::OsString>) -> bool {
+            crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, query).is_ok_and(|launch| launch.is_version_query())
+        }
         let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
-        assert!(super::version_query(&argv(&["--version"])));
-        assert!(super::version_query(&argv(&["-V"])));
-        for form in [&["--launch-profile", "nightly-v1", "--profile-root", root][..], &["--profile-root", root, "--launch-profile", "nightly-v1"][..]] {
+        assert!(is_nightly_version_query(argv(&["--version"])));
+        assert!(is_nightly_version_query(argv(&["-V"])));
+        for form in [
+            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
+            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
+            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
+        ] {
             for flag in ["--version", "-V"] {
                 let mut query = argv(form);
                 query.push(flag.into());
-                assert!(super::version_query(&query), "{query:?}");
+                assert!(is_nightly_version_query(query.clone()), "{query:?}");
             }
         }
         for query in [
-            argv(&["--launch-profile", "nightly-v1", "--profile-root", root, "--", "--version"]),
             argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
             argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
             argv(&["--demo"]),
             argv(&[]),
         ] {
-            assert!(!super::version_query(&query), "{query:?}");
+            assert!(!is_nightly_version_query(query.clone()), "{query:?}");
         }
     }
 
