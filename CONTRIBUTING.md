@@ -94,13 +94,22 @@ rustflags = ["-C", "link-self-contained=yes", "-L", "native=C:/gnu-import-libs"]
 
 ## How to add…
 
-- **An effect:** add an `EffectSpec` in `crates/effects` (AE display name, category, parameters
-  with AE's names, defaults and ranges) and its render function, with a determinism test and a
+- **An effect:** add an `EffectSpec` in `crates/effects` (English source name, category, parameters
+  with English source names, defaults and ranges) and its render function, with a determinism test and a
   behaviour test. If it reads the clock directly, add it to `TIME_DEPENDENT`.
 - **A command:** register it with `cmd!` in `crates/engine/src/commands/`, place it in the menu
   tree in `crates/engine/src/menus.rs`, and test it including undo.
 - **A panel or dialog:** `crates/ui-egui/src/panels/`; look at the result with the headless
   snapshot tool described in [docs/testing.md](docs/testing.md).
+- **A Japanese translation:** new localization belongs in `storytold/craft-i18n`. For maintenance of
+  the legacy in-repository catalogs, translate the English source meaning into natural Japanese
+  using observable behaviour only. Do not copy wording from a proprietary interface or its
+  documentation, and do not operate a proprietary application to gather strings when writing code.
+  Add the row to the catalog that draws the string, pin it with a test, and have a native Japanese
+  reviewer confirm the term. The pull request states the English source, behaviour evidence and
+  reviewer; proprietary screenshots do not belong in the repository.
+  [docs/localization-parity.md](docs/localization-parity.md) has the rule, the catalogs and where
+  each language stands.
 
 ## Talk to us
 
