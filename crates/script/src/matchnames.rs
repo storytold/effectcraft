@@ -6,7 +6,7 @@
 //! ▸ match names). Properties without a documented equivalent keep our own match id
 //! (`perChar3d`, `ec.blur.bilateral`), which `property()` and `addProperty()` accept too.
 
-use effectcraft_project::{LayerSource, Node, ParamUi, PropGroup};
+use effectcraft_project::{GroupKind, LayerSource, Node, ParamUi, PropGroup};
 
 /// Match name of a layer (its root property group).
 pub fn layer(source: &LayerSource) -> &'static str {
@@ -551,6 +551,25 @@ fn is_layer_source(g: &PropGroup, n: &Node) -> bool {
 pub fn numbered(g: &PropGroup) -> Vec<&Node> {
     let (sources, params): (Vec<&Node>, Vec<&Node>) = g.children.iter().partition(|n| is_layer_source(g, n));
     params.into_iter().chain(sources).collect()
+}
+
+/// Whether `numbered` can differ from the stored order: only an effect, or a topic inside one,
+/// with a layer parameter. Every other group (mask and effect parades, shape contents,
+/// Transform) is numbered as stored, without building a list.
+fn renumbered(g: &PropGroup) -> bool {
+    matches!(g.kind, GroupKind::Effect { .. } | GroupKind::Plain) && g.props().any(|p| p.ui == ParamUi::Layer)
+}
+
+/// The child scripts number `i` (1-based) in `g`.
+pub fn nth(g: &PropGroup, i: usize) -> Option<&Node> {
+    let i = i.checked_sub(1)?;
+    if renumbered(g) { numbered(g).get(i).copied() } else { g.children.get(i) }
+}
+
+/// The number (1-based) scripts give the child `uid` of `g`.
+pub fn number_of(g: &PropGroup, uid: u64) -> Option<usize> {
+    let pos = if renumbered(g) { numbered(g).iter().position(|n| n.uid() == uid) } else { g.children.iter().position(|n| n.uid() == uid) };
+    pos.map(|i| i + 1)
 }
 
 /// The `-NNNN` number of the param `id` at 0-based `pos` among `fx`'s `params`.
