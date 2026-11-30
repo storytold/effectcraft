@@ -734,6 +734,24 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     buf
 }
 
+/// Bytes of plug-in call results kept ([`calls`]), for the memory accountant (#4301 S6).
+pub fn kept_call_bytes() -> usize {
+    calls::KEPT.lock().map(|k| k.iter().map(|e| e.bytes).sum()).unwrap_or(0)
+}
+
+/// The kept call the memory accountant would drop next (the least recently used): its bytes,
+/// what making it took, and how long it has gone unused (#4301 S6).
+pub fn oldest_kept_call() -> Option<(usize, std::time::Duration, std::time::Duration)> {
+    let k = calls::KEPT.lock().ok()?;
+    let e = k.front()?;
+    Some((e.bytes, e.took, e.used.elapsed()))
+}
+
+/// Drop the least recently used kept call; the bytes freed (#4301 S6).
+pub fn drop_oldest_kept_call() -> usize {
+    calls::KEPT.lock().ok().and_then(|mut k| k.pop_front()).map_or(0, |e| e.bytes)
+}
+
 /// Plug-in calls kept by their inputs (#4301 S3: skip a WASM call whose plug-in, parameters and
 /// input are unchanged). See Typst, which memoises pure wasmi plug-in calls; the MonetDB
 /// recycler, Ivanova et al. (SIGMOD 2009), on keeping operator results under admission rules.
@@ -756,7 +774,17 @@ mod calls {
     /// The most bytes of results kept.
     const MAX_BYTES: usize = 512 << 20;
 
-    static KEPT: Mutex<VecDeque<(u128, Buf, usize)>> = Mutex::new(VecDeque::new());
+    /// A kept call: its key, result, bytes, what it took, and when it was last used.
+    pub(super) struct Kept {
+        key: u128,
+        out: Buf,
+        pub(super) bytes: usize,
+        pub(super) took: std::time::Duration,
+        pub(super) used: web_time::Instant,
+    }
+
+    /// Least recently used first.
+    pub(super) static KEPT: Mutex<VecDeque<Kept>> = Mutex::new(VecDeque::new());
 
     pub(super) fn eligible(plugin: &dyn EffectPlugin) -> bool {
         let m = plugin.manifest();
@@ -793,9 +821,10 @@ mod calls {
 
     pub(super) fn get(key: u128) -> Option<Buf> {
         let mut kept = KEPT.lock().ok()?;
-        let at = kept.iter().position(|(k, _, _)| *k == key)?;
-        let entry = kept.remove(at)?;
-        let out = entry.1.clone();
+        let at = kept.iter().position(|e| e.key == key)?;
+        let mut entry = kept.remove(at)?;
+        entry.used = web_time::Instant::now();
+        let out = entry.out.clone();
         kept.push_back(entry);
         Some(out)
     }
@@ -809,12 +838,12 @@ mod calls {
             return;
         }
         let Ok(mut kept) = KEPT.lock() else { return };
-        kept.retain(|(k, _, _)| *k != key);
-        kept.push_back((key, buf.clone(), bytes));
-        let mut total: usize = kept.iter().map(|e| e.2).sum();
+        kept.retain(|e| e.key != key);
+        kept.push_back(Kept { key, out: buf.clone(), bytes, took, used: web_time::Instant::now() });
+        let mut total: usize = kept.iter().map(|e| e.bytes).sum();
         while total > MAX_BYTES {
             let Some(old) = kept.pop_front() else { break };
-            total -= old.2;
+            total -= old.bytes;
         }
     }
 }
@@ -892,5 +921,11 @@ mod call_memo_tests {
         let quick = key(&[3.0], 0.5, &buf(0.25));
         calls::put(quick, &out, calls::MIN_CALL / 2);
         assert!(calls::get(quick).is_none(), "a quick call is made again");
+        // #4301 S6: the memory accountant sees the kept results and can free them.
+        assert!(super::kept_call_bytes() > 0);
+        assert!(super::oldest_kept_call().is_some_and(|(bytes, took, _)| bytes > 0 && took >= calls::MIN_CALL));
+        while super::drop_oldest_kept_call() > 0 {}
+        assert_eq!(super::kept_call_bytes(), 0);
+        assert!(calls::get(k).is_none(), "dropped for memory: made again");
     }
 }

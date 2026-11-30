@@ -15,6 +15,8 @@ const FUEL_PER_PIXEL: u64 = 20_000;
 const MAX_MEMORY: usize = 1 << 30;
 /// The most elements one table of a plug-in may hold.
 const MAX_TABLE_ELEMENTS: usize = 1 << 16;
+/// The most idle instances a plug-in keeps for its next calls ([`WasmPlugin::give_back`]).
+const MAX_IDLE: usize = 2;
 /// The longest manifest read.
 const MAX_MANIFEST: i32 = 1 << 20;
 
@@ -29,7 +31,7 @@ enum Renderer {
 }
 
 /// One instantiated module (renders running on several threads each take their own).
-struct Inst {
+pub(crate) struct Inst {
     store: Store<StoreLimits>,
     memory: Memory,
     alloc: TypedFunc<i32, i32>,
@@ -146,18 +148,33 @@ impl WasmPlugin {
     }
 
     /// An idle instance, or a fresh one when the pool is empty.
-    fn take(&self) -> Result<Inst, String> {
+    pub(crate) fn take(&self) -> Result<Inst, String> {
         if let Some(i) = self.pool.lock().ok().and_then(|mut p| p.pop()) {
             return Ok(i);
         }
         instantiate(&self.engine, &self.module, self.abi)
     }
 
-    /// Return a working instance to the pool.
-    fn give_back(&self, inst: Inst) {
-        if let Ok(mut p) = self.pool.lock() {
+    /// Return a working instance to the pool, unless [`MAX_IDLE`] wait there already: then it
+    /// is dropped with its linear memory.
+    ///
+    /// #4301 S6: cap the WASM instance pool. Every call running at once has an instance of its
+    /// own (one per render thread at most), each with linear memory grown to hold its frames
+    /// (about 100 MB at 1080×1920), and the pool kept every one of them until the plug-in was
+    /// unloaded. See Lumit's in-flight caps (PRs #748, #842, #929); Narlikar & Blelloch
+    /// (TOPLAS 1999) on bounding space under parallel work.
+    pub(crate) fn give_back(&self, inst: Inst) {
+        if let Ok(mut p) = self.pool.lock()
+            && p.len() < MAX_IDLE
+        {
             p.push(inst);
         }
+    }
+
+    /// Idle instances in the pool (tests).
+    #[cfg(test)]
+    pub(crate) fn idle(&self) -> usize {
+        self.pool.lock().map(|p| p.len()).unwrap_or(0)
     }
 
     /// ABI 1: parameters, then the pixels; `ec_render`.

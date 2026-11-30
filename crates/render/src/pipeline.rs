@@ -188,6 +188,8 @@ enum Cover {
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
+        // #4301 S6: the stores of lower crates join the memory budget before anything renders.
+        crate::memory::register_lower_stores();
         Renderer {
             project,
             footage,
