@@ -133,6 +133,11 @@ impl Anim {
         Anim::new(frames, starts).ok_or_else(|| MediaError::Decode("GIF: no frames".into()))
     }
 
+    /// The bytes its decoded frames hold.
+    pub(crate) fn bytes(&self) -> usize {
+        self.frames.iter().map(|f| f.as_bytes().len()).fold(0, usize::saturating_add)
+    }
+
     /// How many frames were decoded.
     #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
@@ -247,6 +252,29 @@ mod tests {
             (footage.duration, colour_at(&pool, &footage, 0.09), colour_at(&pool, &footage, 0.11)),
             (Tick::from_units(17, 100), [1.0, 0.0, 0.0], [0.0, 0.0, 1.0])
         );
+    }
+
+    /// #4301 S6: the decoded frames are in the memory budget; dropped, they decode again to the
+    /// same pixels.
+    #[test]
+    fn decoded_gif_frames_give_way_to_the_budget_and_decode_again_the_same() {
+        let bytes: std::sync::Arc<[u8]> = gif(&[(RED, 5), (GREEN, 10), (BLUE, 5)]).into();
+        let f = probe_bytes("b.gif", bytes.clone()).unwrap();
+        let (kept, fresh) = (MediaPool::new(), MediaPool::new());
+        kept.add_bytes("b.gif", bytes.clone());
+        fresh.add_bytes("b.gif", bytes);
+        let holder = kept.gif_memory();
+        assert_eq!(holder.bytes(), 0);
+        let first = kept.frame_at(&f, Tick::from_seconds_f64(0.0)).unwrap();
+        assert!(holder.bytes() > 0, "decoded frames count in the budget");
+        assert!(holder.oldest().is_some_and(|c| c.bytes == holder.bytes() && c.cost_us > 0));
+        assert!(holder.drop_oldest() > 0);
+        assert_eq!(holder.bytes(), 0, "dropped frames free their bytes");
+        // A frame not in the frame cache decodes the GIF again, to the frames it had.
+        let later = kept.frame_at(&f, Tick::from_seconds_f64(0.1)).unwrap();
+        assert!(holder.bytes() > 0);
+        assert_eq!(later.data, fresh.frame_at(&f, Tick::from_seconds_f64(0.1)).unwrap().data);
+        assert_eq!(first.data, fresh.frame_at(&f, Tick::from_seconds_f64(0.0)).unwrap().data);
     }
 
     #[test]

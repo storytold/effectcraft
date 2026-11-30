@@ -255,8 +255,18 @@ pub fn frame_of(t: f64, fps: f64) -> i64 {
 
 // ------------------------------------------------------------------ derived-data cache
 
+/// A cached segmentation.
+struct SegEntry {
+    seg: Arc<FrameSeg>,
+    /// Made again, to the same matte, when it is gone ([`store_remade`]): only these give way to
+    /// the memory accountant.
+    remade: bool,
+    /// When it was last stored or read.
+    used: web_time::Instant,
+}
+
 struct SegCache {
-    map: HashMap<(u64, u64), Arc<FrameSeg>>,
+    map: HashMap<(u64, u64), SegEntry>,
     order: VecDeque<(u64, u64)>,
     bytes: usize,
 }
@@ -268,26 +278,93 @@ fn cache() -> &'static Mutex<SegCache> {
     C.get_or_init(|| Mutex::new(SegCache { map: HashMap::new(), order: VecDeque::new(), bytes: 0 }))
 }
 
-/// A cached segmentation (chain key, scale).
-pub fn cached(key: u64, scale: f64) -> Option<Arc<FrameSeg>> {
-    cache().lock().unwrap_or_else(|e| e.into_inner()).map.get(&(key, scale.to_bits())).cloned()
+fn seg_bytes(seg: &FrameSeg) -> usize {
+    seg.matte.len() + seg.refine.len()
 }
 
+/// A cached segmentation (chain key, scale).
+pub fn cached(key: u64, scale: f64) -> Option<Arc<FrameSeg>> {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let e = c.map.get_mut(&(key, scale.to_bits()))?;
+    e.used = web_time::Instant::now();
+    Some(e.seg.clone())
+}
+
+/// Keep a segmentation that exists only here (a tracker's result of this session, one computed
+/// on another machine): the memory accountant never asks for it; only this cache's own cap
+/// drops it.
 pub fn store(key: u64, scale: f64, seg: Arc<FrameSeg>) {
+    keep(key, scale, seg, false);
+}
+
+/// Keep a segmentation that is made again, to the same matte, when it is gone: computed from its
+/// strokes, decoded from the saved tracking, read from the disk store or scaled from one of
+/// those. The memory accountant may drop it (#4301 S6).
+pub fn store_remade(key: u64, scale: f64, seg: Arc<FrameSeg>) {
+    keep(key, scale, seg, true);
+}
+
+fn keep(key: u64, scale: f64, seg: Arc<FrameSeg>, remade: bool) {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     let k = (key, scale.to_bits());
     if c.map.contains_key(&k) {
         return;
     }
-    c.bytes += seg.matte.len() + seg.refine.len();
-    c.map.insert(k, seg);
+    c.bytes += seg_bytes(&seg);
+    c.map.insert(k, SegEntry { seg, remade, used: web_time::Instant::now() });
     c.order.push_back(k);
     while c.bytes > CACHE_BYTES {
         let Some(old) = c.order.pop_front() else { break };
-        if let Some(s) = c.map.remove(&old) {
-            c.bytes -= s.matte.len() + s.refine.len();
+        if let Some(e) = c.map.remove(&old) {
+            c.bytes -= seg_bytes(&e.seg);
         }
     }
+}
+
+/// The bytes the cached segmentations hold (#4301 S6: put every store under one governor).
+pub fn kept_seg_bytes() -> usize {
+    cache().lock().unwrap_or_else(|e| e.into_inner()).bytes
+}
+
+/// The segmentation the memory accountant may drop next: the least recently used one that is
+/// made again when gone ([`store_remade`]) and that no render holds now.
+fn oldest_remade(c: &SegCache) -> Option<(u64, u64)> {
+    c.map.iter().filter(|(_, e)| e.remade && Arc::strong_count(&e.seg) == 1).min_by_key(|(_, e)| e.used).map(|(k, _)| *k)
+}
+
+/// The segmentation the memory accountant would drop next: its bytes and how long it has gone
+/// unused (#4301 S6).
+pub fn oldest_kept_seg() -> Option<(usize, std::time::Duration)> {
+    let c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let e = c.map.get(&oldest_remade(&c)?)?;
+    Some((seg_bytes(&e.seg), e.used.elapsed()))
+}
+
+/// Drop the segmentation `(key, scale)` as the memory accountant would: only one made again
+/// when gone, and not held by a render (tests).
+#[cfg(test)]
+fn drop_kept_seg(key: u64, scale: f64) -> usize {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let k = (key, scale.to_bits());
+    if !c.map.get(&k).is_some_and(|e| e.remade && Arc::strong_count(&e.seg) == 1) {
+        return 0;
+    }
+    let Some(e) = c.map.remove(&k) else { return 0 };
+    c.order.retain(|o| *o != k);
+    let freed = seg_bytes(&e.seg);
+    c.bytes -= freed;
+    freed
+}
+
+/// Drop that segmentation; the bytes freed (#4301 S6).
+pub fn drop_oldest_kept_seg() -> usize {
+    let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
+    let Some(k) = oldest_remade(&c) else { return 0 };
+    let Some(e) = c.map.remove(&k) else { return 0 };
+    c.order.retain(|o| *o != k);
+    let freed = seg_bytes(&e.seg);
+    c.bytes -= freed;
+    freed
 }
 
 /// A second-level store for segmentations, keyed like the memory cache (chain key, scale): the
@@ -317,7 +394,7 @@ fn seg_store() -> Option<Arc<dyn SegStore>> {
 /// A segmentation from the second-level store, put into the memory cache.
 fn from_store(key: u64, scale: f64) -> Option<Arc<FrameSeg>> {
     let seg = Arc::new(seg_store()?.get_seg(key, scale)?);
-    store(key, scale, seg.clone());
+    store_remade(key, scale, seg.clone());
     Some(seg)
 }
 
@@ -362,8 +439,8 @@ pub fn forget(keys: impl IntoIterator<Item = u64>) {
     let mut c = cache().lock().unwrap_or_else(|e| e.into_inner());
     let gone: Vec<(u64, u64)> = c.map.keys().filter(|k| keys.contains(&k.0)).copied().collect();
     for k in gone {
-        if let Some(s) = c.map.remove(&k) {
-            c.bytes -= s.matte.len() + s.refine.len();
+        if let Some(e) = c.map.remove(&k) {
+            c.bytes -= seg_bytes(&e.seg);
         }
     }
     c.order.retain(|k| !keys.contains(&k.0));
@@ -462,7 +539,7 @@ impl Chain {
             None => {
                 let (t, _) = saved?;
                 let s = Arc::new(decode_object(&t.cache, f, o)?);
-                store(ok, 1.0, s.clone());
+                store_remade(ok, 1.0, s.clone());
                 s
             }
         };
@@ -519,7 +596,7 @@ impl Chain {
             Some(s) => s,
             None => {
                 let s = Arc::new(decode_tracked(&t.cache, f)?);
-                store(k, 1.0, s.clone());
+                store_remade(k, 1.0, s.clone());
                 s
             }
         };
@@ -527,7 +604,7 @@ impl Chain {
             return Some(full);
         }
         let s = Arc::new(downscale(&full, scale));
-        store(k, scale, s.clone());
+        store_remade(k, scale, s.clone());
         Some(s)
     }
 
@@ -563,7 +640,7 @@ impl Chain {
         };
         self.carry(f, None, frame, cancel, &lookup, &mut |g, seg| {
             let k = *self.keys.get(&g)?;
-            store(k, sc, seg.clone());
+            store_remade(k, sc, seg.clone());
             if let Some(st) = seg_store() {
                 st.put_seg(k, sc, seg);
             }
@@ -1456,6 +1533,33 @@ mod tests {
         assert!(out.data[(40 * 100 + 50) as usize][3] > 0.5, "the disk is missing from the output");
         // The cache's all-opaque matte would leave the background opaque too; the fallback must match a render with no cache.
         assert!(out.data == computed.data, "the mismatched frozen cache was used");
+    }
+
+    /// #4301 S6: a segmentation computed from its strokes gives way to the memory budget and is
+    /// computed again to the same matte; one only this session holds (a tracker's) never gives way.
+    #[test]
+    fn a_remade_segmentation_gives_way_and_is_made_again_the_same() {
+        let mut d = RotoData::default();
+        d.add(Stroke { kind: StrokeKind::Fg, frame: 0, radius: 3.0, points: vec![[35.0, 40.0], [45.0, 40.0]], object: 0 }, 20, [0, 24]);
+        d.add(Stroke { kind: StrokeKind::Bg, frame: 0, radius: 3.0, points: vec![[5.0, 5.0], [95.0, 5.0], [95.0, 75.0]], object: 0 }, 20, [0, 24]);
+        let mut params = params_with(&d);
+        params.values.insert(INPUT_KEY.into(), Value::Str("gives-way-to-the-budget".into()));
+        let chain = Chain::new(&params, [100.0, 80.0], 25.0, 1.0);
+        let mut get = |f: i64| Some(Arc::new(frame(f as f64 / 25.0)));
+        let matte = chain.ensure(3, &mut get, &|| false).expect("frame 3").matte.clone();
+        let k = chain.keys[&3];
+        assert!(drop_kept_seg(k, 1.0) > 0, "a computed segmentation gives way");
+        assert!(cached(k, 1.0).is_none());
+        assert_eq!(chain.ensure(3, &mut get, &|| false).expect("frame 3 again").matte, matte, "computed again to the same matte");
+        // A tracker's result of this session exists only here: it is never offered.
+        let only_here = tracked_key(k);
+        store(only_here, 1.0, Arc::new(FrameSeg::empty(4, 4)));
+        assert_eq!(drop_kept_seg(only_here, 1.0), 0);
+        assert!(cached(only_here, 1.0).is_some());
+        // Nor is one a render holds now (dropping it would free nothing).
+        let held = cached(k, 1.0).expect("kept");
+        assert_eq!(drop_kept_seg(k, 1.0), 0);
+        drop(held);
     }
 
     #[test]
