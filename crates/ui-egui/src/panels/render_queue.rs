@@ -436,11 +436,36 @@ fn output_to_menu(it: &RenderQueueItem) -> Vec<(String, Value)> {
     v
 }
 
+enum OutputPick {
+    /// Non-blocking host dialog was launched; `dialog_answered` runs `renderQueue.setOutput`.
+    Pending,
+    /// Blocking host dialog returned a path or was cancelled.
+    Done(Option<String>),
+    /// Host has no save dialog: fall back to inline template editing.
+    Unavailable,
+}
+
 /// Output To's save dialog, as After Effects' Output Movie To: it opens at the current output
-/// (folder and name, which ends in the format's extension) and offers that extension. `None`
-/// when the host has no save dialog; `Some(None)` when the dialog was cancelled.
-fn pick_output(app: &EffectcraftApp, it: &RenderQueueItem) -> Option<Option<String>> {
-    app.hooks.save_dialog(&app.session.resolve_output(it).unwrap_or_default())
+/// (folder and name, which ends in the format's extension) and offers that extension. Prefers
+/// [`Hooks::file_dialog_async`] so macOS/Linux don't block the frame or re-enter winit (#3069).
+fn pick_output(app: &mut EffectcraftApp, it: &RenderQueueItem) -> OutputPick {
+    let default = app.session.resolve_output(it).unwrap_or_default();
+    if let Some(spawn) = app.hooks.file_dialog_async.as_ref() {
+        let tx = app.dialog_answers.0.clone();
+        let answer = crate::DialogAnswer { command: "renderQueue.setOutput".into(), key: "path", params: json!({"item": it.id}), paths: Ok(Vec::new()) };
+        app.file_dialogs.opened();
+        spawn(
+            crate::FileDialog::save(&default),
+            Box::new(move |paths| {
+                let _ = tx.send(crate::DialogAnswer { paths, ..answer });
+            }),
+        );
+        return OutputPick::Pending;
+    }
+    match app.hooks.save_dialog(&default) {
+        Some(picked) => OutputPick::Done(picked),
+        None => OutputPick::Unavailable,
+    }
 }
 
 /// A `renderQueue.*` command queued while drawing, run after the frame.
@@ -688,9 +713,9 @@ fn output_to(
         }
         if omenu[i].1.get("choose").is_some() {
             match pick_output(app, it) {
-                Some(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
-                Some(None) => {}
-                None => *editing = Some((it.id, it.output.output.clone())),
+                OutputPick::Done(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
+                OutputPick::Pending | OutputPick::Done(None) => {}
+                OutputPick::Unavailable => *editing = Some((it.id, it.output.output.clone())),
             }
         } else {
             let mut params = omenu[i].1.clone();
@@ -721,13 +746,13 @@ fn output_to(
         lp.with_clip_rect(path_rect.intersect(list)).text(pos2(path_rect.min.x, r.center().y), Align2::LEFT_CENTER, &shown, Tokens::ui(11.5), col);
         // Clicking the file name opens the save dialog (Output Movie To); Alt-click, or a
         // host without one, edits the name template in place.
-        let dialog = app.hooks.pick_save_file.is_some();
+        let dialog = app.hooks.file_dialog_async.is_some() || app.hooks.pick_save_file.is_some() || app.hooks.pick_save.is_some();
         if resp.clicked() && !rendering {
-            let picked = if ui.input(|i| i.modifiers.alt) { None } else { pick_output(app, it) };
+            let picked = if ui.input(|i| i.modifiers.alt) { OutputPick::Unavailable } else { pick_output(app, it) };
             match picked {
-                Some(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
-                Some(None) => {}
-                None => *editing = Some((it.id, it.output.output.clone())),
+                OutputPick::Done(Some(path)) => actions.push(("renderQueue.setOutput", json!({"item": it.id, "path": path}))),
+                OutputPick::Pending | OutputPick::Done(None) => {}
+                OutputPick::Unavailable => *editing = Some((it.id, it.output.output.clone())),
             }
         }
         let how = if dialog { "Click to choose where to save; Alt-click to edit the template" } else { "Click to edit" };
