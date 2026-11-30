@@ -54,7 +54,7 @@ fn two_text_layers(edit: bool) -> (Harness<'static, EffectcraftApp>, u64, u64) {
     s.state.selected_layers = vec![LayerId(a), LayerId(b)];
     let mut app = EffectcraftApp::new(s);
     app.set_workspace("Text");
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1400.0)).build_eframe(|_| app);
+    let mut h = Harness::builder().with_size(vec2(1600.0, 1400.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app);
     h.state_mut().show_panel(PanelKind::Character);
     h.run_steps(4);
     (h, a, b)
