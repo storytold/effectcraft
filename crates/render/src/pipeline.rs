@@ -172,6 +172,16 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
     Some((property, media))
 }
 
+/// What [`Renderer::covering_layer`] found (#4301 hidden layers).
+enum Cover {
+    /// No layer may cover the canvas.
+    Untried,
+    /// The layer at this index covers it and is drawn.
+    Covers(usize),
+    /// The layer at this index was tried and does not cover; its buffer, to draw.
+    Not(usize, crate::layers::StyledLayer),
+}
+
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
@@ -761,6 +771,21 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
+        // #4301 hidden layers: a layer that covers the whole frame with full opacity hides every
+        // layer below it, so drawing starts at it. See Porter & Duff, "Compositing Digital
+        // Images" (SIGGRAPH 1984): A over B is A wherever A's alpha is 1.
+        let mut made = None;
+        if blank {
+            match self.covering_layer(ctx, &visible, canvas) {
+                Cover::Covers(top) => {
+                    work::note(self.work, Count::Hidden(top as u64));
+                    i = top + 1;
+                    blank = false;
+                }
+                Cover::Not(j, st) => made = Some((j, st)),
+                Cover::Untried => {}
+            }
+        }
         while i < visible.len() {
             if visible[i].is_3d() {
                 let mut j = i;
@@ -774,7 +799,11 @@ impl<'a> Renderer<'a> {
             } else {
                 let changed = match self.collapsed(ctx, visible[i]) {
                     Some(collapsed) => self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank),
-                    None => self.draw_layer(ctx, visible[i], canvas, blank),
+                    // (a covering try's buffer is drawn, not made again)
+                    None => {
+                        let st = made.take_if(|(j, _)| *j == i).map(|(_, st)| st);
+                        self.draw_layer_from(ctx, visible[i], canvas, blank, st)
+                    }
                 };
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
@@ -783,6 +812,53 @@ impl<'a> Renderer<'a> {
                 blank = false;
             }
         }
+    }
+
+    /// Whether the topmost layer of `visible` (bottom to top) that may cover the whole canvas
+    /// does: [`Cover::Covers`] with its index, drawn alone into `canvas` (blank on entry);
+    /// [`Cover::Not`] with its index and its buffer (`canvas` untouched), for the bottom-to-top
+    /// pass to draw without making it again; [`Cover::Untried`] when no layer may.
+    ///
+    /// #4301 hidden layers. A layer may cover when it is 2D, Normal blend, at full opacity, not
+    /// an adjustment layer, without Preserve Transparency, not collapsed, not wireframe and with
+    /// a source at least as large as the comp; only the topmost such layer is tried. The try
+    /// draws its buffer exactly as the bottom-to-top pass would draw it first (onto a blank
+    /// canvas, then quantised), and keeps the result only if every pixel's alpha is 1: then
+    /// `layer over below` is `layer` at every pixel whatever is below (Porter & Duff,
+    /// "Compositing Digital Images", SIGGRAPH 1984), and the layers above draw onto the same
+    /// pixels either way. The buffer is made once whatever the outcome, so a try that fails
+    /// costs one composite.
+    fn covering_layer(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer], canvas: &mut Image) -> Cover {
+        let (cw, ch) = (ctx.comp.width, ctx.comp.height);
+        let big = |item: ItemId| match self.project.item(item).map(|it| &it.kind) {
+            Some(ItemKind::Comp(c)) => c.width >= cw && c.height >= ch,
+            Some(ItemKind::Solid(s)) => s.width >= cw && s.height >= ch,
+            Some(ItemKind::Footage(f)) => f.has_video && f.width >= cw && f.height >= ch,
+            _ => false,
+        };
+        let Some((j, layer)) = visible.iter().enumerate().rev().find(|(_, l)| {
+            !l.is_3d()
+                && !l.switches.adjustment
+                && l.blend_mode == effectcraft_color::BlendMode::Normal
+                && !l.preserve_transparency
+                && self.quality(l) != Quality::Wireframe
+                && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Solid { .. } | LayerSource::Footage { .. })
+                && l.source.item().is_some_and(big)
+        }) else {
+            return Cover::Untried;
+        };
+        if j == 0 || self.collapsed(ctx, layer).is_some() || ctx.opacity(layer) * f64::from(self.opacity_mul) < 1.0 {
+            return Cover::Untried;
+        }
+        let Some(st) = self.drawable(ctx, layer) else { return Cover::Untried };
+        let mut trial = Image::new(canvas.width, canvas.height);
+        let changed = self.draw_layer_from(ctx, layer, &mut trial, true, Some(st.clone()));
+        self.pipe.quantize_region(&mut trial, changed);
+        if !trial.data.iter().all(|p| p[3] >= 1.0) {
+            return Cover::Not(j, st);
+        }
+        *canvas = trial;
+        Cover::Covers(j)
     }
 
     /// Evaluate an effect instance's parameters.

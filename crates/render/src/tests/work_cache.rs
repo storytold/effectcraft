@@ -254,3 +254,54 @@ fn an_owner_never_waits() {
     release_tx.send(()).unwrap();
     other.join().unwrap();
 }
+
+/// A 200×100 comp of `layers` solids, top first: (colour, width, height, opacity %).
+fn solids(layers: &[([f32; 3], u32, u32, f64)]) -> (Project, ItemId) {
+    let (mut p, cid, comp) = setup();
+    let mut built = Vec::new();
+    for &(c, w, h, opacity) in layers {
+        let mut l = solid(&mut p, &comp, c, w, h);
+        l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        built.push(l);
+    }
+    p.comp_mut(cid).unwrap().layers = built.into();
+    (p, cid)
+}
+
+/// #4301 hidden layers: under a layer that covers the frame at full opacity the layers below
+/// are not drawn, and the frame is the one the layers above and the cover make alone.
+#[test]
+fn layers_under_a_full_frame_opaque_layer_are_not_drawn() {
+    let (p, cid) =
+        solids(&[([0.0, 0.0, 1.0], 50, 50, 50.0), ([0.0, 1.0, 0.0], 200, 100, 100.0), ([1.0, 0.0, 0.0], 200, 100, 100.0), ([1.0, 1.0, 0.0], 80, 80, 100.0)]);
+    let (img, w) = counted(&p, cid, Tick::ZERO, None);
+    assert_eq!(w.hidden, 2, "the two layers under the green cover: {w:?}");
+    let (q, qid) = solids(&[([0.0, 0.0, 1.0], 50, 50, 50.0), ([0.0, 1.0, 0.0], 200, 100, 100.0)]);
+    assert_same(&img, &counted(&q, qid, Tick::ZERO, None).0, "the same frame without the hidden layers");
+}
+
+/// #4301 hidden layers: a cover that lets anything through (less than full opacity, or not
+/// the whole frame) hides nothing, and the frame is unchanged.
+#[test]
+fn a_layer_that_does_not_cover_hides_nothing() {
+    for (opacity, w, h) in [(99.0, 200, 100), (100.0, 199, 100)] {
+        let (p, cid) = solids(&[([0.0, 1.0, 0.0], w, h, opacity), ([1.0, 0.0, 0.0], 200, 100, 100.0)]);
+        let (img, work) = counted(&p, cid, Tick::ZERO, None);
+        assert_eq!(work.hidden, 0, "opacity {opacity}, {w}×{h}");
+        let corner = img.get(199, 99);
+        assert!(corner[0] > 0.0, "the red layer shows through: {corner:?}");
+    }
+}
+
+/// #4301 hidden layers: a precomp tried as a cover that turns out not to cover is not rendered
+/// twice (the try keeps its nested frame for the frame).
+#[test]
+fn a_precomp_tried_as_a_cover_renders_once() {
+    let (mut p, cid, _) = with_precomp(&[0.0], [1.0, 1.0, 1.0], true);
+    let comp = p.comp(cid).unwrap().clone();
+    let under = solid(&mut p, &comp, [1.0, 0.0, 0.0], 100, 100);
+    p.comp_mut(cid).unwrap().layers.push(under);
+    let (img, w) = counted(&p, cid, s(0.5), None);
+    assert_eq!((w.hidden, w.nested), (0, 1), "a 20 px solid inside covers nothing: {w:?}");
+    assert!(img.get(2, 2)[0] > 0.99, "the red layer shows");
+}

@@ -35,6 +35,8 @@ pub struct Work {
     waits: AtomicU64,
     /// Top-level frames the CPU compositor rendered.
     frames: AtomicU64,
+    /// Layers not drawn because a layer above covered the whole frame (#4301 hidden layers).
+    hidden: AtomicU64,
 }
 
 /// The values of a [`Work`] at one moment.
@@ -50,6 +52,7 @@ pub struct WorkCounts {
     pub nested_hits: u64,
     pub waits: u64,
     pub frames: u64,
+    pub hidden: u64,
 }
 
 static TOTALS: Work = Work::new();
@@ -72,6 +75,7 @@ impl Work {
             nested_hits: AtomicU64::new(0),
             waits: AtomicU64::new(0),
             frames: AtomicU64::new(0),
+            hidden: AtomicU64::new(0),
         }
     }
 
@@ -89,6 +93,7 @@ impl Work {
             nested_hits: r(&self.nested_hits),
             waits: r(&self.waits),
             frames: r(&self.frames),
+            hidden: r(&self.hidden),
         }
     }
 }
@@ -106,6 +111,8 @@ pub enum Count {
     NestedHit,
     Wait,
     Frame,
+    /// This many layers skipped under a covering layer.
+    Hidden(u64),
 }
 
 impl Work {
@@ -128,6 +135,7 @@ impl Work {
             Count::NestedHit => add(&self.nested_hits, 1),
             Count::Wait => add(&self.waits, 1),
             Count::Frame => add(&self.frames, 1),
+            Count::Hidden(n) => add(&self.hidden, n),
         }
     }
 }
@@ -160,6 +168,7 @@ impl WorkCounts {
             nested_hits: d(self.nested_hits, earlier.nested_hits),
             waits: d(self.waits, earlier.waits),
             frames: d(self.frames, earlier.frames),
+            hidden: d(self.hidden, earlier.hidden),
         }
     }
 
@@ -171,7 +180,7 @@ impl WorkCounts {
         let looked = self.hits + self.misses;
         let hit_rate = if looked == 0 { 0.0 } else { self.hits as f64 * 100.0 / looked as f64 };
         format!(
-            "Work per frame: {:.1} buffers allocated ({:.1} MB), layer cache {:.1} hits and {:.1} misses ({hit_rate:.0}% hits), {:.1} keys built in {:.2} ms, {:.1} nested comps rendered and {:.1} reused, {:.1} waits for a render already running",
+            "Work per frame: {:.1} buffers allocated ({:.1} MB), layer cache {:.1} hits and {:.1} misses ({hit_rate:.0}% hits), {:.1} keys built in {:.2} ms, {:.1} nested comps rendered and {:.1} reused, {:.1} waits for a render already running, {:.1} layers hidden under a covering layer",
             per(self.buffers),
             per(self.bytes) / 1e6,
             per(self.hits),
@@ -181,6 +190,7 @@ impl WorkCounts {
             per(self.nested),
             per(self.nested_hits),
             per(self.waits),
+            per(self.hidden),
         )
     }
 }
