@@ -65,7 +65,7 @@ fn name_p(p: &Value, k: &str, c: &str) -> Result<Option<String>> {
 /// no range, so a wide-gamut colour can be above 1), or `#rrggbb` / `#rrggbbaa` (the `#` is
 /// optional). Opaque when it has no alpha.
 fn color_p(p: &Value, k: &str, c: &str) -> Result<Option<[f64; 4]>> {
-    let Some(v) = p.get(k) else { return Ok(None) };
+    let Some(v) = p.get(k).filter(|v| !v.is_null()) else { return Ok(None) };
     let bad_color = || bad(c, format!("`{k}`: a colour [r, g, b(, a)] or \"#rrggbb\""));
     if let Some(s) = v.as_str() {
         let c = Rgba::from_hex(s).ok_or_else(bad_color)?;
@@ -496,8 +496,8 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
         if !matches!(pr.value, KV::Color(_)) {
             return Err(bad(c, format!("`{}` is not a colour property", pr.name)));
         }
-        // Keyframes stay (unlinking shows them again) but wait while it is linked.
-        pr.swatch = Some(id);
+        // Keyframes wait aside (unlinking shows them again).
+        pr.link_swatch(id);
         Ok(())
     })?;
     Ok(json!({"layer": lid.0, "prop": uid, "swatch": id}))
@@ -522,7 +522,7 @@ fn unlink(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Unlink Swatch", None, |proj, _| {
         let l = super::layer_mut(proj, cid, lid)?;
         let pr = l.props.find_mut(uid).ok_or_else(|| bad(c, "the property no longer exists"))?;
-        if pr.swatch.take().is_none() {
+        if !pr.unlink_swatch() {
             return Err(bad(c, format!("`{}` is not linked to a swatch", pr.name)));
         }
         Ok(())
