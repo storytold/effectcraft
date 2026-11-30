@@ -113,11 +113,9 @@ fn layer_source_popups_list_options_in_both_mcp_queries() {
     let options = json!([{"value": 0, "label": "Source"}, {"value": 1, "label": "Masks"}, {"value": 2, "label": "Effects & Masks"}]);
     let tree = call_json(&mut s, "get_layer", json!({"layer": layer, "flat": true}));
     let props = tree["properties"].as_array().unwrap();
-    for (path, value, expected) in [
-        ("effects/#1/layerSource", 2, Some(&options)),
-        ("effects/#2/sourceLayerSource", 0, Some(&options)),
-        ("effects/#3/channel", 0, None),
-    ] {
+    for (path, value, expected) in
+        [("effects/#1/layerSource", 2, Some(&options)), ("effects/#2/sourceLayerSource", 0, Some(&options)), ("effects/#3/channel", 0, None)]
+    {
         let property = call_json(&mut s, "get_property", json!({"layer": layer, "path": path}));
         let node = props.iter().find(|p| p["path"] == path).unwrap();
         for result in [&property, node] {
