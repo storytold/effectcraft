@@ -14,7 +14,7 @@ use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
-use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, turned};
+use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, image_to_rgba8, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
 use crate::reads;
@@ -854,6 +854,11 @@ impl Drop for Owner<'_> {
                     c.wide.insert(key.path.clone());
                     key.q8 = false;
                 }
+                // #4301 S10: one entry per frame. The float frame serves its 8-bit levels too
+                // (see `frame_px`), so an 8-bit entry of the same frame goes.
+                if !key.q8 {
+                    c.lru.remove(&Key { q8: true, ..key.clone() });
+                }
                 c.lru.insert_took(key, img.clone(), files.clone(), budget, Some(took));
             } else if let Pixels::F32(whole) = img {
                 c.keep_recent(self.key.clone(), whole.clone(), files.clone(), budget);
@@ -1578,6 +1583,19 @@ impl Inner {
                 drop(c);
                 reads::note_all(&files);
                 return Ok(img);
+            }
+            // #4301 S10: a movie frame asked for as 8-bit levels while its float frame is kept
+            // (a masked layer showed it): its levels are made from that, to the bit
+            // ([`image_to_rgba8`]), not decoded a second time. See Lumit, which reuses the last
+            // decode when the plan is unchanged (headless.rs L12-L19).
+            if loc.key.q8
+                && movie
+                && let Some((Pixels::F32(img), files)) = c.lru.get(&Key { q8: false, ..loc.key.clone() })
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                reads::note_all(&files);
+                return Ok(Pixels::Q8(Arc::new(image_to_rgba8(&img))));
             }
             // A still decoded already for another size: resampled from its whole picture.
             if !movie {
@@ -2486,6 +2504,34 @@ mod tests {
         }
         assert!(gone.upgrade().is_none(), "nobody else holds it: both of the cache's references went, and its memory with them");
         assert!(lock(&pool.inner.cache).recent.is_empty());
+    }
+
+    /// #4301 S10: a movie frame asked for as 8-bit levels while its float frame is kept is made
+    /// from that, without a decode, to the levels of the float frame.
+    #[test]
+    fn levels_are_made_from_a_kept_float_frame_without_a_decode() {
+        let pool = MediaPool::unregistered(usize::MAX);
+        let f = Footage {
+            path: "/levels.mp4".into(),
+            kind: FootageKind::Video,
+            width: 4,
+            height: 2,
+            has_video: true,
+            frame_rate: FrameRate::FPS_30,
+            duration: Tick::from_seconds_f64(1.0),
+            ..Default::default()
+        };
+        let mut img = Image::new(4, 2);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = i as f32 * 0.1234 % 1.0;
+            *p = [v, 1.0 - v, v * 0.5, 1.0];
+        }
+        let loc = Inner::locate(&f, Tick::ZERO, FloatCurve::Srgb);
+        assert!(loc.media_t.is_some() && !loc.key.q8);
+        lock(&pool.inner.cache).lru.insert(loc.key.clone(), Pixels::F32(Arc::new(img.clone())), Arc::default(), usize::MAX);
+        let levels = pool.frame8_of(&f, Tick::ZERO, FloatCurve::Srgb).expect("made from the float frame");
+        assert_eq!(levels.rgba, crate::convert::image_to_rgba8(&img).rgba);
+        assert_eq!(pool.inner.decodes.load(Ordering::Relaxed), 0, "not decoded");
     }
 
     /// A frame kept as 8-bit levels is its own entry beside the float one, counted at 4 bytes
