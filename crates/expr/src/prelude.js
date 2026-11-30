@@ -703,7 +703,7 @@ Layer.prototype = {
   get parent() {
     var p = this.__info[7];
     if (p === null) __err('Layer "' + this.name + '" has no parent');
-    return __layer(this.__c, p);
+    return __layer(this.__c, p, this.__st);
   },
   get hasVideo() { return this.__info[8]; },
   get enabled() { return this.__info[11]; },
