@@ -492,7 +492,8 @@ pub fn cover_pad_sides(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale:
     }
     let (x0, y0, w, h) = util::layer_rect_at(ctx, offset, scale);
     let room = |v: f64| if v.is_finite() { v.ceil().clamp(0.0, MAX_GROWN_SIDE) as u32 } else { 0 };
-    let (l, t, r, b) = (room(-x0), room(-y0), room(x0 + w - f64::from(size[0])), room(y0 + h - f64::from(size[1])));
+    // Right and bottom on the whole pixels `cover_plan` rounds the layer up to.
+    let (l, t, r, b) = (room(-x0), room(-y0), room(x0 + w.ceil() - f64::from(size[0])), room(y0 + h.ceil() - f64::from(size[1])));
     let fits = |n: u32, lo: u32, hi: u32| f64::from(n) + f64::from(lo) + f64::from(hi) <= MAX_GROWN_SIDE;
     if !fits(size[0], l, r) || !fits(size[1], t, b) {
         return [0; 4];
@@ -1976,5 +1977,9 @@ mod tests {
         assert_eq!(cover_pad_sides(&ctx(12000.0), [100, 100], [-6000.0, 0.0], 1.0, want), [6000, 0, 5900, 0]);
         // Past the cover's own limit the cover grows nothing, and neither does the pad.
         assert_eq!(cover_pad_sides(&ctx(20000.0), [100, 100], [-6000.0, 0.0], 1.0, want), [0; 4]);
+        // A fractional offset and layer size: right and bottom end where the cover ends.
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [10.2, 10.2], seed: 0, adjustment: false, env: Default::default() };
+        let (dx, dy, nw, nh) = cover_plan([0.5, 0.5], 1.0, [10.2, 10.2], 1, 1).unwrap();
+        assert_eq!(cover_pad_sides(&ctx, [1, 1], [0.5, 0.5], 1.0, 100), [dx, dy, nw - 1 - dx, nh - 1 - dy]);
     }
 }
