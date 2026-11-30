@@ -83,6 +83,9 @@ pub struct Renderer<'a> {
     pub reads: Option<&'a reads::ReadLog>,
     /// Optional per-layer timing sink (`frame --bench` / perf readouts).
     pub profile: Option<&'a std::sync::Mutex<Vec<LayerTiming>>>,
+    /// This render's own work counters, besides the process totals (#4301 S0,
+    /// [`memory::work`]): set by tests and readouts that need one render's exact counts.
+    pub work: Option<&'a memory::work::Work>,
     /// GPU backend used when [`RenderOpts::backend`] asks for it.
     pub accel: Option<&'a dyn Accelerator>,
     /// Current nesting depth (precomp recursion guard).
@@ -111,6 +114,56 @@ pub struct Renderer<'a> {
     through_lost: bool,
     /// Layer-space consumers must not use the viewport raster optimization.
     pub(crate) whole_raster: bool,
+    /// Nested comp frames made during this top-level frame (#4301 S2, [`PrecompMemo`]).
+    pub(crate) precomps: Option<&'a PrecompMemo>,
+}
+
+/// Nested comp frames rendered during one top-level frame, by their frame key
+/// (`cache::precomp_keys`), for the precomps more than one layer of the project uses (#4301
+/// S2): a precomp drawn by two layers renders once per frame. Held for that frame only, and to
+/// at most [`PRECOMP_MEMO_BYTES`].
+#[derive(Default)]
+pub struct PrecompMemo {
+    frames: std::sync::Mutex<(std::collections::HashMap<u64, std::sync::Arc<Buf>>, usize)>,
+    /// How many layers of the project use each comp as their source (made on first use).
+    users: std::sync::OnceLock<std::collections::HashMap<ItemId, usize>>,
+}
+
+/// The most bytes of nested frames one frame's [`PrecompMemo`] holds.
+pub const PRECOMP_MEMO_BYTES: usize = 256 << 20;
+
+impl PrecompMemo {
+    pub(crate) fn get(&self, key: u64) -> Option<std::sync::Arc<Buf>> {
+        self.frames.lock().ok()?.0.get(&key).cloned()
+    }
+
+    pub(crate) fn put(&self, key: u64, buf: std::sync::Arc<Buf>) {
+        let bytes = buf.img.data.len() * std::mem::size_of::<effectcraft_raster::Px>();
+        if let Ok(mut g) = self.frames.lock()
+            && g.1 + bytes <= PRECOMP_MEMO_BYTES
+        {
+            g.1 += bytes;
+            g.0.insert(key, buf);
+        }
+    }
+
+    /// Whether more than one layer of `project` draws comp `item`.
+    pub(crate) fn shared(&self, project: &Project, item: ItemId) -> bool {
+        let users = self.users.get_or_init(|| {
+            let mut n = std::collections::HashMap::new();
+            for it in project.items.values() {
+                if let ItemKind::Comp(c) = &it.kind {
+                    for l in c.layers.iter() {
+                        if let LayerSource::Comp { item } = l.source {
+                            *n.entry(item).or_insert(0) += 1;
+                        }
+                    }
+                }
+            }
+            n
+        });
+        users.get(&item).copied().unwrap_or(0) > 1
+    }
 }
 
 #[cfg(test)]

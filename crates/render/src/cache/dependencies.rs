@@ -1,7 +1,7 @@
 //! Content selected by layer parameters participates in the owner's cache key. Keep the
 //! ordinary layer cache (including static self reads), and conservatively decline only
 //! cyclic/over-budget graphs or expressions sampled at unknown times.
-use super::{KeyHasher, hash_debug, hash_values};
+use super::{KeyHasher, hash_debug, hash_values, key};
 use crate::EvalCtx;
 use effectcraft_project::{ItemId, ItemKind, Layer, LayerId, LayerSource, LightKind, Node, PropGroup};
 use std::hash::Hash;
@@ -145,7 +145,9 @@ impl Dependencies<'_> {
         self.path.push(id);
         // Include transforms/parents as well as pixels: selected-layer anchors and
         // continuously rasterized sources can depend on them.
-        hash_debug(self.h, layer);
+        // #4301 S1: the referenced layer's stored hash, not a re-format of it on every frame.
+        // See Maziarz et al. (PLDI 2021) on compositional subtree hashing.
+        self.h.write_u128_hash(key::layer_whole(&ctx.comp.layers, layer));
         // A referenced layer's static values can be overridden by the collapsed instance without
         // editing it (`hash_values` only sees animated ones), so the owner's key needs them too.
         super::hash_overrides(self.h, ctx, layer);
@@ -166,7 +168,17 @@ impl Dependencies<'_> {
                     _ => item,
                 };
                 let source = ctx.project.item(item);
-                hash_debug(self.h, &source);
+                // #4301 S1: a referenced precomp's stored hash (its whole comp, kept while the
+                // comp is unchanged) instead of a `Debug` format of every nested layer.
+                match source.map(|it| (it, &it.kind)) {
+                    Some((it, ItemKind::Comp(c))) => {
+                        let mut shallow = it.clone();
+                        shallow.kind = ItemKind::Folder;
+                        hash_debug(self.h, &Some(&shallow));
+                        self.h.write_u128_hash(key::comp_whole(c));
+                    }
+                    _ => hash_debug(self.h, &source),
+                }
                 if let Some(source) = source {
                     match &source.kind {
                         ItemKind::Footage(_) => {

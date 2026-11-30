@@ -24,6 +24,8 @@
 //! holder while it holds its own lock, and holders call [`Accountant::note_growth`] after
 //! releasing theirs.
 
+pub mod work;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
 
