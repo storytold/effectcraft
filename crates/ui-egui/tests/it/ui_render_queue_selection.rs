@@ -161,8 +161,12 @@ fn the_render_checkbox_and_render_settings_reach_every_selected_item() {
     click_at(&mut h, entry.center(), Modifiers::NONE);
     let q: Vec<RenderQuality> = h.state().session.project.render_queue.iter().map(|i| i.settings.quality).collect();
     assert_eq!(q, [RenderQuality::Draft, RenderQuality::Best, RenderQuality::Draft], "the template reaches every selected item");
-    let outputs: Vec<String> = h.state().session.project.render_queue.iter().filter_map(|i| h.state().session.resolve_output(i)).collect();
-    assert!(outputs.iter().zip(["Alpha", "Beta", "Gamma"]).all(|(o, n)| o.ends_with(&format!("{n}.mp4"))), "names kept: {outputs:?}");
+    let outputs: Vec<Option<String>> = h.state().session.project.render_queue.iter().map(|i| h.state().session.resolve_output(i)).collect();
+    assert_eq!(outputs.len(), 3, "every item has an output slot");
+    for (o, n) in outputs.iter().zip(["Alpha", "Beta", "Gamma"]) {
+        let o = o.as_deref().unwrap_or_else(|| panic!("{n} has no resolved output"));
+        assert!(o.ends_with(&format!("{n}.mp4")), "names kept: {outputs:?}");
+    }
 }
 
 #[test]
