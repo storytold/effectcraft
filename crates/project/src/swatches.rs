@@ -14,11 +14,11 @@
 //!   After every edit [`sync`] writes each link's colour into the value it links, so everything
 //!   that reads a stored value (the renderer, scripts, exporters, older versions of EffectCraft)
 //!   shows the swatch's colour. Writing a value while linked (a script's `setValue`, `prop.set`,
-//!   Solid Settings) unlinks: the written value stays. A link whose swatch is gone is dropped and
-//!   keeps the colour it showed, so no link dangles.
-//! - A linked property's keyframes wait: it shows its linked colour
-//!   ([`Property::value_at`](crate::Property::value_at)) and the keyframes apply again when it is
-//!   unlinked.
+//!   Solid Settings, a new keyframe) unlinks: what was written stays. A link whose swatch is gone is
+//!   dropped and keeps the colour it showed, so no link dangles.
+//! - A linked property's keyframes wait in [`Property::waiting_keys`](crate::Property::waiting_keys),
+//!   so it is a plain colour to everything that reads keyframes. They apply again when it is
+//!   unlinked; anything else that ends the link drops them.
 //! - Palettes and swatches have a stable `key`, so a swatch is recognised when another project or
 //!   a template is merged in ([`absorb`]).
 //!
@@ -304,7 +304,7 @@ pub fn to_working(c: [f64; 4], space: ColorSpace, settings: &ProjectSettings) ->
 enum Fix {
     /// Take the linked colour.
     Write([f64; 4]),
-    /// Drop the link and keep the value.
+    /// Drop the link and keep the value (and any keyframes written), and the waiting keyframes.
     Unlink,
 }
 
@@ -341,12 +341,11 @@ fn sync_properties(before: &Project, p: &mut Project, table_changed: bool, colou
                     fixes.push((*cid, l.id, pr.uid, Fix::Unlink));
                     return;
                 };
-                // A value or keyframes that changed in this edit while the link stayed were
-                // written: what was written wins. Keys that are only fewer than before (deleted)
-                // were not.
+                // A linked colour has no keyframes of its own (they wait), so keyframes or a value
+                // that changed in this edit while the link stayed were written: what was written
+                // wins.
                 let was = old_layer.and_then(|ol| ol.props.find(pr.uid)).filter(|op| op.swatch == Some(id));
-                let keys_written = was.is_some_and(|op| pr.keys.iter().any(|k| !op.keys.contains(k)));
-                let fix = if keys_written {
+                let fix = if !pr.keys.is_empty() {
                     Fix::Unlink
                 } else if *v == c {
                     return;
@@ -364,7 +363,10 @@ fn sync_properties(before: &Project, p: &mut Project, table_changed: bool, colou
         let Some(pr) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_mut(uid)) else { continue };
         match fix {
             Fix::Write(c) => pr.value = Value::Color(c),
-            Fix::Unlink => pr.swatch = None,
+            Fix::Unlink => {
+                pr.swatch = None;
+                pr.waiting_keys.clear();
+            }
         }
         fixed += 1;
     }
@@ -412,8 +414,9 @@ fn sync_solids(before: &Project, p: &mut Project, colours: &HashMap<SwatchId, [f
 
 /// Bring a project read from a file within the caps and in line with its swatches, as an edit's
 /// [`sync`] would: palettes, swatches and each palette's themes cut to [`MAX_SWATCHES`] and
-/// [`MAX_THEMES`], linked values given their swatch's colour, links to swatches or solids that are
-/// not there dropped (the value keeps its colour). One line goes to `notes` for each.
+/// [`MAX_THEMES`], theme colours for themes the palette doesn't have dropped, linked values given
+/// their swatch's colour, links to swatches or solids that are not there dropped (the value keeps
+/// its colour). One line goes to `notes` for each.
 pub fn repair(p: &mut Project, notes: &mut Vec<String>) {
     let s = &mut p.swatches;
     if s.palettes.len() > MAX_SWATCHES {
@@ -437,39 +440,21 @@ pub fn repair(p: &mut Project, notes: &mut Vec<String>) {
     if themes_cut {
         notes.push(format!("swatches: only the first {MAX_THEMES} themes of a palette were kept"));
     }
+    let mut stray = 0;
+    for x in &mut s.list {
+        let own: Vec<ThemeId> =
+            s.palettes.iter().find(|pal| pal.id == x.palette).map(|pal| pal.themes.iter().skip(1).map(|t| t.id).collect()).unwrap_or_default();
+        let before = x.themes.len();
+        x.themes.retain(|t, _| own.contains(t));
+        stray += before - x.themes.len();
+    }
+    if stray > 0 {
+        notes.push(format!("swatches: {stray} colour{} for a theme the palette doesn't have dropped", if stray == 1 { "" } else { "s" }));
+    }
     let fixed = sync(&Project::default(), p);
     if fixed > 0 {
         notes.push(format!("swatches: {fixed} linked colour{} brought in line with the swatches", if fixed == 1 { "" } else { "s" }));
     }
-}
-
-/// `project` as a file outside EffectCraft should hold it: the waiting keyframes of linked colours
-/// dropped, so an exporter that writes keyframes writes the linked colour (`.aep`, Lottie). Borrowed
-/// when no linked colour has keyframes.
-pub fn settled(project: &Project) -> std::borrow::Cow<'_, Project> {
-    let waiting = |pr: &crate::Property| pr.swatch.is_some() && !pr.keys.is_empty() && matches!(pr.value, Value::Color(_));
-    let any = project.comps().any(|(_, c)| {
-        c.layers.iter().any(|l| {
-            let mut found = false;
-            l.props.walk("", &mut |_, pr| found |= waiting(pr));
-            found
-        })
-    });
-    if !any {
-        return std::borrow::Cow::Borrowed(project);
-    }
-    let mut p = project.clone();
-    for it in p.items.values_mut() {
-        let ItemKind::Comp(c) = &mut it.kind else { continue };
-        for l in std::sync::Arc::make_mut(c).layers.iter_mut() {
-            l.props.walk_mut(&mut |pr| {
-                if waiting(pr) {
-                    pr.keys.clear();
-                }
-            });
-        }
-    }
-    std::borrow::Cow::Owned(p)
 }
 
 /// Shift every palette, theme and swatch id of `s` (and its solid links' item ids) by `o`, as
@@ -501,8 +486,8 @@ pub struct Absorbed {
     /// Incoming swatches added under a new name because their palette already had one by that
     /// name in other colours: `(was, now)`.
     pub renamed: Vec<(String, String)>,
-    /// Incoming swatches and palettes (`name (palette)`) left out because the project holds as
-    /// many as it can ([`MAX_SWATCHES`]). Whatever linked to them keeps its colour, unlinked.
+    /// Incoming swatches, palettes (`name (palette)`) and themes (`name (theme of palette)`) left
+    /// out because the project holds as many as it can ([`MAX_SWATCHES`], [`MAX_THEMES`]). Whatever linked to them keeps its colour, unlinked.
     pub skipped: Vec<String>,
     /// Incoming swatch id → the project's swatch it became.
     pub map: HashMap<SwatchId, SwatchId>,
@@ -515,7 +500,7 @@ pub struct Absorbed {
 /// A swatch is the same swatch when its key matches, else when its palette, name, colour space
 /// and colours all match. Everything else is added, renamed when its name is taken. The
 /// project's own active themes stay. What the project has no room for ([`MAX_SWATCHES`] swatches
-/// or palettes) is left out and reported in [`Absorbed::skipped`]. Relink the incoming items with
+/// or palettes, [`MAX_THEMES`] themes of a palette) is left out and reported in [`Absorbed::skipped`]. Relink the incoming items with
 /// [`relink`].
 pub fn absorb(target: &mut Swatches, incoming: Swatches) -> Absorbed {
     let mut out = Absorbed::default();
@@ -530,15 +515,19 @@ pub fn absorb(target: &mut Swatches, incoming: Swatches) -> Absorbed {
         match same.and_then(|i| target.palettes.get_mut(i)) {
             Some(t) => {
                 pal_map.insert(pal.id, t.id);
+                // Match by name first: the incoming base is the project's base only when no
+                // incoming theme has the project's base's name.
+                let base_named = t.base().and_then(|b| t.theme(b)).is_some_and(|b| pal.themes.iter().any(|x| x.name == b.name));
                 for (i, th) in pal.themes.iter().enumerate() {
                     if let Some(x) = t.themes.iter().find(|x| x.name == th.name) {
                         themes.push((th.id, x.id));
-                    } else if let (0, Some(base)) = (i, t.base()) {
-                        // An incoming base theme the project's palette has no name for is its base.
+                    } else if let (0, false, Some(base)) = (i, base_named, t.base()) {
                         themes.push((th.id, base));
                     } else if t.themes.len() < MAX_THEMES {
                         t.themes.push(th.clone());
                         themes.push((th.id, th.id));
+                    } else {
+                        out.skipped.push(format!("{} (theme of {})", th.name, pal.name));
                     }
                 }
             }
@@ -626,6 +615,9 @@ pub fn relink<'a>(items: impl Iterator<Item = &'a mut crate::Item>, map: &HashMa
             l.props.walk_mut(&mut |pr| {
                 if let Some(id) = pr.swatch {
                     pr.swatch = map.get(&id).copied();
+                    if pr.swatch.is_none() {
+                        pr.waiting_keys.clear();
+                    }
                 }
             });
         }

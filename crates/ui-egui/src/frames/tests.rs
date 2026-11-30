@@ -2535,7 +2535,9 @@ fn a_swatch_edit_drops_the_frames_of_the_comp_that_links_it_and_no_other() {
         let id0 = f.content_of(&p0, 1, comp);
         (0..n).for_each(|i| insert(&f, k(id0, i)));
         let cached = f.cached_frames(&k(f.content_of(&p1, 2, comp), 0));
-        assert_eq!((0..n).all(|i| cached.contains(&i)), kept, "{name}: {cached:?}");
+        for i in 0..n {
+            assert_eq!(cached.contains(&i), kept, "{name}: frame {i} in {cached:?}");
+        }
         let fr = p1.comp(comp).unwrap().frame_rate;
         let same = render_frame(&p0, comp, fr.tick_of(0), 1.0).data == render_frame(&p1, comp, fr.tick_of(0), 1.0).data;
         assert_eq!(same, kept, "{name}: the edit's pixels");

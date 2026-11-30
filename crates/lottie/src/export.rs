@@ -465,10 +465,6 @@ impl Doc<'_> {
 /// Export composition `comp` as a Lottie document. `read` loads footage files (still images are
 /// embedded as base64 assets).
 pub fn export_comp(project: &Project, comp: ItemId, opts: &ExportOptions, read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Result<ExportResult, LottieError> {
-    // A colour linked to a project swatch exports as its linked colour, without the keyframes
-    // that wait while it is linked (#3362).
-    let settled = effectcraft_project::swatches::settled(project);
-    let project: &Project = &settled;
     let item = project.item(comp).ok_or_else(|| LottieError::Invalid(format!("no item {}", comp.0)))?;
     let c = item.as_comp().ok_or_else(|| LottieError::Invalid(format!("`{}` is not a composition", item.name)))?;
     let tb = Timebase { rate: c.frame_rate };

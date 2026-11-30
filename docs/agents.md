@@ -481,12 +481,14 @@ build real projects through these interfaces; they are worked examples of everyt
   colour managed), so the renderer, scripts, Essential Graphics and exports all read an ordinary
   colour. Scripts see it as the property's `value`, and an expression on a linked property still
   applies and reads that colour. **Writing unlinks:** `prop.set`, `setValue`, Solid Settings or a
-  new or changed keyframe on a linked colour drops the link and keeps what was written; deleting
-  keyframes does not, and the colour it shows stays. A linked colour's keyframes wait and apply
-  again after `swatch.unlink`. **Deleting** a swatch (`swatch.delete`), a palette
-  (`swatch.deletePalette`) or a theme unlinks what used it and keeps the colour it showed;
-  `swatch.delete {replaceWith}` links it to another swatch instead. Deleting a base theme makes
-  the next theme the base. Ids: `swatch.list`, `newPalette`, `editPalette`, `deletePalette`,
+  new keyframe on a linked colour drops the link and keeps what was written. Linking a keyed
+  colour moves its keyframes aside (the saved colour has none, so an older EffectCraft plays the
+  swatch's colour); `swatch.unlink` brings them back and they apply again. Anything else that ends
+  the link keeps the colour it showed and drops them. **Deleting** a swatch (`swatch.delete`) or a
+  palette (`swatch.deletePalette`) unlinks what used it and keeps the colour it showed;
+  `swatch.delete {replaceWith}` links it to another swatch instead. Deleting a theme does not
+  unlink: a palette that showed it goes back to its base, and what links to it follows. Deleting
+  a base theme makes the next theme the base. Ids: `swatch.list`, `newPalette`, `editPalette`, `deletePalette`,
   `new`, `edit`, `delete`, `newTheme`, `editTheme`, `deleteTheme`, `setTheme`, `link`, `unlink`,
   `usage` (what links to a swatch) and `adopt` (links the colours and solids that already match a
   swatch, red, green, blue and alpha; `dryRun` only counts). Colours are `[r, g, b(, a)]` in 0 to

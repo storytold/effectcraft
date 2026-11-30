@@ -107,10 +107,6 @@ pub fn export(project: &Project, options: &ExportOptions) -> Result<ExportResult
 /// # Errors
 /// As [`export`].
 pub fn export_with(project: &Project, options: &ExportOptions, folder_time: &dyn Fn(&str) -> Option<u64>) -> Result<ExportResult, AepExportError> {
-    // A colour linked to a project swatch exports as its linked colour, without the keyframes
-    // that wait while it is linked (#3362).
-    let settled = effectcraft_project::swatches::settled(project);
-    let project: &Project = &settled;
     let mut col = report::Collector::default();
     let mut plan = plan::plan(project, &mut col);
     let report = col.finish();

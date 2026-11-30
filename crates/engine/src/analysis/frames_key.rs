@@ -652,8 +652,7 @@ impl Text {
         // uid: the uid is written for a property with an expression. UI hints and the 2D/3D-only
         // and hold-only flags say where and how it can be edited, not what it evaluates to.
         // A swatch link writes the swatch's colour into `value` after every edit (#3362), so the
-        // value carries the colour; the link itself is written too, since keyframes wait while it
-        // is set.
+        // value carries the colour: the link itself and its waiting keyframes don't evaluate.
         let Property {
             uid,
             match_id,
@@ -668,7 +667,8 @@ impl Text {
             two_d_only: _,
             shown_dims: _,
             static_only: _,
-            swatch,
+            swatch: _,
+            waiting_keys: _,
         } = pr;
         self.str("prop", match_id);
         self.str("name", name);
@@ -685,10 +685,6 @@ impl Text {
             t.str("text", text);
             t.field("enabled", enabled);
         });
-        // Only when linked, so properties without a link keep their keys (and saved analyses).
-        if let Some(id) = swatch {
-            self.field("swatch", id);
-        }
     }
 
     fn keyframe(&mut self, k: &Keyframe) {

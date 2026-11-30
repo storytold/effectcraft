@@ -128,23 +128,54 @@ fn writing_a_linked_value_unlinks_it() {
     assert!(close([c[0], c[1], c[2], 1.0], SAND));
 }
 
+/// The property as saved, to see what an older build (which knows no `swatch`) would read.
+fn saved(s: &Session, l: u64) -> Value {
+    serde_json::to_value(fill(s, l)).unwrap()
+}
+
+/// Two green keys on the Fill colour of layer `l`.
+fn key_green(s: &mut Session, l: u64) {
+    run(s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [0.0, 1.0, 0.0, 1.0]}));
+    run(s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 1, "value": [0.0, 1.0, 0.0, 1.0]}));
+}
+
 #[test]
-fn keyframes_wait_while_linked_and_apply_again_when_unlinked() {
+fn linking_a_keyed_colour_sets_its_keys_aside_and_unlinking_brings_them_back() {
     let (mut s, comp, l) = setup();
-    run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [0.0, 1.0, 0.0, 1.0]}));
-    run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 1, "value": [0.0, 1.0, 0.0, 1.0]}));
+    key_green(&mut s, l);
     assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "keyed green");
     run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
     run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
     assert!(close(px(&s, comp), NAVY), "linked: the swatch, not the keys");
-    assert_eq!(fill(&s, l).keys.len(), 2, "the keys stay");
-    // Exports write the linked colour, not the waiting keys.
-    let settled = effectcraft_project::swatches::settled(&s.project);
-    let cp = settled.comp(comp).unwrap();
-    let lay = cp.layer(LayerId(l)).unwrap();
-    assert!(lay.props.prop(&crate::cmd::resolve_effect_path(lay, FILL)).unwrap().keys.is_empty());
+    // Saved without keyframes, so a build that ignores `swatch` plays the colour, not the keys.
+    assert!(fill(&s, l).keys.is_empty());
+    assert!(saved(&s, l).get("keys").is_none(), "{}", saved(&s, l));
+    assert_eq!(saved(&s, l)["waiting_keys"].as_array().map(Vec::len), Some(2));
+    let back = Project::from_json(&s.project.to_json()).unwrap();
+    assert_eq!(back.swatches, s.project.swatches);
     run(&mut s, "swatch.unlink", json!({"layer": l, "path": FILL}));
+    assert_eq!(fill(&s, l).keys.len(), 2, "the keys are back");
+    assert!(saved(&s, l).get("waiting_keys").is_none());
     assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "unlinked: the keys apply again");
+}
+
+#[test]
+fn a_linked_keyed_colour_exports_as_a_static_colour() {
+    let (mut s, comp, l) = setup();
+    key_green(&mut s, l);
+    let keyframes = |s: &mut Session| run(s, "file.exportAep", json!({"path": "unused.aep", "dryRun": true}))["report"]["exported"]["keyframes"].as_u64();
+    assert_eq!(keyframes(&mut s), Some(2), "unlinked, the keys are written");
+    let lottie = |s: &Session| {
+        let opts = effectcraft_lottie::ExportOptions::default();
+        effectcraft_lottie::export_comp(&s.project, comp, &opts, &|_| None).unwrap().to_string_compact()
+    };
+    let keyed = lottie(&s);
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    assert_eq!(keyframes(&mut s), Some(0), "linked, the .aep gets the colour");
+    let linked = lottie(&s);
+    assert_ne!(linked, keyed);
+    assert!(!linked.contains("\"k\":[{"), "no keyframed property in the Lottie file: {linked}");
 }
 
 #[test]
@@ -173,6 +204,26 @@ fn deleting_a_swatch_keeps_the_colours_it_showed_and_undo_brings_it_back() {
     assert_eq!(r["relinked"], json!(2));
     assert!(close(px(&s, comp), SAND));
     assert_eq!(run(&mut s, "swatch.usage", json!({"swatch": "Sand"}))["solids"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn deleting_the_swatch_of_a_keyed_colour_keeps_the_colour_it_showed() {
+    let (mut s, comp, l) = setup();
+    key_green(&mut s, l);
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    run(&mut s, "swatch.delete", json!({"swatch": "Navy"}));
+    assert_eq!(fill(&s, l).swatch, None);
+    assert!(close(px(&s, comp), NAVY), "not the keys: {:?}", px(&s, comp));
+    assert!(close(rgb(stored(&s, l)), NAVY));
+    assert!(fill(&s, l).keys.is_empty());
+    assert!(saved(&s, l).get("waiting_keys").is_none(), "the waiting keys are dropped");
+    // One undo brings the swatch, the link and the waiting keys back.
+    run(&mut s, "edit.undo", json!({}));
+    assert!(fill(&s, l).swatch.is_some());
+    assert_eq!(saved(&s, l)["waiting_keys"].as_array().map(Vec::len), Some(2));
+    run(&mut s, "swatch.unlink", json!({"layer": l, "path": FILL}));
+    assert!(close(px(&s, comp), [0.0, 1.0, 0.0]));
 }
 
 #[test]
@@ -211,6 +262,21 @@ fn deleting_a_base_theme_keeps_every_other_theme_as_it_looked() {
     assert!(close(rgb(stored(&s, l)), NAVY));
     assert!(s.execute_checked("swatch.deleteTheme", json!({"palette": "Brand", "theme": "Dark"})).is_ok());
     assert!(s.execute_checked("swatch.deleteTheme", json!({"palette": "Brand", "theme": "Event"})).is_err(), "a palette keeps one theme");
+}
+
+#[test]
+fn a_null_theme_colour_takes_a_theme_back_to_the_swatchs_own() {
+    let (mut s, _, l) = setup();
+    run(&mut s, "swatch.newPalette", json!({"name": "Brand", "themes": ["Light", "Dark"]}));
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    run(&mut s, "swatch.setTheme", json!({"palette": "Brand", "theme": "Dark"}));
+    run(&mut s, "swatch.edit", json!({"swatch": "Navy", "theme": "Dark", "themeColor": "#20b0a0"}));
+    assert!(close(rgb(stored(&s, l)), TEAL));
+    run(&mut s, "swatch.edit", json!({"swatch": "Navy", "theme": "Dark", "themeColor": null}));
+    assert!(close(rgb(stored(&s, l)), NAVY), "Dark shows the swatch's own colour again");
+    // `themeColor: null` still needs its theme.
+    assert!(s.execute_checked("swatch.edit", json!({"swatch": "Navy", "themeColor": null})).is_err());
 }
 
 #[test]
@@ -469,31 +535,14 @@ fn setting_a_key_on_a_linked_colour_unlinks_it_and_the_key_applies() {
 }
 
 #[test]
-fn deleting_the_keys_of_a_linked_colour_keeps_the_link_and_the_swatch_colour() {
+fn toggling_a_keyframe_on_a_linked_colour_unlinks_it_and_keeps_the_colour() {
     let (mut s, comp, l) = setup();
-    run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [0.0, 1.0, 0.0, 1.0]}));
-    run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 1, "value": [1.0, 1.0, 0.0, 1.0]}));
     run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
     run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
-    // One of two keys, through the selection (keys.delete) and through the toggle.
-    let uid = fill(&s, l).uid;
-    run(&mut s, "keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 1.0}]}));
-    run(&mut s, "keys.delete", json!({}));
-    assert_eq!((fill(&s, l).keys.len(), fill(&s, l).swatch.is_some()), (1, true), "one of two keys: still linked");
-    assert!(close(px(&s, comp), NAVY));
-    // The only key: the link and the swatch's colour stay, not the key's.
-    run(&mut s, "keys.select", json!({"keys": [{"layer": l, "prop": uid, "time": 0.0}]}));
-    run(&mut s, "keys.delete", json!({}));
-    assert_eq!((fill(&s, l).keys.len(), fill(&s, l).swatch.is_some()), (0, true), "the only key: still linked");
-    assert!(close(rgb(stored(&s, l)), NAVY), "{:?}", stored(&s, l));
-    assert!(close(px(&s, comp), NAVY));
-    // The keyframe toggle at the current time (a key at 0) does the same.
-    run(&mut s, "swatch.unlink", json!({"layer": l, "path": FILL}));
-    run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [0.0, 1.0, 0.0, 1.0]}));
-    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
     run(&mut s, "prop.toggleKey", json!({"layer": l, "path": FILL}));
-    assert_eq!((fill(&s, l).keys.len(), fill(&s, l).swatch.is_some()), (0, true));
+    assert_eq!((fill(&s, l).keys.len(), fill(&s, l).swatch), (1, None));
     assert!(close(rgb(stored(&s, l)), NAVY));
+    assert!(close(px(&s, comp), NAVY));
 }
 
 #[test]

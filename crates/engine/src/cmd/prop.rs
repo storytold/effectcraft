@@ -707,8 +707,7 @@ fn toggle_key(s: &mut Session, p: &Value) -> Result<Value> {
 /// Add a keyframe at layer time `lt` (true), or remove the one there (false).
 fn toggle_key_at(pr: &mut Property, lt: Tick) -> bool {
     if let Some(i) = key_at(&pr.keys, lt) {
-        // A colour linked to a swatch keeps the swatch's colour, not the waiting key's.
-        if pr.keys.len() == 1 && pr.swatch.is_none() {
+        if pr.keys.len() == 1 {
             pr.value = pr.keys[0].value.clone();
         }
         pr.keys.remove(i);
@@ -1262,8 +1261,7 @@ fn delete_keys(s: &mut Session, _: &Value) -> Result<Value> {
             if let Some(pr) = comp.layer_mut(k.layer).and_then(|l| l.props.find_mut(k.prop))
                 && let Some(i) = key_at(&pr.keys, k.time)
             {
-                // A colour linked to a swatch keeps the swatch's colour, not the waiting key's.
-                if pr.keys.len() == 1 && pr.swatch.is_none() {
+                if pr.keys.len() == 1 {
                     pr.value = pr.keys[0].value.clone();
                 }
                 pr.keys.remove(i);
