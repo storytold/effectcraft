@@ -1321,10 +1321,15 @@ pub fn prev_cluster(text: &str, ci: usize) -> usize {
 }
 
 /// For each character, whether it belongs to a word: a letter or digit, or a mark on one (Thai
-/// vowels and tone marks aren't alphanumeric themselves).
+/// vowels and tone marks aren't alphanumeric themselves). A cluster counts as a word's when any of
+/// its characters is a letter or digit, so a prepended sign (U+0600) doesn't hide the digit after it.
 fn word_chars(text: &str) -> Vec<bool> {
-    let chars: Vec<char> = text.chars().collect();
-    cluster_bases(text).into_iter().map(|b| chars.get(b).is_some_and(|c| c.is_alphanumeric())).collect()
+    let bases = cluster_bases(text);
+    let mut word = vec![false; bases.len()];
+    for (c, &b) in text.chars().zip(&bases) {
+        word[b] |= c.is_alphanumeric();
+    }
+    bases.into_iter().map(|b| word[b]).collect()
 }
 
 /// Word boundaries for caret movement: the start of the word left of `ci`.
@@ -1407,6 +1412,14 @@ mod tests {
         // Latin is unchanged.
         assert_eq!(word_right("ab cd", 0), 2);
         assert_eq!(next_cluster("ab", 0), 1);
+    }
+
+    /// A cluster that starts with a prepended sign (U+0600) and holds a digit is part of the word.
+    #[test]
+    fn a_prepended_sign_does_not_hide_the_digit_after_it() {
+        let t = "\u{0600}12";
+        assert_eq!(word_at(t, 1), 0..3);
+        assert_eq!(word_left(t, 3), 0);
     }
 
     #[test]
