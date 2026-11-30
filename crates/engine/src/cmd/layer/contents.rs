@@ -164,9 +164,17 @@ fn shape_item_target(proj: &mut Project, cid: ItemId, lid: LayerId, group_uid: O
 /// unlocked text layer instead, as in After Effects (#2862), and none when no layer qualifies. A
 /// `range` belongs to one layer's text, so it never reaches the others. An explicit `layers` list
 /// (the Character eyedropper passes the layers it was armed on) changes those of them that are
-/// unlocked text layers, whatever is selected now.
+/// unlocked text layers, whatever is selected now. A `layers` value that isn't a list, or one
+/// given with a `range`, is an error before anything changes, so an explicit target never falls
+/// back to the selection.
 fn set_text_layers(s: &Session, p: &Value) -> Result<(ItemId, Vec<LayerId>)> {
-    if p.get("layers").is_some_and(Value::is_array) && p.get("range").is_none() {
+    if let Some(list) = p.get("layers") {
+        if !list.is_array() {
+            return Err(bad("layer.setText", "`layers` must be a list of layer ids"));
+        }
+        if p.get("range").is_some() {
+            return Err(bad("layer.setText", "`range` applies to one layer's text, not to a `layers` list"));
+        }
         let (cid, ids) = layers_or(s, p, &[])?;
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
         let text = |id: &LayerId| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text) && !l.switches.locked);

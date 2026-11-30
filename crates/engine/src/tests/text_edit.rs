@@ -1498,6 +1498,33 @@ fn set_text_layers_reach_the_listed_text_layers_whatever_is_selected() {
     assert_eq!(undo_steps(&s), steps + 1, "one undo step");
 }
 
+/// An explicit target that `layer.setText` can't honour, a `layers` value that isn't a list or a
+/// list with a `range`, is refused before anything changes instead of falling back to the
+/// selection (#2862).
+#[test]
+fn set_text_refuses_an_explicit_target_it_cannot_honour_and_changes_nothing() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let before = [a, b, c].map(|t| doc(&s, t));
+    let steps = undo_steps(&s);
+    for p in [
+        json!({"layer": a, "selected": true, "layers": c, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": {"id": c}, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": "all", "size": 24}),
+        json!({"layer": a, "selected": true, "layers": null, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": [c], "range": [0, 1], "size": 24}),
+        json!({"layers": [a, b], "range": [0, 1], "size": 24}),
+    ] {
+        assert!(s.execute("layer.setText", p.clone()).is_err(), "{p} is refused");
+        assert_eq!([a, b, c].map(|t| doc(&s, t)), before, "{p} changes no layer");
+        assert_eq!(undo_steps(&s), steps, "{p} adds no undo step");
+    }
+    // Without `layers`, the current default still applies: the named layer alone.
+    s.execute("layer.setText", json!({"layer": c, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a), doc(&s, b), doc(&s, c).size), (before[0].clone(), before[1].clone(), 24.0));
+}
+
 #[test]
 fn set_text_with_a_range_stays_on_the_edited_layer() {
     let (mut s, a, b, _) = two_selected();
