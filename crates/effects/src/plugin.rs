@@ -712,6 +712,12 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     };
     let params = PluginParams { manifest: m, flat: &flat, texts: &texts };
     let (width, height, offset, scale) = (buf.img.width, buf.img.height, buf.offset, buf.scale);
+    // #4301 S3: skip a call whose plug-in, parameters, time and input pixels are unchanged.
+    let memo = calls::eligible(plugin.as_ref()).then(|| calls::key(plugin, &flat, &texts, ctx.time, &buf, ctx.layer_size));
+    if let Some(out) = memo.and_then(calls::get) {
+        return out;
+    }
+    let started = web_time::Instant::now();
     let host = RenderHost { ctx, manifest: m, width, height, offset, scale };
     let mut frame = PluginFrame { width, height, pixels: &mut buf.img.data, scale, origin: offset, layer_size: ctx.layer_size };
     if let Err(e) = plugin.render_v2(&mut frame, &params, ctx.time, &host) {
@@ -722,5 +728,169 @@ fn run_slot(slot: usize, ctx: &EffectCtx, mut buf: Buf) -> Buf {
     if plugin_error(&m.id).is_some() {
         set_plugin_error(&m.id, None);
     }
+    if let Some(k) = memo {
+        calls::put(k, &buf, started.elapsed());
+    }
     buf
+}
+
+/// Plug-in calls kept by their inputs (#4301 S3: skip a WASM call whose plug-in, parameters and
+/// input are unchanged). See Typst, which memoises pure wasmi plug-in calls; the MonetDB
+/// recycler, Ivanova et al. (SIGMOD 2009), on keeping operator results under admission rules.
+///
+/// Only a call whose result depends on nothing but its inputs is kept: an API 1 plug-in (no
+/// host calls: it sees its pixels, parameters, time and scale only) without layer parameters
+/// that does not read other times. The time is part of the key, so a time-dependent plug-in is
+/// never reused across frames (#1996). Only calls that took long enough are kept
+/// ([`calls::MIN_CALL`]): hashing a frame must cost far less than the call it saves.
+mod calls {
+    use std::collections::VecDeque;
+    use std::hash::{Hash, Hasher};
+    use std::sync::{Arc, Mutex};
+
+    use super::{EffectPlugin, PluginParamKind};
+    use crate::Buf;
+
+    /// The shortest call worth keeping.
+    pub(super) const MIN_CALL: std::time::Duration = std::time::Duration::from_millis(50);
+    /// The most bytes of results kept.
+    const MAX_BYTES: usize = 512 << 20;
+
+    static KEPT: Mutex<VecDeque<(u128, Buf, usize)>> = Mutex::new(VecDeque::new());
+
+    pub(super) fn eligible(plugin: &dyn EffectPlugin) -> bool {
+        let m = plugin.manifest();
+        m.api == 1 && !plugin.reads_other_times() && !m.params.iter().any(|p| matches!(p.kind, PluginParamKind::Layer))
+    }
+
+    /// The call's key: the plug-in (its instance and version), the flattened parameters and
+    /// texts, the time, the buffer's size, scale and place, and its pixels.
+    pub(super) fn key(plugin: &Arc<dyn EffectPlugin>, flat: &[f64], texts: &[String], time: f64, buf: &Buf, layer_size: [f64; 2]) -> u128 {
+        let half = |seed: u8| {
+            let mut h = std::hash::DefaultHasher::new();
+            seed.hash(&mut h);
+            (Arc::as_ptr(plugin) as *const () as usize).hash(&mut h);
+            plugin.manifest().id.hash(&mut h);
+            plugin.manifest().version.hash(&mut h);
+            for v in flat {
+                v.to_bits().hash(&mut h);
+            }
+            texts.hash(&mut h);
+            time.to_bits().hash(&mut h);
+            (buf.img.width, buf.img.height).hash(&mut h);
+            for v in [buf.offset[0], buf.offset[1], buf.scale, layer_size[0], layer_size[1]] {
+                v.to_bits().hash(&mut h);
+            }
+            for px in &buf.img.data {
+                for c in px {
+                    h.write_u32(c.to_bits());
+                }
+            }
+            h.finish()
+        };
+        (u128::from(half(1)) << 64) | u128::from(half(2))
+    }
+
+    pub(super) fn get(key: u128) -> Option<Buf> {
+        let mut kept = KEPT.lock().ok()?;
+        let at = kept.iter().position(|(k, _, _)| *k == key)?;
+        let entry = kept.remove(at)?;
+        let out = entry.1.clone();
+        kept.push_back(entry);
+        Some(out)
+    }
+
+    pub(super) fn put(key: u128, buf: &Buf, took: std::time::Duration) {
+        if took < MIN_CALL {
+            return;
+        }
+        let bytes = buf.img.data.len() * std::mem::size_of::<effectcraft_raster::Px>();
+        if bytes > MAX_BYTES / 4 {
+            return;
+        }
+        let Ok(mut kept) = KEPT.lock() else { return };
+        kept.retain(|(k, _, _)| *k != key);
+        kept.push_back((key, buf.clone(), bytes));
+        let mut total: usize = kept.iter().map(|e| e.2).sum();
+        while total > MAX_BYTES {
+            let Some(old) = kept.pop_front() else { break };
+            total -= old.2;
+        }
+    }
+}
+
+#[cfg(test)]
+mod call_memo_tests {
+    use std::sync::Arc;
+
+    use super::{EffectPlugin, PluginFrame, PluginManifest, PluginParam, PluginParamKind, PluginParams, calls};
+    use crate::Buf;
+    use effectcraft_raster::Image;
+
+    struct Fake(PluginManifest, bool);
+
+    impl EffectPlugin for Fake {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn reads_other_times(&self) -> bool {
+            self.1
+        }
+    }
+
+    fn fake(api: u32, layer_param: bool, other_times: bool) -> Arc<dyn EffectPlugin> {
+        let params = if layer_param {
+            vec![PluginParam { id: "src".into(), name: "Source".into(), group: String::new(), kind: PluginParamKind::Layer }]
+        } else {
+            vec![]
+        };
+        let m = PluginManifest {
+            api,
+            id: "org.test.memo".into(),
+            name: "Memo".into(),
+            category: "Test".into(),
+            version: "1".into(),
+            author: String::new(),
+            description: String::new(),
+            params,
+        };
+        Arc::new(Fake(m, other_times))
+    }
+
+    fn buf(v: f32) -> Buf {
+        let mut img = Image::new(8, 8);
+        img.data[3] = [v, 0.0, 0.0, 1.0];
+        Buf { img, offset: [0.0; 2], scale: 1.0 }
+    }
+
+    /// #4301 S3: only calls whose result depends on their inputs alone are kept.
+    #[test]
+    fn only_self_contained_plugins_are_kept() {
+        assert!(calls::eligible(fake(1, false, false).as_ref()));
+        assert!(!calls::eligible(fake(2, false, false).as_ref()), "API 2 can call the host");
+        assert!(!calls::eligible(fake(1, true, false).as_ref()), "a layer parameter reads another layer");
+        assert!(!calls::eligible(fake(1, false, true).as_ref()), "reads the layer at other times");
+    }
+
+    /// #4301 S3: a call is found again by the same inputs, and not by a changed pixel, parameter
+    /// or time; a call too quick to be worth keeping is not kept.
+    #[test]
+    fn a_call_is_kept_by_its_inputs() {
+        let p = fake(1, false, false);
+        let key = |flat: &[f64], time: f64, b: &Buf| calls::key(&p, flat, &[], time, b, [8.0, 8.0]);
+        let k = key(&[1.0], 0.5, &buf(0.25));
+        assert_eq!(k, key(&[1.0], 0.5, &buf(0.25)));
+        assert_ne!(k, key(&[1.0], 0.5, &buf(0.26)), "a pixel");
+        assert_ne!(k, key(&[2.0], 0.5, &buf(0.25)), "a parameter");
+        assert_ne!(k, key(&[1.0], 0.6, &buf(0.25)), "the time (#1996)");
+        let out = buf(0.9);
+        calls::put(k, &out, calls::MIN_CALL);
+        assert_eq!(calls::get(k).map(|b| b.img.data), Some(out.img.data.clone()));
+        let quick = key(&[3.0], 0.5, &buf(0.25));
+        calls::put(quick, &out, calls::MIN_CALL / 2);
+        assert!(calls::get(quick).is_none(), "a quick call is made again");
+    }
 }
