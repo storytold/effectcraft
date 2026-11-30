@@ -307,11 +307,16 @@ fn onion_skin_ghosts_show_on_the_gpu_preview_path() {
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);
     let gl = adapter.ends_with("(Gl)");
     drop(probe);
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_pixels_per_point(1.0).wgpu_setup(same_adapter(adapter)).build_eframe(|_| {
-        let mut app = EffectcraftApp::new(Session::default());
-        app.hooks.keep_gpu_frames = true;
-        app
-    });
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_pixels_per_point(1.0)
+        .wgpu_setup(same_adapter(adapter))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| {
+            let mut app = EffectcraftApp::new(Session::default());
+            app.hooks.keep_gpu_frames = true;
+            app
+        });
     wait_for_compositor(&mut h);
     if gl && h.state().gpu_adapter().is_none() {
         eprintln!("egui-wgpu's GL device has WebGL2 limits: the viewer stays on the CPU, skipping");
@@ -358,11 +363,16 @@ fn onion_skin_ghosts_stay_off_a_previous_frame_during_an_uncached_seek() {
     let comp = s.execute("comp.new", json!({"name": "Onion", "width": 64, "height": 64, "frameRate": 10, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
     s.execute("layer.newSolid", json!({"comp": comp, "color": "#ffffff"})).unwrap();
     s.execute("time.set", json!({"time": 1.0})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).with_pixels_per_point(1.0).wgpu().build_eframe(move |_| {
-        let mut app = EffectcraftApp::new(s);
-        app.hooks.hold_viewer_frames = true;
-        app
-    });
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| {
+            let mut app = EffectcraftApp::new(s);
+            app.hooks.hold_viewer_frames = true;
+            app
+        });
     settle(&mut h);
     let white = |h: &mut Harness<'_, EffectcraftApp>| h.render().expect("render").pixels().filter(|p| p.0[..3] == [255, 255, 255]).count();
     let base = white(&mut h);
