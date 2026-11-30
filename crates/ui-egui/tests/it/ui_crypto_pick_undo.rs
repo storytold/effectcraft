@@ -94,7 +94,12 @@ fn harness(s: Session, size: egui::Vec2) -> Harness<'static, EffectcraftApp> {
         dock::hsplit(SplitSize::FixedSecond(420.0), dock::tabs(&[PanelKind::Composition], 0), dock::tabs(&[PanelKind::EffectControls], 0)),
         dock::hsplit(SplitSize::FixedSecond(300.0), dock::tabs(&[PanelKind::Timeline], 0), dock::tabs(&[PanelKind::History], 0)),
     ));
-    let mut h = Harness::builder().with_size(size).with_pixels_per_point(1.0).with_step_dt(0.25).build_eframe(|_| app);
+    let mut h = Harness::builder()
+        .with_size(size)
+        .with_pixels_per_point(1.0)
+        .with_step_dt(0.25)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| app);
     settle(&mut h);
     h
 }
@@ -452,6 +457,8 @@ enum Step {
     Blur(u64, f64),
 }
 
+/// Performs one model step (a pick, an edit, undo or redo, applying or removing the effect) and
+/// records the state the model expects after it.
 fn run_step(h: &mut Harness<'_, EffectcraftApp>, f: &Fix, m: &mut Model, size: [f64; 2], step: &Step, n: usize) {
     let mut o = m.state().clone();
     let before = h.state().session.history.undo.len();
@@ -538,6 +545,8 @@ fn run_step(h: &mut Harness<'_, EffectcraftApp>, f: &Fix, m: &mut Model, size: [
         }
         Step::ApplyCrypto(layer) => {
             h.state_mut().session.execute_checked("effect.apply", json!({"comp": f.comp, "layers": [layer], "effect": "Cryptomatte"})).unwrap();
+            // Not left selected: the model covers the armed eyedropper alone (#2839).
+            h.state_mut().session.state.selected_props.clear();
             let uid = sel_uid(&h.state().session, f.comp, *layer).unwrap();
             layer_mut(&mut o, *layer).effects.push((CRYPTO.into(), Some((uid, String::new()))));
             (format!("#{n} apply Cryptomatte to {layer}"), true)
@@ -750,7 +759,7 @@ fn each_pick_is_one_step_and_clicks_that_change_nothing_are_none() {
     let mut m = Model::new(&h, f.comp);
     let ctr = |cx: usize, cy: usize| [cx as f64 * 37.0 + 18.5, cy as f64 * 29.0 + 14.5];
     let pl = f.plate;
-    let ctrl_only = Modifiers { ctrl: true, ..Modifiers::NONE };
+    let remove_modifier = if MAC { Modifiers::ALT } else { Modifiers { ctrl: true, ..Modifiers::NONE } };
     use Step::*;
     let steps = [
         Arm(pl),
@@ -762,7 +771,7 @@ fn each_pick_is_one_step_and_clicks_that_change_nothing_are_none() {
         Pick(ctr(4, 2), Modifiers::SHIFT, "c4_2"),   // add
         Pick(ctr(4, 2), Modifiers::COMMAND, "c4_2"), // Ctrl (as `command`) removes
         Pick(ctr(5, 5), Modifiers::SHIFT, "c5_5"),   // add
-        Pick(ctr(5, 5), ctrl_only, "c5_5"),          // Ctrl alone removes too
+        Pick(ctr(5, 5), remove_modifier, "c5_5"),    // Option on Mac, Ctrl elsewhere
         Pick(ctr(3, 3), Modifiers::NONE, "c3_3"),    // replace with what it already is: no step
         PickEmpty,                                   // off the layer: no step
         Pick(ctr(2, 1), Modifiers::NONE, "c2_1"),    // replace

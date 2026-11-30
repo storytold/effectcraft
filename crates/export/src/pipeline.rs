@@ -4,7 +4,9 @@
 
 use std::sync::Mutex;
 
-use effectcraft_project::render_queue::{AlphaMode, Channels, CurrentOrOff, EffectsMode, FrameSample, RenderLog, ResizeQuality, SwitchOverride, log_path};
+use effectcraft_project::render_queue::{
+    AlphaMode, Channels, CurrentOrOff, EffectsMode, FrameSample, OutputFormat, OutputModule, RenderLog, RenderTiming, ResizeQuality, SwitchOverride, log_path,
+};
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::Image;
 use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer};
@@ -89,8 +91,9 @@ const PROBE_CPU_FRAMES: usize = 8;
 /// Jobs shorter than this render on the project's compositor without measuring: the frames
 /// the slower one renders for the measurement would cost more than they could save.
 const PROBE_MIN_JOB: u64 = 12;
-/// Bytes each of a job's two layer caches (one per compositor) may hold: together what the
-/// job's single cache held before (`LayerCache::default()`).
+/// Bytes each of a job's own two layer caches (one per compositor) may hold when the caller
+/// gives no budget ([`crate::JobOptions::cache_budget`]): together what the job's single cache
+/// held before (`LayerCache::default()`).
 pub const CACHE_BUDGET: usize = 1 << 29;
 
 /// The faster compositor from measured milliseconds per frame (`None`: not measured, or the
@@ -135,6 +138,17 @@ pub(crate) fn cpu_inflight(var: Option<&str>) -> Option<usize> {
             None
         }
     }
+}
+
+/// Auto's CPU frames in flight (#1615): as many frames as half of the `free` bytes the system
+/// can hand out hold at `frame` bytes each, 1 to `threads`. `frame` is a GPU frame's measured
+/// working memory: both compositors keep 16-byte RGBA pixels (`[f32; 4]`, `Rgba32Float`), and
+/// the other half is headroom for the layer caches, decoded footage, the encoder and the
+/// estimate being low. `None` (not capped) when either is unknown or `frame` is 0.
+pub(crate) fn auto_cpu_frames(frame: Option<u64>, free: Option<u64>, threads: usize) -> Option<usize> {
+    let (frame, free) = (frame.filter(|&f| f > 0)?, free?);
+    let n = free / 2 / frame;
+    Some(usize::try_from(n).unwrap_or(usize::MAX).clamp(1, threads.max(1)))
 }
 
 /// The frames-in-flight caps of a batch: `gpu` (#879) for the GPU's memory, `cpu` (#1615) for
@@ -253,16 +267,59 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<(usize, String)>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
+    /// capped).
+    cpu_frames: Mutex<Option<Option<usize>>>,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
     pub overflowed: Mutex<Vec<String>>,
     written: Mutex<Vec<String>>,
+    /// Busy time per stage, for the log's timing line (#3713).
+    phases: Phases,
+}
+
+/// The stages of a job whose busy time is measured.
+#[derive(Clone, Copy)]
+pub(crate) enum Stage {
+    /// Rendering frames (and, for formats that encode and write inside the frame loop, that too).
+    Render,
+    Encode,
+    Write,
+    Audio,
+    /// An encoder that writes as it encodes (the GIF writer): the two are not apart.
+    EncodeWrite,
+}
+
+/// Busy time per [`Stage`] in nanoseconds. The stages overlap (the encoder works on one batch
+/// while the next renders), so each is its own total, not a share of the wall time.
+#[derive(Default)]
+struct Phases {
+    nanos: [std::sync::atomic::AtomicU64; 5],
+    /// Bit per stage that was timed: a stage a format doesn't have has no time, not zero.
+    used: std::sync::atomic::AtomicU8,
+}
+
+impl Phases {
+    fn add(&self, stage: Stage, since: Instant) {
+        self.used.fetch_or(1 << stage as u8, std::sync::atomic::Ordering::Relaxed);
+        let n = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        if let Some(slot) = self.nanos.get(stage as usize) {
+            slot.fetch_add(n, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    fn seconds(&self, stage: Stage) -> f64 {
+        self.nanos.get(stage as usize).map_or(0.0, |n| n.load(std::sync::atomic::Ordering::Relaxed) as f64 / 1e9)
+    }
+    /// The stage's busy time, or `None` when the format never timed it.
+    fn measured(&self, stage: Stage) -> Option<f64> {
+        (self.used.load(std::sync::atomic::Ordering::Relaxed) & (1 << stage as u8) != 0).then(|| self.seconds(stage))
+    }
 }
 
 /// A job's layer caches: its own, or those of the Render Queue run it belongs to.
 enum Caches<'a> {
-    Own { gpu: Box<LayerCache>, cpu: Box<LayerCache> },
+    Own { gpu: std::sync::Arc<LayerCache>, cpu: std::sync::Arc<LayerCache> },
     Run(crate::JobCaches<'a>),
 }
 
@@ -324,7 +381,17 @@ impl<'a> Cx<'a> {
         let frame_times = (job.options.log == RenderLog::PlusPerFrameInfo).then(|| Mutex::new(Vec::new()));
         let caches = match job.options.caches {
             Some(c) => Caches::Run(c),
-            None => Caches::Own { gpu: Box::new(LayerCache::new(CACHE_BUDGET)), cpu: Box::new(LayerCache::new(CACHE_BUDGET)) },
+            None => {
+                // (in the memory accountant's common budget: they give way with the other caches)
+                let budget = job.options.cache_budget.unwrap_or(CACHE_BUDGET);
+                let (gpu, cpu) = (std::sync::Arc::new(LayerCache::new(budget)), std::sync::Arc::new(LayerCache::new(budget)));
+                let accountant = effectcraft_render::memory::Accountant::global();
+                for cache in [&gpu, &cpu] {
+                    let holder: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = cache.clone();
+                    accountant.register(&holder);
+                }
+                Caches::Own { gpu, cpu }
+            }
         };
         // With deferred readbacks, buffers computed from a missed pass's placeholders are not kept.
         for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
@@ -337,14 +404,52 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::new(vec![]),
+            phases: Phases::default(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
         }
         cx
+    }
+
+    /// Run `f` and add its time to `stage`'s busy time. Formats that encode and write outside
+    /// the frame loop time those stages this way; a stage never timed is reported as measured
+    /// together with rendering.
+    pub(crate) fn timed<T>(&self, stage: Stage, f: impl FnOnce() -> T) -> T {
+        let t = Instant::now();
+        let out = f();
+        self.add_time(stage, t);
+        out
+    }
+
+    /// [`Cx::timed`] when `on`; otherwise just run `f` (a stage the job doesn't have).
+    pub(crate) fn timed_if<T>(&self, on: bool, stage: Stage, f: impl FnOnce() -> T) -> T {
+        if on { self.timed(stage, f) } else { f() }
+    }
+
+    /// Add the time since `since` to `stage`'s busy time (where a closure cannot wrap the work).
+    pub(crate) fn add_time(&self, stage: Stage, since: Instant) {
+        self.phases.add(stage, since);
+    }
+
+    /// Where the job's time went, for the render log and the [`crate::Report`].
+    pub(crate) fn timing(&self, wall: f64, frames: u64) -> RenderTiming {
+        RenderTiming {
+            wall_seconds: wall,
+            render_seconds: self.phases.seconds(Stage::Render),
+            encode_seconds: self.phases.measured(Stage::Encode),
+            write_seconds: self.phases.measured(Stage::Write),
+            encode_write_seconds: self.phases.measured(Stage::EncodeWrite),
+            audio_seconds: self.phases.measured(Stage::Audio),
+            frames,
+            frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
+            renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| describe_choice(&c)),
+            encoder: describe_encoder(self.job.output),
+        }
     }
 
     /// The project's compositor: the GPU's for GPU Acceleration with an accelerator.
@@ -470,15 +575,19 @@ impl<'a> Cx<'a> {
     /// Output frames `ks`, each mapped by `f` (encoding): rendered in parallel batches, or one
     /// by one in passes when readbacks are deferred ([`Cx::deferred`]).
     pub async fn frames<T: Send>(&self, comp: &Comp, ks: Vec<u64>, f: impl Fn(u64, Image) -> T + Sync + Send) -> Vec<T> {
-        if self.deferred() {
+        let t = Instant::now();
+        let out = if self.deferred() {
             let mut out = Vec::with_capacity(ks.len());
             for k in ks {
                 let img = self.frame_async(comp, k).await;
                 out.push(f(k, img));
             }
-            return out;
-        }
-        self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
+            out
+        } else {
+            self.render_frames(ks, |k, on| self.frame_on(comp, k, on), f)
+        };
+        self.phases.add(Stage::Render, t);
+        out
     }
 
     /// `render` then `encode` over the frames `ks` on the job's compositor, results in `ks`
@@ -555,9 +664,11 @@ impl<'a> Cx<'a> {
         let timed = |on: crate::JobRenderer, frames: &[u64]| {
             let warm = render(first, on);
             // The GPU's frames in flight settle with its warm-up frame (Auto measures it).
+            // The CPU's frames are held to what the job would render at once on it, from the
+            // GPU frames just measured (#1615): uncapped, they could exhaust RAM here already.
             let caps = match on {
                 crate::JobRenderer::Gpu => Inflight { gpu: Some(self.gpu_inflight()), cpu: cpu_cap },
-                crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap },
+                crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()) },
             };
             let t0 = Instant::now();
             let gpu_live = || on == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| a.available());
@@ -660,7 +771,48 @@ impl<'a> Cx<'a> {
 
     /// The GPU and CPU frames-in-flight caps every frame loop shares (#1615).
     fn inflight(&self) -> Inflight {
-        Inflight { gpu: self.gpu_cap(), cpu: cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) }
+        Inflight { gpu: self.gpu_cap(), cpu: self.cpu_cap() }
+    }
+
+    /// CPU frames in flight (#1615): `EFFECTCRAFT_CPU_INFLIGHT`, else Auto's
+    /// ([`Cx::auto_cpu_frames`]) while the job renders on the CPU (it chose the CPU's
+    /// compositor, or the GPU stopped for good). `None`: not capped.
+    fn cpu_cap(&self) -> Option<usize> {
+        if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
+            return Some(n);
+        }
+        let on_cpu = self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| !a.available());
+        if on_cpu { self.auto_cpu_frames() } else { None }
+    }
+
+    /// Auto's CPU frames in flight ([`auto_cpu_frames`]), settled once per job from the working
+    /// memory a GPU frame measured and the memory the system has free
+    /// ([`crate::JobOptions::free_memory`]). `None` (not capped, as before #1615) until a GPU
+    /// frame has rendered, and in a job that never renders one (a Software Rendering project):
+    /// there is no per-frame estimate then.
+    fn auto_cpu_frames(&self) -> Option<usize> {
+        if let Some(n) = *self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner) {
+            return n;
+        }
+        if !self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+            return None;
+        }
+        // Read outside the lock: the allocator report walks every allocation, and reading the
+        // system's memory can take a second (PowerShell on Windows).
+        let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
+        let free = self.job.options.free_memory.and_then(|read| read());
+        let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
+        let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *slot.get_or_insert_with(|| {
+            let mib = |b: Option<u64>| b.map_or_else(|| "unknown".to_string(), |b| format!("{} MiB", b >> 20));
+            let (frame, free) = (mib(frame), mib(free));
+            let label = &self.job.options.label;
+            match n {
+                Some(n) => log::info!(target: "effectcraft_export", "{label}: {n} CPU frame(s) at once (Auto: {frame} per frame on the GPU, {free} free)"),
+                None => log::info!(target: "effectcraft_export", "{label}: CPU frames not capped (Auto: {frame} per frame on the GPU, {free} free)"),
+            }
+            n
+        })
     }
 
     /// Output frame `i`: sampled (fields, pulldown), at the colour depth, cropped and resized.
@@ -749,14 +901,17 @@ impl<'a> Cx<'a> {
         fallback: impl Fn(u64, Image) -> T + Sync + Send,
     ) -> Vec<T> {
         // As in `frames`: once the GPU has stopped for good, the rest render in parallel.
-        self.render_frames(
+        let t = Instant::now();
+        let out = self.render_frames(
             ks,
             |k, on| self.yuv420_frame(comp, k, w, h, on).ok_or_else(|| self.frame_on(comp, k, on)),
             |k, r| match r {
                 Ok(p) => planes(p),
                 Err(img) => fallback(k, img),
             },
-        )
+        );
+        self.phases.add(Stage::Render, t);
+        out
     }
 
     /// Output Module ▸ Crop, then Resize.
@@ -812,7 +967,8 @@ impl<'a> Cx<'a> {
         crate::fit(px, img.width, img.height, w, h)
     }
 
-    /// Open a file and remember ownership for cancellation cleanup (including overflow paths).
+    /// Open a file and remember ownership for the cleanup of an export that does not finish
+    /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
         let file = out::create(self.sink, path)?;
         if self.sink.is_none() {
@@ -821,19 +977,33 @@ impl<'a> Cx<'a> {
         Ok(file)
     }
 
-    pub fn remove_cancelled_outputs(&self) -> crate::Result<()> {
+    /// Remove every file [`Cx::create`] opened: an export that did not finish leaves none of
+    /// them behind (a file already gone is fine). Returns the first file that could not be
+    /// removed, with why (`"<path>: <error>"`).
+    pub fn remove_written_outputs(&self) -> Option<String> {
         let mut failure = None;
         for path in self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).iter() {
             if let Err(e) = std::fs::remove_file(path)
                 && e.kind() != std::io::ErrorKind::NotFound
             {
-                failure.get_or_insert_with(|| crate::ExportError::Io(format!("cannot remove cancelled output {path}: {e}")));
+                failure.get_or_insert_with(|| format!("{path}: {e}"));
             }
         }
-        match failure {
-            Some(error) => Err(error),
-            None => Ok(()),
+        failure
+    }
+
+    /// Whether Skip Existing finds `path` already written: at its own place or, with Use Storage
+    /// Overflow, in any overflow folder (checked before a frame is placed, so a skipped frame
+    /// reserves no quota).
+    pub fn frame_exists(&self, path: &str) -> bool {
+        if out::exists(self.sink, path) {
+            return true;
         }
+        if !self.job.settings.storage_overflow {
+            return false;
+        }
+        let Some(name) = std::path::Path::new(path).file_name() else { return false };
+        self.job.options.overflow.iter().any(|dir| out::exists(self.sink, &std::path::Path::new(dir).join(name).to_string_lossy()))
     }
 
     /// Where a file goes: `path`, or (Use Storage Overflow) the first overflow folder with room
@@ -855,7 +1025,7 @@ impl<'a> Cx<'a> {
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
-    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64) -> Option<String> {
+    pub fn write_log(&self, result: &Result<crate::Report, crate::ExportError>, seconds: f64, timing: Option<&RenderTiming>) -> Option<String> {
         let level = self.job.options.log;
         // Errors Only: a log for failures (a user stop is not an error).
         if level == RenderLog::ErrorsOnly && matches!(result, Ok(_) | Err(crate::ExportError::Cancelled)) {
@@ -873,6 +1043,14 @@ impl<'a> Cx<'a> {
         }
         if let Some(c) = self.choice() {
             s.push_str(&format!("Renderer: {}\n", describe_choice(&c)));
+        }
+        if let Some(t) = timing {
+            // (a failed job has no frame count: the line says what ran before it stopped)
+            let line = if result.is_err() { t.summary_of_unfinished("failed") } else { t.summary() };
+            s.push_str(&format!(
+                "Timing: {line}
+"
+            ));
         }
         if self.backend() == crate::JobRenderer::Gpu
             && let Some((n, why)) = &*self.gpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -908,6 +1086,34 @@ impl<'a> Cx<'a> {
         f.finish().ok()?;
         Some(path)
     }
+}
+
+/// The render log's account of the encoder: every encoder here is built in and runs on the
+/// CPU (no hardware encoder is used), with the codec settings of the Output Module.
+pub(crate) fn describe_encoder(om: &OutputModule) -> String {
+    use effectcraft_project::render_queue::{ProResProfile, WebmVideoCodec};
+    let rate = |om: &OutputModule| match om.codec.rate_control {
+        effectcraft_project::render_queue::RateControlMode::Bitrate => format!("{} kbps", om.bitrate_kbps),
+        effectcraft_project::render_queue::RateControlMode::Quality => format!("constant quality {}", om.codec.quality),
+    };
+    let mut label = om.format.label().to_string();
+    let settings = match om.format {
+        OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
+        OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
+        // (alpha needs a 4444 flavour: the encoder promotes the profile, so the log names that one)
+        OutputFormat::ProRes => {
+            let profile = if om.channels == Channels::Rgba && !om.prores_profile.is_4444() { ProResProfile::P4444 } else { om.prores_profile };
+            format!(", profile {}", profile.label())
+        }
+        // (WebM carries VP9 or AV1: the log names the one that is written)
+        OutputFormat::WebM if om.webm_codec == WebmVideoCodec::Av1 => {
+            label = "WebM (AV1 + Opus)".to_string();
+            format!(", profile {}, {}", om.codec.profile.label(), rate(om))
+        }
+        OutputFormat::WebM => format!(", {:?}{}", om.webm_codec, if om.webm_bitrate { format!(", {} kbps", om.bitrate_kbps) } else { String::new() }),
+        _ => String::new(),
+    };
+    format!("{label}{settings}, built-in software encoder (not a hardware encoder)")
 }
 
 /// The render log's account of a job's compositor: which, why, and what was measured.
@@ -1004,6 +1210,25 @@ mod tests {
     use super::*;
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    /// #3724 review: the log names the profile and codec that are written: alpha promotes ProRes
+    /// to 4444, and WebM with AV1 says AV1 (not VP9).
+    #[test]
+    fn the_encoder_description_names_what_is_written() {
+        use effectcraft_project::render_queue::{Channels, ProResProfile, WebmVideoCodec};
+        let mut om = OutputModule { format: OutputFormat::ProRes, prores_profile: ProResProfile::Hq, channels: Channels::Rgb, ..OutputModule::default() };
+        let hq = describe_encoder(&om);
+        assert!(hq.contains(ProResProfile::Hq.label()) && !hq.contains("4444"), "{hq}");
+        om.channels = Channels::Rgba;
+        let alpha = describe_encoder(&om);
+        assert!(alpha.contains(ProResProfile::P4444.label()) && !alpha.contains(ProResProfile::Hq.label()), "{alpha}");
+        let mut web = OutputModule { format: OutputFormat::WebM, webm_codec: WebmVideoCodec::Av1, ..OutputModule::default() };
+        let av1 = describe_encoder(&web);
+        assert!(av1.starts_with("WebM (AV1 + Opus)") && !av1.contains("VP9") && av1.contains("profile"), "{av1}");
+        web.webm_codec = WebmVideoCodec::Vp9;
+        let vp9 = describe_encoder(&web);
+        assert!(vp9.starts_with("WebM (VP9 + Opus)") && !vp9.contains("AV1"), "{vp9}");
+    }
 
     /// Dither may round a colour up while alpha rounds down; premultiplied colour stays at or
     /// below the written alpha at every pixel.
@@ -1209,6 +1434,35 @@ mod tests {
         assert_eq!(Cx::new(&job).gpu_cap(), None, "no accelerator");
     }
 
+    #[test]
+    fn a_one_off_exports_caches_take_the_budget_it_is_given() {
+        // #3941: a one-off export's own caches had 512 MiB each whatever the memory budget; the
+        // session's budget for an export's caches comes with the job now.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_render::NoFootage;
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let p = Project::default();
+        for (given, want) in [(None, CACHE_BUDGET), (Some(1500 << 20), 1500 << 20)] {
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: None,
+                comp: effectcraft_project::ItemId(0),
+                settings: &settings,
+                output: &output,
+                path: "/c/f_[#####].png",
+                sink: None,
+                nested_switches: true,
+                options: crate::JobOptions { cache_budget: given, ..Default::default() },
+            };
+            let cx = Cx::new(&job);
+            for r in [crate::JobRenderer::Gpu, crate::JobRenderer::Cpu] {
+                assert_eq!(cx.caches.of(r).budget(), want, "{given:?} {r:?}");
+            }
+        }
+    }
+
     /// A resumed sequence can start with one or two missing frames. Once emitted, their
     /// compositor must also be used by every later batch and the item's other output modules.
     #[test]
@@ -1283,6 +1537,75 @@ mod tests {
         assert_eq!(cx.gpu_cap(), None);
         assert_eq!(cx.renderer().active_accel().map(|a| a.name()), None, "CPU frames don't use the accelerator");
         assert_eq!(describe_choice(&cx.choice().unwrap()), "Software Rendering (measured on the first frames: GPU 117.0 ms/frame, CPU 68.0 ms/frame)");
+    }
+
+    #[test]
+    fn auto_cpu_frames_fit_half_the_free_memory() {
+        // #1615: 16 threads at 1378 MiB a frame (a GTX 1050 Ti user's comp) with 10 GiB free
+        // render 3 frames at once, not 16.
+        assert_eq!(auto_cpu_frames(Some(1378 << 20), Some(10 << 30), 16), Some(3));
+        assert_eq!(auto_cpu_frames(Some(1 << 28), Some(64 << 30), 16), Some(16), "at most one per thread");
+        assert_eq!(auto_cpu_frames(Some(4 << 30), Some(2 << 30), 16), Some(1), "at least one");
+        assert_eq!(auto_cpu_frames(Some(1 << 30), Some(0), 8), Some(1));
+        assert_eq!(auto_cpu_frames(Some(1 << 20), Some(u64::MAX), 0), Some(1));
+        // Unknown: not capped, as before.
+        assert_eq!(auto_cpu_frames(None, Some(8 << 30), 16), None);
+        assert_eq!(auto_cpu_frames(Some(1 << 30), None, 16), None);
+        assert_eq!(auto_cpu_frames(Some(0), Some(8 << 30), 16), None);
+    }
+
+    #[test]
+    fn a_job_that_chose_the_cpu_after_measuring_the_gpu_caps_its_frames() {
+        // #1615: a GPU project that measured the CPU faster rendered one frame per thread at
+        // once, so a heavy comp ran out of RAM (an exit without an error, 0.23.1 on Windows).
+        // Its frames now fit half the free memory at the GPU's measured size per frame.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if std::env::var_os(CPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 3 << 30, peak: 2 << 30, frame: 1 << 30, reserve: 0 });
+        let reads = AtomicUsize::new(0);
+        let free = || {
+            reads.fetch_add(1, Ordering::SeqCst);
+            Some(6u64 << 30)
+        };
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            assert_eq!(cx.inflight().cpu, None, "nothing measured yet");
+            let c = cx.comp().unwrap();
+            cx.frame_on(c, 0, crate::JobRenderer::Gpu);
+            assert_eq!(cx.inflight().cpu, None, "the GPU renders: its own cap holds");
+            assert_eq!(reads.load(Ordering::SeqCst), 0, "the free memory is read only for CPU frames");
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(1417.3), cpu_ms: Some(655.8), why: "measured on the first frames" });
+            assert_eq!(cx.inflight(), Inflight { gpu: None, cpu: Some(3) }, "3 GiB of 6 GiB free at 1 GiB a frame");
+            assert_eq!(cx.inflight().cpu, Some(3));
+            assert_eq!(reads.load(Ordering::SeqCst), 1, "settled once per job");
+        });
+        // Without a free-memory reading the job renders uncapped, as before.
+        let job = Job { options: Default::default(), ..job };
+        let cx = Cx::new(&job);
+        cx.frame_on(cx.comp().unwrap(), 0, crate::JobRenderer::Gpu);
+        cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+        assert_eq!(cx.inflight().cpu, None);
     }
 
     #[test]
