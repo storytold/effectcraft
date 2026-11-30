@@ -834,27 +834,8 @@ impl<'a> Renderer<'a> {
     /// pixels either way. The buffer is made once whatever the outcome, so a try that fails
     /// costs one composite.
     fn covering_layer(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer], canvas: &mut Image) -> Cover {
-        let (cw, ch) = (ctx.comp.width, ctx.comp.height);
-        let big = |item: ItemId| match self.project.item(item).map(|it| &it.kind) {
-            Some(ItemKind::Comp(c)) => c.width >= cw && c.height >= ch,
-            Some(ItemKind::Solid(s)) => s.width >= cw && s.height >= ch,
-            Some(ItemKind::Footage(f)) => f.has_video && f.width >= cw && f.height >= ch,
-            _ => false,
-        };
-        let Some((j, layer)) = visible.iter().enumerate().rev().find(|(_, l)| {
-            !l.is_3d()
-                && !l.switches.adjustment
-                && l.blend_mode == effectcraft_color::BlendMode::Normal
-                && !l.preserve_transparency
-                && self.quality(l) != Quality::Wireframe
-                && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Solid { .. } | LayerSource::Footage { .. })
-                && l.source.item().is_some_and(big)
-        }) else {
-            return Cover::Untried;
-        };
-        if j == 0 || self.collapsed(ctx, layer).is_some() || ctx.opacity(layer) * f64::from(self.opacity_mul) < 1.0 {
-            return Cover::Untried;
-        }
+        let Some(j) = self.covering_candidate(ctx, visible) else { return Cover::Untried };
+        let layer = visible[j];
         let Some(st) = self.drawable(ctx, layer) else { return Cover::Untried };
         let mut trial = Image::new(canvas.width, canvas.height);
         let changed = self.draw_layer_from(ctx, layer, &mut trial, true, Some(st.clone()));
@@ -864,6 +845,33 @@ impl<'a> Renderer<'a> {
         }
         *canvas = trial;
         Cover::Covers(j)
+    }
+
+    /// The index in `visible` (bottom to top) of the one layer that may cover the whole canvas
+    /// and hide every layer below it, the topmost that may ([`Renderer::covering_layer`]'s rule);
+    /// `None` when none may, or it is the bottom layer. Whether it does is up to its drawn
+    /// pixels: every alpha 1. The GPU walk tries the same layer (#4301 S7).
+    pub fn covering_candidate(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer]) -> Option<usize> {
+        let (cw, ch) = (ctx.comp.width, ctx.comp.height);
+        let big = |item: ItemId| match self.project.item(item).map(|it| &it.kind) {
+            Some(ItemKind::Comp(c)) => c.width >= cw && c.height >= ch,
+            Some(ItemKind::Solid(s)) => s.width >= cw && s.height >= ch,
+            Some(ItemKind::Footage(f)) => f.has_video && f.width >= cw && f.height >= ch,
+            _ => false,
+        };
+        let (j, layer) = visible.iter().enumerate().rev().find(|(_, l)| {
+            !l.is_3d()
+                && !l.switches.adjustment
+                && l.blend_mode == effectcraft_color::BlendMode::Normal
+                && !l.preserve_transparency
+                && self.quality(l) != Quality::Wireframe
+                && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Solid { .. } | LayerSource::Footage { .. })
+                && l.source.item().is_some_and(big)
+        })?;
+        if j == 0 || self.collapsed(ctx, layer).is_some() || ctx.opacity(layer) * f64::from(self.opacity_mul) < 1.0 {
+            return None;
+        }
+        Some(j)
     }
 
     /// Evaluate an effect instance's parameters.
