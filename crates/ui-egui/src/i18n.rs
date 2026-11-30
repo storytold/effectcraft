@@ -9077,9 +9077,10 @@ mod tests {
             keys(&parse(TREE, mac).unwrap(), &mut actual);
         }
         for code in CATALOG_CODES {
-            let Some(catalog) = menu_catalog(code) else {
+            if code == "ar" && menu_catalog(code).is_none() {
                 continue;
-            };
+            }
+            let catalog = menu_catalog(code).unwrap_or_else(|| panic!("{code}: missing shipped menu catalog"));
             let mut unique = BTreeSet::new();
             for (command, en, translated) in catalog {
                 let key = (command.to_string(), en.to_string());
@@ -9385,9 +9386,10 @@ mod tests {
         let closed_path = menu_entry("path.toggleClosed", "Closed");
         let undo = menu_entry("edit.undo", "Undo");
         for code in CATALOG_CODES {
-            if menu_catalog(code).is_none() {
+            if code == "ar" && menu_catalog(code).is_none() {
                 continue;
             }
+            assert!(menu_catalog(code).is_some(), "{code}: missing shipped menu catalog");
             app.session.execute("prefs.set", json!({"key":"general.language", "value":code})).unwrap();
             let drawn = entry(&app, &new_comp, new_comp.label.clone());
             assert_eq!(drawn, label(&app, "comp.new", "New Composition..."), "{code}");
