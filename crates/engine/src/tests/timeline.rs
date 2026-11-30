@@ -445,6 +445,39 @@ fn reversed_keys_keep_manual_eases() {
     mirrored(&s, m);
 }
 
+/// #4273: Paste Reversed Keyframes decides the sign of the ease speeds by the property the keys land
+/// in, not only by the one they were copied from. Scale keys pasted into Position become a motion
+/// path whose speeds stay positive (negated ones would run the arc backwards); keys pasted into
+/// Scale, from Position or from Scale, have their speeds flipped like any value curve.
+#[test]
+fn paste_reversed_follows_the_destination_property() {
+    let (mut s, a) = setup();
+    let new_solid = |s: &mut Session| s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let b = new_solid(&mut s);
+    for (layer, path, from, to) in [(a, "transform/scale", json!([100, 100]), json!([150, 150])), (b, "transform/position", json!([10, 20]), json!([200, 80]))]
+    {
+        animate(&mut s, layer, path, &[(0.0, from), (1.0, to)]);
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    // The pasted keys' (first key out, last key in) speeds: the sides swap, so (40, 160) are the
+    // originals (160, 40) swapped.
+    let mut paste_reversed = |source: u64, into: &str| {
+        let target = new_solid(&mut s);
+        s.execute("keys.selectAll", json!({"layers": [source]})).unwrap();
+        s.execute("keys.copy", json!({})).unwrap();
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        s.execute("layer.select", json!({"layers": [target]})).unwrap();
+        s.execute("edit.pasteReversedKeyframes", json!({"path": into})).unwrap();
+        let keys = prop(&s, target, into).keys;
+        assert_eq!(keys.len(), 2, "{into}");
+        (keys[0].out_ease[0].speed, keys[1].in_ease[0].speed)
+    };
+    assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
+    assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
+    assert_eq!(paste_reversed(a, "transform/scale"), (-40.0, -160.0), "Scale into Scale");
+}
+
 #[test]
 fn pen_tool_draws_edits_and_closes_a_mask() {
     let (mut s, l) = setup();

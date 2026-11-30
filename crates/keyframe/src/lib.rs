@@ -531,9 +531,21 @@ pub fn time_reverse(keys: &mut [Keyframe], arc_speed: bool) {
 /// rotation arc (spatial properties, 3D Orientation); those, like the progress eases of paths and
 /// gradients, stay positive.
 pub fn mirror_key_sides(k: &mut Keyframe, arc_speed: bool) {
+    swap_key_sides(k);
+    flip_ease_speeds(k, arc_speed);
+}
+
+/// Swap a key's incoming and outgoing interpolation, eases and spatial tangents.
+pub fn swap_key_sides(k: &mut Keyframe) {
     std::mem::swap(&mut k.in_interp, &mut k.out_interp);
     std::mem::swap(&mut k.in_ease, &mut k.out_ease);
     std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+}
+
+/// The sign change of [`mirror_key_sides`] on its own: negate the speeds of a key's numeric
+/// component eases unless `arc_speed` applies to its 2D/3D value (or the value has no numeric
+/// components).
+pub fn flip_ease_speeds(k: &mut Keyframe, arc_speed: bool) {
     let along_arc = arc_speed && matches!(k.value, Value::Vec2(_) | Value::Vec3(_));
     if !along_arc && k.value.dims() > 0 {
         // A zero speed stays 0.0 rather than becoming -0.0 in saved projects.

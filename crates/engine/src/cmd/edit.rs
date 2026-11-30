@@ -731,34 +731,29 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Edit ▸ Paste Reversed Keyframes: the copied keys mirrored in time over their whole span (the
-/// last key first, incoming and outgoing eases swapped as `mirror_key_sides` does), pasted like Edit ▸ Paste
-/// (`keys.paste`: at the current time, into the selected or the same properties).
+/// last key first, incoming and outgoing eases swapped), pasted like Edit ▸ Paste (`keys.paste`:
+/// at the current time, into the selected or the same properties). The ease speeds change sign in
+/// `keys.paste`, by the kind of each property the keys land in (a source that no longer exists
+/// does not matter).
 fn paste_reversed(s: &mut Session, p: &Value) -> Result<Value> {
     let original = s.state.key_clipboard.clone();
     let span = original.iter().flat_map(|c| c.keys.iter().map(|k| k.time)).max().unwrap_or(Tick::ZERO);
-    // Eases flip sign by the copied property's kind; a source layer deleted since the copy keeps
-    // 2D/3D speeds positive, as for a motion path.
-    let along_arc = |c: &crate::KeyClip| {
-        s.project.comps().find_map(|(_, comp)| comp.layer(c.layer)).and_then(|l| l.props.prop(&c.path)).is_none_or(super::anim::eases_along_arc)
-    };
     s.state.key_clipboard = original
         .iter()
-        .map(|c| {
-            let arc = along_arc(c);
-            crate::KeyClip {
-                keys: c
-                    .keys
-                    .iter()
-                    .rev()
-                    .map(|k| {
-                        let mut k = k.clone();
-                        k.time = span - k.time;
-                        effectcraft_keyframe::mirror_key_sides(&mut k, arc);
-                        k
-                    })
-                    .collect(),
-                ..c.clone()
-            }
+        .map(|c| crate::KeyClip {
+            keys: c
+                .keys
+                .iter()
+                .rev()
+                .map(|k| {
+                    let mut k = k.clone();
+                    k.time = span - k.time;
+                    effectcraft_keyframe::swap_key_sides(&mut k);
+                    k
+                })
+                .collect(),
+            mirrored: true,
+            ..c.clone()
         })
         .collect();
     let r = s.execute("keys.paste", p.clone());

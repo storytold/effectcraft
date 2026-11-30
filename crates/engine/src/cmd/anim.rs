@@ -42,7 +42,7 @@ fn copy(s: &mut Session, _: &Value) -> Result<Value> {
         for k in &mut keys {
             k.time = l.comp_time(k.time) - earliest;
         }
-        clip.push(KeyClip { layer: lid, path, keys });
+        clip.push(KeyClip { layer: lid, path, keys, mirrored: false });
     }
     let n: usize = clip.iter().map(|c| c.keys.len()).sum();
     s.state.keyframe_text = crate::keyframe_text::text(&s.project, comp, &s.state.selected_keys, &[]);
@@ -144,6 +144,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                 k.time = lt;
                 if let Some(v) = pasted_value(&pr.value, &k.value) {
                     k.value = v;
+                }
+                // Paste Reversed Keyframes: the sign of the speeds follows the property pasted into.
+                if clip[*ci].mirrored {
+                    effectcraft_keyframe::flip_ease_speeds(&mut k, eases_along_arc(pr));
                 }
                 if pr.hold_only {
                     k = k.hold();
