@@ -305,3 +305,45 @@ fn a_precomp_tried_as_a_cover_renders_once() {
     assert_eq!((w.hidden, w.nested), (0, 1), "a 20 px solid inside covers nothing: {w:?}");
     assert!(img.get(2, 2)[0] > 0.99, "the red layer shows");
 }
+
+/// A solid with two Tint effects; the second one's White keyframed when `animated`.
+fn two_tints(animated: bool) -> (Project, ItemId) {
+    let (mut p, cid) = tinted();
+    let mut l = p.comp(cid).unwrap().layers[0].clone();
+    add_effect_200(&mut p, &mut l, "ec.color.tint", &[("white", Value::Color([0.2, 0.9, 0.4, 1.0]))]);
+    if animated {
+        l.props.prop_mut("effects/#2/white").unwrap().keys =
+            vec![Keyframe::new(Tick::ZERO, Value::Color([0.2, 0.9, 0.4, 1.0])), Keyframe::new(s(1.0), Value::Color([0.9, 0.1, 0.4, 1.0]))];
+    }
+    p.comp_mut(cid).unwrap().layers[0] = l;
+    (p, cid)
+}
+
+fn input_key_of(p: &Project, cid: ItemId, t: Tick, effects: usize) -> Option<u64> {
+    let c = p.comp(cid).unwrap();
+    crate::cache::input_key(&crate::EvalCtx::new(p, cid, c, t), &c.layers[0], 1.0, false, false, effects)
+}
+
+/// #4301 S3: when only the last effect is animated, its input is kept once and the frames made
+/// from it are the frames the whole stack makes.
+#[test]
+fn a_static_prefix_is_kept_and_only_the_last_effect_runs() {
+    let (p, cid) = two_tints(true);
+    let cache = LayerCache::default();
+    for t in [s(0.0), s(0.5), s(1.0)] {
+        let (img, _) = counted(&p, cid, t, Some(&cache));
+        assert_same(&img, &counted(&p, cid, t, None).0, "made from the kept input");
+    }
+    let k = input_key_of(&p, cid, s(0.5), 1).unwrap();
+    assert_eq!(Some(k), input_key_of(&p, cid, s(0.0), 1), "the input is the same at every time");
+    assert!(cache.holds(k), "the input to the last effect is kept");
+}
+
+/// #4301 S3: a layer with nothing animated keeps no prefix (one buffer per layer, as before).
+#[test]
+fn a_static_stack_keeps_no_prefix() {
+    let (p, cid) = two_tints(false);
+    let cache = LayerCache::default();
+    counted(&p, cid, s(0.5), Some(&cache));
+    assert!(!cache.holds(input_key_of(&p, cid, s(0.5), 1).unwrap()));
+}

@@ -19,6 +19,9 @@ pub(crate) struct EffectStack {
     pub adjustment: bool,
     pub limit: usize,
     pub origin: [f64; 2],
+    /// The effects before this position were run already: the buffer is the layer's input to
+    /// effect `start` (`Renderer::layer_input`), its cover or alignment done (#4301 S3).
+    pub start: usize,
 }
 
 /// A footage layer's source as the decoded picture itself (see [`Renderer::footage_picture`]):
@@ -877,7 +880,7 @@ impl<'a> Renderer<'a> {
         // The comp below an adjustment layer is not in its layer space: it stays as it is.
         let origin = if adjustment { [0.0; 2] } else { ctx.effect_bounds(layer).1 };
         buf.rebase(origin);
-        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment, limit, origin }, timing);
+        let mut out = self.effect_space_stack(ctx, layer, buf, EffectStack { adjustment, limit, origin, start: 0 }, timing);
         out.rebase([-origin[0], -origin[1]]);
         out
     }
@@ -902,7 +905,7 @@ impl<'a> Renderer<'a> {
         mut timing: Option<&mut Vec<(String, f64)>>,
         target: &mut dyn FxTarget,
     ) {
-        let EffectStack { adjustment, limit, origin } = stack;
+        let EffectStack { adjustment, limit, origin, start } = stack;
         if !layer.switches.effects {
             return;
         }
@@ -934,7 +937,7 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
-        if !adjustment && video().next().is_some() {
+        if !adjustment && start == 0 && video().next().is_some() {
             if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
@@ -976,7 +979,7 @@ impl<'a> Renderer<'a> {
             .groups()
             .enumerate()
             .take_while(|(i, _)| *i < limit)
-            .filter(|(_, g)| g.enabled)
+            .filter(|(i, g)| g.enabled && *i >= start)
             .filter_map(|(i, g)| match &g.kind {
                 GroupKind::Effect { effect } => effectcraft_effects::find(effect).map(|s| (i, g, s)),
                 _ => None,
@@ -1729,6 +1732,11 @@ impl<'a> Renderer<'a> {
         let (buf, files) = self.recorded(key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
+            if key.is_some()
+                && let Some(out) = r.made_from_last_effect_input(ctx, layer)
+            {
+                return Some(out);
+            }
             let buf = r.masked_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
@@ -1748,6 +1756,48 @@ impl<'a> Renderer<'a> {
         Renderer { whole_raster: true, ..*self }.whole_layer_input(ctx, layer, effects)
     }
 
+    /// #4301 S3: the layer's processed buffer made from its input to its last effect, kept in
+    /// the layer cache under that input's key (`cache::input_key`), so only the last effect
+    /// runs: when that input is kept already, or when it is the same at every time (the source,
+    /// masks and every earlier effect are static and the last effect is the animated one, so
+    /// it is kept once for the whole span). `None`: make the layer the usual way.
+    ///
+    /// The result is the one the whole stack makes: the input is made by the same steps
+    /// ([`Self::layer_input`]: masked source, effect space, cover, the first effects, each
+    /// quantised) and the last effect runs on it as it would in the stack. Not used with an
+    /// accelerator active (its runs of GPU effects would split at the last effect), nor with
+    /// CC Composite (it reads the stack's original input). See Lumit's per-effect cache;
+    /// MonetDB recycler, Ivanova et al. (SIGMOD 2009); Helix, Xin et al. (PVLDB 2018).
+    fn made_from_last_effect_input(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        // (a layer drawn clipped to the frame is not the whole input the last effect would read)
+        if self.cache.is_none() || self.active_accel().is_some() || !layer.switches.effects || self.profile.is_some() || self.raster_clip(ctx, layer).is_some()
+        {
+            return None;
+        }
+        let fx = layer.effects()?;
+        let video: Vec<(usize, &effectcraft_project::PropGroup)> = fx
+            .groups()
+            .enumerate()
+            .filter(|(_, g)| g.enabled)
+            .filter(|(_, g)| matches!(&g.kind, GroupKind::Effect { effect } if effectcraft_effects::find(effect).is_some_and(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id))))
+            .collect();
+        let (&(last, last_group), earlier) = video.split_last()?;
+        if earlier.is_empty() || video.iter().any(|(_, g)| matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.channel.cccomposite")) {
+            return None;
+        }
+        let key = cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), last);
+        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key.filter(|_| !self.reads_footage_rows(ctx, layer))))?;
+        let kept = self.cache.is_some_and(|c| c.holds(key));
+        if !kept && !(animated(last_group) && static_before(layer, last)) {
+            return None;
+        }
+        let input = self.layer_input(ctx, layer, last)?;
+        let origin = ctx.effect_bounds(layer).1;
+        let mut out = self.effect_space_stack(ctx, layer, (*input).clone(), EffectStack { adjustment: false, limit: usize::MAX, origin, start: last }, None);
+        out.rebase([-origin[0], -origin[1]]);
+        Some(out)
+    }
+
     fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
         let key = self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects));
         // (a footage layer read in part is never kept under a whole layer's key, #3271)
@@ -1762,12 +1812,39 @@ impl<'a> Renderer<'a> {
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {
-                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: effects, origin }, None);
+                buf = r.effect_space_stack(ctx, layer, buf, EffectStack { adjustment: false, limit: effects, origin, start: 0 }, None);
             }
             Some(buf)
         });
         Some(self.keep(key, Arc::new(buf?), &files).0)
     }
+}
+
+/// Whether `g` has a keyframed or expression-driven property.
+fn animated(g: &effectcraft_project::PropGroup) -> bool {
+    g.children.iter().any(|c| match c {
+        effectcraft_project::Node::Prop(p) => !p.keys.is_empty() || p.has_expression(),
+        effectcraft_project::Node::Group(sub) => animated(sub),
+    })
+}
+
+/// #4301 S3: whether everything before effect `last` of `layer` is the same at every time: a
+/// source that does not change (solid, text, shape, still), and no keyframe or expression in
+/// any property group but Transform (applied later) and the effects from `last` on.
+fn static_before(layer: &Layer, last: usize) -> bool {
+    let still = matches!(&layer.source, LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape);
+    still
+        && layer.props.children.iter().all(|c| match c {
+            effectcraft_project::Node::Group(g) if g.match_id == "transform" => true,
+            effectcraft_project::Node::Group(g) if g.match_id == "effects" => g
+                .children
+                .iter()
+                .filter(|n| matches!(n, effectcraft_project::Node::Group(_)))
+                .take(last)
+                .all(|n| !matches!(n, effectcraft_project::Node::Group(e) if animated(e))),
+            effectcraft_project::Node::Group(g) => !animated(g),
+            effectcraft_project::Node::Prop(p) => p.keys.is_empty() && !p.has_expression(),
+        })
 }
 
 /// How far the enabled effects of `layer` reach around a pixel (layer pixels), `None` when one
