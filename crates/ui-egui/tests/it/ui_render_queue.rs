@@ -101,3 +101,34 @@ fn clicking_the_output_file_name_opens_the_save_dialog() {
     assert_eq!(asked.borrow().len(), 1, "Alt-click does not open the dialog");
     assert_eq!(editing(&h).map(|(item, _)| item), Some(id), "the template editor is open");
 }
+
+#[test]
+fn clicking_the_output_file_name_uses_async_dialog_when_available() {
+    let mut s = Session::default();
+    s.execute("file.openDemoProject", json!({})).unwrap();
+    s.execute("renderQueue.add", json!({})).unwrap();
+    let id = s.project.render_queue[0].id;
+    let expected_default = s.resolve_output(&s.project.render_queue[0]).unwrap();
+    let ext = s.project.render_queue[0].output.format.extension();
+    let mut app = EffectcraftApp::new(s);
+    let queue: std::sync::Arc<std::sync::Mutex<Vec<(effectcraft_ui_egui::FileDialog, effectcraft_ui_egui::DialogDone)>>> = Default::default();
+    let q = queue.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |dialog, done| q.lock().unwrap().push((dialog, done))));
+    let mut app = Some(app);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| app.take().expect("app"));
+    h.ctx.data_mut(|d| d.insert_temp(egui::Id::unique("rq-ui"), (vec![id], None::<u64>)));
+    h.state_mut().show_panel(PanelKind::RenderQueue);
+    h.run_steps(4);
+    let path = h.state().auto.find(&format!("renderQueue.item.{id}.outputPath")).expect("the output file name").clone();
+    let at = pos2(path.rect[0] + 20.0, path.rect[1] + path.rect[3] / 2.0);
+    click_with(&mut h, at, Modifiers::NONE);
+    let (dialog, done) = queue.lock().unwrap().pop().expect("async save dialog spawned");
+    assert_eq!(dialog, effectcraft_ui_egui::FileDialog::save(&expected_default));
+    let chosen = std::env::temp_dir().join(format!("async-chosen.{ext}")).to_string_lossy().to_string();
+    done(Ok(vec![chosen.clone()]));
+    h.run_steps(2);
+    assert_eq!(h.state().session.project.render_queue[0].output.output, chosen);
+}
