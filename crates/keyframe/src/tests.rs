@@ -235,6 +235,25 @@ fn gradient_opacity_stops_at_one_position_keep_their_order() {
     }
 }
 
+/// `-0.0` and `0.0` are one position, so stops given at them keep their order too (a plain total
+/// order would put the `-0.0` stop first and flip which of the two the sampler reads at 0).
+#[test]
+fn gradient_stops_at_signed_zero_keep_their_order() {
+    let g = Value::Gradient(Gradient::default());
+    let plain = serde_json::json!({"colors": [[0.0, "#ff0000"], [-0.0, "#0000ff"], [1.0, "#ffffff"]], "opacities": [[0.0, 1.0], [-0.0, 0.0], [1.0, 1.0]]});
+    let tagged = Value::Gradient(Gradient {
+        colors: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (-0.0, [0.0, 0.0, 1.0, 1.0]), (1.0, [1.0; 4])],
+        opacities: vec![(0.0, 1.0), (-0.0, 0.0), (1.0, 1.0)],
+    })
+    .to_json();
+    for (form, json) in [("plain", plain), ("tagged", tagged)] {
+        let Some(Value::Gradient(r)) = g.coerce_json(&json) else { panic!("{form} gradient") };
+        assert_eq!(r.opacities.iter().map(|s| s.1).collect::<Vec<_>>(), vec![1.0, 0.0, 1.0], "{form}");
+        assert_eq!(r.colors.iter().map(|s| s.1[0]).collect::<Vec<_>>(), vec![1.0, 0.0, 1.0], "{form}");
+        assert_eq!(r.sample(0.0)[3], 1.0, "{form}");
+    }
+}
+
 #[test]
 fn linear_and_hold() {
     let keys = vec![Keyframe::new(s(0.0), Value::Scalar(0.0)), Keyframe::new(s(2.0), Value::Scalar(100.0))];
