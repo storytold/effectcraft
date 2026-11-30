@@ -23,6 +23,8 @@ mod color3;
 mod color_fx;
 pub mod controls;
 pub mod crypto_select;
+#[cfg(test)]
+mod display_names;
 mod distort;
 mod distort2;
 mod distort3;
@@ -36,6 +38,8 @@ mod keying;
 mod keying2;
 pub mod keylight;
 mod matte;
+
+mod file_cache;
 pub mod migrate;
 mod misc;
 pub mod mocha_shape;
@@ -80,7 +84,7 @@ pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
 pub use color3::OffsetCurve;
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
-pub use distort2::{MAGNIFY_MODES, bezier_grid, parse_mesh};
+pub use distort2::{MAGNIFY_MODES, bezier_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
@@ -88,41 +92,46 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, glow_ab_t, glow_operation, glow_sigma, radial_wipe_sigma, radial_wipe_wedge, venetian_cover,
-    venetian_origin,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma,
+    radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
 pub use stylize2::strobe_on;
 // CPU helpers the GPU kernels share (effectcraft-gpu).
-pub use blur2::{camera_lens_plain, camera_lens_spans, radial_fast_pad};
-pub use generate::{four_color_softening, gen_mode};
+pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
+pub use generate::{four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, lightning_segments, radio_plan};
 pub use generate3::{
     Coverage, MarksPlan, PaintPlan, Seg, eyedropper_color, marks_plan, paint_bucket_region, paint_plan, plan_reads_pixels, poly_segs, scribble_style,
 };
-pub use noise::GrainLook;
-pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, text_passes};
-pub use transition::place_layer;
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
+pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
+pub use transition::{GridWipe, place_layer};
 // effectcraft-gpu fx_noise.
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
-pub use noise3::{FractalGpu, NOISE_CELL, fractal_gpu};
-pub use stylize3::{BumpLight, bump_layer_id};
+pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, sub_scaling_ratio};
+pub use stylize3::{BumpLight, HexTile, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
 pub use ocio::color_stabilizer_maps;
 // GPU effects, part B (3D Channel, Immersive Video, colour management, simulation render passes).
-pub use channel3d::{CRYPTO_LAYERS, CryptoAux, aux_point, crypto_aux_image, crypto_aux_image_with, id_color, selection_hashes};
+pub use channel3d::{
+    CRYPTO_LAYERS, CryptoOutput, CryptoPlane, EXTRACTOR_COPY, MATTE_ONLY_IN_ALPHA, aux_need, aux_needs, aux_point, crypto_aux_image, crypto_box_scale,
+    crypto_layer_choices, crypto_layer_menu, crypto_layer_name, crypto_layer_named, crypto_plane, extractor_aux_channel, extractor_own_channel, id_color,
+    is_extractor_copy, matte_only_px, pixel_margin, reads_aux, selection_hashes,
+};
+pub use file_cache::{check_lut_files, lut_generation};
 pub use ocio::{ColorOp, Straight, Tf, color_program};
 pub use sim::{Acc, Blob, Bubble, Post, Shape, Sprite, SpritePlan, Tint, bubble_list, bubble_sample_bounds, drizzle_drops, mercury_blobs, sprite_plan};
 pub use sim2::{
     CausticsSetup, FoamDisc, FoamEnv, FoamPlan, Piece, PiecePlan, PieceTex, PixelPlan, WavePlan, Waves, caustics_setup, foam_full_plan, piece_plan, pixel_plan,
     wave_world_plan,
 };
-pub use utility::{Lut, load_lut};
+pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
 pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
@@ -338,19 +347,70 @@ impl Buf {
     }
 }
 
-/// `pad` on every side of a `w` × `h` effect buffer, cut so the padded buffer stays within
-/// 16 Mpx (256 MiB of f32 RGBA) or four times its own area, whichever is larger: a small layer
-/// far from an effect's centre can't ask for gigabytes (#2261). Shared with the GPU path.
-pub fn pad_within_budget(w: u32, h: u32, pad: u32) -> u32 {
+/// The most pixels a `w` × `h` effect buffer may grow to: 16 Mpx (256 MiB of f32 RGBA) or four
+/// times its own area, whichever is larger. Shared by every effect that grows its buffer.
+fn pixel_budget(w: f64, h: f64) -> f64 {
     const MIN_BUDGET: f64 = 16_777_216.0;
+    MIN_BUDGET.max(4.0 * w * h)
+}
+
+/// `pad` on every side of a `w` × `h` effect buffer, cut so the padded buffer stays within
+/// [`pixel_budget`]: a small layer far from an effect's centre can't ask for gigabytes (#2261).
+/// Shared with the GPU path.
+pub fn pad_within_budget(w: u32, h: u32, pad: u32) -> u32 {
     let (w, h) = (f64::from(w), f64::from(h));
-    let budget = MIN_BUDGET.max(4.0 * w * h);
+    let budget = pixel_budget(w, h);
     if (w + 2.0 * f64::from(pad)) * (h + 2.0 * f64::from(pad)) <= budget {
         return pad;
     }
     // (w + 2p)(h + 2p) = budget, solved for p.
     let p = (((w - h).powi(2) + 4.0 * budget).sqrt() - (w + h)) / 4.0;
     (p.floor().max(0.0) as u32).min(pad)
+}
+
+/// The most pixels on a side that [`grow_sides`] grows a buffer to.
+const MAX_GROWN_SIDE: f64 = 16384.0;
+
+/// The transparent pixels to add (left, top, right, bottom; for [`Buf::pad_sides`]) so a
+/// `width` × `height` buffer also spans the pixel box `lo`..`hi`, in the buffer's own coordinates.
+/// When the full growth would pass [`MAX_GROWN_SIDE`] or the [`pixel_budget`], every side is cut
+/// by the same factor instead of giving up, so the picture shrinks smoothly rather than popping.
+/// `None` when the buffer already spans the box, or the box is not finite.
+pub fn grow_sides(lo: [f64; 2], hi: [f64; 2], width: u32, height: u32) -> Option<[u32; 4]> {
+    if !lo.iter().chain(hi.iter()).all(|v| v.is_finite()) {
+        return None;
+    }
+    let (w, h) = (f64::from(width), f64::from(height));
+    let want = |v: f64| v.clamp(0.0, MAX_GROWN_SIDE);
+    let [l, t] = [want(-lo[0].floor()), want(-lo[1].floor())];
+    let [r, b] = [want(hi[0].ceil() - w), want(hi[1].ceil() - h)];
+    let (sx, sy) = (l + r, t + b);
+    if sx == 0.0 && sy == 0.0 {
+        return None;
+    }
+    let mut f = 1.0_f64;
+    if sx > 0.0 {
+        f = f.min((MAX_GROWN_SIDE - w).max(0.0) / sx);
+    }
+    if sy > 0.0 {
+        f = f.min((MAX_GROWN_SIDE - h).max(0.0) / sy);
+    }
+    let budget = pixel_budget(w, h);
+    if (w + sx * f) * (h + sy * f) > budget {
+        // (w + sx·f)(h + sy·f) = budget, solved for f.
+        let (a, bq, c) = (sx * sy, w * sy + h * sx, w * h - budget);
+        let q = if a > 0.0 { (-bq + (bq * bq - 4.0 * a * c).max(0.0).sqrt()) / (2.0 * a) } else { -c / bq };
+        f = f.min(q);
+    }
+    let f = if f.is_finite() { f.clamp(0.0, 1.0) } else { 0.0 };
+    let sides = [l, t, r, b].map(|v| (v * f).floor() as u32);
+    sides.iter().any(|&v| v != 0).then_some(sides)
+}
+
+/// The pixel box (min, max) enclosing the four points of a quad.
+pub fn quad_bounds(q: &[[f64; 2]; 4]) -> ([f64; 2], [f64; 2]) {
+    let f = |i: usize, init: f64, g: fn(f64, f64) -> f64| q.iter().fold(init, |a, p| g(a, p[i]));
+    ([f(0, f64::INFINITY, f64::min), f(1, f64::INFINITY, f64::min)], [f(0, f64::NEG_INFINITY, f64::max), f(1, f64::NEG_INFINITY, f64::max)])
 }
 
 /// Motion Tile's output frame for a buffer with layer origin `offset` (pixels) at `scale`:
@@ -396,17 +456,27 @@ pub fn adjustment_crop(offset: [f64; 2], canvas_offset: [f64; 2], size: (u32, u3
 /// renderer's cover of the whole layer rectangle (#1205). A text layer's cover is the whole
 /// comp or more, so one effect outside this list made every word of a lyric video render its
 /// effects comp-sized (#1913).
-pub const SKIPS_COVER: &[&str] =
-    &["ec.blur.gaussian", "ec.blur.fastbox", "ec.stylize.glow", "ec.distort.turbulentdisplace", "ec.perspective.bevelalpha", "ec.stylize.roughenedges"];
+/// Drop Shadow also pads by its distance and softness on both CPU and GPU: covering the
+/// layer rectangle first only inflates working images on highly scaled text and shapes (#3357).
+pub const SKIPS_COVER: &[&str] = &[
+    "ec.blur.gaussian",
+    "ec.blur.fastbox",
+    "ec.stylize.glow",
+    "ec.distort.turbulentdisplace",
+    "ec.perspective.dropshadow",
+    "ec.perspective.bevelalpha",
+    "ec.stylize.roughenedges",
+];
 
 /// How far [`util::gauss_plane`] at `sigma` carries a pixel (its three repeated-edge box passes),
 /// plus one for a gradient read beside it: transparent pixels this deep around the content make
-/// the blur near the content what it is inside the full-layer cover.
+/// the blur near the content what it is inside the full-layer cover. 1 when `sigma` is at most
+/// 0.05 or not finite (no blur, only the gradient read).
 pub fn alpha_blur_reach(sigma: f64) -> u32 {
     if !(sigma > 0.05 && sigma.is_finite()) {
         return 1;
     }
-    (util::box_radii(sigma, 3).iter().sum::<usize>().saturating_add(1)).min(4096) as u32
+    u32::try_from(util::box_radii(sigma, 3).iter().sum::<usize>().saturating_add(1)).unwrap_or(u32::MAX)
 }
 
 /// Transparent pixels to add on each side (left, top, right, bottom; [`Buf::pad_sides`]) of a
@@ -414,21 +484,22 @@ pub fn alpha_blur_reach(sigma: f64) -> u32 {
 /// pixels around its content: `want`, cut at the layer rectangle so the buffer never reaches past
 /// what [`Buf::cover`] gives (where the cover repeats the layer's edge, so must this), and on
 /// the left and top in whole [`GRID_ALIGN`] steps or exactly to the layer's edge, so the grid
-/// phase [`Buf::align`] gave stays. Nothing on an adjustment layer.
+/// phase [`Buf::align`] gave stays. Nothing on an adjustment layer, nor where the cover itself
+/// would pass [`MAX_GROWN_SIDE`] a side: [`Buf::cover`] grows nothing there either.
 pub fn cover_pad_sides(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f64, want: u32) -> [u32; 4] {
     if ctx.adjustment {
         return [0; 4];
     }
     let (x0, y0, w, h) = util::layer_rect_at(ctx, offset, scale);
-    let room = |v: f64| if v.is_finite() { v.ceil().clamp(0.0, 4096.0) as u32 } else { 0 };
+    let room = |v: f64| if v.is_finite() { v.ceil().clamp(0.0, MAX_GROWN_SIDE) as u32 } else { 0 };
     let (l, t, r, b) = (room(-x0), room(-y0), room(x0 + w - f64::from(size[0])), room(y0 + h - f64::from(size[1])));
+    let fits = |n: u32, lo: u32, hi: u32| f64::from(n) + f64::from(lo) + f64::from(hi) <= MAX_GROWN_SIDE;
+    if !fits(size[0], l, r) || !fits(size[1], t, b) {
+        return [0; 4];
+    }
     let lead = |room: u32| if want >= room { room } else { want.div_ceil(GRID_ALIGN).saturating_mul(GRID_ALIGN).min(room) };
     [lead(l), lead(t), want.min(r), want.min(b)]
 }
-
-/// Effects that leave their input unchanged at some values (VR Chromatic Aberrations with no
-/// aberration), and so need no cover there either: see [`EffectSpec::skips_cover_at`].
-const IDLE_SKIPS_COVER: &[&str] = &["ec.vr.chromaticaberrations"];
 
 /// The grid phase [`Buf::align`] keeps and the step [`cover_pad`] grows in: covers the levels
 /// of the resampling pyramid used for downscaled layers.
@@ -540,8 +611,8 @@ pub trait EffectHost: Sync {
     }
     /// Parameter `id` (a [`flatten_params`] id such as `birthRate`) of effect `effect_index` in
     /// the layer's stack (the running effect's [`EffectEnv::effect_index`]) at another **layer
-    /// time**: CC Particle World samples its Birth Rate at every step it simulates (#1373).
-    /// `None` when unavailable.
+    /// time**: stepped particle systems sample their Birth Rate (#1373) and producer position
+    /// at every step they simulate. `None` when unavailable.
     fn param_at(&self, _effect_index: usize, _id: &str, _layer_time: f64) -> Option<Value> {
         None
     }
@@ -579,6 +650,12 @@ pub struct EffectEnv<'a> {
     /// comp's and the layer's motion blur switches are on (Transform's Use Composition's
     /// Shutter Angle).
     pub shutter: Option<(f64, f64, u32)>,
+    /// The layer's source time range in **layer time** seconds as (first, end): the layer time of
+    /// the first source frame and the time just past the last one (so the source lasts
+    /// `end - first` seconds and its last frame starts one frame before `end`). `None` when the
+    /// source has no duration (stills, solids, text, shapes) or the renderer does not know it.
+    /// Retimers clamp their source requests to it.
+    pub layer_span: Option<(f64, f64)>,
 }
 
 /// What an effect gets to render with.
@@ -638,18 +715,24 @@ impl EffectSpec {
         SKIPS_COVER.contains(&self.id)
     }
 
-    /// True when the cover decision for this effect needs its parameter values
-    /// ([`EffectSpec::skips_cover_at`]): it is not in [`SKIPS_COVER`] but is a no-op at some values.
-    pub fn skips_cover_when_idle(&self) -> bool {
-        IDLE_SKIPS_COVER.contains(&self.id)
-    }
-
-    /// [`EffectSpec::skips_cover`], or the effect leaves its input unchanged at `params`
-    /// (on the CPU and the GPU), so it needs no cover at these values.
-    pub fn skips_cover_at(&self, params: &Params) -> bool {
+    /// [`EffectSpec::skips_cover`] for one instance, given its current parameters (evaluated only
+    /// when the answer depends on them). Fill without Invert or feather only recolours pixels the
+    /// layer already has, masked or not, so it needs no room beyond them: covering the whole layer
+    /// rectangle only inflated working images on scaled-up text (#4158). Inverted, it paints the
+    /// layer's transparent area; feathered, a mask edge outside the painted pixels still blurs into
+    /// them. Both keep the cover. VR Chromatic Aberrations with no aberration leaves its input
+    /// unchanged on the CPU and the GPU, so it needs no cover either (#1913).
+    pub fn skips_cover_for(&self, params: impl FnOnce() -> Params) -> bool {
         self.skips_cover()
             || match self.id {
-                "ec.vr.chromaticaberrations" => ["aberrationRed", "aberrationGreen", "aberrationBlue"].iter().all(|k| params.f(k) == 0.0),
+                "ec.generate.fill" => {
+                    let p = params();
+                    !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
+                }
+                "ec.vr.chromaticaberrations" => {
+                    let p = params();
+                    ["aberrationRed", "aberrationGreen", "aberrationBlue"].iter().all(|k| p.f(k) == 0.0)
+                }
                 _ => false,
             }
     }
@@ -766,8 +849,82 @@ pub fn categories() -> Vec<&'static str> {
     v
 }
 
-/// After Effects' third-party display names of effects we register under a generic name.
-const ALIASES: &[(&str, &[&str])] = &[("ec.keying.keylight", keylight::KEYLIGHT_ALIASES)];
+/// Legacy display names accepted for saved scripts and searches. Never display these as
+/// native feature names; stable effect IDs and external format match names stay unchanged.
+const ALIASES: &[(&str, &[&str])] = &[
+    ("ec.sim.ccballaction", &["CC Ball Action"]),
+    ("ec.distort.ccbendit", &["CC Bend It"]),
+    ("ec.distort.ccbender", &["CC Bender"]),
+    ("ec.distort.ccblobbylize", &["CC Blobbylize"]),
+    ("ec.stylize.ccblockload", &["CC Block Load"]),
+    ("ec.sim.ccbubbles", &["CC Bubbles"]),
+    ("ec.stylize.ccburnfilm", &["CC Burn Film"]),
+    ("ec.color.cccolorneutralizer", &["CC Color Neutralizer"]),
+    ("ec.color.cccoloroffset", &["CC Color Offset"]),
+    ("ec.channel.cccomposite", &["CC Composite"]),
+    ("ec.blur.cccross", &["CC Cross Blur"]),
+    ("ec.perspective.cccylinder", &["CC Cylinder"]),
+    ("ec.sim.ccdrizzle", &["CC Drizzle"]),
+    ("ec.perspective.ccenvironment", &["CC Environment"]),
+    ("ec.distort.ccflomotion", &["CC Flo Motion"]),
+    ("ec.time.ccforcemotionblur", &["CC Force Motion Blur"]),
+    ("ec.stylize.ccglass", &["CC Glass"]),
+    ("ec.transition.ccglasswipe", &["CC Glass Wipe"]),
+    ("ec.generate.ccgluegun", &["CC Glue Gun"]),
+    ("ec.transition.ccgridwipe", &["CC Grid Wipe"]),
+    ("ec.distort.ccgriddler", &["CC Griddler"]),
+    ("ec.sim.cchair", &["CC Hair"]),
+    ("ec.stylize.cchextile", &["CC HexTile"]),
+    ("ec.transition.ccimagewipe", &["CC Image Wipe"]),
+    ("ec.transition.ccjaws", &["CC Jaws"]),
+    ("ec.stylize.cckaleida", &["CC Kaleida"]),
+    ("ec.color.cckernel", &["CC Kernel"]),
+    ("ec.distort.cclens", &["CC Lens"]),
+    ("ec.generate.cclightburst", &["CC Light Burst 2.5"]),
+    ("ec.generate.cclightrays", &["CC Light Rays"]),
+    ("ec.generate.cclightsweep", &["CC Light Sweep"]),
+    ("ec.transition.cclightwipe", &["CC Light Wipe"]),
+    ("ec.transition.cclinesweep", &["CC Line Sweep"]),
+    ("ec.sim.ccmrmercury", &["CC Mr. Mercury"]),
+    ("ec.stylize.ccmrsmoothie", &["CC Mr. Smoothie"]),
+    ("ec.utility.ccoverbrights", &["CC Overbrights"]),
+    ("ec.distort.ccpageturn", &["CC Page Turn"]),
+    ("ec.sim.ccparticlesystems2", &["CC Particle Systems II"]),
+    ("ec.sim.ccparticleworld", &["CC Particle World"]),
+    ("ec.sim.ccpixelpolly", &["CC Pixel Polly"]),
+    ("ec.stylize.ccplastic", &["CC Plastic"]),
+    ("ec.distort.ccpowerpin", &["CC Power Pin"]),
+    ("ec.blur.ccradial", &["CC Radial Blur"]),
+    ("ec.blur.ccradialfast", &["CC Radial Fast Blur"]),
+    ("ec.transition.ccradialscalewipe", &["CC Radial ScaleWipe"]),
+    ("ec.sim.ccrainfall", &["CC Rainfall"]),
+    ("ec.stylize.ccrepetile", &["CC RepeTile"]),
+    ("ec.distort.ccripplepulse", &["CC Ripple Pulse"]),
+    ("ec.transition.ccscalewipe", &["CC Scale Wipe"]),
+    ("ec.sim.ccscatterize", &["CC Scatterize"]),
+    ("ec.key.ccsimplewireremoval", &["CC Simple Wire Removal"]),
+    ("ec.distort.ccslant", &["CC Slant"]),
+    ("ec.distort.ccsmear", &["CC Smear"]),
+    ("ec.sim.ccsnowfall", &["CC Snowfall"]),
+    ("ec.perspective.ccsphere", &["CC Sphere"]),
+    ("ec.distort.ccsplit", &["CC Split"]),
+    ("ec.distort.ccsplit2", &["CC Split 2"]),
+    ("ec.perspective.ccspotlight", &["CC Spotlight"]),
+    ("ec.sim.ccstarburst", &["CC Star Burst"]),
+    ("ec.generate.ccthreads", &["CC Threads"]),
+    ("ec.stylize.ccthreshold", &["CC Threshold"]),
+    ("ec.stylize.ccthresholdrgb", &["CC Threshold RGB"]),
+    ("ec.distort.cctiler", &["CC Tiler"]),
+    ("ec.color.cctoner", &["CC Toner"]),
+    ("ec.transition.cctwister", &["CC Twister"]),
+    ("ec.blur.ccvector", &["CC Vector Blur"]),
+    ("ec.stylize.ccvignette", &["CC Vignette"]),
+    ("ec.transition.ccwarpomatic", &["CC WarpoMatic"]),
+    ("ec.time.ccwidetime", &["CC Wide Time"]),
+    ("ec.color.lumetri", &["Lumetri Color"]),
+    ("ec.obsolete.mochashape", &["Mocha shape", "mocha shape"]),
+    ("ec.keying.keylight", keylight::KEYLIGHT_ALIASES),
+];
 
 /// Other names effect `id` answers to (in [`lookup`] and searches).
 pub fn aliases(id: &str) -> &'static [&'static str] {
@@ -826,6 +983,8 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
         if matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer) {
             pr.hold_only = true;
         }
+        // (the channels an effect reads: not animatable, as in After Effects)
+        pr.static_only = channel3d::selects_channels(spec.id, ps.id);
         match path.and_then(|path| nested_group(&mut g, ids, path)) {
             Some(sub) => sub.children.push(pr.into()),
             None => g.children.push(pr.into()),
@@ -851,7 +1010,7 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
 /// effects without their own table.
 pub const PARAM_GROUPS: &[(&str, &str)] = &[
     // Color Correction: Exposure, Levels (Individual Controls), Change to Color, Colorama,
-    // Shadow/Highlight, Lumetri Color.
+    // Shadow/Highlight, Color Grading.
     ("master", "Master"),
     ("rgb", "RGB"),
     ("red", "Red"),
@@ -980,7 +1139,7 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("particleExploder", "Particle Exploder"),
     ("affects", "Affects"),
     ("options", "Options"),
-    // Keying, Matte, Obsolete (Key Light's groups are in `keylight::GROUPS`).
+    // Keying, Matte, Obsolete (Screen Color Key's groups are in `keylight::GROUPS`).
     ("ultraSettings", "Ultra Settings"),
     ("additionalForeground", "Additional Foreground"),
     ("additionalBackground", "Additional Background"),
@@ -1065,7 +1224,7 @@ fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&
 }
 
 /// Effects the GPU compositor (`effectcraft-gpu`) implements with the CPU effect's semantics
-/// (Mercury GPU Acceleration; the Effects & Presets GPU badge). Expression controls are
+/// (GPU Acceleration; the Effects & Presets GPU badge). Expression controls are
 /// pass-throughs and count as GPU effects too.
 pub const GPU_EFFECTS: &[&str] = &[
     "ec.blur.gaussian",
@@ -1427,14 +1586,14 @@ pub const TIME_DEPENDENT: &[&str] = &[
 pub fn is_time_dependent(id: &str) -> bool {
     // Simulations replay from layer time 0, so every frame differs even when the defaults
     // happen to look static at the test's two sample times.
-    id.starts_with("ec.sim.") || TIME_DEPENDENT.contains(&id)
+    id.starts_with("ec.sim.") || TIME_DEPENDENT.contains(&id) || (!id.starts_with("ec.") && plugin::reads_other_times(id))
 }
 
 /// Does effect `id` read its own parameters at earlier times (the stepped particle systems sample
-/// their Birth Rate at every step, #1373)? Caches keyed on the current values can't see what an
-/// expression returned then.
+/// their Birth Rate and producer position at every step, #1373)? Caches keyed on the current
+/// values can't see what an expression returned then.
 pub fn reads_param_history(id: &str) -> bool {
-    matches!(id, "ec.sim.ccparticleworld" | "ec.sim.ccparticlesystems2" | "ec.sim.ccmrmercury")
+    matches!(id, "ec.sim.ccparticleworld" | "ec.sim.ccparticlesystems2" | "ec.sim.ccmrmercury" | "ec.sim.particleplayground")
 }
 
 /// Run an effect on a buffer.
@@ -1461,7 +1620,31 @@ pub(crate) fn run_fx(id: &str, vals: &[(&str, Value)], img: Image, time: f64, en
 mod tests {
     use super::*;
 
-    /// #2261: a 20 × 20 layer with CC Radial Fast Blur's Center far away grows to at most 16 Mpx;
+    /// #1938: Corner Pin's growth spans the pinned quad, and past the side cap or the pixel
+    /// budget it is cut by one factor instead of being dropped.
+    #[test]
+    fn grow_sides_spans_the_box_and_clamps_instead_of_giving_up() {
+        let area = |w: u32, h: u32, s: [u32; 4]| (u64::from(w) + u64::from(s[0]) + u64::from(s[2])) * (u64::from(h) + u64::from(s[1]) + u64::from(s[3]));
+        assert_eq!(grow_sides([-3.5, 2.0], [30.0, 40.2], 20, 10), Some([4, 0, 10, 31]));
+        assert_eq!(grow_sides([1.0, 1.0], [19.0, 9.0], 20, 10), None, "already inside");
+        assert_eq!(grow_sides([f64::NAN, 0.0], [30.0, 40.0], 20, 10), None);
+        assert_eq!(grow_sides([0.0, 0.0], [f64::INFINITY, 40.0], 20, 10), None);
+        // A pin near (16000, 16000) on a small layer: cut to the budget, still growing, in the same ratio.
+        let s = grow_sides([0.0, 0.0], [16000.0, 16000.0], 20, 10).unwrap();
+        assert!(s[2] > 1000 && s[3] > 1000 && area(20, 10, s) <= 1 << 24, "{s:?}");
+        // An absurdly far pin is still bounded and still grows.
+        let s = grow_sides([-1e12, -1e12], [1e12, 1e12], 1920, 1080).unwrap();
+        assert!(s.iter().all(|&v| v > 0) && area(1920, 1080, s) <= 1 << 24, "{s:?}");
+        assert!(1920 + u64::from(s[0]) + u64::from(s[2]) <= 16384);
+        // A layer already past the side cap does not grow.
+        assert_eq!(grow_sides([0.0, 0.0], [20000.0, 100.0], 17000, 50), None);
+        // A degenerate quad (all four points equal) grows to its point only.
+        let q = [[50.0, 30.0]; 4];
+        let (lo, hi) = quad_bounds(&q);
+        assert_eq!(grow_sides(lo, hi, 20, 10), Some([0, 0, 30, 20]));
+    }
+
+    /// #2261: a 20 × 20 layer with Fast Radial Blur's Center far away grows to at most 16 Mpx;
     /// big layers may still grow to four times their area, and small pads are untouched.
     #[test]
     fn padded_buffers_stay_within_the_budget() {
@@ -1772,15 +1955,26 @@ mod tests {
     fn idle_vr_chromatic_aberrations_skips_the_cover() {
         let s = find("ec.vr.chromaticaberrations").unwrap();
         let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), p.default.clone())).collect() };
-        assert!(s.skips_cover_when_idle() && !s.skips_cover());
-        assert!(!s.skips_cover_at(&params), "the defaults aberrate red and blue");
+        assert!(!s.skips_cover());
+        assert!(!s.skips_cover_for(|| params.clone()), "the defaults aberrate red and blue");
         for k in ["aberrationRed", "aberrationGreen", "aberrationBlue"] {
             params.values.insert(k.into(), Value::Scalar(0.0));
         }
-        assert!(s.skips_cover_at(&params));
+        assert!(s.skips_cover_for(|| params.clone()));
         let img = Image::filled(12, 8, [0.2, 0.4, 0.6, 1.0]);
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [12.0, 8.0], seed: 0, adjustment: false, env: Default::default() };
         assert_eq!(apply(s, &ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }).img, img);
-        assert!(!find("ec.stylize.glow").unwrap().skips_cover_when_idle());
+    }
+
+    #[test]
+    fn alpha_blur_pad_reaches_as_far_as_the_cover() {
+        // A wide blur reaches past 4096 pixels, and the pad gives all of it where the cover would.
+        let want = alpha_blur_reach(3000.0);
+        assert!(want > 4096, "{want}");
+        let params = Params::default();
+        let ctx = |w: f64| EffectCtx { params: &params, time: 0.0, layer_size: [w, 100.0], seed: 0, adjustment: false, env: Default::default() };
+        assert_eq!(cover_pad_sides(&ctx(12000.0), [100, 100], [-6000.0, 0.0], 1.0, want), [6000, 0, 5900, 0]);
+        // Past the cover's own limit the cover grows nothing, and neither does the pad.
+        assert_eq!(cover_pad_sides(&ctx(20000.0), [100, 100], [-6000.0, 0.0], 1.0, want), [0; 4]);
     }
 }

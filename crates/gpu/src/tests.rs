@@ -28,8 +28,11 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
+mod bench_share;
+mod crypto_bench;
 mod deferred;
 mod deferred_jobs;
+mod footage_share;
 mod fx_color;
 mod fx_depth;
 mod fx_distort;
@@ -52,9 +55,135 @@ mod fx_vr;
 mod fx_warp;
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod init;
+mod inpaint;
 mod particles;
 mod three_d;
 mod wgsl_grammar;
+
+pub(crate) const MATH_PROBE_SHADER: &str = r#"
+@compute @workgroup_size(16, 16)
+fn math_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let p = vec2<i32>(gid.xy);
+    if (p.x >= out_dims().x || p.y >= out_dims().y) { return; }
+    let v = textureLoad(src, p, 0).x;
+    if (P.u[0].x == 1u) {
+        let a = textureLoad(src, p, 0).w;
+        let q = unit_div(v, a);
+        textureStore(out, p, vec4<f32>(q, fxs_posterize_bin(q, P.u[0].y), 0.0, 1.0));
+        return;
+    }
+    if (P.u[0].x == 2u) {
+        textureStore(out, p, vec4<f32>(round_away(v), 0.0, 0.0, 1.0));
+        return;
+    }
+    textureStore(out, p, vec4<f32>(sin_p(v), cos_p(v), 0.0, 1.0));
+}
+"#;
+
+/// Direction errors accumulate into visible particle offsets and spherical
+/// remapping errors. Check the numerical primitive before rendering a scene.
+#[test]
+fn angular_math_preserves_particle_and_vr_directions() {
+    let Some(g) = gpu() else { return };
+    for extent in [std::f32::consts::TAU, 100.0, 8192.0] {
+        let mut img = Image::new(4097, 1);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            px[0] = (i as f32 - 2048.0) * extent / 2048.0;
+        }
+        let input = g.ctx.upload_image(&img).unwrap();
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = e.scratch(img.width, img.height);
+        e.pixels("math_probe", &Default::default(), &input, None, &out, None);
+        let result = e.download(&out).unwrap();
+        for (i, (v, got)) in img.data.iter().zip(result.data).enumerate() {
+            let want = [(v[0] as f64).sin() as f32, (v[0] as f64).cos() as f32];
+            for c in 0..2 {
+                assert!((want[c] - got[c]).abs() <= 2e-7, "sample {i}, angle {}: CPU {want:?}, GPU {got:?}", v[0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn alpha_division_and_posterization_match_f32_rounding() {
+    let Some(g) = gpu() else { return };
+    let mut values = vec![];
+    for levels in [1u32, 3, 8, 254] {
+        values.clear();
+        for a in [1.0f32, 0.1, 0.3, 1.0 / 255.0, 6.0 / 255.0] {
+            for i in 0..levels {
+                let half = (i as f32 + 0.5) / levels as f32;
+                for v in [0.0, 1e-6, half.next_down(), half, half.next_up(), 1.0] {
+                    values.push([v * a, 0.0, 0.0, a]);
+                }
+            }
+        }
+        let img = Image { width: values.len() as u32, height: 1, data: values.clone() };
+        let input = g.ctx.upload_image(&img).unwrap();
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = e.scratch(img.width, 1);
+        let mut params = crate::context::Params::default();
+        params.u[0] = [1, levels, 0, 0];
+        e.pixels("math_probe", &params, &input, None, &out, None);
+        let result = e.download(&out).unwrap();
+        for (i, (v, got)) in values.iter().zip(result.data).enumerate() {
+            let q = (v[0] / v[3]).clamp(0.0, 1.0);
+            assert_eq!(q.to_bits(), got[0].to_bits(), "levels {levels}, pixel {i}, input {v:?}");
+            assert_eq!((q * levels as f32).round(), got[1], "levels {levels}, pixel {i}, input {v:?}");
+        }
+    }
+}
+
+/// `round_away` is `f32::round`, also from 2^23 up where every value is already an integer
+/// (integer IDs there must not merge: 8388608 and 8388609 both rounded to 8388609).
+#[test]
+fn round_away_matches_f32_round_for_large_values() {
+    let Some(g) = gpu() else { return };
+    let mut values = vec![];
+    for m in [1.0f32, -1.0] {
+        for v in [0.0f32, 0.5, 1.5, 2.5, 0.49999997, 4194303.5, 8388607.5, 8388608.0, 8388609.0, 8388610.0, 16777216.0, 3.0e9] {
+            values.push([m * v, 0.0, 0.0, 1.0]);
+        }
+    }
+    let img = Image { width: values.len() as u32, height: 1, data: values.clone() };
+    let input = g.ctx.upload_image(&img).unwrap();
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let out = e.scratch(img.width, 1);
+    let mut params = crate::context::Params::default();
+    params.u[0] = [2, 0, 0, 0];
+    e.pixels("math_probe", &params, &input, None, &out, None);
+    let result = e.download(&out).unwrap();
+    for (v, got) in values.iter().zip(result.data) {
+        assert_eq!(v[0].round(), got[0], "round_away({})", v[0]);
+    }
+}
+
+/// Prove that the numerical fixes run on the device, without per-effect image
+/// downloads or CPU fallback. Compiler-limited DX12 devices retain their tested
+/// fallback contract; these kernels must compile on the Vulkan test adapters.
+#[test]
+fn numerical_effects_remain_resident_on_vulkan() {
+    let Some(g) = gpu() else { return };
+    if !g.ctx.name.ends_with("(Vulkan)") {
+        return;
+    }
+    for entry in ["fxs_point", "fxt_point", "ftr_grid", "fp2_hextile"] {
+        assert!(g.ctx.has_kernel(entry), "{entry}: {:?}", g.ctx.unavailable_kernels());
+    }
+    for (id, vals) in [
+        ("ec.stylize.posterize", vec![("level", n(4.0))]),
+        ("ec.color.psarbitrarymap", vec![("phase", n(40.0))]),
+        ("ec.transition.ccgridwipe", vec![("completion", n(40.0))]),
+        ("ec.stylize.cchextile", vec![("radius", n(9.3))]),
+    ] {
+        let before = g.ctx.transfer_stats();
+        effect_direct(id, &vals, false);
+        let after = g.ctx.transfer_stats();
+        // Full- and half-resolution runs each upload once and download once.
+        assert_eq!(after.uploads - before.uploads, 2, "{id}: uploads");
+        assert_eq!(after.readbacks - before.readbacks, 2, "{id}: readbacks");
+    }
+}
 
 /// One GPU test at a time in this process: the calling test thread holds a process-wide lock
 /// until it exits (libtest runs every test on a thread of its own). wgpu's OpenGL backend (Mesa
@@ -603,6 +732,97 @@ fn small_blurs_fall_back_to_the_cpu() {
     }
 }
 
+/// Horizontal GPU box passes used to restart the running sum every 256 px; the CPU keeps one sum
+/// per row, so images wider than 256 disagreed in f32 rounding. Width 320 forces that path.
+/// Exact on llvmpipe (CI lavapipe), which fails without the fix; other adapters use the usual
+/// Bpc32 tolerance because a tighter bound can fail on unmeasured hardware and does not catch
+/// the regression (Metal still differs by ~1e-6 with or without the fix).
+#[test]
+fn box_blur_horizontal_rows_match_cpu_beyond_256() {
+    let Some(g) = gpu() else { return };
+    let img = pattern(11, 320, 48);
+    let up = g.ctx.upload_image(&img).expect("upload");
+    let tol = if on_llvmpipe() { 0.0 } else { tolerance(BitDepth::Bpc32) };
+    let check_case = |name: &str, want: Image, got: Image| {
+        assert_eq!((got.width, got.height), (want.width, want.height), "{name}: size");
+        let d = diff(&want, &got, tol);
+        assert_eq!(d.over, 0, "{name}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+    };
+    for (name, r) in [("box r5×3", 5usize), ("box r25×3", 25)] {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let rx = [r, r, r];
+        let out = crate::effects::box_passes(&mut e, &up, &rx, &rx, false);
+        check_case(name, effectcraft_raster::box_blur(&img, r, r, 3, false), e.download(&out).expect("download"));
+    }
+    for (name, sigma) in [("gauss σ10", 10.0f64), ("gauss σ40", 40.0)] {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = crate::effects::gaussian_blur(&mut e, &up, sigma, sigma, false);
+        check_case(name, effectcraft_raster::gaussian_blur(&img, sigma, sigma, false), e.download(&out).expect("download"));
+    }
+}
+
+/// #3464: Drop Shadow's Softness reaches 30000. While the padded buffer holds the blur the GPU
+/// runs it and matches the CPU (1000, the old maximum, on a 70 × 44 layer). Once the pixel
+/// budget cuts the padding only the CPU blurs past the buffer's edge, so the GPU declines the
+/// effect; the render then takes it on the CPU at 8 and 32 bpc, with and without Shadow Only.
+#[test]
+fn drop_shadow_large_softness_matches_cpu() {
+    effect_case("ec.perspective.dropshadow", &[("distance", n(6.0)), ("softness", n(1000.0)), ("opacity", n(100.0))]);
+    let Some(g) = gpu() else { return };
+    for only in [false, true] {
+        let vals = [("distance", n(6.0)), ("softness", n(30000.0)), ("opacity", n(100.0)), ("shadowOnly", Value::Bool(only))];
+        let spec = effectcraft_effects::find("ec.perspective.dropshadow").unwrap();
+        let mut params = effectcraft_effects::Params {
+            values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, [70.0, 44.0]))).collect(),
+        };
+        for (k, v) in &vals {
+            params.values.insert(k.to_string(), v.clone());
+        }
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [70.0, 44.0], seed: 11, adjustment: false, env: Default::default() };
+        let buf = effectcraft_effects::Buf { img: pattern(7, 70, 44), offset: [0.0, 0.0], scale: 1.0 };
+        let step = effectcraft_render::FxStep { spec, ctx };
+        assert!(effectcraft_render::Accelerator::effects(g, &[step], &buf, None).is_none(), "the GPU hands a cut margin to the CPU");
+        for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+            let mut s = Scene::new(depth);
+            let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
+            s.push(bg);
+            let mut l = s.footage(70, 44);
+            s.effect(&mut l, "ec.perspective.dropshadow", &vals);
+            s.push(l);
+            check(&format!("drop shadow 30000 only {only} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+        }
+    }
+}
+
+/// #3460: a box radius far past the image (Gaussian Blur's at Blurriness 30000 is about 15000 px)
+/// starts each running sum as the CPU does, the pixels inside once and the repeated edges
+/// counted, so the GPU matches it along rows and columns, with and without repeated edges.
+#[test]
+fn box_passes_with_a_radius_far_past_the_image_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let img = pattern(5, 96, 40);
+    let up = g.ctx.upload_image(&img).expect("upload");
+    let tol = tolerance(BitDepth::Bpc32);
+    for repeat in [true, false] {
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let r = [15_000usize; 3];
+        let out = crate::effects::box_passes(&mut e, &up, &r, &r, repeat);
+        let got = e.download(&out).expect("download");
+        let want = effectcraft_raster::box_blur(&img, 15_000, 15_000, 3, repeat);
+        assert_eq!((got.width, got.height), (want.width, want.height));
+        let d = diff(&want, &got, tol);
+        assert_eq!(d.over, 0, "repeat {repeat}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+    }
+}
+
+/// #3460: Gaussian Blur's highest Blurriness, 30000, renders the same on the GPU as on the CPU,
+/// with the padding cut to the effect pixel budget and with Repeat Edge Pixels.
+#[test]
+fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
+    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0))]);
+    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))]);
+}
+
 #[test]
 fn gpu_effects_match_cpu() {
     // Sigma 3 px and up and even radii, so the half-scale pass stays on the GPU too (#1939).
@@ -870,6 +1090,75 @@ fn within_memory_returns_the_work_when_there_is_room() {
     assert_eq!((img.width, img.height), (64, 32));
 }
 
+/// A timeout can retire a context without any device error scope reporting a failure.
+/// Queued jobs keep that context alive, so CPU fallback must not wait for its last owner
+/// to drop before releasing cached uploads and working textures (#3357).
+fn retired_attempt_releases_kept_resources(retire_before: bool) {
+    hold_gpu_lock();
+    let made = Gpu::try_headless();
+    let Some(g) = require_gpu("retired memory attempt", made.as_ref()) else { return };
+    let buf = Arc::new(effectcraft_effects::Buf { img: Image::new(16, 16), offset: [0.0; 2], scale: 1.0 });
+    drop(g.ctx.upload_buf(&buf).expect("a small cached upload"));
+    drop(crate::context::Enc::new(&g.ctx).image(32, 16));
+    assert_eq!(g.ctx.upload_entries(), 1);
+    assert!(g.ctx.pool_retained_bytes() > 0);
+    // An earlier frame can return a lease after retirement; it must not refill the pool.
+    let earlier = crate::context::Enc::new(&g.ctx).image(48, 16);
+    let retire = g.ctx.device_failure_notifier();
+    if retire_before {
+        retire("synthetic readback retirement".into());
+    }
+    let called = std::cell::Cell::new(false);
+    let result = g.within_memory(|| {
+        called.set(true);
+        let out = crate::context::Enc::new(&g.ctx).image(64, 16);
+        retire("synthetic readback retirement".into());
+        out
+    });
+    assert!(matches!(result, Err(crate::FrameError::Retired(_))));
+    assert_eq!(called.get(), !retire_before);
+    assert_eq!(g.ctx.upload_entries(), 0, "CPU fallback must not retain uploaded layers");
+    assert_eq!(g.ctx.pool_retained_bytes(), 0, "CPU fallback must not retain working textures");
+    drop(earlier);
+    assert_eq!(g.ctx.pool_retained_bytes(), 0, "late leases cannot refill a retired pool");
+    let waits = g.ctx.pool_waits();
+    g.ctx.pool_charge_dying(1 << 20);
+    g.ctx.pool_frame_end();
+    assert_eq!(g.ctx.pool_waits(), waits, "CPU fallback must not submit cleanup work to the retired queue");
+}
+
+#[test]
+fn within_memory_releases_caches_when_already_retired() {
+    retired_attempt_releases_kept_resources(true);
+}
+
+/// #4079: a failed submission must not strand an open pool record or reuse the failed device.
+#[test]
+fn a_submission_panic_closes_the_encoder_and_retires_the_frame() {
+    hold_gpu_lock();
+    let made = Gpu::try_headless();
+    let Some(g) = require_gpu("submission failure cleanup", made.as_ref()) else { return };
+    let result = g.within_memory(|| {
+        let mut enc = crate::context::Enc::new(&g.ctx);
+        let img = enc.image(16, 16);
+        enc.display(&img);
+        assert!(g.ctx.pool_open_encoders() > 0);
+        enc.submit_with(|_| panic!("synthetic submission failure"));
+        assert_eq!(g.ctx.pool_open_encoders(), 0, "a removed encoder cannot close itself in Drop");
+        img
+    });
+    assert!(matches!(result, Err(crate::FrameError::Retired(_))));
+    assert_eq!(g.ctx.pool_retained_bytes(), 0, "CPU fallback releases the failed frame's textures");
+    let called = std::cell::Cell::new(false);
+    assert!(g.within_memory(|| called.set(true)).is_err());
+    assert!(!called.get(), "later frames must not reuse the failed context");
+}
+
+#[test]
+fn within_memory_releases_caches_when_retired_during_work() {
+    retired_attempt_releases_kept_resources(false);
+}
+
 /// A texture the device rejected (deliberately too wide), made outside any frame under a scope
 /// of its own: the view a frame then makes of it is the reported validation error.
 fn rejected_texture(g: &Gpu) -> wgpu::Texture {
@@ -1009,7 +1298,7 @@ fn effects_whose_kernels_failed_render_on_the_cpu() {
     ctx.drop_kernel("pointwise");
     ctx.drop_kernel("box_h");
     let names: Vec<&str> = ctx.unavailable_kernels().iter().map(|(e, _)| *e).collect();
-    assert_eq!(names, ["pointwise", "box_h"]);
+    assert_eq!(names, ["box_h", "pointwise"]);
     let g = Gpu::from_context(ctx);
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let mut s = Scene::new(depth);
@@ -1027,6 +1316,24 @@ fn effects_whose_kernels_failed_render_on_the_cpu() {
         d.quantized = depth != BitDepth::Bpc32;
         check(&format!("missing kernels {depth:?}"), Some(d), 0.0);
     }
+}
+
+/// #1590: effect kernels are built on first use, not with the context (building all of them
+/// up front kept Chrome's GPU process busy past its watchdog). Once asked for, every one of
+/// them builds on this device: a kernel no test dispatches still can't break unnoticed.
+#[test]
+fn effect_kernels_build_on_first_use() {
+    if gpu().is_none() {
+        return;
+    }
+    let Ok(ctx) = pollster::block_on(crate::context::GpuContext::request()) else { return };
+    let built = |ctx: &crate::context::GpuContext| ctx.effect_pipelines_built();
+    assert_eq!(built(&ctx), 0, "no effect kernel is built with the context");
+    let started = std::time::Instant::now();
+    ctx.build_all_kernels();
+    eprintln!("{}: built {} effect kernels in {:.2?}", ctx.name, built(&ctx), started.elapsed());
+    assert_eq!(ctx.unavailable_kernels(), vec![], "every effect kernel builds on {}", ctx.name);
+    assert!(ctx.has_kernel("classic3d") && ctx.has_kernel("math_probe"), "the up-front kernels build on {}", ctx.name);
 }
 
 /// WGSL cannot read the CPU's constants, so Glow's bright pass repeats them as literals; this
@@ -1101,6 +1408,49 @@ fn readback_staging_stays_bounded_across_sizes() {
     }
     let held = g.ctx.staging_bytes();
     assert!(held <= (256 << 20) + 2 * 1024 * 16 * 376, "staging buffers hold {held} bytes");
+}
+
+/// #3335: a readback copies the mapped rows straight into the image (no zero-filled buffer,
+/// no intermediate byte vector), skipping each row's padding: odd widths, sub-rectangles and
+/// readbacks from several threads at once (each waiting for its own submission) return the
+/// uploaded pixels exactly.
+#[test]
+fn single_copy_readback_returns_the_exact_pixels() {
+    let Some(g) = gpu() else { return };
+    if !g.ctx.can_wait() {
+        return;
+    }
+    let image = |w: u32, h: u32, seed: f32| {
+        let mut img = Image::new(w, h);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = i as f32 * 0.37 + seed;
+            *p = [v, -v, v * 1e-3, 1.0 / (1.0 + v)];
+        }
+        img
+    };
+    // 37 × 16 bytes = 592 per row: padded to 768 in the staging buffer.
+    let src = image(37, 5, 0.5);
+    let up = g.ctx.upload_image(&src).expect("upload");
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let back = e.download(&up).expect("download");
+    assert_eq!((back.width, back.height), (37, 5));
+    assert_eq!(back.data, src.data);
+    let rect = e.read_rect(&up.texture, 3, 1, 5, 2, 16).expect("read_rect");
+    let want: Vec<[f32; 4]> = (1..3).flat_map(|y| (3..8).map(move |x| (x, y))).map(|(x, y)| src.data[src.idx(x, y)]).collect();
+    assert_eq!(rect, bytemuck::cast_slice::<[f32; 4], u8>(&want));
+    // Frames on several threads, each with its own encoder and submission.
+    std::thread::scope(|s| {
+        for t in 0..4 {
+            s.spawn(move || {
+                for k in 0..3 {
+                    let src = image(61 + t, 7 + k, (t * 10 + k) as f32);
+                    let up = g.ctx.upload_image(&src).expect("upload");
+                    let back = crate::context::Enc::new(&g.ctx).download(&up).expect("download");
+                    assert_eq!(back.data, src.data, "thread {t} frame {k}");
+                }
+            });
+        }
+    });
 }
 
 /// A static adjustment layer with a time-dependent effect (Noise) keeps its footprint key
@@ -1210,24 +1560,89 @@ fn upload_budget_bounds_the_layer_textures_kept() {
         let img = g.render(&r, s.cid, Tick::from_seconds_f64(k as f64 / 30.0)).expect("the GPU renders the frame");
         (img.data, g.ctx.transfer_stats().upload_bytes - before)
     };
-    // An explicit budget that holds both footprints, whatever `EFFECTCRAFT_GPU_UPLOAD_MB` set.
-    let default = g.ctx.upload_budget();
+    // The shared context's budget comes back when the test ends, also when a frame fails (#3737
+    // review): the GPU lock is held until this thread ends, so no other test sees the change.
+    struct Restore<'a>(&'a crate::GpuContext, usize);
+    impl Drop for Restore<'_> {
+        fn drop(&mut self) {
+            self.0.set_upload_budget(self.1);
+        }
+    }
+    let _restore = Restore(&g.ctx, g.ctx.upload_budget());
+    // A budget that holds both 640 KB footprints, whatever EFFECTCRAFT_GPU_UPLOAD_MB says.
     g.ctx.set_upload_budget(64 << 20);
     let fits = effectcraft_render::cache::LayerCache::new(64 << 20);
     let (a, _) = frame(&fits, 0);
-    let (b, up) = frame(&fits, 1);
-    if up != 0 {
-        g.ctx.set_upload_budget(default);
-    }
-    assert_eq!(up, 0, "static layers re-uploaded within a budget that holds them");
+    let (b, up_fits) = frame(&fits, 1);
     // A budget smaller than the two 640 KB footprints: each upload evicts the other.
     g.ctx.set_upload_budget(1 << 20);
     let tight = effectcraft_render::cache::LayerCache::new(64 << 20);
     let _ = frame(&tight, 0);
     let (c, up) = frame(&tight, 1);
-    g.ctx.set_upload_budget(default);
+    assert_eq!(up_fits, 0, "static layers re-uploaded within a budget that fits them");
     assert!(up > 0, "over budget, the footprints must upload again");
     assert!(a == b && b == c, "the upload budget changed the frame");
+}
+
+/// #3731: layers of footage at 8 bpc (a layer buffer each, uploaded through the upload cache)
+/// upload once while they fit the budget and again every frame when they do not. The budget comes
+/// from the memory rule, so a child process sets `EFFECTCRAFT_GPU_UPLOAD_MB=1` (smaller than the
+/// layers) and must see the uploads repeat, the default must not. (At 32 bpc the layers share
+/// the footage picture, which the budget does not bound.)
+#[test]
+fn upload_budget_comes_from_the_memory_rule() {
+    const ENV: &str = "EFFECTCRAFT_GPU_UPLOAD_TEST_CHILD";
+    // What the child prints once its checks passed: a child without a GPU exits successfully too.
+    const CHECKED: &str = "upload budget child: checked";
+    let tight = std::env::var_os(ENV).is_some();
+    if !tight && std::env::var_os("EFFECTCRAFT_GPU_UPLOAD_MB").is_some() {
+        return; // the caller set a budget of their own
+    }
+    let mut child_checked = None;
+    if !tight {
+        // The child uses the GPU: tests of this process wait until it is done (#3737 review).
+        hold_gpu_lock();
+        let exe = std::env::current_exe().expect("test binary path");
+        let out = std::process::Command::new(exe)
+            .env(ENV, "1")
+            .env("EFFECTCRAFT_GPU_UPLOAD_MB", "1")
+            .args(["--exact", "tests::upload_budget_comes_from_the_memory_rule", "--nocapture"])
+            .output()
+            .expect("spawn child test process");
+        let (stdout, stderr) = (String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "child test failed:\n{stdout}\n{stderr}");
+        child_checked = Some((stdout.contains(CHECKED), format!("{stdout}\n{stderr}")));
+    }
+    let Some(g) = gpu() else { return };
+    // This process has a GPU, so the child must have run its checks, not skipped them.
+    if let Some((checked, output)) = child_checked {
+        assert!(checked, "the child did not run its checks:\n{output}");
+    }
+    let mut s = Scene::new(BitDepth::Bpc8);
+    for i in 0..3 {
+        let mut l = s.footage(600, 400); // 3.8 MB as RGBA f32 each
+        set(&mut l, "transform/position", v3(30.0 + 10.0 * i as f64, 30.0));
+        s.push(l);
+    }
+    let cache = effectcraft_render::cache::LayerCache::new(256 << 20);
+    let frame = |k: u64| {
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        r.cache = Some(&cache);
+        let before = g.ctx.transfer_stats().upload_bytes;
+        g.render(&r, s.cid, Tick::from_seconds_f64(k as f64 / 30.0)).expect("the GPU renders the frame");
+        g.ctx.transfer_stats().upload_bytes - before
+    };
+    let _ = frame(0);
+    let up = frame(1);
+    if tight {
+        assert_eq!(g.ctx.upload_budget(), 1 << 20, "EFFECTCRAFT_GPU_UPLOAD_MB=1");
+        assert!(up > 0, "layers over the budget must upload again");
+        println!("{CHECKED}");
+    } else {
+        assert_eq!(g.ctx.upload_budget(), g.ctx.upload_budget_from_rule());
+        assert_eq!(up, 0, "layers within the budget re-uploaded");
+    }
 }
 
 /// Layers with effect stacks run them resident on the GPU (`walk::draw_resident_fx`): GPU
@@ -1319,6 +1734,38 @@ fn owned_devices_favour_memory_usage() {
     assert!(matches!(d.memory_hints, wgpu::MemoryHints::MemoryUsage));
     assert_eq!(d.label, Some("effectcraft gpu"));
     assert_eq!(d.required_limits.max_texture_dimension_2d, wgpu::Limits::default().max_texture_dimension_2d);
+}
+
+/// `RenderOpts::skip_hdr_step` (float outputs) skips Project Settings ▸ HDR on the GPU as on the
+/// CPU: both compositors agree, and the frame is the Clip frame with its over-range values.
+#[test]
+fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
+    use effectcraft_project::HdrMode;
+    let Some(g) = gpu() else {
+        // Visible skip (EFFECTCRAFT_REQUIRE_GPU=1 makes a missing adapter fail instead).
+        eprintln!("skipping_the_hdr_step_on_the_gpu_matches_clip: skipped: no GPU adapter");
+        return;
+    };
+    for mode in [HdrMode::Compand, HdrMode::ToneMap] {
+        let mut s = blend_scene(BitDepth::Bpc32, BlendMode::Normal);
+        let mut bright = s.solid([3.0, 1.5, 0.5], 30, 20);
+        bright.blend_mode = BlendMode::Add;
+        s.push(bright);
+        s.p.settings.working_space = Some(ColorSpace::Srgb);
+        s.p.settings.linearize = true;
+        s.p.settings.hdr = mode;
+        let scene = RenderOpts { skip_hdr_step: true, ..opts() };
+        check(&format!("no HDR step {mode:?}"), compare_at(&s, scene, Tick::ZERO), 0.0);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..scene });
+        r.accel = Some(g);
+        let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+        let mut clip = s.p.clone();
+        clip.settings.hdr = HdrMode::Clip;
+        let want = Renderer::new(&clip, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+        let d = diff(&want, &img, tolerance(BitDepth::Bpc32));
+        assert_eq!(d.over, 0, "{mode:?}: max {} at {:?}", d.max, d.worst);
+        assert!(img.data.iter().any(|p| p[3] > 0.0 && p[0] / p[3] > 1.0), "{mode:?}: over-range values survive");
+    }
 }
 
 /// A GPU context of its own with a small pool budget, so other tests (sharing [`gpu`]) neither
