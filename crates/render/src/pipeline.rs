@@ -1200,6 +1200,17 @@ impl<'a> Renderer<'a> {
         render(sub)
     }
 
+    /// `b` to change: moved out when this render holds it alone, else copied (a cache or
+    /// another render holds it too). #4301 S5: hand buffers on without a copy where nothing
+    /// else holds them. See Bonwick, "The Slab Allocator" (USENIX 1994) on reusing objects
+    /// instead of making them anew.
+    pub(crate) fn owned(&self, b: Arc<Buf>) -> Buf {
+        Arc::try_unwrap(b).unwrap_or_else(|shared| {
+            work::note(self.work, Count::Copy(work::image_bytes(shared.img.width, shared.img.height)));
+            (*shared).clone()
+        })
+    }
+
     /// What a nested render's renderer passes down that changes its pixels (the key's `look`).
     fn precomp_look(sub: &Renderer<'_>, bs: f64) -> impl std::fmt::Debug {
         (sub.opts, sub.inherited, bs.to_bits(), sub.whole_raster)
@@ -1649,7 +1660,7 @@ impl<'a> Renderer<'a> {
         if let Some((x, _)) = self.cached(key) {
             return x;
         }
-        let mut nb = (*b).clone();
+        let mut nb = self.owned(b);
         color::convert(&mut nb.img, &c);
         self.keep(key, Arc::new(nb), files).0
     }
@@ -1664,7 +1675,7 @@ impl<'a> Renderer<'a> {
         if let Some((b, files)) = self.cached(key) {
             return Some((b, key, files));
         }
-        let flat = Arc::new(styles::Styled { passes: st.passes.iter().map(|(b, m)| ((**b).clone(), *m)).collect(), body: (*st.body).clone() }.flatten());
+        let flat = Arc::new(styles::Styled { passes: st.passes.into_iter().map(|(b, m)| (self.owned(b), m)).collect(), body: self.owned(st.body) }.flatten());
         let (flat, files) = self.keep(key, flat, &st.files);
         Some((flat, key, files))
     }
@@ -1793,7 +1804,7 @@ impl<'a> Renderer<'a> {
         }
         let input = self.layer_input(ctx, layer, last)?;
         let origin = ctx.effect_bounds(layer).1;
-        let mut out = self.effect_space_stack(ctx, layer, (*input).clone(), EffectStack { adjustment: false, limit: usize::MAX, origin, start: last }, None);
+        let mut out = self.effect_space_stack(ctx, layer, self.owned(input), EffectStack { adjustment: false, limit: usize::MAX, origin, start: last }, None);
         out.rebase([-origin[0], -origin[1]]);
         Some(out)
     }

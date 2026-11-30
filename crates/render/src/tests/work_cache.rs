@@ -347,3 +347,18 @@ fn a_static_stack_keeps_no_prefix() {
     counted(&p, cid, s(0.5), Some(&cache));
     assert!(!cache.holds(input_key_of(&p, cid, s(0.5), 1).unwrap()));
 }
+
+/// #4301 S5: a buffer nothing else holds is changed in place (Blend Colors Using 1.0 Gamma
+/// converts every layer); one the layer cache holds too is copied first, so the cache keeps
+/// the unconverted pixels. Either way the frame is the same.
+#[test]
+fn only_shared_buffers_are_copied() {
+    let (mut p, cid) = tinted();
+    p.settings.blend_linear = true;
+    let (alone, w) = counted(&p, cid, Tick::ZERO, None);
+    assert_eq!(w.copied, 0, "no cache: nothing shared, nothing copied");
+    let cache = LayerCache::default();
+    let (kept, w) = counted(&p, cid, Tick::ZERO, Some(&cache));
+    assert!(w.copied > 0, "the cache holds the layer: it is copied");
+    assert_same(&alone, &kept, "the same frame");
+}

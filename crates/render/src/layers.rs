@@ -105,11 +105,18 @@ impl<'a> Renderer<'a> {
         if self.pipe.to_blend().is_none() {
             return st;
         }
-        let body = self.to_blend(st.body, st.key, &st.files);
-        let content = if st.plain { body.clone() } else { self.to_blend(st.content, st.ckey, &st.files) };
-        let passes =
-            st.passes.into_iter().enumerate().map(|(i, (b, m))| (self.to_blend(b, st.key.map(|k| cache::derive(k, i as u64 + 1)), &st.files), m)).collect();
-        StyledLayer { passes, body, content, ..st }
+        let StyledLayer { passes, body, content, key, ckey, plain, files } = st;
+        // #4301 S5: a plain layer's content is its body: let go of it first, so a body nothing
+        // else holds is converted in place, not copied (Renderer::owned).
+        let (body, content) = if plain {
+            drop(content);
+            let body = self.to_blend(body, key, &files);
+            (body.clone(), body)
+        } else {
+            (self.to_blend(body, key, &files), self.to_blend(content, ckey, &files))
+        };
+        let passes = passes.into_iter().enumerate().map(|(i, (b, m))| (self.to_blend(b, key.map(|k| cache::derive(k, i as u64 + 1)), &files), m)).collect();
+        StyledLayer { passes, body, content, key, ckey, plain, files }
     }
 
     pub(crate) fn sampling(&self, layer: &Layer) -> effectcraft_raster::Sampling {
