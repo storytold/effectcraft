@@ -143,11 +143,6 @@ struct Inner {
 const EVICTED_KEPT: usize = 256;
 
 impl Inner {
-    /// The least recently used entry's key.
-    fn oldest_key(&self) -> Option<u64> {
-        self.order.first_key_value().map(|(_, k)| *k)
-    }
-
     /// The least recently used entry nobody else holds (a render using its buffer): what the
     /// memory accountant may drop to free memory now.
     fn oldest_free_key(&self) -> Option<u64> {
@@ -192,13 +187,29 @@ impl Inner {
         e.bytes
     }
 
-    /// Drop least recently used entries until at most `bytes` are held, remembering their keys.
+    /// Drop the least valuable entries until at most `bytes` are held, remembering their keys.
+    ///
+    /// #4301 S4: evict by cost, not recency. An entry is worth what making it again costs per
+    /// byte, decayed by the time since it was last used ([`crate::memory::value`], the rule the
+    /// memory accountant ranks every cache's items by), so a costly buffer outlives a cheap one
+    /// used a little later. See GreedyDual-Size, Cao & Irani (USITS 1997): locality, size and
+    /// refetch cost together; LHD, Beckmann et al. (NSDI 2018).
     fn evict_to(&mut self, bytes: usize) {
         if self.bytes <= bytes {
             return;
         }
-        while self.bytes > bytes {
-            let Some(k) = self.oldest_key() else { break };
+        let now = crate::memory::tick();
+        let mut ranked: Vec<(f64, u64, u64)> = self
+            .map
+            .iter()
+            .map(|(k, e)| (crate::memory::value(&crate::memory::Candidate::new(e.used, e.bytes, e.cost_us), now, false), e.last_use, *k))
+            .collect();
+        // (least valuable first; equal values go least recently used first, as before)
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, _, k) in ranked {
+            if self.bytes <= bytes {
+                break;
+            }
             self.evict(k);
         }
     }
@@ -1294,6 +1305,35 @@ impl crate::memory::MemoryHolder for LayerCache {
     }
     fn refills(&self) -> u64 {
         self.inner.lock().map(|g| g.refills).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::LayerCache;
+    use effectcraft_effects::Buf;
+    use effectcraft_raster::Image;
+
+    fn buf() -> Arc<Buf> {
+        Arc::new(Buf { img: Image::new(64, 64), offset: [0.0; 2], scale: 1.0 })
+    }
+
+    /// #4301 S4: over budget, the buffer that was cheap to make goes before a costly one used
+    /// earlier (plain recency would drop the costly one).
+    #[test]
+    fn a_cheap_buffer_goes_before_a_costly_older_one() {
+        let one = 64 * 64 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(one * 5);
+        cache.insert_mem(1, buf(), Default::default(), Some(Duration::from_millis(500)));
+        cache.insert_mem(2, buf(), Default::default(), Some(Duration::from_micros(10)));
+        for k in 3..=6 {
+            cache.insert_mem(k, buf(), Default::default(), Some(Duration::from_millis(400)));
+        }
+        assert!(cache.holds(1), "the costly, oldest buffer is kept");
+        assert!(!cache.holds(2), "the cheap one went");
     }
 }
 
