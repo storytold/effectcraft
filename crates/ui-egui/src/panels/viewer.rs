@@ -1507,7 +1507,6 @@ fn set_zoom_about(app: &mut EffectcraftApp, area: Rect, cw: f32, ch: f32, pos: P
     app.ui.viewer.pan = [pan.x, pan.y];
 }
 
-
 /// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
 /// known, the point it works about. Returns the point the first step found, for the drag to keep.
 fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
