@@ -138,6 +138,14 @@ fn thai_area_text_wraps_between_words() {
     }
     // Latin breaks after spaces, as before.
     assert_eq!(break_offsets("one two"), [4, 7]);
+    // A line wrapped between Thai words has no space to stop before: its end caret is its last.
+    for l in &l.lines[..l.lines.len() - 1] {
+        assert_eq!(l.carets.last().map(|c| c.0), Some(l.range.end));
+        assert_eq!(l.wrap_end, l.range.end, "the content-end caret is kept");
+    }
+    let latin = layout("one two three", &st(40.0), &ParagraphStyle { width: Some(60.0), ..Default::default() });
+    assert!(latin.lines.len() > 1);
+    assert!(latin.lines[0].wrap_end < latin.lines[0].range.end, "a Latin line stops before its space");
 }
 
 #[test]
