@@ -171,13 +171,9 @@ impl WasmPlugin {
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * n as u64).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        // Parameters, then pixels (little-endian, as WebAssembly memory is).
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        // Parameters, then pixels (little-endian, as WebAssembly memory is), written straight
+        // into the module's memory.
+        fill(inst.memory.data_mut(&mut inst.store), base, params.flat, &[Some(frame.pixels)], n * 16)?;
         let px_ptr = (base + params_bytes) as i32;
         let r = match &inst.render {
             Renderer::V1(f) => f
@@ -186,11 +182,7 @@ impl WasmPlugin {
             Renderer::V2(_) => return Err("the module implements WebAssembly ABI 1 but exports ec_render2".into()),
         };
         let r = match r {
-            Ok(0) => {
-                inst.memory.read(&inst.store, base + params_bytes, &mut buf[params_bytes..]).map_err(err)?;
-                read_pixels(&buf[params_bytes..], frame.pixels);
-                Ok(())
-            }
+            Ok(0) => read_back(inst.memory.data(&inst.store), base + params_bytes, frame.pixels),
             Ok(code) => Err(format!("ec_render returned error {code}")),
             Err(e) => Err(e),
         };
@@ -225,14 +217,8 @@ impl WasmPlugin {
         let mut inst = self.take()?;
         inst.store.set_fuel(FUEL_BASE + FUEL_PER_PIXEL * (n as u64 * 3)).map_err(err)?;
         let base = inst.alloc.call(&mut inst.store, total as i32).map_err(err)? as u32 as usize;
-        let mut buf: Vec<u8> = Vec::with_capacity(total);
-        for v in params.flat {
-            buf.extend_from_slice(&v.to_le_bytes());
-        }
-        push_pixels(&mut buf, frame.pixels);
-        push_neighbour(&mut buf, prev, frame_bytes);
-        push_neighbour(&mut buf, next, frame_bytes);
-        inst.memory.write(&mut inst.store, base, &buf).map_err(|e| format!("ec_alloc returned a buffer out of bounds: {e}"))?;
+        let parts = [Some(&frame.pixels[..]), prev.map(|(_, px)| &px[..]), next.map(|(_, px)| &px[..])];
+        fill(inst.memory.data_mut(&mut inst.store), base, params.flat, &parts, frame_bytes)?;
         let px_ptr = (base + params_bytes) as i32;
         let prev_ptr = (base + params_bytes + frame_bytes) as i32;
         let next_ptr = (base + params_bytes + frame_bytes * 2) as i32;
@@ -262,12 +248,7 @@ impl WasmPlugin {
             Renderer::V1(_) => return Err("the module implements WebAssembly ABI 2 but exports ec_render".into()),
         };
         let r = match r {
-            Ok(0) => {
-                let mut out = vec![0u8; frame_bytes];
-                inst.memory.read(&inst.store, base + params_bytes, &mut out).map_err(err)?;
-                read_pixels(&out, frame.pixels);
-                Ok(())
-            }
+            Ok(0) => read_back(inst.memory.data(&inst.store), base + params_bytes, frame.pixels),
             Ok(code) => Err(format!("ec_render2 returned error {code}")),
             Err(e) => Err(e),
         };
@@ -278,24 +259,46 @@ impl WasmPlugin {
     }
 }
 
-/// Append pixels to the little-endian buffer the module reads.
-fn push_pixels(buf: &mut Vec<u8>, px: &[[f32; 4]]) {
-    for p in px {
-        for c in p {
-            buf.extend_from_slice(&c.to_le_bytes());
+/// Write `params` then each of `parts` (`frame_bytes` each; a missing one zeroed: the
+/// module's memory may hold an earlier call's bytes) into the module's memory `mem` at `base`,
+/// little-endian as WebAssembly memory is.
+///
+/// #4301 S11: written in place, not built in a frame-sized buffer and copied in (one
+/// allocation and one copy of every frame per call fewer). See the spec's S11 (fewer copies
+/// before a compiled runtime) and Typst's wasmi plug-in host.
+fn fill(mem: &mut [u8], base: usize, params: &[f64], parts: &[Option<&[[f32; 4]]>], frame_bytes: usize) -> Result<(), String> {
+    let total = params.len() * 8 + parts.len() * frame_bytes;
+    let dst = base.checked_add(total).and_then(|end| mem.get_mut(base..end)).ok_or("ec_alloc returned a buffer out of bounds")?;
+    let (head, mut rest) = dst.split_at_mut(params.len() * 8);
+    for (d, v) in head.as_chunks_mut::<8>().0.iter_mut().zip(params) {
+        *d = v.to_le_bytes();
+    }
+    for part in parts {
+        let (frame, tail) = rest.split_at_mut(frame_bytes);
+        match part {
+            Some(px) => {
+                for (d, p) in frame.as_chunks_mut::<16>().0.iter_mut().zip(px.iter()) {
+                    for (k, c) in p.iter().enumerate() {
+                        d[k * 4..k * 4 + 4].copy_from_slice(&c.to_le_bytes());
+                    }
+                }
+            }
+            None => frame.fill(0),
         }
+        rest = tail;
     }
+    Ok(())
 }
 
-/// The neighbour's pixels, or `frame_bytes` zeroed bytes when there is no frame.
-fn push_neighbour(buf: &mut Vec<u8>, neighbour: Option<&(f64, Vec<[f32; 4]>)>, frame_bytes: usize) {
-    match neighbour {
-        Some((_, px)) => push_pixels(buf, px),
-        None => buf.resize(buf.len() + frame_bytes, 0),
-    }
+/// Read the frame's pixels back from the module's memory `mem` at `at` (#4301 S11: straight
+/// from the memory, not through a copy).
+fn read_back(mem: &[u8], at: usize, pixels: &mut [[f32; 4]]) -> Result<(), String> {
+    let src = at.checked_add(pixels.len() * 16).and_then(|end| mem.get(at..end)).ok_or("the frame is out of the module's memory")?;
+    read_pixels(src, pixels);
+    Ok(())
 }
 
-/// Read the little-endian pixels the module wrote back.
+/// Pixels from the little-endian buffer the module wrote.
 fn read_pixels(bytes: &[u8], pixels: &mut [[f32; 4]]) {
     for (px, b) in pixels.iter_mut().zip(bytes.as_chunks::<16>().0.iter()) {
         for (c, v) in px.iter_mut().zip(b.as_chunks::<4>().0.iter()) {
