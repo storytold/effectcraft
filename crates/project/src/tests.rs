@@ -973,6 +973,59 @@ fn absorbing_swatches_reports_what_a_full_project_cannot_take() {
 }
 
 #[test]
+fn absorbing_themes_matches_by_name_before_it_maps_a_base_to_a_base() {
+    use crate::swatches::absorb;
+    let (red, blue) = ([1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0]);
+    // The project's base is Light. The incoming base, Default, has no match by name, but its
+    // Light does: Default joins as a theme, and Light's colour is the swatch's own.
+    let mut t = palette(1, "brand", "Brand", &["Light"], (9, "Navy", blue), &[]);
+    let inc = palette(100, "", "Brand", &["Default", "Light"], (109, "Accent", red), &[(1, blue)]);
+    let a = absorb(&mut t, inc);
+    let names: Vec<&str> = t.palettes[0].themes.iter().map(|x| x.name.as_str()).collect();
+    assert_eq!(names, ["Light", "Default"]);
+    let accent = t.list.iter().find(|x| x.name == "Accent").expect("added");
+    assert_eq!(accent.color, blue, "Light is Light");
+    assert_eq!(accent.themes.get(&101), Some(&red), "Default keeps its colour");
+    assert_eq!(a.map.get(&109), Some(&109));
+    // Without a Light among the incoming themes, the incoming base is the project's base.
+    let mut t = palette(1, "brand", "Brand", &["Light"], (9, "Navy", blue), &[]);
+    absorb(&mut t, palette(100, "", "Brand", &["Default"], (109, "Accent", red), &[]));
+    assert_eq!(t.palettes[0].themes.len(), 1);
+    assert_eq!(t.list.iter().find(|x| x.name == "Accent").map(|x| x.color), Some(red));
+}
+
+#[test]
+fn absorbing_themes_reports_those_a_full_palette_cannot_take() {
+    use crate::swatches::{MAX_THEMES, Theme, absorb};
+    let navy = [0.1, 0.2, 0.4, 1.0];
+    let mut t = palette(1, "brand", "Brand", &["Light"], (9, "Navy", navy), &[]);
+    t.palettes[0].themes.extend((0..MAX_THEMES as u64 - 1).map(|i| Theme { id: 1000 + i, name: format!("T{i}") }));
+    assert_eq!(t.palettes[0].themes.len(), MAX_THEMES);
+    let a = absorb(&mut t, palette(100, "", "Brand", &["Light", "Dark"], (109, "Navy", navy), &[(1, [0.0, 0.0, 0.0, 1.0])]));
+    assert_eq!(t.palettes[0].themes.len(), MAX_THEMES);
+    assert_eq!(a.skipped, vec!["Dark (theme of Brand)".to_string()]);
+}
+
+#[test]
+fn opening_a_project_drops_theme_colours_for_themes_the_palette_does_not_have() {
+    let (p, _, _) = project_with_linked_colour([0.1, 0.2, 0.4, 1.0]);
+    let (mut q, _) = Project::from_json_repaired(&p.to_json()).expect("opens");
+    // A colour for the id the next theme will get, and one for the base (which has none of its own).
+    let stray = q.next_id;
+    let base = q.swatches.palettes[0].base().unwrap();
+    q.swatches.list[0].themes.insert(stray, [1.0, 0.0, 0.0, 1.0]);
+    q.swatches.list[0].themes.insert(base, [0.0, 1.0, 0.0, 1.0]);
+    let (mut q, notes) = Project::from_json_repaired(&q.to_json()).expect("opens");
+    assert!(q.swatches.list[0].themes.is_empty(), "{:?}", q.swatches.list[0].themes);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("swatch"), "{notes:?}");
+    // So the next theme starts as a copy of the swatch's own colour, not of the stray one.
+    let id = q.swatches.new_theme(&mut q.next_id, 1, "Dark".into(), None).expect("room");
+    assert_eq!(id, stray);
+    assert!(q.swatches.list[0].themes.is_empty());
+}
+
+#[test]
 fn deleting_a_base_theme_makes_the_next_one_the_base_and_keeps_the_others_as_they_looked() {
     let (a, b, c) = ([0.1, 0.1, 0.1, 1.0], [0.5, 0.5, 0.5, 1.0], [0.9, 0.9, 0.9, 1.0]);
     // Light (base) = a, Dark = b, Event shows Light's colour.
