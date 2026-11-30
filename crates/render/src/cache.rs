@@ -30,9 +30,11 @@ use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
 mod dependencies;
+/// The streamed 128-bit content hasher of the cache keys (#4301 S1), for other content keys.
+pub(crate) use key::{KeyHasher, hash_debug};
 mod key;
 
-use key::{KeyHasher, hash_debug, hash_value};
+use key::hash_value;
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and

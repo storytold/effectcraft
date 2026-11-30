@@ -523,6 +523,127 @@ fn env_shadow_map(e: EnvInfo, centre: [f64; 3], radius: f64, size: u32) -> Shado
     ShadowMap { view: basis(eye, dir, hint), focal, ortho: true, size, offset: 0, bias: 1.5, radius: soft as f32 }
 }
 
+/// The shadow maps of a scene, with what they were made of ([`shadow_key`]), kept for the next
+/// motion-blur sub-sample of the same frame ([`shadow_maps_reusing`]).
+#[derive(Default)]
+pub(crate) struct ShadowMemo {
+    kept: std::sync::Mutex<Option<KeptShadows>>,
+    /// Sub-samples served from the kept maps (tests).
+    #[cfg(test)]
+    pub(crate) reused: std::sync::atomic::AtomicUsize,
+}
+
+struct KeptShadows {
+    key: u128,
+    /// Each light's `shadow` after [`shadow_maps`], and the Environment light's.
+    lights: Vec<i32>,
+    env: Option<i32>,
+    shadows: Vec<ShadowMap>,
+    texels: Vec<f32>,
+}
+
+/// Everything [`shadow_maps`] reads of `s` (and `draft`), as a 128-bit content key (#4301 S1's
+/// hasher): the shadow-casting triangles (corners and texture coordinates, in a fixed order:
+/// a shadow map keeps the nearest depth per texel, which does not depend on the order
+/// triangles are drawn in, and transparent triangles are sorted by the camera, which moves),
+/// the materials and textures they are cut out by, the scene's bounds (when an orthographic
+/// map is made), the lights, the
+/// Environment light, the raster size and `draft`. Not the camera.
+fn shadow_key(s: &Scene, draft: bool) -> u128 {
+    use std::hash::Hasher;
+    let mut h = crate::cache::KeyHasher::new(0x5348_4144_4f57_5338);
+    let f = |h: &mut crate::cache::KeyHasher, v: f32| h.write(&v.to_bits().to_le_bytes());
+    h.write(&[u8::from(draft)]);
+    h.write(&s.width.to_le_bytes());
+    h.write(&s.height.to_le_bytes());
+    let mut tris: Vec<[u32; 16]> = (0..s.indices.len() / 3)
+        .filter_map(|t| {
+            let ids = [0, 1, 2].map(|k| s.indices[3 * t + k] as usize);
+            let m = s.vertices[ids[0]].material;
+            s.materials.get(m as usize).filter(|m| m.casts_shadows)?;
+            let mut r = [0u32; 16];
+            for (k, &i) in ids.iter().enumerate() {
+                let v = &s.vertices[i];
+                r[5 * k..5 * k + 5].copy_from_slice(&[v.pos[0], v.pos[1], v.pos[2], v.uv[0], v.uv[1]].map(f32::to_bits));
+            }
+            r[15] = m;
+            Some(r)
+        })
+        .collect();
+    tris.sort_unstable();
+    h.write(&(tris.len() as u64).to_le_bytes());
+    for t in &tris {
+        for v in t {
+            h.write(&v.to_le_bytes());
+        }
+    }
+    // (materials, textures and lights are few: their full contents, exact to the bit in Debug)
+    crate::cache::hash_debug(&mut h, &s.materials);
+    crate::cache::hash_debug(&mut h, &s.textures);
+    // The texels of every texture a casting material cuts out by.
+    let mut cut: Vec<usize> = s.materials.iter().filter(|m| m.casts_shadows && m.alpha_mode != 0 && m.tex_base >= 0).map(|m| m.tex_base as usize).collect();
+    cut.sort_unstable();
+    cut.dedup();
+    for t in cut {
+        let Some(info) = s.textures.get(t) else { continue };
+        let at = info.offset as usize;
+        let n = (info.width as usize).saturating_mul(info.height as usize);
+        for p in s.texels.get(at..at.saturating_add(n)).unwrap_or(&[]) {
+            p.iter().for_each(|&c| f(&mut h, c));
+        }
+    }
+    // The scene's bounds place the orthographic maps only (parallel lights, the Environment
+    // light): a moving layer that casts no shadow changes no spot or point light's map.
+    if s.lights.iter().any(|l| l.shadow == 0 && l.kind == 0) || s.env.is_some_and(|e| e.shadow == 0) {
+        let (mut lo, mut hi) = ([f32::INFINITY; 3], [f32::NEG_INFINITY; 3]);
+        for v in &s.vertices {
+            for k in 0..3 {
+                lo[k] = lo[k].min(v.pos[k]);
+                hi[k] = hi[k].max(v.pos[k]);
+            }
+        }
+        lo.iter().chain(&hi).for_each(|&c| f(&mut h, c));
+    }
+    crate::cache::hash_debug(&mut h, &s.lights);
+    crate::cache::hash_debug(&mut h, &s.env);
+    h.write(&(s.shadows.len() as u64).to_le_bytes());
+    h.write(&(s.shadow_texels.len() as u64).to_le_bytes());
+    h.finish128()
+}
+
+/// [`shadow_maps`], or the maps `memo` kept from an earlier sub-sample of the frame when
+/// everything they are made of is the same ([`shadow_key`]): a motion-blurred camera, or
+/// layers that move but cast no shadow, leave the maps as they were.
+///
+/// #4301 S8: build per-frame resources once across motion-blur samples (S8.A, #4311). See
+/// Lumit, which redraws one texture per sample and keeps a running sum
+/// (composite.rs L1225-L1240).
+pub(crate) fn shadow_maps_reusing(s: &mut Scene, draft: bool, memo: &ShadowMemo) {
+    let key = shadow_key(s, draft);
+    let mut kept = memo.kept.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(k) = kept.as_ref().filter(|k| k.key == key && k.lights.len() == s.lights.len()) {
+        for (l, &sh) in s.lights.iter_mut().zip(&k.lights) {
+            l.shadow = sh;
+        }
+        if let (Some(e), Some(sh)) = (&mut s.env, k.env) {
+            e.shadow = sh;
+        }
+        s.shadows.clone_from(&k.shadows);
+        s.shadow_texels.clone_from(&k.texels);
+        #[cfg(test)]
+        memo.reused.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return;
+    }
+    shadow_maps(s, draft);
+    *kept = Some(KeptShadows {
+        key,
+        lights: s.lights.iter().map(|l| l.shadow).collect(),
+        env: s.env.map(|e| e.shadow),
+        shadows: s.shadows.clone(),
+        texels: s.shadow_texels.clone(),
+    });
+}
+
 /// Build the shadow maps of every shadow-casting light (lights marked `shadow == 0`), and of
 /// the Environment light when it casts shadows and its image has a dominant direction (marked
 /// `env.shadow == 0`, `env.sun != [0; 3]`): one map from that direction, like a parallel light.

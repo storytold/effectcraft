@@ -25,7 +25,7 @@ const C2: u64 = 0x4cf5_ad43_2745_937f;
 /// 16-byte blocks, so a key fed by many small writes costs a block mix per 16 bytes instead of
 /// a multiply per byte (the FNV-1a loop it replaces). [`Hasher::finish`] folds the 128 bits to
 /// the cache's 64-bit key; [`KeyHasher::finish128`] keeps them.
-pub(super) struct KeyHasher {
+pub(crate) struct KeyHasher {
     h1: u64,
     h2: u64,
     buf: [u8; 16],
@@ -43,7 +43,7 @@ fn fmix64(mut k: u64) -> u64 {
 
 impl KeyHasher {
     /// A hasher seeded with `seed` (keys derived from another key seed with it).
-    pub(super) fn new(seed: u64) -> KeyHasher {
+    pub(crate) fn new(seed: u64) -> KeyHasher {
         KeyHasher { h1: seed, h2: seed ^ 0x9e37_79b9_7f4a_7c15, buf: [0; 16], filled: 0, len: 0 }
     }
 
@@ -62,7 +62,7 @@ impl KeyHasher {
     }
 
     /// The full 128-bit hash of what was written.
-    pub(super) fn finish128(&self) -> u128 {
+    pub(crate) fn finish128(&self) -> u128 {
         let (mut h1, mut h2) = (self.h1, self.h2);
         if self.filled > 0 {
             let mut lo = [0u8; 8];
@@ -131,7 +131,7 @@ impl std::fmt::Write for KeyHasher {
 }
 
 /// Feed `v`'s `Debug` output (exact float formatting), then a separator.
-pub(super) fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
+pub(crate) fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
     use std::fmt::Write;
     let _ = write!(h, "{v:?}");
     Hasher::write_u8(h, 0xff);

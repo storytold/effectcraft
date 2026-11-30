@@ -1078,6 +1078,19 @@ pub(crate) fn motion_blurred(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> bool
 /// [`build`] at a motion-blur sub-sample: layers with Motion Blur on, the camera and the lights
 /// are evaluated at `sub`'s time; the other layers stay at `ctx`'s.
 pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: &[&Layer], out: (u32, u32)) -> Scene {
+    build_with(r, ctx, sub, run, out, None)
+}
+
+/// [`build_at`], its shadow maps reused from an earlier sub-sample of the frame through
+/// `shadows` when they are made of the same ([`super::raster::shadow_maps_reusing`]).
+pub(crate) fn build_with(
+    r: &Renderer,
+    ctx: &EvalCtx,
+    sub: Option<&EvalCtx>,
+    run: &[&Layer],
+    out: (u32, u32),
+    shadows: Option<&super::raster::ShadowMemo>,
+) -> Scene {
     let base = ctx;
     let at = sub.unwrap_or(ctx);
     let ctx = at;
@@ -1123,7 +1136,10 @@ pub(crate) fn build_at(r: &Renderer, ctx: &EvalCtx, sub: Option<&EvalCtx>, run: 
             }
         }
         if r.opts.shadows() {
-            super::raster::shadow_maps(&mut b.s, r.opts.draft);
+            match shadows {
+                Some(memo) => super::raster::shadow_maps_reusing(&mut b.s, r.opts.draft, memo),
+                None => super::raster::shadow_maps(&mut b.s, r.opts.draft),
+            }
         } else {
             // Settings ▸ 3D ▸ Realtime Shadows in Draft off: draft renders skip shadows.
             for l in &mut b.s.lights {
