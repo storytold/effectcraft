@@ -132,7 +132,11 @@ impl Session {
         let run = {
             let (ctl, result) = (ctl.clone(), result.clone());
             move || {
-                let r = work(&ctl);
+                // On this thread no command guard runs: a panic in the work becomes the task's
+                // error, so the task still finishes (as failed) instead of listing as running
+                // until the project closes.
+                let what = format!("background task `{kind}`");
+                let r = crate::guard::guarded(&what, || Ok(work(&ctl))).unwrap_or_else(|e| Err(e.to_string()));
                 *lock(&result) = Some(r);
                 lock(&ctl.state).finished = true;
             }

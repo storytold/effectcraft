@@ -73,6 +73,26 @@ fn tmp(name: &str) -> std::path::PathBuf {
 // ---------------------------------------------------------------- Progress
 
 #[test]
+fn a_background_task_that_panics_ends_as_failed() {
+    let mut s = Session::default();
+    let r = s.spawn_task("test", "Panics", false, |_| panic!("boom")).unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    let waited = s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let rec = waited["finished"].as_array().unwrap().iter().find(|j| j["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(rec["status"], json!("failed"));
+    let msg = rec["message"].as_str().unwrap();
+    assert!(msg.contains("test") && msg.contains("boom"), "{msg}");
+    let listed = s.execute("jobs.list", json!({})).unwrap();
+    assert!(listed["running"].as_array().unwrap().is_empty());
+    // A task whose work returns an error is recorded as before.
+    s.spawn_task("test", "Fails", false, |_| Err("no luck".into())).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    let last = s.job_log.last().unwrap();
+    assert_eq!((last.status.as_str(), last.message.as_str()), ("failed", "no luck"));
+}
+
+#[test]
 fn progress_lists_and_cancels_jobs() {
     let mut s = Session::default();
     let r = s
