@@ -4,10 +4,13 @@
 //! intersection line of two planes may sort differently (f32 vs f64 depths), so intersecting
 //! scenes allow 0.5 % of pixels over.
 
+use std::sync::Arc;
+
 use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build;
 use effectcraft_project::{BitDepth, Comp, ItemKind, Layer, LayerSource, LightKind, MatteKind, TrackMatte};
+use effectcraft_render::three_d::PlaneDof;
 use effectcraft_render::{Backend, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
@@ -177,7 +180,7 @@ fn mattes_preserve_transparency_precomps_and_adjustment_splits() {
         let mid = s.push(m);
         let layers = &mut s.p.comp_mut(s.cid).unwrap().layers;
         layers[1].track_matte = Some(TrackMatte { layer: mid, kind: MatteKind::Luma });
-        if let Some(far) = layers.iter_mut().find(|l| l.switches.three_d && l.name == "Pattern") {
+        if let Some(far) = layers.find_mut(|l| l.switches.three_d && l.name == "Pattern") {
             far.preserve_transparency = true;
         }
         // Move the matte below the bottom so the 3D run stays one run.
@@ -203,7 +206,7 @@ fn mattes_preserve_transparency_precomps_and_adjustment_splits() {
         a.switches.three_d = true;
         set(&mut a, "transform/rotationX", Value::Scalar(40.0));
         let b = s.solid([0.2, 0.8, 0.4], 30, 20);
-        s.p.comp_mut(inner_id).unwrap().layers = vec![b, a];
+        s.p.comp_mut(inner_id).unwrap().layers = vec![b, a].into();
         let mut pre = build::layer(&mut s.p, &s.comp, "Inner", LayerSource::Comp { item: inner_id }, (80, 60), None);
         pre.switches.collapse = true;
         pre.switches.three_d = true;
@@ -281,6 +284,31 @@ fn bokeh_depth_of_field_runs_on_the_gpu() {
     }
 }
 
+/// Bokeh pads a plane in `u32` sizes and refuses a padded plane the device can't hold. Each
+/// radius map here is sized as wrapping arithmetic would pad its plane: its length matches a
+/// padded size that wraps, or one that outgrows the device, so only the refusal stops them. A
+/// padding of 2³¹ doubles to 2³², which would wrap the padded size around to the plane's own: only
+/// the saturating size stops it. A plane padded to the device's largest texture width is refused
+/// too, as its row sums need a column more, and so is one padded a row taller than that texture. A
+/// padding the device holds is blurred.
+#[test]
+fn bokeh_refuses_a_padding_the_device_cannot_hold() {
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(g.context());
+    let mut blurred = |(w, h): (u32, u32), pad: u32| {
+        let grow = |n: u32| n.wrapping_add(pad.wrapping_mul(2)) as usize;
+        let radius = Arc::new(vec![1.0; grow(w) * grow(h)]);
+        let d = PlaneDof { pad, iris: Default::default(), highlight: Default::default(), radius, levels: vec![1.0] };
+        let src = e.image(w, h);
+        crate::bokeh::apply(&mut e, &src, &d).is_some()
+    };
+    let max = g.context().max_dim;
+    assert!(blurred((4, 4), 1), "a padding the device holds is blurred");
+    assert!(!blurred((4, 4), 1 << 31), "a padding of 2³¹ is refused");
+    assert!(!blurred((max - 2, 1), 1), "a padded width of {max} is refused: its row sums need {} columns", max + 1);
+    assert!(!blurred((1, max - 1), 1), "a padded height of {} is refused", max + 1);
+}
+
 /// A 2D layer whose track matte is a 3D layer: the matte is drawn through the camera on the
 /// GPU walk as on the CPU.
 #[test]
@@ -299,7 +327,7 @@ fn two_d_layer_with_a_three_d_track_matte() {
             let layers = &mut s.p.comp_mut(s.cid).unwrap().layers;
             let fi = layers.iter().position(|l| l.id == fid).unwrap();
             layers[fi].track_matte = Some(TrackMatte { layer: mid, kind });
-            if let Some(ml) = layers.iter_mut().find(|l| l.id == mid) {
+            if let Some(ml) = layers.find_mut(|l| l.id == mid) {
                 ml.switches.video = false;
             }
             check(&format!("3d matte {kind:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.005);

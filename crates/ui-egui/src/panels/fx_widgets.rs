@@ -8,6 +8,7 @@
 use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 
+use crate::num_math::Step;
 use crate::theme::Tokens;
 use crate::widgets;
 
@@ -41,33 +42,45 @@ pub fn parse_angle(s: &str) -> Option<f64> {
     s.parse().ok()
 }
 
-/// The angle after the degrees field of `v` (which shows `shown`, the remainder's size) went to
+/// The angle after the degrees field of `v` (which shows `shown`, the signed remainder) went to
 /// `new`. A drag moves the angle by the pointer's distance, so it runs through zero into negative
-/// angles; a typed number is a size, so the remainder keeps its sign.
+/// angles; a typed number is the new remainder, its sign included (#3367).
 fn degrees_edit(v: f64, shown: f64, new: f64, dragging: bool) -> f64 {
     if dragging {
         return v + (new - shown);
     }
-    let (rev, deg) = split_angle(v);
-    rev as f64 * 360.0 + if deg < 0.0 || (deg == 0.0 && v < 0.0) { -new } else { new }
+    let (rev, _) = split_angle(v);
+    rev as f64 * 360.0 + new
 }
 
 /// An angle value, `0x+45.0°`, at `at` (top left): the revolutions and the degrees
 /// are hot numbers of their own (drag to scrub, click to type) and changing one keeps the other.
 /// Returns the revolutions' rect, the degrees' rect and the new angle when either changed.
 pub fn angle_field(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: f64, decimals: usize, t: &Tokens) -> (Rect, Rect, Option<f64>) {
+    let (rr, dr, out, _) = angle_field_step(ui, at, id, v, decimals, t);
+    (rr, dr, out)
+}
+
+/// [`angle_field`], also returning a typed `+n` into the degrees (#3195): other selected layers
+/// can turn their own angle by it. A typed step applies to the signed remainder, so `+10` on
+/// `0x-30°` is `0x-20°`.
+pub fn angle_field_step(ui: &mut egui::Ui, at: Pos2, id: egui::Id, v: f64, decimals: usize, t: &Tokens) -> (Rect, Rect, Option<f64>, Option<Step>) {
     let (rev, deg) = split_angle(v);
     let (rr, new_rev, _) = widgets::hot_int_at(ui, at, id.with("rev"), rev, 0.1, "x", t);
-    let sign = ui.painter().text(pos2(rr.max.x - 2.0, rr.center().y), Align2::LEFT_CENTER, if deg < 0.0 { "-" } else { "+" }, Tokens::ui(12.0), t.hot_text);
-    let (dr, new_deg, _) =
-        widgets::hot_number_at(ui, pos2(sign.max.x - 2.0, at.y), id, deg.abs(), &widgets::HotSpec { speed: 0.5, range: (-1e9, 1e9), decimals, suffix: "°" }, t);
+    // A negative remainder's minus sign is part of the degrees' text, so typing replaces it (#3367).
+    let sign = ui.painter().text(pos2(rr.max.x - 2.0, rr.center().y), Align2::LEFT_CENTER, if deg < 0.0 { "" } else { "+" }, Tokens::ui(12.0), t.hot_text);
+    let (dr, new_deg, _, step) =
+        widgets::hot_number_step_at(ui, pos2(sign.max.x - 2.0, at.y), id, deg, &widgets::HotSpec { speed: 0.5, range: (-1e9, 1e9), decimals, suffix: "°" }, t);
     let dragging = new_deg.is_some() && ui.ctx().is_being_dragged(id);
-    let out = match (new_rev, new_deg) {
-        (Some(r), _) => Some(r as f64 * 360.0 + deg),
-        (None, Some(d)) => Some(degrees_edit(v, deg.abs(), d, dragging)),
-        (None, None) => None,
+    let out = match (new_rev, new_deg, step) {
+        (Some(r), _, _) => Some(r as f64 * 360.0 + deg),
+        // A typed step goes from the signed remainder the field shows.
+        (None, Some(_), Some(s)) => s.apply(deg).map(|d| rev as f64 * 360.0 + d),
+        (None, Some(d), None) => Some(degrees_edit(v, deg, d, dragging)),
+        (None, None, _) => None,
     };
-    (rr, dr, out)
+    let step = step.filter(|s| matches!(s, Step::Add(_)) && new_rev.is_none() && out.is_some());
+    (rr, dr, out, step)
 }
 
 /// Dial angle (degrees, 0 = up, clockwise) of `p` around `c` in screen space.
@@ -172,12 +185,7 @@ pub fn eyedropper_button(ui: &mut egui::Ui, rect: Rect, active: bool, id: egui::
     } else {
         t.text_dim
     };
-    // A pipette: a diagonal glass tube with a bulb at the top right and a tip at the bottom left.
-    let r = rect.shrink(rect.width() * 0.2);
-    let at = |x: f32, y: f32| pos2(r.min.x + x * r.width(), r.min.y + y * r.height());
-    p.line_segment([at(0.08, 0.92), at(0.62, 0.38)], Stroke::new(2.2, col));
-    p.circle_filled(at(0.76, 0.24), r.width() * 0.2, col);
-    p.line_segment([at(0.5, 0.3), at(0.7, 0.5)], Stroke::new(1.4, col));
+    crate::color_picker::draw_pipette(p, rect, col);
     resp
 }
 
@@ -201,14 +209,21 @@ pub fn layer_to_comp(l2c: &Mat3, p: [f64; 2]) -> [f64; 2] {
 /// `region` ([x, y, w, h] in comp pixels: the whole comp, or the region of interest or Extended
 /// Viewer area it was rendered for), maybe at a reduced resolution. `None` outside it.
 pub fn frame_pixel(img: &egui::ColorImage, region: [f64; 4], pt: [f64; 2]) -> Option<Color32> {
+    img.pixels.get(frame_pixel_index(img.size, region, pt)?).copied()
+}
+
+pub(crate) fn frame_pixel_index(size: [usize; 2], region: [f64; 4], pt: [f64; 2]) -> Option<usize> {
+    if size.contains(&0) {
+        return None;
+    }
     let [x, y, w, h] = region;
     let (fx, fy) = ((pt[0] - x) / w, (pt[1] - y) / h);
     if !(0.0..1.0).contains(&fx) || !(0.0..1.0).contains(&fy) {
         return None;
     }
-    let sx = ((fx * img.size[0] as f64).floor() as usize).min(img.size[0].saturating_sub(1));
-    let sy = ((fy * img.size[1] as f64).floor() as usize).min(img.size[1].saturating_sub(1));
-    img.pixels.get(sy.checked_mul(img.size[0])?.checked_add(sx)?).copied()
+    let sx = ((fx * size[0] as f64).floor() as usize).min(size[0].saturating_sub(1));
+    let sy = ((fy * size[1] as f64).floor() as usize).min(size[1].saturating_sub(1));
+    sy.checked_mul(size[0])?.checked_add(sx)
 }
 
 /// Straight RGBA (0..1) of the displayed frame at comp point `pt` ([`frame_pixel`]).
@@ -622,18 +637,19 @@ mod tests {
 
     #[test]
     fn dragging_degrees_crosses_zero_into_negative_angles() {
-        // The field shows the size (0.3), so a 1-degree drag left lands on -0.7, and keeps going.
+        // A 1-degree drag left from 0.3 lands on -0.7, and keeps going.
         let mut v = 0.3;
         for _ in 0..3 {
             let (_, deg) = split_angle(v);
-            v = degrees_edit(v, deg.abs(), deg.abs() - 1.0, true);
+            v = degrees_edit(v, deg, deg - 1.0, true);
         }
         assert!((v + 2.7).abs() < 1e-9, "{v}");
         // And back up through zero.
         let (_, deg) = split_angle(v);
-        assert!((degrees_edit(v, deg.abs(), deg.abs() + 3.0, true) - 0.3).abs() < 1e-9);
-        // Typing keeps the sign shown.
-        assert_eq!(degrees_edit(-30.0, 30.0, 45.0, false), -45.0);
+        assert!((degrees_edit(v, deg, deg + 3.0, true) - 0.3).abs() < 1e-9);
+        // A typed number is the remainder with its sign; the revolutions stay (#3367).
+        assert_eq!(degrees_edit(-30.0, -30.0, 45.0, false), 45.0);
+        assert_eq!(degrees_edit(-30.0, -30.0, -45.0, false), -45.0);
         assert_eq!(degrees_edit(405.0, 45.0, 10.0, false), 370.0);
     }
 

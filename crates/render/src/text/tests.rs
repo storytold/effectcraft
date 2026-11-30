@@ -222,7 +222,7 @@ fn tracking_line_anchor_and_character_offset() {
     let w0 = bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]));
     set(&mut p.comp_mut(cid).unwrap().layers[0], "text/animators/#1/properties/tracking", Value::Scalar(20.0));
     let w1 = bounds_of(&glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]));
-    // 4 chars with 20 px tracking: the last glyph moves ~ 3.5 × 20 px further (before & after).
+    // Tracking Amount 20 (pixels, as After Effects): the last glyph moves ~ 3.5 × 20 px further (before & after).
     assert!((w1.width() - w0.width() - 3.0 * 20.0).abs() < 1.5, "{} {}", w0.width(), w1.width());
     assert!((w1.x0 - w0.x0 - 10.0).abs() < 1.0, "first char shifts by half its tracking: {} {}", w0.x0, w1.x0);
     // Line Anchor 100%: tracking grows to the left.
@@ -262,7 +262,7 @@ fn tracking_grows_from_each_paragraphs_alignment() {
         p.comp_mut(cid).unwrap().layers.push(l);
         glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0])
     };
-    // 4 chars with 20 px of tracking each, half before and half after.
+    // Tracking Amount 20 (pixels): 20 px of tracking each, half before and half after.
     for (justify, x0, centre, x1) in [(Justify::Left, 10.0, 40.0, 70.0), (Justify::Center, -30.0, 0.0, 30.0), (Justify::Right, -70.0, -40.0, -10.0)] {
         let d = TextDoc { justify, ..doc("ABCD", 40.0) };
         let (w0, w1) = (bounds_of(&tracked(d.clone(), 0.0)), bounds_of(&tracked(d, 20.0)));
@@ -504,6 +504,37 @@ fn per_character_3d_projects_characters() {
     assert!(b[2] - b[0] < flat[2] - flat[0] && b[2] > b[0] + 10, "{b:?} {flat:?}");
 }
 
+/// After Effects 2026 (case 931: "H", 400 px, per-character 3D, X / Y / Z Rotation 40 / 30 /
+/// 20): a character turns like a 3D layer, Rx · Ry · Rz (Z first), so its matrix is the same
+/// product as a layer's X / Y / Z Rotation. The render then matches AE (3 of 5184 grid points
+/// off at edges; with Rz · Ry · Rx 23).
+#[test]
+fn per_character_rotation_turns_z_first_as_a_3d_layer() {
+    let (mut p, cid, comp) = setup(400, 300);
+    let mut l = text_layer(&mut p, &comp, doc("H", 80.0));
+    l.switches.three_d = true;
+    animator(&mut p, &mut l, &["rotation"], &["range"]);
+    let mut next = p.next_id;
+    let mut extra = build::text_anim_props(&mut Ids(&mut next), "rotation", true);
+    p.next_id = next;
+    let props: &mut PropGroup = l.props.group_mut("text/animators/#1/properties").unwrap();
+    props.children.retain(|c| c.match_id() != "rotation");
+    props.children.extend(extra.drain(..).map(Into::into));
+    for (id, v) in [("rotationX", 40.0), ("rotationY", 30.0), ("rotation", 20.0)] {
+        props.get_mut(id).unwrap().value = Value::Scalar(v);
+    }
+    l.props.sub_mut("text").unwrap().get_mut("perChar3d").unwrap().value = Value::Bool(true);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let geom = text_geom(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]).unwrap();
+    let g = &geom.glyphs[0];
+    let want = Mat4::rotate_x(40.0) * Mat4::rotate_y(30.0) * Mat4::rotate_z(20.0);
+    for r in 0..3 {
+        for c in 0..3 {
+            assert!((g.m.0[r][c] - want.0[r][c]).abs() < 1e-9, "row {r} col {c}: {:?} vs {:?}", g.m.0, want.0);
+        }
+    }
+}
+
 #[test]
 fn keyframed_selector_animates() {
     let (mut p, cid, comp) = setup(400, 200);
@@ -515,6 +546,22 @@ fn keyframed_selector_animates() {
     assert_eq!(selection(&p, cid, 0.0, 1), vec![1.0; 4]);
     assert_eq!(selection(&p, cid, 0.5, 1), vec![0.0, 0.0, 1.0, 1.0]);
     assert_eq!(selection(&p, cid, 1.0, 1), vec![0.0; 4]);
+}
+
+#[test]
+fn a_later_animator_opacity_shows_characters_an_earlier_one_hid() {
+    let (mut p, cid, comp) = setup(400, 200);
+    let mut l = text_layer(&mut p, &comp, doc("ABCD", 40.0));
+    animator(&mut p, &mut l, &["opacity"], &["range"]);
+    set(&mut l, "text/animators/#1/properties/opacity", Value::Scalar(0.0));
+    animator(&mut p, &mut l, &["opacity"], &["range"]);
+    set(&mut l, "text/animators/#2/properties/opacity", Value::Scalar(60.0));
+    set(&mut l, "text/animators/#2/selectors/#1/end", Value::Scalar(50.0));
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let glyphs = glyph_paths(&ctx(&p, cid, 0.0), &p.comp(cid).unwrap().layers[0]);
+    let opacity: Vec<f64> = glyphs.iter().map(|g| (g.1.opacity * 1000.0).round() / 1000.0).collect();
+    // The second animator selects "AB" only: they come back at 60 %, "CD" stay hidden.
+    assert_eq!(opacity, [60.0, 60.0, 0.0, 0.0]);
 }
 
 #[test]
@@ -567,6 +614,7 @@ fn touching_glyphs_join_without_a_seam() {
             fill,
             stroke: [0.0; 4],
             stroke_width: 0.0,
+            join: effectcraft_path::Join::Miter,
             bold: 0.0,
             apply_fill: true,
             char_index: 0,
@@ -637,6 +685,7 @@ fn faux_bold_under_a_non_uniform_scale() {
         fill: [1.0; 4],
         stroke: [0.0; 4],
         stroke_width: 0.0,
+        join: effectcraft_path::Join::Miter,
         bold: 2.0,
         apply_fill: true,
         char_index: 0,
@@ -665,4 +714,100 @@ fn range_bar_drag_values() {
     assert_eq!(range_value_of(3.4 / 7.0, 0.0, true, 7), 3.0);
     assert_eq!(range_value_of(3.6 / 7.0, 0.0, true, 7), 4.0);
     assert_eq!(range_value_of(3.6 / 7.0, 2.0 / 7.0, true, 7), 2.0, "less a 2-character Offset");
+}
+
+/// Text names the font files it is drawn with (#3184), with their identity as they were read, so
+/// a cache entry of it is checked against them; what the files can't vouch for (a family that
+/// isn't installed) leaves the list incomplete.
+#[test]
+fn text_notes_the_font_files_it_draws_with() {
+    use crate::reads::{FileStamp, ReadLog};
+    use effectcraft_text::fonts::{self, FaceData, FaceInfo, FontSource};
+    struct OneFile(std::path::PathBuf);
+    impl FontSource for OneFile {
+        fn faces(&self) -> Vec<FaceInfo> {
+            vec![FaceInfo {
+                family: "Reads Test Sans".into(),
+                style: "Regular".into(),
+                weight: 400,
+                italic: false,
+                index: 0,
+                data: FaceData::File(self.0.clone()),
+                origin: "system",
+                native_family: None,
+                full_name: "Reads Test Sans Regular".into(),
+                postscript: None,
+                variable: false,
+                instances: vec![],
+            }]
+        }
+    }
+    // (a fresh directory, removed when the test ends, panicking or not)
+    let dir = tempfile::tempdir().unwrap();
+    let font = dir.path().join("reads-test-sans.ttf");
+    std::fs::write(&font, fonts::INTER_REGULAR).unwrap();
+    fonts::add_source(&OneFile(font.clone()));
+    let stamp = FileStamp::native(&font.to_string_lossy()).unwrap();
+    // (`value`: a Character Value animator puts that character in for every one)
+    let files_with = |family: &str, value: Option<char>| {
+        let (mut p, cid, comp) = setup(200, 80);
+        let mut l =
+            text_layer(&mut p, &comp, TextDoc { text: "Hi there\rtwo".into(), font: family.into(), style: "Regular".into(), size: 30.0, ..Default::default() });
+        if let Some(c) = value {
+            animator(&mut p, &mut l, &["characterValue"], &["range"]);
+            set(&mut l, "text/animators/#1/properties/characterValue", Value::Scalar(c as u32 as f64));
+        }
+        p.comp_mut(cid).unwrap().layers.push(l);
+        let log = ReadLog::new();
+        let c = EvalCtx { reads: Some(&log), ..ctx(&p, cid, 0.0) };
+        assert!(text_geom(&c, &p.comp(cid).unwrap().layers[0]).is_some());
+        log.into_files()
+    };
+    let files_of = |family: &str| files_with(family, None);
+    let files = files_of("Reads Test Sans");
+    assert!(files.is_complete(), "{files:?}");
+    assert_eq!(files.files().len(), 1, "{files:?}");
+    assert_eq!(files.get(&font.to_string_lossy()), Some(stamp));
+    // The bundled family reads no file.
+    let files = files_of(effectcraft_text::fonts::DEFAULT_FAMILY);
+    assert!(files.is_complete() && files.is_empty(), "{files:?}");
+    // A family that isn't installed falls back: installing it would change the text.
+    assert!(!files_of("No Such Family 3184").is_complete());
+    // A substituted character the face has is drawn with it: the same one file.
+    let files = files_with("Reads Test Sans", Some('B'));
+    assert!(files.is_complete(), "{files:?}");
+    assert_eq!(files.get(&font.to_string_lossy()), Some(stamp));
+    // One it lacks (Inter has no CJK) is drawn with a fallback face, or none: another installed
+    // font could take it, so the list can't vouch for the text.
+    assert!(!files_with("Reads Test Sans", Some('\u{4e2d}')).is_complete());
+    // An empty first paragraph in the face draws no glyph, but in a box its face sets the first
+    // baseline that places the lines after it: the file is read all the same.
+    let (mut p, cid, comp) = setup(200, 80);
+    let base = TextDoc {
+        text: "\rHi".into(),
+        font: fonts::DEFAULT_FAMILY.into(),
+        style: "Regular".into(),
+        size: 30.0,
+        box_size: Some([180.0, 60.0]),
+        ..Default::default()
+    };
+    let first = effectcraft_keyframe::CharStyle { font: "Reads Test Sans".into(), ..base.base_style() };
+    let runs = vec![effectcraft_keyframe::StyleRun { len: 1, style: first }, effectcraft_keyframe::StyleRun { len: 2, style: base.base_style() }];
+    let l = text_layer(&mut p, &comp, TextDoc { runs, ..base });
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let log = ReadLog::new();
+    let c = EvalCtx { reads: Some(&log), ..ctx(&p, cid, 0.0) };
+    assert!(text_geom(&c, &p.comp(cid).unwrap().layers[0]).is_some());
+    let files = log.into_files();
+    assert!(files.is_complete(), "{files:?}");
+    assert_eq!(files.get(&font.to_string_lossy()), Some(stamp), "{files:?}");
+}
+
+#[test]
+fn selector_evaluations_are_counted_across_the_layer_not_timed() {
+    let b = SelectorBudget(std::cell::Cell::new(3));
+    // Taken by any animator's selectors in turn; the fourth finds none, and stays none.
+    assert!([b.take(), b.take(), b.take()].iter().all(|t| *t));
+    assert!(!b.take() && !b.take());
+    assert_eq!(SelectorBudget::new().0.get(), MAX_SELECTOR_EVALS);
 }

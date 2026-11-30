@@ -8,8 +8,8 @@
 //! (`Renderer::layer_input`, source → masks → the effects above it). `roto.freeze` runs the same
 //! pass and stores the final mattes in the effect (one undo step). `sync`, run after every
 //! edit, keeps each instance's hidden Input Key equal to a signature of what its frames are made
-//! of (the layer's source and timing, its masks and the effects above it) and drops frozen
-//! mattes made from other frames.
+//! of (the layer's source and timing, its masks and the effects above it: `analysis::frames_key`),
+//! and drops frozen mattes made from other frames. Footage going offline keeps them.
 //!
 //! Object Matte instances run through the same jobs (`objectMatte.propagate` / `.freeze`): the
 //! frames are [`om::job_frames`] around the reference frame, each segmented through
@@ -17,12 +17,12 @@
 //! to an instance's frames or prompt queues it for background tracking like a Roto Brush.
 
 use crate::offload::JobKind;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::object_matte as om;
-use effectcraft_effects::roto::{self as fx, FROZEN, FrozenCache, INPUT_KEY};
+use effectcraft_effects::roto::{self as fx, FROZEN, FrozenCache, INPUT_KEY, TRACKED};
 use effectcraft_effects::{Params, flatten_params};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
@@ -31,8 +31,12 @@ use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpt
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::frames_key::{self, Era};
 use crate::tracking::lock;
-use crate::{Event, Session};
+use crate::{Event, Services, Session, doc_path::StoredPaths};
+
+mod freeze_inputs;
+use freeze_inputs::{EffectId, FreezeInputs, comps_with_unverified_image_reads};
 
 /// Roto Brush / Refine Edge tool options (serde: `roto.options`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,6 +55,9 @@ pub struct RotoOptions {
     pub boundary_color: [f64; 3],
     /// Start propagating in the background after each stroke.
     pub auto_propagate: bool,
+    /// The object new strokes belong to (0 is the first). With a tracker every object is followed on its own
+    /// and their mattes are united; the classic engine treats all foreground strokes as one object.
+    pub object: u32,
 }
 
 impl Default for RotoOptions {
@@ -63,9 +70,13 @@ impl Default for RotoOptions {
             overlay_opacity: 50.0,
             boundary_color: [1.0, 0.25, 0.75],
             auto_propagate: true,
+            object: 0,
         }
     }
 }
+
+/// The highest object id (SAM 2 follows up to 32 objects in one pass).
+pub const MAX_OBJECT_ID: u32 = 31;
 
 pub const VIEWS: [&str; 4] = ["alphaBoundary", "alpha", "alphaOverlay", "none"];
 
@@ -112,6 +123,10 @@ pub struct RotoProgress {
     pub error: Option<String>,
     /// The job works on an Object Matte (else a Roto Brush & Refine Edge).
     pub object_matte: bool,
+    /// What the model's tracker found, when one followed the object (SAM 2).
+    pub tracked: Option<fx::TrackSummary>,
+    /// Why the tracker was not used, when a tracking model was chosen but the classic engine ran.
+    pub tracker_note: Option<String>,
 }
 
 impl RotoProgress {
@@ -131,6 +146,8 @@ pub struct RotoShared {
     pub cancel: AtomicBool,
     pub state: Mutex<RotoProgress>,
     frozen: Mutex<Option<FrozenCache>>,
+    /// The tracker's frames, as the saved tracking (JSON) to store with the instance.
+    saved: Mutex<Option<String>>,
 }
 
 pub struct RotoJob {
@@ -194,31 +211,131 @@ fn set_str(g: &mut PropGroup, m: &str, v: String) {
     }
 }
 
-fn fnv(s: &str) -> u64 {
-    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in s.as_bytes() {
-        h ^= *b as u64;
-        h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-    h
-}
-
 /// What the effect's input frames are made of: the layer's source and timing, its masks and the
 /// effects above the Roto Brush.
 pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
-    let mut s = crate::warp::signature(p, comp, layer);
-    if let Some(m) = layer.masks() {
-        s.push_str(&format!("{m:?}"));
-    }
-    if let Some(fx) = layer.effects() {
-        for g in fx.groups() {
-            if g.uid == uid {
-                break;
+    frames_key::input_key(p, comp, layer, uid)
+}
+
+fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
+    frames_key::key_matches(p, comp, layer, saved, |signature, era| match era {
+        Era::Current => frames_key::input_key_of(signature, layer, uid),
+        Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid),
+    })
+}
+
+/// Whether the imported freeze still matches the final effect stack after input sync.
+pub(crate) fn imported_freeze_matches(p: &Project, comp: ItemId, layer: LayerId, uid: Uid) -> bool {
+    let Some(layer) = p.comp(comp).and_then(|c| c.layer(layer)) else { return false };
+    layer.props.find_group(uid).is_some_and(|g| has_frozen_matte(g) && saved_input_matches(p, comp, layer, uid, &str_of(g, INPUT_KEY)))
+}
+
+fn has_frozen_matte(g: &PropGroup) -> bool {
+    matches!(g.get(FROZEN).map(|p| &p.value), Some(Value::Str(frozen)) if !frozen.is_empty())
+}
+
+/// Object Matte freezes whose inputs are valid in the source project before IDs are shifted.
+pub(crate) fn imported_object_matte_freezes(p: &Project) -> HashSet<EffectId> {
+    let mut freezes = HashSet::new();
+    for (&cid, comp) in p.comps() {
+        for l in &comp.layers {
+            let Some(effects) = l.effects() else { continue };
+            for g in effects.groups().filter(|g| is_object_matte(g) && has_frozen_matte(g)) {
+                if saved_input_matches(p, cid, l, g.uid, &str_of(g, INPUT_KEY)) {
+                    freezes.insert((cid, l.id, g.uid));
+                }
             }
-            s.push_str(&format!("{g:?}"));
         }
     }
-    format!("{:016x}", fnv(&s))
+    freezes
+}
+
+/// Re-key the still-valid freezes after shifting IDs in the imported project.
+pub(crate) fn rekey_imported_object_mattes(
+    p: &mut Project,
+    offset: u64,
+    freezes: HashSet<EffectId>,
+    expr: Option<&dyn ExprHost>,
+    services: &dyn Services,
+    paths: &StoredPaths,
+) -> HashSet<EffectId> {
+    let shifted: HashSet<_> = freezes
+        .into_iter()
+        .map(|(cid, lid, uid)| (ItemId(cid.0.saturating_add(offset)), LayerId(lid.0.saturating_add(offset)), uid.saturating_add(offset)))
+        .collect();
+    // Settle upstream effects first: clearing a Roto Brush freeze changes the frames a lower
+    // Object Matte was frozen from. A remapped ID alone leaves those frames unchanged.
+    let mut stacks = Vec::new();
+    for (&cid, comp) in p.comps() {
+        for layer in &comp.layers {
+            let Some(effects) = layer.effects() else { continue };
+            let groups = effects.groups().filter(|g| is_roto(g) || is_object_matte(g)).map(|g| g.uid).collect::<Vec<_>>();
+            if !groups.is_empty() {
+                stacks.push((cid, layer.id, groups));
+            }
+        }
+    }
+
+    let mut preserved = HashMap::new();
+    let mut changed = HashSet::new();
+    let mut files = HashMap::new();
+    let unverified_image_reads = if shifted.is_empty() { HashSet::new() } else { comps_with_unverified_image_reads(p) };
+    for (cid, lid, groups) in stacks {
+        let mut input_changed = false;
+        for uid in groups {
+            let Some(c) = p.comp(cid) else { continue };
+            let Some(l) = c.layer(lid) else { continue };
+            let Some(g) = l.props.find_group(uid) else { continue };
+            let saved = str_of(g, INPUT_KEY);
+            let next = input_key(p, cid, l, uid);
+            let id = (cid, lid, uid);
+            let candidate = shifted.contains(&id);
+            let inputs = (candidate && !input_changed).then(|| FreezeInputs::collect(p, id, &unverified_image_reads));
+            let frozen = inputs.as_ref().and_then(|inputs| {
+                let media = inputs.media_fingerprint(services, paths, &mut files)?;
+                // Use the same reference time as Freeze, including animated parameters.
+                let t = comp_time_of(c, l, om::reference_frame(&params_static(g)));
+                let params = params_at(p, cid, l, g, t, expr);
+                om::rekey_frozen_input(&params, layer_size(p, c, l), c.frame_rate.as_f64(), &next, &media)
+            });
+            let inputs = inputs.map(|inputs| inputs.effects);
+            let matches = next == saved || saved_input_matches(p, cid, l, uid, &saved);
+            let clear = frozen.is_none() && ((is_object_matte(g) && has_frozen_matte(g)) || (!matches && !saved.is_empty()));
+            // The renderer skips disabled effects, including when another layer reads this one.
+            if clear && l.switches.effects && g.enabled && (has_frozen_matte(g) || !str_of(g, TRACKED).is_empty()) {
+                input_changed = true;
+                changed.insert(id);
+            }
+            if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                if let Some((frozen, inputs)) = frozen.zip(inputs) {
+                    set_str(g, INPUT_KEY, next);
+                    set_str(g, FROZEN, frozen);
+                    preserved.insert(id, inputs);
+                } else if clear || !matches {
+                    set_str(g, INPUT_KEY, next);
+                    if clear {
+                        set_str(g, FROZEN, String::new());
+                        set_str(g, TRACKED, String::new());
+                    }
+                }
+            }
+        }
+    }
+    // A discarded freeze can change another effect's input through a precomp or a layer
+    // parameter. Repeat until the invalidation has reached every dependent matte.
+    while !changed.is_empty() {
+        let stale: Vec<_> = preserved.iter().filter_map(|(&id, inputs)| (!inputs.is_disjoint(&changed)).then_some(id)).collect();
+        changed.clear();
+        for (cid, lid, uid) in stale {
+            preserved.remove(&(cid, lid, uid));
+            if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid)) {
+                set_str(g, FROZEN, String::new());
+                set_str(g, TRACKED, String::new());
+                changed.insert((cid, lid, uid));
+            }
+        }
+    }
+    preserved.into_keys().collect()
 }
 
 /// After an edit: refresh Input Keys (Roto Brush and Object Matte); frozen mattes made from
@@ -234,7 +351,9 @@ pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerI
             for g in fxg.groups().filter(|g| is_roto(g) || is_object_matte(g)) {
                 let key = input_key(after, *cid, l, g.uid);
                 let old = before.comp(*cid).and_then(|bc| bc.layer(l.id)).and_then(|ol| ol.props.find_group(g.uid));
-                if str_of(g, INPUT_KEY) != key {
+                let saved_key = str_of(g, INPUT_KEY);
+                // Keep a matching old key: the frozen cache itself also hashes that key.
+                if !saved_input_matches(after, *cid, l, g.uid, &saved_key) {
                     set.push((*cid, l.id, g.uid, key));
                     todo.push((*cid, l.id, g.uid));
                 } else if old.is_none_or(|o| guard_of(o) != guard_of(g)) {
@@ -249,6 +368,7 @@ pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerI
             set_str(g, INPUT_KEY, key);
             if had {
                 set_str(g, FROZEN, String::new());
+                set_str(g, TRACKED, String::new());
             }
         }
     }
@@ -279,7 +399,7 @@ pub(crate) fn params_at(p: &Project, cid: ItemId, layer: &Layer, g: &PropGroup, 
 }
 
 /// The layer's source size (layer pixels).
-pub(crate) fn layer_size(p: &Project, comp: &effectcraft_project::Comp, layer: &Layer) -> [f64; 2] {
+pub fn layer_size(p: &Project, comp: &effectcraft_project::Comp, layer: &Layer) -> [f64; 2] {
     effectcraft_render::effect_bounds(p, comp, layer).0
 }
 
@@ -302,10 +422,14 @@ pub(crate) fn comp_time_of(comp: &effectcraft_project::Comp, layer: &Layer, f: i
 struct Work {
     project: Arc<Project>,
     footage: Arc<dyn FootageSource>,
+    services: Arc<dyn Services>,
+    stored_paths: StoredPaths,
     expr: Option<Arc<dyn ExprHost>>,
     cache: Arc<LayerCache>,
+    disk_cache: Option<Arc<effectcraft_render::disk_cache::DiskCache>>,
     comp: ItemId,
     layer: LayerId,
+    effect: Uid,
     effect_index: usize,
     params: Params,
     size: [f64; 2],
@@ -412,7 +536,7 @@ impl<'a> FrameSource<'a> {
     }
 }
 
-async fn run_work(w: Work, shared: &RotoShared) {
+async fn run_work(mut w: Work, shared: &RotoShared) {
     let t0 = web_time::Instant::now();
     // A browser job worker's GPU (deferred readbacks): input frames render in passes.
     let accel = crate::offload::job_accel();
@@ -423,8 +547,6 @@ async fn run_work(w: Work, shared: &RotoShared) {
     };
     let Some(comp) = w.project.comp(w.comp) else { return fail("composition missing") };
     let Some(layer) = comp.layer(w.layer) else { return fail("layer missing") };
-    let mut src =
-        FrameSource::new(&w.project, w.footage.as_ref(), w.expr.as_deref(), &w.cache, w.comp, comp, layer, w.effect_index, w.size).with_accel(accel.as_deref());
     {
         let mut s = lock(&shared.state);
         s.task = Some(w.task);
@@ -432,10 +554,81 @@ async fn run_work(w: Work, shared: &RotoShared) {
         s.object_matte = w.object_matte;
     }
     let cancel = || shared.cancel.load(Ordering::Relaxed);
-    let chain = fx::Chain::new(&w.params, w.size, w.fps, 1.0);
+    let mut chain = fx::Chain::new(&w.params, w.size, w.fps, 1.0);
+    if w.task == RotoTask::Propagate && !w.object_matte {
+        chain.prepare_propagation();
+    }
     let model = fx::installed_model();
     let key = if w.object_matte { om::frozen_key(&w.params, w.size, w.fps, model.as_deref()) } else { fx::frozen_key(&w.params, w.size, w.fps) };
-    let mut frozen = FrozenCache { key, ..Default::default() };
+    let mut files = HashMap::new();
+    let media_fingerprint = if w.object_matte && w.task == RotoTask::Freeze {
+        let unverified = comps_with_unverified_image_reads(&w.project);
+        let inputs = FreezeInputs::collect(&w.project, (w.comp, w.layer, w.effect), &unverified);
+        inputs.media_fingerprint(w.services.as_ref(), &w.stored_paths, &mut files)
+    } else {
+        None
+    };
+    let verified_media = media_fingerprint.as_deref().filter(|fp| !fp.is_empty());
+    if let Some(media) = verified_media
+        && let Some(Value::Str(input)) = w.params.values.get_mut(INPUT_KEY)
+    {
+        // Segmentation for this freeze must not reuse entries keyed only by saved metadata.
+        // The stored matte key above still matches the instance's ordinary Input Key.
+        input.push(':');
+        input.push_str(media);
+    }
+    let fresh_frames = verified_media.map(|_| {
+        // Metadata-only decoders and layer caches can also still hold the old pixels.
+        for path in files.keys() {
+            w.footage.forget(path);
+        }
+        if let Some(disk) = &w.disk_cache {
+            disk.drop_files(files.keys().map(String::as_str));
+        }
+        LayerCache::default()
+    });
+    let cache = fresh_frames.as_ref().unwrap_or(&w.cache);
+    let mut src =
+        FrameSource::new(&w.project, w.footage.as_ref(), w.expr.as_deref(), cache, w.comp, comp, layer, w.effect_index, w.size).with_accel(accel.as_deref());
+    let mut frozen = FrozenCache { key, media_fingerprint, ..Default::default() };
+    // A tracking model (SAM 2) follows the object through the whole span in one pass; the loop
+    // below then finds every frame cached. Without one (or if it fails) nothing changes: the
+    // classic engine runs frame by frame.
+    if w.task == RotoTask::Propagate && !w.object_matte && chain.has_tracker() {
+        let mut get = |g: i64| src.get(g);
+        let mut report = |n: usize| {
+            let mut s = lock(&shared.state);
+            s.done = n as u64;
+            s.elapsed = t0.elapsed().as_secs_f64();
+            s.fps = if s.elapsed > 0.0 { s.done as f64 / s.elapsed } else { 0.0 };
+            crate::offload::report(s.done, s.total);
+        };
+        let result = chain.track_frames(Some(&w.frames), &mut get, &cancel, &mut report);
+        if cancel() {
+            let mut s = lock(&shared.state);
+            s.cancelled = true;
+            s.finished = true;
+            return;
+        }
+        // The frames it followed replace the saved tracking (see `poll_roto_job`): none if it failed.
+        *lock(&shared.saved) = Some(match &result {
+            Ok(_) => fx::tracks_of(&chain).map(|t| t.to_json()).unwrap_or_default(),
+            Err(_) => String::new(),
+        });
+        if result.is_err() {
+            chain.forget_tracking();
+        }
+        let mut s = lock(&shared.state);
+        match result {
+            Ok(summary) => s.tracked = summary,
+            Err(e) => s.tracker_note = Some(format!("tracker unavailable, classic engine used: {e}")),
+        }
+    } else if w.task == RotoTask::Propagate && !w.object_matte {
+        // With the classic engine, Propagate leaves no saved tracking behind.
+        *lock(&shared.saved) = Some(String::new());
+    }
+    // Freezing again keeps the frames frozen already (resolved once: it reads the whole frozen cache).
+    let kept = if w.task == RotoTask::Freeze && !w.object_matte { fx::applying_frozen(&w.params, w.size, w.fps) } else { None };
     for (k, f) in w.frames.iter().enumerate() {
         if cancel() {
             let mut s = lock(&shared.state);
@@ -471,7 +664,7 @@ async fn run_work(w: Work, shared: &RotoShared) {
                 }
             }
             (RotoTask::Propagate, false) => chain.ensure(*f, &mut get, &cancel).is_some(),
-            (RotoTask::Freeze, false) => match fx::frame_matte(&w.params, w.size, w.fps, *f, &mut get, &cancel) {
+            (RotoTask::Freeze, false) => match fx::frame_matte(&w.params, w.size, w.fps, *f, kept.as_deref(), &mut get, &cancel) {
                 Some((a, b)) => {
                     if let Some(img) = src.get(*f) {
                         frozen.size = [img.width as usize, img.height as usize];
@@ -592,9 +785,37 @@ impl Session {
         }
     }
 
+    /// Whether the tracking saved with Roto Brush `effect` covers every frame a Freeze would write.
+    fn freeze_is_saved(&self, comp: ItemId, layer: LayerId, effect: Uid) -> bool {
+        let Some(c) = self.project.comp(comp) else { return false };
+        let Some(l) = c.layer(layer) else { return false };
+        let Some(g) = l.effects().and_then(|f| f.groups().find(|g| g.uid == effect)).filter(|g| is_roto(g)) else { return false };
+        let pstat = params_static(g);
+        let d = fx::data(&pstat);
+        if d.is_empty() {
+            return false;
+        }
+        let t = comp_time_of(c, l, d.base.unwrap_or(0));
+        let params = params_at(&self.project, comp, l, g, t, self.expr.as_deref());
+        fx::saved_covers(&params, layer_size(&self.project, c, l), c.frame_rate.as_f64(), &job_frames(&d, Direction::Both))
+    }
+
+    /// Whether `effect` on `layer` segments with the model Settings chose: Object Matte always,
+    /// Roto Brush unless it is version 1.0 (the classic engine).
+    pub(crate) fn uses_roto_model(&self, comp: ItemId, layer: LayerId, effect: Uid) -> bool {
+        let g = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.effects()).and_then(|f| f.groups().find(|g| g.uid == effect));
+        g.is_some_and(|g| is_object_matte(g) || fx::uses_model(&params_static(g)))
+    }
+
     /// Start propagating (or freezing) Roto Brush `effect` on `layer`. `wait`: block until done
     /// (wasm32 always does). Returns the number of frames.
     pub fn start_roto(&mut self, comp: ItemId, layer: LayerId, effect: Uid, task: RotoTask, dir: Direction, wait: bool) -> Result<usize, String> {
+        // The model must be in use before the job starts: otherwise it would run on the classic
+        // engine without saying so.
+        // A Freeze whose frames all have saved tracking reads them without the model.
+        if self.uses_roto_model(comp, layer, effect) && !(task == RotoTask::Freeze && self.freeze_is_saved(comp, layer, effect)) {
+            self.ensure_roto_model(wait)?;
+        }
         if self.is_roto_running() {
             if !wait {
                 return Err("a Roto Brush job is already running".into());
@@ -646,10 +867,14 @@ impl Session {
         let work = Work {
             project: self.project.clone(),
             footage: self.footage.clone(),
+            services: self.services.clone(),
+            stored_paths: self.stored_paths.clone(),
             expr: self.expr.clone(),
             cache: self.layer_cache.clone(),
+            disk_cache: self.disk_cache.clone(),
             comp,
             layer,
+            effect,
             effect_index: index,
             params,
             size,
@@ -697,6 +922,17 @@ impl Session {
         Ok(n)
     }
 
+    /// Save the tracker's frames in the instance, unless its strokes changed while it tracked. No undo
+    /// step: the frames are a cache of the strokes and the span (a stale copy is ignored).
+    fn save_tracks(&mut self, cid: ItemId, lid: LayerId, uid: Uid, strokes: &str, json: String) {
+        let p = Arc::make_mut(&mut self.project);
+        if let Some(g) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_group_mut(uid))
+            && guard_of(g) == strokes
+        {
+            set_str(g, TRACKED, json);
+        }
+    }
+
     /// Finish a done job: Freeze writes the frozen mattes (one undo step).
     fn poll_roto_job(&mut self) -> bool {
         let Some(job) = &self.roto_job else { return false };
@@ -723,6 +959,10 @@ impl Session {
             RotoTask::Propagate => {
                 let verb = if job.object_matte { "tracked" } else { "propagated" };
                 self.events.push(Event::Toast { message: format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed), error: false });
+                // The frames the tracker followed are saved with the instance.
+                if let Some(json) = lock(&job.shared.saved).take() {
+                    self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, json);
+                }
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }
@@ -756,16 +996,39 @@ impl Session {
     /// instances in the background.
     pub fn poll_roto(&mut self, auto: bool) -> bool {
         self.poll_models();
+        self.poll_library();
         let changed = self.poll_roto_job();
-        if auto && self.roto_job.is_none() && self.offloaded_roto().is_none() && self.state.roto.auto_propagate {
+        // Edited instances stay pending while the model they will segment with is still loading.
+        let loading = self.roto_model_loading();
+        if auto && self.roto_job.is_none() && self.offloaded_roto().is_none() && self.state.roto.auto_propagate && !loading {
             while let Some((c, l, e)) = self.roto_pending.first().copied() {
                 self.roto_pending.remove(0);
-                if self.start_roto(c, l, e, RotoTask::Propagate, Direction::Both, false).is_ok() {
-                    return true;
+                match self.start_roto(c, l, e, RotoTask::Propagate, Direction::Both, false) {
+                    Ok(_) => return true,
+                    Err(message) => self.events.push(Event::Toast { message, error: true }),
                 }
             }
         }
         changed
+    }
+
+    /// How far to trust the frames a tracker followed (SAM 2), by layer frame: its confidence and
+    /// whether the object was absent. Frames the classic engine made have no entry.
+    pub fn roto_trust(&self, comp: ItemId, layer: LayerId, effect: Uid) -> BTreeMap<i64, fx::FrameTrust> {
+        let mut out = BTreeMap::new();
+        let Some(c) = self.project.comp(comp) else { return out };
+        let Some(l) = c.layer(layer) else { return out };
+        let Some(g) = l.props.find_group(effect) else { return out };
+        if is_object_matte(g) {
+            return out;
+        }
+        let ch = fx::Chain::new(&params_static(g), layer_size(&self.project, c, l), c.frame_rate.as_f64(), 1.0);
+        for f in ch.keys.keys() {
+            if let Some(t) = ch.trust_at(*f) {
+                out.insert(*f, t);
+            }
+        }
+        out
     }
 
     /// The computed frames of an instance (full resolution), by layer frame.
