@@ -597,8 +597,12 @@ fn fp2_bump(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let px = textureLoad(src, p, 0);
     let glass = P.u[0].x != 0u;
-    if (!glass && px.w <= 0.0) {
-        textureStore(out, p, px);
+    let disp = P.f[0].y;
+    // Only CC Glass displacement can move content into a transparent pixel; without it the
+    // shading below cannot change one, so skip the height and light work.
+    let displace = glass && disp != 0.0 && P.f[0].z != 0.0;
+    if (!displace && px.w <= 0.0) {
+        textureStore(out, p, select(px, vec4<f32>(0.0), glass));
         return;
     }
     let k = P.f[0].x;
@@ -617,8 +621,7 @@ fn fp2_bump(@builtin(global_invocation_id) gid: vec3<u32>) {
     // CC Glass displacement moves the whole pixel, alpha included (stylize3::glass).
     var s = px;
     if (glass) {
-        let disp = P.f[0].y;
-        if (disp != 0.0 && P.f[0].z != 0.0) {
+        if (displace) {
             s = sample_bilinear_clamped(src, fx + n.x * disp, fy + n.y * disp);
         }
         if (s.w <= 0.0) {
