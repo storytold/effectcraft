@@ -128,11 +128,14 @@ impl ShapePath {
         if self.len() != o.len() {
             return if t < 1.0 { self.clone() } else { o.clone() };
         }
-        let l = |a: &[[f64; 2]], b: &[[f64; 2]]| a.iter().zip(b).map(|(p, q)| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]).collect();
+        let interpolate = |p: [f64; 2], q: [f64; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+        let handles = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+            (0..self.len()).map(|i| interpolate(a.get(i).copied().unwrap_or_default(), b.get(i).copied().unwrap_or_default())).collect()
+        };
         ShapePath {
-            vertices: l(&self.vertices, &o.vertices),
-            in_tangents: l(&self.in_tangents, &o.in_tangents),
-            out_tangents: l(&self.out_tangents, &o.out_tangents),
+            vertices: self.vertices.iter().zip(&o.vertices).map(|(&p, &q)| interpolate(p, q)).collect(),
+            in_tangents: handles(&self.in_tangents, &o.in_tangents),
+            out_tangents: handles(&self.out_tangents, &o.out_tangents),
             closed: self.closed,
             // Feather points interpolate when both keys have the same points.
             feather: if self.feather.len() == o.feather.len() {
@@ -513,6 +516,29 @@ impl Value {
             Value::Layer(l) => json!(l),
             Value::Text(t) => json!(t.text),
             v => serde_json::to_value(v).unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Keyframe, ShapePath, Value, evaluate};
+    use effectcraft_time::Tick;
+
+    #[test]
+    fn animated_paths_treat_missing_handles_as_corners() {
+        let mut corner = ShapePath::polygon(&[[0.0, 0.0], [80.0, 0.0]], false);
+        corner.in_tangents.truncate(1);
+        corner.out_tangents.clear();
+        let mut curve = corner.clone();
+        curve.in_tangents = vec![[0.0; 2], [-16.0, 8.0]];
+        curve.out_tangents = vec![[0.0, 40.0], [0.0; 2]];
+
+        for (first, last) in [(&corner, &curve), (&curve, &corner)] {
+            let keys = [Keyframe::new(Tick(0), Value::Path(first.clone())), Keyframe::new(Tick(100), Value::Path(last.clone()))];
+            let Some(Value::Path(mid)) = evaluate(&keys, Tick(50), false) else { panic!("expected a sampled path") };
+            assert_eq!(mid.in_tangents, [[0.0; 2], [-8.0, 4.0]]);
+            assert_eq!(mid.out_tangents, [[0.0, 20.0], [0.0; 2]]);
         }
     }
 }
