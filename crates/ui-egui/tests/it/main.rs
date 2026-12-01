@@ -22,6 +22,7 @@ mod ui_character_eyedropper;
 mod ui_character_selected;
 mod ui_character_stroke_order;
 mod ui_checkbox_drag;
+mod ui_checkbox_label;
 mod ui_color_hex;
 mod ui_comp_presets;
 mod ui_contrast;

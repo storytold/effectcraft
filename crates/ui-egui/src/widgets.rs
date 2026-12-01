@@ -632,9 +632,25 @@ pub fn labelled_checkbox(ui: &mut Ui, value: &mut bool, text: impl Into<egui::Wi
 }
 
 /// Checkbox in the AE look (small square). `changed()` requests a toggle, including
-/// keyboard activation and entry during a drag begun on another checkbox.
+/// keyboard activation and entry during a drag begun on another checkbox. A checkbox with a
+/// label beside it uses [`checkbox_labelled`], so the label toggles it too.
 pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
-    let mut resp = ui.interact(rect, id, Sense::click());
+    checkbox_hit(ui, rect, rect, on, t, id)
+}
+
+/// A [`checkbox`] in `rect` whose label, painted at `label` (the rectangle `Painter::text`
+/// returned), toggles it as well, as clicking a checkbox's name does in After Effects. The hit
+/// area runs from the box to the end of the label text, not past it; the label is not
+/// highlighted on hover. A drag across several checkboxes also takes in the ones whose label
+/// it crosses. The response's rectangle is that hit area.
+pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let hit = if label.is_positive() { rect.union(label) } else { rect };
+    checkbox_hit(ui, rect, hit, on, t, id)
+}
+
+/// The box drawn in `rect`, sensing clicks and drags in `hit`.
+fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut resp = ui.interact(hit, id, Sense::click());
     let next = drag_toggle(ui, &resp, Some(on));
     if next.is_some() {
         resp.mark_changed();
