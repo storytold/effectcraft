@@ -340,6 +340,12 @@ fn templates_and_imported_projects_bring_their_swatches() {
     run(&mut t, "swatch.new", json!({"name": "Navy", "color": "#000000"}));
     let r = run(&mut t, "essential.importTemplate", json!({"path": tpl, "addToComp": false}));
     assert_eq!(r["swatches"]["renamed"][0], json!({"was": "Navy", "now": "Navy 2"}));
+    assert!(r["warnings"][0].as_str().unwrap().contains("Navy 2"), "{r}");
+    let toast = t.drain_events().into_iter().find_map(|e| match e {
+        crate::Event::Toast { message, .. } => Some(message),
+        _ => None,
+    });
+    assert!(toast.unwrap().contains("Navy 2"), "the toast names the new swatch");
     let tcomp = ItemId(r["comp"].as_u64().unwrap());
     // The template's link points at its own swatch, which recolours it.
     run(&mut t, "swatch.edit", json!({"swatch": "Navy 2", "color": "#20b0a0"}));
@@ -597,6 +603,19 @@ fn an_instance_control_cannot_be_linked_and_nothing_changes() {
     let err = s.execute_checked("swatch.link", json!({"comp": show.0, "layer": inst, "prop": uid.unwrap(), "swatch": "Sand"})).unwrap_err().to_string();
     assert!(err.contains("source comp"), "{err}");
     assert_eq!(control_value(&s, show, inst, ctl), before);
+    assert_eq!(s.project.to_json(), json_before);
+}
+
+#[test]
+fn adopt_leaves_essential_properties_controls_alone() {
+    let (mut s, show, inst, ctl, _) = card_and_instance();
+    // The instance's control holds a colour that matches a swatch.
+    run(&mut s, "swatch.new", json!({"name": "Sand", "color": "#c0a040"}));
+    run(&mut s, "essential.set", json!({"layer": inst, "control": ctl, "value": "#c0a040"}));
+    let json_before = s.project.to_json();
+    let r = run(&mut s, "swatch.adopt", json!({"comp": show.0}));
+    assert_eq!(r["properties"], json!(0), "{r}");
+    assert_eq!(r["linked"], json!(0), "{r}");
     assert_eq!(s.project.to_json(), json_before);
 }
 

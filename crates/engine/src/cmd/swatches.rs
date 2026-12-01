@@ -491,8 +491,7 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let (cid, lid, uid) = prop_ref(s, p, c)?;
     // An instance control is the instance's own value: rebuilding the group drops any link.
-    let in_group = s.project.comp(cid).and_then(|comp| comp.layer(lid)).and_then(effectcraft_project::essential::group).is_some_and(|g| g.find(uid).is_some());
-    if in_group {
+    if s.project.comp(cid).and_then(|comp| comp.layer(lid)).is_some_and(|l| is_instance_control(l, uid)) {
         return Err(bad(c, "an Essential Properties control can't be linked to a swatch (link the property in its source comp instead)"));
     }
     s.edit("Link to Swatch", None, |proj, _| {
@@ -557,6 +556,12 @@ fn usage(s: &mut Session, p: &Value) -> Result<Value> {
 /// made with fixed colours (or a palette comp read by expressions) takes up its swatches.
 /// Properties already linked, keyframed or driven by an expression are left alone, and so are
 /// the solids of adjustment layers; with `comp`, only that comp's properties (no solids).
+/// Whether `uid` is a control in the layer's Essential Properties group. Rebuilding that group
+/// never carries a link, so a swatch can't be linked to one.
+fn is_instance_control(layer: &effectcraft_project::Layer, uid: Uid) -> bool {
+    effectcraft_project::essential::group(layer).is_some_and(|g| g.find(uid).is_some())
+}
+
 /// `tolerance` is per channel (0..1, default half a level of 8 bits); `dryRun` only counts.
 fn adopt(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "swatch.adopt";
@@ -582,8 +587,10 @@ fn adopt(s: &mut Session, p: &Value) -> Result<Value> {
             continue;
         }
         for l in comp.layers.iter() {
+            let controls = effectcraft_project::essential::group(l);
             l.props.walk("", &mut |_, pr| {
                 if pr.swatch.is_none()
+                    && !controls.as_ref().is_some_and(|g| g.find(pr.uid).is_some())
                     && pr.keys.is_empty()
                     && !pr.has_expression()
                     && let KV::Color(col) = pr.value
