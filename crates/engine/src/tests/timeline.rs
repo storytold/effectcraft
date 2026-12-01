@@ -1403,6 +1403,70 @@ fn modified_shape_contents_legacy_polygon_after_clearing_its_type_expression() {
 }
 
 #[test]
+fn modified_shape_contents_merge_mode_tracks_its_creation_default_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in ["rect", "fill"] {
+        s.execute("layer.addShapeItem", json!({"layer": layer, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge", "paint": true})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let menu = prop(&s, layer, "contents/merge/mode");
+    let script = prop(&s, layer, "contents/merge#2/mode");
+    assert_eq!((menu.value, script.value), (KV::Enum(1), KV::Enum(0)));
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": menu.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 1})).unwrap();
+    let both = json!([{"layer": layer, "prop": menu.uid}, {"layer": layer, "prop": script.uid}]);
+    assert_eq!(modified_shape_props(&mut s), both);
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    assert_eq!(modified_shape_props(&mut s), both);
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 1})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": script.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+}
+
+#[test]
+fn modified_shape_contents_merge_keeps_legacy_paint_flag_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let mode = prop(&s, layer, "contents/merge/mode").uid;
+    s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let saved = s.project.clone();
+
+    // Pre-flag merges, including those already migrated to keep group paint, started in Merge.
+    // Later files could start in either mode, so their saved Add is the best available default.
+    for saved_flag in [None, Some(true), Some(false)] {
+        let mut project = (*saved).clone();
+        let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+        let merge = props.group_mut("contents/merge").unwrap();
+        merge.merge_created_as_add = None;
+        if let Some(on) = saved_flag {
+            merge.get_mut("keepGroupPaint").unwrap().value = KV::Bool(on);
+        } else {
+            merge.children.retain(|child| child.match_id() != "keepGroupPaint");
+        }
+        s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+        let flag = prop(&s, layer, "contents/merge/keepGroupPaint");
+        assert_eq!(flag.value, KV::Bool(saved_flag.unwrap_or(true)));
+
+        let row = json!([{"layer": layer, "prop": mode}]);
+        let (at_add, at_merge) = if saved_flag == Some(false) { (json!([]), row) } else { (row, json!([])) };
+        assert_eq!(modified_shape_props(&mut s), at_add, "saved paint flag {saved_flag:?}");
+        s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 0})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": flag.uid, "expression": "value"})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+    }
+}
+
+#[test]
 fn modified_shape_contents_reveal_user_added_dash_pairs() {
     let (mut s, _) = setup();
     let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();

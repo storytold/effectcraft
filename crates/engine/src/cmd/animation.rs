@@ -615,6 +615,9 @@ fn remove_all_animators(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether a static property differs from the value a fresh layer would have. Transform
 /// defaults depend on the source size and comp size.
 fn modified(pr: &Property, group: &str, default_anchor: [f64; 2], comp_center: [f64; 2]) -> bool {
+    if group == "contents" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT {
+        return false;
+    }
     if pr.is_animated() || pr.expr.is_some() {
         return true;
     }
@@ -664,6 +667,8 @@ fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup>
 fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
     for c in &g.children {
         match c {
+            // This compatibility flag preserves older artwork and has no Timeline control.
+            Node::Prop(pr) if g.match_id == "merge" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT => {}
             Node::Prop(pr) => {
                 if !pr.is_animated() && pr.expr.is_none() && default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) {
                     out.push(pr.uid);
@@ -686,10 +691,11 @@ fn changed_shape_contents(contents: &PropGroup, out: &mut Vec<Uid>) {
     while let Some(item) = items.pop() {
         let kind = item.match_id.as_str();
         let polygon_default = kind == "star" && !item.polystar_created_as_star.unwrap_or_else(|| item.get("innerRadius").is_some());
-        let default = defaults.entry((kind, polygon_default)).or_insert_with(|| {
+        let merge_as_add = item.merge_created_as_add.unwrap_or(false);
+        let default = defaults.entry((kind, polygon_default, merge_as_add)).or_insert_with(|| {
             let mut next = 0;
             let mut ids = Ids(&mut next);
-            let mut group = super::layer::default_shape_item(&mut ids, kind).or_else(|| {
+            let mut group = super::layer::default_shape_item(&mut ids, kind, merge_as_add).or_else(|| {
                 // Surface properties are added separately to Front, Bevel, Side and Back.
                 Some(build::shape_surface(&mut ids, kind)?.with(build::shape_surface_prop(&mut ids, "color")?))
             })?;

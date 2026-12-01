@@ -85,7 +85,7 @@ pub(super) fn mask_props(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// A new item from the shape Contents Add menu, also the reference for Reveal All Modified Properties.
-pub(in crate::cmd) fn default_shape_item(ids: &mut Ids, kind: &str) -> Option<PropGroup> {
+pub(in crate::cmd) fn default_shape_item(ids: &mut Ids, kind: &str, merge_as_add: bool) -> Option<PropGroup> {
     Some(match kind {
         "group" => build::shape_group(ids, "Group 1", vec![]),
         "rect" | "rectangle" => build::shape_rect(ids, [200.0, 200.0], [0.0, 0.0], 0.0),
@@ -99,6 +99,7 @@ pub(in crate::cmd) fn default_shape_item(ids: &mut Ids, kind: &str) -> Option<Pr
         "gstroke" | "gradientStroke" => build::shape_gradient_stroke(ids, false, [-100.0, 0.0], [100.0, 0.0], Default::default(), 2.0),
         "trim" | "trimPaths" => build::shape_trim(ids, 0.0, 100.0, 0.0),
         "repeater" => build::shape_repeater(ids, 3.0, [100.0, 0.0]),
+        "merge" => build::shape_merge(ids, merge_as_add),
         k => build::shape_simple_op(ids, k)?,
     })
 }
@@ -144,13 +145,9 @@ pub(super) fn add_shape_item(s: &mut Session, p: &Value) -> Result<Value> {
             proj.next_id = next;
             return Ok(uid);
         }
-        let mut g = default_shape_item(&mut ids, &kind).ok_or_else(|| bad("layer.addShapeItem", format!("unknown kind `{kind}`")))?;
+        let g = default_shape_item(&mut ids, &kind, paint).ok_or_else(|| bad("layer.addShapeItem", format!("unknown kind `{kind}`")))?;
         let uid = g.uid;
         if paint {
-            // Mode Add, as a new Merge Paths has in After Effects.
-            if let Some(mode) = g.get_mut("mode") {
-                mode.value = KV::Enum(1);
-            }
             let paints = merge_paints(proj, cid, lid, group_uid, time, &mut ids, &st.shape_tool)?;
             proj.next_id = next;
             let target = shape_item_target(proj, cid, lid, group_uid)?;
@@ -180,12 +177,7 @@ fn merge_paints(proj: &mut Project, cid: ItemId, lid: LayerId, group_uid: Option
     // below it counts those with no paint yet, and what's below the merge, a Repeater say, doesn't
     // reach what it takes in)
     target.children.truncate(at);
-    let mut merge = build::shape_simple_op(ids, "merge").ok_or_else(|| bad("layer.addShapeItem", "unknown kind `merge`"))?;
-    // Mode Add, as the inserted merge has, so the bounds match what it renders.
-    if let Some(mode) = merge.get_mut("mode") {
-        mode.value = KV::Enum(1);
-    }
-    target.children.push(merge.into());
+    target.children.push(build::shape_merge(ids, true).into());
     target.children.push(build::shape_fill(ids, [1.0; 4]).into());
     let comp = proj.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;

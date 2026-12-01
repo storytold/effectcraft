@@ -272,6 +272,9 @@ pub struct PropGroup {
     /// Original Type for modified-property comparisons. Older Polystars lack this field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polystar_created_as_star: Option<bool>,
+    /// Original Merge Paths Mode for modified-property comparisons. Scripts start in Merge, the Add menu in Add.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub merge_created_as_add: Option<bool>,
     #[serde(default)]
     pub children: Vec<Node>,
 }
@@ -280,7 +283,8 @@ impl fmt::Debug for PropGroup {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         // Roto Brush keys in 0.22–0.24 include the Debug text of mask and effect groups.
         // Keep their original field order and omit the Polystar metadata when absent.
-        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star, children } = self;
+        // Merge creation mode is UI metadata and must not affect Debug-based cache keys.
+        let Self { uid, match_id, name, kind, enabled, label, polystar_created_as_star, merge_created_as_add: _, children } = self;
         let mut group = f.debug_struct("PropGroup");
         group.field("uid", uid).field("match_id", match_id).field("name", name).field("kind", kind).field("enabled", enabled).field("label", label);
         if let Some(star) = polystar_created_as_star {
@@ -383,6 +387,7 @@ impl PropGroup {
             enabled: true,
             label: None,
             polystar_created_as_star: None,
+            merge_created_as_add: None,
             children: vec![],
         }
     }

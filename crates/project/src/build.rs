@@ -620,12 +620,19 @@ pub fn shape_simple_op(ids: &mut Ids, kind: &str) -> Option<PropGroup> {
                 .with(ids.prop("seed", "Random Seed", Value::Scalar(0.0)))
                 .with(tr)
         }
-        "merge" => indexed(ids.group("merge", "Merge Paths 1"))
-            .with(ids.prop("mode", "Mode", Value::Enum(0)).with_ui(popup(&["Merge", "Add", "Subtract", "Intersect", "Exclude Intersections"])))
-            .with(merge_keep_group_paint(ids, false)),
+        "merge" => shape_merge(ids, false),
         _ => return None,
     };
     Some(g)
+}
+
+/// A Merge Paths operation. The Add menu starts it in Add mode, scripts and importers in Merge.
+pub fn shape_merge(ids: &mut Ids, add_mode: bool) -> PropGroup {
+    let mut g = indexed(ids.group("merge", "Merge Paths 1"))
+        .with(ids.prop("mode", "Mode", Value::Enum(u32::from(add_mode))).with_ui(popup(&["Merge", "Add", "Subtract", "Intersect", "Exclude Intersections"])))
+        .with(merge_keep_group_paint(ids, false));
+    g.merge_created_as_add = Some(add_mode);
+    g
 }
 
 /// Merge Paths' hidden Keep Group Paint: whether the fills and strokes inside the groups above it
@@ -644,8 +651,8 @@ fn wiggle_spatial_phase(ids: &mut Ids) -> Property {
     ids.prop("spatialPhase", "Spatial Phase", Value::Scalar(0.0)).with_ui(ParamUi::Angle)
 }
 
-/// Upgrade saved Polystar creation variants and add missing Wiggle Paths and Merge Paths
-/// properties throughout the Contents tree. Older merges keep their group paint. The work list
+/// Recover shape creation defaults and add missing Wiggle Paths and Merge Paths properties
+/// throughout the Contents tree. Older merges keep their group paint. The work list
 /// visits nested groups without recursion. Returns whether anything changed.
 pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
     let mut changed = false;
@@ -667,9 +674,20 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
                 g.children.insert(at, wiggle_spatial_phase(ids).into());
                 changed = true;
             }
-            if g.match_id == "merge" && !g.children.iter().any(|c| c.match_id() == MERGE_KEEP_GROUP_PAINT) {
-                g.children.push(merge_keep_group_paint(ids, true).into());
-                changed = true;
+            if g.match_id == "merge" {
+                let keep_paint = g.get(MERGE_KEEP_GROUP_PAINT).map(|p| p.value.as_bool());
+                if g.merge_created_as_add.is_none() {
+                    // Before Keep Group Paint, every merge started in Merge. Later files without
+                    // a creation mode cannot distinguish an untouched menu Add from an edited
+                    // script Merge. For those files, use a saved Add as the menu default.
+                    let add = keep_paint == Some(false) && g.get("mode").is_some_and(|p| p.value == Value::Enum(1));
+                    g.merge_created_as_add = Some(add);
+                    changed = true;
+                }
+                if keep_paint.is_none() {
+                    g.children.push(merge_keep_group_paint(ids, true).into());
+                    changed = true;
+                }
             }
             todo.push(g);
         }
