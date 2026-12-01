@@ -26,6 +26,9 @@ someone closes that box.
   yet are retried for a few frames. A request times out after 60 s; one that hasn't begun by then
   is not run. Requests run until a tenth of a second has passed in one frame, and the rest wait
   for the next frames in their order, so the window keeps drawing.
+- Commands edit the running session's in-memory project, so changes become visible without a
+  restart. A `.ecproj` written by another process is picked up by the app's project watcher under
+  the same session; see [agents.md](agents.md).
 - **Only requests are read:** every line must be a JSON object with a string `method` (blank lines are
   skipped). Anything else (text that isn't JSON, a JSON array or number, an object without `method`,
   invalid UTF-8, a line longer than 4 MiB) gets one error reply ending in "closing the connection", and
