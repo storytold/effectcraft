@@ -179,8 +179,13 @@ impl PropertyDisplay {
     pub fn new(app: &EffectcraftApp, ui: &egui::Ui, rect: egui::Rect, time: Tick) -> Self {
         let host = app.session.expr.clone();
         let ctx = ui.ctx();
-        if !app.playback.playing || !app.session.prefs.previews.freeze_property_values_during_playback || active_control(ctx, rect) {
+        if !app.playback.playing || !app.session.prefs.previews.freeze_property_values_during_playback {
             forget(ctx);
+            return Self { time, host, frozen: None };
+        }
+        // Interaction can just scroll or select: keep other panels' snapshot. An authored
+        // edit changes SnapshotKey and refreshes the shared state when it is next read.
+        if active_control(ctx, rect) {
             return Self { time, host, frozen: None };
         }
         let key = SnapshotKey::new(app);
@@ -264,6 +269,7 @@ mod tests {
     #[test]
     fn preview_ui_active_controls_stay_live_without_idle_focus_disabling_freeze() {
         let (mut app, _) = fixture();
+        let layer = app.session.state.selected_layers[0].0;
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         let read_input =
@@ -277,6 +283,9 @@ mod tests {
                 egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
             ];
             assert_eq!(read_input(&app, events), 1.5, "pointer edits get the live value");
+            if pressed {
+                app.session.execute("prop.set", serde_json::json!({"layer":layer,"path":"transform/opacity","value":50.0})).unwrap();
+            }
         }
         assert_eq!(read_input(&app, vec![]), 1.5);
         app.session.set_time(Tick::from_seconds_f64(2.0));
@@ -284,10 +293,88 @@ mod tests {
         for pressed in [true, false] {
             let events = vec![egui::Event::Key { key: egui::Key::ArrowRight, physical_key: None, pressed, repeat: false, modifiers: Default::default() }];
             assert_eq!(read_input(&app, events), 2.0, "keyboard edits get the live value");
+            if pressed {
+                app.session.execute("prop.set", serde_json::json!({"layer":layer,"path":"transform/opacity","value":25.0})).unwrap();
+            }
         }
         assert_eq!(read_input(&app, vec![]), 2.0);
         app.session.set_time(Tick::from_seconds_f64(2.5));
         assert_eq!(read_input(&app, vec![]), 2.0);
+    }
+
+    #[test]
+    fn preview_ui_interaction_leaves_other_panels_held_in_either_draw_order() {
+        for wheel in [true, false] {
+            for order in [[0, 1], [1, 0]] {
+                let (mut app, _) = fixture();
+                let ctx = egui::Context::default();
+                crate::framework::install_headless(&ctx);
+                let rects = [
+                    egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(200.0, 200.0)),
+                    egui::Rect::from_min_size(egui::pos2(300.0, 0.0), egui::vec2(200.0, 200.0)),
+                ];
+                let draw = |app: &EffectcraftApp, events| {
+                    let mut values = [f64::NAN; 2];
+                    ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                        for i in order {
+                            ui.interact(rects[i], egui::Id::unique(("preview-panel-control", i)), egui::Sense::click_and_drag());
+                            let display = PropertyDisplay::new(app, ui, rects[i], app.session.time());
+                            let comp = app.session.active_comp().unwrap();
+                            let layer = comp.layer(app.session.state.selected_layers[0]).unwrap();
+                            let prop = layer.props.prop("transform/rotation").unwrap();
+                            let ectx = EvalCtx {
+                                expr: display.expr(),
+                                ..EvalCtx::new(&app.session.project, app.session.active_comp_id().unwrap(), comp, display.time)
+                            };
+                            values[i] = ectx.value(layer, prop).as_f64();
+                        }
+                    })
+                    .textures_delta
+                    .clear();
+                    values
+                };
+                assert_eq!(draw(&app, vec![]), [0.0, 0.0]);
+                for frame in 0..3 {
+                    let secs = f64::from(frame + 1);
+                    app.session.set_time(Tick::from_seconds_f64(secs));
+                    let pos = egui::pos2(40.0 + frame as f32 * 10.0, 40.0);
+                    let mut events = vec![egui::Event::PointerMoved(pos)];
+                    if wheel {
+                        events.push(egui::Event::MouseWheel {
+                            unit: egui::MouseWheelUnit::Point,
+                            delta: egui::vec2(0.0, -12.0),
+                            modifiers: Default::default(),
+                            phase: egui::TouchPhase::Move,
+                            source: egui::MouseWheelSource::Wheel,
+                        });
+                    } else if frame == 0 {
+                        events.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+                    }
+                    assert_eq!(draw(&app, events), [secs, 0.0], "only the interacted panel is live (wheel={wheel}, order={order:?})");
+                }
+                if !wheel {
+                    draw(
+                        &app,
+                        vec![egui::Event::PointerButton {
+                            pos: egui::pos2(60.0, 40.0),
+                            button: egui::PointerButton::Primary,
+                            pressed: false,
+                            modifiers: Default::default(),
+                        }],
+                    );
+                }
+                assert_eq!(draw(&app, vec![]), [0.0, 0.0], "interaction alone does not replace the shared snapshot");
+                let layer = app.session.state.selected_layers[0].0;
+                app.session.execute("prop.set", serde_json::json!({"layer":layer,"path":"transform/opacity","value":50.0})).unwrap();
+                assert_eq!(draw(&app, vec![]), [3.0, 3.0], "an authored edit refreshes every panel");
+                app.session.set_time(Tick::from_seconds_f64(4.0));
+                assert_eq!(draw(&app, vec![]), [3.0, 3.0]);
+                let live = app.session.time().seconds();
+                assert!(live > 3.0, "the playhead advanced beyond the held clock");
+                app.playback.playing = false;
+                assert_eq!(draw(&app, vec![]), [live; 2], "stop still clears the shared hold");
+            }
+        }
     }
 
     #[test]
