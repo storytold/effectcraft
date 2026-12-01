@@ -219,7 +219,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    speed); f[1] = (time span, wavelength, height)
 // 12 CC Power Pin, full perspective (distort3::cc_power_pin): f[2..5] = inverse of the
 //    square → quad matrix (rows); f[5] = source rect in layer pixels (x0, y0, w, h);
-//    f[6] = (scale, buffer offset x, y)
+//    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion.
 
 fn fxs_mesh_d(i: u32, j: u32) -> vec2<f32> {
     let k = (j * P.u[0].y + i) * 2u;
@@ -490,12 +490,13 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The CPU's 1e-9 edge allowance disappears in f32 at 1.0. Allow eight
             // f32 ULPs for the inverse solve so exact quad-edge pixels remain covered.
             let edge = 0.00000095367431640625;
-            if (u < -edge || u > 1.0 + edge || v < -edge || v > 1.0 + edge) {
+            let bounds = P.f[10];
+            if (u < bounds.x - edge || u > bounds.z + edge || v < bounds.y - edge || v > bounds.w + edge) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
             }
-            u = clamp(u, 0.0, 1.0);
-            v = clamp(v, 0.0, 1.0);
+            u = clamp(u, bounds.x, bounds.z);
+            v = clamp(v, bounds.y, bounds.w);
             let rc = P.f[5];
             let lx = rc.x + u * rc.z;
             let ly = rc.y + v * rc.w;

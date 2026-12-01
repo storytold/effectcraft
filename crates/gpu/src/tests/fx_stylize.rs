@@ -228,6 +228,26 @@ fn twirl_legacy_ripple_pulse_power_pin() {
 }
 
 #[test]
+fn power_pin_negative_expansion_matches_cpu() {
+    for side in ["expandTop", "expandLeft", "expandRight", "expandBottom"] {
+        for perspective in [0.0, 40.0, 100.0] {
+            effect_case("ec.distort.ccpowerpin", &[(side, n(-25.0)), ("perspective", n(perspective))]);
+            effect_case(
+                "ec.distort.ccpowerpin",
+                &[
+                    ("topLeft", pt(16.0, 12.0)),
+                    ("topRight", pt(48.0, 8.0)),
+                    ("bottomRight", pt(50.0, 32.0)),
+                    ("bottomLeft", pt(12.0, 36.0)),
+                    (side, n(-25.0)),
+                    ("perspective", n(perspective)),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
 fn flo_motion() {
     effect_case("ec.distort.ccflomotion", &[]);
     effect_case("ec.distort.ccflomotion", &[("antialiasing", e(2)), ("tileEdges", on()), ("amount1", n(-150.0)), ("falloff", n(0.7))]);

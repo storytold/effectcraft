@@ -233,6 +233,63 @@ fn power_pin_moves_corners() {
     assert!((px[0] - 0.5).abs() < 0.1, "{px:?}");
 }
 
+fn negative_pin_side(side: &str, uv: [f64; 2]) {
+    let im = crate::util::gen_image(64, 40, |_, _| [0.8, 0.2, 0.1, 1.0]);
+    for pins in [[[0.0, 0.0], [64.0, 0.0], [64.0, 40.0], [0.0, 40.0]], [[16.0, 12.0], [48.0, 8.0], [50.0, 32.0], [12.0, 36.0]]] {
+        let mut set: Vec<_> = ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(pins).map(|(id, p)| (id, pt(p[0], p[1]))).collect();
+        set.push((side, num(-25.0)));
+        let m = Mat3::square_to_quad(pins.map(|p| vec2(p[0], p[1])));
+        let at = m.apply(vec2(uv[0], uv[1]));
+        for perspective in [0.0, 40.0, 100.0] {
+            let mut set = set.clone();
+            set.push(("perspective", num(perspective)));
+            let o = run("ec.distort.ccpowerpin", &set, im.clone(), &[]);
+            let px = o.img.get((at.x + o.offset[0]).floor() as i64, (at.y + o.offset[1]).floor() as i64);
+            assert!(px[3] > 0.9 && px[0] > 0.7, "{side} perspective {perspective} at {at:?}, offset {:?}: {px:?}", o.offset);
+        }
+    }
+}
+
+#[test]
+fn power_pin_negative_top_extends_past_the_pins() {
+    negative_pin_side("expandTop", [0.5, -0.15]);
+}
+
+#[test]
+fn power_pin_negative_left_extends_past_the_pins() {
+    negative_pin_side("expandLeft", [-0.15, 0.5]);
+}
+
+#[test]
+fn power_pin_negative_right_extends_past_the_pins() {
+    negative_pin_side("expandRight", [1.15, 0.5]);
+}
+
+#[test]
+fn power_pin_negative_bottom_extends_past_the_pins() {
+    negative_pin_side("expandBottom", [0.5, 1.15]);
+}
+
+#[test]
+fn power_pin_positive_expansion_keeps_its_crop() {
+    let im = crate::util::gen_image(64, 40, |_, _| [0.8, 0.2, 0.1, 1.0]);
+    let o = run("ec.distort.ccpowerpin", &[("expandLeft", num(25.0))], im, &[]);
+    assert_eq!((o.img.width, o.img.height), (64, 40));
+    assert_eq!(o.img.get(2, 20)[3], 0.0);
+    assert!(o.img.get(32, 20)[3] > 0.99);
+}
+
+#[test]
+fn power_pin_padding_is_bounded_at_a_perspective_pole() {
+    let q = [[0.0, 0.0], [64.0, 0.0], [48.0, 40.0], [16.0, 40.0]];
+    let uv = power_pin_domain([0.0, 24.0, 64.0, 40.0], [64.0, 40.0]);
+    let requested = power_pin_pad(q, uv, 1.0, [64, 40]);
+    assert!(requested > 0 && requested <= 4097);
+    let allowed = crate::pad_within_budget(64, 40, requested);
+    assert!((64_u64 + 2 * u64::from(allowed)) * (40 + 2 * u64::from(allowed)) <= 16_777_216);
+    assert_eq!(power_pin_pad([[0.0; 2]; 4], uv, 1.0, [64, 40]), 0);
+}
+
 #[test]
 fn power_pin_unstretch_expands_pinned_region() {
     let im = crate::util::gen_image(24, 16, |_, _| [1.0, 0.0, 0.0, 1.0]);
@@ -270,7 +327,7 @@ fn power_pin_crossed_expansion_flips_the_source() {
     assert!((px[1] - 4.0 / 20.0).abs() < 1e-3, "{px:?}");
 }
 
-/// #3492: the buffer is sized by the pins alone, and Expansions at the ends of -200..1000 render
+/// #3492: Expansions at the ends of -200..1000 render
 /// finite images: all sides at either end, flipped sources, a zero-size source (Top -50, Bottom
 /// -50), and Unstretch, which divides by the source size (a zero size renders transparent).
 #[test]
@@ -278,8 +335,14 @@ fn power_pin_is_finite_at_the_expansion_extremes() {
     let im = img(24, 16);
     let pins = [("topLeft", pt(3.0, -4.0)), ("topRight", pt(26.0, 2.0)), ("bottomRight", pt(20.0, 18.0)), ("bottomLeft", pt(-2.0, 14.0))];
     let sides = ["expandTop", "expandLeft", "expandRight", "expandBottom"];
-    let cases: &[[f64; 4]] =
-        &[[-200.0; 4], [1000.0; 4], [-50.0, 0.0, 0.0, -50.0], [0.0, -200.0, -200.0, 0.0], [-200.0, 1000.0, -200.0, 1000.0], [-100.0, -150.0, 50.0, -200.0]];
+    let cases = [
+        ([-200.0; 4], false),
+        ([1000.0; 4], false),
+        ([-50.0, 0.0, 0.0, -50.0], false),
+        ([0.0, -200.0, -200.0, 0.0], false),
+        ([-200.0, 1000.0, -200.0, 1000.0], true),
+        ([-100.0, -150.0, 50.0, -200.0], false),
+    ];
     for unstretch in [false, true] {
         for perspective in [100.0, 40.0] {
             let mut base: Vec<(&str, Value)> = pins.to_vec();
@@ -287,12 +350,17 @@ fn power_pin_is_finite_at_the_expansion_extremes() {
             base.push(("perspective", num(perspective)));
             let size = |o: &Buf| (o.img.width, o.img.height);
             let neutral = size(&run("ec.distort.ccpowerpin", &base, im.clone(), &[]));
-            for ex in cases {
+            for (ex, extends) in &cases {
                 let mut set = base.clone();
                 set.extend(sides.iter().zip(ex).map(|(s, v)| (*s, num(*v))));
                 let o = run("ec.distort.ccpowerpin", &set, im.clone(), &[]);
                 let at = format!("{ex:?} unstretch {unstretch} perspective {perspective}");
-                assert_eq!(size(&o), neutral, "{at}");
+                if unstretch || !extends {
+                    assert_eq!(size(&o), neutral, "{at}");
+                } else {
+                    assert!(o.img.width > neutral.0 && o.img.height > neutral.1, "negative expansion grows past the pinned quad: {at}");
+                }
+                assert!(u64::from(o.img.width) * u64::from(o.img.height) <= 16_777_216, "{at}");
                 for p in &o.img.data {
                     assert!(p.iter().all(|c| c.is_finite()) && (0.0..=1.0).contains(&p[3]), "{at}: {p:?}");
                 }
