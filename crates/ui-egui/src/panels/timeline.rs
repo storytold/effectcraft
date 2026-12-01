@@ -5921,7 +5921,12 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     let (x, y) = (at.x, at.y - 9.0);
     let (min, max, dec, speed) = match &prop.ui {
         ParamUi::Slider { min, max, decimals, .. } => (*min, *max, *decimals as usize, widgets::slider_scrub_speed(&prop.ui)),
-        ParamUi::Percent => (-1e6, 1e6, 1, 0.5),
+        ParamUi::Percent => {
+            // Capped percentages stop at their range (a Range Selector's Start, End and Offset
+            // only in Percentage units: with Index they count characters).
+            let (lo, hi) = prop.percent_range().filter(|_| !effectcraft_engine::render::text::in_index_units(layer, uid)).unwrap_or((-1e6, 1e6));
+            (lo, hi, 1, 0.5)
+        }
         _ => (-1e9, 1e9, 1, 1.0),
     };
     if matches!(prop.ui, ParamUi::Angle) {

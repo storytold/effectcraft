@@ -300,3 +300,31 @@ fn duplicate_copies_selected_text_selector_not_the_layer() {
     assert_eq!(s.active_comp().unwrap().layers.len(), 1);
     assert_eq!(anims(&s).groups().count(), 2, "the animator is copied");
 }
+
+/// A Range Selector's Start and End stop at 0–100 % and its Offset at ±100 % with Units =
+/// Percentage, as in After Effects; with Units = Index they count characters and aren't capped.
+/// Line Anchor stops at 0–100 %; Scale, an uncapped percentage, doesn't.
+#[test]
+fn range_selector_and_line_anchor_percentages_are_capped() {
+    let (mut s, t) = session();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["lineAnchor", "scale"]})).unwrap();
+    let sel = "text/animators/#1/selectors/#1";
+    let set = |s: &mut Session, path: &str, v: f64| -> f64 {
+        s.execute("prop.set", json!({"layer": t, "path": path, "value": v})).unwrap().as_f64().unwrap_or(f64::NAN)
+    };
+    let start = format!("{sel}/start");
+    let end = format!("{sel}/end");
+    let offset = format!("{sel}/offset");
+    assert_eq!(set(&mut s, &start, 150.0), 100.0);
+    assert_eq!(set(&mut s, &start, -20.0), 0.0);
+    assert_eq!(set(&mut s, &end, 250.0), 100.0);
+    assert_eq!(set(&mut s, &offset, 180.0), 100.0);
+    assert_eq!(set(&mut s, &offset, -180.0), -100.0);
+    assert_eq!(set(&mut s, &offset, -40.0), -40.0);
+    assert_eq!(set(&mut s, "text/animators/#1/properties/lineAnchor", 120.0), 100.0);
+    let scale = s.execute("prop.set", json!({"layer": t, "path": "text/animators/#1/properties/scale", "value": [300, 300, 300]})).unwrap();
+    assert_eq!(scale, json!([300.0, 300.0, 300.0]), "Scale is not capped");
+    // Units = Index: Start and End count characters.
+    s.execute("prop.set", json!({"layer": t, "path": format!("{sel}/advanced/units"), "value": 1})).unwrap();
+    assert_eq!(set(&mut s, &end, 150.0), 150.0);
+}
