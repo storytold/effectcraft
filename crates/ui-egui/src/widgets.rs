@@ -657,7 +657,8 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// (the view is about as long as its track), at least 16 points but never longer than the track
 /// (a panel only a few points tall still draws, #231). Returns the new scroll.
 ///
-/// With keyboard focus (it is a Tab stop) the arrows along its axis step it, Page Up / Page Down
+/// With keyboard focus (it is a Tab stop, unless there is nothing to scroll) the arrows along its
+/// axis, which it keeps the focus for, step it, Page Up / Page Down
 /// move a page and Home / End go to either end (see [`key_scroll`]).
 ///
 /// For assistive technology it is a scroll bar whose value is the share scrolled, as a percentage
@@ -685,9 +686,10 @@ fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), trac
     let thumb_len = (len * len / (len + max.max(0.0)).max(1.0)).max(16.0).min(len).max(0.0);
     let travel = (len - thumb_len).max(1.0);
     let thumb_at = |s: f32| track.min[a] + (len - thumb_len) * if max > 0.0 { (s / max).clamp(0.0, 1.0) } else { 0.0 };
-    // A Tab stop, so the keys below can move it (a stop that no key could move would be a trap);
-    // the mouse drags it or presses the track.
-    let resp = ui.interact(track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) }), egui::Id::unique(key), Sense::click_and_drag());
+    // A Tab stop, so the keys below can move it; with nothing to scroll it stays drawn but is not
+    // interactive, as a stop no key could move would be a trap.
+    let hit = track.expand2(if vertical { vec2(3.0, 0.0) } else { vec2(0.0, 3.0) });
+    let resp = ui.interact(hit, egui::Id::unique(key), bar_sense(max));
     let pressed = resp.is_pointer_button_down_on() && ui.input(|i| i.pointer.any_pressed());
     let mut s = scroll;
     if let Some(p) = resp.interact_pointer_pos().filter(|p| pressed && !(thumb_at(scroll)..=thumb_at(scroll) + thumb_len).contains(&p[a])) {
@@ -696,21 +698,15 @@ fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), trac
         s += resp.drag_delta()[a] * max / travel;
     }
     if resp.has_focus() {
-        // Only the keys that move this bar are consumed, so the rest still reach the panel.
-        for key in SCROLL_KEYS {
-            if let Some(next) = key_scroll(key, vertical, s, max, len)
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, key))
-            {
-                s = next;
-            }
-        }
+        // Keep the focus on the bar while its own arrows scroll it: egui would otherwise also move
+        // it to a control lying in the arrow's direction. Tab still leaves.
+        ui.ctx().memory_mut(|m| m.set_focus_lock_filter(resp.id, bar_event_filter(vertical)));
+        s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
     }
     let s = s.clamp(0.0, max.max(0.0));
     crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
-    let name = name.map_or_else(
-        || if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string(),
-        str::to_string,
-    );
+    let name = name
+        .map_or_else(|| if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string(), str::to_string);
     crate::a11y::name(&resp, &name);
     crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
     let thumb = if vertical {
@@ -728,26 +724,48 @@ fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), trac
     s
 }
 
-/// The keys a focused [`scroll_bar`] answers to.
-const SCROLL_KEYS: [egui::Key; 8] = [
-    egui::Key::ArrowUp,
-    egui::Key::ArrowDown,
-    egui::Key::ArrowLeft,
-    egui::Key::ArrowRight,
-    egui::Key::PageUp,
-    egui::Key::PageDown,
-    egui::Key::Home,
-    egui::Key::End,
-];
+/// What a [`scroll_bar`] senses: the mouse and the keyboard focus while there is something to
+/// scroll, and only hovering when there is not.
+fn bar_sense(max: f32) -> Sense {
+    if max > 0.0 { Sense::click_and_drag() } else { Sense::hover() }
+}
+
+/// The keys a focused [`scroll_bar`] keeps for itself: the arrows of its own axis. The other
+/// axis' arrows and Tab still move the focus on.
+fn bar_event_filter(vertical: bool) -> egui::EventFilter {
+    egui::EventFilter { tab: false, horizontal_arrows: !vertical, vertical_arrows: vertical, escape: false }
+}
+
+/// Take the key presses that move a [`scroll_bar`] out of `events`, in the order they arrived and
+/// every repeat of them, and return where they leave `scroll`. The other events stay.
+fn apply_key_events(events: &mut Vec<egui::Event>, vertical: bool, scroll: f32, max: f32, page: f32) -> f32 {
+    let mut s = scroll;
+    events.retain(|event| {
+        if let egui::Event::Key { key, pressed: true, modifiers, .. } = event
+            && modifiers.is_none()
+            && let Some(next) = key_scroll(*key, vertical, s, max, page)
+        {
+            s = next;
+            false
+        } else {
+            true
+        }
+    });
+    s
+}
 
 /// How far one arrow key press moves a [`scroll_bar`], in points.
 const SCROLL_KEY_STEP: f32 = 40.0;
 
 /// Where `key` takes a [`scroll_bar`] from `scroll` of `max`, whose track is `page` points long:
 /// the arrows along its own axis step, Page Up / Page Down move a page, Home / End go to either end.
-/// `None` for a key that does not move it, such as a Left arrow on a vertical bar.
+/// `None` for a key that does not move it, such as a Left arrow on a vertical bar, and for every
+/// key when there is nothing to scroll.
 fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) -> Option<f32> {
     use egui::Key::*;
+    if max <= 0.0 {
+        return None;
+    }
     let to = match (key, vertical) {
         (ArrowDown, true) | (ArrowRight, false) => scroll + SCROLL_KEY_STEP,
         (ArrowUp, true) | (ArrowLeft, false) => scroll - SCROLL_KEY_STEP,
@@ -757,7 +775,7 @@ fn key_scroll(key: egui::Key, vertical: bool, scroll: f32, max: f32, page: f32) 
         (End, _) => max,
         _ => return None,
     };
-    Some(to.clamp(0.0, max.max(0.0)))
+    Some(to.clamp(0.0, max))
 }
 
 /// How far a [`scroll_bar`] is scrolled, as a whole percentage of `max` (0 when there is nothing
@@ -1556,6 +1574,87 @@ mod tests {
         assert_eq!(key_scroll(ArrowLeft, true, 100.0, 900.0, 300.0), None, "the other axis' arrows are not its own");
         assert_eq!(key_scroll(ArrowUp, false, 100.0, 900.0, 300.0), None);
         assert_eq!(key_scroll(A, true, 100.0, 900.0, 300.0), None);
-        assert_eq!(key_scroll(End, true, 0.0, 0.0, 300.0), Some(0.0), "nothing to scroll");
+        assert_eq!(key_scroll(End, true, 0.0, 0.0, 300.0), None, "nothing to scroll: no key is taken");
+        assert_eq!(key_scroll(ArrowDown, true, 0.0, -1.0, 300.0), None);
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers }
+    }
+
+    /// Presses are taken in the order they arrived, each repeat counts, and what is not the bar's
+    /// stays for the panel.
+    #[test]
+    fn scroll_bar_key_events_are_processed_in_order() {
+        use egui::Key::*;
+        let none = egui::Modifiers::NONE;
+        let mut events = vec![key(End, none), key(Home, none)];
+        assert_eq!(apply_key_events(&mut events, true, 300.0, 900.0, 300.0), 0.0, "End then Home ends at the start");
+        assert!(events.is_empty());
+        let mut events = vec![key(Home, none), key(End, none)];
+        assert_eq!(apply_key_events(&mut events, true, 300.0, 900.0, 300.0), 900.0, "Home then End ends at the end");
+        let mut events = vec![key(ArrowDown, none); 3];
+        assert_eq!(apply_key_events(&mut events, true, 0.0, 900.0, 300.0), 120.0, "three presses are three steps");
+        let ctrl = egui::Modifiers::CTRL;
+        let mut events = vec![key(ArrowLeft, none), key(End, ctrl), key(Tab, none), key(ArrowDown, none)];
+        assert_eq!(apply_key_events(&mut events, true, 0.0, 900.0, 300.0), 40.0);
+        assert_eq!(events.len(), 3, "the other axis' arrow, Ctrl+End and Tab are left to the panel");
+    }
+
+    /// The bar keeps the arrows of its axis and lets Tab and the other axis go.
+    #[test]
+    fn scroll_bar_focus_filter_follows_its_axis() {
+        let (v, h) = (bar_event_filter(true), bar_event_filter(false));
+        assert!(v.vertical_arrows && !v.horizontal_arrows && !v.tab && !v.escape);
+        assert!(h.horizontal_arrows && !h.vertical_arrows && !h.tab && !h.escape);
+    }
+
+    /// With nothing to scroll the bar is drawn but neither clickable nor a Tab stop.
+    #[test]
+    fn scroll_bar_without_range_is_not_interactive() {
+        assert_eq!(bar_sense(0.0), Sense::hover());
+        assert_eq!(bar_sense(-3.0), Sense::hover());
+        assert_eq!(bar_sense(1.0), Sense::click_and_drag());
+    }
+
+    /// One frame of a vertical bar of `max` with a control right below it, which an arrow press
+    /// would move the focus to unless the bar keeps it.
+    fn arrow_frame(ctx: &egui::Context, events: Vec<egui::Event>, scroll: f32, max: f32) -> f32 {
+        let t = Tokens::for_kind(Default::default());
+        let mut auto = Registry::default();
+        let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(8.0, 100.0));
+        let below = Rect::from_min_size(pos2(20.0, 140.0), vec2(40.0, 20.0));
+        let mut s = scroll;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            s = scroll_bar(ui, &mut auto, "test.bar", track, scroll, max, &t);
+            ui.interact(below, egui::Id::new("below"), Sense::click());
+        });
+        output.textures_delta.clear();
+        s
+    }
+
+    /// Repeated Down presses keep scrolling the focused bar and never hand the focus to the control
+    /// below it; a bar with nothing to scroll does not take the focus.
+    #[test]
+    fn a_focused_scroll_bar_keeps_the_focus_across_repeated_arrows() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test.bar");
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        arrow_frame(&ctx, vec![], 0.0, 900.0);
+        assert!(ctx.memory(|m| m.has_focus(id)), "the bar has the focus");
+        let mut s = 0.0;
+        for presses in 1..=3 {
+            s = arrow_frame(&ctx, vec![key(egui::Key::ArrowDown, egui::Modifiers::NONE)], s, 900.0);
+            assert_eq!(s, 40.0 * presses as f32, "press {presses} scrolls one step");
+            assert!(ctx.memory(|m| m.has_focus(id)), "the focus stays on the bar after press {presses}");
+        }
+        let ctx = egui::Context::default();
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        arrow_frame(&ctx, vec![], 0.0, 0.0);
+        assert!(!ctx.memory(|m| m.has_focus(id)), "a bar with no range is not a Tab stop");
     }
 }

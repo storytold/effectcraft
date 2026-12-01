@@ -1956,10 +1956,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
     let lp = tl.p.with_clip_rect(rows_rect.intersect(Rect::from_min_max(rows_rect.min, pos2(graph_x0 - 1.0, rows_rect.max.y))));
     // The rows reach through the gutter right of the time graph, but stop before the (always
     // shown) scroll bar.
-    let graph_rows = Rect::from_min_max(
-        pos2(graph_x0, rows_rect.min.y),
-        pos2(rect.max.x - widgets::SCROLL_GUTTER, rows_rect.max.y),
-    );
+    let graph_rows = Rect::from_min_max(pos2(graph_x0, rows_rect.min.y), pos2(rect.max.x - widgets::SCROLL_GUTTER, rows_rect.max.y));
     let gp = tl.p.with_clip_rect(rows_rect.intersect(graph_rows));
     let graph_on = app.ui.timeline.graph_editor;
     super::graph::track_open(ui.ctx(), graph_on);
@@ -5056,10 +5053,7 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         }
     }
     // The layer rows' scroll bar, always shown, on the right edge in the rows' gutter.
-    let vtrack = Rect::from_min_max(
-        pos2(rect.max.x - widgets::SCROLL_GUTTER + 1.0, rows_rect.min.y + 1.0),
-        pos2(rect.max.x - 1.0, rows_rect.max.y - 1.0),
-    );
+    let vtrack = Rect::from_min_max(pos2(rect.max.x - widgets::SCROLL_GUTTER + 1.0, rows_rect.min.y + 1.0), pos2(rect.max.x - 1.0, rows_rect.max.y - 1.0));
     let name = crate::i18n::tr("Layers scroll bar").to_string();
     app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, ("timeline.scroll", &name), vtrack, app.ui.timeline.scroll_y, max_scroll, &t);
     let tgl = Rect::from_min_size(pos2(row.min.x + 10.0, row.center().y - 9.0), vec2(150.0, 18.0));
