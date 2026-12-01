@@ -1494,13 +1494,23 @@ impl<'a> Renderer<'a> {
                 bounds.is_finite().then_some(bounds)
             })
             .reduce(|a, b| a.union(b))
-            .unwrap_or(kurbo::Rect::ZERO)
-            .intersect(kurbo::Rect::new(0.0, 0.0, ctx.comp.width as f64, ctx.comp.height as f64));
+            .unwrap_or(kurbo::Rect::ZERO);
         let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
         if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
             return Some(empty());
         }
-        let (scale, _, _) = solid_size(bounds.width().ceil() as u32, bounds.height().ceil() as u32, self.opts.scale);
+        // Off-comp paint can cast a shadow or be moved into view by an effect. Retain it,
+        // but budget for the logical domain too: a later cover must not allocate the large
+        // gap between a distant sparse source and the composition at full resolution.
+        let (size, origin) = ctx.effect_bounds(layer);
+        let extent = bounds.union(kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]));
+        // Reserve raster-window padding and bound each conversion before casting to u32.
+        let fit = self.opts.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
+        if !fit.is_finite() || fit <= 0.0 {
+            return Some(empty());
+        }
+        let (factor, _, _) = solid_size((extent.width() * fit).ceil() as u32, (extent.height() * fit).ceil() as u32, 1.0);
+        let scale = fit * factor;
         // Use the comp pixel grid even when the transformed content starts between pixels.
         let bounds = kurbo::Rect::new(
             (bounds.x0 * scale).floor() / scale,

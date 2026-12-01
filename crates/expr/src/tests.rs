@@ -1714,6 +1714,28 @@ fn sample_image_maps_shape_points_into_composition_effect_pixels() {
     assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
 }
 
+#[test]
+fn sample_image_invalidates_shape_pixels_when_composition_pixel_aspect_changes() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let mut effect = effectcraft_effects::instantiate(spec, &mut Ids(&mut f.p.next_id), spec.name, [200.0, 100.0]);
+    effect.prop_mut("start").unwrap().value = Value::Vec2([0.0, 50.0]);
+    effect.prop_mut("end").unwrap().value = Value::Vec2([200.0, 50.0]);
+    let layer = f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap();
+    layer.props.sub_mut("effects").unwrap().children.push(effect.into());
+    layer.props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, 50.0, 0.0]);
+    let sample = |f: &Fx| {
+        let comp = f.p.comp(f.cid).unwrap();
+        crate::sample::sample_image(EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO), f.cid, comp.layer(f.shape).unwrap(), [20.0, 0.0], [0.5; 2], true, 0.0).unwrap()
+    };
+    let square = sample(&f);
+    assert_eq!(sample(&f), square, "an unchanged composition keeps its sampled result");
+    f.p.comp_mut(f.cid).unwrap().pixel_aspect = 2.0;
+    let wide = sample(&f);
+    assert!(square[3] > 0.99 && wide[3] > 0.99);
+    assert!(square[0] > wide[0] + 0.03, "the changed aspect moves the local point across the comp-space ramp: {square:?} -> {wide:?}");
+}
+
 /// The footage `sampleImage` renders is a file the evaluating render read (#3184): it is noted in
 /// the render's log, also when the sampled buffer comes from the per-thread cache.
 #[test]

@@ -49,7 +49,7 @@ fn fingerprint(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     format!("{layer:?}").hash(&mut h);
     if post && ctx.effects_in_comp(layer) {
-        ctx.project.comp(comp).map(|comp| (comp.width, comp.height)).hash(&mut h);
+        ctx.project.comp(comp).map(|comp| (comp.width, comp.height, comp.pixel_aspect.to_bits())).hash(&mut h);
         let mut parent = layer.parent;
         for _ in 0..64 {
             let Some(ancestor) = parent.and_then(|id| ctx.project.comp(comp)?.layer(id)) else { break };

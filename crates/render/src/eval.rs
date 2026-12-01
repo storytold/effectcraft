@@ -424,6 +424,12 @@ pub fn effect_bounds(project: &Project, comp: &Comp, layer: &Layer) -> ([f64; 2]
     effect_bounds_for(comp, layer, source_size(project, layer))
 }
 
+/// The source-space effect domain, before layer placement. Historical project migrations
+/// use this domain even when current rendering places shape effects in composition space.
+pub fn source_effect_bounds(project: &Project, comp: &Comp, layer: &Layer) -> ([f64; 2], [f64; 2]) {
+    effect_bounds_of(comp, source_size(project, layer))
+}
+
 fn comp_space_effects(layer: &Layer) -> bool {
     matches!(layer.source, LayerSource::Shape)
         && !layer.is_3d()
@@ -432,6 +438,7 @@ fn comp_space_effects(layer: &Layer) -> bool {
 }
 
 fn effect_bounds_for(comp: &Comp, layer: &Layer, size: (u32, u32)) -> ([f64; 2], [f64; 2]) {
+    // This is the coordinate domain for authored effect points, not a clip of painted input.
     if comp_space_effects(layer) { ([comp.width as f64, comp.height as f64], [0.0; 2]) } else { effect_bounds_of(comp, size) }
 }
 

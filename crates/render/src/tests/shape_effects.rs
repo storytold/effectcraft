@@ -162,3 +162,88 @@ fn shape_effect_keeps_an_animated_masks_motion_blur_off() {
     let sharp = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() }).comp_frame(comp_id, time);
     same_pixels(&actual, &sharp);
 }
+
+fn off_comp_effect(id: &str, x: f64, values: &[(&str, Value)]) -> (Project, ItemId) {
+    let (mut project, comp_id) = scene();
+    let spec = effectcraft_effects::find(id).unwrap();
+    let mut effect = effectcraft_effects::instantiate(spec, &mut Ids(&mut project.next_id), spec.name, [200.0, 100.0]);
+    for (path, value) in values {
+        effect.prop_mut(path).unwrap().value = value.clone();
+    }
+    let layer = &mut project.comp_mut(comp_id).unwrap().layers[0];
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([x, 50.0, 0.0]);
+    layer.props.sub_mut("effects").unwrap().children = vec![effect.into()];
+    (project, comp_id)
+}
+
+#[test]
+fn shape_effect_keeps_wholly_off_comp_shadow_and_spread() {
+    let (project, comp_id) = off_comp_effect(
+        "ec.perspective.dropshadow",
+        -40.0,
+        &[
+            ("direction", Value::Scalar(90.0)),
+            ("distance", Value::Scalar(80.0)),
+            ("opacity", Value::Scalar(100.0)),
+            ("softness", Value::Scalar(12.0)),
+            ("shadowOnly", Value::Bool(true)),
+            ("color", Value::Color([0.2, 0.4, 0.8, 1.0])),
+        ],
+    );
+    let image = render_frame(&project, comp_id, Tick::ZERO, 1.0);
+    assert!(image.get(40, 50)[3] > 0.9, "the off-comp source casts its shadow into view: {:?}", image.get(40, 50));
+    let halo = image.get(76, 50)[3];
+    assert!(halo > 0.01 && halo < 0.9, "soft shadow coverage survives beyond the source edge: {halo}");
+}
+
+#[test]
+fn shape_effect_keeps_partial_off_comp_pixels_moved_into_view() {
+    let (project, comp_id) = off_comp_effect("ec.distort.transform", 10.0, &[("position", Value::Vec2([180.0, 50.0]))]);
+    let actual = render_frame(&project, comp_id, Tick::ZERO, 1.0);
+    let mut reference = project.clone();
+    let layer = &mut reference.comp_mut(comp_id).unwrap().layers[0];
+    layer.props.sub_mut("effects").unwrap().children.clear();
+    layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3([90.0, 50.0, 0.0]);
+    same_pixels(&actual, &render_frame(&reference, comp_id, Tick::ZERO, 1.0));
+    assert!(actual.get(70, 50)[3] > 0.99, "pixels that started outside the comp survive the effect");
+}
+
+#[test]
+fn shape_effect_retains_far_off_comp_source_without_a_comp_union_allocation() {
+    for x in [-10_000.0, -1_000_000.0] {
+        let (project, comp_id) = off_comp_effect("ec.distort.transform", x, &[]);
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let ctx = renderer.eval_ctx(comp_id, Tick::ZERO).unwrap();
+        let input = renderer.layer_input(&ctx, &ctx.comp.layers[0], 0).unwrap();
+        assert!(input.img.width * input.img.height < ctx.comp.width * ctx.comp.height / 2, "the distant source remains sparse");
+        assert!(input.scale.is_finite() && input.scale > 0.0 && input.offset.iter().all(|v| v.is_finite()));
+        let (px, py) = input.to_px([x, 50.0]);
+        assert!(px.is_finite() && py.is_finite());
+        // At the extreme distance, the bounded scale can make the source subpixel. Check
+        // opaque coverage only where the source remains resolvable on the working grid.
+        if x == -10_000.0 {
+            assert!(input.img.get(px as i64, py as i64)[3] > 0.99, "the bounded buffer retains the off-comp source");
+        }
+    }
+}
+
+#[test]
+fn shape_effect_off_comp_input_and_logical_domain_share_the_allocation_budget() {
+    let (mut project, comp_id) = off_comp_effect("ec.distort.transform", 5_000.0, &[]);
+    project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([5_000.0, 5_000.0, 0.0]);
+    let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let ctx = renderer.eval_ctx(comp_id, Tick::ZERO).unwrap();
+    let layer = &ctx.comp.layers[0];
+    let input = renderer.layer_input(&ctx, layer, 0).unwrap();
+    let (x, y) = input.to_px([5_000.0, 5_000.0]);
+    assert!(input.img.get(x as i64, y as i64)[3] > 0.99, "the sparse source remains available");
+    // Inspect the cover plan without allocating the large gap to the composition. An effect
+    // requiring the logical domain must stay inside the same working-image budget.
+    let (_, _, w, h) = effectcraft_effects::cover_plan(input.offset, input.scale, ctx.effect_bounds(layer).0, input.img.width, input.img.height).unwrap_or((
+        0,
+        0,
+        input.img.width,
+        input.img.height,
+    ));
+    assert!(u64::from(w) * u64::from(h) <= 16_777_216, "source/domain cover {w}x{h} exceeds the working budget");
+}
