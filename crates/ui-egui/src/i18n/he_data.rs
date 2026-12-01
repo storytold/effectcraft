@@ -1825,7 +1825,7 @@ pub(crate) const HEBREW_UI: &[(&str, &str)] = &[
     ("Viewer Zoom Quality", "איכות זום בחלונית התצוגה"),
     ("Viewer controls", "פקדי תצוגה"),
     ("Views:", "תצוגות:"),
-    ("Waiting to solve", "ממתין לפתרון"),
+    ("Waiting to solve", "המתנה לפתרון"),
     ("Warn User When Executing Files", "התראה בעת הרצת קבצים"),
     ("Warp Stabilizer", "מייצב עיוות"),
     ("Waveform", "צורת גל"),
