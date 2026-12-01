@@ -951,7 +951,7 @@ mod tests {
         let inherited = std::path::PathBuf::from("/home/someone/stable-presets");
         assert_eq!(super::presets_dir_for(Some(profile), Some(inherited.clone()), Some(stable_docs)), Some(profile.join("Presets")));
         assert_eq!(super::presets_dir_for(None, Some(inherited.clone()), Some(stable_docs)), Some(inherited));
-        assert_eq!(super::presets_dir_for(None, None, Some(stable_docs)), Some(stable_docs.join("Documents/EffectCraft/Presets")));
+        assert_eq!(super::presets_dir_for(None, None, Some(stable_docs)), Some(stable_docs.join("Documents/Cosmic/Presets")));
         assert_eq!(super::presets_dir_for(None, None, None), None);
     }
 }

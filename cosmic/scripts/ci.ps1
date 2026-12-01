@@ -22,7 +22,10 @@ New-Item -ItemType Directory -Force $LogDir | Out-Null
 
 $stages = @(
     @{ name = "fmt";          cmd = "cargo fmt --check" },
-    @{ name = "clippy";       cmd = "cargo clippy --workspace --all-targets -- -D warnings" },
+    # nonminimal_bool is allowed: clippy on Rust 1.96 flags upstream EffectCraft 0.26 code
+    # (crates/media) with it, which upstream's CI toolchain does not. A style lint, not a bug;
+    # patching upstream code for it would add a patch to keep at every sync.
+    @{ name = "clippy";       cmd = "cargo clippy --workspace --all-targets -- -D warnings -A clippy::nonminimal_bool" },
     # Double quotes around the filter: cmd.exe does not treat single quotes as quoting.
     @{ name = "tests";        cmd = 'cargo nextest run --workspace --lib --bins --tests --no-fail-fast -E "not package(effectcraft-gpu)"' },
     @{ name = "gpu-tests";    cmd = "cargo test -p effectcraft-gpu --lib --no-fail-fast" },

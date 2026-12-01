@@ -412,6 +412,8 @@ MORE = {
     "crates/ui-egui/src/panels/effects_presets.rs": [
         exact("/// Where user presets live: `$EC_PRESETS_DIR`, else `~/Documents/EffectCraft/Presets`.", "/// Where user presets live: `$EC_PRESETS_DIR`, else `~/Documents/Cosmic/Presets`."),
         exact('.join("Documents").join("EffectCraft").join("Presets")', '.join("Documents").join("Cosmic").join("Presets")'),
+        # Upstream 0.26's test of the stable presets folder.
+        exact('Some(stable_docs.join("Documents/EffectCraft/Presets"))', 'Some(stable_docs.join("Documents/Cosmic/Presets"))'),
     ],
     "crates/ui-egui/tests/it/ui_presets_folder.rs": [
         exact('join("Documents/EffectCraft/Presets")', 'join("Documents/Cosmic/Presets")'),

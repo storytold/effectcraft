@@ -58,7 +58,7 @@ Saat sinkron upstream:
 | 2026-11-15 | `crates/engine/src/settings/autosave.rs` | Folder di disk | `Cosmic Auto-Save` |
 | 2026-11-15 | `apps/effectcraft-web/src/store.rs` | Test penyimpanan versi web memakai nama folder auto-save | `/Cosmic Auto-Save/Untitled Project auto-save 1.ecproj` |
 | 2026-11-15 | `crates/engine/src/system/logging.rs` | File log | `Cosmic Log.txt` |
-| 2026-11-15 | `crates/ui-egui/src/panels/effects_presets.rs`, `crates/ui-egui/tests/it/ui_presets_folder.rs` | Folder preset | `Documents\Cosmic\Presets` |
+| 2026-11-15 | `crates/ui-egui/src/panels/effects_presets.rs`, `crates/ui-egui/tests/it/ui_presets_folder.rs` | Folder preset | `Documents\Cosmic\Presets`; sejak 0.26.0 juga test `a_nightly_profile_owns_its_presets_folder` |
 
 ## Catatan sinkron upstream
 
