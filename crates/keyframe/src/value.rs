@@ -230,6 +230,12 @@ fn sample_stops<T: Copy>(stops: &[(f64, T)], t: f64, lerp: impl Fn(T, T, f64) ->
     stops.last().map(|s| s.1)
 }
 
+/// Orders two gradient stop positions for a stable sort. `-0.0` and `0.0` are the same position
+/// (`total_cmp` would put `-0.0` first and so reorder stops given at one position).
+fn cmp_position(a: f64, b: f64) -> std::cmp::Ordering {
+    if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) }
+}
+
 /// A gradient written the way people (and agents) write it: `{colors: [[pos, color]…],
 /// opacities?: [[pos, alpha]…]}`, `[[pos, color]…]` or `[color, color…]` (evenly spaced), where a
 /// colour is `"#rrggbb"` or `[r, g, b, a?]` (0–1). Opacity stops default to the colours' alpha.
@@ -281,8 +287,10 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
         _ => return None,
     };
     let mut colors = colors;
-    colors.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    colors.sort_by(|a, b| cmp_position(a.0, b.0));
+    let mut opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    // The sampler reads stops in ascending position. The sort is stable: stops at one position keep their order.
+    opacities.sort_by(|a, b| cmp_position(a.0, b.0));
     Some(Gradient { colors: colors.into_iter().map(|(p, c)| (p, [c[0], c[1], c[2], 1.0])).collect(), opacities })
 }
 
@@ -479,6 +487,15 @@ impl Value {
             Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
                 .ok()
                 .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))
+                .map(|v| match v {
+                    // Stops given out of order sample as if in order, as the plain form's do.
+                    Value::Gradient(mut g) => {
+                        g.colors.sort_by(|a, b| cmp_position(a.0, b.0));
+                        g.opacities.sort_by(|a, b| cmp_position(a.0, b.0));
+                        Value::Gradient(g)
+                    }
+                    v => v,
+                })
                 .or_else(|| gradient_json(j).map(Value::Gradient)),
         }
     }
