@@ -69,14 +69,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     };
     let watch = super::drag_preview::DragWatch::begin(app);
     let project = app.session.project.clone();
-    let expr = app.session.expr.clone();
-    let now = app.session.time();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &project,
         comp_id: cid,
         comp: &comp,
-        time: now,
-        expr: expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],

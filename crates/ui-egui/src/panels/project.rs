@@ -186,6 +186,12 @@ const THUMB_KEY_EVERY: f64 = 0.25;
 /// again. Rendered on a background thread (inline on wasm32): until the new one lands the
 /// previous thumbnail stays up, so selecting a big comp or editing it never stalls the panel.
 fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egui::TextureHandle> {
+    if app.playback.playing && app.playback.plan.is_none_or(|p| p.video) && matches!(&it.kind, ItemKind::Comp(_)) {
+        // Viewer preview has priority, including the inline wasm renderer. Dropping the
+        // time-dependent key lets stopping catch up even inside the key-throttle interval.
+        ctx.data_mut(|d| d.remove::<ThumbKey>(egui::Id::unique(("proj-thumb-key", it.id.0))));
+        return cached_thumbnail(ctx, it.id);
+    }
     let key = egui::Id::unique(("proj-thumb", it.id.0));
     let pkey = egui::Id::unique(("proj-thumb-pending", it.id.0));
     let t = app.session.state.times.get(&it.id).copied().unwrap_or_default();
@@ -1590,6 +1596,34 @@ mod tests {
         app.handle_events(&ctx);
         assert!(ctx.data(|d| d.get_temp::<Thumb>(key)).is_none(), "the closed project's thumbnail is kept");
         assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).is_none(), "a closed project's render is awaited");
+    }
+
+    #[test]
+    fn preview_ui_does_not_queue_comp_thumbnails_and_catches_up_on_stop() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let comp = ItemId(app.session.execute("comp.new", json!({"name":"Preview", "width":8, "height":6, "duration":4})).unwrap()["comp"].as_u64().unwrap());
+        let ctx = egui::Context::default();
+        let it = app.session.project.item(comp).unwrap().clone();
+        let key = egui::Id::unique(("proj-thumb-key", comp.0));
+        let pending = egui::Id::unique(("proj-thumb-pending", comp.0));
+        let texture = ctx.load_texture("preview-thumb", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]), egui::TextureOptions::LINEAR);
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(("proj-thumb", comp.0)), Thumb(1, texture.clone()));
+            d.insert_temp::<ThumbKey>(key, (app.session.revision, 0, app.session.prefs_revision, 0, 2, now));
+        });
+        app.playback.playing = true;
+        for secs in [0.0, 0.5, 1.0, 1.5] {
+            app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(secs));
+            assert_eq!(thumbnail(&app, &ctx, &it).unwrap().id(), texture.id(), "the cached image stays visible");
+            assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pending)).is_none(), "no thumbnail job during preview");
+            assert!(ctx.data(|d| d.get_temp::<ThumbKey>(key)).is_none(), "no thumbnail content-key work during preview");
+        }
+        app.playback.playing = false;
+        thumbnail(&app, &ctx, &it);
+        assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pending)).is_some(), "stopping starts the current thumbnail");
+        assert_eq!(ctx.data(|d| d.get_temp::<ThumbKey>(key)).unwrap().3, app.session.time().0);
+        app.session.execute("file.closeProject", json!({})).unwrap();
     }
 
     /// #3301 review: while edits come fast the thumbnail's key is held back (it is of an

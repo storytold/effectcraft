@@ -104,6 +104,8 @@ page!(Previews {
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
     fast_previews: bool = false,
+    /// Hold property readouts during preview; active controls still read live values.
+    freeze_property_values_during_playback: bool = false,
     /// `faster` or `moreAccurate`.
     zoom_quality: String = "moreAccurate".into(),
     show_gpu_info: bool = false,

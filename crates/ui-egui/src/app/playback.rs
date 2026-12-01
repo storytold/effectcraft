@@ -23,6 +23,7 @@ impl EffectcraftApp {
         if preset.full_screen && self.ui.dock.is_docked(viewer) {
             self.ui.maximized = Some(viewer);
         }
+        self.preview_ui_generation = self.preview_ui_generation.wrapping_add(1);
         self.playback = Playback {
             playing: true,
             start_wall: now,
