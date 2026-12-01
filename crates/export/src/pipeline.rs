@@ -267,6 +267,9 @@ pub(crate) struct Cx<'a> {
     gpu_frames: Mutex<Option<(usize, String)>>,
     /// A frame has rendered on the GPU compositor: its memory can be measured.
     gpu_rendered: std::sync::atomic::AtomicBool,
+    /// Frames asked of the GPU compositor that ended with the GPU unavailable: they fell back
+    /// to the CPU after the job started.
+    gpu_fallback_frames: std::sync::atomic::AtomicU64,
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
@@ -404,6 +407,7 @@ impl<'a> Cx<'a> {
             choice: Mutex::new(None),
             gpu_frames: Mutex::new(None),
             gpu_rendered: Default::default(),
+            gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
             frame_times,
             overflowed: Mutex::new(vec![]),
@@ -447,7 +451,8 @@ impl<'a> Cx<'a> {
             audio_seconds: self.phases.measured(Stage::Audio),
             frames,
             frames_per_second: if wall > 0.0 { frames as f64 / wall } else { 0.0 },
-            renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| describe_choice(&c)),
+            renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
+            gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             encoder: describe_encoder(self.job.output),
         }
     }
@@ -463,7 +468,10 @@ impl<'a> Cx<'a> {
     fn fixed_choice(&self, env: Option<&str>) -> Option<Choice> {
         let fixed = |renderer, why| Some(Choice { renderer, gpu_ms: None, cpu_ms: None, why });
         if self.project_renderer() == crate::JobRenderer::Cpu {
-            return fixed(crate::JobRenderer::Cpu, "the project's renderer");
+            // A project that asks for the GPU but has no accelerator in this session (the headless
+            // CLI without `--gpu`) renders on the CPU: say so, not "the project's renderer".
+            let why = if self.project.settings.gpu_acceleration { "no GPU compositor is attached to this session" } else { "the project's renderer" };
+            return fixed(crate::JobRenderer::Cpu, why);
         }
         if self.deferred() {
             return fixed(crate::JobRenderer::Gpu, "the project's renderer");
@@ -505,7 +513,18 @@ impl<'a> Cx<'a> {
                 });
             }
         }
-        log::info!(target: "effectcraft_export", "{}: {}", self.job.options.label, describe_choice(&c));
+        log::info!(target: "effectcraft_export", "{}: {}", self.job.options.label, self.describe(&c));
+    }
+
+    /// [`describe_choice`] with the GPU adapter attached to a GPU project's job, so a log shows
+    /// which device was measured. It describes the choice made at the start: a later fallback to
+    /// the CPU is counted apart ([`Cx::timing`]).
+    fn describe(&self, c: &Choice) -> String {
+        let d = describe_choice(c);
+        match self.job.accel {
+            Some(a) if self.project.settings.gpu_acceleration => format!("{d}; attached GPU adapter: {}", a.name()),
+            _ => d,
+        }
     }
 
     /// The job's choice, once made.
@@ -562,9 +581,10 @@ impl<'a> Cx<'a> {
         r
     }
 
-    async fn render_at(&self, t: Tick, on: crate::JobRenderer) -> Image {
+    /// A frame at `t`, and whether the CPU rendered it because the GPU was lost meanwhile.
+    async fn render_at(&self, t: Tick, on: crate::JobRenderer) -> (Image, bool) {
         // With deferred GPU readbacks (a browser worker) the frame renders in passes.
-        effectcraft_render::passes::comp_frame(&self.renderer_on(on), self.job.comp, t).await
+        effectcraft_render::passes::comp_frame_noting_gpu_loss(&self.renderer_on(on), self.job.comp, t).await
     }
 
     /// Whether frames render in passes (an accelerator with deferred readbacks).
@@ -834,15 +854,26 @@ impl<'a> Cx<'a> {
     async fn frame_async_on(&self, comp: &Comp, i: u64, on: crate::JobRenderer) -> Image {
         let t0 = Instant::now();
         let gpu = on == crate::JobRenderer::Gpu && self.job.accel.is_some();
-        let img = match self.job.settings.sample(comp, i) {
+        let (img, lost) = match self.job.settings.sample(comp, i) {
             FrameSample::Progressive(t) => self.render_at(t, on).await,
             FrameSample::Fields { first, second, upper_first } => {
-                let a = self.render_at(first, on).await;
-                if second == first { a } else { interleave(&a, &self.render_at(second, on).await, upper_first) }
+                let (a, lost) = self.render_at(first, on).await;
+                if second == first {
+                    (a, lost)
+                } else {
+                    let (b, lost_b) = self.render_at(second, on).await;
+                    (interleave(&a, &b, upper_first), lost || lost_b)
+                }
             }
         };
         if gpu {
             self.gpu_rendered.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+
+        // Counted as the frame was rendered; a probe that picks the CPU drops its GPU frames
+        let chose_gpu = self.choice().is_some_and(|c| c.renderer == crate::JobRenderer::Gpu);
+        if lost && chose_gpu {
+            self.gpu_fallback_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         }
         let img = self.crop_resize(img);
         if let Some(ft) = &self.frame_times {
@@ -1432,6 +1463,145 @@ mod tests {
             options: Default::default(),
         };
         assert_eq!(Cx::new(&job).gpu_cap(), None, "no accelerator");
+    }
+
+    /// #3706: a project that asks for the GPU but renders in a session without an accelerator (the
+    /// headless CLI without `--gpu`) said "the project's renderer": the log gives the real reason.
+    /// With an accelerator the log names the adapter.
+    #[test]
+    fn the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter() {
+        if std::env::var_os(RENDERER_ENV).is_some() {
+            return;
+        }
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        use effectcraft_render::NoFootage;
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let accel = NoAccel;
+        let describe = |gpu: bool, with_accel: bool| {
+            let mut p = Project::default();
+            p.settings.gpu_acceleration = gpu;
+            let job = Job {
+                project: &p,
+                footage: &NoFootage,
+                expr: None,
+                accel: if with_accel { Some(&accel) } else { None },
+                comp: effectcraft_project::ItemId(0),
+                settings: &settings,
+                output: &output,
+                path: "/c/f_[#####].png",
+                sink: None,
+                nested_switches: true,
+                options: Default::default(),
+            };
+            let cx = Cx::new(&job);
+            cx.choice().map(|c| cx.describe(&c))
+        };
+        assert_eq!(describe(true, false).as_deref(), Some("Software Rendering (no GPU compositor is attached to this session)"));
+        assert_eq!(describe(false, true).as_deref(), Some("Software Rendering (the project's renderer)"));
+        assert_eq!(describe(false, false).as_deref(), Some("Software Rendering (the project's renderer)"));
+        // A GPU project with an accelerator measures first; the adapter shows once it chose.
+        assert_eq!(describe(true, true), None);
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: effectcraft_project::ItemId(0),
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: Default::default(),
+        };
+        let cx = Cx::new(&job);
+        cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(164.5), cpu_ms: Some(115.6), why: "measured on the first frames" });
+        assert_eq!(
+            cx.timing(1.0, 1).renderer,
+            "Software Rendering (measured on the first frames: GPU 164.5 ms/frame, CPU 115.6 ms/frame); attached GPU adapter: none"
+        );
+    }
+
+    /// An accelerator that renders the frames before `gpu_until`, each only once another frame
+    /// has lost the device, and loses the device on the first later frame (which falls back).
+    struct LostWhileRendering {
+        lost: AtomicBool,
+        gpu_until: Tick,
+    }
+    impl effectcraft_render::Accelerator for LostWhileRendering {
+        fn name(&self) -> String {
+            "lost".into()
+        }
+        fn comp_frame(&self, _r: &Renderer, _comp: effectcraft_project::ItemId, t: Tick) -> Option<Image> {
+            if t >= self.gpu_until {
+                self.lost.store(true, Ordering::Relaxed);
+                return None;
+            }
+
+            // Bounded: with a single render thread the sibling never runs meanwhile
+            let waited = Instant::now();
+            while !self.lost.load(Ordering::Relaxed) && waited.elapsed().as_secs() < 10 {
+                std::thread::yield_now();
+            }
+            Some(Image::new(16, 8))
+        }
+        fn supports_effect(&self, _id: &str) -> bool {
+            false
+        }
+        fn effects(&self, _chain: &[effectcraft_render::FxStep], _buf: &effectcraft_effects::Buf, _levels: Option<f32>) -> Option<effectcraft_effects::Buf> {
+            None
+        }
+        fn available(&self) -> bool {
+            !self.lost.load(Ordering::Relaxed)
+        }
+    }
+
+    /// #3732 review: a GPU job whose device becomes unavailable after it started keeps its
+    /// initial choice and attached adapter as such and reports the frames that fell back apart.
+    /// Two frames are in flight: frame 0 renders on the GPU while frame 1 loses the device.
+    #[test]
+    fn a_gpu_lost_after_the_start_is_reported_apart_from_the_initial_choice() {
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = true;
+        let comp = Comp::new(16, 8, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(12.0 / 25.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        let sink: &crate::Sink = &|_: &str, _: Vec<u8>| {};
+        let export = |renderer: Option<Backend>, gpu_until: Tick| {
+            let accel = LostWhileRendering { lost: AtomicBool::new(false), gpu_until };
+            let shared = Mutex::new(renderer);
+            let job = Job {
+                project: &p,
+                footage: &effectcraft_render::NoFootage,
+                expr: None,
+                accel: Some(&accel),
+                comp: cid,
+                settings: &settings,
+                output: &output,
+                path: "/l/f_[#####].png",
+                sink: Some(sink),
+                nested_switches: true,
+                options: crate::JobOptions { renderer: Some(&shared), gpu_frames: Some(2), ..Default::default() },
+            };
+            crate::export(&job, &mut |_| true).expect("export").timing
+        };
+
+        let chosen = export(Some(Backend::Gpu), Tick::from_seconds_f64(0.5 / 25.0));
+        let measured = std::env::var_os(RENDERER_ENV).is_none().then(|| export(None, Tick(0)));
+
+        assert_eq!(chosen.renderer, "GPU Acceleration (as the queue item's first output module); attached GPU adapter: lost");
+        assert_eq!((chosen.gpu_fallback_frames, chosen.frames), (11, 12), "frame 0 rendered on the GPU before the loss counted");
+        let line = chosen.summary();
+        assert!(line.contains("Initial compositor: GPU Acceleration"), "{line}");
+        assert!(line.contains("Later GPU fallback: 11 of 12 frames rendered on the CPU after the GPU became unavailable"), "{line}");
+        // Lost while Auto measures: the job picks the CPU and the GPU's measured frames are dropped
+        if let Some(measured) = measured {
+            assert!(measured.renderer.starts_with("Software Rendering (measured on the first frames"), "{}", measured.renderer);
+            assert_eq!(measured.gpu_fallback_frames, 0, "{}", measured.summary());
+        }
     }
 
     #[test]
