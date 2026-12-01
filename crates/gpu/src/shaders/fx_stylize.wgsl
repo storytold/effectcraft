@@ -219,7 +219,8 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    speed); f[1] = (time span, wavelength, height)
 // 12 CC Power Pin, full perspective (distort3::cc_power_pin): f[2..5] = inverse of the
 //    square → quad matrix (rows); f[5] = source rect in layer pixels (x0, y0, w, h);
-//    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion.
+//    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion;
+//    f[11] = (forward projective denominator coefficients, perspective).
 
 fn fxs_mesh_d(i: u32, j: u32) -> vec2<f32> {
     let k = (j * P.u[0].y + i) * 2u;
@@ -453,6 +454,11 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             var u = r0.x * x + r0.y * y + r0.z;
             var v = r1.x * x + r1.y * y + r1.z;
             let w = r2.x * x + r2.y * y + r2.z;
+            // As on the CPU, blending must not bring the inverse's back sheet into the source domain.
+            if (P.f[11].w > 0.0 && w <= 0.0) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
+            }
             if (w != 1.0 && w != 0.0) {
                 u = u / w;
                 v = v / w;
@@ -497,6 +503,12 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             u = clamp(u, bounds.x, bounds.z);
             v = clamp(v, bounds.y, bounds.w);
+            // The blended source must remain front-facing too; bilinear pinning has no pole.
+            let forward_w = P.f[11].x * u + P.f[11].y * v + P.f[11].z;
+            if (P.f[11].w > 0.0 && forward_w <= 0.0) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
+            }
             let rc = P.f[5];
             let lx = rc.x + u * rc.z;
             let ly = rc.y + v * rc.w;

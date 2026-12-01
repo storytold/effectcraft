@@ -270,6 +270,14 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let (bx, by) = bil(u, v);
             return src.sample_bilinear(bx + (m.x - bx) * persp, by + (m.y - by) * persp);
         }
+        // The inverse's far side is another projective sheet, not an extension of the layer.
+        // Reject it before blending, which could otherwise turn its UVs back into in-range samples.
+        if persp > 0.0 {
+            let w = inv.0[2][0] * px + inv.0[2][1] * py + inv.0[2][2];
+            if w <= 0.0 {
+                return [0.0; 4];
+            }
+        }
         let m = inv.apply(vec2(px, py));
         let (mut u, mut v) = (m.x, m.y);
         if persp < 1.0 {
@@ -296,6 +304,11 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
             v = bv + (v - bv) * persp;
         }
         if !(domain[0] - 1e-9..=domain[2] + 1e-9).contains(&u) || !(domain[1] - 1e-9..=domain[3] + 1e-9).contains(&v) {
+            return [0.0; 4];
+        }
+        // A partial-perspective inverse can also blend a front-side output into a
+        // back-facing source point. Pure bilinear pinning has no projective pole.
+        if persp > 0.0 && fwd.0[2][0] * u + fwd.0[2][1] * v + fwd.0[2][2] <= 0.0 {
             return [0.0; 4];
         }
         let lx = x0 + u * (x1 - x0);

@@ -6,7 +6,7 @@ use effectcraft_project::BitDepth;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, diff, effect_case, gpu, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -243,6 +243,57 @@ fn power_pin_negative_expansion_matches_cpu() {
                     ("perspective", n(perspective)),
                 ],
             );
+        }
+    }
+}
+
+#[test]
+fn power_pin_projective_pole_is_transparent_on_both_backends() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    for perspective in [100.0, 90.0, 40.0, 0.0] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        // The projective horizon is at y = 10.5: an exact pixel centre at full resolution.
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(-60.0)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        for scale in [1.0, 0.5] {
+            let mut buf = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            buf.pad(16);
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: true, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU pin kernel");
+            let pixel = |x: f64, y: f64| out.img.get((x * scale + out.offset[0]).floor() as i64, (y * scale + out.offset[1]).floor() as i64);
+            assert!(pixel(32.0, 4.0)[3] > 0.99, "front-facing quad: perspective {perspective}, scale {scale}");
+            if perspective >= 90.0 {
+                assert_eq!(pixel(32.0, 35.0), [0.0; 4], "back projective branch: perspective {perspective}, scale {scale}");
+            }
+            if perspective == 100.0 && scale == 1.0 {
+                assert_eq!(pixel(32.0, 10.0), [0.0; 4], "a zero inverse denominator cannot sample the layer");
+            }
+            if perspective == 40.0 {
+                assert_eq!(pixel(32.0, -5.0), [0.0; 4], "back-facing blended source, scale {scale}");
+                assert!(pixel(32.0, -1.0)[3] > 0.99, "front-facing expansion remains visible");
+            }
+            if perspective == 0.0 {
+                assert!(pixel(32.0, -3.0)[3] > 0.99, "bilinear expansion has no projective pole");
+            }
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "perspective {perspective}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
         }
     }
 }

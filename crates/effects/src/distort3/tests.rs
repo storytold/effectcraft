@@ -279,6 +279,32 @@ fn power_pin_positive_expansion_keeps_its_crop() {
     assert!(o.img.get(32, 20)[3] > 0.99);
 }
 
+// A small, already-padded adjustment buffer puts both sides of the projective horizon
+// within reach without allocating the maximum padding used for an unbounded expansion.
+fn pin_across_pole(perspective: f64) -> Buf {
+    let spec = crate::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let mut params = Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), crate::default_value(ps, size))).collect() };
+    for (id, value) in [
+        ("topLeft", pt(0.0, 2.5)),
+        ("topRight", pt(64.0, 2.5)),
+        ("bottomRight", pt(48.0, 6.5)),
+        ("bottomLeft", pt(16.0, 6.5)),
+        ("expandTop", num(-60.0)),
+        ("perspective", num(perspective)),
+    ] {
+        params.values.insert(id.to_string(), value);
+    }
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: true, env: Default::default() };
+    let mut b = Buf { img: Image::filled(64, 40, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale: 1.0 };
+    b.pad(16);
+    cc_power_pin(&ctx, b)
+}
+
+fn pin_pixel(b: &Buf, x: i64, y: i64) -> [f32; 4] {
+    b.img.get(x + b.offset[0] as i64, y + b.offset[1] as i64)
+}
+
 #[test]
 fn power_pin_padding_is_bounded_at_a_perspective_pole() {
     let q = [[0.0, 0.0], [64.0, 0.0], [48.0, 40.0], [16.0, 40.0]];
@@ -288,6 +314,35 @@ fn power_pin_padding_is_bounded_at_a_perspective_pole() {
     let allowed = crate::pad_within_budget(64, 40, requested);
     assert!((64_u64 + 2 * u64::from(allowed)) * (40 + 2 * u64::from(allowed)) <= 16_777_216);
     assert_eq!(power_pin_pad([[0.0; 2]; 4], uv, 1.0, [64, 40]), 0);
+    let out = pin_across_pole(100.0);
+    assert!(pin_pixel(&out, 32, 4)[3] > 0.99, "the front-facing quad still draws");
+    assert_eq!(pin_pixel(&out, 32, 35), [0.0; 4], "the far side of the horizon must not repeat the layer's top rows");
+}
+
+#[test]
+fn power_pin_partial_perspective_rejects_the_back_projective_branch() {
+    let out = pin_across_pole(90.0);
+    assert!(pin_pixel(&out, 32, 4)[3] > 0.99);
+    assert_eq!(pin_pixel(&out, 32, 35), [0.0; 4], "blending the inverse must not resurrect the back-facing branch");
+}
+
+#[test]
+fn power_pin_partial_perspective_rejects_a_back_facing_source() {
+    let out = pin_across_pole(40.0);
+    assert!(pin_pixel(&out, 32, -1)[3] > 0.99, "front-facing expansion remains visible");
+    assert_eq!(pin_pixel(&out, 32, -5), [0.0; 4], "the blended source coordinate must remain in the front projective domain");
+}
+
+#[test]
+fn power_pin_zero_perspective_keeps_bilinear_expansion_across_the_projective_pole() {
+    let out = pin_across_pole(0.0);
+    assert!(pin_pixel(&out, 32, -3)[3] > 0.99, "the bilinear mapping has no projective pole");
+}
+
+#[test]
+fn power_pin_zero_denominator_is_transparent() {
+    let out = pin_across_pole(100.0);
+    assert_eq!(pin_pixel(&out, 32, 10), [0.0; 4], "the inverse horizon lies exactly on this pixel centre");
 }
 
 #[test]

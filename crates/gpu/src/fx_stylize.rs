@@ -511,7 +511,8 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         let p = b.to_px(c);
         vec2(p.0, p.1)
     });
-    let Some(inv) = Mat3::square_to_quad(q).inverse() else { return Some(b) };
+    let fwd = Mat3::square_to_quad(q);
+    let Some(inv) = fwd.inverse() else { return Some(b) };
     let r = inv.0.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     let (sc, off) = (b.scale, b.offset);
     warp(
@@ -524,6 +525,7 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             p.f[5] = [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32];
             p.f[6] = [sc as f32, off[0] as f32, off[1] as f32, 0.0];
             p.f[10] = domain.map(|v| v as f32);
+            p.f[11] = [fwd.0[2][0] as f32, fwd.0[2][1] as f32, fwd.0[2][2] as f32, persp as f32];
             if persp < 1.0 {
                 let rel = |i: usize| [(q[i].x - q[0].x) as f32, (q[i].y - q[0].y) as f32];
                 let (q1, q2, q3) = (rel(1), rel(2), rel(3));
