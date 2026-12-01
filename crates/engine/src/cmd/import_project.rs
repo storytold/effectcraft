@@ -68,6 +68,17 @@ pub(crate) fn swatches_json(a: &swatches::Absorbed) -> Value {
     })
 }
 
+/// The warning for what a full project left out of an import, if anything (#3362). Import Project
+/// and Import Template both say it.
+pub(crate) fn skipped_warning(a: &swatches::Absorbed) -> Option<String> {
+    if a.skipped.is_empty() {
+        return None;
+    }
+    let what = if a.skipped.len() <= 3 { a.skipped.join(", ") } else { format!("{} in all", a.skipped.len()) };
+    // (a theme left out takes each swatch's colour in it along)
+    Some(format!("left out, as the project had no room for more swatches, palettes or themes: {what}"))
+}
+
 fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad(C, "missing `path` (.ecproj)"))?.to_string();
     let (mut sub, saved_by) = read_project(s, &path)?;
@@ -131,9 +142,7 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     for (was, now) in &absorbed.renamed {
         warnings.push(format!("its swatch “{was}” is now “{now}” (the project has one in other colours)"));
     }
-    if !absorbed.skipped.is_empty() {
-        warnings.push(format!("{} of its swatches and palettes were left out (the project holds as many as it can)", absorbed.skipped.len()));
-    }
+    warnings.extend(skipped_warning(&absorbed));
     s.toast(if warnings.is_empty() { format!("Imported {folder_name}") } else { format!("Imported {folder_name}: {}", warnings.join("; ")) });
     Ok(json!({
         "folder": folder.0,
