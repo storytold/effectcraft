@@ -858,6 +858,13 @@ impl<'a> Renderer<'a> {
             }
         }
         let mut mask_shapes = masks::shapes(ctx, layer);
+        if ctx.effects_in_comp(layer) {
+            let matrix = ctx.layer_to_comp(layer).0;
+            for point in mask_shapes.iter_mut().flat_map(|mask| mask.points.iter_mut()) {
+                let at = matrix.apply(vec2(point[0], point[1]));
+                *point = [at.x, at.y];
+            }
+        }
         if origin != [0.0; 2] {
             for q in mask_shapes.iter_mut().flat_map(|m| m.points.iter_mut()) {
                 *q = [q[0] - origin[0], q[1] - origin[1]];
@@ -1455,6 +1462,68 @@ impl<'a> Renderer<'a> {
         Some(buf)
     }
 
+    /// Shape masks stay in layer space. Their result is placed in comp coordinates before
+    /// effects. The effect stack grows the painted rectangle to its logical
+    /// comp-sized bounds when an effect needs that coverage.
+    fn effect_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        if !ctx.effects_in_comp(layer) {
+            return self.masked_source(ctx, layer);
+        }
+        // Keep the existing content and mask motion-blur policy in layer space. Reuse that
+        // source for the placement samples, so masks are rasterised once with their own mode.
+        let source = self.masked_source(ctx, layer)?;
+        let times = self.content_times(ctx, layer);
+        let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
+        let x0 = -source.offset[0] / source.scale;
+        let y0 = -source.offset[1] / source.scale;
+        let x1 = (source.img.width as f64 - source.offset[0]) / source.scale;
+        let y1 = (source.img.height as f64 - source.offset[1]) / source.scale;
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let bounds = times
+            .iter()
+            .filter_map(|time| {
+                let at = ctx.at(*time);
+                let matrix = at.layer_to_comp(layer).0;
+                let points = corners.map(|(x, y)| matrix.apply(vec2(x, y)));
+                let bounds = kurbo::Rect::new(
+                    points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min),
+                    points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min),
+                    points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max),
+                    points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max),
+                );
+                bounds.is_finite().then_some(bounds)
+            })
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(kurbo::Rect::ZERO)
+            .intersect(kurbo::Rect::new(0.0, 0.0, ctx.comp.width as f64, ctx.comp.height as f64));
+        let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return Some(empty());
+        }
+        let (scale, _, _) = solid_size(bounds.width().ceil() as u32, bounds.height().ceil() as u32, self.opts.scale);
+        // Use the comp pixel grid even when the transformed content starts between pixels.
+        let bounds = kurbo::Rect::new(
+            (bounds.x0 * scale).floor() / scale,
+            (bounds.y0 * scale).floor() / scale,
+            (bounds.x1 * scale).ceil() / scale,
+            (bounds.y1 * scale).ceil() / scale,
+        );
+        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return Some(empty()) };
+        let mut img = Image::new(width, height);
+        let weight = 1.0 / times.len() as f32;
+        for time in times {
+            let at = ctx.at(*time);
+            let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
+                * effectcraft_geom::Mat3::scale(vec2(scale, scale))
+                * at.layer_to_comp(layer).0
+                * effectcraft_geom::Mat3::scale(vec2(1.0 / source.scale, 1.0 / source.scale))
+                * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
+            effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight);
+        }
+        self.pipe.quantize(&mut img);
+        Some(Buf { img, offset, scale })
+    }
+
     /// Fully processed layer buffer (source → masks → effects → layer styles, flattened).
     /// Served from the layer cache when the layer's content key matches.
     pub fn layer_buf(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
@@ -1502,8 +1571,9 @@ impl<'a> Renderer<'a> {
         Renderer { whole_raster: true, ..*self }.source(ctx, layer)
     }
 
-    /// Layer-space pixels after masks and effects, including content outside the viewport.
-    /// Expression sampleImage reads this rather than the frame-oriented clipped buffer.
+    /// Pixels after masks and effects, including content outside the viewport. Effected 2D
+    /// shapes are in comp space (`EvalCtx::effects_in_comp`), other layers in layer space.
+    /// Expression sampleImage maps its layer-space queries into the returned pixel space.
     pub fn layer_content(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
         Renderer { whole_raster: true, ..*self }.content_buf(ctx, layer)
     }
@@ -1558,7 +1628,7 @@ impl<'a> Renderer<'a> {
         let (buf, files) = self.recorded(key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
-            let buf = r.masked_source(ctx, layer)?;
+            let buf = r.effect_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
@@ -1584,7 +1654,7 @@ impl<'a> Renderer<'a> {
         }
         let (buf, files) = self.recorded(key, |r| {
             let ctx = &r.with_reads(ctx);
-            let mut buf = r.masked_source(ctx, layer)?;
+            let mut buf = r.effect_source(ctx, layer)?;
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {

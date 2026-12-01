@@ -514,11 +514,12 @@ fn unscaled_text_rasterises_at_the_output_scale() {
     }
 }
 
-/// Effects on a shape layer run on its continuously rasterised pixels, still in layer space as
-/// with the switch off in After Effects: a 10 px square scaled 800% with a 2 px blur looks like
-/// an 80 px square with a 16 px blur, not a blurred bitmap enlarged afterwards (#751).
+/// A continuously rasterised shape is transformed before its effects (#4324). A 10 px square
+/// scaled 800% with a 2 px blur matches an 80 px square with the same 2 px blur. This also keeps
+/// the sharp geometry coverage of #751. Adobe documents the masks → transforms → effects order.
+/// https://helpx.adobe.com/after-effects/desktop/work-with-layers/manage-layers/layers.html
 #[test]
-fn effects_on_a_scaled_shape_follow_its_scale() {
+fn effects_on_a_scaled_shape_keep_comp_space_blur() {
     let run = |size: f64, scale: f64, blur: f64| {
         let mut p = project();
         let comp = Comp::new(200, 200, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
@@ -543,8 +544,9 @@ fn effects_on_a_scaled_shape_follow_its_scale() {
         render_frame(&p, cid, Tick::ZERO, 1.0)
     };
     let scaled = run(10.0, 800.0, 2.0);
-    let native = run(80.0, 100.0, 16.0);
+    let native = run(80.0, 100.0, 2.0);
     let d = max_diff(&scaled, &native);
     assert!(scaled.get(100, 100)[3] > 0.99 && scaled.get(70, 100)[3] > 0.05, "the blur spreads the edge");
+    assert!(scaled.get(59, 100)[3] > 0.01, "the comp-space blur reaches past the shape edge");
     assert!(d < 0.05, "scaled blurred shape differs from the native one by {d}");
 }

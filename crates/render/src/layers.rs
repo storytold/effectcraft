@@ -151,7 +151,7 @@ impl<'a> Renderer<'a> {
 
     /// Buffer pixel → output pixel matrix for the layer at the context time.
     fn buf_matrix(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> Mat3 {
-        let (l2c, _) = ctx.layer_to_comp(layer);
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0 };
         self.place_matrix(self.outer.map_or(l2c, |o| o * l2c), buf)
     }
 
@@ -216,7 +216,7 @@ impl<'a> Renderer<'a> {
         }
         let (outer, t) = self.outer_at(ctx, dt);
         let lctx = if self.mb_on(ctx, layer) { ctx.at(t) } else { *ctx };
-        let (l2c, _) = lctx.layer_to_comp(layer);
+        let l2c = if ctx.effects_in_comp(layer) { Mat3::IDENTITY } else { lctx.layer_to_comp(layer).0 };
         self.place_matrix(outer.map_or(l2c, |o| o * l2c), buf)
     }
 

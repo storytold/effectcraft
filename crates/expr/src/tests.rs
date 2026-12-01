@@ -1681,6 +1681,39 @@ fn sample_image_reads_rendered_pixels() {
     assert_close!(f.num(&code("thisComp.layer(\"B\").sampleImage([-50, -50])"), 0.0), 0.0);
 }
 
+#[test]
+fn sample_image_maps_shape_points_into_composition_effect_pixels() {
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let effect = effectcraft_effects::instantiate(spec, &mut Ids(&mut f.p.next_id), spec.name, [200.0, 100.0]);
+    f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap().props.sub_mut("effects").unwrap().children.push(effect.into());
+    let mut samples = Vec::new();
+    for y in [20.0, 80.0] {
+        f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap().props.prop_mut(POS).unwrap().value = Value::Vec3([160.0, y, 0.0]);
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.shape).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        let post = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap();
+        let source = crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], false, 0.0).unwrap();
+        assert!(source[0] > 0.99 && source[1] < 0.01 && source[3] > 0.99, "bare shape source {source:?}");
+        assert!(post[3] > 0.99);
+        samples.push(post[0]);
+    }
+    assert!(samples[1] > samples[0] + 0.4, "local origin samples its placed ramp colour: {samples:?}");
+    let layer = f.p.comp_mut(f.cid).unwrap().layer_mut(f.shape).unwrap();
+    layer.parent = Some(f.a);
+    layer.props.prop_mut(POS).unwrap().value = Value::Vec3([0.0; 3]);
+    let mut parented = Vec::new();
+    for y in [40.0, 70.0] {
+        f.p.comp_mut(f.cid).unwrap().layer_mut(f.a).unwrap().props.prop_mut(POS).unwrap().value = Value::Vec3([50.0, y, 0.0]);
+        let comp = f.p.comp(f.cid).unwrap();
+        let layer = comp.layer(f.shape).unwrap();
+        let ctx = EvalCtx::new(&f.p, f.cid, comp, Tick::ZERO);
+        parented.push(crate::sample::sample_image(ctx, f.cid, layer, [0.0; 2], [0.5; 2], true, 0.0).unwrap()[0]);
+    }
+    assert!(parented[1] > parented[0] + 0.2, "moving a parent invalidates the sampled pixels: {parented:?}");
+}
+
 /// The footage `sampleImage` renders is a file the evaluating render read (#3184): it is noted in
 /// the render's log, also when the sampled buffer comes from the per-thread cache.
 #[test]

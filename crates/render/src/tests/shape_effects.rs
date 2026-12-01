@@ -1,0 +1,164 @@
+//! Original synthetic shape/effect scenes for composition-space effect ordering (#4324).
+
+use effectcraft_keyframe::{Keyframe, ShapePath, Value};
+use effectcraft_project::build::{self, Ids};
+use effectcraft_project::{ItemId, LayerSource, MaskMode, Project};
+use effectcraft_time::{FrameRate, Tick};
+
+use super::setup;
+use crate::{Image, LayerCache, NoFootage, RenderOpts, Renderer, render_frame};
+
+fn scene() -> (Project, ItemId) {
+    let (mut project, comp_id, comp) = setup();
+    let mut layer = build::layer(&mut project, &comp, "Shape", LayerSource::Shape, (comp.width, comp.height), None);
+    let mut ids = Ids(&mut project.next_id);
+    let rect = build::shape_rect(&mut ids, [60.0, 40.0], [0.0, 0.0], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    let group = build::shape_group(&mut ids, "Rectangle", vec![rect, fill]);
+    layer.props.sub_mut("contents").unwrap().children.push(group.into());
+    let spec = effectcraft_effects::find("ec.generate.gradientramp").unwrap();
+    let effect = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [comp.width as f64, comp.height as f64]);
+    layer.props.sub_mut("effects").unwrap().children.push(effect.into());
+    project.comp_mut(comp_id).unwrap().layers.push(layer);
+    (project, comp_id)
+}
+
+fn same_pixels(actual: &Image, expected: &Image) {
+    assert_eq!((actual.width, actual.height), (expected.width, expected.height));
+    for (i, (a, b)) in actual.data.iter().zip(&expected.data).enumerate() {
+        for channel in 0..4 {
+            assert!((a[channel] - b[channel]).abs() < 1e-4, "pixel {i}, channel {channel}: {a:?} != {b:?}");
+        }
+    }
+}
+
+#[test]
+fn shape_effect_stays_anchored_to_comp_when_layer_transform_changes() {
+    let (mut project, comp_id) = scene();
+    let original = render_frame(&project, comp_id, Tick::ZERO, 1.0);
+    assert!(original.get(100, 55)[0] > original.get(100, 45)[0], "the ramp must vary across the shape");
+    for (position, scale, rotation) in [([110.0, 55.0, 0.0], 100.0, 0.0), ([100.0, 50.0, 0.0], 50.0, 0.0), ([100.0, 50.0, 0.0], 100.0, 45.0)] {
+        let layer = &mut project.comp_mut(comp_id).unwrap().layers[0];
+        layer.props.prop_mut("transform/position").unwrap().value = Value::Vec3(position);
+        layer.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([scale, scale, 100.0]);
+        layer.props.prop_mut("transform/rotation").unwrap().value = Value::Scalar(rotation);
+        let transformed = render_frame(&project, comp_id, Tick::ZERO, 1.0);
+        for y in [45, 50, 55] {
+            let actual = transformed.get(100, y);
+            let expected = original.get(100, y);
+            assert!(actual[3] > 0.99 && expected[3] > 0.99, "probe must be inside both shapes");
+            assert!((actual[0] - expected[0]).abs() < 1e-4, "comp-space ramp at y={y}: {actual:?} != {expected:?}");
+        }
+    }
+}
+
+#[test]
+fn small_shape_effect_input_keeps_a_sparse_composition_buffer() {
+    let (project, comp_id) = scene();
+    let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+    let ctx = renderer.eval_ctx(comp_id, Tick::ZERO).unwrap();
+    let input = renderer.layer_input(&ctx, &ctx.comp.layers[0], 0).unwrap();
+    assert!(input.img.width * input.img.height < ctx.comp.width * ctx.comp.height / 2);
+    let (x, y) = input.to_px([100.0, 50.0]);
+    assert!(input.img.get(x as i64, y as i64)[3] > 0.99, "the sparse buffer uses comp coordinates");
+}
+
+#[test]
+fn shape_effect_roi_and_cached_transform_match_the_full_render() {
+    let (mut project, comp_id) = scene();
+    let cache = LayerCache::default();
+    let render = |project: &Project, opts| {
+        let mut renderer = Renderer::new(project, &NoFootage, opts);
+        renderer.cache = Some(&cache);
+        renderer.comp_frame(comp_id, Tick::ZERO)
+    };
+    let _ = render(&project, RenderOpts { scale: 0.5, ..Default::default() });
+    project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([130.0, 60.0, 0.0]);
+    let full = Renderer::new(&project, &NoFootage, RenderOpts { scale: 0.5, ..Default::default() }).comp_frame(comp_id, Tick::ZERO);
+    same_pixels(&render(&project, RenderOpts { scale: 0.5, ..Default::default() }), &full);
+    let roi = render(&project, RenderOpts { scale: 0.5, roi: Some([40.0, 20.0, 60.0, 40.0]), ..Default::default() });
+    for y in 0..roi.height {
+        for x in 0..roi.width {
+            assert_eq!(roi.get(x as i64, y as i64), full.get(x as i64 + 20, y as i64 + 10));
+        }
+    }
+}
+
+#[test]
+fn transformed_shape_masks_opacity_and_cached_pixels_stay_with_the_shape() {
+    let (mut project, comp_id) = scene();
+    let mut ids = Ids(&mut project.next_id);
+    let mask = build::mask(&mut ids, "Left half", ShapePath::rect([-15.0, 0.0], 30.0, 40.0), MaskMode::Add, [255, 0, 0]);
+    let layer = &mut project.comp_mut(comp_id).unwrap().layers[0];
+    let effectcraft_project::Node::Group(effect) = &mut layer.props.sub_mut("effects").unwrap().children[0] else { panic!("effect group") };
+    effect.prop_mut("blend").unwrap().value = Value::Scalar(100.0);
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    layer.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+    let comp = project.comp(comp_id).unwrap().clone();
+    let mut parent = build::layer(&mut project, &comp, "Parent", LayerSource::Null, (100, 100), None);
+    parent.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    let parent_id = parent.id;
+    project.comp_mut(comp_id).unwrap().layers[0].parent = Some(parent_id);
+    project.comp_mut(comp_id).unwrap().layers.push(parent);
+    let cache = LayerCache::default();
+    for (position, parent_x) in [([100.0, 50.0, 0.0], 0.0), ([130.0, 60.0, 0.0], 0.0), ([130.0, 60.0, 0.0], 20.0)] {
+        project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3(position);
+        project.comp_mut(comp_id).unwrap().layer_mut(parent_id).unwrap().props.prop_mut("transform/position").unwrap().value =
+            Value::Vec3([parent_x, 0.0, 0.0]);
+        let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        renderer.cache = Some(&cache);
+        let actual = renderer.comp_frame(comp_id, Tick::ZERO);
+        let mut reference = project.clone();
+        reference.comp_mut(comp_id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.clear();
+        same_pixels(&actual, &render_frame(&reference, comp_id, Tick::ZERO, 1.0));
+        assert!(actual.get((position[0] + parent_x) as i64 - 10, position[1] as i64)[3] > 0.4);
+        assert!(actual.get((position[0] + parent_x) as i64 + 10, position[1] as i64)[3] < 0.01);
+    }
+}
+
+#[test]
+fn moving_shape_is_blurred_before_its_composition_effect() {
+    let (mut project, comp_id) = scene();
+    let comp = project.comp_mut(comp_id).unwrap();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = -180.0;
+    let layer = &mut comp.layers[0];
+    layer.switches.motion_blur = true;
+    let effectcraft_project::Node::Group(effect) = &mut layer.props.sub_mut("effects").unwrap().children[0] else { panic!("effect group") };
+    effect.prop_mut("blend").unwrap().value = Value::Scalar(100.0);
+    layer.props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Vec3([80.0, 50.0, 0.0])), Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Vec3([120.0, 50.0, 0.0]))];
+    let time = FrameRate::FPS_30.tick_of(1);
+    let blurred = render_frame(&project, comp_id, time, 1.0);
+    let sharp = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() }).comp_frame(comp_id, time);
+    assert!(blurred.get(65, 50)[3] > 0.01 && blurred.get(65, 50)[3] < 0.99);
+    assert!(sharp.get(65, 50)[3] < 0.01);
+}
+
+#[test]
+fn shape_effect_keeps_an_animated_masks_motion_blur_off() {
+    let (mut project, comp_id) = scene();
+    let mut ids = Ids(&mut project.next_id);
+    let mut mask = build::mask(&mut ids, "Moving mask", ShapePath::rect([0.0, 0.0], 20.0, 40.0), MaskMode::Add, [255, 0, 0]);
+    if let effectcraft_project::GroupKind::Mask { motion_blur, .. } = &mut mask.kind {
+        *motion_blur = effectcraft_project::MaskMotionBlur::Off;
+    }
+    mask.prop_mut("path").unwrap().keys = vec![
+        Keyframe::new(Tick::ZERO, Value::Path(ShapePath::rect([-20.0, 0.0], 20.0, 40.0))),
+        Keyframe::new(FrameRate::FPS_30.tick_of(2), Value::Path(ShapePath::rect([20.0, 0.0], 20.0, 40.0))),
+    ];
+    let comp = project.comp_mut(comp_id).unwrap();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = -180.0;
+    let layer = &mut comp.layers[0];
+    layer.switches.motion_blur = true;
+    layer.props.sub_mut("masks").unwrap().children.push(mask.into());
+    let effectcraft_project::Node::Group(effect) = &mut layer.props.sub_mut("effects").unwrap().children[0] else { panic!("effect group") };
+    effect.prop_mut("blend").unwrap().value = Value::Scalar(100.0);
+    let time = FrameRate::FPS_30.tick_of(1);
+    let actual = render_frame(&project, comp_id, time, 1.0);
+    let sharp = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() }).comp_frame(comp_id, time);
+    same_pixels(&actual, &sharp);
+}
