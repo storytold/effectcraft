@@ -152,6 +152,79 @@ fn set_text_with_a_range_creates_runs_and_undoes() {
 }
 
 #[test]
+fn text_stroke_order_changes_are_atomic_and_keep_legacy_behavior() {
+    let (mut s, t) = session("Hello World");
+    let fill_stroke =
+        |s: &mut Session, t| s.execute("prop.get", json!({"layer": t, "path": "text/moreOptions/fillStroke"})).unwrap()["value"].as_u64().unwrap();
+
+    s.execute_checked("layer.setText", json!({"layer": t, "strokeOrder": "allFillsOverAllStrokes"})).unwrap();
+    assert_eq!(fill_stroke(&mut s, t), 1);
+    s.execute_checked("layer.setText", json!({"layer": t, "range": [6, 11], "strokeOrder": "allStrokesOverAllFills"})).unwrap();
+    assert_eq!(fill_stroke(&mut s, t), 2);
+
+    s.execute_checked("layer.setText", json!({"layer": t, "strokeOverFill": true})).unwrap();
+    assert!(doc(&s, t).stroke_over_fill);
+    assert_eq!(fill_stroke(&mut s, t), 2, "the legacy flag alone does not change the layer order");
+
+    s.execute_checked("layer.setText", json!({"layer": t, "range": [6, 11], "size": 30, "strokeOrder": "fillOverStroke", "strokeOverFill": true})).unwrap();
+    assert_eq!(fill_stroke(&mut s, t), 0);
+    let d = doc(&s, t);
+    assert!(!d.stroke_over_fill, "the named order wins over the legacy flag");
+    assert_eq!((d.style_at(0).size, d.style_at(7).size), (60.0, 30.0), "other styles still respect the range");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(fill_stroke(&mut s, t), 2);
+    assert!(doc(&s, t).stroke_over_fill);
+    assert_eq!(doc(&s, t).style_at(7).size, 60.0);
+
+    s.execute_checked("layer.setText", json!({"layer": t, "strokeOrder": "strokeOverFill", "strokeOverFill": false})).unwrap();
+    assert_eq!(fill_stroke(&mut s, t), 0);
+    assert!(doc(&s, t).stroke_over_fill);
+
+    let err = s.execute_checked("layer.setText", json!({"layer": t, "strokeOrder": "invalid", "text": "changed"})).unwrap_err().to_string();
+    for order in ["fillOverStroke", "strokeOverFill", "allFillsOverAllStrokes", "allStrokesOverAllFills"] {
+        assert!(err.contains(order), "{err}");
+    }
+    assert_eq!(doc(&s, t).text, "Hello World");
+    assert_eq!(fill_stroke(&mut s, t), 0);
+
+    let new_t = s.execute_checked("layer.newText", json!({"text": "New", "strokeOrder": "allStrokesOverAllFills"})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(fill_stroke(&mut s, new_t), 2);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.active_comp().unwrap().layer(effectcraft_project::LayerId(new_t)).is_none());
+}
+
+#[test]
+fn layer_wide_text_stroke_order_does_not_key_source_text() {
+    let (mut s, t) = session("First");
+    animate_source(&mut s, t);
+    add_source_key(&mut s, t, 2.0, "Second");
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let keys = |s: &mut Session| s.execute("prop.get", json!({"layer": t, "path": "text/sourceText"})).unwrap()["keys"].clone();
+    let before = keys(&mut s);
+    s.execute_checked("layer.setText", json!({"layer": t, "strokeOrder": "allFillsOverAllStrokes"})).unwrap();
+    assert_eq!(keys(&mut s), before, "changing the layer option alone must not write any Source Text keys");
+}
+
+#[test]
+fn named_text_stroke_order_renders_like_the_character_panel() {
+    let (mut s, t) = session("WW");
+    s.execute_checked("layer.setText", json!({"layer": t, "size": 100, "fill": "#fff000", "stroke": "#002080", "strokeWidth": 24, "tracking": -120})).unwrap();
+    let pixels = |s: &Session| effectcraft_render::render_frame(&s.project, s.active_comp_id().unwrap(), s.time(), 1.0).data;
+
+    // The Character panel's all-glyph choices set this property directly.
+    let select_panel_order = |s: &mut Session, order| {
+        s.execute_checked("prop.set", json!({"layer": t, "path": "text/moreOptions/fillStroke", "value": order})).unwrap();
+        pixels(s)
+    };
+    let fills_over = select_panel_order(&mut s, 1);
+    let strokes_over = select_panel_order(&mut s, 2);
+    assert!(fills_over != strokes_over, "the thick outline visibly changes when the order changes");
+
+    s.execute_checked("layer.setText", json!({"layer": t, "strokeOrder": "allFillsOverAllStrokes"})).unwrap();
+    assert!(pixels(&s) == fills_over, "the named command paints the same order as the Character panel");
+}
+
+#[test]
 fn typing_deleting_and_caret_movement() {
     let (mut s, t) = session("abc def");
     s.execute("text.edit", json!({"layer": t})).unwrap();

@@ -634,7 +634,14 @@ indices): character attributes
 (`font`, `size`, `fill`, `tracking`, `kerning: metrics|optical|<1/1000 em>`, `tsume`,
 `baseline: superscript|subscript`, `allCaps`…) split the text into runs; paragraph attributes
 (`justify`, `indentLeft`, `indentFirst`, `spaceBefore`, `direction`, `composer`,
-`hangingPunctuation`…) apply to the paragraphs the range touches. Editing mirrors the Type tool:
+`hangingPunctuation`…) apply to the paragraphs the range touches.
+
+Both commands take `strokeOrder`: `fillOverStroke`, `strokeOverFill`,
+`allFillsOverAllStrokes` or `allStrokesOverAllFills`. It matches the Character panel and applies
+to the entire layer even when `layer.setText` also specifies a character range. It takes precedence
+over the legacy Boolean `strokeOverFill` when both are passed.
+
+Editing mirrors the Type tool:
 
 1. `layer.newText {"text":"", "box":[100,100,600,300], "edit":true}` makes paragraph text and
    starts editing (`position` instead of `box` makes point text; `vertical: true` vertical type).
