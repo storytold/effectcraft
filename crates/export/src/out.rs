@@ -28,6 +28,22 @@ pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> 
     }
 }
 
+/// A new file `<path>.<n>.part` for the first free `n`: an existing file is never opened.
+pub(crate) fn create_staged<'a>(path: &str) -> Result<(Out<'a>, String)> {
+    if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(io)?;
+    }
+    for n in 0..1000 {
+        let staged = format!("{path}.{n}.part");
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&staged) {
+            Ok(file) => return Ok((Out::File(BufWriter::new(file)), staged)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(io(e)),
+        }
+    }
+    Err(ExportError::Io(format!("no free staging file name beside {path}")))
+}
+
 /// Whether `path` already exists (never for a sink: it has no memory of earlier jobs).
 pub(crate) fn exists(sink: Option<&Sink>, path: &str) -> bool {
     sink.is_none() && std::path::Path::new(path).exists()
