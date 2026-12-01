@@ -495,6 +495,47 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
     return vec4<f32>((1.0 - da) * src.xyz + (1.0 - sa) * dst.xyz + sa * da * b, ao);
 }
 
+// color::blend_pixel_fill. Full Fill retains the legacy path, including its edge cases.
+fn special_fill(mode: u32) -> bool {
+    return mode == 5u || mode == 7u || mode == 9u || mode == 12u || mode == 14u || mode == 19u || mode == 20u || mode == 22u || mode == 23u;
+}
+
+fn blend_pixel_fill(mode: u32, dst: vec4<f32>, src: vec4<f32>, fill: f32, noise: f32, hdr: bool) -> vec4<f32> {
+    let f = clamp(fill, 0.0, 1.0);
+    if (f >= 1.0) { return blend_pixel(mode, dst, src, noise); }
+    if (!special_fill(mode)) { return blend_pixel(mode, dst, src * f, noise); }
+    let sa = src.w;
+    let da = dst.w;
+    if (f <= 0.0 || sa <= 0.0) { return dst; }
+    if (da <= 0.0) { return src * f; }
+    var cs = src.xyz / sa;
+    var cb = dst.xyz / da;
+    if (!supports_hdr(mode)) {
+        cs = clamp(cs, vec3<f32>(0.0), vec3<f32>(1.0));
+        cb = clamp(cb, vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+    var b: vec3<f32>;
+    if (mode == 22u) {
+        // Avoid multiply/subtract cancellation near full Fill, as on the CPU.
+        let offset = 1.0 - cs;
+        b = clamp((cb - offset) / (1.0 - f) + offset, vec3<f32>(0.0), vec3<f32>(1.0));
+    } else {
+        var neutral = 0.0;
+        if (mode == 5u || mode == 7u) { neutral = 1.0; }
+        if (mode == 19u || mode == 20u) { neutral = 0.5; }
+        b = non_separable(mode, cb, neutral + (cs - neutral) * f);
+        if (!hdr && (mode == 9u || mode == 14u)) { b = clamp(b, vec3<f32>(0.0), vec3<f32>(1.0)); }
+    }
+    return vec4<f32>((1.0 - sa) * dst.xyz + sa * da * b + (1.0 - da) * src.xyz * f, da + (1.0 - da) * sa * f);
+}
+
+// Fill is already present in the sampled content buffer (including projected 3D pixels).
+fn blend_prescaled_fill(mode: u32, dst: vec4<f32>, src: vec4<f32>, fill: f32, noise: f32, hdr: bool) -> vec4<f32> {
+    let f = clamp(fill, 0.0, 1.0);
+    if (f <= 0.0) { return dst; }
+    return blend_pixel_fill(mode, dst, src / f, f, noise, hdr);
+}
+
 // ---------------------------------------------------------------- colour (color crate)
 
 fn srgb_to_linear(v: f32) -> f32 {

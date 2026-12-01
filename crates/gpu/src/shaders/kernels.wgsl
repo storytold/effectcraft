@@ -75,7 +75,10 @@ fn warp_blend(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mode == 1u || mode == 2u) {
         n = hash_noise(u32(x), u32(y), seed);
     }
-    store_q(vec2<i32>(x, y), blend_pixel(mode, d, s, n), P.f[3].z, P.f[3].w);
+    var result: vec4<f32>;
+    if ((flags & 4u) != 0u) { result = blend_prescaled_fill(mode, d, s, P.f[5].x, n, (flags & 8u) != 0u); }
+    else { result = blend_pixel(mode, d, s, n); }
+    store_q(vec2<i32>(x, y), result, P.f[3].z, P.f[3].w);
 }
 
 // Blend `src` (same size) onto `aux` (Image::blend_from).
@@ -99,7 +102,10 @@ fn blend_full(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (mode == 1u || mode == 2u) {
         n = hash_noise(gid.x, gid.y, P.u[0].z);
     }
-    store_q(p, blend_pixel(mode, d, s, n), P.f[0].y, P.f[0].z);
+    var result: vec4<f32>;
+    if ((P.u[0].w & 1u) != 0u) { result = blend_prescaled_fill(mode, d, s, P.f[0].w, n, (P.u[0].w & 2u) != 0u); }
+    else { result = blend_pixel(mode, d, s, n); }
+    store_q(p, result, P.f[0].y, P.f[0].z);
 }
 
 // Track matte: `src` × matte factor of `aux`. u[0].x = 0 alpha, 1 alpha inverted, 2 luma,

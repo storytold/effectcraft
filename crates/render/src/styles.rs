@@ -103,6 +103,20 @@ pub fn active(ctx: &EvalCtx, layer: &Layer) -> bool {
     g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) || blending(ctx, layer) != Blending::default()
 }
 
+/// A separate Fill transfer for content with no enabled style paint. Styled layers retain
+/// their established render order; merely opening Blending Options must not change it.
+pub(crate) fn content_fill(ctx: &EvalCtx, layer: &Layer) -> Option<f32> {
+    if !layer.blend_mode.has_special_fill() {
+        return None;
+    }
+    let g = group(layer)?;
+    if g.groups().any(|s| s.enabled && s.match_id != st::BLENDING) {
+        return None;
+    }
+    let fill = blending(ctx, layer).fill;
+    (fill > 0.0 && fill < 1.0).then_some(fill)
+}
+
 /// Blend modes of the exterior passes [`render`] produces (Drop Shadow, then Outer Glow).
 pub fn pass_modes(ctx: &EvalCtx, layer: &Layer) -> Vec<BlendMode> {
     let Some(g) = group(layer) else { return vec![] };

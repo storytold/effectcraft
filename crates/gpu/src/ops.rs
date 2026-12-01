@@ -1,7 +1,7 @@
 //! Compositing primitives: each mirrors a CPU operation in `effectcraft-raster` /
 //! `effectcraft-render` and returns a new image (GPU images are immutable).
 
-use effectcraft_color::{BlendMode, Conversion};
+use effectcraft_color::{BlendMode, Conversion, FillBlend};
 use effectcraft_geom::{Mat3, Rect, vec2};
 use effectcraft_project::MatteKind;
 use effectcraft_raster::Sampling;
@@ -38,6 +38,7 @@ pub struct WarpOptions {
     pub mode: BlendMode,
     pub opacity: f32,
     pub seed: u32,
+    pub fill: Option<FillBlend>,
 }
 
 /// Draw `src` transformed by `m` onto `dst`, or accumulate it with a sample weight.
@@ -48,7 +49,7 @@ pub fn warp(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOpt
 /// [`warp`], clamping and quantising the result to `levels` (8/16 bpc: the comp after a layer,
 /// in the same pass).
 pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpOptions, accumulate: Option<f32>, levels: Option<f32>) -> GpuImage {
-    let WarpOptions { sampling, mode, opacity, seed } = opts;
+    let WarpOptions { sampling, mode, opacity, seed, fill } = opts;
     if src.width == 0 || src.height == 0 || opacity <= 0.0 {
         return dst.clone();
     }
@@ -77,7 +78,10 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     let (y0, y1) = (area.y0.max(0.0) as u32, area.y1.min(dst.height as f64) as u32);
     let mut p = Params::default();
     let clear = matches!(mode, BlendMode::StencilAlpha | BlendMode::StencilLuma);
-    let flags = u32::from(accumulate.is_some()) | if clear && accumulate.is_none() { 2 } else { 0 };
+    let flags = u32::from(accumulate.is_some())
+        | if clear && accumulate.is_none() { 2 } else { 0 }
+        | if fill.is_some() { 4 } else { 0 }
+        | if fill.is_some_and(|f| f.hdr) { 8 } else { 0 };
     p.u[0] = [mode_id(mode), sampling_id(sampling), seed, flags];
     let r = rows(&inv);
     p.f[0] = r[0];
@@ -85,6 +89,7 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
     p.f[2] = r[2];
     p.f[3] = [opacity, accumulate.unwrap_or(1.0), levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v)];
     p.f[4] = [x0 as f32, y0 as f32, x1 as f32, y1 as f32];
+    p.f[5][0] = fill.map_or(1.0, |f| f.amount);
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("warp_blend", &p, &img, Some(dst), &out, None);
     out.levels = levels;
@@ -94,9 +99,23 @@ pub fn warp_q(e: &mut Enc, dst: &GpuImage, src: &GpuImage, m: &Mat3, opts: WarpO
 /// `Image::blend_from`: blend `src` (same size) onto `dst`, clamping and quantising the result
 /// to `levels` when set (see [`warp_q`]).
 pub fn blend_full(e: &mut Enc, dst: &GpuImage, src: &GpuImage, mode: BlendMode, opacity: f32, seed: u32, levels: Option<f32>) -> GpuImage {
+    blend_full_fill(e, dst, src, FullBlendOptions { mode, opacity, seed, levels, fill: None })
+}
+
+pub struct FullBlendOptions {
+    pub mode: BlendMode,
+    pub opacity: f32,
+    pub seed: u32,
+    pub levels: Option<f32>,
+    pub fill: Option<FillBlend>,
+}
+
+/// [`blend_full`] with separate Fill for content that already contains the Fill scale.
+pub fn blend_full_fill(e: &mut Enc, dst: &GpuImage, src: &GpuImage, opts: FullBlendOptions) -> GpuImage {
+    let FullBlendOptions { mode, opacity, seed, levels, fill } = opts;
     let mut p = Params::default();
-    p.u[0] = [mode_id(mode), 0, seed, 0];
-    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), 0.0];
+    p.u[0] = [mode_id(mode), 0, seed, u32::from(fill.is_some()) | (u32::from(fill.is_some_and(|f| f.hdr)) << 1)];
+    p.f[0] = [opacity, levels.unwrap_or(0.0), levels.map_or(0.0, |v| 1.0 / v), fill.map_or(1.0, |f| f.amount)];
     let mut out = e.scratch(dst.width, dst.height);
     e.pixels("blend_full", &p, src, Some(dst), &out, None);
     out.levels = levels;

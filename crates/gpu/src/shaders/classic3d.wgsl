@@ -25,10 +25,10 @@ struct Plane {
     winv2: vec4<f32>,
     // Ambient, diffuse, specular, Blinn-Phong exponent.
     mat0: vec4<f32>,
-    // Metal, light transmission, opacity.
+    // Metal, light transmission, opacity, content Fill (when flag 8 is set).
     mat1: vec4<f32>,
     // First geometry, geometry count, flags (1 draw, 2 preserve transparency, 4 accepts
-    // lights), blend mode.
+    // lights, 8 separate Fill, 16 HDR Fill), blend mode.
     ints: vec4<u32>,
     // Casts shadows, accepts shadows (0 off, 1 on, 2 only), layer id, stack order.
     ints2: vec4<u32>,
@@ -463,7 +463,11 @@ fn classic3d(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (mode == 1u || mode == 2u) {
             n = hash_noise(u32(x), u32(y), pl.ints3.y);
         }
-        d = blend_pixel(mode, d, s, n);
+        if ((pl.ints.z & 8u) != 0u) {
+            d = blend_prescaled_fill(mode, d, s, pl.mat1.w, n, (pl.ints.z & 16u) != 0u);
+        } else {
+            d = blend_pixel(mode, d, s, n);
+        }
     }
     textureStore(out, pix, d);
 }
