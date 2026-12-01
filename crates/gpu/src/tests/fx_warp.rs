@@ -50,6 +50,55 @@ fn bezier_warp() {
 }
 
 #[test]
+fn page_turn_shading_is_continuous_at_the_fold() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpageturn").unwrap();
+    let mut img = effectcraft_raster::Image::new(64, 64);
+    img.data.fill([0.3, 0.2, 0.1, 0.5]);
+    let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
+    for direction in [0.0_f64, 315.0] {
+        let phi = direction.to_radians();
+        let normal = [-phi.sin(), phi.cos()];
+        for render in 0..3 {
+            let sample = |d: f64| {
+                let mut params = effectcraft_effects::Params { values: spec.params.iter().map(|p| (p.id.to_owned(), p.default.clone())).collect() };
+                for (key, value) in [
+                    ("foldPosition", pt(32.5 - d * normal[0], 32.5 - d * normal[1])),
+                    ("foldDirection", n(direction)),
+                    ("foldRadius", n(8.0)),
+                    ("render", e(render)),
+                    ("lightDirection", n(120.0)),
+                    ("backPageOpacity", n(40.0)),
+                ] {
+                    params.values.insert(key.into(), value);
+                }
+                let ctx = || effectcraft_effects::EffectCtx {
+                    params: &params,
+                    time: 0.0,
+                    layer_size: [64.0, 64.0],
+                    seed: 0,
+                    adjustment: false,
+                    env: Default::default(),
+                };
+                let cpu = (spec.render)(&ctx(), buf.clone());
+                let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU Page Turn");
+                let pixel = out.img.get(32, 32);
+                for (a, b) in pixel.into_iter().zip(cpu.img.get(32, 32)) {
+                    assert!((a - b).abs() < 0.0001, "CPU/GPU seam mismatch: {pixel:?}");
+                }
+                pixel
+            };
+            let flat = sample(-0.001);
+            let curled = sample(0.001);
+            assert!((flat[3] - 0.5).abs() < 0.0001);
+            for i in 0..4 {
+                assert!((flat[i] - curled[i]).abs() < 0.0001, "direction {direction}, render {render}: {flat:?} -> {curled:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn bend_it_and_page_turn() {
     effect_case("ec.distort.ccbendit", &[("bend", n(45.0))]);
     effect_case("ec.distort.ccbendit", &[("bend", n(-120.0)), ("start", pt(10.0, 30.0)), ("end", pt(55.0, 8.0)), ("renderPrestart", e(1))]);

@@ -675,7 +675,8 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
             cands[3] = Some((d, false, 1.0));
         } else {
             let a = (d / r).clamp(-1.0, 1.0).asin();
-            cands[1] = Some((PI * r - r * a, true, 0.6 + 0.4 * a.cos() as f32));
+            // Meet the flat back's 0.9 shade at the seam, avoiding a brightness step.
+            cands[1] = Some((PI * r - r * a, true, 0.6 + 0.3 * a.cos() as f32));
             let psi = (a / FRAC_PI_2) as f32;
             cands[2] = Some((r * a, false, 1.0 - 0.4 * psi * (0.5 + 0.5 * ldot)));
         }
@@ -1101,6 +1102,43 @@ mod tests {
     fn griddler_default_is_identity() {
         let img = test_img(32, 24);
         assert_eq!(run("ec.distort.ccgriddler", &[], img.clone()).img, img);
+    }
+
+    #[test]
+    fn page_turn_shading_is_continuous_at_the_fold() {
+        let mut img = Image::new(64, 64);
+        img.data.fill([0.3, 0.2, 0.1, 0.5]);
+        for direction in [0.0_f64, 90.0, 180.0, 315.0] {
+            let phi = direction.to_radians();
+            let n = [-phi.sin(), phi.cos()];
+            for radius in [4.0, 8.0] {
+                for render in 0..3 {
+                    let sample = |d: f64| {
+                        let out = run(
+                            "ec.distort.ccpageturn",
+                            &[
+                                ("foldPosition", Value::Vec2([32.5 - d * n[0], 32.5 - d * n[1]])),
+                                ("foldDirection", num(direction)),
+                                ("foldRadius", num(radius)),
+                                ("render", Value::Enum(render)),
+                                ("lightDirection", num(120.0)),
+                                ("backPageOpacity", num(40.0)),
+                            ],
+                            img.clone(),
+                        );
+                        out.img.get(32, 32)
+                    };
+                    // Both inverse maps meet at the fold. Their shading must meet too,
+                    // including translucent pages and the isolated front/back modes.
+                    let flat = sample(-0.001);
+                    let curled = sample(0.001);
+                    assert!((flat[3] - 0.5).abs() < 1e-6);
+                    for i in 0..4 {
+                        assert!((flat[i] - curled[i]).abs() < 0.0001, "direction {direction}, radius {radius}, render {render}: {flat:?} -> {curled:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
