@@ -325,8 +325,8 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
-        // A colon before the history's (untranslated) action name: "בטל: Comp1".
-        "he" => Some(("בטל:", "לא ניתן לבטל", "בצע שוב:", "לא ניתן לבצע שוב")),
+        // A colon before the history's (untranslated) action name: "ביטול: Comp1".
+        "he" => Some(("ביטול:", "לא ניתן לבטל", "ביצוע חוזר:", "לא ניתן לבצע שוב")),
         _ => None,
     };
     match e.command.as_str() {
@@ -482,12 +482,12 @@ pub(crate) fn submenu(app: &EffectcraftApp, source: &str, shown: String) -> Stri
         "he" => {
             if source == "Assign Shortcut to Workspace" {
                 if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("הקצה קיצור מקלדת לסביבת העבודה \"{name}\"");
+                    return format!("הקצאת קיצור מקלדת לסביבת העבודה \"{name}\"");
                 }
             } else if source == "Assign Shortcut to 3D View"
                 && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
             {
-                return format!("הקצה קיצור מקלדת לתצוגת התלת-ממד \"{name}\"");
+                return format!("הקצאת קיצור מקלדת לתצוגת התלת-ממד \"{name}\"");
             }
         }
         _ => {}
