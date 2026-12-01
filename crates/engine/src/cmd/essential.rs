@@ -976,13 +976,10 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         let r = s.execute("layer.addItem", json!({"comp": cid.0, "item": new_comp.0, "time": 0.0}))?;
         layer = r["layer"].clone();
     }
-    let note = super::import_project::skipped_warning(&absorbed);
-    s.toast(match &note {
-        Some(w) => format!("Imported template “{name}”: {w}"),
-        None => format!("Imported template “{name}”"),
-    });
+    let warnings = super::import_project::swatch_warnings(&absorbed);
+    s.toast(if warnings.is_empty() { format!("Imported template “{name}”") } else { format!("Imported template “{name}”: {}", warnings.join("; ")) });
     Ok(
-        json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed), "warnings": note.into_iter().collect::<Vec<_>>()}),
+        json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed), "warnings": warnings}),
     )
 }
 
