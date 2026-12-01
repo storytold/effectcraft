@@ -30,15 +30,26 @@ foreach ($c in $copies) {
 }
 New-Item -ItemType Directory -Force $BinDir | Out-Null
 
-$running = Get-Process -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith($BinDir, [StringComparison]::OrdinalIgnoreCase) }
-if ($running) {
-    $names = ($running | ForEach-Object { "$($_.ProcessName) ($($_.Id))" }) -join ", "
-    throw "close these first, Windows can't replace a running exe: $names (an MCP server stops when its Claude Code session ends)"
+# Windows can't overwrite a running exe, but it can rename one. MCP servers of open Claude Code
+# sessions keep running the old copy under its new name until their sessions restart; old copies
+# no process holds any more are deleted on the next install.
+foreach ($stale in Get-ChildItem $BinDir -Filter "*.old-*.exe" -ErrorAction SilentlyContinue) {
+    try { Remove-Item $stale.FullName -Force -ErrorAction Stop; Write-Host "removed $($stale.Name)" } catch { Write-Host "still in use, kept: $($stale.Name)" }
 }
-
+$stamp = Get-Date -Format "yyyyMMdd-HHmmss"
 foreach ($c in $copies) {
-    Copy-Item (Join-Path $release $c.from) (Join-Path $BinDir $c.to) -Force
-    Write-Host "copied $($c.from) -> $(Join-Path $BinDir $c.to)"
+    $dest = Join-Path $BinDir $c.to
+    if (Test-Path $dest) {
+        try {
+            Remove-Item $dest -Force -ErrorAction Stop
+        } catch {
+            $aside = "$([IO.Path]::GetFileNameWithoutExtension($c.to)).old-$stamp.exe"
+            Rename-Item $dest $aside -ErrorAction Stop
+            Write-Host "$($c.to) is running: moved aside as $aside (running sessions keep it until they restart)"
+        }
+    }
+    Copy-Item (Join-Path $release $c.from) $dest -Force
+    Write-Host "copied $($c.from) -> $dest"
 }
 # Copies from before the rename.
 foreach ($old in "effectcraft.exe", "effectcraft-cli.exe") {
