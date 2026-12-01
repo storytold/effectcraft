@@ -606,6 +606,10 @@ pub struct TextColorPick {
     pub field: String,
     /// Preserve the edited character range when focus moves from the panel to the viewer.
     pub range: Option<[usize; 2]>,
+    /// Without a range, the selected text layers when the pick was armed: the sample goes to
+    /// them even if the selection changes before the click (#2862). Empty: `layer` alone.
+    #[serde(default)]
+    pub layers: Vec<u64>,
 }
 
 /// Effects & Presets contents-menu options.
