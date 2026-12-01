@@ -17,8 +17,11 @@
 //!   the attributes it changed itself; the others follow the master's restyles. A Set of an
 //!   overridden Source Text rebases what it changed ([`TextDoc::rebase`]), so the value set
 //!   stays the instance's own. A keyframed override has a base per key
-//!   ([`EssentialBase::keys`]), recorded with the key's value, so a key that an edit moves
-//!   (keeping its value) takes its base along.
+//!   ([`EssentialBase::keys`]). Moving and deleting keys carry each key's base with it
+//!   ([`carry_text_key_bases`]), and the last key deleted or the key sampled when the stopwatch
+//!   is turned off leaves its base to the static value ([`keep_text_key_base`]); keys that look
+//!   identical can own different styles. Other edits that retime keys find a key's base by the
+//!   value recorded with it, then by time.
 //!   Ownership is kept per run and per paragraph: the base document
 //!   carries the base each run (or paragraph) of the instance follows
 //!   ([`TextDoc::follow_runs`], [`TextDoc::follow_paras`], empty in projects saved before and
@@ -343,12 +346,40 @@ pub fn preserve_text_key_base(layer: &mut Layer, uid: Uid, time: Tick) {
         return;
     }
     let key_time = key.time;
-    let GroupKind::Essential { bases, .. } = &mut g.kind else { return };
-    let Some(base) = bases.iter_mut().find(|b| b.prop == uid) else { return };
+    keep_text_key_base(layer, uid, key_time);
+}
+
+/// The style base of the Source Text override `uid` (a [`text_base_owner`]) whose key at layer
+/// time `key_time` becomes its static value (the stopwatch is turned off, or its last key is
+/// deleted): that key's base replaces the per-key bases.
+pub fn keep_text_key_base(layer: &mut Layer, uid: Uid, key_time: Tick) {
+    let Some(base) = text_base_mut(layer, uid) else { return };
     if let Some(key_base) = base.keys.iter().find(|b| b.time == key_time) {
         base.doc = key_base.doc.clone();
         base.keys.clear();
     }
+}
+
+/// Carry the per-key style bases of the Source Text override `uid` (a [`text_base_owner`])
+/// through an edit that moves or deletes its keys, so each key keeps its own base: keys that look
+/// identical can still differ in what they own. `to` maps a key's layer time before the edit to
+/// its time after it (`None`: deleted); the base of a key that a moved key replaced goes.
+pub fn carry_text_key_bases(layer: &mut Layer, uid: Uid, to: &HashMap<Tick, Option<Tick>>) {
+    let Some(base) = text_base_mut(layer, uid) else { return };
+    let landed: Vec<Tick> = to.values().flatten().copied().collect();
+    base.keys.retain_mut(|kb| match to.get(&kb.time) {
+        Some(Some(t)) => {
+            kb.time = *t;
+            true
+        }
+        Some(None) => false,
+        None => !landed.contains(&kb.time),
+    });
+}
+
+fn text_base_mut(layer: &mut Layer, uid: Uid) -> Option<&mut EssentialBase> {
+    let GroupKind::Essential { bases, .. } = &mut layer.props.sub_mut(GROUP)?.kind else { return None };
+    bases.iter_mut().find(|b| b.prop == uid)
 }
 
 /// Uids of the overridden master properties of a layer.
@@ -765,7 +796,9 @@ fn mark_overrides(before: &Project, after: &mut Project) {
 /// a copy of them) when they all have the same one, else (just added) it starts from the master
 /// as it is now.
 ///
-/// Keys carry no identity beyond time and value: two keys of equal value that trade times (Time
+/// Moving and deleting keys retime or drop their bases in the same edit
+/// ([`carry_text_key_bases`]), so there each key finds its own base at its time. Edits that don't
+/// carry them leave only time and value to go by: two keys of equal value that trade times (Time
 /// Reverse) cannot be told apart, so the bases stay with the times.
 fn key_bases(keys: &[Keyframe], bases: &[EssentialKeyBase]) -> Vec<Option<usize>> {
     let mut ordered: Vec<_> = bases.iter().enumerate().collect();

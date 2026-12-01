@@ -347,6 +347,54 @@ fn check_stopwatch_fill(use_mirror: bool) {
     assert_eq!(instance_value(&s, main, inst, control), (doc, true));
 }
 
+/// A key at 0 s that follows the master and one at 0.5 s that owns its red, made identical by a
+/// red master, with the follower alone selected: as [`two_keys`].
+fn follower_and_identical_owner() -> (Session, ItemId, u64, u64, ItemId, u64, u64) {
+    let (mut s, bubble, text, body, main, inst, uid) = two_keys(|doc| doc, |doc| TextDoc { fill: [1.0, 0.0, 0.0, 1.0], ..doc });
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#ff0000"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k[0].1, k[1].1, "the two keys look identical");
+    s.state.selected_keys.truncate(1);
+    (s, bubble, text, body, main, inst, uid)
+}
+
+/// The follower moves past the untouched owner: the owner keeps its own red, the follower turns
+/// green. Matching equal keys by time order used to hand the owner the follower's base.
+#[test]
+fn moving_a_follower_past_an_identical_owner_keeps_each_keys_style() {
+    let (mut s, bubble, text, _, main, inst, uid) = follower_and_identical_owner();
+    s.execute("keys.move", json!({"delta": 1.0})).unwrap();
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k.iter().map(|k| k.0).collect::<Vec<_>>(), vec![0.5, 1.0]);
+    assert_eq!(k[0].1.fill, [1.0, 0.0, 0.0, 1.0], "the untouched owner stays red");
+    assert_eq!(k[1].1.fill, [0.0, 1.0, 0.0, 1.0], "the moved follower turns green");
+}
+
+/// Deleting the follower leaves the owner its own base, so it stays red through a green restyle.
+#[test]
+fn deleting_a_follower_keeps_the_identical_owners_style() {
+    let (mut s, bubble, text, _, main, inst, uid) = follower_and_identical_owner();
+    s.execute("keys.delete", json!({})).unwrap();
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!((k.len(), k[0].1.fill), (1, [1.0, 0.0, 0.0, 1.0]), "the owner stays red");
+}
+
+/// Deleting both keys leaves the static value of the owner, deleted last: it keeps that key's
+/// base, so its red stays its own while the size still follows.
+#[test]
+fn deleting_the_last_key_keeps_its_style_in_the_static_value() {
+    let (mut s, bubble, text, body, main, inst, uid) = follower_and_identical_owner();
+    s.state.selected_keys.push(crate::KeyRef { layer: LayerId(inst), prop: uid, time: effectcraft_time::Tick::from_seconds_f64(0.5) });
+    s.execute("keys.delete", json!({})).unwrap();
+    assert!(key_docs(&s, main, inst, uid).is_empty());
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00", "size": 70})).unwrap();
+    let (doc, overridden) = instance_value(&s, main, inst, body);
+    assert!(overridden);
+    assert_eq!((doc.fill, doc.size), ([1.0, 0.0, 0.0, 1.0], 70.0));
+}
+
 /// Two keys on an override at 0 s and 0.5 s: (session, bubble, text layer, control, main,
 /// instance, property uid). `first` is the value of the first key, `second` of the second.
 fn two_keys(first: impl FnOnce(TextDoc) -> TextDoc, second: impl FnOnce(TextDoc) -> TextDoc) -> (Session, ItemId, u64, u64, ItemId, u64, u64) {
