@@ -240,6 +240,28 @@ impl<'a> Renderer<'a> {
         moves.then_some(times)
     }
 
+    /// Placement samples for a shape whose transform is baked before composition-space
+    /// effects. A returning path can agree at the content probe's first/middle/last times;
+    /// inspect every bounded shutter sample without changing source or mask sampling.
+    pub(crate) fn effect_source_times(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Vec<Tick>> {
+        if let Some(times) = self.content_times(ctx, layer) {
+            return Some(times);
+        }
+        if !ctx.effects_in_comp(layer) || !self.mb_on(ctx, layer) {
+            return None;
+        }
+        let sh = self.shutter(ctx);
+        if sh.angle <= 0.0 {
+            return None;
+        }
+        let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
+        let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
+        let matrix = |t| ctx.at(t).layer_to_comp(layer).0.0;
+        let first = matrix(*times.first()?);
+        let moves = times.iter().skip(1).any(|t| matrix(*t) != first);
+        moves.then_some(times)
+    }
+
     /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
     /// their bounds. Content that also changes its raster scale within the shutter, or would need
     /// an outsized buffer, is drawn once.
@@ -271,7 +293,7 @@ impl<'a> Renderer<'a> {
         // by this renderer: the switches it passes down (Switches Affect Nested Comps, the
         // precomp layers above, motion blur on) change those pixels, not just the layers' own.
         let k = if cache::reads_layers(ctx, layer) { cache::derive(k, self.nested_look()) } else { k };
-        let Some(times) = self.content_times(ctx, layer) else { return Some(k) };
+        let Some(times) = self.effect_source_times(ctx, layer) else { return Some(k) };
         times.iter().try_fold(cache::derive(k, 0x6d62_6c72), |d, t| Some(cache::derive(d, cache::layer_key(&ctx.at(*t), layer, 1.0, false, false)?)))
     }
 

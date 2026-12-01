@@ -247,3 +247,89 @@ fn shape_effect_off_comp_input_and_logical_domain_share_the_allocation_budget() 
     ));
     assert!(u64::from(w) * u64::from(h) <= 16_777_216, "source/domain cover {w}x{h} exceeds the working budget");
 }
+
+fn returning_transform_scene(parented: bool, excursion: f64) -> (Project, ItemId, Tick) {
+    let (mut project, comp_id) = scene();
+    // Compare the shutter average before output-depth rounding changes its arithmetic.
+    project.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+    let time = FrameRate::FPS_30.tick_of(1);
+    let keys = |base: f64| {
+        [-0.5, -0.25, 0.0, 0.25, 0.5]
+            .into_iter()
+            .zip([0.0, excursion, 0.0, -excursion, 0.0])
+            .map(|(fraction, x)| Keyframe::new(time + Tick::from_seconds_f64(fraction / 30.0), Value::Vec3([base + x, if parented { 0.0 } else { 50.0 }, 0.0])))
+            .collect()
+    };
+    if parented {
+        let comp = project.comp(comp_id).unwrap().clone();
+        let mut parent = build::layer(&mut project, &comp, "Parent", LayerSource::Null, (100, 100), None);
+        parent.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        parent.props.prop_mut("transform/position").unwrap().keys = keys(0.0);
+        let comp = project.comp_mut(comp_id).unwrap();
+        comp.layers[0].parent = Some(parent.id);
+        comp.layers.push(parent);
+    } else {
+        project.comp_mut(comp_id).unwrap().layers[0].props.prop_mut("transform/position").unwrap().keys = keys(100.0);
+    }
+    let comp = project.comp_mut(comp_id).unwrap();
+    comp.enable_motion_blur = true;
+    comp.shutter_angle = 360.0;
+    comp.shutter_phase = -180.0;
+    comp.motion_blur_samples = 9;
+    comp.layers[0].switches.motion_blur = true;
+    (project, comp_id, time)
+}
+
+fn sharp_shutter_average(project: &Project, comp_id: ItemId, time: Tick) -> Image {
+    let comp = project.comp(comp_id).unwrap();
+    let mut result = Image::new(comp.width, comp.height);
+    let renderer = Renderer::new(project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    for i in 0..9 {
+        let at = time + Tick::from_seconds_f64((i as f64 / 8.0 - 0.5) / 30.0);
+        let frame = renderer.comp_frame(comp_id, at);
+        for (dst, src) in result.data.iter_mut().zip(frame.data) {
+            for c in 0..4 {
+                dst[c] += src[c] / 9.0;
+            }
+        }
+    }
+    result
+}
+
+#[test]
+fn returning_shape_and_parent_transforms_keep_their_effect_motion_blur() {
+    for parented in [false, true] {
+        let (project, comp_id, time) = returning_transform_scene(parented, 40.0);
+        let actual = render_frame(&project, comp_id, time, 1.0);
+        let expected = sharp_shutter_average(&project, comp_id, time);
+        assert!(expected.get(45, 50)[3] > 0.01 && expected.get(45, 50)[3] < 0.99);
+        same_pixels(&actual, &expected);
+    }
+}
+
+#[test]
+fn shape_effect_cache_tracks_returning_shutter_paths_with_the_same_center() {
+    for parented in [false, true] {
+        let (first, comp_id, time) = returning_transform_scene(parented, 20.0);
+        let (second, _, _) = returning_transform_scene(parented, 60.0);
+        let center_key = |project: &Project| {
+            let renderer = Renderer::new(project, &NoFootage, RenderOpts::default());
+            let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+            crate::cache::layer_key(&ctx, &ctx.comp.layers[0], 1.0, false, true)
+        };
+        assert!(center_key(&first).is_some());
+        assert_eq!(center_key(&first), center_key(&second), "only the shutter path changes, not the center-time content key");
+        let cache = LayerCache::default();
+        let render = |project: &Project, cached| {
+            let mut renderer = Renderer::new(project, &NoFootage, RenderOpts::default());
+            if cached {
+                renderer.cache = Some(&cache);
+            }
+            renderer.comp_frame(comp_id, time)
+        };
+        let old = render(&first, true);
+        let expected = render(&second, false);
+        assert!(old.get(25, 50)[3] < 0.01 && expected.get(25, 50)[3] > 0.01, "different shutter excursions must change the image");
+        same_pixels(&render(&second, true), &expected);
+    }
+}

@@ -2250,4 +2250,5 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
     });
 }
 
+mod shape_effect_motion;
 mod shape_effect_off_comp;

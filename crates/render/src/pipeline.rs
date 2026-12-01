@@ -1472,7 +1472,7 @@ impl<'a> Renderer<'a> {
         // Keep the existing content and mask motion-blur policy in layer space. Reuse that
         // source for the placement samples, so masks are rasterised once with their own mode.
         let source = self.masked_source(ctx, layer)?;
-        let times = self.content_times(ctx, layer);
+        let times = self.effect_source_times(ctx, layer);
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
         let x0 = -source.offset[0] / source.scale;
         let y0 = -source.offset[1] / source.scale;
