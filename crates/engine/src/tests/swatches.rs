@@ -580,3 +580,64 @@ fn a_swatch_edit_changes_the_disk_cache_key_of_the_comp_that_links_it_and_no_oth
     assert_ne!(keys(&s).0, before.0);
     assert_eq!(keys(&s).1, before.1);
 }
+
+#[test]
+fn an_instance_control_cannot_be_linked_and_nothing_changes() {
+    let (mut s, show, inst, ctl, _) = card_and_instance();
+    run(&mut s, "swatch.new", json!({"name": "Sand", "color": "#c0a040"}));
+    let before = control_value(&s, show, inst, ctl);
+    let layer = s.project.comp(show).unwrap().layer(LayerId(inst)).unwrap();
+    let mut uid = None;
+    effectcraft_project::essential::group(layer).unwrap().walk("", &mut |_, p| {
+        if effectcraft_project::essential::control_of(&p.match_id) == Some(ctl) {
+            uid = Some(p.uid);
+        }
+    });
+    let json_before = s.project.to_json();
+    let err = s.execute_checked("swatch.link", json!({"comp": show.0, "layer": inst, "prop": uid.unwrap(), "swatch": "Sand"})).unwrap_err().to_string();
+    assert!(err.contains("source comp"), "{err}");
+    assert_eq!(control_value(&s, show, inst, ctl), before);
+    assert_eq!(s.project.to_json(), json_before);
+}
+
+#[test]
+fn an_import_with_no_room_says_what_it_left_out() {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/swatch-no-room");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (mut s, card, l) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.newTheme", json!({"palette": "Palette", "name": "Dark"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    run(&mut s, "essential.addProperty", json!({"layer": l, "path": FILL, "name": "Card Color"}));
+    let tpl = dir.join("Card.ectemplate").to_string_lossy().to_string();
+    run(&mut s, "essential.exportTemplate", json!({"comp": card.0, "path": tpl}));
+    let proj = dir.join("Card.ecproj");
+    std::fs::write(&proj, s.project.to_json()).unwrap();
+
+    // The project's palette holds as many themes as it can.
+    let mut t = Session::default();
+    run(&mut t, "comp.new", json!({"width": 16, "height": 16, "frameRate": 25, "duration": 2}));
+    run(&mut t, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    let mut next = t.project.next_id + 1000;
+    while t.project.swatches.palettes[0].themes.len() < effectcraft_project::swatches::MAX_THEMES {
+        let id = next;
+        next += 1;
+        let name = format!("Filler {next}");
+        std::sync::Arc::make_mut(&mut t.project).swatches.palettes[0].themes.push(effectcraft_project::swatches::Theme { id, name });
+    }
+    let toast = |t: &mut Session| {
+        t.drain_events().into_iter().find_map(|e| match e {
+            crate::Event::Toast { message, .. } => Some(message),
+            _ => None,
+        })
+    };
+    let r = run(&mut t, "essential.importTemplate", json!({"path": tpl, "addToComp": false}));
+    assert_eq!(r["swatches"]["skipped"], json!(["Dark (theme of Palette)"]));
+    let msg = toast(&mut t).unwrap();
+    assert!(msg.contains("left out") && msg.contains("themes") && msg.contains("Dark (theme of Palette)"), "{msg}");
+    assert_eq!(r["warnings"].as_array().unwrap().len(), 1);
+    run(&mut t, "file.importProject", json!({"path": proj.to_string_lossy()}));
+    let msg = toast(&mut t).unwrap();
+    assert!(msg.contains("left out") && msg.contains("themes") && msg.contains("Dark (theme of Palette)"), "{msg}");
+}

@@ -490,6 +490,11 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({"item": item, "swatch": id}));
     }
     let (cid, lid, uid) = prop_ref(s, p, c)?;
+    // An instance control is the instance's own value: rebuilding the group drops any link.
+    let in_group = s.project.comp(cid).and_then(|comp| comp.layer(lid)).and_then(effectcraft_project::essential::group).is_some_and(|g| g.find(uid).is_some());
+    if in_group {
+        return Err(bad(c, "an Essential Properties control can't be linked to a swatch (link the property in its source comp instead)"));
+    }
     s.edit("Link to Swatch", None, |proj, _| {
         let l = super::layer_mut(proj, cid, lid)?;
         let pr = l.props.find_mut(uid).ok_or_else(|| bad(c, "the property no longer exists"))?;
