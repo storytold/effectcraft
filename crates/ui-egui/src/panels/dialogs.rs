@@ -398,14 +398,17 @@ fn about_main(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, cmd: &mut
     let p = ui.painter();
     p.rect_filled(r, 10.0, Color32::from_rgb(0x1b, 0x22, 0x3c));
     crate::header::paint_logo(p, Rect::from_min_size(r.min + vec2(18.0, 20.0), vec2(56.0, 56.0)));
-    p.text(r.min + vec2(90.0, 34.0), Align2::LEFT_CENTER, crate::cosmic_brand::NAME, Tokens::semibold(24.0), Color32::WHITE);
-    p.text(
-        r.min + vec2(90.0, 62.0),
-        Align2::LEFT_CENTER,
-        format!("Version {}  •  {}", env!("CARGO_PKG_VERSION"), crate::cosmic_brand::TAGLINE),
-        Tokens::ui(12.0),
-        t.text_dim,
-    );
+    let channel = crate::channel::identity();
+    p.text(r.min + vec2(90.0, 34.0), Align2::LEFT_CENTER, crate::channel::name_for(channel), Tokens::semibold(24.0), Color32::WHITE);
+    // A Nightly build reports its prepared feed version and channel; stable keeps its Cargo version.
+    let version = match crate::channel::channel_label() {
+        Some(label) => format!("Version {} ({label})  •  {}", crate::channel::version(), crate::cosmic_brand::TAGLINE),
+        None => format!("Version {}  •  {}", crate::channel::version(), crate::cosmic_brand::TAGLINE),
+    };
+    p.text(r.min + vec2(90.0, 62.0), Align2::LEFT_CENTER, version, Tokens::ui(12.0), t.text_dim);
+    if let Some(line) = crate::channel::nightly_about_line() {
+        p.text(r.min + vec2(90.0, 80.0), Align2::LEFT_CENTER, line, Tokens::ui(11.0), t.text_faint);
+    }
     ui.add_space(12.0);
     ui.label(crate::cosmic_brand::ABOUT_BLURB);
     ui.add_space(14.0);
@@ -621,7 +624,7 @@ fn solid(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 .find(|(_, v)| (v - par).abs() < 1e-3)
                 .map(|p| p.0.to_string())
                 .unwrap_or_else(|| format!("{par:.2}"));
-            let r = craft_ui::ComboBox::from_id_salt("solid-par").width(240.0).selected_text(cur).show_ui(ui, |ui| {
+            let r = egui::ComboBox::from_id_salt("solid-par").width(240.0).selected_text(cur).show_ui(ui, |ui| {
                 for (label, v) in super::comp_settings::PIXEL_ASPECTS {
                     if ui.selectable_label((v - par).abs() < 1e-3, *label).clicked() {
                         par = *v;

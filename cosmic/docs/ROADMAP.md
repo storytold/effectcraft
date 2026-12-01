@@ -22,6 +22,7 @@ Kerjakan berurutan. Setiap fase punya kriteria selesai; jangan lanjut sebelum kr
 - [ ] Pengecekan update (`crates/ui-egui/src/lib.rs`, `UPDATE_APP`) masih memeriksa rilis EffectCraft. Matikan atau arahkan ke rilis Cosmic.
 - [ ] "Online Tutorials..." di menu Help masih membuka `getartcraft.com/apps/effectcraft`.
 - [ ] Perintah `help.discord`, `help.website`, `help.sibling` masih terdaftar (bisa dipanggil lewat command palette, CLI, MCP) walau tidak ada lagi di UI.
+- [ ] Teks channel **Nightly** dari upstream 0.26 masih menyebut EffectCraft/ArtCraft (pesan sesi Nightly di `apps/effectcraft/src/main.rs`, `profile_root.rs`, baris "Nightly channel, managed by ArtCraft Launcher" di `channel.rs`, `updates_ui.rs`). Cosmic tidak memakai channel Nightly (dijalankan ArtCraft Launcher), jadi belum diganti.
 - [x] **Sebelum Fase 1 memakai `--automation-read-root`:** test upstream `automation_roots_confine_the_footage_a_project_names` gagal di Windows (juga di upstream): footage dengan path relatif di luar read root tetap terbaca. Selidiki dan pastikan batas akses file AI benar di Windows (lihat `EFFECTCRAFT-NOTES.md`). **Selesai 2026-11-15:** bukan kebocoran, test upstream yang salah di Windows; test diperbaiki di `cosmic/fix-read-root`.
 
 ## Fase 1: Format resep dan penerjemah

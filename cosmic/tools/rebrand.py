@@ -72,9 +72,9 @@ EDITS = {
     "crates/host/src/app_dirs.rs": [
         exact("//!    everything in `<exe dir>/EffectCraftData`,", "//!    everything in `<exe dir>/CosmicData`,"),
         exact(
-            "//! 3. The platform convention: macOS `~/Library/Application Support/EffectCraft`, Windows\n"
+            "The platform convention: macOS `~/Library/Application Support/EffectCraft`, Windows\n"
             "//!    `%APPDATA%\\EffectCraft`, Linux `$XDG_CONFIG_HOME/effectcraft` or `~/.config/effectcraft`.",
-            "//! 3. The platform convention: macOS `~/Library/Application Support/Cosmic`, Windows\n"
+            "The platform convention: macOS `~/Library/Application Support/Cosmic`, Windows\n"
             "//!    `%APPDATA%\\Cosmic`, Linux `$XDG_CONFIG_HOME/cosmic` or `~/.config/cosmic`.\n"
             "//!\n"
             "//! Cosmic fork: the folder names differ from upstream EffectCraft so the two apps never share\n"
@@ -92,8 +92,6 @@ EDITS = {
     ],
     # Window title, message boxes and the runtime window/Dock icon.
     "apps/effectcraft/src/main.rs": [
-        exact('.with_title("EffectCraft")', '.with_title("Cosmic")'),
-        exact('        "EffectCraft",\n        options,', '        "Cosmic",\n        options,'),
         exact('"EffectCraft diagnostic report"', '"Cosmic diagnostic report"'),
         exact('"EffectCraft: graphics device lost"', '"Cosmic: graphics device lost"'),
         exact('file_dialogs::message("EffectCraft", message);', 'file_dialogs::message("Cosmic", message);'),
@@ -117,11 +115,17 @@ EDITS = {
     ],
     # The Windows executable's icon and version information.
     "apps/effectcraft/build.rs": [
-        exact("../../assets/app-icon/effectcraft.ico", "../../cosmic/assets/app-icon/cosmic.ico", count=2),
-        exact('.set("ProductName", "EffectCraft")', '.set("ProductName", "Cosmic")'),
         exact(
-            '.set("FileDescription", "EffectCraft motion graphics and visual effects")',
-            '.set("FileDescription", "Cosmic video editor (based on EffectCraft)")',
+            "cargo:rerun-if-changed=../../assets/app-icon/effectcraft.ico",
+            "cargo:rerun-if-changed=../../cosmic/assets/app-icon/cosmic.ico",
+        ),
+        exact(
+            '.set("ProductName", if nightly { "EffectCraft Nightly" } else { "EffectCraft" })',
+            '.set("ProductName", if nightly { "Cosmic Nightly" } else { "Cosmic" })',
+        ),
+        exact(
+            '.set("FileDescription", if nightly { "EffectCraft Nightly motion graphics" } else { "EffectCraft motion graphics and visual effects" })',
+            '.set("FileDescription", if nightly { "Cosmic Nightly video editor (based on EffectCraft)" } else { "Cosmic video editor (based on EffectCraft)" })',
         ),
         exact(
             '"Copyright (c) 2026 The EffectCraft contributors. MIT OR Apache-2.0."',
@@ -161,11 +165,20 @@ EDITS = {
         ),
     ],
     # The window title once a project is open ("Cosmic - <project>"), and its integration test.
-    "crates/ui-egui/src/panels/unsaved.rs": [
+    # Upstream 0.26 names the app in one place (window title, About, eframe's app name): the
+    # Cosmic name goes there instead of into each caller.
+    "crates/ui-egui/src/channel.rs": [
+        exact('LaunchIdentity::Stable => "EffectCraft",', "LaunchIdentity::Stable => crate::cosmic_brand::NAME,"),
+        exact('LaunchIdentity::NightlyV1 => "EffectCraft Nightly",', 'LaunchIdentity::NightlyV1 => "Cosmic Nightly",'),
         exact(
-            'format!("EffectCraft - {doc}{}", if app.session.is_dirty() { " *" } else { "" })',
-            'format!("{} - {doc}{}", crate::cosmic_brand::NAME, if app.session.is_dirty() { " *" } else { "" })',
+            'assert_eq!(super::name_for(super::LaunchIdentity::Stable), "EffectCraft");\n'
+            '        assert_eq!(super::name_for(super::LaunchIdentity::NightlyV1), "EffectCraft Nightly");',
+            'assert_eq!(super::name_for(super::LaunchIdentity::Stable), "Cosmic");\n'
+            '        assert_eq!(super::name_for(super::LaunchIdentity::NightlyV1), "Cosmic Nightly");',
         ),
+    ],
+    "apps/effectcraft/src/build_channel.rs": [
+        exact('"../../assets/app-icon/effectcraft.ico"', '"../../cosmic/assets/app-icon/cosmic.ico"', count=2),
     ],
     "crates/ui-egui/tests/it/ui_window_title.rs": [
         exact('starts_with("EffectCraft - ")', 'starts_with("Cosmic - ")', count=2),
@@ -173,12 +186,12 @@ EDITS = {
     "crates/ui-egui/src/panels/dialogs.rs": [
         exact('modal(ctx, "About EffectCraft",', 'modal(ctx, "About Cosmic",'),
         exact(
-            'Align2::LEFT_CENTER, "EffectCraft", Tokens::semibold(24.0), Color32::WHITE);',
-            "Align2::LEFT_CENTER, crate::cosmic_brand::NAME, Tokens::semibold(24.0), Color32::WHITE);",
+            'format!("Version {} ({label})  •  Motion graphics & VFX in pure Rust", crate::channel::version())',
+            'format!("Version {} ({label})  •  {}", crate::channel::version(), crate::cosmic_brand::TAGLINE)',
         ),
         exact(
-            'format!("Version {}  •  Motion graphics & VFX in pure Rust", env!("CARGO_PKG_VERSION")),',
-            'format!("Version {}  •  {}", env!("CARGO_PKG_VERSION"), crate::cosmic_brand::TAGLINE),',
+            'format!("Version {}  •  Motion graphics & VFX in pure Rust", crate::channel::version())',
+            'format!("Version {}  •  {}", crate::channel::version(), crate::cosmic_brand::TAGLINE)',
         ),
         exact(
             'ui.label(tr("A clean-room, open-source compositor for motion graphics and visual effects: native on macOS, Windows and Linux, and in the browser. Part of the ArtCraft family of creative apps."));',
@@ -264,6 +277,7 @@ MORE = {
         lines(r'^    \("EffectCraft on GitHub", .*$', "EffectCraft", "Cosmic", 11),
         lines(r'^    \("Stored, but not used by EffectCraft yet", .*$', "EffectCraft", "Cosmic", 8),
         lines(r'^    \("EffectCraft didn\'t quit normally last time\.", .*$', "EffectCraft", "Cosmic", 11),
+        lines(r'^    \("EffectCraft may use: [^\n]*$', "EffectCraft", "Cosmic", 16),
         lines(r'^    \(\n        "Hands-on tutorials that run inside EffectCraft\.[^\n]*\n[^\n]*\n    \),$', "EffectCraft", "Cosmic", 2),
         remove(row("Join the ArtCraft Discord"), 11),
         remove(row("Join the ArtCraft community on Discord"), 11),
@@ -338,7 +352,7 @@ MORE = {
     ],
     # Open/Save dialogs, crash and graphics messages (reports go to Cosmic's issue tracker).
     "apps/effectcraft/src/file_dialogs.rs": [
-        exact('"EffectCraft Project"', '"Cosmic Project"', count=4),
+        exact('"EffectCraft Project"', '"Cosmic Project"', count=6),
     ],
     "apps/effectcraft/src/main.rs": [
         exact("Reopen EffectCraft to recover them.", "Reopen Cosmic to recover them."),
@@ -363,7 +377,17 @@ MORE = {
     # Settings and Learn.
     "crates/ui-egui/src/panels/settings.rs": [
         exact('tr("Stored, but not used by EffectCraft yet")', 'tr("Stored, but not used by Cosmic yet")'),
+        # rustfmt lays the shorter chain out on two lines (upstream 0.26 added the or_else).
+        exact(
+            "                let tip = (!live)\n"
+            '                    .then(|| tr("Stored, but not used by Cosmic yet"))\n'
+            '                    .or_else(|| (key == "disk.networkFootageLocations").then(|| tr(LOCATIONS_HINT)));',
+            "                let tip =\n"
+            '                    (!live).then(|| tr("Stored, but not used by Cosmic yet")).or_else(|| (key == "disk.networkFootageLocations").then(|| tr(LOCATIONS_HINT)));',
+        ),
         exact("EffectCraft keeps", "Cosmic keeps", count=5),
+        # Upstream 0.26: the memory budget line (code and its test).
+        exact("EffectCraft may use:", "Cosmic may use:", count=4),
         exact('tr("Restart EffectCraft to finish")', 'tr("Restart Cosmic to finish")'),
         exact('tr("Needs a newer EffectCraft")', 'tr("Needs a newer Cosmic")'),
         exact('tr("EffectCraft didn\'t quit normally last time.")', 'tr("Cosmic didn\'t quit normally last time.")'),
@@ -414,8 +438,9 @@ def main() -> int:
             if status == "applied":
                 pending += 1
             print(f"{'todo' if check and status == 'applied' else 'ok  '}  {rel} #{i}: {status}")
-            if not check:
-                text = new_text
+            # Applied in memory under --check too, so an edit that builds on an earlier one (a
+            # rustfmt fix-up) is checked against the text it will really see.
+            text = new_text
         if not check:
             out = text.replace("\n", "\r\n") if crlf else text
             if out != raw:

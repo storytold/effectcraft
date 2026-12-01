@@ -14,7 +14,9 @@ Fitur baru sebaiknya berada di file atau modul baru, sehingga daftar ini tetap p
 
 ## Rebrand tampilan (Cosmic)
 
-Semua perubahan teks, ikon, dan folder pengaturan pada file upstream (**28 file**) dilakukan oleh **`cosmic/tools/rebrand.py`**. Ditambah 2 file yang diubah manual (`CLAUDE.md`, `ATTRIBUTION.md`, tabel di atas), totalnya 30 file upstream. Pengujian 2026-11-15: ke-27 file (sebelum `store.rs` ditambahkan) dikembalikan ke versi `upstream/main`, skrip dijalankan, hasilnya identik. Daftar persis setiap penggantian ada di variabel `EDITS` di skrip itu.
+Semua perubahan teks, ikon, dan folder pengaturan pada file upstream (**29 file**, sejak sinkron ke upstream 0.26.0) dilakukan oleh **`cosmic/tools/rebrand.py`**. Ditambah file yang diubah manual (tabel di atas), totalnya 32 file upstream. Pengujian 2026-12-01: ke-29 file dikembalikan ke versi `upstream/main` (0.26.0), skrip dijalankan, hasilnya identik.
+
+Sejak 0.26.0 upstream menamai aplikasi di **satu tempat**, `crates/ui-egui/src/channel.rs` (`name_for`), yang dipakai judul jendela utama, judul jendela saat proyek terbuka, nama di About, dan nama aplikasi eframe. Cosmic mengganti nama di situ (`cosmic_brand::NAME`), sehingga `unsaved.rs` tidak lagi di-patch dan `main.rs` serta `dialogs.rs` disentuh lebih sedikit. Daftar persis setiap penggantian ada di variabel `EDITS` di skrip itu.
 
 Saat sinkron upstream:
 1. Kalau salah satu file di bawah bentrok, ambil versi upstream (`git checkout --theirs <file>`), lalu jalankan `python -I cosmic/tools/rebrand.py`.
@@ -24,15 +26,17 @@ Saat sinkron upstream:
 | Tanggal | File | Alasan | Ringkasan perubahan |
 | --- | --- | --- | --- |
 | 2026-11-15 | `crates/host/src/app_dirs.rs` | Pengaturan tidak bercampur dengan EffectCraft | Folder `%APPDATA%\Cosmic`, `~/Library/Application Support/Cosmic`, `~/.config/cosmic`, portable `CosmicData`; test ikut disesuaikan |
-| 2026-11-15 | `apps/effectcraft/src/main.rs` | Nama dan ikon jendela | Judul jendela, nama app eframe, judul kotak pesan; ikon dari `cosmic/assets/app-icon/` |
+| 2026-11-15 | `apps/effectcraft/src/main.rs` | Nama dan ikon jendela | Judul kotak pesan; ikon dari `cosmic/assets/app-icon/`. Sejak 0.26.0 judul jendela dan nama app eframe datang dari `channel::name_for` |
 | 2026-11-15 | `apps/effectcraft/src/crash_report.rs` | Nama di pesan crash | "Cosmic stopped unexpectedly." |
-| 2026-11-15 | `apps/effectcraft/build.rs` | Ikon dan info versi `.exe` Windows | `cosmic.ico`, ProductName, FileDescription, LegalCopyright |
+| 2026-11-15 | `apps/effectcraft/build.rs` | Ikon dan info versi `.exe` Windows | `rerun-if-changed` untuk `cosmic.ico`, ProductName dan FileDescription (Stable dan Nightly), LegalCopyright |
 | 2026-11-15 | `crates/engine/src/cmd/frontend.rs`, `crates/engine/src/menus.rs` | Menu About | "About Cosmic..." |
 | 2026-11-15 | `crates/ui-egui/src/i18n.rs`, `crates/ui-egui/src/i18n/ui.rs` | Terjemahan menu About dan judul dialog About | Baris `app.about` (13 bahasa) dan "About EffectCraft" (11 bahasa): EffectCraft → Cosmic. Di `ui.rs` juga dihapus 11 blok terjemahan deskripsi About lama ("A clean-room, open-source compositor…"), karena test i18n menolak baris katalog yang tidak dipakai |
 | 2026-11-15 | `crates/ui-egui/src/lib.rs` | Mendaftarkan modul baru | Satu baris `pub(crate) mod cosmic_brand;` (isi modul di `crates/ui-egui/src/cosmic_brand.rs`, file milik Cosmic) |
 | 2026-11-15 | `crates/ui-egui/src/header.rs` | Lisensi merek ArtCraft mewajibkan fork membuang logo ArtCraft | Logo di bilah Tools dan About memakai `cosmic_brand::LOGO_PNG`; tooltip "About Cosmic" |
-| 2026-11-15 | `crates/ui-egui/src/panels/dialogs.rs` | Isi dialog About | Judul, nama, tagline, dan deskripsi dari `cosmic_brand` ("based on EffectCraft by the ArtCraft team") |
-| 2026-11-15 | `crates/ui-egui/src/panels/unsaved.rs` | Judul jendela setelah proyek dibuka | `"Cosmic - <proyek>"` lewat `cosmic_brand::NAME` |
+| 2026-11-15 | `crates/ui-egui/src/panels/dialogs.rs` | Isi dialog About | Judul, tagline di kedua baris versi, dan deskripsi dari `cosmic_brand` ("based on EffectCraft by the ArtCraft team"); nama dari `channel::name_for` sejak 0.26.0 |
+| ~~2026-11-15~~ | ~~`crates/ui-egui/src/panels/unsaved.rs`~~ | Tidak di-patch lagi sejak 2026-12-01 (upstream 0.26.0) | Judul jendela kini dari `channel::name_for` |
+| 2026-12-01 | `crates/ui-egui/src/channel.rs` | Nama pusat aplikasi (upstream 0.26.0) | `name_for`: Stable → `cosmic_brand::NAME`, Nightly → "Cosmic Nightly"; test-nya ikut |
+| 2026-12-01 | `apps/effectcraft/src/build_channel.rs` | Ikon `.exe` dipilih di sini sejak upstream 0.26.0 | `windows_icon_path` (dan test-nya) memakai `cosmic/assets/app-icon/cosmic.ico` |
 | 2026-11-15 | `crates/ui-egui/tests/it/ui_window_title.rs` | Test judul jendela mengikuti nama baru | Awalan yang dicek: `"Cosmic - "` |
 | 2026-11-15 | `crates/engine/src/home/links.rs` | Link Help, About, Home ke repo Cosmic | `GITHUB` dan `ISSUES` ke `RkzG/cosmic`; konstanta baru `UPSTREAM` ke `storytold/effectcraft` |
 | 2026-11-15 | `crates/engine/src/cmd/help.rs` | Label perintah Help | "Cosmic Help...", "Cosmic on GitHub", `help.appPage` menjadi "Based on EffectCraft" dan membuka `UPSTREAM`; `help.discord` dan `help.website` tidak lagi menyatakan menu Help (test menuntut menu yang dinyatakan ada di pohon menu), perintahnya tetap ada |
@@ -60,4 +64,4 @@ Saat sinkron upstream:
 
 | Tanggal | Versi upstream | Konflik | Penyelesaian |
 | --- | --- | --- | --- |
-| | | | |
+| 2026-12-01 | 0.26.0 (`upstream/main` `3e98b237`, 816 commit sejak `7cbefaf7`) | 8 file: `ATTRIBUTION.md`, `apps/effectcraft/build.rs`, `apps/effectcraft/src/main.rs`, `crates/host/src/app_dirs.rs`, `crates/ui-egui/src/panels/dialogs.rs`, `effects_presets.rs`, `settings.rs`, `unsaved.rs` | Semua file `rebrand.py` diambil dari upstream lalu skrip dijalankan ulang; 11 anchor diperbarui (judul dan nama lewat `channel::name_for`, ikon `.exe` lewat `build_channel.rs`, dua baris versi About, 6 filter dialog file, penomoran dokumentasi `app_dirs.rs`); teks memori baru "Cosmic may use" ditambahkan. `ATTRIBUTION.md`: versi upstream lalu bagian Cosmic ditempel ulang. Perbaikan test `automation` tergabung otomatis (upstream belum memperbaikinya) |
