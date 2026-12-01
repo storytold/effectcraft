@@ -68,15 +68,16 @@ pub(crate) fn swatches_json(a: &swatches::Absorbed) -> Value {
     })
 }
 
-/// The warning for what a full project left out of an import, if anything (#3362). Import Project
-/// and Import Template both say it.
-pub(crate) fn skipped_warning(a: &swatches::Absorbed) -> Option<String> {
-    if a.skipped.is_empty() {
-        return None;
+/// The warnings for what merging swatches renamed or left out of an import (#3362). Import Project
+/// and Import Template both say them.
+pub(crate) fn swatch_warnings(a: &swatches::Absorbed) -> Vec<String> {
+    let mut out: Vec<String> = a.renamed.iter().map(|(was, now)| format!("its swatch “{was}” is now “{now}” (the project has one in other colours)")).collect();
+    if !a.skipped.is_empty() {
+        let what = if a.skipped.len() <= 3 { a.skipped.join(", ") } else { format!("{} in all", a.skipped.len()) };
+        // (a theme left out takes each swatch's colour in it along)
+        out.push(format!("left out, as the project had no room for more swatches, palettes or themes: {what}"));
     }
-    let what = if a.skipped.len() <= 3 { a.skipped.join(", ") } else { format!("{} in all", a.skipped.len()) };
-    // (a theme left out takes each swatch's colour in it along)
-    Some(format!("left out, as the project had no room for more swatches, palettes or themes: {what}"))
+    out
 }
 
 fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
@@ -139,10 +140,7 @@ fn import_project(s: &mut Session, p: &Value) -> Result<Value> {
     if !missing.is_empty() {
         warnings.push(format!("{} footage file{} missing", missing.len(), if missing.len() == 1 { " is" } else { "s are" }));
     }
-    for (was, now) in &absorbed.renamed {
-        warnings.push(format!("its swatch “{was}” is now “{now}” (the project has one in other colours)"));
-    }
-    warnings.extend(skipped_warning(&absorbed));
+    warnings.extend(swatch_warnings(&absorbed));
     s.toast(if warnings.is_empty() { format!("Imported {folder_name}") } else { format!("Imported {folder_name}: {}", warnings.join("; ")) });
     Ok(json!({
         "folder": folder.0,

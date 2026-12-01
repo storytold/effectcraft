@@ -1000,12 +1000,9 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         layer = r["layer"].clone();
         instance = r["instance"].clone();
     }
-    let note = super::import_project::skipped_warning(&absorbed);
-    s.toast(match &note {
-        Some(w) => format!("Imported template “{name}”: {w}"),
-        None => format!("Imported template “{name}”"),
-    });
-    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed), "warnings": note.into_iter().collect::<Vec<_>>()});
+    let warnings = super::import_project::swatch_warnings(&absorbed);
+    s.toast(if warnings.is_empty() { format!("Imported template “{name}”") } else { format!("Imported template “{name}”: {}", warnings.join("; ")) });
+    let mut out = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed), "warnings": warnings});
     if !instance.is_null() {
         out["instance"] = instance;
     }
