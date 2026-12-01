@@ -20,12 +20,12 @@ fn time_reverse_handles_deserialized_tick_extremes() {
     // Tick's public serde representation can contain values beyond from_seconds_f64's cap.
     for (first, last) in [(i64::MIN, i64::MIN + 10), (i64::MAX - 10, i64::MAX), (i64::MIN, i64::MAX)] {
         let mut keys = vec![Keyframe::new(Tick(first), Value::Scalar(1.0)), Keyframe::new(Tick(last), Value::Scalar(2.0))];
-        time_reverse(&mut keys);
+        time_reverse(&mut keys, false);
         assert_eq!(keys[0].time, Tick(first));
         assert_eq!(keys[0].value, Value::Scalar(2.0));
         assert_eq!(keys[1].time, Tick(last));
         assert_eq!(keys[1].value, Value::Scalar(1.0));
-        time_reverse(&mut keys);
+        time_reverse(&mut keys, false);
         assert_eq!(keys[0].value, Value::Scalar(1.0));
     }
 }
@@ -567,10 +567,64 @@ fn time_reverse_mirrors_keys() {
     let mut keys =
         vec![Keyframe::new(s(1.0), Value::Scalar(0.0)).eased(), Keyframe::new(s(2.0), Value::Scalar(5.0)), Keyframe::new(s(4.0), Value::Scalar(10.0))];
     keys[0].out_interp = Interp::Hold;
-    time_reverse(&mut keys);
+    time_reverse(&mut keys, false);
     assert_eq!(keys.iter().map(|k| k.time.seconds().round() as i64).collect::<Vec<_>>(), vec![1, 3, 4]);
     assert_eq!(keys[0].value, Value::Scalar(10.0));
     assert_eq!(keys[2].in_interp, Interp::Hold);
+}
+
+/// #4273: a reversed animation plays the original backwards, so every sample of the reversed keys
+/// equals the original at the mirrored time. Value eases are signed slopes (their sign flips);
+/// spatial and Orientation eases are speeds along the path or arc (they stay positive).
+#[test]
+fn time_reverse_keeps_the_eased_curve_shape() {
+    let manual = |t: f64, v: Value, out: f64, inn: f64| {
+        let mut k = Keyframe::new(s(t), v).eased();
+        let n = k.out_ease.len();
+        k.out_ease = vec![Ease { speed: out, influence: 1.0 / 3.0 }; n];
+        k.in_ease = vec![Ease { speed: inn, influence: 1.0 / 3.0 }; n];
+        k
+    };
+    let assert_mirrored = |keys: &[Keyframe], arc: bool, eval: &dyn Fn(&[Keyframe], Tick) -> Value, tol: f64| {
+        let mut rev = keys.to_vec();
+        time_reverse(&mut rev, arc);
+        let (first, last) = (keys[0].time.0, keys[keys.len() - 1].time.0);
+        for i in 1..40 {
+            let t = first + (last - first) / 40 * i;
+            let (a, b) = (eval(keys, Tick(t)).components(), eval(&rev, Tick(first + last - t)).components());
+            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < tol), "at {i}/40: {a:?} vs reversed {b:?}");
+        }
+    };
+    let value = |keys: &[Keyframe], t: Tick| evaluate(keys, t, false).unwrap_or(Value::Scalar(f64::NAN));
+    // The issue's case: 36.25 at 0.25 s must come back at 0.75 s.
+    let issue = [manual(0.0, Value::Scalar(0.0), 160.0, 0.0), manual(1.0, Value::Scalar(100.0), 0.0, 40.0)];
+    assert!((evaluate(&issue, s(0.25), false).unwrap().as_f64() - 36.25).abs() < 1e-6);
+    assert_mirrored(&issue, false, &value, 1e-6);
+    // Three keys whose middle key has different in and out speeds.
+    let three = [manual(0.0, Value::Scalar(0.0), 20.0, 0.0), manual(1.0, Value::Scalar(50.0), 90.0, -30.0), manual(3.0, Value::Scalar(10.0), 0.0, 5.0)];
+    assert_mirrored(&three, false, &value, 1e-6);
+    // A non-spatial vector (Scale) whose components move in opposite directions.
+    let scale = [manual(0.0, Value::Vec2([0.0, 100.0]), 160.0, 0.0), manual(1.0, Value::Vec2([100.0, 0.0]), 0.0, -40.0)];
+    assert_mirrored(&scale, false, &value, 1e-6);
+    // A curved motion path with manual tangents and unequal speeds along it.
+    let mut path = [manual(0.0, Value::Vec2([0.0, 0.0]), 300.0, 0.0), manual(1.0, Value::Vec2([100.0, 0.0]), 0.0, 60.0)];
+    for k in &mut path {
+        k.out_ease.truncate(1);
+        k.in_ease.truncate(1);
+        k.spatial_auto = false;
+    }
+    path[0].spatial_out = [30.0, 60.0, 0.0];
+    path[1].spatial_in = [-20.0, 40.0, 0.0];
+    let spatial = |keys: &[Keyframe], t: Tick| evaluate(keys, t, true).unwrap_or(Value::Scalar(f64::NAN));
+    assert_mirrored(&path, true, &spatial, 1e-2);
+    // Orientation turns at a speed along the shortest arc.
+    let mut turn = [manual(0.0, Value::Vec3([0.0; 3]), 200.0, 0.0), manual(1.0, Value::Vec3([80.0, 0.0, 0.0]), 0.0, 30.0)];
+    for k in &mut turn {
+        k.out_ease.truncate(1);
+        k.in_ease.truncate(1);
+    }
+    let orientation = |keys: &[Keyframe], t: Tick| evaluate_orientation(keys, t).unwrap_or(Value::Scalar(f64::NAN));
+    assert_mirrored(&turn, true, &orientation, 1e-6);
 }
 
 proptest::proptest! {
