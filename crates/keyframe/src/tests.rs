@@ -620,3 +620,72 @@ fn mute_round_trips_and_survives_value_replacement() {
     assert!(keys[0].muted);
     assert_eq!(keys[0].value, Value::Scalar(2.0));
 }
+
+/// The position segment 0 → 1 through the arc-length table, whatever shortcut `segment_value` takes.
+fn table_position(keys: &[Keyframe], x: f64) -> [f64; 3] {
+    let (p0, p3) = (v3(&keys[0].value), v3(&keys[1].value));
+    let (_, out_t) = tangents_of(keys, 0);
+    let (in_t, _) = tangents_of(keys, 1);
+    let seg = SpatialSeg::new([p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3]);
+    seg.at_length(x * seg.length())
+}
+
+/// Arc-length tables built while `f` runs.
+fn tables_built_by(f: impl FnOnce()) -> usize {
+    let before = TABLES_BUILT.with(std::cell::Cell::get);
+    f();
+    TABLES_BUILT.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn straight_linear_position_skips_the_arc_table_and_matches_it() {
+    let (a, b) = ([3.0, 5.0, 0.0], [123.0, 45.0, -9.0]);
+    let two_keys = vec![Keyframe::new(s(0.0), Value::Vec3(a)), Keyframe::new(s(1.0), Value::Vec3(b))];
+    // Three collinear auto-Bezier keys: the first segment has non-zero handles that lie on its chord.
+    let line = vec![Keyframe::new(s(0.0), Value::Vec3(a)), Keyframe::new(s(1.0), Value::Vec3(b)), Keyframe::new(s(2.0), Value::Vec3([243.0, 85.0, -18.0]))];
+    for keys in [&two_keys, &line] {
+        let times: Vec<f64> = (1..=9).map(|i| i as f64 / 10.0).collect();
+        let mut got = vec![];
+        let built = tables_built_by(|| got = times.iter().map(|&t| evaluate(keys, s(t), true).unwrap().as_vec3()).collect());
+        assert_eq!(built, 0, "a straight linear segment needs no arc-length table");
+        for (&t, p) in times.iter().zip(&got) {
+            let chord = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+            let table = table_position(keys, t);
+            for k in 0..3 {
+                assert!((p[k] - chord[k]).abs() < 1e-9, "t={t} {p:?} vs chord {chord:?}");
+                assert!((p[k] - table[k]).abs() < 1e-6, "t={t} {p:?} vs table {table:?}");
+            }
+        }
+    }
+    assert!(tables_built_by(|| _ = table_position(&two_keys, 0.5)) == 1, "the helper really builds a table");
+}
+
+#[test]
+fn eased_straight_position_still_follows_the_arc_length_table() {
+    let (a, b) = ([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]);
+    let keys = vec![Keyframe::new(s(0.0), Value::Vec3(a)).eased(), Keyframe::new(s(1.0), Value::Vec3(b)).eased()];
+    let mut p = [0.0; 3];
+    let built = tables_built_by(|| p = evaluate(&keys, s(0.25), true).unwrap().as_vec3());
+    assert_eq!(built, 1);
+    // Easy Ease is slow at the start: a quarter of the time covers well under a quarter of the line.
+    assert!(p[0] > 0.0 && p[0] < 20.0 && p[1] == 0.0 && p[2] == 0.0, "{p:?}");
+}
+
+#[test]
+fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(2.0), Value::Vec2([400.0, 0.0]));
+    a.spatial_auto = false;
+    b.spatial_auto = false;
+    a.spatial_out = [50.0, -300.0, 0.0];
+    b.spatial_in = [80.0, 250.0, 0.0];
+    let keys = vec![a, b];
+    for t in [0.2, 0.5, 1.0, 1.7] {
+        let mut p = [0.0; 3];
+        let built = tables_built_by(|| p = evaluate(&keys, s(t), true).unwrap().as_vec3());
+        assert_eq!(built, 1, "t={t}");
+        let want = table_position(&keys, t / 2.0);
+        assert!((p[0] - want[0]).abs() < 1e-9 && (p[1] - want[1]).abs() < 1e-9, "t={t} {p:?} vs {want:?}");
+    }
+    assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
+}

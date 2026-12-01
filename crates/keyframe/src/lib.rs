@@ -253,6 +253,11 @@ fn on_chord(a: [f64; 3], c: [f64; 3], b: [f64; 3]) -> bool {
     (0.0..=1.0).contains(&t) && off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= dd * 1e-18
 }
 
+/// The point a fraction `f` of the way along the straight line from `a` to `b`.
+fn chord_at(a: [f64; 3], b: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+
 /// Spatial cubic segment with an arc-length table.
 struct SpatialSeg {
     p: [[f64; 3]; 4],
@@ -261,6 +266,12 @@ struct SpatialSeg {
 }
 
 const ARC_N: usize = 96;
+
+#[cfg(test)]
+thread_local! {
+    /// Arc-length tables built on this thread, so tests can tell a chord shortcut from a table walk.
+    static TABLES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// 5-point Gauss-Legendre nodes and weights on -1..1.
 const GAUSS: [(f64, f64); 5] = [
@@ -273,6 +284,8 @@ const GAUSS: [(f64, f64); 5] = [
 
 impl SpatialSeg {
     fn new(p: [[f64; 3]; 4]) -> SpatialSeg {
+        #[cfg(test)]
+        TABLES_BUILT.with(|n| n.set(n.get() + 1));
         let mut table = Vec::with_capacity(ARC_N + 1);
         table.push(0.0);
         let mut acc = 0.0;
@@ -634,7 +647,15 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
         let p3 = v3(&b.value);
         let (_, out_t) = tangents_of(keys, i);
         let (in_t, _) = tangents_of(keys, i + 1);
-        let seg = SpatialSeg::new([p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3]);
+        let ctrl = [p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3];
+        // A straight path (both handles on the chord, as auto-Bezier keys on a line have) is the
+        // chord itself: interpolate it exactly instead of through the arc-length table. With
+        // linear timing the progress is the time fraction, so the path length is not needed.
+        let straight = on_chord(p0, ctrl[1], p3) && on_chord(p0, ctrl[2], p3);
+        if straight && lin_out && lin_in {
+            return a.value.with_components(&chord_at(p0, p3, x));
+        }
+        let seg = SpatialSeg::new(ctrl);
         let len = seg.length();
         let f = if lin_out && lin_in || len <= 1e-12 {
             x
@@ -643,13 +664,7 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
             let ei = if lin_in { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i + 1, 0, true, false) };
             ease_progress(eo.speed * dur / len, eo.influence, ei.speed * dur / len, ei.influence, x)
         };
-        // A straight path (both handles on the chord, as auto-Bezier keys on a line have) is the
-        // chord itself: interpolate it exactly instead of through the arc-length table.
-        let p = if on_chord(p0, seg.p[1], p3) && on_chord(p0, seg.p[2], p3) {
-            [p0[0] + (p3[0] - p0[0]) * f, p0[1] + (p3[1] - p0[1]) * f, p0[2] + (p3[2] - p0[2]) * f]
-        } else {
-            seg.at_length(f * len)
-        };
+        let p = if straight { chord_at(p0, p3, f) } else { seg.at_length(f * len) };
         return a.value.with_components(&p);
     }
     if lin_out && lin_in {
