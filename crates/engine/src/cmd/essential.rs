@@ -976,8 +976,14 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         let r = s.execute("layer.addItem", json!({"comp": cid.0, "item": new_comp.0, "time": 0.0}))?;
         layer = r["layer"].clone();
     }
-    s.toast(format!("Imported template “{name}”"));
-    Ok(json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed)}))
+    let note = super::import_project::skipped_warning(&absorbed);
+    s.toast(match &note {
+        Some(w) => format!("Imported template “{name}”: {w}"),
+        None => format!("Imported template “{name}”"),
+    });
+    Ok(
+        json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name, "swatches": super::import_project::swatches_json(&absorbed), "warnings": note.into_iter().collect::<Vec<_>>()}),
+    )
 }
 
 /// Read a template's manifest without importing it (Essential Graphics / agents).
