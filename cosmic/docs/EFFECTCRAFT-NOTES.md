@@ -13,7 +13,7 @@ Uji dilakukan 15 November 2026 dengan EffectCraft **0.24.1** (rilis Windows, 763
 
 ## Jebakan yang sudah ditemukan
 
-- **Nama program Cosmic:** build lokal dipasang sebagai `D:\Coding\Cosmicin\cosmic.exe` dan `cosmic-cli.exe` (`cosmic/scripts/install-local.ps1`). Opsi CLI-nya sama dengan `effectcraft-cli`; contoh di bawah berlaku untuk keduanya.
+- **Nama program Cosmic:** build lokal dipasang sebagai `D:\Coding\Cosmic\bin\cosmic.exe` dan `cosmic-cli.exe` (`cosmic/scripts/install-local.ps1`). Opsi CLI-nya sama dengan `effectcraft-cli`; contoh di bawah berlaku untuk keduanya.
 - **CLI ikut terpasang di Windows** (`effectcraft-cli.exe` di folder instalasi) tapi tidak masuk PATH. Panggil dengan path lengkap atau `.\effectcraft-cli.exe` dari foldernya.
 - **File proyek memakai opsi `--project`**, bukan argumen di akhir. Contoh:
   `effectcraft-cli render --project "D:\Editing\EffectCraft\efectCraft.ecproj" --comp "Comp 1" --out test.mp4`

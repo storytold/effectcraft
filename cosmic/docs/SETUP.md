@@ -45,10 +45,10 @@ powershell -ExecutionPolicy Bypass -File cosmic/scripts/install-local.ps1
 
 Skrip ini:
 
-- menyalin `targetelease\effectcraft.exe` dan `effectcraft-cli.exe` ke `D:\Coding\Cosmicin` sebagai **`cosmic.exe`** dan **`cosmic-cli.exe`** (di `targetelease` namanya tetap nama Cargo upstream, supaya sinkron upstream tetap mudah);
+- menyalin `target\release\effectcraft.exe` dan `effectcraft-cli.exe` ke `D:\Coding\Cosmic\bin` sebagai **`cosmic.exe`** dan **`cosmic-cli.exe`** (di `target\release` namanya tetap nama Cargo upstream, supaya sinkron upstream tetap mudah);
 - mendaftarkan ulang server MCP scope user **`cosmic`** (headless, `--autosave`) dan **`cosmic-live`** (bridge ke port **9878**) ke `cosmic-cli.exe`.
 
-Mode `cosmic-live` butuh Cosmic dibuka dengan `D:\Coding\Cosmicin\cosmic.exe --control 9878`.
+Mode `cosmic-live` butuh Cosmic dibuka dengan `D:\Coding\Cosmic\bin\cosmic.exe --control 9878`.
 
 Windows tidak bisa menimpa exe yang sedang berjalan. Kalau skrip menolak karena `cosmic.exe` atau `cosmic-cli.exe` masih jalan, tutup aplikasinya dan sesi Claude Code yang memakai server MCP-nya, lalu ulangi.
 

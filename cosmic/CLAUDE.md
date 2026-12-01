@@ -72,7 +72,7 @@ Aturan ini **menggantikan** aturan CI di `AGENTS.md` upstream ("`cargo xtask ci`
 
 - Windows, laptop dengan RTX 4070 (laptop) dan RAM 32 GB.
 - EffectCraft rilis terpasang di `F:\Program\effectCraft` (CLI: `effectcraft-cli.exe`, belum masuk PATH), sebagai pembanding lewat server MCP `effectcraft` dan `effectcraft-live`.
-- Build lokal Cosmic dipasang di `D:\Coding\Cosmicin` sebagai `cosmic.exe` dan `cosmic-cli.exe` lewat `cosmic/scripts/install-local.ps1`, yang juga mendaftarkan server MCP `cosmic` dan `cosmic-live` (port 9878). Di `targetelease` namanya tetap `effectcraft.exe` dan `effectcraft-cli.exe`.
+- Build lokal Cosmic dipasang di `D:\Coding\Cosmic\bin` sebagai `cosmic.exe` dan `cosmic-cli.exe` lewat `cosmic/scripts/install-local.ps1`, yang juga mendaftarkan server MCP `cosmic` dan `cosmic-live` (port 9878). Di `target\release` namanya tetap `effectcraft.exe` dan `effectcraft-cli.exe`.
 - Proyek uji ada di `D:\Editing\EffectCraft\` dan `D:\Editing\EffectCraft\mcp-test\`.
 - Shell utama PowerShell. Lihat jebakan PowerShell di `cosmic/docs/EFFECTCRAFT-NOTES.md`.
 
