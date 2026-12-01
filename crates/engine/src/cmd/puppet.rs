@@ -180,7 +180,9 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         PinKind::Overlap => "Add Overlap Pin",
         _ => "Add Puppet Pin",
     };
-    let (fx, mesh, pin) = s.edit(label, None, |proj, st| {
+    // `merge`: a press-drag that places the pin and then moves it (`puppet.movePin` with the same
+    // key) is one undo step, as in After Effects.
+    let (fx, mesh, pin) = s.edit(label, merge_p(p), |proj, st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
         let fxg = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;
@@ -696,7 +698,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Puppet Pin",
             [],
             None,
-            "{layer?, kind?: position|advanced|bend|starch|overlap, position: [x,y] (effect space), time? (s) | frame?, mesh?: uid, newMesh?, density?, expansion?, triangles?}",
+            "{layer?, kind?: position|advanced|bend|starch|overlap, position: [x,y] (effect space), time? (s) | frame?, mesh?: uid, newMesh?, density?, expansion?, triangles?, merge?}",
             has_comp,
             add_pin
         ),

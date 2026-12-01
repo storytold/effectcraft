@@ -1973,6 +1973,99 @@ fn puppet_press_where_the_deformed_layer_is_empty_is_a_marquee_not_a_copy() {
     assert_eq!(rig(&mut h), (1, 3));
 }
 
+/// A Box with no Plate behind it, the given Puppet tool active: (harness, the Box's layer id).
+fn puppet_tool_harness(tool: Tool) -> (Harness<'static, EffectcraftApp>, u64) {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    s.execute("edit.clear", json!({"layers": ["Plate"]})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Box"]})).unwrap();
+    let id = s.state.selected_layers[0].0;
+    h.state_mut().ui.tool = tool;
+    h.run_steps(2);
+    (h, id)
+}
+
+/// The Box's pins (puppet.info): (kind, rest, position) each.
+fn puppet_pins(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> Vec<(String, [f64; 2], [f64; 2])> {
+    let info = h.state_mut().session.execute("puppet.info", json!({"layer": layer})).unwrap();
+    let xy = |v: &serde_json::Value| [v[0].as_f64().unwrap_or(f64::NAN), v[1].as_f64().unwrap_or(f64::NAN)];
+    info["meshes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["pins"].as_array().unwrap().clone())
+        .map(|p| (p["kind"].as_str().unwrap().to_owned(), xy(&p["rest"]), xy(&p["position"])))
+        .collect()
+}
+
+/// A press on the art with a Puppet pin tool places the pin and, while the button stays down,
+/// drags it (After Effects): one gesture, one undo step. It used to take a click to place the
+/// pin and a second press to move it. Position and Advanced pins carry the mesh to the release
+/// point; Starch and Overlap pins are placed there; a Bend pin (no position) stays where the
+/// button went down.
+#[test]
+fn puppet_press_drag_on_the_art_places_and_drags_one_pin() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    for (tool, kind, label) in [
+        (Tool::Puppet, "position", "Add Puppet Pin"),
+        (Tool::PuppetAdvanced, "advanced", "Add Puppet Pin"),
+        (Tool::PuppetStarch, "starch", "Add Starch Pin"),
+        (Tool::PuppetOverlap, "overlap", "Add Overlap Pin"),
+        (Tool::PuppetBend, "bend", "Add Puppet Pin"),
+    ] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let undo = h.state().session.history.undo.len();
+        // The Box's layer (20, 20) is comp (300, 160); the drag ends on layer (60, 60).
+        let (from, to) = (screen(&h, [300.0, 160.0]), screen(&h, [340.0, 200.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let pins = puppet_pins(&mut h, id);
+        assert_eq!(pins.len(), 1, "{kind}: one pin, placed on the press: {pins:?}");
+        let (k, rest, position) = pins[0].clone();
+        assert_eq!(k, kind);
+        match kind {
+            "position" | "advanced" => {
+                assert!(near(rest, [20.0, 20.0]), "{kind}: the pin holds the pressed point: {rest:?}");
+                assert!(near(position, [60.0, 60.0]), "{kind}: and carried it to the release point: {position:?}");
+            }
+            "bend" => assert!(near(rest, [20.0, 20.0]), "{kind}: stays where it was placed: {rest:?}"),
+            _ => assert!(near(rest, [60.0, 60.0]) && near(position, [60.0, 60.0]), "{kind}: placed at the release point: {rest:?} {position:?}"),
+        }
+        let pin = placed_pin(&h);
+        assert_eq!(h.state().session.state.selected_props, vec![(LayerId(id), pin)], "{kind}: the new pin is selected");
+        let hist = &h.state().session.history;
+        assert_eq!(hist.undo.len(), undo + 1, "{kind}: placing and dragging is one undo step");
+        assert_eq!(hist.undo.last().map(|(l, _)| l.as_str()), Some(label));
+        // Undo takes the whole gesture back.
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert!(puppet_pins(&mut h, id).is_empty(), "{kind}: undo removes the pin");
+    }
+}
+
+/// A plain click with a Puppet pin tool still just adds a pin where it is clicked (one undo step),
+/// and a second press-drag is its own undo step.
+#[test]
+fn puppet_click_adds_a_pin_at_the_click_and_the_next_drag_is_its_own_step() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    let (mut h, id) = puppet_tool_harness(Tool::Puppet);
+    let undo = h.state().session.history.undo.len();
+    let at = screen(&h, [300.0, 160.0]);
+    click(&mut h, at);
+    let pins = puppet_pins(&mut h, id);
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert!(near(pins[0].1, [20.0, 20.0]) && near(pins[0].2, [20.0, 20.0]), "at the click, nothing moved: {pins:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1);
+    // A press-drag elsewhere on the art: a second pin, a second step; the first pin stays put.
+    let (from, to) = (screen(&h, [350.0, 200.0]), screen(&h, [330.0, 180.0]));
+    hold_drag(&mut h, from, to, Default::default());
+    let pins = puppet_pins(&mut h, id);
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    assert!(near(pins[0].2, [20.0, 20.0]), "the first pin stays: {pins:?}");
+    assert!(near(pins[1].1, [70.0, 60.0]) && near(pins[1].2, [50.0, 40.0]), "the second followed the drag: {pins:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 2);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(puppet_pins(&mut h, id).len(), 1, "undo takes back the drag's pin only");
+}
+
 /// Filled circles painted this frame (flattening nested shape lists).
 fn circles(h: &Harness<'_, EffectcraftApp>) -> Vec<egui::epaint::CircleShape> {
     fn walk(s: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
