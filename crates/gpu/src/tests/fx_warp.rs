@@ -194,3 +194,53 @@ fn smear_and_reshape() {
         composite_with_masks("ec.distort.reshape", vals);
     }
 }
+
+#[test]
+fn bend_it_keeps_the_overlapping_rigid_end_intact() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccbendit").unwrap();
+    let mut img = effectcraft_raster::Image::new(128, 128);
+    // Include translucent checks so a wrong branch cannot hide behind matching alpha.
+    for y in 0..128 {
+        for x in 0..128 {
+            let a = if (x / 8 + y / 8) % 2 == 0 { 1.0 } else { 0.5 };
+            img.set(x, y, [x as f32 / 128.0 * a, y as f32 / 128.0 * a, 0.25 * a, a]);
+        }
+    }
+    let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
+    for bend in [120.0_f64, 225.0, 270.0, 359.0, 450.0, -120.0, -225.0, -270.0, -359.0, -450.0] {
+        let beta = bend.abs().to_radians();
+        let (sin, cos) = beta.sin_cos();
+        let radius = 32.0 / beta;
+        let mut params = effectcraft_effects::Params { values: spec.params.iter().map(|p| (p.id.to_owned(), p.default.clone())).collect() };
+        for (key, value) in [("bend", n(bend)), ("start", pt(64.0, 48.0)), ("end", pt(64.0, 80.0))] {
+            params.values.insert(key.into(), value);
+        }
+        let ctx =
+            || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [128.0, 128.0], seed: 0, adjustment: false, env: Default::default() };
+        let cpu = (spec.render)(&ctx(), buf.clone());
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU Two-Point Bend");
+        let mut checked = 0;
+        for y in 0..128 {
+            for x in 0..128 {
+                let ex = y as f64 + 0.5 - 48.0 - radius * sin;
+                let ey = bend.signum() * (64.0 - x as f64 - 0.5) - radius * (1.0 - cos);
+                let u = 32.0 + ex * cos + ey * sin;
+                let w = -ex * sin + ey * cos;
+                let sx = 64.0 - bend.signum() * w;
+                let sy = 48.0 + u;
+                if u <= 34.0 || !(2.0..126.0).contains(&sx) || sy >= 126.0 {
+                    continue;
+                }
+                let expected = buf.img.sample_bilinear(sx, sy);
+                let actual = out.img.get(x, y);
+                for i in 0..4 {
+                    assert!((actual[i] - expected[i]).abs() < 0.001, "bend {bend}, ({x}, {y}): {actual:?} != rigid {expected:?}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "bend {bend}: the rigid segment is visible");
+        check("Two-Point Bend overlapping end", Some(diff(&cpu.img, &out.img, 1.0 / 255.0)), 0.001);
+    }
+}
