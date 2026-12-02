@@ -453,6 +453,41 @@ pub fn side_ease(keys: &[Keyframe], i: usize, d: usize, spatial: bool, out: bool
     Some(effective_ease(keys, i, if is_spatial { 0 } else { d }, is_spatial, out))
 }
 
+/// A speed discontinuity at a key, in value units per second (pixels per second for spatial paths).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SpeedJump {
+    pub time: Tick,
+    pub incoming: f64,
+    pub outgoing: f64,
+    pub difference: f64,
+}
+
+/// Find active interior keys whose incoming and outgoing side speeds differ by more than
+/// `threshold`. Uses the same dimension and spatial conventions as [`side_ease`].
+/// Keys without two numeric sides (including joins with Hold) are skipped.
+pub fn speed_jumps(keys: &[Keyframe], d: usize, spatial: bool, threshold: f64) -> Vec<SpeedJump> {
+    let active;
+    let keys = if keys.iter().any(|k| k.muted) {
+        active = keys.iter().filter(|k| !k.muted).cloned().collect::<Vec<_>>();
+        active.as_slice()
+    } else {
+        keys
+    };
+    keys.windows(3)
+        .enumerate()
+        .filter_map(|(i, join)| {
+            let time = join[1].time;
+            if join[0].time >= time || time >= join[2].time {
+                return None;
+            }
+            let incoming = side_ease(keys, i + 1, d, spatial, false)?.speed;
+            let outgoing = side_ease(keys, i + 1, d, spatial, true)?.speed;
+            let difference = (outgoing - incoming).abs();
+            (difference.is_finite() && difference > threshold).then_some(SpeedJump { time, incoming, outgoing, difference })
+        })
+        .collect()
+}
+
 /// Arc length of the spatial segment `i` → `i + 1` (motion-path length).
 pub fn spatial_segment_length(keys: &[Keyframe], i: usize) -> f64 {
     let Some(next) = i.checked_add(1) else { return 0.0 };
