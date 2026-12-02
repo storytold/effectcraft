@@ -47,6 +47,17 @@ pub const PARAM_ID_ALIASES: &[(&str, &str, &str)] = &[
     // Simulation: CC Ball Action's Instability State is treated as the control After Effects
     // 24.2 calls Scatter Motion (#3197; an assumption: 24.2 shows no Instability State).
     ("ec.sim.ccballaction", "instabilityState", "scatterMotion"),
+    // Noise & Grain: Curl Noise's flat controls moved into After Effects' groups (#4368).
+    ("ec.noise.curlnoise", "view", "output/view"),
+    ("ec.noise.curlnoise", "displacementAmount", "output/displacementAmount"),
+    ("ec.noise.curlnoise", "scale", "curlNoise/transform/scale"),
+    ("ec.noise.curlnoise", "rotation", "curlNoise/transform/rotation"),
+    ("ec.noise.curlnoise", "offset", "curlNoise/transform/offset"),
+    ("ec.noise.curlnoise", "complexity", "inputNoise/complexity"),
+    ("ec.noise.curlnoise", "evolution", "curlNoise/curlGeneration/evolution"),
+    ("ec.noise.curlnoise", "steps", "curlNoise/flowOptions/steps"),
+    ("ec.noise.curlnoise", "edgeBehavior", "curlNoise/flowOptions/edgeBehavior"),
+    ("ec.noise.curlnoise", "randomSeed", "inputNoise/randomSeed"),
 ];
 
 /// Popup option labels renamed since they were first saved:
