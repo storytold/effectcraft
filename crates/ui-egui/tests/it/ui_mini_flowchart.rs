@@ -470,6 +470,48 @@ fn the_focused_comp_stays_in_view_when_the_flowchart_outgrows_the_popup() {
     assert!(!rect(&h, "flowchart.mini.view").contains_rect(far), "the flowchart is wider than the popup (its far end is out of view)");
 }
 
+/// A branch expanded into an existing column makes it taller without adding a column: the focused
+/// pill (centred on the tallest column) is still brought into view in a short viewport.
+#[test]
+fn the_focused_comp_stays_in_view_when_a_branch_makes_a_column_taller() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 16, "height": 16, "frameRate": 25, "duration": 1})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap();
+    let mut layer = 9000;
+    let comp = |s: &mut Session, name: String| {
+        s.execute("comp.new", json!({"name": name, "width": 16, "height": 16, "frameRate": 25, "duration": 1})).unwrap();
+        s.active_comp_id().unwrap()
+    };
+    // C uses A and B; A uses one leaf, B uses 63: expanding B grows the second column to 64 rows.
+    let (a, b) = (comp(&mut s, "A".into()), comp(&mut s, "B".into()));
+    for (parent, n) in [(a, 1), (b, 63)] {
+        for i in 0..n {
+            let leaf = comp(&mut s, format!("Leaf {i}"));
+            layer += 1;
+            nest(&mut s, parent, leaf, layer);
+        }
+    }
+    for (i, item) in [a, b].into_iter().enumerate() {
+        nest(&mut s, cid, item, 8000 + i as u64);
+    }
+    s.open_comp(cid);
+    let mut app = EffectcraftApp::new(s);
+    app.ui.start_screen = false;
+    app.ui.show_menu_bar = false;
+    app.ui.focused = PanelKind::Timeline;
+    let mut h =
+        Harness::builder().with_size(vec2(1400.0, 600.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| app);
+    h.run_steps(4);
+    tab(&mut h);
+    click(&mut h, &format!("flowchart.mini.down.{}.expand", a.0));
+    click(&mut h, &format!("flowchart.mini.down.{}.expand", b.0));
+    let cols = mini_columns(&h.state().session.project, cid, false, &h.state().ui.mini_flow.expanded);
+    assert_eq!(cols.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 64], "the second column grew, no column was added");
+    let (view, focus) = (rect(&h, "flowchart.mini.view"), rect(&h, "flowchart.mini.focus"));
+    assert!(view.expand(1.0).contains_rect(focus), "the focus {focus:?} is in the visible part {view:?}");
+}
+
 /// A dialog opened while the Mini-Flowchart is open keeps the keyboard: the focused pill does not
 /// take it back (typed text would go to the pill instead of the dialog's field).
 #[test]

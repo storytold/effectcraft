@@ -305,10 +305,11 @@ pub struct MiniFlowState {
     /// The widget that had the keyboard focus when Tab opened it: it gets the focus back on close.
     #[serde(skip)]
     pub restore: Option<egui::Id>,
-    /// The focus and column counts the focused pill was last scrolled into view for: a new focus
-    /// or a level shown or hidden reveals it once, then manual scrolling is left alone.
+    /// The focus, column counts and tallest column the focused pill was last scrolled into view
+    /// for: a new focus, a level shown or hidden, or a column growing taller reveals it once,
+    /// then manual scrolling is left alone.
     #[serde(skip)]
-    pub revealed: Option<(u64, usize, usize)>,
+    pub revealed: Option<(u64, usize, usize, usize)>,
 }
 
 /// A node of a Mini-Flowchart column.
@@ -870,12 +871,13 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let l = mini_layout(&proj, cid, &app.ui.mini_flow);
     let came = mini_came_from(app, &proj, cid, l.focus);
     let below = app.ui.mini_flow.below;
-    let shape = Some((l.focus.0, l.ups.len(), l.downs.len()));
+    let tallest = l.ups.iter().chain(l.downs.iter()).map(Vec::len).max().unwrap_or(1).max(1);
+    // Rows can grow without a column being added (a branch expanded into an existing column).
+    let shape = Some((l.focus.0, l.ups.len(), l.downs.len(), tallest));
     let reveal = app.ui.mini_flow.revealed != shape;
     app.ui.mini_flow.revealed = shape;
     let screen = ctx.content_rect();
     let n_cols = l.ups.len() + 1 + l.downs.len();
-    let tallest = l.ups.iter().chain(l.downs.iter()).map(Vec::len).max().unwrap_or(1).max(1);
     let empty = l.ups.is_empty() && l.downs.is_empty();
     let pad = 2.0 * (MINI_STUB_GAP + MINI_STUB_W);
     let size = vec2(n_cols as f32 * MINI_COL_W + (n_cols - 1) as f32 * MINI_GAP + pad, tallest as f32 * MINI_ROW + if empty { 17.0 } else { 4.0 });
