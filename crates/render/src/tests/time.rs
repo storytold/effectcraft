@@ -154,6 +154,49 @@ fn shape_echo_follows_layer_position_including_before_the_first_key() {
     assert!(render(&p, cid, 1.5, Some(&cache)).get(140, 50)[3] > 0.49);
 }
 
+/// A collapsed precomp's shape is drawn into the parent frame, also outside its own comp's
+/// bounds. When an offscreen sample makes the aligned samples oversized, Echo keeps the part of
+/// the frame the shape lands in (the parent comp, or the Extended Viewer's region of interest),
+/// not the nested comp's rectangle.
+#[test]
+fn shape_echo_in_a_collapsed_precomp_keeps_the_parent_frame() {
+    let (mut p, cid, comp) = super::setup();
+    let mut inner = Comp::new(40, 40, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let mut layer = build::layer(&mut p, &inner, "Square", LayerSource::Shape, (40, 40), None);
+    let mut ids = Ids(&mut p.next_id);
+    let rect = build::shape_rect(&mut ids, [6.0; 2], [0.0; 2], 0.0);
+    let fill = build::shape_fill(&mut ids, [1.0; 4]);
+    layer.props.sub_mut("contents").unwrap().children.extend([rect.into(), fill.into()]);
+    // Right of the 40×40 nested comp from 1 s on; the samples before that are far offscreen.
+    layer.props.prop_mut("transform/position").unwrap().keys = [(0.0, -1.0e6), (1.0, 60.0)]
+        .map(|(t, x)| Keyframe { spatial_auto: false, ..Keyframe::new(Tick::from_seconds_f64(t), Value::Vec3([x, 20.0, 0.0])) })
+        .to_vec();
+    let spec = effectcraft_effects::find("ec.time.echo").unwrap();
+    let mut echo = effectcraft_effects::instantiate(spec, &mut ids, spec.name, [40.0, 40.0]);
+    for (name, value) in [
+        ("echoTime", Value::Scalar(-0.25)),
+        ("numberOfEchoes", Value::Scalar(4.0)),
+        ("startingIntensity", Value::Scalar(0.5)),
+        ("echoOperator", Value::Enum(3)),
+    ] {
+        echo.prop_mut(name).unwrap().value = value;
+    }
+    layer.props.sub_mut("effects").unwrap().children.push(echo.into());
+    inner.layers = vec![layer].into();
+    let iid = p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner.into()));
+    let mut pre = build::layer(&mut p, &comp, "Inner", LayerSource::Comp { item: iid }, (40, 40), None);
+    pre.switches.collapse = true;
+    p.comp_mut(cid).unwrap().layers = vec![pre].into();
+
+    // The precomp sits at the comp centre: nested (60, 20) is parent (140, 50).
+    assert!(render(&p, cid, 1.5, None).get(140, 50)[3] > 0.49, "square outside the nested comp");
+    // Moved right, the square lands at (220, 50) on the pasteboard, inside the region of interest.
+    p.comp_mut(cid).unwrap().layers[0].props.prop_mut("transform/position").unwrap().value = Value::Vec3([180.0, 50.0, 0.0]);
+    let opts = crate::RenderOpts { roi: Some([-100.0, 0.0, 400.0, 100.0]), ..Default::default() };
+    let wide = crate::Renderer::new(&p, &crate::NoFootage, opts).comp_frame(cid, Tick::from_seconds_f64(1.5));
+    assert!(wide.get(320, 50)[3] > 0.49, "square on the pasteboard");
+}
+
 /// Time effects see the effects applied before them, as After Effects renders them (SceneYard
 /// "Task Preparation UI": Echo after CC Particle Systems II echoed the black solid under the
 /// fireworks and blacked out the white page). Fill (red) then Echo: the echoes are red.

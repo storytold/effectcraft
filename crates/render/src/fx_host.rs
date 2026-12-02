@@ -1,6 +1,6 @@
 use super::frames::frame_blend_mode;
 use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
-use effectcraft_geom::{Rect, vec2};
+use effectcraft_geom::{Mat3, Rect, vec2};
 
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(crate) enum EchoSource {
@@ -167,8 +167,22 @@ impl EffectHost for FxHost<'_, '_, '_> {
         if self.echo_source != EchoSource::PositionedShape {
             return None;
         }
-        let to_effect = self.ctx.effect_to_comp(self.layer).inverse()?;
-        Some(to_effect.map_rect(&Rect::from_size(self.ctx.comp.width as f64, self.ctx.comp.height as f64)).inflate(2.0))
+        // The part of the frame the layer is drawn into: the region of interest (the Extended
+        // Viewer's can reach into the pasteboard), else the comp it lands in. A collapsed
+        // precomp's layers land in the outermost comp they collapse into and can show outside
+        // their own comp's bounds, so its rectangle comes back through the collapsed transform.
+        let frame = match self.r.roi_offset() {
+            Some((x, y, w, h)) => {
+                let s = self.r.opts.scale;
+                Rect::new(x / s, y / s, (x + w as f64) / s, (y + h as f64) / s)
+            }
+            None => {
+                let (w, h) = three_d::compose::view_size(self.r, self.ctx);
+                Rect::from_size(w, h)
+            }
+        };
+        let to_frame = self.r.outer.unwrap_or(Mat3::IDENTITY) * self.ctx.effect_to_comp(self.layer);
+        Some(to_frame.inverse()?.map_rect(&frame).inflate(2.0))
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
