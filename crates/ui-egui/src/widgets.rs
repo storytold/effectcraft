@@ -357,15 +357,29 @@ pub fn focus_outline(ui: &Ui, response: &Response, t: &Tokens) {
     }
 }
 
+/// The keyframe navigator's three press areas (previous key, add or remove a key, next key), left
+/// to right from `left` in a row `row_h` tall centred on `cy`: each a full pointer target
+/// ([`Tokens::target`]) wide and as tall as the row allows, touching without overlapping.
+pub fn key_nav_cells(left: f32, cy: f32, row_h: f32, t: &Tokens) -> [Rect; 3] {
+    let size = vec2(t.target, row_h.min(t.target));
+    [0.0, 1.0, 2.0].map(|i| Rect::from_min_size(pos2(left + i * t.target, cy - size.y / 2.0), size))
+}
+
 /// One line of `text` at `pos` (placed by `align`), cut short with "…" past `max_w` points so it
 /// never runs out of its panel. Returns where it was painted.
 pub fn text_fit(p: &egui::Painter, pos: egui::Pos2, align: Align2, text: &str, font: egui::FontId, max_w: f32, color: Color32) -> Rect {
-    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
-    job.wrap = egui::text::TextWrapping { max_width: max_w.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
-    let galley = p.layout_job(job);
+    let galley = fit_galley(p, text, font, max_w, color);
     let rect = align.anchor_size(pos, galley.size());
     p.galley(rect.min, galley, color);
     rect
+}
+
+/// The laid-out line [`text_fit`] paints: `text` cut short with "…" past `max_w` points (its
+/// `elided` says whether it was cut).
+pub fn fit_galley(p: &egui::Painter, text: &str, font: egui::FontId, max_w: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping { max_width: max_w.max(0.0), max_rows: 1, break_anywhere: true, overflow_character: Some('…') };
+    p.layout_job(job)
 }
 
 /// Rounded search field with a magnifier icon.

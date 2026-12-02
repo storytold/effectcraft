@@ -106,6 +106,12 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
+    /// The smallest width and height of a pointer target, in points (accessibility.md: 24 by 24).
+    /// A target in a shorter row is as tall as the row.
+    pub target: f32,
+    /// The size of the small marks painted in icon-sized buttons: the keyframe navigator's arrows
+    /// and diamond.
+    pub glyph: f32,
     /// Settings ▸ Appearance ▸ Use Gradients: panel tab strips and buttons get a soft vertical
     /// gradient (off: flat fills).
     pub gradients: bool,
@@ -210,6 +216,8 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
+            target: 24.0,
+            glyph: 12.0,
             gradients: true,
         };
         match kind {
