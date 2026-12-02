@@ -29,7 +29,9 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
         .collect();
     // Lighting. The effect light is a distant one at the Reflection angle turned by Light
     // Direction (or a point light at Light Position); AE Lights use the comp's first light.
-    let span = (b.img.width.max(b.img.height) as f64).max(1.0);
+    // Light Height is a share of the layer's larger side (not the buffer's, which earlier
+    // effects may have padded).
+    let span = (ctx.layer_size[0].max(ctx.layer_size[1]) * b.scale).max(1.0);
     let mut inten = (pr.f("light/lightIntensity") / 100.0) as f32;
     let mut lcol = pr.color("light/lightColor");
     let mut point = pr.e("light/lightType") == 1;

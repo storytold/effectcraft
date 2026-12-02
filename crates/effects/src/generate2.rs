@@ -609,16 +609,23 @@ pub fn radio_plan(ctx: &EffectCtx, b: &Buf) -> Option<RadioPlan> {
                 }
                 // Curve Size is the part of each edge (centred) that bows; Curvyness is how far
                 // it bows outward (negative: inward), as a fraction of the edge length.
-                const SUB: usize = 8;
+                // The straight ends are single segments; the bowed interval [t0, t1] is
+                // subdivided, so every Curve Size draws its own curve.
+                const SUB: usize = 16;
+                let (t0, t1) = (0.5 - curve * 0.5, 0.5 + curve * 0.5);
                 let m = corners.len();
-                let mut pts = Vec::with_capacity(m * SUB);
+                let mut pts = Vec::with_capacity(m * (SUB + 2));
                 for i in 0..m {
                     let (a, z) = (corners[i], corners[(i + 1) % m]);
                     let (ex, ey) = (z.0 - a.0, z.1 - a.1);
                     let len = (ex * ex + ey * ey).sqrt();
                     let (nx, ny) = if len > 1e-9 { (ey / len, -ex / len) } else { (0.0, 0.0) };
-                    for j in 0..SUB {
-                        let t = j as f64 / SUB as f64;
+                    pts.push(a);
+                    for j in 0..=SUB {
+                        let t = t0 + (t1 - t0) * j as f64 / SUB as f64;
+                        if t <= 0.0 || t >= 1.0 {
+                            continue;
+                        }
                         let u = ((t - 0.5).abs() * 2.0 / curve).min(1.0);
                         let bow = (1.0 - u * u) * curvy * len * 0.5;
                         pts.push((a.0 + ex * t + nx * bow, a.1 + ey * t + ny * bow));

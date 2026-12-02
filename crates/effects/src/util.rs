@@ -459,7 +459,8 @@ pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)
 
 /// [`remap`] with an optional Best Quality antialiasing pass: when `high`, every output pixel
 /// averages a 2x2 grid of sub-pixel samples (premultiplied), which smooths the jagged edges of
-/// steep warps. With `high` off this is exactly [`remap`].
+/// steep warps. A pixel the warp leaves in place at its centre (a pinned edge, or outside the
+/// warp) keeps its exact value, as with `high` off. With `high` off this is exactly [`remap`].
 pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
     if !high {
         return remap(src, clamp, f);
@@ -467,6 +468,14 @@ pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Opt
     let mut out = Image::new(src.width, src.height);
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            if let Some((sx, sy)) = f(cx, cy)
+                && (sx - cx).abs() < 1e-9
+                && (sy - cy).abs() < 1e-9
+            {
+                *px = src.get(x as i64, y as i64);
+                continue;
+            }
             let mut acc = [0.0f32; 4];
             for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                 if let Some((sx, sy)) = f(x as f64 + ox, y as f64 + oy) {

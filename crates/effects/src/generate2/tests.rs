@@ -317,3 +317,12 @@ fn radio_waves_curve_size_bows_the_polygon_outline() {
     let same = rw(&[("polygon/sides", num(5.0)), ("polygon/curveSize", num(0.0)), ("polygon/curvyness", num(-80.0))], 0.2, Default::default());
     assert_eq!(straight.data, same.data);
 }
+
+/// Every Curve Size bows its own part of each edge: small sizes (below one old sample step)
+/// differ from each other instead of all drawing the same spike.
+#[test]
+fn radio_waves_small_curve_sizes_draw_different_curves() {
+    let at = |size: f64| rw(&[("polygon/sides", num(5.0)), ("polygon/curveSize", num(size)), ("polygon/curvyness", num(80.0))], 0.2, Default::default());
+    let (a, b) = (at(5.0), at(20.0));
+    assert!(a.data.iter().zip(&b.data).any(|(p, q)| (p[3] - q[3]).abs() > 1e-3), "5% and 20% draw the same outline");
+}

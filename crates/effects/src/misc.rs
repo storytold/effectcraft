@@ -95,13 +95,20 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 /// Radial Blur with its samples jittered per pixel (Random Seed): each pixel shifts its whole
-/// sample ladder by up to half a step, a different shift for each seed, which trades the
-/// ladder's banding for fine noise.
+/// sample ladder by up to half a step (either way), a different shift for each seed, which
+/// trades the ladder's banding for fine noise. A zoom sample never crosses the centre (its
+/// scale stays at or above 0, as in the evenly spaced blur).
 fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, seed: u32) -> Image {
     use effectcraft_raster::{RADIAL_BLUR_SAMPLES as N, radial_blur_spin_degrees, radial_blur_zoom_scale};
     if amount.abs() < 1e-6 {
         return img.clone();
     }
+    // One step of the ladder (the samples are evenly spaced).
+    let step = if zoom {
+        radial_blur_zoom_scale(1, amount) - radial_blur_zoom_scale(0, amount)
+    } else {
+        radial_blur_spin_degrees(1, amount) - radial_blur_spin_degrees(0, amount)
+    };
     let mut out = Image::new(img.width, img.height);
     let (maxx, maxy) = ((img.width as f64 - 0.5).max(0.5), (img.height as f64 - 0.5).max(0.5));
     out.rows_mut().for_each(|(y, row)| {
@@ -111,10 +118,10 @@ fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, see
             let mut acc = [0.0f32; 4];
             for i in 0..N {
                 let (sx, sy) = if zoom {
-                    let k = radial_blur_zoom_scale(i, amount) + j * amount / (N - 1) as f64;
+                    let k = (radial_blur_zoom_scale(i, amount) + j * step).max(0.0);
                     (center.0 + vx * k, center.1 + vy * k)
                 } else {
-                    let deg = radial_blur_spin_degrees(i, amount) + j * amount / (N - 1) as f64;
+                    let deg = radial_blur_spin_degrees(i, amount) + j * step;
                     let (s, c) = deg.to_radians().sin_cos();
                     (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
                 };

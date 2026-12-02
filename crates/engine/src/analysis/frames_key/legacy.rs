@@ -146,7 +146,8 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
 enum Added {
     /// The parameter's default.
     Default,
-    /// The value of the parameter at this path (the one it was split from).
+    /// A copy of the parameter at this path (the one it was split from): its value, keyframes
+    /// and expression.
     SameAs(&'static str),
 }
 
@@ -170,12 +171,20 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let spec = effectcraft_effects::find(effect);
     let mut left_out = false;
     for &(_, path, was) in added {
-        let old = match was {
-            Added::Default => spec.and_then(|s| s.params.iter().find(|ps| ps.id == path)).map(|ps| effectcraft_effects::default_value(ps, layer_size)),
-            Added::SameAs(from) => g.prop(from).filter(|p| unanimated(p)).map(|p| p.value.clone()),
+        let as_old = match was {
+            Added::Default => {
+                let Some(old) = spec.and_then(|s| s.params.iter().find(|ps| ps.id == path)).map(|ps| effectcraft_effects::default_value(ps, layer_size)) else {
+                    continue;
+                };
+                g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old))
+            }
+            // Copied from the parameter it was split from, keyframes and expression included.
+            Added::SameAs(from) => match (g.prop(path), g.prop(from)) {
+                (Some(p), Some(f)) => p.value == f.value && p.keys == f.keys && p.expr == f.expr,
+                _ => false,
+            },
         };
-        let Some(old) = old else { continue };
-        if g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old)) {
+        if as_old {
             take_at(&mut g, path);
             left_out = true;
             // A layer parameter's source choice came with it (`pathSource`, at its default).
@@ -381,5 +390,16 @@ mod tests {
         }
         let text = effect_text(&wipe, size);
         assert!(!text.contains("yJitterSpeed") && !text.contains("zJitterSpeed\""), "{text}");
+        // An animated single speed: the migration copies its keyframes, which are left out too.
+        let speed = wipe.prop_mut("positionJitter/jitterSpeed").unwrap();
+        speed.keys = vec![effectcraft_project::Keyframe::new(Default::default(), Value::Scalar(5.0))];
+        let speed = speed.clone();
+        for path in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let p = wipe.prop_mut(path).unwrap();
+            (p.value, p.keys) = (speed.value.clone(), speed.keys.clone());
+        }
+        assert!(!effect_text(&wipe, size).contains("yJitterSpeed"));
+        wipe.prop_mut("positionJitter/yJitterSpeed").unwrap().keys.clear();
+        assert!(effect_text(&wipe, size).contains("yJitterSpeed"), "a different animation is kept");
     }
 }

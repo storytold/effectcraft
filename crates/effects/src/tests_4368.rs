@@ -19,9 +19,7 @@ fn render(name: &str, set: &[(&str, Value)], time: f64) -> Image {
     let ls = [im.width as f64, im.height as f64];
     let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, ls))).collect() };
     for (k, v) in set {
-        if !params.values.contains_key(*k) {
-            return image(1, 1);
-        }
+        assert!(params.values.contains_key(*k), "{name} has no parameter {k}");
         params.values.insert(k.to_string(), v.clone());
     }
     let ctx = EffectCtx { params: &params, time, layer_size: ls, seed: 3, adjustment: false, env: Default::default() };
@@ -295,4 +293,99 @@ fn plastic_ambient_light_color_follows_the_light_colour() {
     for i in [1, 2] {
         assert!(pb[i].abs() < 1e-4 && pa[i].abs() < 1e-4, "no green or blue to remove: {pa:?} vs {pb:?}");
     }
+}
+
+/// Render effect `id` on `img` placed in a buffer padded by `pad` transparent pixels per side
+/// (as an earlier effect that grows the bounds leaves it), for a layer of `img`'s size.
+fn padded(id: &str, set: &[(&str, Value)], img: &Image, pad: u32) -> Image {
+    let s = crate::find(id).unwrap_or_else(|| panic!("no effect {id}"));
+    let ls = [img.width as f64, img.height as f64];
+    let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, ls))).collect() };
+    for (k, v) in set {
+        assert!(params.values.contains_key(*k), "{id} has no parameter {k}");
+        params.values.insert(k.to_string(), v.clone());
+    }
+    let big = crate::util::gen_image(img.width + 2 * pad, img.height + 2 * pad, |x, y| {
+        let (x, y) = (x as i64 - pad as i64, y as i64 - pad as i64);
+        if x < 0 || y < 0 || x >= img.width as i64 || y >= img.height as i64 { [0.0; 4] } else { img.get(x, y) }
+    });
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: ls, seed: 3, adjustment: false, env: Default::default() };
+    crate::apply(s, &ctx, Buf { img: big, offset: [pad as f64; 2], scale: 1.0 }).img
+}
+
+/// Paint Beads' point light sits at Light Height above the layer: padding the buffer (an
+/// earlier effect growing the bounds) leaves the lighting of the layer's pixels unchanged.
+#[test]
+fn paint_beads_point_light_height_follows_the_layer_not_the_buffer() {
+    let src = opaque(48, 40, |x, y| [x as f32 / 48.0, y as f32 / 40.0, 0.5]);
+    let set = [("strokeWidth", n(40.0)), ("light/lightType", Value::Enum(1)), ("light/lightPosition", Value::Vec2([10.0, 8.0]))];
+    let (flat, pad) = (padded("ec.generate.ccgluegun", &set, &src, 0), padded("ec.generate.ccgluegun", &set, &src, 24));
+    for (x, y) in [(24, 20), (18, 14), (30, 26)] {
+        let (a, b) = (flat.get(x, y), pad.get(x + 24, y + 24));
+        assert!(a.iter().zip(b).all(|(p, q)| (p - q).abs() < 1e-4), "({x}, {y}): {a:?} vs {b:?}");
+    }
+}
+
+/// Radial Blur Zoom with a Random Seed at a large Amount: no sample crosses the centre, so a
+/// pixel right of the centre only sees the picture right of it.
+#[test]
+fn radial_blur_seeded_zoom_never_samples_past_the_centre() {
+    let src = opaque(64, 40, |x, _| if x < 16 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] });
+    let set = [("type", Value::Enum(1)), ("amount", n(1000.0)), ("center", Value::Vec2([32.5, 20.5])), ("randomSeed", n(7.0))];
+    let out = fx("ec.blur.radial", &set, src);
+    for x in 33..64 {
+        let p = out.get(x, 20);
+        assert!(p[0] < 1e-4, "({x}, 20) mixes in the far side: {p:?}");
+    }
+}
+
+/// Bulge with Pin All Edges at High antialiasing: the pinned edge rows stay exactly as they are
+/// at Low (the sub-samples beside a pinned pixel centre are displaced, the pixel is not).
+#[test]
+fn bulge_high_antialiasing_keeps_pinned_edges() {
+    let src = opaque(40, 40, |x, y| [x as f32 / 40.0, y as f32 / 40.0, ((x * 7 + y * 3) % 11) as f32 / 11.0]);
+    let set = |aa: u32| {
+        [
+            ("center", Value::Vec2([20.0, 20.0])),
+            ("hradius", n(40.0)),
+            ("vradius", n(40.0)),
+            ("height", n(2.0)),
+            ("pinAllEdges", Value::Bool(true)),
+            ("antialiasing", Value::Enum(aa)),
+        ]
+    };
+    let (low, high) = (fx("ec.distort.bulge", &set(0), src.clone()), fx("ec.distort.bulge", &set(1), src.clone()));
+    for i in 0..40 {
+        for (x, y) in [(i, 0), (i, 39), (0, i), (39, i)] {
+            assert_eq!(high.get(x, y), low.get(x, y), "({x}, {y})");
+            assert_eq!(high.get(x, y), src.get(x, y), "({x}, {y}) is pinned");
+        }
+    }
+    assert!(differs(&low, &high), "High still antialiases the rest");
+}
+
+/// Plastic Shading with no ambient light and strong diffuse light: Ambient Light Color has
+/// nothing to tint, so even lighting that goes below zero passes through unchanged.
+#[test]
+fn plastic_ambient_light_color_leaves_diffuse_only_lighting_alone() {
+    let light = crate::BumpLight {
+        intensity: 2.0,
+        color: [1.0; 3],
+        point: false,
+        pos: (0.0, 0.0),
+        dir: [0.0, 0.0, 1.0],
+        height: 0.0,
+        ambient: 0.0,
+        diffuse: 1.0,
+        specular: 0.0,
+        shininess: 20.0,
+        metal: 0.0,
+    };
+    // A normal tilted away from the light (n . l ~ 0.447): diffuse lighting 1 + (0.447 - 1) * 2 < 0.
+    let n = [0.894f32, 0.0, 0.447];
+    let l = [0.0f32, 0.0, 1.0];
+    let c = [0.5f32; 3];
+    let plain = light.shade_ambient(c, n, l, None);
+    assert!(plain[0] < 0.0, "the setup lights below zero: {plain:?}");
+    assert_eq!(light.shade_ambient(c, n, l, Some([1.0, 0.0, 0.0])), plain);
 }

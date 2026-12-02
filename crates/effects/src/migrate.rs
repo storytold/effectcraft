@@ -288,8 +288,8 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.ui = ParamUi::Layer;
     }
     // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
-    // single Jitter Speed, so the new speeds start from it.
-    let mut jitter_seed: Vec<(&str, f64)> = Vec::new();
+    // single Jitter Speed, so the new speeds start from it, keyframes and expression included.
+    let mut jitter_seed: Vec<(&str, Property)> = Vec::new();
     if spec.id == "ec.transition.cardwipe" {
         for (new, old) in [
             ("positionJitter/yJitterSpeed", "positionJitter/jitterSpeed"),
@@ -300,7 +300,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
             if prop_at(g, new).is_none()
                 && let Some(pr) = prop_at(g, old)
             {
-                jitter_seed.push((new, pr.value.as_f64()));
+                jitter_seed.push((new, pr.clone()));
             }
         }
     }
@@ -368,9 +368,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
             }
         }
     }
-    for (id, v) in jitter_seed {
+    for (id, from) in jitter_seed {
         if let Some(pr) = prop_at(g, id) {
-            pr.value = Value::Scalar(v);
+            pr.value = from.value;
+            pr.keys = from.keys;
+            pr.expr = from.expr;
         }
     }
     if let Some(on) = back_self
@@ -770,6 +772,30 @@ mod tests {
         assert_eq!(prop_at(&mut g, "positionJitter/yJitterSpeed").unwrap().value, Value::Scalar(3.0));
         assert_eq!(prop_at(&mut g, "positionJitter/zJitterSpeed").unwrap().value, Value::Scalar(3.0));
         assert_eq!(prop_at(&mut g, "rotationJitter/zRotJitterSpeed").unwrap().value, Value::Scalar(2.0));
+    }
+
+    #[test]
+    fn old_card_wipe_projects_keep_an_animated_jitter_speed_on_every_axis() {
+        let spec = find("ec.transition.cardwipe").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Card Wipe", [100.0, 50.0]);
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let (grp, leaf) = id.split_once('/').unwrap();
+            take_prop(g.sub_mut(grp).unwrap(), leaf);
+        }
+        let shared = prop_at(&mut g, "positionJitter/jitterSpeed").unwrap();
+        let key = |v: f64| effectcraft_keyframe::Keyframe::new(Default::default(), Value::Scalar(v));
+        let mut later = key(3.0);
+        later.time = serde_json::from_value(serde_json::json!(254_016_000_000i64)).unwrap();
+        shared.keys = vec![key(1.0), later];
+        shared.expr = Some(effectcraft_project::Expression { text: "value * 2".into(), enabled: true });
+        let shared = shared.clone();
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let pr = prop_at(&mut g, id).unwrap();
+            assert_eq!((&pr.value, &pr.keys, &pr.expr), (&shared.value, &shared.keys, &shared.expr), "{id}");
+            assert_ne!(pr.uid, shared.uid, "{id} keeps its own id");
+        }
     }
 
     #[test]

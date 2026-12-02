@@ -398,7 +398,13 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     let target: Option<Buf> = (e(ctx.params, "advanced/objective") == 1)
         .then(|| {
             let lid = param(ctx.params, "advanced/targetLayer").and_then(Value::as_layer)?;
-            let o = ctx.env.host?.layer(lid, true)?;
+            let host = ctx.env.host?;
+            // The target's Source choice (Source / Masks / Effects & Masks, the default).
+            let o = match param(ctx.params, &crate::layer_source_id("advanced/targetLayer")).map(Value::as_enum) {
+                Some(0) => host.layer(lid, false),
+                Some(1) => host.layer_masks(lid),
+                _ => host.layer(lid, true),
+            }?;
             let grid = Buf { img: Image { width: ow, height: oh, data: vec![] }, offset: [0.0; 2], scale: sc };
             Some(Buf { img: crate::util::fit_layer(ctx, &grid, &o, true), offset: grid.offset, scale: grid.scale })
         })
@@ -693,6 +699,48 @@ mod tests {
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None
+        }
+    }
+
+    /// A Target Layer whose source is red, its masked source blue and its effects' output green.
+    struct Sourced;
+    impl crate::EffectHost for Sourced {
+        fn layer(&self, _: u64, effects: bool) -> Option<crate::LayerPixels> {
+            let img = Image::filled(64, 48, if effects { [0.0, 1.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] });
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn layer_masks(&self, _: u64) -> Option<crate::LayerPixels> {
+            let img = Image::filled(64, 48, [0.0, 0.0, 1.0, 1.0]);
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
+    #[test]
+    fn stabilize_target_layer_follows_its_source_choice() {
+        let json = analysis_json(10, 64.0, 48.0, |_| [0.0, 0.0]);
+        let host = Sourced;
+        for (choice, want) in [(None, [0.0, 1.0, 0.0, 1.0]), (Some(0), [1.0, 0.0, 0.0, 1.0]), (Some(1), [0.0, 0.0, 1.0, 1.0]), (Some(2), [0.0, 1.0, 0.0, 1.0])]
+        {
+            let mut ps = params(&json, 0, 1);
+            ps.values.insert("advanced/objective".into(), Value::Enum(1));
+            ps.values.insert("advanced/targetLayer".into(), Value::Layer(Some(7)));
+            if let Some(c) = choice {
+                ps.values.insert(crate::layer_source_id("advanced/targetLayer"), Value::Enum(c));
+            }
+            let ctx = EffectCtx {
+                params: &ps,
+                time: 2.0 / 25.0,
+                layer_size: [64.0, 48.0],
+                seed: 1,
+                adjustment: false,
+                env: EffectEnv { host: Some(&host), ..Default::default() },
+            };
+            let out = render(&ctx, Buf { img: Image::filled(64, 48, [0.0, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 });
+            let p = out.img.get(32, 24);
+            assert!(p.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{choice:?}: {p:?}");
         }
     }
 

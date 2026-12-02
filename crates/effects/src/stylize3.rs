@@ -283,7 +283,7 @@ impl BumpLight {
 
     /// [`Self::shade`] with the ambient term coloured by `ambient_color` (Ambient Light Color):
     /// only the ambient share of the lighting changes; diffuse and highlights keep their colour.
-    fn shade_ambient(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3], ambient_color: Option<[f32; 3]>) -> [f32; 3] {
+    pub(crate) fn shade_ambient(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3], ambient_color: Option<[f32; 3]>) -> [f32; 3] {
         let ndl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
         let flat = l[2].max(0.0);
         let base = self.ambient + self.diffuse * flat;
@@ -301,9 +301,10 @@ impl BumpLight {
             let hl_col = self.color[i] * (1.0 - self.metal) + c[i] * self.color[i] * self.metal;
             let light_col = 1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0);
             // Ambient Light Color recolours the ambient contribution as it was lit (with the
-            // light's colour), never taking away more than the lighting put in.
+            // light's colour). The tint never takes the lighting below zero, and leaves lighting
+            // that already is (no ambient share, or strong diffuse) as it is.
             let lit = match ambient_color {
-                Some(ac) => (lit + ambient_share * (ac[i] - 1.0)).max(0.0),
+                Some(ac) => (lit + ambient_share * (ac[i] - 1.0)).max(lit.min(0.0)),
                 None => lit,
             };
             o[i] = c[i] * lit * light_col + spec * hl_col;
