@@ -57,6 +57,7 @@ pub mod plugin;
 pub mod psim;
 pub mod puppet;
 pub mod roto;
+mod rounded_corners;
 mod sim;
 mod sim2;
 mod sim3;
@@ -254,11 +255,25 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
     Params { values }
 }
 
-/// The warning shown with effect instance `g` (Effect Controls, `effect.warning`), its
-/// parameters evaluated by `eval`: settings it can't render as asked, such as an OCIO config it
-/// can't read or transforms it passes through. `None` when it renders as asked.
-pub fn warning(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
+/// What the user is told about effect `id` on an adjustment layer when it leaves the frame
+/// unchanged there (Rounded Corners has no layer rectangle on one); `None` for effects that work
+/// on adjustment layers.
+pub fn adjustment_warning(id: &str) -> Option<&'static str> {
+    match id {
+        rounded_corners::ID => Some(rounded_corners::ON_ADJUSTMENT),
+        _ => None,
+    }
+}
+
+/// The warning shown with effect instance `g` (Effect Controls, `effect.warning`) on a layer
+/// whose Adjustment Layer switch is `adjustment`, its parameters evaluated by `eval`: settings it
+/// can't render as asked, such as an OCIO config it can't read or transforms it passes through,
+/// or an effect that does nothing on an adjustment layer. `None` when it renders as asked.
+pub fn warning(g: &PropGroup, adjustment: bool, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
     let GroupKind::Effect { effect } = &g.kind else { return None };
+    if adjustment && let Some(w) = adjustment_warning(effect) {
+        return Some(w.to_string());
+    }
     // Only the effects that can warn evaluate their parameters.
     if !ocio::CUSTOM_CONFIG_FX.contains(&effect.as_str()) {
         return None;
@@ -455,7 +470,9 @@ pub fn adjustment_crop(offset: [f64; 2], canvas_offset: [f64; 2], size: (u32, u3
 /// skips the renderer's cover of the whole layer rectangle (#1205).
 /// Drop Shadow also pads by its distance and softness on both CPU and GPU: covering the
 /// layer rectangle first only inflates working images on highly scaled text and shapes (#3357).
-pub const SKIPS_COVER: &[&str] = &["ec.blur.gaussian", "ec.blur.fastbox", "ec.stylize.glow", "ec.distort.turbulentdisplace", "ec.perspective.dropshadow"];
+/// Rounded Corners only makes existing pixels more transparent, so it needs no cover either.
+pub const SKIPS_COVER: &[&str] =
+    &["ec.blur.gaussian", "ec.blur.fastbox", "ec.stylize.glow", "ec.distort.turbulentdisplace", "ec.perspective.dropshadow", rounded_corners::ID];
 
 /// The grid phase [`Buf::align`] keeps and the step [`cover_pad`] grows in: covers the levels
 /// of the resampling pyramid used for downscaled layers.
@@ -760,6 +777,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(face_track::specs());
         v.extend(roto::specs());
         v.extend(object_matte::specs());
+        v.extend(rounded_corners::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         for s in v.iter_mut() {
             if GPU_EFFECTS.contains(&s.id) {
