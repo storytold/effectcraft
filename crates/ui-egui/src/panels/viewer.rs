@@ -975,6 +975,7 @@ fn wheel_scrub_frames(ctx: &egui::Context, pref: bool, scroll: &super::ViewerScr
     scrub.then_some((scroll.wheel_lines.round() as i64).clamp(-30, 30))
 }
 
+/// Handles the pointer moving over the viewer without a drag: hover feedback, cursors and tool hints.
 fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let area = v.area;
     let zoom = v.zoom;
@@ -1009,9 +1010,9 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
             Tool::Type | Tool::TypeVertical => egui::CursorIcon::Text,
-            Tool::Orbit => egui::CursorIcon::Alias,
-            Tool::PanCamera => egui::CursorIcon::Move,
-            Tool::Dolly => egui::CursorIcon::ResizeVertical,
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => egui::CursorIcon::Alias,
+            Tool::PanCamera | Tool::PanTarget => egui::CursorIcon::Move,
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => egui::CursorIcon::ResizeVertical,
             t if t.is_pen() => {
                 pen_cursor(
                     &ctx,
@@ -1328,7 +1329,9 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 }
                 Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv })
             }),
-            Tool::Orbit | Tool::PanCamera | Tool::Dolly => Some(Gesture::Camera { tool }),
+            // The cursor variants turn about / pan at / dolly towards the point under the press;
+            // the engine resolves it on the first step and the drag keeps it (`pivot`).
+            t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
             Tool::Selection if super::tracker::hit_at(&track_hits, press).is_some() => {
                 let hit = super::tracker::hit_at(&track_hits, press);
                 track_cur.zip(hit).and_then(|((tl, tu), hit)| {
@@ -1493,6 +1496,37 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
+/// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
+/// known, the point it works about. Returns the point the first step found, for the drag to keep.
+fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+    let (id, mode) = tool.camera_command()?;
+    if d == egui::Vec2::ZERO {
+        return None;
+    }
+    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
+    let mut params = match id {
+        "camera.orbit" => json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4}),
+        "camera.pan" => json!({"dx": dx, "dy": dy}),
+        _ => json!({"amount": -dy * 2.0}),
+    };
+    params["mode"] = json!(mode);
+    params["merge"] = json!(merge);
+    params["cursor"] = json!(cursor);
+    if let Some(pv) = pivot {
+        params["point"] = json!(pv);
+    }
+    match app.session.execute(id, params) {
+        // Keep the point the first step found for the rest of the drag.
+        Ok(r) if pivot.is_none() => r["pivot"].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])),
+        Ok(_) => None,
+        Err(e) => {
+            app.ui.status = e.to_string();
+            None
+        }
+    }
+}
+
+/// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let t = v.t;
     let zoom = v.zoom;
@@ -1534,11 +1568,15 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                let uniform = mods.shift && axes == [true, true];
+                let uniform = mods.shift;
                 let f = drag_ratio(start_local, [lp.x - anchor[0], lp.y - anchor[1]], axes, uniform);
                 // The handle snaps (to the comp's and other layers' edges, corners and centres),
                 // so a layer scales exactly to them, e.g. to the comp's size.
-                let f = snap_handle(f, handle, anchor, &l2c, axes, uniform, |p| vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods));
+                let f = snap_handle(f, &HandleDrag::new(handle, anchor, &l2c, axes, uniform), vt::SNAP_PX / map.zoom.max(1e-3) as f64, |p| {
+                    vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods)
+                });
+                let landed = l2c.apply(gv2(anchor[0] + f[0] * handle[0], anchor[1] + f[1] * handle[1]));
+                vt::snap_landed(&ctx, [landed.x, landed.y]);
                 for (lid, s0) in std::iter::once((layer, start_scale)).chain(others) {
                     let v = [s0[0] * f[0], s0[1] * f[1], s0[2]];
                     let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge}));
@@ -1579,18 +1617,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
                 }
             }
-            Gesture::Camera { tool } => {
-                let d = resp.drag_delta();
-                if d != egui::Vec2::ZERO {
-                    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
-                    let (id, params) = match tool {
-                        Tool::Orbit => ("camera.orbit", json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4, "merge": merge})),
-                        Tool::PanCamera => ("camera.pan", json!({"dx": dx, "dy": dy, "merge": merge})),
-                        _ => ("camera.dolly", json!({"amount": -dy * 2.0, "merge": merge})),
-                    };
-                    if let Err(e) = app.session.execute(id, params) {
-                        app.ui.status = e.to_string();
-                    }
+            Gesture::Camera { tool, cursor, pivot } => {
+                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
+                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
                 }
             }
             Gesture::Create { tool, start } => {
@@ -2117,8 +2146,8 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
+    rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};

@@ -1275,16 +1275,24 @@ fn pen_draws_on_a_layer_fitted_to_the_work_area_past_the_playhead() {
     assert!(sp.closed, "the click on the first vertex closes the path");
 }
 
-#[test]
-fn motion_path_key_drag_edits_that_key() {
+/// The harness with the Box layer selected and its Position keyed from (100, 100) at 0 s to `end`
+/// at 2 s, so its motion path shows, and the playhead at `at` s. Snapping is off so a keyframe drag
+/// ends where the pointer does, not on a nearby edge or centre.
+fn box_with_motion_path(end: [f64; 2], at: f64) -> (Harness<'static, EffectcraftApp>, LayerId) {
     let mut h = harness();
     let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
     let s = &mut h.state_mut().session;
     s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
     s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [500, 100, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [end[0], end[1], 0.0]})).unwrap();
     s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(1.0));
+    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(at));
+    (h, box_id)
+}
+
+#[test]
+fn motion_path_key_drag_edits_that_key() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
     h.run_steps(3);
     assert!(h.state().auto.find(&format!("viewer.motionPath.{}.1", box_id.0)).is_some());
     let from = screen(&h, [500.0, 100.0]);
@@ -1430,14 +1438,7 @@ fn clicking_off_a_mask_deselects_its_points() {
 /// path into a curve (#290).
 #[test]
 fn a_straight_motion_path_has_handles_to_curve_it() {
-    let mut h = harness();
-    let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
-    let s = &mut h.state_mut().session;
-    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [400, 100, 0]})).unwrap();
-    s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(1.0));
+    let (mut h, box_id) = box_with_motion_path([400.0, 100.0], 1.0);
     h.run_steps(3);
     let (out0, in1) = (format!("viewer.motionPath.{}.0.out", box_id.0), format!("viewer.motionPath.{}.1.in", box_id.0));
     assert!(h.state().auto.find(&in1).is_some(), "the second key has a handle");
@@ -2883,6 +2884,78 @@ fn handle_drags_scale_about_the_anchor_and_follow_the_pointer() {
     assert!(close(scale(&h), [162.5, 162.5]), "{:?}", scale(&h));
 }
 
+/// #2860: Shift on an edge handle keeps the proportions as it does on a corner: the ratio comes
+/// from the pointer along the handle's own axis and applies to both, about the anchor point
+/// wherever that is, to every selected layer; the handle still snaps.
+#[test]
+fn shift_on_an_edge_handle_keeps_the_proportions() {
+    let mut h = harness();
+    let layers = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id).collect::<Vec<_>>();
+    let (box_id, plate) = (layers[0], layers[1]);
+    let scale = |h: &Harness<'_, EffectcraftApp>, id: LayerId| {
+        let l = h.state().session.active_comp().unwrap().layer(id).unwrap().clone();
+        l.props.prop("transform/scale").unwrap().value.as_vec3()
+    };
+    let set = |h: &mut Harness<'_, EffectcraftApp>, id: LayerId, path: &str, v: serde_json::Value| {
+        h.state_mut().session.execute("prop.set", json!({"layer": id.0, "path": path, "value": v})).unwrap();
+    };
+    // Shift-drag the box's `handle` to `to` (comp pixels), from the scale `from`.
+    let drag = |h: &mut Harness<'_, EffectcraftApp>, handle: usize, from: [f64; 2], to: [f32; 2]| {
+        set(h, box_id, "transform/scale", json!([from[0], from[1], 100]));
+        h.run_steps(2);
+        let edge = rect(h, &format!("viewer.handle.{}.{handle}", box_id.0)).center();
+        let to = screen(h, to);
+        drag_path(h, &[edge, to], egui::Modifiers::SHIFT);
+        scale(h, box_id)
+    };
+    let close = |a: [f64; 3], b: [f64; 2]| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0;
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+    // The 80×80 box spans (280, 140)–(360, 220), its anchor in the middle at (320, 180). Each
+    // edge counts along its own axis: the pointer's other coordinate doesn't matter.
+    for (handle, to, want) in [
+        (5, [380.0, 200.0], 150.0), // the right edge, 40 px from the anchor, to 60
+        (7, [260.0, 170.0], 150.0), // the left
+        (6, [300.0, 240.0], 150.0), // the bottom
+        (4, [340.0, 100.0], 200.0), // the top, to 80
+    ] {
+        let s = drag(&mut h, handle, [100.0, 100.0], to);
+        assert!(close(s, [want, want]), "handle {handle}: {s:?}");
+    }
+    // A layer that isn't square keeps its own proportions.
+    let s = drag(&mut h, 5, [200.0, 100.0], [440.0, 180.0]);
+    assert!(close(s, [300.0, 150.0]), "{s:?}");
+    // Past the anchor both axes flip, as a corner's do.
+    let s = drag(&mut h, 5, [100.0, 100.0], [280.0, 180.0]);
+    assert!(close(s, [-100.0, -100.0]), "{s:?}");
+
+    // The right edge snaps to the comp's, with the anchor off centre too (20 px left of the right
+    // edge): x reaches 640.
+    set(&mut h, box_id, "transform/anchor", json!([60, 50, 0]));
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let s = drag(&mut h, 5, [100.0, 100.0], [637.0, 180.0]);
+    assert!((s[0] - 1600.0).abs() < 0.01 && (s[1] - 1600.0).abs() < 0.01, "{s:?}");
+    set(&mut h, box_id, "transform/anchor", json!([40, 40, 0]));
+    let s = drag(&mut h, 5, [100.0, 100.0], [637.0, 200.0]);
+    assert!((s[0] - 800.0).abs() < 0.01 && (s[1] - 800.0).abs() < 0.01, "{s:?}");
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+
+    // The other selected layers scale by the same ratio, keeping their own proportions, in one
+    // undo step.
+    set(&mut h, plate, "transform/scale", json!([50, 80, 100]));
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0, plate.0]})).unwrap();
+    set(&mut h, box_id, "transform/scale", json!([100, 100, 100]));
+    h.run_steps(2);
+    let edge = rect(&h, &format!("viewer.handle.{}.5", box_id.0)).center();
+    let to = screen(&h, [380.0, 180.0]);
+    drag_path(&mut h, &[edge, to], egui::Modifiers::SHIFT);
+    assert!(close(scale(&h, box_id), [150.0, 150.0]), "{:?}", scale(&h, box_id));
+    assert!(close(scale(&h, plate), [75.0, 120.0]), "{:?}", scale(&h, plate));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert!(close(scale(&h, box_id), [100.0, 100.0]), "one undo step: {:?}", scale(&h, box_id));
+    assert!(close(scale(&h, plate), [50.0, 80.0]), "one undo step: {:?}", scale(&h, plate));
+}
+
 /// #491: with several layers selected, a handle drag scales all of them by the same ratio, each
 /// about its own anchor point, in one undo step.
 #[test]
@@ -3116,14 +3189,7 @@ fn roto_brush_ctrl_drag_resizes_the_brush() {
 /// Linear and Auto Bezier, Delete Vertex removes it; the pointer is the tool's pen.
 #[test]
 fn vertex_tools_edit_motion_path_keyframes() {
-    let mut h = harness();
-    let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
-    let s = &mut h.state_mut().session;
-    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [500, 100, 0]})).unwrap();
-    s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(3.0));
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
     let keys = |h: &Harness<'_, EffectcraftApp>| {
         h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().keys.clone()
     };
@@ -3156,6 +3222,63 @@ fn vertex_tools_edit_motion_path_keyframes() {
     let quarter = screen(&h, [200.0, 100.0]);
     click(&mut h, quarter);
     assert_eq!(keys(&h).len(), 3);
+}
+
+/// With Separate Dimensions on, X and Y Position move the layer, while the combined Position keeps
+/// the keys it had before separating, so the motion path has to follow X and Y. Each gets a key the
+/// other lacks, and X's lies past the combined Position's last key: a square shows on the X/Y route
+/// at every key time of either axis only when the path spans and samples both. A frame dot between
+/// keys lies on that route too, and Add Vertex there keys both X and Y. A layer separated before it
+/// is animated has a path too.
+#[test]
+fn separated_motion_path_follows_x_and_y_position() {
+    use effectcraft_engine::time::Tick;
+    // The playhead past the last key keeps the layer itself away from the dot Add Vertex clicks.
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/positionY", "time": 1.0, "value": 250})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/positionX", "time": 2.5, "value": 450})).unwrap();
+    h.run_steps(3);
+    let comp = h.state().session.active_comp().unwrap().clone();
+    let props = &comp.layer(box_id).unwrap().props;
+    let prop = |path: &str| props.prop(path).unwrap_or_else(|| panic!("no {path}")).clone();
+    let (x, y, combined) = (prop("transform/positionX"), prop("transform/positionY"), prop("transform/position"));
+    let route = |t: Tick| [x.value_at(t).as_f64() as f32, y.value_at(t).as_f64() as f32];
+    // Keys land on the nearest frame (2 s is 2.002 s at 29.97 fps): compare at the keys' own times.
+    let key_times = [0.0, 1.0, 2.0, 2.5].map(|s| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(s)));
+    for (i, t) in key_times.into_iter().enumerate() {
+        let at = rect(&h, &format!("viewer.motionPath.{}.{i}", box_id.0)).center();
+        assert!(at.distance(screen(&h, route(t))) < 1.0, "key square {i} at {at:?} is off the X/Y route at {}s", t.seconds());
+    }
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{}.4", box_id.0)).is_none(), "one square per X or Y key time");
+    // The viewer puts a frame dot every comp frame from the first key; this one is 15 frames in.
+    // The combined Position runs straight along y 100 there, well away from the X/Y route.
+    let t = Tick(comp.frame_duration().0 * 15);
+    let on_route = route(t);
+    let stale = combined.value_at(t).as_vec3();
+    assert!((stale[1] - f64::from(on_route[1])).abs() > 50.0, "the routes must differ here: {stale:?} vs {on_route:?}");
+    h.state_mut().ui.tool = Tool::PenAdd;
+    h.run_steps(2);
+    let at = screen(&h, on_route);
+    click(&mut h, at);
+    let props = &h.state().session.active_comp().unwrap().layer(box_id).unwrap().props;
+    for path in ["transform/positionX", "transform/positionY"] {
+        let times: Vec<f64> = props.prop(path).unwrap().keys.iter().map(|k| k.time.seconds()).collect();
+        assert!(times.iter().any(|s| (s - t.seconds()).abs() < 1e-6), "Add Vertex on the X/Y route keys {path} at {}s: {times:?}", t.seconds());
+    }
+    assert_eq!(props.prop("transform/position").unwrap().keys.len(), 2, "the unused combined Position gets no key");
+    // Separated before it is animated, the Plate's combined Position has no keys at all: whether it
+    // has a motion path has to depend on X and Y Position's keys alone.
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": plate, "value": true})).unwrap();
+    for (time, value) in [(0.0, 100), (2.0, 500)] {
+        s.execute("prop.addKey", json!({"layer": plate, "path": "transform/positionX", "time": time, "value": value})).unwrap();
+    }
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{plate}.1")).is_some(), "X Position's second key has its square");
 }
 
 /// #882: at 100 % (and 200 %) on a scaled display the frame's corner sits on a physical pixel, so
@@ -3646,4 +3769,69 @@ fn unselected_null_keeps_its_outline() {
     h.state_mut().session.execute("layer.setSwitch", json!({"layers": [n], "switch": "solo", "value": true})).unwrap();
     h.run_steps(2);
     assert_eq!(outlines(&h), 1, "a soloed null keeps its outline");
+}
+
+/// #2860: the snap feedback of a Shift-dragged handle shows what the handle took: nothing for a
+/// correction out of its reach, only the line it reached when two are near. A plain drag still
+/// shows its snap.
+#[test]
+fn a_handle_drag_only_shows_the_snap_it_took() {
+    let mut h = harness();
+    let box_id = h.state().session.active_comp().unwrap().layers[0].id;
+    // The handle's lever from the anchor point: 2 px in x, 70 px in y, with its corner at (320, 100).
+    for (path, value) in [("transform/anchor", json!([78, 10, 0])), ("transform/position", json!([318, 30, 0]))] {
+        h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": path, "value": value})).unwrap();
+    }
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.run_steps(2);
+    // The feedback's line segments: the cross where the handle landed, and any snapped line.
+    fn segments(h: &Harness<'_, EffectcraftApp>) -> Vec<[Pos2; 2]> {
+        fn walk(s: &egui::Shape, out: &mut Vec<[Pos2; 2]>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::LineSegment { points, stroke } if stroke.color == egui::Color32::from_rgb(0xff, 0xd2, 0x3c) => out.push(*points),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        h.output().shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+    let move_to = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.step();
+    };
+    let shift = egui::Modifiers::SHIFT;
+    let corner = rect(&h, &format!("viewer.handle.{}.2", box_id.0)).center();
+    h.input_mut().events.push(Event::ModifiersChanged(shift));
+    h.input_mut().events.push(Event::PointerMoved(corner));
+    h.input_mut().events.push(Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    // Near the comp's centre line in x, whose correction would throw the handle along y.
+    let p = screen(&h, [320.0, 115.0]);
+    move_to(&mut h, p);
+    assert!(segments(&h).is_empty(), "the handle didn't snap: {:?}", segments(&h));
+    // Near the centre line in y too, which it can reach: that line shows, the other doesn't.
+    let p = screen(&h, [320.0, 178.0]);
+    move_to(&mut h, p);
+    let shown = segments(&h);
+    let y = screen(&h, [0.0, 180.0]).y;
+    let x = screen(&h, [320.0, 0.0]).x;
+    assert!(shown.iter().any(|[a, b]| (a.y - y).abs() < 0.5 && (b.y - y).abs() < 0.5), "the line it reached: {shown:?}");
+    assert!(!shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "not the other: {shown:?}");
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: shift });
+    h.run_steps(2);
+    h.input_mut().events.push(Event::ModifiersChanged(Default::default()));
+    h.step();
+    // Without Shift the handle takes the correction, and the feedback stays.
+    let corner = rect(&h, &format!("viewer.handle.{}.2", box_id.0)).center();
+    h.input_mut().events.push(Event::PointerMoved(corner));
+    h.input_mut().events.push(Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let p = screen(&h, [321.0, 250.0]);
+    move_to(&mut h, p);
+    let shown = segments(&h);
+    assert!(shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "{shown:?}");
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
 }

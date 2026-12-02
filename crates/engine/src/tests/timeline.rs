@@ -405,6 +405,79 @@ fn time_reverse_keyframes() {
     undo_redo_roundtrip(&mut s, after, |s| assert_eq!(prop(s, l, "transform/opacity").keys[0].value, KV::Scalar(0.0)));
 }
 
+/// #4273: Time-Reverse Keyframes and Paste Reversed Keyframes play manually eased Opacity,
+/// Position and Orientation backwards without changing the curve: each sample of the reversed keys
+/// equals the original at the mirrored time.
+#[test]
+fn reversed_keys_keep_manual_eases() {
+    let (mut s, l) = setup();
+    s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
+    let paths = ["transform/opacity", "transform/position", "transform/orientation"];
+    let ends = [(json!(0), json!(100)), (json!([0, 0, 0]), json!([200, 50, 0])), (json!([0, 0, 0]), json!([80, 0, 0]))];
+    for (path, (a, b)) in paths.iter().zip(ends) {
+        animate(&mut s, l, path, &[(0.0, a), (1.0, b)]);
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": l, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    let before: Vec<Property> = paths.iter().map(|p| prop(&s, l, p)).collect();
+    let mirrored = |s: &Session, layer: u64| {
+        for (path, orig) in paths.iter().zip(&before) {
+            let rev = prop(s, layer, path);
+            for i in 1..20 {
+                let t = effectcraft_time::Tick::from_seconds_f64(f64::from(i) / 20.0);
+                let (a, b) = (orig.value_at(t).components(), rev.value_at(effectcraft_time::Tick::from_seconds_f64(1.0) - t).components());
+                assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < 1e-2), "{path} at {i}/20: {a:?} vs reversed {b:?}");
+            }
+        }
+    };
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.timeReverse", json!({})).unwrap();
+    mirrored(&s, l);
+    // Paste Reversed onto a second 3D layer mirrors the copied keys the same way.
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("keys.selectAll", json!({"layers": [l]})).unwrap();
+    s.execute("keys.copy", json!({})).unwrap();
+    let m = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [m], "switch": "threeD", "value": true})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [m]})).unwrap();
+    s.execute("edit.pasteReversedKeyframes", json!({})).unwrap();
+    mirrored(&s, m);
+}
+
+/// #4273: Paste Reversed Keyframes decides the sign of the ease speeds by the property the keys land
+/// in, not only by the one they were copied from. Scale keys pasted into Position become a motion
+/// path whose speeds stay positive (negated ones would run the arc backwards); keys pasted into
+/// Scale, from Position or from Scale, have their speeds flipped like any value curve.
+#[test]
+fn paste_reversed_follows_the_destination_property() {
+    let (mut s, a) = setup();
+    let new_solid = |s: &mut Session| s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let b = new_solid(&mut s);
+    for (layer, path, from, to) in [(a, "transform/scale", json!([100, 100]), json!([150, 150])), (b, "transform/position", json!([10, 20]), json!([200, 80]))]
+    {
+        animate(&mut s, layer, path, &[(0.0, from), (1.0, to)]);
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
+        s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
+    }
+    // The pasted keys' (first key out, last key in) speeds: the sides swap, so (40, 160) are the
+    // originals (160, 40) swapped.
+    let mut paste_reversed = |source: u64, into: &str| {
+        let target = new_solid(&mut s);
+        s.execute("keys.selectAll", json!({"layers": [source]})).unwrap();
+        s.execute("keys.copy", json!({})).unwrap();
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        s.execute("layer.select", json!({"layers": [target]})).unwrap();
+        s.execute("edit.pasteReversedKeyframes", json!({"path": into})).unwrap();
+        let keys = prop(&s, target, into).keys;
+        assert_eq!(keys.len(), 2, "{into}");
+        (keys[0].out_ease[0].speed, keys[1].in_ease[0].speed)
+    };
+    assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
+    assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
+    assert_eq!(paste_reversed(a, "transform/scale"), (-40.0, -160.0), "Scale into Scale");
+}
+
 #[test]
 fn pen_tool_draws_edits_and_closes_a_mask() {
     let (mut s, l) = setup();
@@ -1663,4 +1736,87 @@ fn convert_expression_to_keyframes_refuses_a_zero_frame_duration() {
     let e = s.execute("prop.convertExpressionToKeyframes", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
     assert!(e.contains("frame duration"), "{e}");
     assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+}
+
+/// Source Text of text layer `t`, its static value set to `doc` (no keyframes touched).
+fn set_static_text(s: &mut Session, t: u64, doc: &effectcraft_keyframe::TextDoc) {
+    let cid = s.active_comp_id().unwrap();
+    let comp = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+    comp.layer_mut(effectcraft_project::LayerId(t)).unwrap().props.prop_mut("text/sourceText").unwrap().value = KV::Text(Box::new(doc.clone()));
+}
+
+/// A text layer's current Source Text document, restyled: `text` in fill `fill`, size `size`.
+fn styled_text(s: &Session, t: u64, text: &str, fill: [f32; 4], size: f64) -> effectcraft_keyframe::TextDoc {
+    let mut doc = prop(s, t, "text/sourceText").value.as_text().unwrap().clone();
+    doc.text = text.into();
+    doc.fill = fill;
+    doc.size = size;
+    doc
+}
+
+/// #3901: a pasted Source Text keyframe is the copied one, characters and style, not the copied
+/// characters in the property's current style.
+#[test]
+fn pasted_source_text_key_keeps_its_style() {
+    let (mut s, _) = setup();
+    let t = s.execute("layer.newText", json!({"text": "Start", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let red = styled_text(&s, t, "Red", [1.0, 0.0, 0.0, 1.0], 72.0);
+    let blue = styled_text(&s, t, "Blue", [0.0, 0.0, 1.0, 1.0], 30.0);
+    animate(&mut s, t, "text/sourceText", &[(0.0, serde_json::to_value(&red).unwrap()), (1.0, serde_json::to_value(&blue).unwrap())]);
+    set_static_text(&mut s, t, &blue);
+    let copied = prop(&s, t, "text/sourceText").keys[0].value.clone();
+    assert_eq!(copied.as_text().map(|d| d.fill), Some(red.fill), "key A is red");
+    assert_ne!(prop(&s, t, "text/sourceText").value.as_text().map(|d| d.fill), Some(red.fill), "the property's own value is not red");
+    let uid = prop(&s, t, "text/sourceText").uid;
+    s.execute("keys.select", json!({"keys": [{"layer": t, "prop": uid, "time": 0.0}]})).unwrap();
+    assert_eq!(s.execute("keys.copy", json!({})).unwrap(), json!(1));
+    assert_eq!(s.execute("keys.paste", json!({"layers": [t], "time": 2.0})).unwrap(), json!(1));
+    let p = prop(&s, t, "text/sourceText");
+    assert_eq!(p.keys.len(), 3);
+    let pasted = p.keys[2].value.as_text().unwrap();
+    assert_eq!((pasted.text.as_str(), pasted.fill, pasted.size), ("Red", red.fill, 72.0), "text, fill and size travel with the key");
+    assert_eq!(p.keys[2].value, copied, "the whole document travels with the key");
+    // Edit ▸ Paste Reversed goes the same way.
+    s.execute("keys.select", json!({"keys": [{"layer": t, "prop": uid, "time": 0.0}]})).unwrap();
+    s.execute("keys.copy", json!({})).unwrap();
+    s.execute("time.set", json!({"time": 3.0})).unwrap();
+    s.execute("edit.pasteReversedKeyframes", json!({"layers": [t]})).unwrap();
+    let p = prop(&s, t, "text/sourceText");
+    assert_eq!(p.keys.len(), 4, "Paste Reversed adds one key");
+    assert!((p.keys[3].time.seconds() - 3.0).abs() < 1e-6, "the reversed key is at 3 s: {}", p.keys[3].time.seconds());
+    assert_eq!(p.keys[3].value, copied, "the reversed key keeps the whole document");
+}
+
+/// #3901: Edit ▸ Copy of an unanimated Source Text and Edit ▸ Paste onto another text layer
+/// gives that layer the copied document, style included.
+#[test]
+fn pasted_source_text_value_keeps_its_style() {
+    let (mut s, _) = setup();
+    let a = s.execute("layer.newText", json!({"text": "Red", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let b = s.execute("layer.newText", json!({"text": "Blue", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let red = styled_text(&s, a, "Red", [1.0, 0.0, 0.0, 1.0], 72.0);
+    let blue = styled_text(&s, b, "Blue", [0.0, 0.0, 1.0, 1.0], 30.0);
+    set_static_text(&mut s, a, &red);
+    set_static_text(&mut s, b, &blue);
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    s.execute("prop.select", json!({"layer": a, "path": "text/sourceText", "selectKeys": false})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    assert_eq!(s.state.value_clipboard.len(), 1);
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(prop(&s, b, "text/sourceText").value, KV::Text(Box::new(red)), "layer B gets the copied text and style");
+}
+
+/// Typing plain characters into Source Text (control channel / scripts) still keeps the
+/// property's style: the JSON form of a text value stays its characters (not changed by #3901).
+#[test]
+fn plain_string_source_text_keeps_the_current_style() {
+    let (mut s, _) = setup();
+    let t = s.execute("layer.newText", json!({"text": "Start", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let blue = styled_text(&s, t, "Start", [0.0, 0.0, 1.0, 1.0], 30.0);
+    set_static_text(&mut s, t, &blue);
+    s.execute("prop.addKey", json!({"layer": t, "path": "text/sourceText", "time": 0.0, "value": "Hello"})).unwrap();
+    let k = prop(&s, t, "text/sourceText").keys[0].value.as_text().unwrap().clone();
+    assert_eq!((k.text.as_str(), k.fill, k.size), ("Hello", blue.fill, 30.0));
+    assert_eq!(s.execute("prop.get", json!({"layer": t, "path": "text/sourceText"})).unwrap()["value"], json!("Hello"));
 }
