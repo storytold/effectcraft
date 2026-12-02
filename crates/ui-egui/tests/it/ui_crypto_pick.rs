@@ -969,6 +969,30 @@ fn space_hand_and_zoom_clicks_do_not_pick() {
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 
+/// With held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp with 3D layers, Z held is the
+/// Zoom tool held and keeps its click as Space does: no pick.
+#[test]
+fn z_held_with_held_key_navigation_does_not_pick() {
+    let (mut s, ids) = crypto_session("znav", 320, 180, false);
+    // A 3D null makes the comp a 3D one; the Cryptomatte layer stays 2D.
+    let null_layer = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    s.state.selected_layers = vec![LayerId(ids.layer)];
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    let mut h = harness(s, vec2(1400.0, 800.0), 1.0, 420.0);
+    arm(&mut h, &ids);
+    let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
+    assert_eq!(hover(&mut h, a), "c1_1");
+    let z = |pressed| Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(z(true));
+    h.step();
+    click(&mut h, a, Modifiers::NONE);
+    h.event(z(false));
+    h.run_steps(2);
+    assert_eq!(selection(&h, &ids), "", "Z + click");
+    let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
 /// A layer without Cryptomatte channels says so on hover, in a chip no wider than allowed (the
 /// long message ends in an ellipsis; the whole text stays in its automation label).
 #[test]

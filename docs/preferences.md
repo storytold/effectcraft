@@ -251,6 +251,16 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
+- `threeD.navigation`: how the viewer navigates a comp with 3D layers. `effectcraft` (Camera
+  tools only, the default) leaves it to the toolbar's camera tools; `heldKeys` (Held keys and
+  mouse buttons) adds, with any tool: Alt-drag on empty space orbits (on a layer it still
+  duplicates the layer), Space-drag and a middle-drag pan, Z held before the press and Alt +
+  right-drag dolly, Shift keeps an orbit or a pan on one direction, the mouse wheel and a pinch
+  dolly, a two-finger swipe orbits and Shift + swipe pans. Each follows the variant picked in its
+  toolbar slot's fly-out. These moves never edit the camera layer: on the Active Camera view an
+  orbit switches to the first custom view not yet changed, started at the camera (with Custom
+  Views 1 to 3 all changed it moves nothing and the status line says so), and a pan or a dolly
+  slides or magnifies the picture. A Z tap still picks the Zoom tool, on its release
 - `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
 - `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
 - `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,

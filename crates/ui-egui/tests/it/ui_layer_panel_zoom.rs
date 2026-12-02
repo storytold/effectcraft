@@ -138,6 +138,32 @@ fn wheel_zooms_around_the_pointer_and_hand_tool_pans() {
     assert!(layer.effects().is_none_or(|fx| fx.groups().count() == 0), "panning adds no Roto Brush effect");
 }
 
+/// With held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp with 3D layers, Z picks the
+/// Zoom tool on its release; held, it is the Zoom tool held, as when Z picked the tool going down:
+/// a click in the Layer panel zooms and the Brush paints nothing.
+#[test]
+fn z_held_with_held_key_navigation_is_the_zoom_tool_in_the_layer_panel() {
+    let mut h = harness();
+    // A 3D null makes the comp a 3D one (Box stays 2D, open in the Layer panel).
+    let null_layer = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    h.state_mut().ui.tool = Tool::Brush;
+    h.run_steps(2);
+    let (fit, undo) = (shown(&h), h.state().session.history.undo.len());
+    let c = rect(&h, "layerPanel.canvas").center();
+    let z = |h: &mut Harness<'_, EffectcraftApp>, pressed: bool| {
+        h.input_mut().events.push(Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        h.step();
+    };
+    z(&mut h, true);
+    click(&mut h, c);
+    z(&mut h, false);
+    let zoom = h.state().ui.layer_zoom.expect("Z held: the click zoomed");
+    assert!(zoom > fit, "{fit} -> {zoom}");
+    assert_eq!(h.state().session.history.undo.len(), undo, "no paint stroke");
+}
+
 #[test]
 fn zoom_tool_click_zooms_in_the_layer_panel() {
     let mut h = harness();

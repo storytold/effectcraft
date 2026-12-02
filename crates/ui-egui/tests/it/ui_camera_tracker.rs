@@ -288,6 +288,35 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
 }
 
+/// With held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp with 3D layers, Z held is the
+/// Zoom tool held and steps aside like Spacebar: a primary drag from a point is the viewer's
+/// navigation (on the Active Camera view it magnifies the picture) and selects no points.
+#[test]
+fn z_held_with_held_key_navigation_navigates_over_the_track_points() {
+    let (mut a, plate, uid) = app();
+    // A 3D null makes the comp a 3D one; the plate and its points stay as they are.
+    let null_layer = a.session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    a.session.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    a.session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    a.session.state.selected_props = vec![(effectcraft_engine::project::LayerId(plate), uid)];
+    a.session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(4);
+    let at = rect(&h, "viewer.cameraTracker.point.7").center();
+    assert_eq!(h.state().ui.viewer.zoom, None);
+    let z = |h: &mut Harness<'_, EffectcraftApp>, pressed: bool| {
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        h.step();
+    };
+    z(&mut h, true);
+    drag_with(&mut h, egui::PointerButton::Primary, at, at + egui::vec2(80.0, -40.0));
+    z(&mut h, false);
+    assert!(h.state().ui.viewer.zoom.is_some(), "the drag magnified the picture");
+    assert!(h.state().session.state.camera_points.is_empty(), "a Z drag selects no points");
+}
+
 /// Step the UI until background frame renders have landed.
 fn settle(h: &mut Harness<'_, EffectcraftApp>) {
     for _ in 0..600 {
