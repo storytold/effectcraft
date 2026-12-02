@@ -285,6 +285,17 @@ fn linear_and_hold() {
 }
 
 #[test]
+fn spatial_hold_has_no_speed_before_its_jump() {
+    let mut keys = vec![Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])).hold(), Keyframe::new(s(1.0), Value::Vec2([100.0, 0.0]))];
+    let t = s(0.9995);
+    assert_eq!(evaluate(&keys, t, true), Some(Value::Vec2([0.0, 0.0])));
+    assert_eq!(speed(&keys, t, true), 0.0);
+
+    keys[0].out_interp = Interp::Linear;
+    assert!((speed(&keys, s(0.5), true) - 100.0).abs() < 1e-6);
+}
+
+#[test]
 fn hold_key_keeps_its_incoming_segment_linear() {
     // Hold on the second key (in and out, as KeyframeInterpolationType.HOLD sets it) holds
     // what comes after it, not the linear motion into it.
