@@ -988,3 +988,34 @@ fn a_changed_producer_history_drops_stale_checkpoints() {
     assert!((state(20.0)[0] - 0.2).abs() < 1e-5, "{:?}", state(20.0));
     assert!((state(60.0)[0] - 0.6).abs() < 1e-5, "{:?}", state(60.0));
 }
+
+#[test]
+fn stuck_particles_stay_put_under_sideways_and_upward_forces() {
+    for gravity in [[0.8, 0.5, 0.3], [0.0, -0.5, 0.0]] {
+        let phys = Phys {
+            rate: 0.0,
+            life: 10.0,
+            radius: [0.0; 3],
+            anim: 0,
+            speed: 0.0,
+            gravity,
+            resistance: 0.0,
+            axis: [0.0, -1.0, 0.0],
+            extra: 0.0,
+            extra_angle: 0.0,
+            seed: 1,
+            max: 10,
+            flat: false,
+            floor: Some(engine::Floor { y: 0.2, stick: true, bounce: 0.0, random: 0.0, spread: 0.0 }),
+            hold: false,
+        };
+        let landed = engine::Particle { p: [0.1, 0.2, 0.0], v: [0.0; 3], age: 0.0, life: 10.0, rnd: 0.5, id: 0 };
+        let mut st = PState { parts: vec![landed], carry: 0.0, next_id: 1, hist: 0, producer_hist: 0 };
+        for step in 0..60 {
+            phys.step(&mut st, step, [0.0; 3]);
+        }
+        let q = st.parts.first().unwrap();
+        assert_eq!((q.p, q.v), ([0.1, 0.2, 0.0], [0.0; 3]), "gravity {gravity:?}");
+        assert!(q.age > 0.0);
+    }
+}

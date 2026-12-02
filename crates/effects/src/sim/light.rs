@@ -61,7 +61,7 @@ impl SimLight {
     pub(super) fn towards(&self, x: f32, y: f32) -> Option<[f32; 3]> {
         match *self {
             SimLight::Distant(d) => Some(d),
-            SimLight::Point(p) => Some(norm([p[0] - x, p[1] - y, p[2].max(1.0)])),
+            SimLight::Point(p) => Some(norm([p[0] - x, p[1] - y, p[2]])),
             SimLight::Unlit => None,
         }
     }

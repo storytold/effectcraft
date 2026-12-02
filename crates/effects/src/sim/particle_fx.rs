@@ -90,9 +90,9 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
     let scatter = (fd(ctx.params, "particle/texture/scatter", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let at_birth = ctx.params.e("particle/texture/textureTime") == 1;
     let (w, h) = (b.img.width, b.img.height);
-    let draw = |plan: &PwPlan| match &tex {
+    let draw = |at: &EffectCtx, plan: &PwPlan| match &tex {
         Some(t) => {
-            let frames = if at_birth { birth_textures(ctx, &plan.extra) } else { Vec::new() };
+            let frames = if at_birth { birth_textures(at, &plan.extra) } else { Vec::new() };
             splat_textured(w, h, &plan.plan.sprites, &plan.extra, plan.plan.acc, &TexSet { current: t, frames, scatter })
         }
         None => splat(w, h, &plan.plan.sprites, plan.plan.acc),
@@ -107,9 +107,11 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         let mut post: Option<Post> = None;
         for k in 0..n {
             let t = ctx.time + (phase + angle * k as f64 / (n - 1) as f64) / 360.0 * fd;
-            let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env: ctx.env };
+            // The sample's own comp time, so births pick their texture frame across the shutter.
+            let env = crate::EffectEnv { comp_time: ctx.env.comp_time + (t - ctx.time), ..ctx.env };
+            let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
             if let Some(plan) = particle_world_build(&sub, &b) {
-                let fx = draw(&plan);
+                let fx = draw(&sub, &plan);
                 acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
                 post.get_or_insert(plan.plan.post);
             }
@@ -122,7 +124,7 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
     }
     match particle_world_build(ctx, &b) {
         Some(plan) => {
-            let fx = draw(&plan);
+            let fx = draw(ctx, &plan);
             plan.plan.finish_with(b, fx)
         }
         None => b,
@@ -156,15 +158,25 @@ fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra]) -> Vec<(i64, crate::LayerP
     frames.dedup();
     frames.truncate(120);
     let fps = ctx.fps();
-    frames
-        .into_iter()
-        .filter_map(|f| {
-            let mut t = host.layer_at(id, f as f64 / fps, with_effects)?;
-            t.buf.cover(t.size);
-            Some((f, t))
-        })
-        .collect()
+    // The fetched frames stay in memory while the squares draw: past BIRTH_TEXTURE_BYTES the
+    // older births show the nearest frame already fetched.
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for f in frames {
+        let Some(mut t) = host.layer_at(id, f as f64 / fps, with_effects) else { continue };
+        t.buf.cover(t.size);
+        let size = std::mem::size_of_val(t.buf.img.data.as_slice());
+        if !out.is_empty() && bytes.saturating_add(size) > BIRTH_TEXTURE_BYTES {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        out.push((f, t));
+    }
+    out
 }
+
+/// The memory Texture Time ▸ Birth may hold in fetched texture frames.
+const BIRTH_TEXTURE_BYTES: usize = 512 << 20;
 
 /// Draw square sprites into a new transparent image of `w`×`h`, each showing the texture (`tex`)
 /// stretched over the square (turned with it) at the sprite's opacity.

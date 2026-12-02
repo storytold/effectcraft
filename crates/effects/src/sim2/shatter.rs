@@ -111,13 +111,21 @@ pub(super) fn card_dance_plan(ctx: &EffectCtx, b: &Buf) -> PiecePlan {
                         _ => t = std::array::from_fn(|k| t[k] + mv[k]),
                     }
                 }
+                // The face normal of the scaled-and-turned card: the cross of its two edge
+                // directions (signed as the default order's, which keeps the turned z axis).
+                let n = cross(std::array::from_fn(|k| m[k][0]), std::array::from_fn(|k| m[k][1]));
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let sign = if sx * sy < 0.0 { -1.0 } else { 1.0 };
+                for (k, row) in m.iter_mut().enumerate() {
+                    row[2] = if len > 1e-12 && len.is_finite() { n[k] / len * sign } else { r[k][2] };
+                }
                 (m, [bx + t[0], by + t[1], t[2]])
             };
             let (tx0, ty0) = ((cx0 * s + b.offset[0]) as f32, (cy0 * s + b.offset[1]) as f32);
             let (tw, th) = ((cw * s) as f32, (ch * s) as f32);
             let poly = [[tx0, ty0], [tx0 + tw, ty0], [tx0 + tw, ty0 + th], [tx0, ty0 + th]];
             let mut pc = Piece::new(&poly, [bx as f32, by as f32], &rs, pos, cam)?;
-            pc.light(&light, &r, pos, eye);
+            pc.light(&light, &rs, pos, eye);
             Some(pc)
         })
         .collect();
@@ -520,4 +528,8 @@ pub(super) fn shatter_impl(ctx: &EffectCtx, b: &Buf) -> ShatterPlan {
         }
         ShatterPlan::Wire(SpritePlan { sprites: lines, tints: vec![], acc: Acc::Over, post: Post::Replace })
     }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }

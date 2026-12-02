@@ -809,9 +809,10 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     for m in [&pg.persistent, &pg.ephemeral].into_iter().flatten() {
         key ^= image_key(&m.map.img).rotate_left(7);
     }
-    for a in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects] {
+    // Each slot rotates by its own amount: one map in two slots must not cancel out.
+    for (slot, a) in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].into_iter().enumerate() {
         if let Some(s) = &a.selection {
-            key ^= image_key(&s.img).rotate_left(11);
+            key ^= image_key(&s.img).rotate_left(11 + 5 * slot as u32);
         }
     }
     if let Some(e) = &exploder {

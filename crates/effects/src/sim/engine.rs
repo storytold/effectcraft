@@ -243,6 +243,15 @@ impl Phys {
         let damp = (-drag * dt).exp();
         let seed = self.seed;
         st.parts.par_iter_mut().for_each(|q| {
+            // Stick: a particle that landed (on the floor, at rest) stays put until it dies.
+            if let Some(fl) = &self.floor
+                && fl.stick
+                && q.p[1] == fl.y
+                && q.v == [0.0; 3]
+            {
+                q.age += dt;
+                return;
+            }
             let mut a = self.gravity;
             match self.anim {
                 4 => {
