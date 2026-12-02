@@ -476,6 +476,8 @@ mod tests {
             model.warnings.iter().any(|w| w.contains("KHR_texture_transform"))
         };
         assert!(warned(Some(cm::UvTransform { offset: [0.5, 0.0], ..cm::UvTransform::default() })));
+        assert!(warned(Some(cm::UvTransform { rotation: 0.5, ..cm::UvTransform::default() })));
+        assert!(warned(Some(cm::UvTransform { scale: [2.0, 1.0], ..cm::UvTransform::default() })));
         assert!(!warned(Some(cm::UvTransform::default())));
         // A negative zero offset or rotation is still the identity.
         assert!(!warned(Some(cm::UvTransform { offset: [-0.0, 0.0], rotation: -0.0, ..cm::UvTransform::default() })));
