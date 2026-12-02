@@ -212,7 +212,7 @@ fn frame_args(s: &Session, p: &Value, cmd: &str, ext: &str) -> Result<(String, I
     let path = str_p(p, "path").ok_or_else(|| bad(cmd, format!("missing `path` (.{ext})")))?.to_string();
     s.refuse_export(&path)?;
     let cid = comp_id(s, p)?;
-    let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
+    let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.01, 4.0);
     Ok((path, cid, t, scale))
 }
