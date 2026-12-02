@@ -328,3 +328,22 @@ fn range_selector_and_line_anchor_percentages_are_capped() {
     s.execute("prop.set", json!({"layer": t, "path": format!("{sel}/advanced/units"), "value": 1})).unwrap();
     assert_eq!(set(&mut s, &end, 150.0), 150.0);
 }
+
+/// Scrubbing one of several selected capped-percentage keys moves the others by the requested
+/// change, each clamped on its own: 95 and 20, scrubbed up by 20, end at 100 and 40, not 100 and 25.
+#[test]
+fn selected_capped_percentage_keys_move_by_the_requested_delta() {
+    let (mut s, t) = session();
+    s.execute("layer.addTextAnimator", json!({"layer": t, "properties": ["lineAnchor"]})).unwrap();
+    let end = "text/animators/#1/selectors/#1/end";
+    s.execute("prop.addKey", json!({"layer": t, "path": end, "time": 1.0, "value": 95})).unwrap();
+    s.execute("prop.addKey", json!({"layer": t, "path": end, "time": 2.0, "value": 20})).unwrap();
+    s.execute("prop.select", json!({"layer": t, "path": end})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let shown = s.execute("prop.set", json!({"layer": t, "path": end, "value": 115})).unwrap();
+    assert_eq!(shown.as_f64(), Some(100.0), "the edited key stops at the cap");
+    let keys = s.execute("prop.get", json!({"layer": t, "path": end})).unwrap()["keys"].clone();
+    let stored: Vec<f64> = keys.as_array().unwrap().iter().filter_map(|k| k["value"].as_f64()).collect();
+    assert_eq!(stored.first(), Some(&100.0), "the edited key stops at the cap");
+    assert_eq!(stored.get(1), Some(&40.0), "the other key takes the requested +20, not the clamped +5");
+}
