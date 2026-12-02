@@ -364,17 +364,27 @@ pub fn dragged_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, t
     (!mesh.tris.is_empty()).then(|| puppet::unmap(&mesh, &def, to))
 }
 
+/// Where `puppet.movePin` with `place` puts a new Starch or Overlap pin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// On this existing mesh, resting at this point.
+    Mesh(Uid, [f64; 2]),
+    /// On a new mesh of this Puppet effect for the art under the release point, resting there.
+    NewMesh(Uid),
+}
+
 /// Where a new Starch or Overlap pin that a drag placed goes when the drag ends at `to` (effect
-/// space): the mesh `puppet.addPin` would put a pin clicked at `to` on (the first of its Puppet
-/// effect's meshes that `to` is on or beside, deformed without the pin), and the rest point under
-/// `to` on it. None for any other pin, or when `to` is on no mesh (the pin then keeps its mesh).
-pub fn placed_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<(Uid, [f64; 2])> {
+/// space), as a click at `to` would place it: on the first of its Puppet effect's meshes that `to`
+/// is on or beside (deformed without the pin), at the rest point under `to`; else, on art no mesh
+/// covers, on a new mesh there. None for any other pin, or where a click would place nothing (the
+/// art there is a mesh's own): the pin then keeps its mesh.
+pub fn placed_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<Placement> {
     let fu = resting_pin_effect(s, cid, lid, pin)?;
     let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
-    puppet::overlay_without(&buf, &params, Some(pin))
-        .into_iter()
-        .find(|(_, mesh, def, _)| on_mesh(mesh, def, to))
-        .map(|(uid, mesh, def, _)| (uid, puppet::unmap(&mesh, &def, to)))
+    match puppet::overlay_without(&buf, &params, Some(pin)).into_iter().find(|(_, mesh, def, _)| on_mesh(mesh, def, to)) {
+        Some((uid, mesh, def, _)) => Some(Placement::Mesh(uid, puppet::unmap(&mesh, &def, to))),
+        None => (!repeats_mesh(&buf, &params, to)).then_some(Placement::NewMesh(fu)),
+    }
 }
 
 fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
@@ -385,15 +395,30 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let uid = pin_uid(s, cid, lid, &key, cmd)?;
     let t = snapped(s, cid, p)?;
     let lt = layer_time(s, cid, lid, t)?;
-    // `place`: the end of the drag that placed this pin. A Starch or Overlap pin goes on the mesh
-    // under `to`, as a click there would put it, not the one under the press.
+    // `place`: the end of the drag that placed this pin. A Starch or Overlap pin goes where a click
+    // at `to` would put it (the mesh there, or a new one on unmeshed art), not on the pressed mesh.
     let placed = if super::b_p(p, "place").unwrap_or(false) { placed_rest(s, cid, lid, uid, t, to) } else { None };
-    let (mesh, rest) = match placed {
-        Some((m, r)) => (Some(m), r),
-        None => (None, dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to)),
+    let rest = match placed {
+        Some(Placement::Mesh(_, r)) => r,
+        Some(Placement::NewMesh(_)) => to,
+        None => dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to),
     };
+    let opts = MeshOpts { density: s.state.puppet.density, expansion: s.state.puppet.expansion, triangles: s.state.puppet.triangles };
     s.edit("Move Puppet Pin", merge_p(p), |proj, st| {
+        let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
+        let mesh = match placed {
+            Some(Placement::Mesh(m, _)) => Some(m),
+            Some(Placement::NewMesh(fu)) => {
+                let pg = l.props.sub_mut("effects").and_then(|fx| fx.find_group_mut(fu)).ok_or_else(|| bad(cmd, "Puppet effect gone"))?;
+                let n = puppet::meshes(pg).count();
+                let g = puppet::mesh_group(&mut Ids(&mut next), &format!("Mesh {}", n + 1), to, &opts);
+                let u = g.uid;
+                pg.children.push(g.into());
+                Some(u)
+            }
+            None => None,
+        };
         if let Some(m) = mesh {
             rehome_pin(&mut l.props, uid, m).ok_or_else(|| bad(cmd, "pin or mesh gone"))?;
         }
@@ -410,6 +435,7 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
                 r.value = KV::Vec2(rest);
             }
         }
+        proj.next_id = next;
         st.selected_props = vec![(lid, uid)];
         Ok(())
     })?;
