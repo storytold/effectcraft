@@ -275,8 +275,9 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 26.0;
     let r = Rect::from_min_size(pos2(x0, y), vec2(18.0, 20.0));
-    // The opacity field starts 150 points in; the label and its click area end before it.
-    let right = x0 + 146.0;
+    // The opacity field starts 150 points in and the Difference box sits at the row's right
+    // edge; the label and its click area end before whichever comes first.
+    let right = (x0 + 146.0).min(x0 + w - 18.0);
     let label = widgets::label_painter(&p, right).text(
         pos2(r.max.x + 4.0, r.center().y),
         Align2::LEFT_CENTER,

@@ -189,6 +189,14 @@ fn clone_overlay_opacity_is_not_covered_by_a_long_translated_label() {
         assert_eq!(shown(&h), before, "{language}: clicking the opacity value must not toggle Show Overlay");
         click(&mut h, pos2(check.max.x + 12.0, check.center().y));
         assert_eq!(shown(&h), !before, "{language}: the label toggles Show Overlay");
+        // The Difference box at the row's right edge is its own control, whatever the label's width.
+        let (diff, overlay) = (rect_of(&h, "paint.overlayDifference"), shown(&h));
+        assert!(diff.min.x > number.min.x, "{language}: the Difference box is right of the opacity field");
+        let difference = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.paint.overlay_difference;
+        let was = difference(&h);
+        click(&mut h, diff.center());
+        assert_eq!(difference(&h), !was, "{language}: the Difference box toggles Difference");
+        assert_eq!(shown(&h), overlay, "{language}: and leaves Show Overlay alone");
     }
 }
 
@@ -222,4 +230,46 @@ fn a_long_label_is_clipped_to_its_cell() {
     assert!(!*h.state(), "nor does one further along the label");
     tap(&mut h, pos2(100.0, 27.0));
     assert!(*h.state(), "the label inside the cell does");
+}
+
+/// In a Paint panel narrow enough that the Difference box lies left of where the opacity field
+/// would start, the overlay label (French: wider than the panel) still ends at that box: pressing
+/// the box toggles Difference and leaves Show Overlay as it was.
+#[test]
+fn a_narrow_paint_panel_keeps_the_difference_box_out_of_the_overlay_label() {
+    for width in [140.0, 150.0, 170.0] {
+        let mut s = Session::default();
+        s.prefs.general.language = "fr".into();
+        let mut app = EffectcraftApp::new(s);
+        app.ui.tool = effectcraft_ui_egui::state::Tool::Clone;
+        let panel = Rect::from_min_size(pos2(0.0, 0.0), vec2(width, 400.0));
+        let mut h = Harness::builder()
+            .with_size(vec2(width + 100.0, 400.0))
+            .allow_missing_glyphs()
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_ui_state(
+                move |ui, app: &mut EffectcraftApp| {
+                    app.auto.begin_frame();
+                    effectcraft_ui_egui::panels::paint_panels::paint(app, ui, panel);
+                },
+                app,
+            );
+        h.run_steps(3);
+        let rect = |h: &Harness<'_, EffectcraftApp>, id: &str| {
+            let e = h.state().auto.find(id).unwrap_or_else(|| panic!("{width}: no {id}")).clone();
+            Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3]))
+        };
+        let (show, diff) = (h.state().session.state.paint.show_overlay, rect(&h, "paint.overlayDifference"));
+        // Press the part of the box nearest the label, where the two click areas would overlap.
+        let at = pos2(diff.min.x + 1.0, diff.center().y);
+        for pressed in [true, false] {
+            h.event(Event::PointerMoved(at));
+            h.step();
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+        assert!(h.state().session.state.paint.overlay_difference, "{width}: the Difference box toggles Difference");
+        assert_eq!(h.state().session.state.paint.show_overlay, show, "{width}: and leaves Show Overlay alone");
+    }
 }
