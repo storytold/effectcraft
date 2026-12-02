@@ -475,10 +475,12 @@ impl Proj {
                 }
             }
             Some((x, y, Some(r))) => {
-                // Stay inside the face so neighbouring faces don't bleed in.
+                // Stay inside the face so neighbouring faces don't bleed in: clamp to the pixel centres
+                // inside it, lower edge inclusive and upper edge exclusive like `Proj::dir` assigns
+                // them (a face edge off the pixel grid must not pull in the pixel it cuts through).
                 // A face under one pixel wide or high collapses to its centre (reversed
                 // bounds would panic in `clamp`).
-                let inset = |v: f64, lo: f64, hi: f64| if hi - lo >= 1.0 { v.clamp(lo + 0.5, hi - 0.5) } else { (lo + hi) / 2.0 };
+                let inset = |v: f64, lo: f64, hi: f64| if hi - lo >= 1.0 { v.clamp((lo - 0.5).ceil() + 0.5, (hi - 0.5).ceil() - 0.5) } else { (lo + hi) / 2.0 };
                 let x = inset(x, r[0], r[2]);
                 let y = inset(y, r[1], r[3]);
                 img.sample_bilinear_clamped(x, y)
@@ -2085,6 +2087,40 @@ mod tests {
         let plane = run_fx("ec.vr.spheretoplane", &[("inputFormat", Value::Enum(2)), ("outputFrameWidth", num(40.0))], img, 0.0, EffectEnv::default());
         assert_eq!((plane.img.width, plane.img.height), (40, 27));
         assert!(plane.img.data.iter().all(pure), "a face bled into its neighbour");
+    }
+
+    #[test]
+    fn cube_faces_with_fractional_edges_do_not_pick_up_their_neighbours() {
+        // Atlases whose faces are not whole pixels (42.67 wide; 32.5 wide with an edge on a pixel
+        // centre): the edges cut through or sit on pixels. Each pixel takes the colour of the face
+        // its centre is in, so a clean read of a face is one flat colour.
+        let cols: [Px; 6] =
+            [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0]];
+        let pure = |p: &Px| cols.iter().any(|c| (0..4).all(|k| (p[k] - c[k]).abs() < 1e-4));
+        for (kind, aw, ah) in [(2u32, 128u32, 64u32), (1, 130, 96)] {
+            let (grid, cells) = cube_grid(kind);
+            let mut img = Image::new(aw, ah);
+            for y in 0..ah {
+                for x in 0..aw {
+                    let cell = (((x as f64 + 0.5) * grid.0 as f64 / aw as f64) as u32, ((y as f64 + 0.5) * grid.1 as f64 / ah as f64) as u32);
+                    img.set(x, y, cells.iter().position(|c| *c == cell).map_or([0.2, 0.2, 0.2, 1.0], |f| cols[f]));
+                }
+            }
+            // Just inside every edge of every face reads that face.
+            let pr = Proj { kind, fov: 360.0 };
+            for (f, (fwd, right, up)) in FACES.iter().enumerate() {
+                for (a, b) in [(0.9999, 0.0), (-0.9999, 0.0), (0.0, 0.9999), (0.0, -0.9999), (0.9999, 0.9999), (-0.9999, -0.9999)] {
+                    let d = [fwd[0] + right[0] * a + up[0] * b, fwd[1] + right[1] * a + up[1] * b, fwd[2] + right[2] * a + up[2] * b];
+                    let got = pr.sample(&img, norm(d));
+                    assert!((0..4).all(|k| (got[k] - cols[f][k]).abs() < 1e-4), "kind {kind} face {f} edge ({a}, {b}): {got:?}");
+                }
+            }
+            let plane = run_fx("ec.vr.spheretoplane", &[("inputFormat", Value::Enum(kind))], img.clone(), 0.0, EffectEnv::default());
+            assert!(plane.img.data.iter().all(pure), "Sphere to Plane blended a neighbouring face (kind {kind})");
+            let eq =
+                run_fx("ec.vr.converter", &[("sourceProjection", Value::Enum(kind)), ("targetProjection", Value::Enum(0))], img, 0.0, EffectEnv::default());
+            assert!(eq.img.data.iter().all(pure), "VR Converter blended a neighbouring face (kind {kind})");
+        }
     }
 
     #[test]
