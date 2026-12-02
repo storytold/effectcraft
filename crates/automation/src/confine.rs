@@ -59,6 +59,8 @@ const REFUSED: &[&str] = &[
     "scriptui.set",
     "scriptui.mouse",
     "scriptui.close",
+    // Hands a script the file it waits on, so its code goes on.
+    "scriptui.fileDialog",
     "file.executeFile",
     "effect.helpers.scan",
     "effect.helpers.load",
@@ -604,6 +606,10 @@ impl Services for ConfinedServices {
     fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
         self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
         self.inner.read_file(path)
+    }
+    fn file_fingerprint(&self, path: &str) -> std::io::Result<[u8; 32]> {
+        self.confinement.check(path, Access::Read).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))?;
+        self.inner.file_fingerprint(path)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
         self.inner.write_file(path, data)

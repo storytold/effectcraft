@@ -1750,8 +1750,10 @@ struct Rw {
     empty_rect: Rect,
     empty: egui::Response,
     outline_empty: egui::Response,
+    /// The selection the rows show: the engine's, or a box's preview while one is dragged.
     selected: Vec<LayerId>,
     sel_keys: Vec<effectcraft_engine::KeyRef>,
+    sel_props: Vec<(LayerId, u64)>,
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
     dim_hits: Vec<(u64, Vec<Rect>)>,
@@ -1959,6 +1961,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         outline_empty,
         selected: app.session.state.selected_layers.clone(),
         sel_keys: app.session.state.selected_keys.clone(),
+        sel_props: app.session.state.selected_props.clone(),
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
         dim_hits: Vec::new(),
@@ -3616,7 +3619,7 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> String
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected
     // property rows.
-    let sel_group = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_group = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -3937,7 +3940,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     let cy = rc.cy;
     let ri = rc.ri;
     let RowKind::Expr { uid, .. } = &rc.row.kind else { return };
-    let sel_prop = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_prop = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -4133,7 +4136,7 @@ fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Pro
     let uid = &prop.uid;
 
     app.auto.add(&format!("timeline.prop.{uid}.row"), r, &prop.name);
-    let sel_prop = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_prop = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -5448,6 +5451,9 @@ fn shape_add_popup(
         && let Some((kind, _)) = SHAPE_ADD_ITEMS.get(i).filter(|(k, _)| *k != "-")
     {
         let mut params = json!({"layer": layer.id.0, "kind": kind});
+        if *kind == "merge" {
+            params["paint"] = json!(true);
+        }
         // Into the selected shape group, as After Effects does.
         let group = app.session.state.selected_props.iter().filter(|(l, _)| *l == layer.id).find_map(|(_, u)| {
             let g = layer.props.find_group(*u)?;
