@@ -10459,7 +10459,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ),
     ("Advanced 3D", "Napredno 3D"),
     ("Align Layers to:", "Poravnaj slojeve po:"),
-    ("All six face cameras turn together; the scene is not changed.", "Sedam kamera lica se gemeinsam okreću; scena se ne menja."),
+    ("All six face cameras turn together; the scene is not changed.", "Šest kamera lica se zajedno okreću; scena se ne menja."),
     ("Anchor:", "Sidro:"),
     ("Aperture", "Otvor"),
     ("Appearance Mode", "Režim izgleda"),
