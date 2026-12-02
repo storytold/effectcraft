@@ -61,6 +61,7 @@ fn nested_groups_keep_indentation_value_alignment_and_effect_gaps_at_fixed_compa
     let white = basic.sub("whiteBalance").unwrap();
     let (root, basic_id, white_id) = (g.get("highDynamicRange").unwrap().uid, basic.uid, white.uid);
     let (temp, tint, sat) = (white.get("temperature").unwrap().uid, white.get("tint").unwrap().uid, basic.get("saturation").unwrap().uid);
+    let white_rows = white.children.len() as f32;
     let closed: Vec<_> = g.groups().filter(|g| g.uid != basic_id).chain(basic.groups().filter(|g| g.uid != white_id)).map(|g| g.uid).collect();
     let mut a = EffectcraftApp::new(s);
     a.show_panel(PanelKind::EffectControls);
@@ -93,7 +94,7 @@ fn nested_groups_keep_indentation_value_alignment_and_effect_gaps_at_fixed_compa
     click(&mut h, &format!("effectControls.prop.{temp}.twirl"));
     click(&mut h, &format!("effectControls.group.{white_id}.twirl"));
     assert!(h.state().auto.find(&format!("effectControls.row.{temp}")).is_none());
-    assert_eq!(rect(&h, format!("effectControls.effect.{next}"))[1], top - 2.0 * 20.0);
+    assert_eq!(rect(&h, format!("effectControls.effect.{next}"))[1], top - white_rows * 20.0);
     click(&mut h, &format!("effectControls.group.{white_id}.twirl"));
     assert_eq!(rect(&h, format!("effectControls.row.{temp}")), row);
     // Timeline search reveals the same nesting, with each child farther in than its parent.

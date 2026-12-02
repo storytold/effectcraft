@@ -332,9 +332,8 @@ struct CurlField {
     seed: u32,
     complexity: f32,
     gain: f32,
-    /// This layer's size and the buffer's scale (for a layer source).
+    /// This layer's size (for a layer source).
     layer_size: [f64; 2],
-    buf_scale: f64,
 }
 
 impl CurlField {
@@ -362,7 +361,9 @@ impl CurlField {
     /// `src`: the source layer's buffer, `size` its layer size.
     fn layer(&self, w: usize, h: usize, src: &Buf, size: [f64; 2], mapping: u32, mirror_edges: bool) -> Plane {
         let mut pot = Plane::new(w, h);
-        let (ls, k) = (self.layer_size, 100.0 / self.buf_scale.max(1e-9));
+        // `uv` is in noise cells, already independent of the buffer's scale; Scale 100 = 100
+        // layer px per cell.
+        let (ls, k) = (self.layer_size, 100.0);
         let (img, off, scale) = (&src.img, src.offset, src.scale);
         pot.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
             for (x, v) in row.iter_mut().enumerate() {
@@ -426,7 +427,6 @@ fn curl_noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
         // Smoothness fades the finer octaves (0 % = fBm's usual halving).
         gain: (0.5 * (1.0 - pr.f("curlNoise/curlGeneration/smoothness") / 100.0)).clamp(0.0, 0.5) as f32,
         layer_size: ctx.layer_size,
-        buf_scale: b.scale,
     };
     let steps = pr.f("curlNoise/flowOptions/steps").clamp(1.0, 16.0) as usize;
     let edge_wrap = pr.e("curlNoise/flowOptions/edgeBehavior") == 1;
@@ -1010,6 +1010,32 @@ mod tests {
         let mut mirrored = tiled.to_vec();
         mirrored.push(("inputNoise/mirrorAtEdge", Value::Bool(true)));
         assert!(differs(&curl(&tiled, grad.clone(), 0.0, env), &curl(&mirrored, grad.clone(), 0.0, env)));
+    }
+
+    /// Input Noise from a layer at Scale 100 (offset at the layer centre) is that layer's
+    /// luminance where it lies, at full and reduced resolution.
+    #[test]
+    fn curl_noise_layer_source_maps_the_same_at_any_resolution() {
+        use crate::{Buf, EffectCtx, Params, default_value};
+        let size = [32.0, 32.0];
+        let spec = crate::find("ec.noise.curlnoise").unwrap();
+        let mut params = Params { values: spec.params.iter().map(|p| (p.id.to_string(), default_value(p, size))).collect() };
+        params.values.insert("inputNoise/source".into(), Value::Enum(1));
+        params.values.insert("output/view".into(), Value::Enum(2));
+        let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv::default() };
+        let grad = curl_grad();
+        let mut half = Image::new(16, 16);
+        for y in 0..16 {
+            for x in 0..16 {
+                half.set(x, y, grad.sample_bilinear(x as f64 * 2.0 + 1.0, y as f64 * 2.0 + 1.0));
+            }
+        }
+        for (img, scale) in [(grad, 1.0), (half, 0.5)] {
+            let out = curl_noise(&ctx, Buf { img: img.clone(), offset: [0.0; 2], scale });
+            for (o, p) in out.img.data.iter().zip(&img.data) {
+                assert!((o[0] - luminance(p[0], p[1], p[2])).abs() < 1e-3, "scale {scale}: {o:?} vs {p:?}");
+            }
+        }
     }
 
     /// #4368: a project saved with the flat controls opens with them in the groups, values,

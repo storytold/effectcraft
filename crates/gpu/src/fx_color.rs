@@ -156,7 +156,8 @@ fn tint_offset(c: [f32; 4]) -> [f32; 3] {
 fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     // What the kernel doesn't implement runs on the CPU: a section switched off, White
-    // Balance's neutral colour, a look in linear space, a custom grading layer.
+    // Balance's neutral colour, a look in linear space, a custom grading layer, the HDR ranges
+    // of the RGB curves and wheels.
     let off = |id: &str| pr.get(id).is_some_and(|v| !v.as_bool());
     let wb = pr.color("basicCorrection/whiteBalance/whiteBalance");
     if ["basicCorrection/active", "creative/active", "curves/active", "colorWheels/active", "vignette/active"].into_iter().any(off)
@@ -164,6 +165,8 @@ fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         || wb[1] != wb[2]
         || pr.e("creative/colorSpace") != 0
         || !pr.s("customGrade/customLayer").trim().is_empty()
+        || (pr.b("highDynamicRange")
+            && ["curves/rgbCurves/hdrRange", "colorWheels/hdrWhite"].into_iter().any(|id| pr.get(id).is_some_and(|v| v.as_f64() != 100.0)))
     {
         return None;
     }

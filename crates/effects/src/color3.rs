@@ -610,7 +610,7 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let vmid = (pr.f("vignette/vignetteMidpoint") / 100.0) as f32;
     let vround = (pr.f("vignette/vignetteRoundness") / 100.0) as f32;
     let vfeather = (pr.f("vignette/vignetteFeather") / 100.0) as f32;
-    let sharpen = (pr.f("creative/adjustments/sharpen") / 100.0) as f32;
+    let sharpen = if creative_on { (pr.f("creative/adjustments/sharpen") / 100.0) as f32 } else { 0.0 };
     // HSL Secondary.
     let sec = |id: &str, d: f64| pr.get(&format!("hslSecondary/{id}")).map(Value::as_f64).unwrap_or(d) as f32;
     let s_temp = sec("correction/temperature", 0.0) / 100.0;
@@ -1340,6 +1340,11 @@ mod tests {
             let bypassed = run("ec.color.lumetri", &[set.clone(), (active, off.clone())], g.clone());
             assert!(close(&bypassed, &g, 1e-5), "{active} off still applies {}", set.0);
         }
+        // Creative off also drops Creative's Sharpen.
+        let img = ramp();
+        let sharp = [("creative/adjustments/sharpen", num(80.0))];
+        assert!(!close(&run("ec.color.lumetri", &sharp, img.clone()), &img, 1e-3));
+        assert!(close(&run("ec.color.lumetri", &[sharp[0].clone(), ("creative/active", off.clone())], img.clone()), &img, 1e-5));
         // Curves off also bypasses its RGB and hue/saturation curves.
         let rgb = run("ec.color.lumetri", &[("curves/rgbCurves/master", s("0,0 0.5,0.75 1,1")), ("curves/active", off)], g.clone());
         assert!(close(&rgb, &g, 1e-5));
