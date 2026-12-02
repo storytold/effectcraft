@@ -345,10 +345,15 @@ fn with_pin<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl FnOnc
 /// Where a Starch or Overlap pin dragged to `to` (effect space) rests: the point of its mesh's
 /// rest shape that is under `to` as the mesh is deformed without the pin (a Starch pin stiffens
 /// the solve), as `puppet.addPin` maps a click before the pin exists, so a drag and a click at
-/// one point store the same rest. None for a pin that moves, or when there is no mesh to map
-/// through.
-fn dragged_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<[f64; 2]> {
-    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+/// one point store the same rest. None for any other pin (Position, Advanced, Bend: decided from
+/// the stored kind, before any deformation is evaluated), or when there is no mesh to map through.
+pub fn dragged_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<[f64; 2]> {
+    let layer = s.project.comp(cid)?.layer(lid)?;
+    let g = layer.props.find_group(pin)?;
+    if !matches!(PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0)), PinKind::Starch | PinKind::Overlap) {
+        return None;
+    }
+    let fx = layer.effects()?;
     let puppets: Vec<Uid> = fx.groups().filter(|g| puppet::is_puppet(g)).map(|g| g.uid).collect();
     puppets.into_iter().find_map(|fu| {
         let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;

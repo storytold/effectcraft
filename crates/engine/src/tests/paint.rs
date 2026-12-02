@@ -679,3 +679,22 @@ fn a_puppet_rig_saved_before_the_solver_version_keeps_its_look() {
     assert_eq!(version(&again), Some(SOLVER_ORIGINAL));
     assert_eq!(deformed(&mut again, 1.0), first);
 }
+
+/// A drag maps its release point through the rest mesh only for Starch and Overlap pins; the other
+/// kinds are decided from the stored kind, with no deformation evaluated.
+#[test]
+fn dragged_rest_maps_only_starch_and_overlap_pins() {
+    let (mut s, id) = setup();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap();
+    let (cid, t) = (s.active_comp_id().unwrap(), Tick::from_seconds_f64(0.0));
+    let lid = effectcraft_project::LayerId(id);
+    for (kind, maps) in [("position", false), ("advanced", false), ("bend", false), ("starch", true), ("overlap", true)] {
+        let pin = s.execute("puppet.addPin", json!({"layer": id, "kind": kind, "position": [50, 30]})).unwrap()["pin"].as_u64().unwrap();
+        let rest = crate::commands::puppet::dragged_rest(&s, cid, lid, pin, t, [60.0, 30.0]);
+        assert_eq!(rest.is_some(), maps, "{kind}: {rest:?}");
+        if let Some(r) = rest {
+            assert!((r[0] - 60.0).abs() < 1.5 && (r[1] - 30.0).abs() < 1.5, "{kind}: undeformed mesh maps to itself: {r:?}");
+        }
+    }
+}
