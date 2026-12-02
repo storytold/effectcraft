@@ -420,3 +420,81 @@ fn collapsed_shape_effect_motion_keeps_non_cancelling_blur_with_a_shared_cache()
         same_pixels(&renderer.comp_frame(comp_id, time), &expected);
     }
 }
+
+/// Original adaptive-density fixture: the child crosses 100 pixels; the parent barely moves, or cancels its
+/// geometry while the child crosses a clamped composition-space effect field.
+fn paired_density_scene(cancel: bool) -> (Project, ItemId, Tick) {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |a, b, y| vec![Keyframe::new(time - half, Value::Vec3([a, y, 0.0])), Keyframe::new(time + half, Value::Vec3([b, y, 0.0]))];
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 128;
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(50.0, 150.0, 50.0);
+    if cancel {
+        let effectcraft_project::Node::Group(effect) = &mut inner.layers[0].props.sub_mut("effects").unwrap().children[0] else { panic!("effect fixture") };
+        effect.prop_mut("start").unwrap().value = Value::Vec2([70.0, 50.0]);
+        effect.prop_mut("end").unwrap().value = Value::Vec2([130.0, 50.0]);
+    }
+    let outer = project.comp_mut(comp_id).unwrap();
+    outer.motion_blur_samples = 2;
+    outer.motion_blur_adaptive_limit = 128;
+    outer.layers[0].props.prop_mut("transform/position").unwrap().keys = if cancel { keys(50.0, -50.0, 0.0) } else { keys(1.0, 2.0, 0.0) };
+    (project, comp_id, time)
+}
+
+fn paired_sample_count(project: &Project, comp_id: ItemId, time: Tick) -> usize {
+    let renderer = Renderer::new(project, &NoFootage, RenderOpts::default());
+    let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+    let precomp = &ctx.comp.layers[0];
+    let collapsed = renderer.collapsed(&ctx, precomp).unwrap();
+    let (nested, at) = renderer.collapse_into(&ctx, precomp, &collapsed, 1.0).unwrap();
+    assert!(nested.paired_effect_motion(&at, &at.comp.layers[0]));
+    let mut count = 0;
+    nested
+        .sample_paired_effect_motion(&at, &at.comp.layers[0], |_, _, _| {
+            count += 1;
+            Some(())
+        })
+        .unwrap();
+    count
+}
+
+/// A two-sample preference is a minimum, not permission to omit the fast child's interior trail.
+#[test]
+fn paired_shape_effect_sampling_covers_fast_child_motion_with_a_slow_parent() {
+    let (project, comp_id, time) = paired_density_scene(false);
+    let count = paired_sample_count(&project, comp_id, time);
+    let actual = render_frame(&project, comp_id, time, 1.0);
+    for x in 85..116 {
+        assert!(actual.get(x, 50)[3] > 0.3, "{count} paired samples leave a hole at {x}: {:?}", actual.get(x, 50));
+    }
+    assert!((3..=128).contains(&count), "adaptive sampling must cover child motion within the configured limit: {count}");
+    let mut capped = project.clone();
+    capped.comp_mut(comp_id).unwrap().motion_blur_adaptive_limit = 16;
+    let capped_count = paired_sample_count(&capped, comp_id, time);
+    assert_eq!(capped_count, 16, "the existing adaptive cap remains effective");
+    let interior = (85..116).map(|x| actual.get(x, 50)[3]).fold(f32::INFINITY, f32::min);
+    eprintln!("paired density: samples={count}, interior_min_alpha={interior}, capped_samples={capped_count}");
+}
+
+/// Net geometry can stand still while the child traverses a nonlinear composition-space effect field.
+/// Counting only the composed matrix would undersample the changing color even though alpha does not move.
+#[test]
+fn paired_shape_effect_density_keeps_effect_traversal_when_transforms_cancel() {
+    let (project, comp_id, time) = paired_density_scene(true);
+    let actual = render_frame(&project, comp_id, time, 1.0).get(80, 50);
+    let renderer = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    let mut dense = 0.0;
+    for i in 0..128 {
+        let at = time + Tick::from_seconds_f64((i as f64 / 127.0 - 0.5) / 30.0);
+        dense += renderer.comp_frame(comp_id, at).get(80, 50)[0] / 128.0;
+    }
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let endpoints = (renderer.comp_frame(comp_id, time - half).get(80, 50)[0] + renderer.comp_frame(comp_id, time + half).get(80, 50)[0]) * 0.5;
+    assert!((dense - endpoints).abs() > 0.08, "the effect must change materially between endpoint samples: dense {dense}, endpoints {endpoints}");
+    eprintln!("paired cancelled traversal: actual={actual:?}, dense={dense}, endpoints={endpoints}");
+    assert!(actual[3] > 0.99, "cancelling transforms keep the source opaque");
+    assert!((actual[0] - dense).abs() < 0.02, "stationary geometry still needs effect-field samples: {actual:?}, dense {dense}, endpoints {endpoints}");
+}

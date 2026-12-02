@@ -5,6 +5,9 @@ use super::{
     MatteKind, ParallelIterator, Quality, Region, Renderer, Sampling, Tick, WarpOpts, cache, color, composite_warp_changed, masks, styles, vec2,
 };
 
+/// Bounded path probes shared by ordinary placement and paired effect-domain travel.
+const SHUTTER_PROBES: usize = 8;
+
 /// Blend policy for placing a layer, including optional output-depth quantization.
 struct PlacementBlend {
     mode: BlendMode,
@@ -304,8 +307,7 @@ impl<'a> Renderer<'a> {
     ) -> Option<()> {
         let source = self.masked_source(ctx, layer)?;
         let shutter = self.shutter(ctx);
-        let minimum = if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize };
-        let samples = self.mb_samples(ctx, layer, &source).max(minimum);
+        let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), shutter.samples, shutter.limit) };
         for i in 0..samples {
             let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
             let sample = Renderer {
@@ -410,17 +412,40 @@ impl<'a> Renderer<'a> {
         adaptive_samples(travel, sh.samples, sh.limit)
     }
 
+    /// The paired source can cross a composition-space effect field even when child and ancestor transforms
+    /// cancel in the final image. Count that traversal too, at the output scale and at each probed ancestor scale.
+    /// Keeping ancestor-only travel also preserves the density of the previous placement sampler.
+    fn paired_effect_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
+        let shutter = self.shutter(ctx);
+        let placements: [(Mat3, Mat3); SHUTTER_PROBES] = std::array::from_fn(|i| {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, SHUTTER_PROBES));
+            (outer.unwrap_or(Mat3::IDENTITY), ctx.at(time).layer_to_comp(layer).0)
+        });
+        let mut travel = self.shutter_travel(ctx, layer, buf);
+        travel = travel.max(Self::corner_travel(buf, |i| self.place_matrix(placements[i].1, buf)));
+        travel = travel.max(Self::corner_travel(buf, |i| self.place_matrix(placements[i].0 * placements[i].1, buf)));
+        // A changing ancestor scale must not hide the child's field traversal behind a smaller center-time scale.
+        // The matrices were evaluated once above; these additional bounded probes only apply stored transforms.
+        for (outer, _) in &placements {
+            travel = travel.max(Self::corner_travel(buf, |i| self.place_matrix(*outer * placements[i].1, buf)));
+        }
+        travel
+    }
+
     /// Largest distance (output pixels) a corner of the layer buffer moves during the shutter,
     /// measured along the path at a few points.
     fn shutter_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
-        let sh = self.shutter(ctx);
+        let shutter = self.shutter(ctx);
+        Self::corner_travel(buf, |i| self.buf_matrix_at(ctx, layer, buf, shutter.offset(i, SHUTTER_PROBES)))
+    }
+
+    fn corner_travel(buf: &Buf, mut matrix: impl FnMut(usize) -> Mat3) -> f64 {
         let (w, h) = (buf.img.width as f64, buf.img.height as f64);
         let corners = [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h), (w * 0.5, h * 0.5)];
-        const PROBES: usize = 8;
         let mut prev: Option<Vec<effectcraft_geom::Vec2>> = None;
         let mut travel = vec![0.0f64; corners.len()];
-        for i in 0..PROBES {
-            let m = self.buf_matrix_at(ctx, layer, buf, sh.offset(i, PROBES));
+        for i in 0..SHUTTER_PROBES {
+            let m = matrix(i);
             let pts: Vec<_> = corners.iter().map(|&(x, y)| m.apply(vec2(x, y))).collect();
             if let Some(p) = &prev {
                 for (k, (a, b)) in p.iter().zip(&pts).enumerate() {
