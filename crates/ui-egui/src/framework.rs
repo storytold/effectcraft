@@ -153,10 +153,12 @@ pub(crate) fn host_canvas(ctx: &egui::Context) {
     craft_ui::runtime::focus::host_canvas(ctx, viewer_id(), KEYS);
 }
 
-/// The widget other than the Composition viewer that has the keyboard. The viewer as the focused Tab stop leaves the
-/// keys to EffectCraft, as with nothing focused.
+/// The widget other than the Composition viewer and the open Mini-Flowchart's focused comp that has the keyboard.
+/// Those two as the focused widget leave the keys to EffectCraft, as with nothing focused (the Mini-Flowchart takes
+/// its own keys before the shortcuts).
 pub(crate) fn focused_widget(ctx: &egui::Context) -> Option<egui::Id> {
-    ctx.memory(|m| m.focused()).filter(|id| *id != viewer_id())
+    let pill = crate::panels::precomp::mini_focus_widget(ctx);
+    ctx.memory(|m| m.focused()).filter(|id| *id != viewer_id() && Some(*id) != pill)
 }
 
 /// Whether a widget other than the Composition viewer has the keyboard ([`focused_widget`]).

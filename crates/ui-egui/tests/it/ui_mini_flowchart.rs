@@ -7,7 +7,7 @@ use effectcraft_engine::Session;
 use effectcraft_engine::project::{ItemId, LayerId, LayerSource};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
-use effectcraft_ui_egui::panels::precomp::{MINI_MAX_COLUMN, MINI_MAX_DEPTH, MiniNode, mini_columns};
+use effectcraft_ui_egui::panels::precomp::{MINI_MAX_COLUMN, MINI_MAX_DEPTH, MiniNode, mini_columns, mini_focus_widget};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -90,7 +90,9 @@ fn tab_toggles_the_mini_flowchart_from_the_timeline_after_a_layer_click() {
     assert_eq!(h.state().session.state.selected_layers, vec![LayerId(layer)]);
     tab(&mut h);
     assert!(open(&h), "Tab opens the Mini-Flowchart with the Timeline active");
-    assert_eq!(h.ctx.memory(|m| m.focused()), None, "Tab did not also move keyboard focus to the toolbar");
+    let pill = mini_focus_widget(&h.ctx);
+    assert!(pill.is_some(), "the focused comp's pill is drawn");
+    assert_eq!(h.ctx.memory(|m| m.focused()), pill, "the keyboard focus is on the selected comp, not the toolbar");
     for id in [c.mid, c.main, c.inner] {
         assert!(shown(&h, &format!("flowchart.mini.{}", id.0)), "{id:?} is a node");
     }
@@ -408,4 +410,79 @@ fn closing_gives_the_keyboard_focus_back_to_the_panel_widget() {
     assert!(app.ui.mini_flowchart.is_none());
     pass(&mut app, vec![], &|_, _| {});
     assert_eq!(ctx.memory(|m| m.focused()), Some(id), "closing gives the focus back");
+}
+
+fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
+    let [x, y, w, hh] = h.state().auto.find(id).unwrap_or_else(|| panic!("{id} is registered")).rect;
+    egui::Rect::from_min_size(egui::pos2(x, y), vec2(w, hh))
+}
+
+/// The arrows move egui's keyboard focus with the selected comp (screen readers follow it), and
+/// the app's shortcuts still run while the pill has it.
+#[test]
+fn the_keyboard_focus_moves_with_the_selected_comp() {
+    let (s, c) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    let first = mini_focus_widget(&h.ctx);
+    assert!(first.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), first);
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.state().ui.mini_flow.focus, Some(c.inner.0));
+    let moved = mini_focus_widget(&h.ctx);
+    assert_ne!(moved, first, "Inner's pill is a different widget");
+    assert_eq!(h.ctx.memory(|m| m.focused()), moved, "the keyboard focus followed the selection");
+    // A shortcut still runs with the pill focused: F2 deselects all.
+    let layer = h.state().session.project.comp(c.mid).unwrap().layers[0].id;
+    h.state_mut().session.state.selected_layers = vec![layer];
+    key(&mut h, Key::F2, Modifiers::NONE);
+    assert!(h.state().session.state.selected_layers.is_empty(), "the shortcut ran behind the popup");
+    key(&mut h, Key::Escape, Modifiers::NONE);
+    assert!(!open(&h));
+    assert_eq!(h.ctx.memory(|m| m.focused()), None, "closing leaves no pill with the keyboard");
+}
+
+/// Space showing level after level of a long upstream chain makes the flowchart wider than the
+/// popup: the focused pill stays in the visible part (it was past the popup's right edge).
+#[test]
+fn the_focused_comp_stays_in_view_when_the_flowchart_outgrows_the_popup() {
+    let (mut s, c) = nested();
+    // Main and Top, then Up comps to the depth limit: twelve upstream levels.
+    let mut prev = c.top;
+    for i in 0..MINI_MAX_DEPTH - 2 {
+        s.execute("comp.new", json!({"name": format!("Up {i}"), "width": 16, "height": 16, "frameRate": 25, "duration": 1})).unwrap();
+        let up = s.active_comp_id().unwrap();
+        nest(&mut s, up, prev, 9700 + i as u64);
+        prev = up;
+    }
+    s.open_comp(c.mid);
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    // Main is shown; each Space shows one more level up to the depth limit (one more would fold).
+    for _ in 1..MINI_MAX_DEPTH {
+        key(&mut h, Key::Space, Modifiers::NONE);
+        let (view, focus) = (rect(&h, "flowchart.mini.view"), rect(&h, "flowchart.mini.focus"));
+        assert!(view.expand(1.0).contains_rect(focus), "the focus {focus:?} is in the visible part {view:?}");
+    }
+    let cols = h.state().ui.mini_flow.expanded.len();
+    assert!(cols >= 10, "the chain was shown level by level ({cols})");
+    let far = rect(&h, &format!("flowchart.mini.{}", prev.0));
+    assert!(!rect(&h, "flowchart.mini.view").contains_rect(far), "the flowchart is wider than the popup (its far end is out of view)");
+}
+
+/// A dialog opened while the Mini-Flowchart is open keeps the keyboard: the focused pill does not
+/// take it back (typed text would go to the pill instead of the dialog's field).
+#[test]
+fn a_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
+    let (s, _) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    let pill = mini_focus_widget(&h.ctx);
+    assert!(pill.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), pill);
+    h.state_mut().dialog = Some(effectcraft_ui_egui::Dialog::Precompose);
+    let field = egui::Id::unique("a field in the dialog");
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    h.run_steps(4);
+    assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill did not take the keyboard back from the dialog");
 }

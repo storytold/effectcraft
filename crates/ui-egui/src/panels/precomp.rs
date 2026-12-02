@@ -305,6 +305,10 @@ pub struct MiniFlowState {
     /// The widget that had the keyboard focus when Tab opened it: it gets the focus back on close.
     #[serde(skip)]
     pub restore: Option<egui::Id>,
+    /// The focus and column counts the focused pill was last scrolled into view for: a new focus
+    /// or a level shown or hidden reveals it once, then manual scrolling is left alone.
+    #[serde(skip)]
+    pub revealed: Option<(u64, usize, usize)>,
 }
 
 /// A node of a Mini-Flowchart column.
@@ -509,11 +513,26 @@ pub fn open_mini(app: &mut EffectcraftApp, at: [f32; 2], below: bool) {
 /// Close the Mini-Flowchart and give the keyboard focus back to the widget that had it when Tab
 /// opened it.
 pub fn close_mini(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    let pill = mini_focus_widget(ctx);
+    ctx.data_mut(|d| d.remove::<egui::Id>(mini_focus_slot()));
     if let Some(id) = app.ui.mini_flow.restore.take() {
         ctx.memory_mut(|m| m.request_focus(id));
+    } else if let Some(pill) = pill {
+        ctx.memory_mut(|m| m.surrender_focus(pill));
     }
     app.ui.mini_flowchart = None;
     app.ui.mini_flow = MiniFlowState::default();
+}
+
+fn mini_focus_slot() -> egui::Id {
+    egui::Id::unique("mini-flowchart-focus-pill")
+}
+
+/// The open Mini-Flowchart's focused pill, which holds egui's keyboard focus while it is open (the
+/// arrows move both, so screen readers follow the selection). It reads only the popup's own keys:
+/// the app's shortcuts still run ([`crate::framework::focused_widget`] leaves it out).
+pub fn mini_focus_widget(ctx: &egui::Context) -> Option<egui::Id> {
+    ctx.data(|d| d.get_temp::<egui::Id>(mini_focus_slot()))
 }
 
 /// The open Mini-Flowchart's comp; closes it when no comp is active.
@@ -780,6 +799,7 @@ fn mini_nodes(
     cid: ItemId,
     l: &MiniLayout,
     placed: &[Placed],
+    reveal: bool,
 ) -> (MiniClick, Vec<(String, Rect, String)>) {
     let t = app.tokens;
     let mut click = MiniClick::default();
@@ -799,6 +819,18 @@ fn mini_nodes(
         let resp = mini_pill(ui, &t, e.rect, &label, e.role == 0, id == cid, wid);
         let spoken = tr_args("Composition: {}", &[&label]);
         crate::a11y::list_item(&resp, &spoken, e.role == 0, n + 1, placed.len());
+        if e.role == 0 {
+            // The keyboard focus follows the selected comp; the pill comes into view when the
+            // focus or the shown levels change (not every frame: manual scrolling stays).
+            ui.ctx().data_mut(|d| d.insert_temp(mini_focus_slot(), wid));
+            // A dialog opened over it (Precompose) keeps its own text field's focus.
+            if !resp.has_focus() && app.dialog.is_none() {
+                resp.request_focus();
+            }
+            if reveal {
+                resp.scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+            }
+        }
         if named.insert(id.0) {
             autos.push((format!("flowchart.mini.{}", id.0), e.rect, label.clone()));
         }
@@ -838,6 +870,9 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let l = mini_layout(&proj, cid, &app.ui.mini_flow);
     let came = mini_came_from(app, &proj, cid, l.focus);
     let below = app.ui.mini_flow.below;
+    let shape = Some((l.focus.0, l.ups.len(), l.downs.len()));
+    let reveal = app.ui.mini_flow.revealed != shape;
+    app.ui.mini_flow.revealed = shape;
     let screen = ctx.content_rect();
     let n_cols = l.ups.len() + 1 + l.downs.len();
     let tallest = l.ups.iter().chain(l.downs.iter()).map(Vec::len).max().unwrap_or(1).max(1);
@@ -865,7 +900,8 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
                     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                     let placed = mini_place(&l, rect);
                     mini_links(app, ui.painter(), &placed, came);
-                    result = mini_nodes(ui, app, &proj, cid, &l, &placed);
+                    result = mini_nodes(ui, app, &proj, cid, &l, &placed, reveal);
+                    result.1.push(("flowchart.mini.view".into(), ui.clip_rect(), tr("Composition Mini-Flowchart").to_owned()));
                     if empty {
                         ui.painter().text(
                             pos2(rect.center().x, rect.max.y - 2.0),
