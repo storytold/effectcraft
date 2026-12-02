@@ -10,11 +10,11 @@ fn fill_primitive_matches_cpu_for_alpha_endpoints_and_hdr() {
     let mut source = vec![];
     let mut backdrop = vec![];
     let mut fills = vec![];
-    for fill in [0.0, 0.0001, 0.25, 0.5, 0.9999, 1.0] {
+    for fill in [0.0, 0.0001, 0.25, 0.5, 0.9899, 0.99, 0.9999, 1.0] {
         for sa in [0.0, 0.2, 1.0] {
             for da in [0.0, 0.4, 1.0] {
-                for over_range in [false, true] {
-                    source.push([if over_range { 1.4 * sa } else { 0.7 * sa }, 0.2 * sa, 0.6 * sa, sa]);
+                for (over_range, negative) in [(false, false), (true, false), (true, true)] {
+                    source.push([if over_range { 1.4 * sa } else { 0.7 * sa }, 0.2 * sa, if negative { -0.6 * sa } else { 0.6 * sa }, sa]);
                     backdrop.push([if over_range { 2.0 * da } else { 0.6 * da }, 0.7 * da, 0.4 * da, da]);
                     fills.push(fill);
                 }
@@ -42,6 +42,71 @@ fn fill_primitive_matches_cpu_for_alpha_endpoints_and_hdr() {
             }
         }
     }
+}
+
+#[test]
+fn near_full_hard_mix_keeps_the_complement_rounding_residual() {
+    let Some(g) = gpu() else { return };
+    let near_full = f32::from_bits(1.0_f32.to_bits() - 1);
+    let fills = [near_full, 0.9999, near_full, near_full, near_full];
+    let colors = [(0.8_f32, 0.2_f32), (0.4, 0.6), (0.2, 0.8), (0.6, 0.4), (0.9, 0.1)];
+    let width = colors.len() as u32;
+    let source: Vec<_> = colors.iter().map(|&(_, top)| [top, top, top, 1.0]).collect();
+    let backdrop = Image { width, height: 1, data: colors.iter().map(|&(bottom, _)| [bottom, bottom, bottom, 1.0]).collect() };
+    let background = g.ctx.upload_image(&backdrop).unwrap();
+    for probe in [3, 4] {
+        let pixels = if probe == 3 { source.clone() } else { source.iter().zip(fills).map(|(s, f)| s.map(|v| v * f)).collect() };
+        let input = g.ctx.upload_image(&Image { width, height: 1, data: pixels.clone() }).unwrap();
+        let mut e = crate::context::Enc::new(&g.ctx);
+        let out = e.scratch(width, 1);
+        let data = e.data(&fills);
+        let mut params = crate::context::Params::default();
+        params.u[0] = [probe, crate::ops::mode_id(BlendMode::HardMix), 0, 0];
+        e.pixels("math_probe", &params, &input, Some(&background), &out, Some(&data));
+        let result = e.download(&out).unwrap();
+        for (i, &(bottom, _)) in colors.iter().enumerate() {
+            // Start from the stored premultiplied f32 sample, not the original
+            // pre-Fill color: sampling may already have quantized those bytes.
+            let restored = if probe == 4 { pixels[i].map(|v| v / fills[i].max(pixels[i][3])) } else { pixels[i] };
+            let top = restored[0] / restored[3];
+            let f = f64::from(fills[i]);
+            let expected = ((f64::from(bottom) - f * (1.0 - f64::from(top))) / (1.0 - f)).clamp(0.0, 1.0) as f32;
+            assert!((result.data[i][0] - expected).abs() < 1e-4, "probe {probe}: {:?} != {expected}", result.data[i]);
+        }
+    }
+}
+
+#[test]
+fn bicubic_fill_bounds_coverage_and_keeps_hdr_straight_color() {
+    use effectcraft_geom::{Mat3, vec2};
+    use effectcraft_raster::Sampling;
+    let Some(g) = gpu() else { return };
+    let backdrop = Image { width: 4, height: 4, data: vec![[0.4, 0.4, 0.4, 1.0]; 16] };
+    let background = g.ctx.upload_image(&backdrop).unwrap();
+    let fill = effectcraft_color::FillBlend { amount: 0.5, hdr: true };
+    let mut failures = vec![];
+    for (mode, color, expected) in
+        [(BlendMode::HardMix, [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 1.0]), (BlendMode::Add, [2.0, 0.25, 0.5, 1.0], [1.4, 0.525, 0.65, 1.0])]
+    {
+        let source = Image { width: 2, height: 4, data: vec![color.map(|v| v * fill.amount); 8] };
+        let input = g.ctx.upload_image(&source).unwrap();
+        for sampling in [Sampling::Bicubic, Sampling::Nearest] {
+            let mut e = crate::context::Enc::new(&g.ctx);
+            let out = crate::ops::warp(
+                &mut e,
+                &background,
+                &input,
+                &Mat3::translate(vec2(0.5, 0.0)),
+                crate::ops::WarpOptions { sampling, mode, opacity: 1.0, seed: 0, fill: Some(fill) },
+                None,
+            );
+            let result = e.download(&out).unwrap().get(1, 1);
+            if !(0..4).all(|i| (result[i] - expected[i]).abs() < 1e-4) {
+                failures.push(format!("{mode:?}/{sampling:?}: {result:?} != {expected:?}"));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 fn render_pair(s: &Scene) -> Option<(Image, Image)> {

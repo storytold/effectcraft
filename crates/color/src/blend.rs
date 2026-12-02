@@ -23,7 +23,10 @@ impl FillBlend {
         if amount <= 0.0 {
             return dst;
         }
-        self.pixel(mode, dst, src.map(|v| v / amount), noise)
+        // Bicubic ringing can put sampled alpha above Fill. Bound recovered
+        // coverage to one, scaling every channel together to preserve straight HDR RGB.
+        let scale = amount.max(src[3]);
+        self.pixel(mode, dst, src.map(|v| v / scale), noise)
     }
 }
 
@@ -497,11 +500,12 @@ pub fn blend_pixel_fill(mode: BlendMode, dst: [f32; 4], src: [f32; 4], fill: f32
         cb = cb.map(|v| v.clamp(0.0, 1.0));
     }
     let blend = if mode == BlendMode::HardMix {
-        // Avoid cancellation in cb - f * (1 - cs) near full Fill. This
-        // equivalent form also keeps fused GPU arithmetic aligned with CPU.
+        // Subtract one from the larger operand first: near the threshold this
+        // subtraction is exact, preserving cb + cs - 1 even when 1 - cs rounds to cb.
         std::array::from_fn(|i| {
             let offset = 1.0 - cs[i];
-            ((cb[i] - offset) / (1.0 - f) + offset).clamp(0.0, 1.0)
+            let residual = if cb[i] >= cs[i] { (cb[i] - 1.0) + cs[i] } else { (cs[i] - 1.0) + cb[i] };
+            (residual / (1.0 - f) + offset).clamp(0.0, 1.0)
         })
     } else {
         let neutral = match mode {
@@ -530,12 +534,30 @@ mod tests {
 
     #[test]
     fn hard_mix_near_full_fill_keeps_the_transfer_precision() {
-        let (bottom, top, fill) = (0.4_f32, 0.6_f32, 0.9999_f32);
         // Evaluate the transfer in f64 from the actual f32 inputs, independently of
         // the production arithmetic, to catch cancellation near full Fill.
-        let expected = ((f64::from(bottom) - f64::from(fill) * (1.0 - f64::from(top))) / (1.0 - f64::from(fill))).clamp(0.0, 1.0) as f32;
-        let actual = blend_pixel_fill(BlendMode::HardMix, opaque(bottom), opaque(top), fill, 0.5, false);
-        assert!((actual[0] - expected).abs() < 1e-6, "{actual:?}, expected {expected}");
+        let near_full = f32::from_bits(1.0_f32.to_bits() - 1);
+        for (bottom, top, fill) in [(0.4_f32, 0.6_f32, 0.9999_f32), (0.8, 0.2, near_full), (0.2, 0.8, near_full), (0.6, 0.4, near_full), (0.9, 0.1, near_full)]
+        {
+            let expected = ((f64::from(bottom) - f64::from(fill) * (1.0 - f64::from(top))) / (1.0 - f64::from(fill))).clamp(0.0, 1.0) as f32;
+            let actual = blend_pixel_fill(BlendMode::HardMix, opaque(bottom), opaque(top), fill, 0.5, false);
+            assert!((actual[0] - expected).abs() < 1e-6, "{bottom}/{top}/{fill}: {actual:?}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn sampled_fill_bounds_coverage_without_clipping_straight_hdr_color() {
+        let fill = FillBlend { amount: 0.5, hdr: true };
+        let dst = opaque(0.4);
+        // A bicubic overshoot of a Fill-scaled opaque pixel: 9/16 / 1/2 = 9/8.
+        let black = fill.prescaled_pixel(BlendMode::HardMix, dst, [0.0, 0.0, 0.0, 9.0 / 16.0], 0.5);
+        assert_eq!(black, [0.0, 0.0, 0.0, 1.0]);
+        let hdr = [2.0, 0.25, 0.5, 1.0];
+        let expected = fill.pixel(BlendMode::Add, dst, hdr, 0.5);
+        let ringing = fill.prescaled_pixel(BlendMode::Add, dst, hdr.map(|v| v * (9.0 / 16.0)), 0.5);
+        assert!((0..4).all(|i| (ringing[i] - expected[i]).abs() < 1e-6), "{ringing:?} != {expected:?}");
+        let nearest = fill.prescaled_pixel(BlendMode::Add, dst, hdr.map(|v| v * fill.amount), 0.5);
+        assert_eq!(nearest, expected);
     }
 
     #[test]

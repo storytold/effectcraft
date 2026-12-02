@@ -467,6 +467,25 @@ mod tests {
         assert_eq!(dst.get(3, 2), [1.0; 4]);
     }
 
+    #[test]
+    fn bicubic_fill_does_not_restore_more_than_opaque_coverage() {
+        let src = Image { width: 2, height: 4, data: vec![[0.0, 0.0, 0.0, 0.5]; 8] };
+        let m = Mat3::translate(vec2(0.5, 0.0));
+        assert_eq!(src.sample_bicubic(1.0, 1.5)[3], 9.0 / 16.0, "exercise the ringing sample");
+        for sample in [Sampling::Bicubic, Sampling::Nearest] {
+            let opts = WarpOpts { sampling: sample, mode: BlendMode::HardMix, fill: Some(FillBlend { amount: 0.5, hdr: true }), ..Default::default() };
+            for reference in [false, true] {
+                let mut dst = Image { width: 4, height: 4, data: vec![[0.4, 0.4, 0.4, 1.0]; 16] };
+                if reference {
+                    composite_warp_reference(&mut dst, &src, &m, &opts);
+                } else {
+                    composite_warp(&mut dst, &src, &m, &opts);
+                }
+                assert_eq!(dst.get(1, 1), [0.0, 0.0, 0.0, 1.0], "{sample:?}, reference={reference}");
+            }
+        }
+    }
+
     fn test_image(w: u32, h: u32, seed: u32) -> Image {
         let mut img = Image::new(w, h);
         for y in 0..h {
