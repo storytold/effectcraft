@@ -126,6 +126,8 @@ impl EffectcraftApp {
             applied_prefs: None,
             recovery: None,
             dock_rects: vec![],
+            held_keys: vec![],
+            tab_traversal: false,
             native_viewports: vec![],
             unpublished_viewports: vec![],
             pending_panel_raise: None,
@@ -189,6 +191,7 @@ impl eframe::App for EffectcraftApp {
         if self.fonts_ready {
             self.feed_synthetic(raw_input);
         }
+        crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
             self.session.history.merge_key = None;
         }

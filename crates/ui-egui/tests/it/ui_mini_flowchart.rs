@@ -289,3 +289,125 @@ fn cyclic_and_deep_nesting_stays_bounded() {
     tab(&mut h);
     assert!(!open(&h));
 }
+
+/// Ctrl, Alt or Shift with an arrow belong to the shortcuts (nudging, moving in time), not the
+/// popup: they don't move its focus.
+#[test]
+fn modified_arrow_keys_are_left_to_the_shortcuts() {
+    let (s, c) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    assert!(open(&h));
+    for (k, m) in
+        [(Key::ArrowRight, Modifiers::CTRL), (Key::ArrowLeft, Modifiers::SHIFT), (Key::ArrowLeft, Modifiers::ALT), (Key::ArrowDown, Modifiers::COMMAND)]
+    {
+        key(&mut h, k, m);
+        assert_eq!(h.state().ui.mini_flow.focus, None, "{m:?}+{k:?} does not move the focus");
+    }
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.state().ui.mini_flow.focus, Some(c.inner.0), "the plain arrow does");
+}
+
+/// Space is the keyboard's expand: one more level of every shown comp that has one, then (all
+/// shown) back to the first level.
+#[test]
+fn space_shows_one_more_level_and_then_folds_them_back() {
+    let (s, c) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    let top = format!("flowchart.mini.{}", c.top.0);
+    assert!(!shown(&h, &top), "Top is two levels up");
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert!(open(&h), "Space keeps the popup open");
+    assert!(shown(&h, &top), "Space shows the next level");
+    assert_eq!(h.state().session.active_comp_id(), Some(c.mid), "Space did not reach the Timeline (no preview, no comp change)");
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert!(!shown(&h, &top), "with every level shown, Space folds them back");
+}
+
+/// Every reason Tab keeps its widget meaning, one at a time, on a plain context: each of these
+/// alone stops the claim, and without any of them Tab opens the Mini-Flowchart.
+#[test]
+fn each_guard_on_the_tab_claim_keeps_tab_for_widgets() {
+    fn claims(setup: impl FnOnce(&mut EffectcraftApp), mods: Modifiers) -> bool {
+        let (s, _) = nested();
+        let mut app = EffectcraftApp::new(s);
+        app.ui.start_screen = false;
+        app.ui.focused = PanelKind::Timeline;
+        setup(&mut app);
+        let ctx = egui::Context::default();
+        effectcraft_ui_egui::framework::install_headless(&ctx);
+        let raw = egui::RawInput {
+            events: vec![Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: mods }],
+            ..Default::default()
+        };
+        let mut claimed = false;
+        let mut out = ctx.run_ui(raw, |ui| claimed = effectcraft_ui_egui::menus::claim_mini_flowchart_tab(&mut app, ui.ctx()));
+        out.textures_delta.clear();
+        assert_eq!(claimed, app.ui.mini_flowchart.is_some(), "a claim opens it");
+        claimed
+    }
+    assert!(claims(|_| {}, Modifiers::NONE), "Tab with the Timeline active opens it");
+    assert!(claims(|a| a.ui.focused = PanelKind::Composition, Modifiers::NONE), "and with the Composition panel active");
+    assert!(!claims(|_| {}, Modifiers::SHIFT), "Shift+Tab is traversal");
+    assert!(!claims(|_| {}, Modifiers::CTRL), "Ctrl+Tab is someone else's");
+    assert!(!claims(|a| a.ui.focused = PanelKind::Project, Modifiers::NONE), "another panel active");
+    assert!(
+        !claims(|a| a.dialog = Some(effectcraft_ui_egui::Dialog::Precompose), Modifiers::NONE),
+        "a dialog open (the Keyboard Shortcuts editor recording a key is one)"
+    );
+    assert!(!claims(|a| a.ui.start_screen = true, Modifiers::NONE), "the start screen");
+    assert!(
+        !claims(
+            |a| {
+                a.session.execute("shortcuts.set", json!({"command": "comp.miniFlowchart", "keys": "Ctrl+Alt+F12"})).unwrap();
+            },
+            Modifiers::NONE
+        ),
+        "Tab rebound to something else"
+    );
+    assert!(!claims(|a| a.session = Session::default(), Modifiers::NONE), "no composition open");
+}
+
+/// Opening with Tab takes the keyboard focus from a widget in the panel; closing gives it back.
+#[test]
+fn closing_gives_the_keyboard_focus_back_to_the_panel_widget() {
+    let (s, _) = nested();
+    let mut app = EffectcraftApp::new(s);
+    app.ui.start_screen = false;
+    app.ui.focused = PanelKind::Timeline;
+    let ctx = egui::Context::default();
+    effectcraft_ui_egui::framework::install_headless(&ctx);
+    let panel = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), vec2(400.0, 300.0));
+    app.auto.add("panel.Timeline", panel, "Timeline");
+    let button = std::cell::Cell::new(None);
+    // As the app's frame does: the raw-input hook holds the popup's keys back from the window
+    // runtime, and the pass puts them back first.
+    let pass = |app: &mut EffectcraftApp, events: Vec<Event>, before: &dyn Fn(&mut EffectcraftApp, &egui::Context)| {
+        let mut raw = egui::RawInput { events, ..Default::default() };
+        effectcraft_ui_egui::menus::hold_mini_flowchart_keys(app, &ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            effectcraft_ui_egui::menus::return_held_keys(app, ui.ctx());
+            before(app, ui.ctx());
+            let r = ui.put(egui::Rect::from_min_size(egui::pos2(20.0, 20.0), vec2(80.0, 20.0)), egui::Button::new("In the panel"));
+            button.set(Some(r.id));
+        });
+        out.textures_delta.clear();
+    };
+    pass(&mut app, vec![], &|_, _| {});
+    let id = button.get().expect("drawn");
+    ctx.memory_mut(|m| m.request_focus(id));
+    pass(&mut app, vec![], &|_, _| {});
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id));
+    let tab = Event::Key { key: Key::Tab, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    pass(&mut app, vec![tab], &|app, ctx| {
+        assert!(effectcraft_ui_egui::menus::claim_mini_flowchart_tab(app, ctx), "Tab from a widget inside the panel opens it");
+    });
+    assert!(app.ui.mini_flowchart.is_some());
+    assert_ne!(ctx.memory(|m| m.focused()), Some(id), "the popup has the keys while open");
+    let esc = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    pass(&mut app, vec![esc], &|app, ctx| effectcraft_ui_egui::panels::precomp::mini_flowchart_keys(app, ctx));
+    assert!(app.ui.mini_flowchart.is_none());
+    pass(&mut app, vec![], &|_, _| {});
+    assert_eq!(ctx.memory(|m| m.focused()), Some(id), "closing gives the focus back");
+}

@@ -456,7 +456,7 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             // Tab toggles it (After Effects), centred on the pointer over the active panel, else
             // on that panel.
             if app.ui.mini_flowchart.is_some() {
-                crate::panels::precomp::close_mini(app);
+                crate::panels::precomp::close_mini(app, ctx);
             } else {
                 let panel = app.dock_rects.iter().rev().find(|(k, _)| *k == app.ui.focused).map(|(_, r)| *r);
                 let at = match (ctx.input(|i| i.pointer.hover_pos()), panel) {

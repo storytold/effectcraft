@@ -480,13 +480,19 @@ Mocha and Cineware are third-party and not counted.
   / is nested by it (back the way it came first), and the flowchart slides around it so the focus
   stays in place. The comp the focus arrives on shows all its branches at once (a comp that nests
   several comps shows them all, without reopening the popup); **Up / Down** move between the
-  focus's siblings in its column. A node's small arrow (click) expands that branch one more level.
-  Branches stop at a comp already on them (cyclic nesting) and after 12 levels of 64 comps.
-- **Enter** opens the focused comp, **Escape** or **Tab** closes; a click on a comp opens it, a
-  click outside closes.
+  focus's siblings in its column. Comps are pills joined by curved links; every outer comp has a
+  stub at its outer side: an arrow when the chain goes on (click it to show that level, again to
+  hide it), an end bar when it stops there. **Space** shows one more level of every shown comp,
+  and once all are shown folds them back. The link back the way the focus came (at first, the
+  Composition Navigator's chain) is drawn in the accent. Long names end in an ellipsis and show
+  whole on hover. Branches stop at a comp already on them (cyclic nesting) and after 12 levels of
+  64 comps.
+- **Enter** opens the focused comp, **Escape** or **Tab** closes, and the keyboard focus goes back
+  to the widget that had it; a click on a comp opens it, a click outside closes. Only unmodified
+  keys are the popup's: Ctrl, Alt or Shift with an arrow or Enter stay with the shortcuts.
 - Automation ids: `flowchart.mini.<comp>` (first appearance of a comp), every node
   `flowchart.mini.up|down.<comp>.<comp>…` (its path from the focus), `flowchart.mini.focus`,
-  `flowchart.mini.sibling.<comp>` and a node's expand arrow
+  `flowchart.mini.sibling.<comp>` and a node's expand stub
   `….expand`; `ui.inspect` shows the focus and expanded branches as `ui.mini_flow`.
   Tests: `crates/ui-egui/tests/ui_mini_flowchart.rs`.
 
