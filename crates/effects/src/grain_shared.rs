@@ -203,8 +203,14 @@ pub(crate) fn own_sample_frame(ctx: &EffectCtx, b: &Buf) -> Option<Image> {
 pub(crate) fn layer_sample_frame(ctx: &EffectCtx, b: &Buf, id: &str) -> Option<Image> {
     let t = source_frame_time(ctx)?;
     let lid = ctx.params.get(id)?.as_layer()?;
-    // Source / Masks (read as the source) / Effects & Masks.
-    let effects = matches!(ctx.params.get(&crate::layer_source_id(id)).map(Value::as_enum), Some(e) if e >= 2);
+    // Source / Masks / Effects & Masks.
+    let effects = match ctx.params.get(&crate::layer_source_id(id)).map(Value::as_enum) {
+        // Masks: the host can't read a layer's masks at another time yet, and Source pixels
+        // would ignore them, so the caller falls back to the current frame's masked read.
+        Some(1) => return None,
+        Some(e) => e >= 2,
+        None => false,
+    };
     let comp_t = ctx.env.comp_time + (t - ctx.time);
     let other = ctx.env.host?.layer_at(lid, comp_t, effects)?;
     Some(fit_layer(ctx, b, &other, false))
@@ -801,6 +807,45 @@ mod tests {
         };
         assert!(level(0.0) > level(-1.0), "{} vs {}", level(0.0), level(-1.0));
         assert_eq!(level(24.0), level(-1.0), "frame 24 at 1 s is the current frame");
+    }
+
+    /// Layer 7's Source is grainy but its masks hide all of it.
+    struct MaskedHost {
+        grainy: Image,
+        hidden: Image,
+    }
+    impl EffectHost for MaskedHost {
+        fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
+            (id == 7).then(|| LayerPixels { buf: Buf { img: self.grainy.clone(), offset: [0.0; 2], scale: 1.0 }, size: [48.0, 48.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
+            (id == 7).then(|| LayerPixels { buf: Buf { img: self.hidden.clone(), offset: [0.0; 2], scale: 1.0 }, size: [48.0, 48.0] })
+        }
+        fn layer_at(&self, id: u64, _: f64, _: bool) -> Option<LayerPixels> {
+            self.layer(id, false)
+        }
+    }
+
+    /// Historical Masks reads aren't available: with the Masks choice, fully transparent masks
+    /// give no grain at any sampled frame, instead of grain from the unmasked Source.
+    #[test]
+    fn historical_masks_choice_does_not_sample_the_unmasked_source() {
+        let flat = Image::filled(48, 48, [0.5, 0.5, 0.5, 1.0]);
+        let h = MaskedHost { grainy: noisy(48, 48, 0.1, 4), hidden: Image::new(48, 48) };
+        let src = ("noiseSourceLayer", Value::Layer(Some(7)));
+        for t in [1.0, 1.5, 2.0] {
+            let env = EffectEnv { host: Some(&h), frame_rate: 24.0, comp_time: t, ..Default::default() };
+            let at = |choice: u32| {
+                let vals = [src.clone(), ("noiseSourceLayerSource", Value::Enum(choice)), ("sampling/sourceFrame", num(0.0))];
+                run("ec.noise.matchgrain", &vals, flat.clone(), t, env)
+            };
+            assert!(max_diff(&at(1), &flat) < 1e-6, "Masks at {t}s");
+            // Source still reads the historical frame.
+            assert!(max_diff(&at(0), &flat) > 0.01, "Source at {t}s");
+        }
     }
 
     fn strip_new_controls(g: &mut PropGroup) {
