@@ -1418,6 +1418,123 @@ fn duplicate_of_an_empty_type_tool_layer_ends_the_edit_and_copies_it() {
     assert_eq!(s.state.selected_layers, vec![LayerId(copy)], "and the copy is selected");
 }
 
+/// Two text layers and a solid, all selected, for `layer.setText {selected}` (#2862).
+fn two_selected() -> (Session, u64, u64, u64) {
+    let (mut s, a) = session("One");
+    let b = s.execute("layer.newText", json!({"text": "Two", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, solid, b]})).unwrap();
+    (s, a, b, solid)
+}
+
+#[test]
+fn set_text_selected_reaches_every_selected_text_layer_in_one_undo_step() {
+    let (mut s, a, b, _) = two_selected();
+    let steps = undo_steps(&s);
+    // (the solid among them is left out, not an error)
+    s.execute_checked("layer.setText", json!({"layer": a, "selected": true, "size": 24, "justify": "center", "font": "Inter"})).unwrap();
+    for t in [a, b] {
+        assert_eq!((doc(&s, t).size, doc(&s, t).justify, doc(&s, t).font.as_str()), (24.0, Justify::Center, "Inter"));
+    }
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 40.0));
+    // Without `selected` only the named layer changes; a layer outside the selection stays alone.
+    s.execute("layer.setText", json!({"layer": b, "size": 30})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 30.0));
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    s.execute("layer.setText", json!({"layer": b, "selected": true, "size": 20})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 20.0));
+}
+
+#[test]
+fn set_text_selected_skips_locked_layers_and_changes_nothing_on_an_error() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [c, a, b]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [c], "switch": "lock", "value": true})).unwrap();
+    // A locked layer named as the panels' target is left alone like the others.
+    s.execute("layer.setText", json!({"layer": c, "selected": true, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size, doc(&s, c).size), (24.0, 24.0, 33.0));
+    // A bad value changes nothing on any layer.
+    assert!(s.execute("layer.setText", json!({"layer": a, "selected": true, "size": "big"})).is_err());
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0));
+}
+
+/// `selected` with nothing to change is a no-op, not a write to the named layer (#2862).
+#[test]
+fn set_text_selected_changes_nothing_when_no_selected_layer_qualifies() {
+    let (mut s, a, _, solid) = two_selected();
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "lock", "value": true})).unwrap();
+    let recent = s.prefs.recent_fonts.clone();
+    let steps = undo_steps(&s);
+    // A lone locked layer, named or not, and a selection without text.
+    for (select, mut p) in [(a, json!({"layer": a})), (a, json!({})), (solid, json!({"layer": solid}))] {
+        s.execute("layer.select", json!({"layers": [select]})).unwrap();
+        p["selected"] = json!(true);
+        p["size"] = json!(24);
+        p["font"] = json!("No Such Font");
+        assert_eq!(s.execute_checked("layer.setText", p).unwrap(), serde_json::Value::Null);
+        assert_eq!(doc(&s, a).size, 60.0);
+        assert_eq!(undo_steps(&s), steps, "no undo step");
+        assert_eq!(s.prefs.recent_fonts, recent);
+    }
+}
+
+/// An explicit `layers` list reaches those layers, not the selection, and skips locked and
+/// non-text ones (the Character eyedropper's armed layers, #2862).
+#[test]
+fn set_text_layers_reach_the_listed_text_layers_whatever_is_selected() {
+    let (mut s, a, b, solid) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    let d = s.execute("layer.newText", json!({"text": "Four", "size": 44})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [d], "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, c]})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute_checked("layer.setText", json!({"layers": [a, b, solid, d], "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0), "the listed text layers change");
+    assert_ne!(doc(&s, c).size, 24.0, "a selected layer that is not listed stays");
+    assert_ne!(doc(&s, d).size, 24.0, "a listed locked layer stays");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+}
+
+/// An explicit target that `layer.setText` can't honour, a `layers` value that isn't a list or a
+/// list with a `range`, is refused before anything changes instead of falling back to the
+/// selection (#2862).
+#[test]
+fn set_text_refuses_an_explicit_target_it_cannot_honour_and_changes_nothing() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let before = [a, b, c].map(|t| doc(&s, t));
+    let steps = undo_steps(&s);
+    for p in [
+        json!({"layer": a, "selected": true, "layers": c, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": {"id": c}, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": "all", "size": 24}),
+        json!({"layer": a, "selected": true, "layers": null, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": [c], "range": [0, 1], "size": 24}),
+        json!({"layers": [a, b], "range": [0, 1], "size": 24}),
+    ] {
+        assert!(s.execute("layer.setText", p.clone()).is_err(), "{p} is refused");
+        assert_eq!([a, b, c].map(|t| doc(&s, t)), before, "{p} changes no layer");
+        assert_eq!(undo_steps(&s), steps, "{p} adds no undo step");
+    }
+    // Without `layers`, the current default still applies: the named layer alone.
+    s.execute("layer.setText", json!({"layer": c, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a), doc(&s, b), doc(&s, c).size), (before[0].clone(), before[1].clone(), 24.0));
+}
+
+#[test]
+fn set_text_with_a_range_stays_on_the_edited_layer() {
+    let (mut s, a, b, _) = two_selected();
+    s.execute("layer.setText", json!({"layer": a, "selected": true, "range": [0, 1], "size": 24})).unwrap();
+    assert_eq!(doc(&s, a).style_at(0).size, 24.0);
+    assert_eq!(doc(&s, a).style_at(1).size, 60.0);
+    assert!(doc(&s, b).is_uniform());
+    assert_eq!(doc(&s, b).size, 40.0);
+}
+
 fn layer_name(s: &Session, t: u64) -> String {
     s.active_comp().unwrap().layer(effectcraft_project::LayerId(t)).unwrap().name.clone()
 }
