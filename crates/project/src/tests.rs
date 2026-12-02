@@ -239,7 +239,13 @@ fn saved_files_reopen_in_pretty_and_compact_form() {
 #[test]
 fn project_files_save_again_byte_for_byte() {
     let (p, cid) = project_with_layer();
-    let view = crate::SavedView { active_comp: Some(cid), open_comps: vec![cid], comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into() };
+    let view = crate::SavedView {
+        active_comp: Some(cid),
+        open_comps: vec![cid],
+        comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into(),
+        views3d: [(cid, serde_json::json!({"current": "Custom1", "panes": ["Left"]}))].into(),
+        view_layout: Some(4),
+    };
     for compact in [false, true] {
         let text = p.to_file_json_with_view(&view, compact).unwrap();
         let prefix = if compact { "{\"savedBy\":\"" } else { "{\n  \"savedBy\": \"" };
@@ -253,9 +259,16 @@ fn project_files_save_again_byte_for_byte() {
 #[test]
 fn project_files_remember_the_open_comps() {
     let (p, cid) = project_with_layer();
-    let view = crate::SavedView { active_comp: Some(cid), open_comps: vec![cid], comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into() };
+    let view = crate::SavedView {
+        active_comp: Some(cid),
+        open_comps: vec![cid],
+        comp_times: [(cid, effectcraft_time::Tick(4_237_833_600))].into(),
+        views3d: [(cid, serde_json::json!({"current": "Custom1", "panes": ["Left"]}))].into(),
+        view_layout: Some(4),
+    };
     let text = p.to_file_json_with_view(&view, false).unwrap();
     assert_eq!(crate::saved_view(&text), view);
+    // Older versions read the project the same way, so they open the file and ignore the view.
     assert_eq!(Project::from_json(&text).unwrap(), p, "the view is not part of the project");
     // Files from before #748 have no view; a garbled one is ignored, not an error.
     assert_eq!(crate::saved_view(&p.to_file_json().unwrap()), crate::SavedView::default());
