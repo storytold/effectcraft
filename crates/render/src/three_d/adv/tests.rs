@@ -281,6 +281,9 @@ fn a_normal_mapped_back_face_shades_with_the_front_normal_reversed() {
         let px = |back| raster::render(&normal_mapped_quad(texel, w, dir, back)).color[4 + 1];
         let (front, back) = (px(false), px(true));
         assert!(front[0] > 0.1, "{front:?}");
+        // The tilt turns the surface toward the light, so the map must brighten it.
+        let flat = raster::render(&normal_mapped_quad([0.5, 0.5, 1.0, 1.0], w, dir, false)).color[4 + 1];
+        assert!(front[0] > flat[0] + 0.01, "tilted {front:?} flat {flat:?}");
         assert!(front.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-5), "front {front:?} back {back:?}");
     }
     // A single-sided material still draws no back faces.

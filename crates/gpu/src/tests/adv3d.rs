@@ -241,6 +241,31 @@ fn gpu_matches_cpu_normal_mapped_back_faces() {
 }
 
 #[test]
+fn gpu_matches_cpu_shadow_bias_on_normal_mapped_receivers() {
+    // The quad squarely faces a parallel light (geometric n·l = 1) and its normal map tilts
+    // the shading normal to n·l = 0.8. A caster 2 units in front sits between the geometric
+    // bias (1.5 texels) and the mapped one (2.4 texels), so the quad is in shadow on both
+    // backends only when the bias follows the geometric surface.
+    let Some(g) = gpu() else { return };
+    let mut s = normal_mapped_quad(false);
+    s.lights[0].dir = [0.0, 0.0, 1.0];
+    (s.lights[0].shadow, s.lights[0].shadow_darkness) = (0, 1.0);
+    s.shadows = vec![adv::ShadowMap {
+        view: [[1.0, 0.0, 0.0, -16.0], [0.0, 1.0, 0.0, -16.0], [0.0, 0.0, 1.0, 0.0]],
+        focal: 1.0,
+        ortho: true,
+        size: 64,
+        offset: 0,
+        bias: 1.5,
+        radius: 1.0,
+    }];
+    s.shadow_texels = vec![98.0; 64 * 64];
+    let c = adv::raster::render(&s).color[16 * 32 + 16];
+    assert!(c[..3].iter().all(|v| v.abs() < 1e-3), "lit through the caster {c:?}");
+    compare(&s, &g);
+}
+
+#[test]
 fn gpu_matches_cpu_wide_penumbrae() {
     // Both lights cast with wide Shadow Diffusion. Penumbrae cover much of the frame, so a
     // backend drift in the PCF (jitter hash, tap grid, receiver-plane compare) would hide
