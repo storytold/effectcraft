@@ -59,7 +59,7 @@ fn default_button(w: &Widget) -> Option<&Widget> {
         return w.enabled.then_some(w);
     }
     if w.kind == WidgetKind::TabbedPanel {
-        return w.children.get(w.active_tab).and_then(default_button);
+        return w.children.get(w.active_tab).filter(|t| t.visible).and_then(default_button);
     }
     w.children.iter().filter(|c| c.visible).find_map(default_button)
 }
@@ -125,7 +125,7 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
             x += tw + 2.0;
         }
         ui.painter().rect_stroke(Rect::from_min_max(pos2(r.min.x, r.min.y + 22.0), r.max), 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
-        if let Some(tab) = w.children.get(w.active_tab) {
+        if let Some(tab) = w.children.get(w.active_tab).filter(|t| t.visible) {
             draw_children(app, ui, origin, win, tab, acts);
         }
         return;
@@ -896,6 +896,23 @@ mod tests {
     use super::*;
 
     const DOCK: egui::Vec2 = egui::vec2(300.0, 200.0);
+
+    /// PR #4359 review: Enter must not press a default button under a hidden active tab; a shown
+    /// one still takes it.
+    #[test]
+    fn enter_skips_a_default_button_under_a_hidden_tab() {
+        let button = Widget { id: 3, kind: WidgetKind::Button, is_default: true, enabled: true, visible: true, ..Default::default() };
+        let tab = |visible| Widget { id: 2, kind: WidgetKind::Tab, visible, children: vec![button.clone()], ..Default::default() };
+        let window = |visible| Widget {
+            id: 0,
+            kind: WidgetKind::Window,
+            visible: true,
+            children: vec![Widget { id: 1, kind: WidgetKind::TabbedPanel, visible: true, children: vec![tab(visible)], ..Default::default() }],
+            ..Default::default()
+        };
+        assert_eq!(default_button(&window(true)).map(|b| b.id), Some(3));
+        assert!(default_button(&window(false)).is_none());
+    }
 
     /// PR #4359 review: the default button's white label on the plain accent fill was about
     /// 3.5:1. Every theme, at every interface brightness, now reaches 4.5:1, and the fill stays
