@@ -438,6 +438,27 @@ fn particle_world_textured_square_draws_the_texture_layer() {
     assert!(plain.data.iter().any(|p| p[3] > 0.05 && p[0] > 0.9 * p[3]));
 }
 
+/// Total colour (green + blue, the texture's) of a render of the textured squares with `extra` set.
+fn textured_colour(extra: &[(&'static str, Value)]) -> (f32, f32) {
+    let host = TexHost(two_tone_tex());
+    let env = EffectEnv { host: Some(&host), ..Default::default() };
+    let mut vals = pw_textured_vals(Some(1));
+    vals.extend(extra.iter().cloned());
+    let out = run_fx("ec.sim.ccparticleworld", &vals, Image::new(48, 48), 1.0, env).img;
+    out.data.iter().fold((0.0, 0.0), |(gb, r), p| (gb + p[1] + p[2], r + p[0]))
+}
+
+/// Volume Shade darkens and a Fog depth cue tints textured squares, not only their alpha.
+#[test]
+fn particle_world_textured_square_takes_volume_shade_and_fog() {
+    let (plain_gb, _) = textured_colour(&[]);
+    let (shaded_gb, _) = textured_colour(&[("particle/volumeShade", num(100.0))]);
+    assert!(plain_gb > 0.0 && shaded_gb < 0.95 * plain_gb, "volume shade darkens: {shaded_gb} vs {plain_gb}");
+    let fog = [("extras/depthCue/type", Value::Enum(2)), ("extras/depthCue/distance", num(0.001)), ("extras/depthCue/fogColor", col(1.0, 0.0, 0.0))];
+    let (fogged_gb, fogged_r) = textured_colour(&fog);
+    assert!(fogged_r > fogged_gb, "fog colour shows on the texture: r {fogged_r}, gb {fogged_gb}");
+}
+
 /// #1465 with #1195's motion trails: with the shutter open the averaged samples still show
 /// the Texture Layer, not the particle colour.
 #[test]

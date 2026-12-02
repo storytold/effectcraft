@@ -592,7 +592,7 @@ fn image_key(img: &Image) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     img.width.hash(&mut h);
     img.height.hash(&mut h);
-    for p in img.data.iter().step_by(7) {
+    for p in img.data.iter() {
         for c in p {
             c.to_bits().hash(&mut h);
         }
