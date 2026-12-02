@@ -2099,6 +2099,41 @@ fn puppet_starch_drag_on_a_deformed_mesh_rests_where_a_click_would() {
     }
 }
 
+/// On a layer cut into two pieces, each with its own mesh, a press-drag with the Starch or Overlap
+/// tool from the first piece to the second puts the new pin on the second piece's mesh, where a
+/// click at the release point would. It used to stay in the first mesh, which is not under it, so
+/// it acted on nothing there. Placing it is still one undo step.
+#[test]
+fn puppet_starch_drag_onto_another_mesh_places_the_pin_on_that_mesh() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        for x in [[0, 25], [55, 80]] {
+            s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+        }
+        s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap();
+        s.execute("puppet.addPin", json!({"layer": id, "position": [68, 40]})).unwrap();
+        h.run_steps(3);
+        let undo = h.state().session.history.undo.len();
+        // The Box's layer (0, 0) is comp (280, 140): press on the left piece, release on the right
+        // one, beyond the left mesh's reach.
+        let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [348.0, 205.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        let pins = |m: usize| info["meshes"][m]["pins"].as_array().unwrap().clone();
+        let kinds = |m: usize| pins(m).iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(kinds(0), ["position"], "{kind}: nothing added to the pressed piece's mesh");
+        assert_eq!(kinds(1), ["position", kind], "{kind}: the pin is on the released-on piece's mesh");
+        let rest = &pins(1)[1]["rest"];
+        let rest = [rest[0].as_f64().unwrap(), rest[1].as_f64().unwrap()];
+        assert!(near(rest, [68.0, 65.0]), "{kind}: at the release point: {rest:?}");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(puppet_pins(&mut h, id).len(), 2, "{kind}: undo takes the whole gesture back");
+    }
+}
+
 /// Filled circles painted this frame (flattening nested shape lists).
 fn circles(h: &Harness<'_, EffectcraftApp>) -> Vec<egui::epaint::CircleShape> {
     fn walk(s: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {

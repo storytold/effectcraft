@@ -1133,10 +1133,23 @@ pub fn overlay(buf: &Buf, params: &Params) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>
 /// [`overlay`] deformed as if pin `skip` were not there (it is still listed): the deformation a
 /// new pin is placed through, before it exists.
 pub fn overlay_without(buf: &Buf, params: &Params, skip: Option<u64>) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
+    deformed_meshes(buf, params, skip, |_| true)
+}
+
+/// The [`overlay_without`] entry of the one mesh that holds pin `pin`, deformed as if that pin
+/// were not there: only that mesh is built and solved, not the layer's other meshes (a drag
+/// updates this on every pointer move). None when no enabled mesh holds an enabled `pin`.
+pub fn overlay_of_pin(buf: &Buf, params: &Params, pin: u64) -> Option<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
+    deformed_meshes(buf, params, Some(pin), |m| m.pins.iter().any(|p| p.uid == pin)).into_iter().next()
+}
+
+/// The meshes `keep` picks, built and deformed as if pin `skip` were not there.
+fn deformed_meshes(buf: &Buf, params: &Params, skip: Option<u64>, keep: impl Fn(&MeshParams) -> bool) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
     let first = original(params);
     let refine = if first { legacy::rounds(params) } else { refinement_rounds(params) };
     parse(params)
         .into_iter()
+        .filter(|m| keep(m))
         .map(|m| {
             let mesh = mesh_for(buf, &m);
             let solved: Vec<Pin> = m.pins.iter().filter(|p| Some(p.uid) != skip).copied().collect();

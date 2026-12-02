@@ -93,11 +93,13 @@ pub(super) enum Gesture {
         vertex: [f64; 2],
         inv: Mat3,
     },
-    /// Dragging a Puppet pin (comp → layer matrix inverse).
+    /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
+    /// drag placed, which goes on the mesh under the release point (as a click there would).
     PuppetPin {
         layer: LayerId,
         pin: u64,
         inv: Mat3,
+        place: bool,
     },
     /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
     /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).

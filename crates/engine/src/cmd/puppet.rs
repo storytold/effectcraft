@@ -342,39 +342,62 @@ fn with_pin<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl FnOnc
     })
 }
 
+/// The Puppet effect that holds pin `pin` when it is a Starch or Overlap pin (decided from the
+/// stored kind, before any deformation is evaluated).
+fn resting_pin_effect(s: &Session, cid: ItemId, lid: LayerId, pin: Uid) -> Option<Uid> {
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    let owner = fx.groups().filter(|g| puppet::is_puppet(g)).find(|g| g.find_group(pin).is_some())?;
+    let g = owner.find_group(pin)?;
+    matches!(PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0)), PinKind::Starch | PinKind::Overlap).then_some(owner.uid)
+}
+
 /// Where a Starch or Overlap pin dragged to `to` (effect space) rests: the point of its mesh's
 /// rest shape that is under `to` as the mesh is deformed without the pin (a Starch pin stiffens
 /// the solve), as `puppet.addPin` maps a click before the pin exists, so a drag and a click at
-/// one point store the same rest. None for any other pin (Position, Advanced, Bend: decided from
-/// the stored kind, before any deformation is evaluated), or when there is no mesh to map through.
+/// one point store the same rest. Only the pin's own mesh is built and solved: a drag asks this on
+/// every pointer move, and a layer can have many meshes. None for any other pin (Position,
+/// Advanced, Bend), or when there is no mesh to map through.
 pub fn dragged_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<[f64; 2]> {
-    let layer = s.project.comp(cid)?.layer(lid)?;
-    let g = layer.props.find_group(pin)?;
-    if !matches!(PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0)), PinKind::Starch | PinKind::Overlap) {
-        return None;
-    }
-    let fx = layer.effects()?;
-    let puppets: Vec<Uid> = fx.groups().filter(|g| puppet::is_puppet(g)).map(|g| g.uid).collect();
-    puppets.into_iter().find_map(|fu| {
-        let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
-        puppet::overlay_without(&buf, &params, Some(pin)).into_iter().find_map(|(_, mesh, def, pins)| {
-            let pn = pins.iter().find(|pn| pn.uid == pin)?;
-            (!pn.kind.moves() && !mesh.tris.is_empty()).then(|| puppet::unmap(&mesh, &def, to))
-        })
-    })
+    let fu = resting_pin_effect(s, cid, lid, pin)?;
+    let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
+    let (_, mesh, def, _) = puppet::overlay_of_pin(&buf, &params, pin)?;
+    (!mesh.tris.is_empty()).then(|| puppet::unmap(&mesh, &def, to))
+}
+
+/// Where a new Starch or Overlap pin that a drag placed goes when the drag ends at `to` (effect
+/// space): the mesh `puppet.addPin` would put a pin clicked at `to` on (the first of its Puppet
+/// effect's meshes that `to` is on or beside, deformed without the pin), and the rest point under
+/// `to` on it. None for any other pin, or when `to` is on no mesh (the pin then keeps its mesh).
+pub fn placed_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<(Uid, [f64; 2])> {
+    let fu = resting_pin_effect(s, cid, lid, pin)?;
+    let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
+    puppet::overlay_without(&buf, &params, Some(pin))
+        .into_iter()
+        .find(|(_, mesh, def, _)| on_mesh(mesh, def, to))
+        .map(|(uid, mesh, def, _)| (uid, puppet::unmap(&mesh, &def, to)))
 }
 
 fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "puppet.movePin";
     let to = pt(p.get("position")).ok_or_else(|| bad(cmd, "missing `position` [x, y] (effect space)"))?;
-    let rest = {
-        let (cid, lid) = layer_p(s, p, cmd)?;
-        let key = p.get("pin").cloned().ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?;
-        let uid = pin_uid(s, cid, lid, &key, cmd)?;
-        let t = snapped(s, cid, p)?;
-        dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to)
+    let (cid, lid) = layer_p(s, p, cmd)?;
+    let key = p.get("pin").cloned().ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?;
+    let uid = pin_uid(s, cid, lid, &key, cmd)?;
+    let t = snapped(s, cid, p)?;
+    let lt = layer_time(s, cid, lid, t)?;
+    // `place`: the end of the drag that placed this pin. A Starch or Overlap pin goes on the mesh
+    // under `to`, as a click there would put it, not the one under the press.
+    let placed = if super::b_p(p, "place").unwrap_or(false) { placed_rest(s, cid, lid, uid, t, to) } else { None };
+    let (mesh, rest) = match placed {
+        Some((m, r)) => (Some(m), r),
+        None => (None, dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to)),
     };
-    with_pin(s, p, cmd, "Move Puppet Pin", |g, lt| {
+    s.edit("Move Puppet Pin", merge_p(p), |proj, st| {
+        let l = layer_mut(proj, cid, lid)?;
+        if let Some(m) = mesh {
+            rehome_pin(&mut l.props, uid, m).ok_or_else(|| bad(cmd, "pin or mesh gone"))?;
+        }
+        let g = l.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
         let kind = PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0));
         let pos = g.get_mut("position").ok_or_else(|| bad(cmd, "Bend pins have no position (use puppet.setPin rotation/scale)"))?;
         if kind.moves() {
@@ -387,9 +410,22 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
                 r.value = KV::Vec2(rest);
             }
         }
+        st.selected_props = vec![(lid, uid)];
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Move pin group `pin` into the Deform group of mesh group `mesh` (a no-op when it is there).
+fn rehome_pin(props: &mut PropGroup, pin: Uid, mesh: Uid) -> Option<()> {
+    if props.find_group(mesh)?.sub("deform")?.groups().any(|g| g.uid == pin) {
+        return Some(());
+    }
+    let from = props.parent_of_mut(pin)?;
+    let i = from.children.iter().position(|n| n.uid() == pin)?;
+    let node = from.children.remove(i);
+    props.find_group_mut(mesh)?.sub_mut("deform")?.children.push(node);
+    Some(())
 }
 
 fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
@@ -734,7 +770,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp,
             add_pin
         ),
-        cmd!("puppet.movePin", "Move Puppet Pin", [], None, "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?}", has_comp, move_pin),
+        cmd!("puppet.movePin", "Move Puppet Pin", [], None, "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?, place?}", has_comp, move_pin),
         cmd!(
             "puppet.setPin",
             "Edit Puppet Pin",

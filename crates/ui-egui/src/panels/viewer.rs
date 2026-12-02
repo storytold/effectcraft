@@ -1305,15 +1305,15 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     Some(_) if mods.command => None,
                     // On the art (After Effects): the pin goes down where the button did and follows
                     // the pointer while it is held, so placing and moving it is one gesture and one
-                    // undo step (`merge`). Starch and Overlap pins are placed where the drag ends; a
-                    // Bend pin has no position to drag and stays where it was placed.
+                    // undo step (`merge`). Starch and Overlap pins are placed where the drag ends, on the
+                    // mesh there; a Bend pin has no position to drag and stays where it was placed.
                     Some(l) => comp.layer(l).zip(t.puppet_kind()).and_then(|(l, kind)| {
                         // A key left over from the previous drag would fold this pin into that drag's undo step.
                         app.session.history.merge_key = None;
                         let merge = drag_merge_key(ui);
                         let pin = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
                         let inv = fx2c(ectx, l).inverse()?;
-                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv })
+                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap") })
                     }),
                 }
             }
@@ -1344,7 +1344,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     };
                     return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
                 }
-                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv })
+                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false })
             }),
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
@@ -1721,7 +1721,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.status = e.to_string();
                 }
             }
-            Gesture::PuppetPin { layer, pin, inv } => {
+            Gesture::PuppetPin { layer, pin, inv, .. } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 if let Err(e) = app.session.execute("puppet.movePin", json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "merge": merge})) {
                     app.ui.status = e.to_string();
@@ -1797,7 +1797,18 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         Err(e) => app.ui.status = e.to_string(),
                     }
                 }
-                Gesture::PuppetPin { layer, pin, .. } => super::puppet_tool::reveal_pin(app, layer, pin),
+                Gesture::PuppetPin { layer, pin, inv, place } => {
+                    if place {
+                        // The new pin goes on the mesh under the release point, in the gesture's undo step.
+                        let c = map.to_comp(pos);
+                        let lp = inv.apply(gv2(c[0], c[1]));
+                        let q = json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "merge": drag_merge_key(ui)});
+                        if let Err(e) = app.session.execute("puppet.movePin", q) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                    super::puppet_tool::reveal_pin(app, layer, pin)
+                }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
