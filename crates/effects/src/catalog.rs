@@ -114,11 +114,16 @@ pub fn gpu_supported(id: &str, ctx: &crate::EffectCtx) -> bool {
         .all(|ps| ctx.params.get(ps.id).is_none_or(|v| *v == crate::default_value(ps, ctx.layer_size)))
 }
 
-/// Implementation status of effect `id` (`Implemented` or `Partial: …`).
+/// Implementation status of effect `id` (`Implemented` or `Partial: …`), noting when it does
+/// nothing on an adjustment layer ([`crate::adjustment_warning`]).
 pub fn status(id: &str) -> String {
-    match PARTIAL.iter().find(|(e, _)| *e == id) {
+    let status = match PARTIAL.iter().find(|(e, _)| *e == id) {
         Some((_, note)) => format!("Partial: {note}"),
         None => "Implemented".to_string(),
+    };
+    match crate::adjustment_warning(id) {
+        Some(_) => format!("{status}; no effect on adjustment layers"),
+        None => status,
     }
 }
 

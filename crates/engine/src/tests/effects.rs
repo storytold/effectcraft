@@ -1239,6 +1239,40 @@ fn ocio_effect_warns_about_unsupported_config_transforms() {
     assert!(warning(&mut s).as_str().is_some_and(|w| w.starts_with("Can't read the OCIO config")));
 }
 
+/// Rounded Corners leaves an adjustment layer's frame unchanged, so `effect.apply` (its reply and
+/// a toast) and `effect.warning` (Effect Controls) say so instead of reporting it as working; the
+/// warning follows the Adjustment Layer switch, and effects that work there don't warn.
+#[test]
+fn rounded_corners_on_an_adjustment_layer_is_reported_not_shown_as_working() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let adjustment = |s: &mut Session, l: u64, on: bool| {
+        s.execute("layer.setSwitch", json!({"layers": [l], "switch": "adjustment", "value": on})).unwrap();
+    };
+    let warning = |s: &mut Session, l: u64, fx: u64| s.execute("effect.warning", json!({"layer": l, "effect": fx})).unwrap()["warning"].clone();
+    let toasts = |s: &mut Session| s.drain_events().into_iter().filter(|e| matches!(e, crate::Event::Toast { .. })).count();
+    adjustment(&mut s, b, true);
+    toasts(&mut s);
+
+    let r = s.execute("effect.apply", json!({"layers": [b], "effect": "Rounded Corners"})).unwrap();
+    assert!(r["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
+    assert!(toasts(&mut s) > 0, "the GUI is told too");
+    let on_b = r["effects"][0].as_u64().unwrap();
+    assert!(warning(&mut s, b, on_b).is_string());
+    adjustment(&mut s, b, false);
+    assert!(warning(&mut s, b, on_b).is_null(), "a normal layer is rounded");
+
+    let r = s.execute("effect.apply", json!({"layers": [a], "effect": "Rounded Corners"})).unwrap();
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    assert_eq!(toasts(&mut s), 0);
+    let on_a = r["effects"][0].as_u64().unwrap();
+    assert!(warning(&mut s, a, on_a).is_null());
+    adjustment(&mut s, a, true);
+    assert!(warning(&mut s, a, on_a).is_string(), "switched to an adjustment layer afterwards");
+
+    let r = s.execute("effect.apply", json!({"layers": [a], "effect": "Gaussian Blur"})).unwrap();
+    assert_eq!(r["warnings"], json!([]), "Gaussian Blur works on an adjustment layer: {r}");
+}
+
 #[test]
 fn effect_colour_labels_set_clear_undo_and_round_trip() {
     let (mut s, a, _) = comp_with_two_solids();

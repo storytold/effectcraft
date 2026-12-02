@@ -854,6 +854,11 @@ fn high_level_tools_add_effect_and_report_state() {
     assert!(st["state"].is_object() && st["app"]["commands"].as_u64().unwrap() > 500, "{st}");
     assert!(st["app"]["effects"]["total"].as_u64().unwrap() > 200, "{st}");
     assert!(st["app"]["parity"]["summary"].as_str().unwrap().contains("parity"), "{st}");
+    // effect.apply's warnings come through: Rounded Corners does nothing on an adjustment layer.
+    assert_eq!(r["warnings"], json!([]), "{r}");
+    call_json(&mut s, "execute_command", json!({"command": "layer.setSwitch", "params": {"layers": [l], "switch": "adjustment", "value": true}}));
+    let r = call_json(&mut s, "add_effect", json!({"layer": l, "effect": "Rounded Corners"}));
+    assert!(r["warnings"].as_array().is_some_and(|w| !w.is_empty()), "{r}");
     // Unknown effects fail cleanly.
     let (c, err) = call(&mut s, "add_effect", json!({"layer": l, "effect": "No Such Effect"}));
     assert!(err && c[0]["text"].as_str().unwrap().contains("unknown effect"), "{c:?}");

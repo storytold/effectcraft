@@ -255,11 +255,25 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
     Params { values }
 }
 
-/// The warning shown with effect instance `g` (Effect Controls, `effect.warning`), its
-/// parameters evaluated by `eval`: settings it can't render as asked, such as an OCIO config it
-/// can't read or transforms it passes through. `None` when it renders as asked.
-pub fn warning(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
+/// What the user is told about effect `id` on an adjustment layer when it leaves the frame
+/// unchanged there (Rounded Corners has no layer rectangle on one); `None` for effects that work
+/// on adjustment layers.
+pub fn adjustment_warning(id: &str) -> Option<&'static str> {
+    match id {
+        rounded_corners::ID => Some(rounded_corners::ON_ADJUSTMENT),
+        _ => None,
+    }
+}
+
+/// The warning shown with effect instance `g` (Effect Controls, `effect.warning`) on a layer
+/// whose Adjustment Layer switch is `adjustment`, its parameters evaluated by `eval`: settings it
+/// can't render as asked, such as an OCIO config it can't read or transforms it passes through,
+/// or an effect that does nothing on an adjustment layer. `None` when it renders as asked.
+pub fn warning(g: &PropGroup, adjustment: bool, eval: &mut dyn FnMut(&Property) -> Value) -> Option<String> {
     let GroupKind::Effect { effect } = &g.kind else { return None };
+    if adjustment && let Some(w) = adjustment_warning(effect) {
+        return Some(w.to_string());
+    }
     // Only the effects that can warn evaluate their parameters.
     if !ocio::CUSTOM_CONFIG_FX.contains(&effect.as_str()) {
         return None;

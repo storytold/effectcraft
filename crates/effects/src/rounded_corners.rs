@@ -9,7 +9,8 @@
 //!
 //! On an adjustment layer the effect leaves the frame unchanged: its input is the comp below in
 //! comp space, and the effect is not told where the adjustment layer sits, so it has no rectangle
-//! to round there. Rounding a whole composition is done by precomposing it.
+//! to round there. Effect Controls, `effect.warning` and `effect.apply` say so
+//! ([`ON_ADJUSTMENT`]); rounding several layers together is done by pre-composing them.
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
@@ -18,6 +19,10 @@ use rayon::prelude::*;
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
 pub(crate) const ID: &str = "ec.stylize.roundedcorners";
+/// What the user is told about the effect on an adjustment layer, where it passes the frame
+/// through (see [`crate::adjustment_warning`]).
+pub(crate) const ON_ADJUSTMENT: &str =
+    "Rounded Corners has no effect on an adjustment layer. To round several layers together, pre-compose them and apply it to the pre-comp.";
 const CORNERS: [&str; 4] = ["topLeft", "topRight", "bottomRight", "bottomLeft"];
 /// Parameter ranges (layer pixels, or percent for Units: Percent of Shorter Side). Values from
 /// expressions are clamped to them, so the geometry below never overflows.
@@ -95,6 +100,7 @@ fn rounded_rect_distance(x: f64, y: f64, rect: [f64; 4], r: [f64; 4]) -> f64 {
 
 fn rounded_corners(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if ctx.adjustment {
+        // Reported as ON_ADJUSTMENT rather than shown as working.
         return b;
     }
     let pr = ctx.params;

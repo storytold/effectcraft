@@ -362,7 +362,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Posterize | `ec.stylize.posterize` | 1 | GPU | 32 | Implemented |
 | RGB Threshold | `ec.stylize.ccthresholdrgb` | 7 | GPU | 32 | Implemented |
 | Roughen Edges | `ec.stylize.roughenedges` | 13 | GPU | 32 | Implemented |
-| Rounded Corners | `ec.stylize.roundedcorners` | 10 |  | 32 | Implemented |
+| Rounded Corners | `ec.stylize.roundedcorners` | 10 |  | 32 | Implemented; no effect on adjustment layers |
 | Scatter | `ec.stylize.scatter` | 3 | GPU | 32 | Implemented |
 | Strobe Light | `ec.stylize.strobe` | 7 | GPU | 32 | Implemented |
 | Texturize | `ec.stylize.texturize` | 4 | GPU | 32 | Implemented |

@@ -11,7 +11,7 @@
 //! `tests/it/ui_accessibility_audit.rs` walks the tree and fails on an unnamed control in the panels
 //! that have had their pass.
 
-use egui::accesskit::{HasPopup, Role, Toggled};
+use egui::accesskit::{HasPopup, Live, Role, Toggled};
 use egui::{Context, Id, Response};
 
 /// Set `f` on `r`'s AccessKit node (nothing when AccessKit is off). egui only fills a node's
@@ -208,6 +208,18 @@ fn static_node(ui: &egui::Ui, id: Id, rect: egui::Rect, role: Role, label: &str,
 /// sentence it shows, e.g. "Red: 128".
 pub(crate) fn readout(ui: &egui::Ui, id: Id, rect: egui::Rect, label: &str) {
     static_node(ui, id, rect, Role::Label, label, None);
+}
+
+/// A status message painted at `rect` that can appear without the focus moving (a warning under
+/// an effect's name when a switch elsewhere changes it): a polite live region, so assistive
+/// technology announces it when it appears or changes. `label` is the whole message.
+pub(crate) fn status(ui: &egui::Ui, id: Id, rect: egui::Rect, label: &str) {
+    let r = ui.interact(rect, id, egui::Sense::hover());
+    node(&r, |n| {
+        n.set_role(Role::Status);
+        n.set_label(label);
+        n.set_live(Live::Polite);
+    });
 }
 
 /// A picture with no text of its own (a colour swatch, a scope, a waveform): `label` says what it

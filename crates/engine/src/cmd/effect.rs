@@ -277,10 +277,14 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(bad("effect.apply", "no layer"));
     }
-    let sizes: Vec<_> = {
+    let (sizes, on_adjustment): (Vec<_>, bool) = {
         let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-        ids.iter().filter_map(|id| comp.layer(*id)).map(|l| (l.id, effectcraft_render::effect_bounds(&s.project, comp, l).0)).collect()
+        let layers: Vec<_> = ids.iter().filter_map(|id| comp.layer(*id)).collect();
+        (layers.iter().map(|l| (l.id, effectcraft_render::effect_bounds(&s.project, comp, l).0)).collect(), layers.iter().any(|l| l.switches.adjustment))
     };
+    // An effect that leaves an adjustment layer's frame unchanged is still applied (the switch
+    // can be turned off later), but not reported as working.
+    let warnings: Vec<&str> = effectcraft_effects::adjustment_warning(spec.id).filter(|_| on_adjustment).into_iter().collect();
     let uids = s.edit(&format!("Apply {}", spec.name), None, |proj, st| {
         let mut out = vec![];
         for (lid, size) in &sizes {
@@ -308,7 +312,10 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             json!(n.map(|n| format!("effects/#{}", n + 1)))
         })
         .collect();
-    Ok(json!({"effects": uids, "paths": paths, "effect": spec.id}))
+    for w in &warnings {
+        s.toast(*w);
+    }
+    Ok(json!({"effects": uids, "paths": paths, "effect": spec.id, "warnings": warnings}))
 }
 
 fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::ItemId, effectcraft_project::LayerId, Uid)> {
@@ -328,7 +335,8 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
 }
 
 /// `effect.warning`: what Effect Controls warns about an effect (a custom OCIO config it can't
-/// read, or transforms it passes through), `null` when it renders as asked.
+/// read, transforms it passes through, or no effect on an adjustment layer), `null` when it
+/// renders as asked.
 fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "effect.warning";
     let (cid, lid, uid) = find_fx(s, p, cmd)?;
@@ -347,7 +355,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
         media_overrides: &[],
         reads: None,
     };
-    Ok(json!({"effect": uid, "warning": effectcraft_effects::warning(g, &mut |pr| ctx.value(layer, pr))}))
+    Ok(json!({"effect": uid, "warning": effectcraft_effects::warning(g, layer.switches.adjustment, &mut |pr| ctx.value(layer, pr))}))
 }
 
 /// A colour parameter's eyedropper on a keyer (Effect Controls): the colour of the effect's input
@@ -1292,7 +1300,15 @@ fn channels(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("effect.apply", "Apply Effect", [], None, "{effect: id|name (e.g. Gaussian Blur), layers?}", has_layers, apply),
+        cmd!(
+            "effect.apply",
+            "Apply Effect",
+            [],
+            None,
+            "{effect: id|name (e.g. Gaussian Blur), layers?} → {effects, paths, effect, warnings} — warnings: what the effect can't do on these layers (Rounded Corners on an adjustment layer)",
+            has_layers,
+            apply
+        ),
         crate::query!(
             "layer.channels",
             "Layer Channels",
@@ -1351,7 +1367,7 @@ pub fn specs() -> Vec<CommandSpec> {
         crate::query!(
             "effect.warning",
             "Effect Warning",
-            "{layer?, effect?: index|uid|name (default: the selected effect), time?} → {effect, warning: string|null} — what Effect Controls warns about (an OCIO config it can't read, transforms it passes through)",
+            "{layer?, effect?: index|uid|name (default: the selected effect), time?} → {effect, warning: string|null} — what Effect Controls warns about (an OCIO config it can't read, transforms it passes through, no effect on an adjustment layer)",
             warning
         ),
         crate::query!(
