@@ -389,3 +389,16 @@ fn plastic_ambient_light_color_leaves_diffuse_only_lighting_alone() {
     assert!(plain[0] < 0.0, "the setup lights below zero: {plain:?}");
     assert_eq!(light.shade_ambient(c, n, l, Some([1.0, 0.0, 0.0])), plain);
 }
+
+/// Plastic Shading at Light Intensity 0 is unlit: Ambient Light Color, even black, changes
+/// nothing (the tint scales with the light's intensity, as the light colour does).
+#[test]
+fn plastic_ambient_light_color_follows_the_light_intensity() {
+    let src = opaque(16, 12, |_, _| [0.4, 0.5, 0.6]);
+    let base = [("height", n(0.0)), ("lightIntensity", n(0.0)), ("ambient", n(100.0)), ("diffuse", n(0.0)), ("specular", n(0.0))];
+    let mut black = base.to_vec();
+    black.push(("ambientLightColor", Value::Color([0.0, 0.0, 0.0, 1.0])));
+    let (a, b) = (fx("ec.stylize.ccplastic", &base, src.clone()), fx("ec.stylize.ccplastic", &black, src.clone()));
+    assert!(!differs(&a, &b), "{:?} vs {:?}", a.get(8, 6), b.get(8, 6));
+    assert!(!differs(&a, &src), "unlit: the layer as it is");
+}

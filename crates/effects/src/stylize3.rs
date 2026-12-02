@@ -301,10 +301,11 @@ impl BumpLight {
             let hl_col = self.color[i] * (1.0 - self.metal) + c[i] * self.color[i] * self.metal;
             let light_col = 1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0);
             // Ambient Light Color recolours the ambient contribution as it was lit (with the
-            // light's colour). The tint never takes the lighting below zero, and leaves lighting
-            // that already is (no ambient share, or strong diffuse) as it is.
+            // light's colour, at the light's intensity: none at intensity 0). The tint never
+            // takes the lighting below zero, and leaves lighting that already is (no ambient
+            // share, or strong diffuse) as it is.
             let lit = match ambient_color {
-                Some(ac) => (lit + ambient_share * (ac[i] - 1.0)).max(lit.min(0.0)),
+                Some(ac) => (lit + ambient_share * (ac[i] - 1.0) * self.intensity.min(1.0)).max(lit.min(0.0)),
                 None => lit,
             };
             o[i] = c[i] * lit * light_col + spec * hl_col;
