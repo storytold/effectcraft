@@ -35,6 +35,66 @@ fn layout_param() -> crate::ParamSpec {
     p("frameLayout", "Frame Layout", Value::Enum(0), popup(&FRAME_LAYOUTS))
 }
 
+/// The Horizontal / Vertical Field of View pair every frame-based VR effect carries: how much of
+/// the sphere the frame covers (360 x 180 = the whole sphere, the default). A smaller field is a
+/// partial panorama (a 180 degree dome, a front-facing half): the effect works on the full-sphere
+/// canvas that frame sits in the middle of, so its seam, poles and angular sizes stay true, and
+/// the result is cropped back.
+fn fov_params() -> [crate::ParamSpec; 2] {
+    [
+        p("horizontalFieldOfView", "Horizontal Field of View", num(360.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
+        p("verticalFieldOfView", "Vertical Field of View", num(180.0), slider(1.0, 180.0, 1.0, 180.0, 1)),
+    ]
+}
+
+/// Whether an instance of VR effect `id` uses controls only this module's CPU renderer
+/// implements (a partial field of view, the output frame sizing, the finer glitch controls, ...).
+/// The GPU renderer, which covers the controls every project saved before them has, declines
+/// those instances.
+pub fn cpu_only(id: &str, pr: &crate::Params) -> bool {
+    let g = |k: &str, d: f64| pr.get(k).map(Value::as_f64).unwrap_or(d);
+    let off = |k: &str, d: f64| (g(k, d) - d).abs() > 1e-9;
+    let (hf, vf) = fov_of(pr);
+    if hf < 360.0 || vf < 180.0 {
+        return true;
+    }
+    match id {
+        "ec.vr.converter" => off("outputFrameWidth", 0.0) || pr.b("invertRotation"),
+        "ec.vr.spheretoplane" => off("inputFormat", 0.0) || off("outputFrameWidth", 0.0) || off("outputFrameRatio", 0.0) || pr.b("invertRotation"),
+        "ec.vr.planetosphere" => {
+            pr.e("frameLayout") != 0
+                || ["stereoDisparity", "rotateProjection/tilt", "rotateProjection/pan", "rotateProjection/roll"].iter().any(|k| off(k, 0.0))
+        }
+        "ec.vr.fractalnoise" => ["subSettings/subTilt", "subSettings/subPan", "subSettings/subRoll"].iter().any(|k| off(k, 0.0)),
+        "ec.vr.colorgradients" => off("gradientBlend", 100.0) || (6..=8).any(|i| pr.b(&format!("enablePoint{i}"))),
+        "ec.vr.digitalglitch" => {
+            [
+                "geometryDistortionX",
+                "geometryDistortionY",
+                "geometryDistortionZ",
+                "colorEvolution",
+                "transform/translateX",
+                "transform/translateY",
+                "transform/translateZ",
+                "subSettings/subInfluence",
+                "noise/strength",
+            ]
+            .iter()
+            .any(|k| off(k, 0.0))
+                || ["poiScale", "transform/scaleX", "transform/scaleY", "transform/scaleZ"].iter().any(|k| off(k, 100.0))
+                || off("poiAspect", 1.0)
+        }
+        _ => false,
+    }
+}
+
+/// The (horizontal, vertical) field of view in degrees; a project saved before the pair existed
+/// has the whole sphere.
+fn fov_of(pr: &crate::Params) -> (f64, f64) {
+    let g = |id: &str, d: f64| pr.get(id).map(Value::as_f64).unwrap_or(d);
+    (g("horizontalFieldOfView", 360.0).clamp(1.0, 360.0), g("verticalFieldOfView", 180.0).clamp(1.0, 180.0))
+}
+
 /// Eye rectangles (x, y, w, h) of a frame.
 fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
     match layout {
@@ -59,6 +119,33 @@ fn per_eye(img: &Image, layout: u32, f: impl Fn(&Image, usize) -> Image + Sync) 
         }
     }
     out
+}
+
+/// [`per_eye`] for a frame covering only part of the sphere (see [`fov_params`]): each eye is
+/// placed in the middle of a transparent full-sphere canvas, `f` runs on that, and the middle is
+/// cropped back out. A very narrow field would need a canvas many times the frame, so the work
+/// resolution drops to keep it at most four times the frame's pixels.
+fn per_eye_fov(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize) -> Image + Sync) -> Image {
+    let (hf, vf) = fov_of(ctx.params);
+    per_eye(img, layout(ctx), |e, i| {
+        if hf >= 360.0 && vf >= 180.0 || e.width == 0 || e.height == 0 {
+            return f(e, i);
+        }
+        let (fh, fv) = (360.0 / hf, 180.0 / vf);
+        let k = if fh * fv > 4.0 { (4.0 / (fh * fv)).sqrt() } else { 1.0 };
+        let (sw, sh) = (((e.width as f64 * k).round() as u32).max(1), ((e.height as f64 * k).round() as u32).max(1));
+        let small;
+        let src = if k < 1.0 {
+            small = effectcraft_raster::warp::resample(e, sw, sh);
+            &small
+        } else {
+            e
+        };
+        let (cw, ch) = (((sw as f64 * fh).round() as u32).max(sw), ((sh as f64 * fv).round() as u32).max(sh));
+        let (ox, oy) = (((cw - sw) / 2) as i64, ((ch - sh) / 2) as i64);
+        let out = f(&src.crop(-ox, -oy, cw, ch), i).crop(ox, oy, sw, sh);
+        if k < 1.0 { effectcraft_raster::warp::resample(&out, e.width, e.height) } else { out }
+    })
 }
 
 // ---------------------------------------------------------------- sphere geometry
@@ -484,7 +571,7 @@ fn vr_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if s < 0.1 {
         return b;
     }
-    b.img = per_eye(&b.img, layout(ctx), |e, _| sphere_blur(e, s));
+    b.img = per_eye_fov(ctx, &b.img, |e, _| sphere_blur(e, s));
     b
 }
 
@@ -494,7 +581,7 @@ fn vr_sharpen(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let s = (1.5 * b.scale).max(0.5);
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         let bl = sphere_blur(e, s);
         let mut o = e.clone();
         o.data.par_iter_mut().zip(bl.data.par_iter()).for_each(|(p, q)| {
@@ -516,12 +603,12 @@ fn vr_denoise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if ctx.params.e("noiseType") == 1 {
         // Salt-and-pepper speckles: a median removes isolated outliers outright.
         let mr = ((level * 3.0 * b.scale).round() as usize).max(1);
-        b.img = per_eye(&b.img, layout(ctx), |e, _| crate::noise::median_image(e, mr));
+        b.img = per_eye_fov(ctx, &b.img, |e, _| crate::noise::median_image(e, mr));
         return b;
     }
     let eps = (level * level * 0.02) as f32;
     let detail = (ctx.params.f("detail") / 100.0).clamp(0.0, 1.0) as f32;
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         // Guided filter (self-guided, per channel) on a frame padded with wrapped / pole-continued
         // pixels so the seam and poles are filtered like any other place.
         let pad = r * 2 + 1;
@@ -576,7 +663,7 @@ fn vr_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if bright <= 0.0 {
         return b;
     }
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         let mut hi = e.clone();
         hi.data.par_iter_mut().for_each(|p| {
             let (c, a) = unpremul(*p);
@@ -607,6 +694,34 @@ fn rot_params(ctx: &EffectCtx) -> [[f64; 3]; 3] {
     rotation(ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"))
 }
 
+/// The inverse of a rotation is its transpose.
+fn transpose(m: [[f64; 3]; 3]) -> [[f64; 3]; 3] {
+    [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]]
+}
+
+/// `id` as a number, `default` when the instance has no such parameter (saved before it existed).
+fn gf(ctx: &EffectCtx, id: &str, default: f64) -> f64 {
+    ctx.params.get(id).map(Value::as_f64).unwrap_or(default)
+}
+
+/// Output Frame Width: re-render the frame `width` layer pixels wide (0 = as the layer is),
+/// keeping its aspect. The buffer's scale grows with it, so the layer keeps its size and the
+/// conversion gets more (or fewer) pixels to work with.
+fn resize_frame(b: &mut Buf, width: f64) {
+    if width < 1.0 || b.img.width == 0 || b.img.height == 0 {
+        return;
+    }
+    let w = (width * b.scale).round().clamp(16.0, 16384.0);
+    let k = w / b.img.width as f64;
+    let h = (b.img.height as f64 * k).round().max(1.0);
+    if w * h > 1.0e8 || (k - 1.0).abs() < 1e-9 {
+        return;
+    }
+    b.img = effectcraft_raster::warp::resample(&b.img, w as u32, h as u32);
+    b.scale *= k;
+    b.offset = [b.offset[0] * k, b.offset[1] * k];
+}
+
 fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (t, pn, r) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
     if t == 0.0 && pn == 0.0 && r == 0.0 {
@@ -614,11 +729,10 @@ fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let mut m = rot_params(ctx);
     if ctx.params.b("invertRotation") {
-        // The inverse of a rotation is its transpose.
-        m = [[m[0][0], m[1][0], m[2][0]], [m[0][1], m[1][1], m[2][1]], [m[0][2], m[1][2], m[2][2]]];
+        m = transpose(m);
     }
     let eq = Proj { kind: 0, fov: 360.0 };
-    b.img = per_eye(&b.img, layout(ctx), |e, _| convert(e, eq, eq, e.width, e.height, Some(&m)));
+    b.img = per_eye_fov(ctx, &b.img, |e, _| convert(e, eq, eq, e.width, e.height, Some(&m)));
     b
 }
 
@@ -626,52 +740,91 @@ fn vr_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let from = Proj { kind: ctx.params.e("sourceProjection"), fov: ctx.params.f("sourceHorizontalFov") };
     let to = Proj { kind: ctx.params.e("targetProjection"), fov: ctx.params.f("targetHorizontalFov") };
     let (t, pn, r) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
-    if from.kind == to.kind && (!matches!(from.kind, 4 | 5) || from.fov == to.fov) && t == 0.0 && pn == 0.0 && r == 0.0 {
+    let width = gf(ctx, "outputFrameWidth", 0.0);
+    if width < 1.0 && from.kind == to.kind && (!matches!(from.kind, 4 | 5) || from.fov == to.fov) && t == 0.0 && pn == 0.0 && r == 0.0 {
         return b;
     }
-    let m = rot_params(ctx);
+    let mut m = rot_params(ctx);
+    if ctx.params.b("invertRotation") {
+        m = transpose(m);
+    }
+    resize_frame(&mut b, width);
     b.img = per_eye(&b.img, layout(ctx), |e, _| convert(e, from, to, e.width, e.height, Some(&m)));
     b
 }
 
 fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let fov = ctx.params.f("horizontalFov");
-    let m = rot_params(ctx);
-    let eq = Proj { kind: 0, fov: 360.0 };
+    let mut m = rot_params(ctx);
+    if ctx.params.b("invertRotation") {
+        m = transpose(m);
+    }
+    // Input Format: the layout the sphere arrives in (equirectangular unless told otherwise).
+    let kind = (gf(ctx, "inputFormat", 0.0).max(0.0) as u32).min(PROJECTIONS.len() as u32 - 1);
+    let from = Proj { kind, fov: if kind == 5 { 90.0 } else { 180.0 } };
     let flat = Proj { kind: 5, fov };
-    b.img = per_eye(&b.img, layout(ctx), |e, _| convert(e, eq, flat, e.width, e.height, Some(&m)));
+    let ratio = gf(ctx, "outputFrameRatio", 0.0);
+    resize_frame(&mut b, gf(ctx, "outputFrameWidth", 0.0));
+    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+        let (w, h) = (e.width, e.height);
+        // Output Frame Ratio: a frame of that width : height fitted in the middle of the layer.
+        let (fw, fh) = if ratio > 0.0 {
+            let r = ratio.clamp(0.05, 20.0);
+            if w as f64 / h.max(1) as f64 > r { (((h as f64 * r).round() as u32).clamp(1, w), h) } else { (w, ((w as f64 / r).round() as u32).clamp(1, h)) }
+        } else {
+            (w, h)
+        };
+        let view = convert(e, from, flat, fw, fh, Some(&m));
+        if (fw, fh) == (w, h) {
+            return view;
+        }
+        let mut out = Image::new(w, h);
+        let (x0, y0) = ((w - fw) / 2, (h - fh) / 2);
+        for (yy, row) in view.data.chunks(fw.max(1) as usize).enumerate() {
+            let start = out.idx(x0, y0 + yy as u32);
+            out.data[start..start + row.len()].copy_from_slice(row);
+        }
+        out
+    });
     b
 }
 
 fn vr_plane_to_sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // The layer is a flat picture placed on the sphere, Scale degrees wide.
     let fov = ctx.params.f("scale").clamp(1.0, 179.0);
-    let m = rot_params(ctx);
+    let (tilt, pan, roll) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
+    // Rotate Projection turns the whole sphere after the picture is placed on it.
+    let proj = rotation(gf(ctx, "rotateProjection/tilt", 0.0), gf(ctx, "rotateProjection/pan", 0.0), gf(ctx, "rotateProjection/roll", 0.0));
+    // Stereo Disparity: the two eyes see the picture this many degrees apart.
+    let disparity = if layout(ctx) == 0 { 0.0 } else { gf(ctx, "stereoDisparity", 0.0) };
     let feather = (ctx.params.f("feather") / 100.0).clamp(0.0, 1.0);
     let flat = Proj { kind: 5, fov };
     let eq = Proj { kind: 0, fov: 360.0 };
-    let src = b.img.clone();
-    let mut out = convert(&src, flat, eq, src.width, src.height, Some(&m));
-    if feather > 0.0 {
-        let (w, h) = (src.width as f64, src.height as f64);
-        let t = (fov / 2.0).to_radians().tan();
-        out.rows_mut().for_each(|(y, row)| {
-            for (x, px) in row.iter_mut().enumerate() {
-                let d = mtv(&m, equi_dir(x as f64 + 0.5, y as f64 + 0.5, w, h));
-                if d[2] <= 0.0 {
-                    continue;
+    b.img = per_eye_fov(ctx, &b.img, |src, eye| {
+        let half = if eye == 0 { -disparity / 2.0 } else { disparity / 2.0 };
+        let m = mm(&proj, &rotation(tilt, pan + half, roll));
+        let mut out = convert(src, flat, eq, src.width, src.height, Some(&m));
+        if feather > 0.0 {
+            let (w, h) = (src.width as f64, src.height as f64);
+            let t = (fov / 2.0).to_radians().tan();
+            out.rows_mut().for_each(|(y, row)| {
+                for (x, px) in row.iter_mut().enumerate() {
+                    let d = mtv(&m, equi_dir(x as f64 + 0.5, y as f64 + 0.5, w, h));
+                    if d[2] <= 0.0 {
+                        continue;
+                    }
+                    let u = (d[0] / d[2] / t).abs();
+                    let v = (d[1] / d[2] / (t * h / w)).abs();
+                    let edge = 1.0 - u.max(v);
+                    let k = (edge / feather).clamp(0.0, 1.0) as f32;
+                    for c in px.iter_mut() {
+                        *c *= k;
+                    }
                 }
-                let u = (d[0] / d[2] / t).abs();
-                let v = (d[1] / d[2] / (t * h / w)).abs();
-                let edge = 1.0 - u.max(v);
-                let k = (edge / feather).clamp(0.0, 1.0) as f32;
-                for c in px.iter_mut() {
-                    *c *= k;
-                }
-            }
-        });
-    }
-    b.img = out;
+            });
+        }
+        out
+    });
     b
 }
 
@@ -690,7 +843,7 @@ fn vr_chromatic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let falloff = (ctx.params.f("falloff") / 100.0).clamp(0.0, 1.0);
     // Falloff Invert keeps the aberration near the point of interest instead of away from it.
     let invert = ctx.params.b("falloffInvert");
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut o = Image::new(e.width, e.height);
         o.rows_mut().for_each(|(y, row)| {
@@ -773,7 +926,10 @@ fn vr_gradients(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let opacity = (pr.f("opacity") / 100.0) as f32;
     let mode = pr.e("blendingMode");
     let (lw, lh) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
-    let pts: Vec<(V3, [f32; 4])> = (1..=5)
+    // Gradient Blend: 100 = the smooth inverse-distance blend, 0 = each place takes the colour
+    // of its nearest point outright.
+    let smooth = (gf(ctx, "gradientBlend", 100.0) / 100.0).clamp(0.0, 1.0);
+    let pts: Vec<(V3, [f32; 4])> = (1..=8)
         .filter(|i| pr.b(&format!("enablePoint{i}")))
         .map(|i| {
             let p = pr.v2(&format!("point{i}"));
@@ -783,7 +939,7 @@ fn vr_gradients(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if pts.is_empty() {
         return b;
     }
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut g = Image::new(e.width, e.height);
         g.rows_mut().for_each(|(y, row)| {
@@ -793,8 +949,12 @@ fn vr_gradients(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let mut acc = [0.0f64; 3];
                 let mut ws = 0.0;
                 let mut exact = None;
+                let mut nearest = (f64::MAX, [0.0f32; 4]);
                 for (pd, c) in &pts {
                     let a = angle(d, *pd);
+                    if a < nearest.0 {
+                        nearest = (a, *c);
+                    }
                     if a < 1e-6 {
                         exact = Some(*c);
                         break;
@@ -805,7 +965,13 @@ fn vr_gradients(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     }
                     ws += wgt;
                 }
-                let c = exact.map(|c| [c[0], c[1], c[2]]).unwrap_or([(acc[0] / ws) as f32, (acc[1] / ws) as f32, (acc[2] / ws) as f32]);
+                let mut c = exact.map(|c| [c[0], c[1], c[2]]).unwrap_or([(acc[0] / ws) as f32, (acc[1] / ws) as f32, (acc[2] / ws) as f32]);
+                if smooth < 1.0 {
+                    let s = smooth as f32;
+                    for k in 0..3 {
+                        c[k] = nearest.1[k] + (c[k] - nearest.1[k]) * s;
+                    }
+                }
                 *px = [c[0], c[1], c[2], 1.0];
             }
         });
@@ -830,12 +996,21 @@ fn vr_fractal(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = pr.e("blendingMode");
     let seed = pr.f("randomSeed") as u32;
     let base = 4.0 / scale;
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
+    // Sub Tilt / Pan / Roll: every finer octave is turned that much further than the one before.
+    let (st, sp, sr) = (gf(ctx, "subSettings/subTilt", 0.0), gf(ctx, "subSettings/subPan", 0.0), gf(ctx, "subSettings/subRoll", 0.0));
+    let sub_rot = [st, sp, sr] != [0.0; 3];
+    let step = rotation(st, sp, sr);
+    let mut octave_rot = vec![[[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]]];
+    for o in 1..octaves.ceil().max(1.0) as usize {
+        let prev = octave_rot[o - 1];
+        octave_rot.push(mm(&step, &prev));
+    }
+    b.img = per_eye_fov(ctx, &b.img, |e, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut g = Image::new(e.width, e.height);
         g.rows_mut().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
-                let d = mv(&rot, equi_dir(x as f64 + 0.5, y as f64 + 0.5, w, h));
+                let d0 = mv(&rot, equi_dir(x as f64 + 0.5, y as f64 + 0.5, w, h));
                 let mut v = 0.0f32;
                 let mut best = 0.0f32;
                 let mut amp = 1.0f32;
@@ -844,6 +1019,7 @@ fn vr_fractal(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let n_oct = octaves.ceil() as usize;
                 for o in 0..n_oct {
                     let wgt = if o + 1 == n_oct && octaves.fract() > 0.0 { octaves.fract() as f32 } else { 1.0 };
+                    let d = if sub_rot { octave_rot.get(o).map_or(d0, |m| mv(m, d0)) } else { d0 };
                     let q = [d[0] as f32 * freq + evo * 0.37, d[1] as f32 * freq + evo * 0.71, d[2] as f32 * freq + evo * 0.59];
                     let n = value_noise(q[0] + o as f32 * 17.3, q[1], q[2], seed.wrapping_add(o as u32));
                     let n = match kind {
@@ -873,22 +1049,31 @@ fn vr_fractal(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-/// VR Digital Glitch: horizontal bands of the panorama jump sideways (Geometric Distortion,
-/// split into Horizontal / Vertical displacement), their colour channels split apart (Color
-/// Distortion with per-channel offsets) and scan lines darken alternate rows (Scanline
-/// Spacing apart). The pattern re-randomises Distortion Rate times a second, and Distortion
-/// Evolution (optionally cycling) moves it smoothly in between. Target Point limits the glitch
-/// to a region of the sphere (Radius, Feather; radius 0 = everywhere).
+/// VR Digital Glitch: bands of the panorama jump sideways (Geometric Distortion, split into
+/// Horizontal / Vertical displacement, plus Geometry Distortion X / Y / Z: extra sideways,
+/// vertical and zoom jumps), their colour channels split apart (Color Distortion with
+/// per-channel offsets; Color Evolution lets the split run on its own pattern) and scan lines
+/// darken alternate rows (Scanline Spacing apart). The pattern re-randomises Distortion Rate
+/// times a second, and Distortion Evolution (optionally cycling) moves it smoothly in between.
+/// Transform sizes the bands (Scale Y their height, Scale X their width: below 100% they break
+/// into blocks), slides the pattern (Translate X / Y, in bands) and stretches or shifts its
+/// time (Scale Z, Translate Z); Sub Settings add a finer layer of bands (Sub Influence how much,
+/// Sub Scaling how much finer); Noise adds pixel noise (Strength, Quantity of pixels hit, cell
+/// Scale, its own Evolution, and how Colored it is). Target Point limits the glitch to a region
+/// of the sphere (Radius times POI Scale, Feather, POI Aspect its width : height; radius 0 =
+/// everywhere).
 fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;
     let amp = (pr.f("masterAmplitude") / 100.0).max(0.0);
     if amp <= 0.0 {
         return b;
     }
-    let g = |id: &str, d: f64| pr.get(id).map(Value::as_f64).unwrap_or(d);
+    let g = |id: &str, d: f64| gf(ctx, id, d);
     let rate = pr.f("distortionRate").max(0.0);
     let geo = pr.f("geometricDistortion") / 100.0 * amp;
-    let (hdisp, vdisp) = (g("geometric/horizontalDisplacement", 100.0) / 100.0, g("geometric/verticalDisplacement", 0.0) / 100.0);
+    let hdisp = g("geometric/horizontalDisplacement", 100.0) / 100.0 + g("geometryDistortionX", 0.0) / 100.0;
+    let vdisp = g("geometric/verticalDisplacement", 0.0) / 100.0 + g("geometryDistortionY", 0.0) / 100.0;
+    let zoom_amt = g("geometryDistortionZ", 0.0) / 100.0;
     let complexity = pr.f("distortionComplexity").clamp(1.0, 100.0);
     let rgb = pr.f("colorDistortion") / 100.0 * amp;
     let offs = [g("color/redOffset", -1.0), g("color/greenOffset", 0.0), g("color/blueOffset", 1.0)];
@@ -900,39 +1085,96 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if pr.b("evolutionOptions/cycleEvolution") {
         evo = evo.rem_euclid(g("evolutionOptions/cycle", 1.0).round().max(1.0));
     }
-    let base = if rate > 0.0 { ctx.time * rate } else { 0.0 } + evo;
-    let slot = base.floor() as i64 as u32;
-    let frac = base - base.floor();
+    // Transform: the pattern's band height / block width, its slide and its time stretch.
+    let scale_x = g("transform/scaleX", 100.0).max(1.0) / 100.0;
+    let scale_y = g("transform/scaleY", 100.0).max(1.0) / 100.0;
+    let scale_z = g("transform/scaleZ", 100.0).max(1.0) / 100.0;
+    let (trans_x, trans_y, trans_z) = (g("transform/translateX", 0.0) / 100.0, g("transform/translateY", 0.0) / 100.0, g("transform/translateZ", 0.0) / 100.0);
+    let base = (if rate > 0.0 { ctx.time * rate } else { 0.0 } + evo) / scale_z + trans_z;
+    // Color Evolution: the colour split's pattern runs this far ahead of the geometry's.
+    let base_color = base + g("colorEvolution", 0.0) / 360.0;
+    // Sub Settings: a second, finer set of bands.
+    let sub_infl = (g("subSettings/subInfluence", 0.0) / 100.0).clamp(0.0, 1.0);
+    let sub_scale = (g("subSettings/subScaling", 50.0) / 100.0).clamp(0.1, 1.0);
+    // Noise.
+    let noise = (g("noise/strength", 0.0) / 100.0 * amp) as f32;
+    let noise_qty = (g("noise/quantity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
+    let noise_cell = (g("noise/scale", 4.0).max(1.0) * b.scale).max(1.0);
+    let noise_slot = ((base + g("noise/evolution", 0.0) / 360.0).floor() as i64) as u32;
+    let noise_color = (g("noise/colorNoise", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     // Target Point.
-    let target = mv(&rotation(g("target/tilt", 0.0), g("target/pan", 0.0), 0.0), [0.0, 0.0, 1.0]);
-    let radius = g("target/radius", 0.0).to_radians();
-    let feather = g("target/feather", 0.0).to_radians();
-    b.img = per_eye(&b.img, layout(ctx), |e, eye| {
+    let trot = rotation(g("target/tilt", 0.0), g("target/pan", 0.0), 0.0);
+    let target = mv(&trot, [0.0, 0.0, 1.0]);
+    let (t_right, t_up) = (mv(&trot, [1.0, 0.0, 0.0]), mv(&trot, [0.0, 1.0, 0.0]));
+    let poi_scale = g("poiScale", 100.0).max(0.0) / 100.0;
+    let aspect = g("poiAspect", 1.0).clamp(0.01, 100.0);
+    let radius = g("target/radius", 0.0).to_radians() * poi_scale;
+    let feather = g("target/feather", 0.0).to_radians() * poi_scale;
+    b.img = per_eye_fov(ctx, &b.img, |e, eye| {
         let (w, h) = (e.width as f64, e.height as f64);
-        let bands = complexity.round() as u32;
-        let mut o = Image::new(e.width, e.height);
-        o.rows_mut().for_each(|(y, row)| {
-            let band = ((y as f64 / h) * bands as f64) as u32;
+        let bands = (complexity.round() / scale_y).max(1.0);
+        let block_w = (w * scale_x).max(1.0);
+        // (geometry shift, colour split, zoom) of one band / block at a point in time.
+        let pattern = |band: u32, base: f64| {
+            let slot = base.floor() as i64 as u32;
+            let frac = base - base.floor();
             let at = |s: u32| {
                 let r0 = hash1(band, s, seed ^ (eye as u32 * 977));
                 let on = r0 < 0.35;
-                let shift = if on { (hash1(band, s + 1, seed) as f64 * 2.0 - 1.0) * geo } else { 0.0 };
-                let split = if on { rgb * w * 0.01 * (1.0 + hash1(band, s + 2, seed) as f64) } else { 0.0 };
-                (shift, split)
+                let shift = if on { (hash1(band, s.wrapping_add(1), seed) as f64 * 2.0 - 1.0) * geo } else { 0.0 };
+                let split = if on { rgb * w * 0.01 * (1.0 + hash1(band, s.wrapping_add(2), seed) as f64) } else { 0.0 };
+                let zoom = if on { (hash1(band, s.wrapping_add(3), seed) as f64 * 2.0 - 1.0) * geo } else { 0.0 };
+                [shift, split, zoom]
             };
-            let (s0, p0) = at(slot);
-            let (shift, split) = if frac > 0.0 {
-                let (s1, p1) = at(slot + 1);
-                (s0 + (s1 - s0) * frac, p0 + (p1 - p0) * frac)
+            let p0 = at(slot);
+            if frac > 0.0 {
+                let p1 = at(slot.wrapping_add(1));
+                [0, 1, 2].map(|i| p0[i] + (p1[i] - p0[i]) * frac)
             } else {
-                (s0, p0)
-            };
-            let (dx, dy) = (shift * w * 0.15 * hdisp, shift * h * 0.15 * vdisp);
+                p0
+            }
+        };
+        let combined = |band: u32, col: u32, y: f64, base: f64| {
+            let mut p = pattern(band.wrapping_add(col.wrapping_mul(7919)), base);
+            if sub_infl > 0.0 {
+                let sb = ((y / h * bands / sub_scale + trans_y).floor() as i64 as u32).wrapping_add(100_003).wrapping_add(col.wrapping_mul(7919));
+                let q = pattern(sb, base);
+                for i in 0..3 {
+                    p[i] += q[i] * sub_infl;
+                }
+            }
+            p
+        };
+        let mut o = Image::new(e.width, e.height);
+        o.rows_mut().for_each(|(y, row)| {
+            let band = ((y as f64 / h) * bands + trans_y).floor() as i64 as u32;
             let dark = if y % spacing == 0 { 1.0 - scan * 0.5 } else { 1.0 };
+            let mut cached: Option<(u32, [f64; 3], [f64; 3])> = None;
             for (x, px) in row.iter_mut().enumerate() {
                 let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+                let col = (x as f64 / block_w + trans_x).floor() as i64 as u32;
+                let (pg, pc) = match cached {
+                    Some((c, pg, pc)) if c == col => (pg, pc),
+                    _ => {
+                        let pg = combined(band, col, y as f64, base);
+                        let pc = if base_color == base { pg } else { combined(band, col, y as f64, base_color) };
+                        cached = Some((col, pg, pc));
+                        (pg, pc)
+                    }
+                };
+                let (shift, split) = (pg[0], pc[1]);
+                let (dx, dy) = (shift * w * 0.15 * hdisp, shift * h * 0.15 * vdisp);
                 let k = if radius > 0.0 {
-                    let a = angle(equi_dir(fx, fy, w, h), target);
+                    let d = equi_dir(fx, fy, w, h);
+                    let mut a = angle(d, target);
+                    if aspect != 1.0 {
+                        // POI Aspect: vertical distances count aspect times as much.
+                        let (lx, ly) = (dot(d, t_right), dot(d, t_up));
+                        let n = lx.hypot(ly);
+                        if n > 1e-9 {
+                            a *= lx.hypot(ly * aspect) / n;
+                        }
+                    }
                     if a <= radius {
                         1.0
                     } else if feather > 0.0 {
@@ -948,11 +1190,31 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     *px = orig;
                     continue;
                 }
-                let (sx, sy) = (fx - dx * k, (fy - dy * k).clamp(0.5, h - 0.5));
+                let (mut sx, sy) = (fx - dx * k, (fy - dy * k).clamp(0.5, h - 0.5));
+                if zoom_amt != 0.0 {
+                    // Geometry Distortion Z: the band swells or shrinks about the frame's centre.
+                    let z = (1.0 + pg[2] * 0.15 * zoom_amt * k).max(0.05);
+                    sx = w / 2.0 + (sx - w / 2.0) / z;
+                }
                 // Horizontal shifts wrap around the seam (the frame is a full turn).
                 let c: [Px; 3] = std::array::from_fn(|i| sample_equi(e, sx + offs[i] * split * k, sy));
                 let d = 1.0 - (1.0 - dark) * k as f32;
-                *px = [c[0][0] * d, c[1][1] * d, c[2][2] * d, c[0][3].max(c[1][3]).max(c[2][3])];
+                let cover = c[0][3].max(c[1][3]).max(c[2][3]);
+                let mut out = [c[0][0] * d, c[1][1] * d, c[2][2] * d, cover];
+                if noise > 0.0 && noise_qty > 0.0 {
+                    let (cx, cy) = ((fx / noise_cell) as u32, (fy / noise_cell) as u32);
+                    let cell = cx.wrapping_add(cy.wrapping_mul(65_599)).wrapping_add(eye as u32 * 977);
+                    if hash1(cell, noise_slot, seed.wrapping_add(11)) < noise_qty {
+                        let mono = hash1(cell, noise_slot, seed.wrapping_add(12)) * 2.0 - 1.0;
+                        for (i, v) in out.iter_mut().take(3).enumerate() {
+                            let ch = hash1(cell, noise_slot, seed.wrapping_add(13 + i as u32)) * 2.0 - 1.0;
+                            let n = mono + (ch - mono) * noise_color;
+                            // Premultiplied by coverage so noise stays inside the picture.
+                            *v = (*v + n * noise * k as f32 * cover).max(0.0);
+                        }
+                    }
+                }
+                *px = out;
             }
         });
         o
@@ -987,10 +1249,23 @@ pub fn specs() -> Vec<EffectSpec> {
         grad.push(p(ids[4], ids[5], col(c[0], c[1], c[2]), ParamUi::Color));
     }
     grad.push(p("blend", "Gradient Power", num(2.0), slider(0.1, 10.0, 0.5, 6.0, 2)));
+    grad.push(p("gradientBlend", "Gradient Blend", num(100.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
+    // Points 6 to 8, off until switched on like the first five.
+    let extra = [([0.5, 0.0], [0.0, 1.0, 1.0]), ([1.0, 0.5], [1.0, 0.5, 0.0]), ([0.5, 1.0], [0.5, 0.0, 1.0])];
+    const IDS8: [[&str; 6]; 3] = [
+        ["enablePoint6", "Enable Point 6", "point6", "Point 6", "color6", "Color 6"],
+        ["enablePoint7", "Enable Point 7", "point7", "Point 7", "color7", "Color 7"],
+        ["enablePoint8", "Enable Point 8", "point8", "Point 8", "color8", "Color 8"],
+    ];
+    for (ids, (pt, c)) in IDS8.iter().zip(extra) {
+        grad.push(p(ids[0], ids[1], Value::Bool(false), ParamUi::Checkbox));
+        grad.push(p(ids[2], ids[3], Value::Vec2(pt), ParamUi::Point));
+        grad.push(p(ids[4], ids[5], col(c[0], c[1], c[2]), ParamUi::Color));
+    }
     let (v, u) = pct(100.0);
     grad.push(p("opacity", "Opacity", v, u));
     grad.push(p("blendingMode", "Blending Mode", Value::Enum(0), popup(&BLEND_OPTS)));
-    vec![
+    let mut v = vec![
         spec("ec.vr.blur", "VR Blur", vec![layout_param(), p("blurriness", "Blurriness", num(10.0), slider(0.0, 1000.0, 0.0, 100.0, 1))], vr_blur),
         spec(
             "ec.vr.chromaticaberrations",
@@ -1017,9 +1292,11 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("sourceHorizontalFov", "Source Horizontal FOV", num(90.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
                 p("targetProjection", "Target Projection", Value::Enum(2), popup(&PROJECTIONS)),
                 p("targetHorizontalFov", "Target Horizontal FOV", num(90.0), slider(1.0, 360.0, 1.0, 360.0, 1)),
+                p("outputFrameWidth", "Output Frame Width", num(0.0), slider(0.0, 16384.0, 0.0, 8192.0, 0)),
                 ang("tilt", "Tilt (X Axis)"),
                 ang("pan", "Pan (Y Axis)"),
                 ang("roll", "Roll (Z Axis)"),
+                p("invertRotation", "Invert Rotation", Value::Bool(false), ParamUi::Checkbox),
             ],
             vr_converter,
         ),
@@ -1039,6 +1316,8 @@ pub fn specs() -> Vec<EffectSpec> {
             "VR Digital Glitch",
             vec![
                 layout_param(),
+                p("poiScale", "POI Scale", num(100.0), slider(0.0, 1000.0, 0.0, 400.0, 1)),
+                p("poiAspect", "POI Aspect", num(1.0), slider(0.01, 100.0, 0.1, 10.0, 2)),
                 p("masterAmplitude", "Master Amplitude", num(100.0), slider(0.0, 500.0, 0.0, 200.0, 1)),
                 p("distortionRate", "Distortion Rate", num(5.0), slider(0.0, 60.0, 0.0, 30.0, 2)),
                 p("distortionComplexity", "Distortion Complexity", num(16.0), slider(1.0, 100.0, 1.0, 64.0, 0)),
@@ -1046,9 +1325,13 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("evolutionOptions/cycleEvolution", "Cycle Evolution", Value::Bool(false), ParamUi::Checkbox),
                 p("evolutionOptions/cycle", "Cycle (in Revolutions)", num(1.0), slider(1.0, 1000.0, 1.0, 20.0, 0)),
                 p("geometricDistortion", "Geometric Distortion", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("geometryDistortionX", "Geometry Distortion X", num(0.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
+                p("geometryDistortionY", "Geometry Distortion Y", num(0.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
+                p("geometryDistortionZ", "Geometry Distortion Z", num(0.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
                 p("geometric/horizontalDisplacement", "Horizontal Displacement", num(100.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
                 p("geometric/verticalDisplacement", "Vertical Displacement", num(0.0), slider(0.0, 400.0, 0.0, 200.0, 1)),
                 p("colorDistortion", "Color Distortion", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                ang("colorEvolution", "Color Evolution"),
                 p("color/redOffset", "Red Offset", num(-1.0), slider(-10.0, 10.0, -2.0, 2.0, 2)),
                 p("color/greenOffset", "Green Offset", num(0.0), slider(-10.0, 10.0, -2.0, 2.0, 2)),
                 p("color/blueOffset", "Blue Offset", num(1.0), slider(-10.0, 10.0, -2.0, 2.0, 2)),
@@ -1058,6 +1341,19 @@ pub fn specs() -> Vec<EffectSpec> {
                 ang("target/pan", "Target Pan"),
                 p("target/radius", "Target Radius", num(0.0), slider(0.0, 180.0, 0.0, 180.0, 1)),
                 p("target/feather", "Target Feather", num(0.0), slider(0.0, 180.0, 0.0, 90.0, 1)),
+                p("transform/scaleX", "Scale X", num(100.0), slider(1.0, 10000.0, 10.0, 600.0, 1)),
+                p("transform/scaleY", "Scale Y", num(100.0), slider(1.0, 10000.0, 10.0, 600.0, 1)),
+                p("transform/scaleZ", "Scale Z", num(100.0), slider(1.0, 10000.0, 10.0, 600.0, 1)),
+                p("transform/translateX", "Translate X", num(0.0), slider(-10000.0, 10000.0, -1000.0, 1000.0, 1)),
+                p("transform/translateY", "Translate Y", num(0.0), slider(-10000.0, 10000.0, -1000.0, 1000.0, 1)),
+                p("transform/translateZ", "Translate Z", num(0.0), slider(-10000.0, 10000.0, -1000.0, 1000.0, 1)),
+                p("subSettings/subInfluence", "Sub Influence", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("subSettings/subScaling", "Sub Scaling", num(50.0), slider(10.0, 100.0, 10.0, 100.0, 1)),
+                p("noise/strength", "Noise Strength", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("noise/quantity", "Noise Quantity", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("noise/scale", "Noise Scale", num(4.0), slider(1.0, 100.0, 1.0, 50.0, 1)),
+                ang("noise/evolution", "Noise Evolution"),
+                p("noise/colorNoise", "Color Noise", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("randomSeed", "Random Seed", num(0.0), slider(0.0, 10000.0, 0.0, 1000.0, 0)),
             ],
             vr_glitch,
@@ -1079,6 +1375,9 @@ pub fn specs() -> Vec<EffectSpec> {
                 ang("transform/roll", "Roll (Z Axis)"),
                 p("subSettings/subInfluence", "Sub Influence", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("subSettings/subScaling", "Sub Scaling", num(50.0), slider(10.0, 100.0, 10.0, 100.0, 1)),
+                ang("subSettings/subTilt", "Sub Tilt (X Axis)"),
+                ang("subSettings/subPan", "Sub Pan (Y Axis)"),
+                ang("subSettings/subRoll", "Sub Roll (Z Axis)"),
                 p("randomSeed", "Random Seed", num(0.0), slider(0.0, 10000.0, 0.0, 1000.0, 0)),
                 p("opacity", "Opacity", num(100.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("blendingMode", "Blending Mode", Value::Enum(0), popup(&BLEND_OPTS)),
@@ -1105,10 +1404,14 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 layout_param(),
                 p("scale", "Scale (Degrees)", num(90.0), slider(1.0, 179.0, 1.0, 179.0, 1)),
+                p("stereoDisparity", "Stereo Disparity (Degrees)", num(0.0), slider(-90.0, 90.0, -10.0, 10.0, 2)),
                 p("feather", "Feather", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 ang("tilt", "Tilt (X Axis)"),
                 ang("pan", "Pan (Y Axis)"),
                 ang("roll", "Roll (Z Axis)"),
+                ang("rotateProjection/tilt", "Projection Tilt (X Axis)"),
+                ang("rotateProjection/pan", "Projection Pan (Y Axis)"),
+                ang("rotateProjection/roll", "Projection Roll (Z Axis)"),
             ],
             vr_plane_to_sphere,
         ),
@@ -1135,20 +1438,31 @@ pub fn specs() -> Vec<EffectSpec> {
             "VR Sphere to Plane",
             vec![
                 layout_param(),
+                p("inputFormat", "Input Format", Value::Enum(0), popup(&PROJECTIONS)),
+                p("outputFrameWidth", "Output Frame Width", num(0.0), slider(0.0, 16384.0, 0.0, 8192.0, 0)),
+                p("outputFrameRatio", "Output Frame Ratio", num(0.0), slider(0.0, 20.0, 0.0, 4.0, 3)),
                 p("horizontalFov", "Horizontal FOV", num(90.0), slider(1.0, 179.0, 10.0, 170.0, 1)),
                 ang("tilt", "Tilt (X Axis)"),
                 ang("pan", "Pan (Y Axis)"),
                 ang("roll", "Roll (Z Axis)"),
+                p("invertRotation", "Invert Rotation", Value::Bool(false), ParamUi::Checkbox),
             ],
             vr_sphere_to_plane,
         ),
-    ]
+    ];
+    // Every effect that works on a frame covering a sphere (all but the two converters, whose frame is a projection of their own) tells how much
+    // of it the frame covers, right after its Frame Layout.
+    for s in v.iter_mut().filter(|s| !matches!(s.id, "ec.vr.converter" | "ec.vr.spheretoplane")) {
+        let [h, vf] = fov_params();
+        s.params.splice(1..1, [h, vf]);
+    }
+    v
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{EffectEnv, run_fx};
+    use crate::{EffectEnv, Params, run_fx};
 
     /// A smooth function of the view direction rendered as an equirectangular image.
     fn sphere_img(w: u32, h: u32) -> Image {
@@ -1383,5 +1697,313 @@ mod tests {
         let g0 = run_fx("ec.vr.digitalglitch", &[], img.clone(), 0.0, EffectEnv::default());
         let g1 = run_fx("ec.vr.digitalglitch", &[], img.clone(), 3.3, EffectEnv::default());
         assert_ne!(g0.img.data, g1.img.data);
+    }
+
+    // ---------------------------------------------------------------- #4368: AE's missing properties
+
+    /// The properties After Effects has that these effects lacked (#4368), by effect id.
+    const NEW_PROPS: &[(&str, &[&str])] = &[
+        (
+            "ec.vr.digitalglitch",
+            &[
+                "Horizontal Field of View",
+                "Vertical Field of View",
+                "POI Scale",
+                "POI Aspect",
+                "Geometry Distortion X",
+                "Geometry Distortion Y",
+                "Geometry Distortion Z",
+                "Color Evolution",
+                "Scale X",
+                "Scale Y",
+                "Scale Z",
+                "Translate X",
+                "Translate Y",
+                "Translate Z",
+                "Sub Influence",
+                "Sub Scaling",
+                "Noise Strength",
+                "Noise Quantity",
+                "Noise Scale",
+                "Noise Evolution",
+                "Color Noise",
+            ],
+        ),
+        (
+            "ec.vr.colorgradients",
+            &["Horizontal Field of View", "Vertical Field of View", "Gradient Blend", "Point 6", "Color 6", "Point 7", "Color 7", "Point 8", "Color 8"],
+        ),
+        (
+            "ec.vr.planetosphere",
+            &[
+                "Horizontal Field of View",
+                "Vertical Field of View",
+                "Stereo Disparity (Degrees)",
+                "Projection Tilt (X Axis)",
+                "Projection Pan (Y Axis)",
+                "Projection Roll (Z Axis)",
+            ],
+        ),
+        ("ec.vr.fractalnoise", &["Horizontal Field of View", "Vertical Field of View", "Sub Tilt (X Axis)", "Sub Pan (Y Axis)", "Sub Roll (Z Axis)"]),
+        ("ec.vr.spheretoplane", &["Input Format", "Output Frame Width", "Output Frame Ratio", "Invert Rotation"]),
+        ("ec.vr.converter", &["Output Frame Width", "Invert Rotation"]),
+        ("ec.vr.blur", &["Horizontal Field of View", "Vertical Field of View"]),
+        ("ec.vr.chromaticaberrations", &["Horizontal Field of View", "Vertical Field of View"]),
+        ("ec.vr.denoise", &["Horizontal Field of View", "Vertical Field of View"]),
+        ("ec.vr.glow", &["Horizontal Field of View", "Vertical Field of View"]),
+        ("ec.vr.rotatesphere", &["Horizontal Field of View", "Vertical Field of View"]),
+        ("ec.vr.sharpen", &["Horizontal Field of View", "Vertical Field of View"]),
+    ];
+
+    #[test]
+    fn after_effects_properties_are_present_and_fov_follows_the_frame_layout() {
+        let all = specs();
+        for (id, names) in NEW_PROPS {
+            let s = all.iter().find(|s| s.id == *id).unwrap();
+            let have: Vec<&str> = s.params.iter().map(|p| p.name).collect();
+            for n in *names {
+                assert!(have.contains(n), "{id} lacks {n}");
+            }
+            if !matches!(*id, "ec.vr.converter" | "ec.vr.spheretoplane") {
+                assert_eq!(&have[..3], ["Frame Layout", "Horizontal Field of View", "Vertical Field of View"], "{id}");
+            }
+        }
+        let names = |id: &str| all.iter().find(|s| s.id == id).unwrap().params.iter().map(|p| p.name).collect::<Vec<_>>();
+        // After Effects' order within the groups the effects share.
+        let order = |id: &str, seq: &[&str]| {
+            let n = names(id);
+            let at: Vec<usize> = seq.iter().map(|s| n.iter().position(|x| x == s).unwrap_or_else(|| panic!("{id} lacks {s}"))).collect();
+            assert!(at.windows(2).all(|w| w[0] < w[1]), "{id}: {seq:?} out of order {at:?}");
+        };
+        order(
+            "ec.vr.digitalglitch",
+            &[
+                "Horizontal Field of View",
+                "Vertical Field of View",
+                "POI Scale",
+                "POI Aspect",
+                "Master Amplitude",
+                "Color Distortion",
+                "Color Evolution",
+                "Scale X",
+                "Sub Influence",
+                "Noise Strength",
+                "Color Noise",
+                "Random Seed",
+            ],
+        );
+        order("ec.vr.colorgradients", &["Gradient Power", "Gradient Blend", "Point 6", "Color 8", "Opacity", "Blending Mode"]);
+        order(
+            "ec.vr.planetosphere",
+            &["Scale (Degrees)", "Stereo Disparity (Degrees)", "Feather", "Tilt (X Axis)", "Projection Tilt (X Axis)", "Projection Roll (Z Axis)"],
+        );
+        order("ec.vr.fractalnoise", &["Sub Scaling", "Sub Tilt (X Axis)", "Sub Roll (Z Axis)", "Random Seed"]);
+        order("ec.vr.spheretoplane", &["Input Format", "Output Frame Width", "Output Frame Ratio", "Horizontal FOV", "Roll (Z Axis)", "Invert Rotation"]);
+        order("ec.vr.converter", &["Target Horizontal FOV", "Output Frame Width", "Tilt (X Axis)", "Roll (Z Axis)", "Invert Rotation"]);
+        // Parameter ids stay unique within each effect.
+        for s in &all {
+            let mut ids: Vec<&str> = s.params.iter().map(|p| p.id).collect();
+            ids.sort_unstable();
+            ids.dedup();
+            assert_eq!(ids.len(), s.params.len(), "{}", s.id);
+        }
+    }
+
+    /// An instance saved before the new controls existed has none of them.
+    #[test]
+    fn projects_saved_without_the_new_controls_render_unchanged() {
+        let img = sphere_img(96, 48);
+        for (id, names) in NEW_PROPS {
+            let s = crate::find(id).unwrap();
+            let size = [96.0, 48.0];
+            let full = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, size))).collect() };
+            let mut old = full.clone();
+            for p in s.params.iter().filter(|p| names.contains(&p.name)) {
+                old.values.remove(p.id);
+            }
+            assert!(old.values.len() < full.values.len(), "{id}");
+            assert!(!cpu_only(id, &old), "{id}: an old instance stays on the GPU path");
+            assert!(!cpu_only(id, &full), "{id}: the defaults stay on the GPU path");
+            let render = |pr: &Params| {
+                let ctx = EffectCtx { params: pr, time: 0.7, layer_size: size, seed: 1, adjustment: false, env: EffectEnv::default() };
+                crate::apply(s, &ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }).img
+            };
+            assert_eq!(render(&old), render(&full), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_partial_field_of_view_works_on_the_sphere_the_frame_sits_in() {
+        // A 180 x 90 degree frame: its left and right edges are not neighbours on the sphere.
+        let mut img = Image::new(64, 32);
+        for y in 0..32 {
+            for x in 0..64 {
+                let v = if x < 32 { 1.0 } else { 0.0 };
+                img.set(x, y, [v, v, v, 1.0]);
+            }
+        }
+        let blur = |vals: &[(&str, Value)]| run_fx("ec.vr.blur", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let whole = blur(&[("blurriness", num(12.0))]);
+        let part = blur(&[("blurriness", num(12.0)), ("horizontalFieldOfView", num(180.0)), ("verticalFieldOfView", num(90.0))]);
+        assert_eq!((part.width, part.height), (64, 32));
+        // Whole sphere: the seam mixes the white left edge with the black right edge.
+        assert!(whole.get(0, 16)[0] < 0.9, "{:?}", whole.get(0, 16));
+        // Partial frame: nothing continues past the edge, the white stays white.
+        // (colour over coverage: the frame's own edge fades into the transparent surroundings.)
+        let white = |i: &Image| i.get(0, 16)[0] / i.get(0, 16)[3].max(1e-6);
+        assert!(white(&part) > white(&whole) + 0.05, "{:?} vs {:?}", part.get(0, 16), whole.get(0, 16));
+        // A frame with the full field is the frame itself.
+        let same = blur(&[("blurriness", num(12.0)), ("horizontalFieldOfView", num(360.0)), ("verticalFieldOfView", num(180.0))]);
+        assert_eq!(same, whole);
+        // Every field-aware effect accepts a narrow field without growing or failing.
+        for s in specs().iter().filter(|s| s.params.iter().any(|p| p.id == "horizontalFieldOfView")) {
+            let o = run_fx(s.id, &[("horizontalFieldOfView", num(20.0)), ("verticalFieldOfView", num(10.0))], img.clone(), 0.0, EffectEnv::default()).img;
+            assert_eq!((o.width, o.height), (64, 32), "{}", s.id);
+        }
+    }
+
+    #[test]
+    fn digital_glitch_new_controls_each_change_the_picture() {
+        let img = sphere_img(128, 64);
+        let run = |vals: &[(&str, Value)]| run_fx("ec.vr.digitalglitch", vals, img.clone(), 0.5, EffectEnv::default()).img;
+        let still = [("geometric/verticalDisplacement", num(100.0)), ("distortionRate", num(0.0))];
+        let base = run(&still);
+        let with = |extra: &[(&str, Value)]| {
+            let mut v = still.to_vec();
+            v.extend_from_slice(extra);
+            run(&v)
+        };
+        for (id, v) in [
+            ("geometryDistortionX", num(100.0)),
+            ("geometryDistortionY", num(100.0)),
+            ("geometryDistortionZ", num(200.0)),
+            ("transform/scaleX", num(25.0)),
+            ("transform/scaleY", num(300.0)),
+            ("transform/translateX", num(50.0)),
+            ("transform/translateY", num(50.0)),
+            ("subSettings/subInfluence", num(100.0)),
+            ("noise/strength", num(50.0)),
+            ("target/radius", num(40.0)),
+        ] {
+            assert_ne!(with(&[(id, v.clone())]), base, "{id}");
+        }
+        // Scale Z / Translate Z / Color Evolution move the pattern in time.
+        let moving = |extra: &[(&str, Value)]| {
+            let mut v = vec![("distortionRate", num(8.0))];
+            v.extend_from_slice(extra);
+            run(&v)
+        };
+        let m = moving(&[]);
+        assert_ne!(moving(&[("transform/scaleZ", num(400.0))]), m, "scaleZ");
+        assert_ne!(moving(&[("transform/translateZ", num(250.0))]), m, "translateZ");
+        assert_ne!(moving(&[("colorEvolution", num(135.0))]), m, "colorEvolution");
+        // Color Evolution only moves the colour split: with no colour split nothing changes.
+        assert_eq!(moving(&[("colorDistortion", num(0.0)), ("colorEvolution", num(135.0))]), moving(&[("colorDistortion", num(0.0))]));
+        // Noise: Quantity, Scale, Evolution and Color Noise shape it.
+        let noisy = |extra: &[(&str, Value)]| {
+            let mut v = vec![("noise/strength", num(60.0))];
+            v.extend_from_slice(extra);
+            run(&v)
+        };
+        let n = noisy(&[]);
+        for (id, v) in [("noise/quantity", num(100.0)), ("noise/scale", num(9.0)), ("noise/evolution", num(200.0)), ("noise/colorNoise", num(100.0))] {
+            assert_ne!(noisy(&[(id, v.clone())]), n, "{id}");
+        }
+        // Mono noise moves the three channels together.
+        let px = noisy(&[("noise/quantity", num(100.0)), ("noise/strength", num(10.0))]);
+        let src = run(&[("noise/strength", num(0.0))]);
+        let diff = |i: usize| px.get(40, 20)[i] - src.get(40, 20)[i];
+        assert!((diff(0) - diff(1)).abs() < 1e-5 && (diff(1) - diff(2)).abs() < 1e-5);
+        // POI Scale grows the target region; POI Aspect reshapes it.
+        let region = |extra: &[(&str, Value)]| {
+            let mut v = vec![("target/radius", num(30.0)), ("geometric/verticalDisplacement", num(100.0)), ("distortionRate", num(0.0))];
+            v.extend_from_slice(extra);
+            run(&v)
+        };
+        let r = region(&[]);
+        assert_ne!(region(&[("poiScale", num(300.0))]), r, "poiScale");
+        assert_ne!(region(&[("poiAspect", num(3.0))]), r, "poiAspect");
+        let touched = |i: &Image| i.data.iter().zip(&img.data).filter(|(a, b)| a != b).count();
+        assert!(touched(&region(&[("poiScale", num(300.0))])) > touched(&r), "a bigger region touches more");
+        assert!(touched(&region(&[("poiScale", num(30.0))])) < touched(&r), "a smaller region touches less");
+    }
+
+    #[test]
+    fn color_gradients_new_points_and_blend() {
+        let img = sphere_img(64, 32);
+        let run = |vals: &[(&str, Value)]| run_fx("ec.vr.colorgradients", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let base = run(&[]);
+        let six = run(&[("enablePoint6", Value::Bool(true))]);
+        assert_ne!(six, base, "point 6");
+        let eight = run(&[("enablePoint6", Value::Bool(true)), ("enablePoint7", Value::Bool(true)), ("enablePoint8", Value::Bool(true))]);
+        assert_ne!(eight, six, "points 7 and 8");
+        assert_ne!(run(&[("enablePoint8", Value::Bool(true))]), base, "point 8");
+        // Gradient Blend 0: every place takes its nearest point's colour (few distinct colours).
+        let hard = run(&[("gradientBlend", num(0.0))]);
+        let distinct = |i: &Image| {
+            let mut v: Vec<[u32; 3]> = i.data.iter().map(|p| [p[0].to_bits(), p[1].to_bits(), p[2].to_bits()]).collect();
+            v.sort_unstable();
+            v.dedup();
+            v.len()
+        };
+        assert!(distinct(&hard) <= 4, "{}", distinct(&hard));
+        assert!(distinct(&base) > 8);
+        let half = run(&[("gradientBlend", num(50.0))]);
+        assert!(half != hard && half != base);
+    }
+
+    #[test]
+    fn fractal_sub_rotation_and_plane_to_sphere_projection_rotation() {
+        let img = sphere_img(64, 32);
+        let fr = |vals: &[(&str, Value)]| run_fx("ec.vr.fractalnoise", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let base = fr(&[]);
+        for id in ["subSettings/subTilt", "subSettings/subPan", "subSettings/subRoll"] {
+            assert_ne!(fr(&[(id, num(40.0))]), base, "{id}");
+        }
+        // One octave has no finer octave to turn.
+        assert_eq!(fr(&[("complexity", num(1.0)), ("subSettings/subPan", num(40.0))]), fr(&[("complexity", num(1.0))]));
+
+        let pts = |vals: &[(&str, Value)]| run_fx("ec.vr.planetosphere", vals, img.clone(), 0.0, EffectEnv::default()).img;
+        let p0 = pts(&[]);
+        for id in ["rotateProjection/tilt", "rotateProjection/pan", "rotateProjection/roll"] {
+            assert_ne!(pts(&[(id, num(30.0))]), p0, "{id}");
+        }
+        // Stereo Disparity separates the eyes, and means nothing for a mono frame.
+        let stereo = |d: f64| pts(&[("frameLayout", Value::Enum(1)), ("stereoDisparity", num(d))]);
+        assert_ne!(stereo(10.0), stereo(0.0));
+        assert_eq!(pts(&[("stereoDisparity", num(10.0))]), p0);
+    }
+
+    #[test]
+    fn converters_size_and_invert_their_output() {
+        let img = sphere_img(64, 32);
+        // Output Frame Width: the layer keeps its size, the conversion gets more pixels.
+        let wide = run_fx("ec.vr.converter", &[("outputFrameWidth", num(128.0)), ("targetProjection", Value::Enum(0))], img.clone(), 0.0, EffectEnv::default());
+        assert_eq!((wide.img.width, wide.img.height), (128, 64));
+        assert!((wide.scale - 2.0).abs() < 1e-9);
+        let unchanged = run_fx("ec.vr.converter", &[("targetProjection", Value::Enum(0))], img.clone(), 0.0, EffectEnv::default());
+        assert_eq!(unchanged.img, img);
+        // Invert Rotation undoes the rotation.
+        let turn = [("targetProjection", Value::Enum(0)), ("pan", num(50.0)), ("tilt", num(20.0))];
+        let fwd = run_fx("ec.vr.converter", &turn, img.clone(), 0.0, EffectEnv::default()).img;
+        let mut inverted = turn.to_vec();
+        inverted.push(("invertRotation", Value::Bool(true)));
+        assert_ne!(run_fx("ec.vr.converter", &inverted, img.clone(), 0.0, EffectEnv::default()).img, fwd);
+        let back = run_fx("ec.vr.converter", &inverted, fwd, 0.0, EffectEnv::default()).img;
+        let err: f32 = back.data.iter().zip(&img.data).map(|(a, b)| (a[0] - b[0]).abs()).sum::<f32>() / img.data.len() as f32;
+        assert!(err < 0.02, "{err}");
+
+        // Sphere to Plane: width, ratio, input format and inverted rotation.
+        let sp = |vals: &[(&str, Value)]| run_fx("ec.vr.spheretoplane", vals, img.clone(), 0.0, EffectEnv::default());
+        let base = sp(&[]);
+        let w = sp(&[("outputFrameWidth", num(96.0))]);
+        assert_eq!((w.img.width, w.img.height), (96, 48));
+        let tall = sp(&[("outputFrameRatio", num(4.0))]).img;
+        assert_eq!((tall.width, tall.height), (64, 32));
+        assert_eq!(tall.get(32, 0)[3], 0.0, "letterbox");
+        assert!(tall.get(32, 16)[3] > 0.99);
+        assert_ne!(tall, base.img);
+        assert_ne!(sp(&[("inputFormat", Value::Enum(1))]).img, base.img, "input format");
+        assert_ne!(sp(&[("tilt", num(30.0)), ("invertRotation", Value::Bool(true))]).img, sp(&[("tilt", num(30.0))]).img, "invert");
     }
 }
