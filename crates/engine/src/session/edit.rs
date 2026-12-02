@@ -253,6 +253,10 @@ impl Session {
         self.history = History::default();
         self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
         self.path = path;
+        // The stamp is installed by the caller that actually read the file (file.open), from
+        // the stamp observed with those bytes. New/demo projects have no file stamp.
+        self.project_stamp = None;
+        self.project_stamp_unverified = false;
         let hooks = self.hooks.clone();
         hooks.with_cause(craft_command::Cause::Load, || self.bump());
         self.mark_saved();
