@@ -774,6 +774,9 @@ fn a_path_accepts_a_plain_shape_or_a_tagged_path_and_rejects_other_kinds() {
     for other in [Value::Scalar(3.0), Value::Vec2([1.0, 2.0]), Value::Bool(true), Value::Layer(Some(4))] {
         assert_eq!(current.coerce_json(&serde_json::to_value(&other).unwrap()), None, "{other:?}");
     }
+    // An explicit tag of another kind wins over plain path fields in the same object.
+    let mixed = serde_json::json!({"t": "Scalar", "v": 3, "vertices": [], "in_tangents": [], "out_tangents": [], "closed": false});
+    assert_eq!(current.coerce_json(&mixed), None);
 }
 
 #[test]

@@ -498,10 +498,15 @@ impl Value {
                 J::Number(_) => Some(Value::Layer(j.as_u64())),
                 _ => serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Layer(_))),
             },
-            Value::Path(_) => serde_json::from_value::<ShapePath>(j.clone())
-                .ok()
-                .map(Value::Path)
-                .or_else(|| serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Path(_)))),
+            // An explicit type tag decides first: a plain path object has no `t`, and every `ShapePath` field has a default,
+            // so a tagged value of another kind would otherwise read as a plain path.
+            Value::Path(_) => {
+                if j.get("t").is_some() {
+                    serde_json::from_value::<Value>(j.clone()).ok().filter(|v| matches!(v, Value::Path(_)))
+                } else {
+                    serde_json::from_value::<ShapePath>(j.clone()).ok().map(Value::Path)
+                }
+            }
             Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
                 .ok()
                 .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))

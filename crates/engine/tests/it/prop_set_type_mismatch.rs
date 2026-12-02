@@ -20,10 +20,13 @@ fn a_path_property_keeps_its_path_when_set_to_another_kind_of_value() {
     assert!(matches!(original, Value::Path(_)));
     let history = s.history.undo.len();
 
-    let err = s.execute("prop.set", json!({"layer": layer, "path": PATH, "value": {"t": "Scalar", "v": 3}})).unwrap_err().to_string();
-    assert!(err.contains("path"), "{err}");
-    assert_eq!(mask_path(&s, layer), original);
-    assert_eq!(s.history.undo.len(), history, "a rejected set leaves no undo step");
+    // The second value is a tagged Scalar that also carries plain path fields: the tag decides.
+    for value in [json!({"t": "Scalar", "v": 3}), json!({"t": "Scalar", "v": 3, "vertices": [], "in_tangents": [], "out_tangents": [], "closed": false})] {
+        let err = s.execute("prop.set", json!({"layer": layer, "path": PATH, "value": value})).unwrap_err().to_string();
+        assert!(err.contains("path"), "{err}");
+        assert_eq!(mask_path(&s, layer), original);
+        assert_eq!(s.history.undo.len(), history, "a rejected set leaves no undo step");
+    }
 
     let plain = ShapePath::rect([10.0, 10.0], 30.0, 12.0);
     s.execute("prop.set", json!({"layer": layer, "path": PATH, "value": plain})).unwrap();
