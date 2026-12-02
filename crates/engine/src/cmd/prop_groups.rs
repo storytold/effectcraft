@@ -317,19 +317,48 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
+/// Only the root Contents and Contents owned by shape groups accept reparented items.
+/// Walking shape groups explicitly keeps effect and fixed-property trees out of this path.
+fn shape_contents(root: &PropGroup, uid: Uid, depth: usize) -> Option<&PropGroup> {
+    if depth > super::shape_stroke::MAX_DEPTH {
+        return None;
+    }
+    if root.uid == uid {
+        return Some(root);
+    }
+    root.groups().filter(|g| g.match_id == "group").find_map(|g| shape_contents(g.sub("contents")?, uid, depth + 1))
+}
+
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "prop.moveGroup";
     let (cid, lid, uid) = group_ref(s, p, c, true)?;
     let to = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad(c, "missing `index` (1-based)"))? as usize;
+    let destination = p.get("parent").map(|v| v.as_u64().ok_or_else(|| bad(c, "`parent` must be a Contents group uid"))).transpose()?;
     s.edit("Reorder", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
+        let source_parent = l.props.parent_of(uid).ok_or_else(|| bad(c, "group vanished"))?.uid;
+        let target = destination.unwrap_or(source_parent);
+        if destination.is_some() {
+            let root = matches!(l.source, LayerSource::Shape)
+                .then(|| l.props.sub("contents"))
+                .flatten()
+                .ok_or_else(|| bad(c, "only shape items can move between Contents groups"))?;
+            if l.switches.locked || shape_contents(root, source_parent, 0).is_none() || shape_contents(root, target, 0).is_none() {
+                return Err(bad(c, "move requires an unlocked shape layer and shape Contents groups"));
+            }
+            if l.props.find_group(uid).is_some_and(|g| g.find_group(target).is_some()) {
+                return Err(bad(c, "a shape group cannot move into itself or its descendants"));
+            }
+        }
+        let length = l.props.find_group(target).ok_or_else(|| bad(c, "destination vanished"))?.children.len();
+        let last = length + usize::from(target != source_parent);
+        if to < 1 || to > last {
+            return Err(bad(c, format!("index {to} is out of range 1..{last}")));
+        }
         let parent = l.props.parent_of_mut(uid).ok_or_else(|| bad(c, "group vanished"))?;
         let i = parent.children.iter().position(|n| n.uid() == uid).ok_or_else(|| bad(c, "group vanished"))?;
-        if to < 1 || to > parent.children.len() {
-            return Err(bad(c, format!("index {to} is out of range 1..{}", parent.children.len())));
-        }
         let n = parent.children.remove(i);
-        parent.children.insert(to - 1, n);
+        l.props.find_group_mut(target).ok_or_else(|| bad(c, "destination vanished"))?.children.insert(to - 1, n);
         Ok(json!(to))
     })
 }
@@ -340,6 +369,14 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("prop.setGroupEnabled", "Enable Property Group", [], None, "{layer?, prop: uid, value?}", has_layers, set_enabled),
         cmd!("prop.removeGroup", "Delete Property Group", [], None, "{layer?, prop: uid}", has_layers, remove),
         cmd!("prop.duplicateGroup", "Duplicate Property Group", [], None, "{layer?, prop: uid} → {prop: new uid}", has_layers, duplicate),
-        cmd!("prop.moveGroup", "Reorder Property Group", [], None, "{layer?, prop: uid, index (1-based among its siblings)}", has_layers, move_to),
+        cmd!(
+            "prop.moveGroup",
+            "Reorder Property Group",
+            [],
+            None,
+            "{layer?, prop: uid, parent?: destination shape Contents uid, index (1-based in destination; siblings when parent omitted)}",
+            has_layers,
+            move_to
+        ),
     ]
 }
