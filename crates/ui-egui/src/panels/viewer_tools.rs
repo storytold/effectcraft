@@ -995,6 +995,8 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
         }
         x = r.max.x + 4.0;
+        let locked = cid.and_then(|c| app.session.state.views3d.get(&c)).is_some_and(|v| v.is_locked(cur));
+        x = view_lock_button(app, ui, x, cy, cur, locked, &t);
         x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.
         let on = app.session.prefs.three_d.extended_viewer;
@@ -1033,6 +1035,37 @@ fn go_to_time_on_click(app: &mut EffectcraftApp, resp: &egui::Response) {
     if resp.clicked() && !resp.ctx.input(|i| i.modifiers.command) {
         crate::panels::forms::open_form(app, "time.set", &json!({}));
     }
+}
+
+/// Lock 3D View, beside the 3D View menu: a padlock button, pressed while the current view `cur`
+/// is `locked`; a click runs `view.lock`. While on, the camera tools leave that view (and the
+/// camera layer on the Active Camera view) where it is. It is not the panel tab's lock, which
+/// keeps this viewer on its comp, so its name says which view it locks. Returns the x after it.
+fn view_lock_button(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    x: f32,
+    cy: f32,
+    cur: effectcraft_engine::render::three_d::View3D,
+    locked: bool,
+    t: &Tokens,
+) -> f32 {
+    let name = crate::i18n::tr_args("Lock 3D View: {}", &[&crate::panels::viewer::view3d_label(cur)]);
+    let r = Rect::from_min_size(pos2(x, cy - 11.0), vec2(22.0, 22.0));
+    let icon = if locked { Icon::Lock } else { Icon::LockOpen };
+    let response = widgets::icon_button(ui, r, icon, locked, t, egui::Id::unique("vw-view3d-lock"));
+    // A toggle button named after the view it locks, pressed while that view is locked; the
+    // tooltip says the same. The automation label is the English source, as the other viewer
+    // buttons' are.
+    crate::a11y::toggle_button(&response, &name, locked);
+    let response = response.on_hover_text(&name);
+    app.auto.add_response("viewer.view3dLock", &response, &format!("Lock 3D View: {}", cur.label()));
+    if response.clicked()
+        && let Err(e) = app.session.execute("view.lock", json!({}))
+    {
+        app.ui.status = e.to_string();
+    }
+    r.max.x + 4.0
 }
 
 /// The "Views: 1 | 2 | 4" switch (#3391): a label and three text buttons, the current layout

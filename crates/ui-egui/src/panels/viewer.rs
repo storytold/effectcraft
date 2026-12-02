@@ -1329,6 +1329,13 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 }
                 Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv })
             }),
+            // A locked 3D view (`view.lock`) keeps still under the camera tools, and so does the
+            // camera layer on the Active Camera view: the drag starts nothing and the status line
+            // says why, once.
+            t if t.is_camera() && app.session.state.views3d.get(&v.cid).is_some_and(|vs| vs.is_locked(vs.current)) => {
+                app.ui.status = crate::i18n::tr("This 3D view is locked").to_string();
+                None
+            }
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
             t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),

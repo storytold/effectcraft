@@ -560,6 +560,10 @@ pub struct Views3D {
     /// panes not present show their default ([`Views3D::DEFAULT_PANES`]).
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// Views locked against the viewer's camera tools (`view.lock`); a view not listed, or
+    /// listed as false, is unlocked.
+    #[serde(default)]
+    pub locks: BTreeMap<View3D, bool>,
 }
 
 impl Views3D {
@@ -578,6 +582,20 @@ impl Views3D {
             self.panes.push(Self::DEFAULT_PANES[self.panes.len()]);
         }
         self.panes[i] = v;
+    }
+    /// View `v` is locked: the viewer's camera tools leave it (and, for the Active Camera view,
+    /// the camera layer) where it is.
+    pub fn is_locked(&self, v: View3D) -> bool {
+        self.locks.get(&v).copied().unwrap_or(false)
+    }
+    /// Lock or unlock view `v`. Unlocking removes it from [`Views3D::locks`], so a view that was
+    /// locked and unlocked again leaves the state as it was.
+    pub fn set_locked(&mut self, v: View3D, on: bool) {
+        if on {
+            self.locks.insert(v, true);
+        } else {
+            self.locks.remove(&v);
+        }
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
         self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
