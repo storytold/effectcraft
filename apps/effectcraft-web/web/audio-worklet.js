@@ -22,8 +22,13 @@ class EffectcraftOutput extends AudioWorkletProcessor {
       const b = this.queue[0];
       const n = Math.min(l.length - i, (b.length - this.offset) >> 1);
       for (let k = 0; k < n; k++) {
-        l[i + k] = b[this.offset + 2 * k];
-        r[i + k] = b[this.offset + 2 * k + 1];
+        const left = b[this.offset + 2 * k];
+        const right = b[this.offset + 2 * k + 1];
+        if (r === l) l[i + k] = (left + right) * 0.5;
+        else {
+          l[i + k] = left;
+          r[i + k] = right;
+        }
       }
       i += n;
       this.offset += 2 * n;

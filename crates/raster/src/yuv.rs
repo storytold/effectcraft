@@ -28,6 +28,9 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
     y.resize(w * h, 0);
     u.resize(cw * ch, 0);
     v.resize(cw * ch, 0);
+    if w == 0 || h == 0 {
+        return;
+    }
     y.par_chunks_mut(w * 2).zip(u.par_chunks_mut(cw).zip(v.par_chunks_mut(cw))).enumerate().for_each(|(cy, (yr, (ur, vr)))| {
         let mut acc = vec![(0f32, 0f32, 0f32); cw];
         for (dy, yrow) in yr.chunks_exact_mut(w).enumerate() {
@@ -47,6 +50,20 @@ pub fn rgba_to_yuv420(rgba: &[u8], w: usize, h: usize, y: &mut Vec<u8>, u: &mut 
             vr[cx] = round_pos(128.0 + 224.0 * a.1 / a.2).clamp(1.0, 254.0) as u8;
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::rgba_to_yuv420;
+
+    #[test]
+    fn zero_width_resizes_prefilled_planes_without_chunking_zero() {
+        let (mut y, mut u, mut v) = (vec![1, 2], vec![3], vec![4, 5]);
+        rgba_to_yuv420(&[], 0, 3, &mut y, &mut u, &mut v);
+        assert!(y.is_empty());
+        assert!(u.is_empty());
+        assert!(v.is_empty());
+    }
 }
 
 /// The H.264 export's planes of `img` over `bg` (opaque): Y, then U and V, as
