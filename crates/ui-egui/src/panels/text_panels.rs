@@ -433,8 +433,12 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 .enumerate()
         {
             let cr = Rect::from_min_size(pos2(x0 + i as f32 * 120.0, y), vec2(14.0, 14.0));
-            let text = p.text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, label, Tokens::ui(11.0), t.text_dim);
-            if ui.add_enabled_ui(enabled, |ui| widgets::checkbox_labelled(ui, cr, text, on, &t, egui::Id::unique(("char-vert", key)))).inner.changed()
+            let right = widgets::column_right(i, cr.min.x, 116.0);
+            let text = widgets::label_painter(&p, right).text(pos2(cr.max.x + 6.0, y + 7.0), Align2::LEFT_CENTER, label, Tokens::ui(11.0), t.text_dim);
+            if ui
+                .add_enabled_ui(enabled, |ui| widgets::checkbox_labelled_within(ui, cr, text, right, on, &t, egui::Id::unique(("char-vert", key))))
+                .inner
+                .changed()
                 && enabled
             {
                 actions.push(json!({key: !on}));

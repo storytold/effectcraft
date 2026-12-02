@@ -157,3 +157,69 @@ fn effect_controls_checkbox_toggles_from_its_label() {
     pointer(&mut h, pos2(second.max.x + 10.0, second.center().y), Some(false));
     assert!(value(&h, uids[0]) && value(&h, uids[1]), "the drag took in both labels");
 }
+
+/// A translated label wider than the English one never reaches over the next widget in its row:
+/// in the Paint panel's Clone Source Overlay row the opacity field starts 150 points in, and the
+/// French label ("Superposition de la source de clonage :") is wider than that. Clicking the
+/// number edits it and leaves Show Overlay as it was, in every language; the label still toggles
+/// it where it is visible.
+#[test]
+fn clone_overlay_opacity_is_not_covered_by_a_long_translated_label() {
+    for language in ["en", "fr", "es", "cs", "pt-br", "ka", "uk"] {
+        let mut s = Session::default();
+        s.prefs.disk.disk_cache_enabled = false;
+        s.prefs.general.language = language.into();
+        s.execute("comp.new", json!({"name": "Labels", "width": 32, "height": 18, "duration": 1})).unwrap();
+        let mut app = EffectcraftApp::new(s);
+        app.ui.tool = effectcraft_ui_egui::state::Tool::Clone;
+        app.show_panel(PanelKind::Paint);
+        app.toggle_maximize(PanelKind::Paint);
+        let mut h = Harness::builder()
+            .with_size(vec2(1400.0, 900.0))
+            .allow_missing_glyphs()
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| app);
+        h.run_steps(4);
+        let shown = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.paint.show_overlay;
+        let before = shown(&h);
+        let (check, number) = (rect_of(&h, "paint.showOverlay"), rect_of(&h, "paint.overlayOpacity"));
+        let on_number = pos2(number.min.x + 4.0, number.center().y);
+        assert!(on_number.x > check.max.x, "{language}: the field is right of the box");
+        click(&mut h, on_number);
+        assert_eq!(shown(&h), before, "{language}: clicking the opacity value must not toggle Show Overlay");
+        click(&mut h, pos2(check.max.x + 12.0, check.center().y));
+        assert_eq!(shown(&h), !before, "{language}: the label toggles Show Overlay");
+    }
+}
+
+/// `checkbox_labelled_within` stops the hit area at the next widget, however long the label.
+#[test]
+fn a_long_label_is_clipped_to_its_cell() {
+    let rect = Rect::from_min_size(pos2(20.0, 20.0), vec2(14.0, 14.0));
+    let label = Rect::from_min_max(pos2(40.0, 21.0), pos2(400.0, 33.0));
+    let mut h = Harness::builder().with_size(vec2(500.0, 80.0)).build_ui_state(
+        move |ui, on: &mut bool| {
+            let t = Tokens::for_kind(effectcraft_ui_egui::theme::ThemeKind::Dark);
+            if widgets::checkbox_labelled_within(ui, rect, label, 150.0, *on, &t, egui::Id::unique("cell-checkbox")).changed() {
+                *on = !*on;
+            }
+        },
+        false,
+    );
+    h.run_steps(2);
+    let tap = |h: &mut Harness<'_, bool>, at: Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    tap(&mut h, pos2(200.0, 27.0));
+    assert!(!*h.state(), "a click past the cell does not toggle");
+    tap(&mut h, pos2(300.0, 27.0));
+    assert!(!*h.state(), "nor does one further along the label");
+    tap(&mut h, pos2(100.0, 27.0));
+    assert!(*h.state(), "the label inside the cell does");
+}

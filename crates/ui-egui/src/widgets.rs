@@ -647,8 +647,30 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// highlighted on hover. A drag across several checkboxes also takes in the ones whose label
 /// it crosses. The response's rectangle is that hit area.
 pub fn checkbox_labelled(ui: &mut Ui, rect: Rect, label: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
-    let hit = if label.is_positive() { rect.union(label) } else { rect };
+    checkbox_labelled_within(ui, rect, label, f32::INFINITY, on, t, id)
+}
+
+/// A [`checkbox_labelled`] whose hit area stops at `right`, the x where the next widget in the
+/// row begins. A translation wider than the English label then cannot reach over that widget and
+/// take its clicks; paint the label with [`label_painter`] so it does not draw over it either.
+pub fn checkbox_labelled_within(ui: &mut Ui, rect: Rect, label: Rect, right: f32, on: bool, t: &Tokens, id: egui::Id) -> Response {
+    let mut hit = if label.is_positive() { rect.union(label) } else { rect };
+    hit.max.x = hit.max.x.min(right).max(rect.max.x);
     checkbox_hit(ui, rect, hit, on, t, id)
+}
+
+/// Where the label of the `index`th checkbox in a row of columns ends, so that it stays out of
+/// the next column: `width` past `left` for the first, and unbounded for the last.
+pub fn column_right(index: usize, left: f32, width: f32) -> f32 {
+    if index == 0 { left + width } else { f32::INFINITY }
+}
+
+/// `p` clipped at `right`: the painter for a checkbox label that must stay out of the next
+/// widget's cell (see [`checkbox_labelled_within`]).
+pub fn label_painter(p: &egui::Painter, right: f32) -> egui::Painter {
+    let mut clip = p.clip_rect();
+    clip.max.x = clip.max.x.min(right);
+    p.with_clip_rect(clip)
 }
 
 /// The box drawn in `rect`, sensing clicks and drags in `hit`.

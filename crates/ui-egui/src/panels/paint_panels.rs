@@ -239,8 +239,10 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             .enumerate()
     {
         let r = Rect::from_min_size(pos2(x0 + i as f32 * (w / 2.0), y), vec2(18.0, 20.0));
-        let text = p.text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
-        if widgets::checkbox_labelled(ui, r, text, on, &t, egui::Id::unique(key)).changed() {
+        // The label stays in its own half of the row, whatever the language.
+        let right = if i == 0 { x0 + w / 2.0 - 4.0 } else { f32::INFINITY };
+        let text = widgets::label_painter(&p, right).text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(11.5), t.text_dim);
+        if widgets::checkbox_labelled_within(ui, r, text, right, on, &t, egui::Id::unique(key)).changed() {
             set(app, json!({k: !on}));
         }
         app.auto.add(key, r, label);
@@ -273,8 +275,16 @@ pub fn paint(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     y += 26.0;
     let r = Rect::from_min_size(pos2(x0, y), vec2(18.0, 20.0));
-    let label = p.text(pos2(r.max.x + 4.0, r.center().y), Align2::LEFT_CENTER, tr("Clone Source Overlay:"), Tokens::ui(11.5), t.text_dim);
-    if widgets::checkbox_labelled(ui, r, label, o.show_overlay, &t, egui::Id::unique("paint.showOverlay")).changed() {
+    // The opacity field starts 150 points in; the label and its click area end before it.
+    let right = x0 + 146.0;
+    let label = widgets::label_painter(&p, right).text(
+        pos2(r.max.x + 4.0, r.center().y),
+        Align2::LEFT_CENTER,
+        tr("Clone Source Overlay:"),
+        Tokens::ui(11.5),
+        t.text_dim,
+    );
+    if widgets::checkbox_labelled_within(ui, r, label, right, o.show_overlay, &t, egui::Id::unique("paint.showOverlay")).changed() {
         set(app, json!({"showOverlay": !o.show_overlay}));
     }
     app.auto.add("paint.showOverlay", r, "Clone Source Overlay");
