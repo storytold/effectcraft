@@ -10662,7 +10662,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Log:", "Zapisnik:"),
     ("Loop (Trace Path)", "Petlja (prati putanju)"),
     ("MIT OR Apache-2.0 • Fonts: Inter, JetBrains Mono (OFL)", "MIT OR Apache-2.0 • Fontovi: Inter, JetBrains Mono (OFL)"),
-    ("Magnification ratio popup", "Meni stupnja vergrößeravanja"),
+    ("Magnification ratio popup", "Meni omjera uvećanja"),
     ("Make Comp Size", "Postavi veličinu kompozicije"),
     ("Markers", "Markeri"),
     ("Masks", "Maski"),
