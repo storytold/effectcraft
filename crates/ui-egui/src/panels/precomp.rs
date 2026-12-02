@@ -577,11 +577,11 @@ pub fn mini_expand_ring(state: &mut MiniFlowState, project: &Project, cid: ItemI
     }
 }
 
-/// Whether a modal dialog has the keyboard: an app dialog, or a modal ScriptUI window (which lives
-/// in `session.script_ui.windows`, not `app.dialog`). The Mini-Flowchart then takes no keys and
-/// requests no focus.
+/// Whether a modal dialog has the keyboard: an app dialog, a modal framework dialog (on
+/// `app.framework_dialogs`), or a modal ScriptUI window (which lives in `session.script_ui.windows`,
+/// not `app.dialog`). The Mini-Flowchart then takes no keys and requests no focus.
 pub fn modal_open(app: &EffectcraftApp) -> bool {
-    app.dialog.is_some() || app.session.script_ui.windows.iter().any(|w| w.modal)
+    app.dialog.is_some() || app.framework_dialogs.shows_modal() || app.session.script_ui.windows.iter().any(|w| w.modal)
 }
 
 /// The open Mini-Flowchart's keys, before the panels and the shortcuts see them: the arrows move

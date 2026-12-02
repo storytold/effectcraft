@@ -544,6 +544,23 @@ fn a_modal_scriptui_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
     assert_eq!(h.state().session.active_comp_id(), Some(c.mid));
 }
 
+/// A modal framework dialog (on `app.framework_dialogs`, not `app.dialog`) over the open
+/// Mini-Flowchart keeps the keyboard: the arrows and Enter are the dialog's, not the flowchart's.
+#[test]
+fn a_modal_framework_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
+    let (s, _) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    let before = h.state().ui.mini_flow.focus;
+    h.state_mut().framework_dialogs.open(craft_ui::dialog::StandardPrompt::new(craft_ui::dialog::PromptKind::TrashMask));
+    h.run_steps(3);
+    assert!(h.state().framework_dialogs.shows_modal(), "the framework dialog is modal");
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    assert_eq!(h.state().ui.mini_flow.focus, before, "the arrow did not move the flowchart's focus");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert!(open(&h), "Enter was the dialog's, it did not close or open from the flowchart");
+}
+
 /// A dialog opened while the Mini-Flowchart is open keeps the keyboard: the focused pill does not
 /// take it back (typed text would go to the pill instead of the dialog's field).
 #[test]
