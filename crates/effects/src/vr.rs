@@ -106,19 +106,35 @@ fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
 
 /// Run `f` on every eye of `img` and reassemble.
 fn per_eye(img: &Image, layout: u32, f: impl Fn(&Image, usize) -> Image + Sync) -> Image {
-    let rects = eyes(img.width, img.height, layout);
-    if rects.len() == 1 {
-        return f(img, 0);
+    per_eye_to(img, layout, (img.width, img.height), |e, i, _| f(e, i))
+}
+
+/// [`per_eye`] where the result frame is `out` pixels instead of the source's size: `f` gets each
+/// source eye and the size of its eye in the result, and projects straight from the source eye.
+fn per_eye_to(img: &Image, layout: u32, out: (u32, u32), f: impl Fn(&Image, usize, (u32, u32)) -> Image + Sync) -> Image {
+    let (src, dst) = (eyes(img.width, img.height, layout), eyes(out.0, out.1, layout));
+    // A frame too small to split in the result keeps one eye on both sides.
+    let (src, dst) = if src.len() == dst.len() { (src, dst) } else { (vec![(0, 0, img.width, img.height)], vec![(0, 0, out.0, out.1)]) };
+    if src.len() == 1 {
+        return f(img, 0, out);
     }
-    let outs: Vec<Image> = rects.par_iter().enumerate().map(|(i, &(x, y, w, h))| f(&img.crop(x as i64, y as i64, w, h), i)).collect();
-    let mut out = Image::new(img.width, img.height);
-    for (&(x0, y0, w, _), o) in rects.iter().zip(&outs) {
+    let outs: Vec<Image> = src
+        .par_iter()
+        .zip(dst.par_iter())
+        .enumerate()
+        .map(|(i, (&(x, y, w, h), &(_, _, dw, dh)))| f(&img.crop(x as i64, y as i64, w, h), i, (dw, dh)))
+        .collect();
+    let mut res = Image::new(out.0, out.1);
+    for (&(x0, y0, w, h), o) in dst.iter().zip(&outs) {
+        if (o.width, o.height) != (w, h) {
+            continue;
+        }
         for (yy, row) in o.data.chunks(w.max(1) as usize).enumerate() {
-            let start = out.idx(x0, y0 + yy as u32);
-            out.data[start..start + row.len()].copy_from_slice(row);
+            let start = res.idx(x0, y0 + yy as u32);
+            res.data[start..start + row.len()].copy_from_slice(row);
         }
     }
-    out
+    res
 }
 
 /// Where an eye of `w` x `h` pixels sits on its full-sphere canvas when the frame covers only
@@ -164,6 +180,29 @@ fn per_eye_fov(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64) -> I
         };
         let out = f(&src.crop(-c.at.0, -c.at.1, c.canvas.0, c.canvas.1), i, c.k).crop(c.at.0, c.at.1, c.eye.0, c.eye.1);
         if c.k < 1.0 { effectcraft_raster::warp::resample(&out, e.width, e.height) } else { out }
+    })
+}
+
+/// [`per_eye_fov`] for a generator that makes the eye-sized result directly: `f` gets the eye, the
+/// work scale, the size of the full-sphere canvas the eye sits in and the eye's origin on it, and
+/// returns an image of the eye's size, using the canvas size and origin only to turn a pixel
+/// into a direction. Nothing outside the eye is generated.
+fn per_eye_fov_crop(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64, (u32, u32), (i64, i64)) -> Image + Sync) -> Image {
+    let (hf, vf) = fov_of(ctx.params);
+    per_eye(img, layout(ctx), |e, i| {
+        if e.width == 0 || e.height == 0 {
+            return e.clone();
+        }
+        if hf >= 360.0 && vf >= 180.0 {
+            return f(e, i, 1.0, (e.width, e.height), (0, 0));
+        }
+        let c = fov_canvas(e.width, e.height, hf, vf);
+        if c.k < 1.0 {
+            let small = effectcraft_raster::warp::resample(e, c.eye.0, c.eye.1);
+            effectcraft_raster::warp::resample(&f(&small, i, c.k, c.canvas, c.at), e.width, e.height)
+        } else {
+            f(e, i, c.k, c.canvas, c.at)
+        }
     })
 }
 
@@ -730,22 +769,30 @@ fn gf(ctx: &EffectCtx, id: &str, default: f64) -> f64 {
     ctx.params.get(id).map(Value::as_f64).unwrap_or(default)
 }
 
-/// Output Frame Width: re-render the frame `width` layer pixels wide (0 = as the layer is),
-/// keeping its aspect. The buffer's scale grows with it, so the layer keeps its size and the
-/// conversion gets more (or fewer) pixels to work with.
-fn resize_frame(b: &mut Buf, width: f64) {
+/// Output Frame Width: the size of the frame re-rendered `width` layer pixels wide (0 = as the
+/// layer is), keeping its aspect, and the factor it grows by. The projection is rendered straight
+/// at that size from the original pixels (the source is never resampled first, which would blur
+/// cube-map face edges into their neighbours); the buffer's scale grows with it, so the layer
+/// keeps its size and the conversion gets more (or fewer) pixels to work with.
+fn frame_target(b: &Buf, width: f64) -> Option<(u32, u32, f64)> {
     if width < 1.0 || b.img.width == 0 || b.img.height == 0 {
-        return;
+        return None;
     }
     let w = (width * b.scale).round().clamp(16.0, 16384.0);
     let k = w / b.img.width as f64;
     let h = (b.img.height as f64 * k).round().max(1.0);
     if w * h > 1.0e8 || (k - 1.0).abs() < 1e-9 {
-        return;
+        return None;
     }
-    b.img = effectcraft_raster::warp::resample(&b.img, w as u32, h as u32);
-    b.scale *= k;
-    b.offset = [b.offset[0] * k, b.offset[1] * k];
+    Some((w as u32, h as u32, k))
+}
+
+/// Make `b` describe a frame that was rendered at the [`frame_target`] size.
+fn grow_frame(b: &mut Buf, target: Option<(u32, u32, f64)>) {
+    if let Some((_, _, k)) = target {
+        b.scale *= k;
+        b.offset = [b.offset[0] * k, b.offset[1] * k];
+    }
 }
 
 fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -774,8 +821,10 @@ fn vr_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if ctx.params.b("invertRotation") {
         m = transpose(m);
     }
-    resize_frame(&mut b, width);
-    b.img = per_eye(&b.img, layout(ctx), |e, _| convert(e, from, to, e.width, e.height, Some(&m)));
+    let target = frame_target(&b, width);
+    let size = target.map_or((b.img.width, b.img.height), |(w, h, _)| (w, h));
+    b.img = per_eye_to(&b.img, layout(ctx), size, |e, _, (dw, dh)| convert(e, from, to, dw, dh, Some(&m)));
+    grow_frame(&mut b, target);
     b
 }
 
@@ -790,11 +839,11 @@ fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let from = Proj { kind, fov: if kind == 5 { 90.0 } else { 180.0 } };
     let flat = Proj { kind: 5, fov };
     let ratio = gf(ctx, "outputFrameRatio", 0.0);
-    resize_frame(&mut b, gf(ctx, "outputFrameWidth", 0.0));
-    b.img = per_eye(&b.img, layout(ctx), |e, _| {
-        let (w, h) = (e.width, e.height);
+    let target = frame_target(&b, gf(ctx, "outputFrameWidth", 0.0));
+    let size = target.map_or((b.img.width, b.img.height), |(w, h, _)| (w, h));
+    b.img = per_eye_to(&b.img, layout(ctx), size, |e, _, (w, h)| {
         if w == 0 || h == 0 {
-            return e.clone();
+            return Image::new(w, h);
         }
         // Output Frame Ratio: a frame of that width : height fitted in the middle of the layer.
         let (fw, fh) = if ratio > 0.0 {
@@ -815,6 +864,7 @@ fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
         out
     });
+    grow_frame(&mut b, target);
     b
 }
 
@@ -1058,12 +1108,12 @@ fn vr_fractal(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let prev = octave_rot[o - 1];
         octave_rot.push(mm(&step, &prev));
     }
-    b.img = per_eye_fov(ctx, &b.img, |e, _, _| {
-        let (w, h) = (e.width as f64, e.height as f64);
+    b.img = per_eye_fov_crop(ctx, &b.img, |e, _, _, canvas, at| {
+        let (w, h) = (canvas.0 as f64, canvas.1 as f64);
         let mut g = Image::new(e.width, e.height);
         g.rows_mut().for_each(|(y, row)| {
             for (x, px) in row.iter_mut().enumerate() {
-                let d0 = mv(&rot, equi_dir(x as f64 + 0.5, y as f64 + 0.5, w, h));
+                let d0 = mv(&rot, equi_dir((x as i64 + at.0) as f64 + 0.5, (y as i64 + at.1) as f64 + 0.5, w, h));
                 let mut v = 0.0f32;
                 let mut best = 0.0f32;
                 let mut amp = 1.0f32;
@@ -1957,6 +2007,58 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    /// The six faces of a 3 x 2 cube map in contrasting flat colours.
+    fn colored_cube(face: u32) -> (Image, [Px; 6]) {
+        let cols: [Px; 6] =
+            [[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0], [0.0, 0.0, 1.0, 1.0], [1.0, 1.0, 0.0, 1.0], [0.0, 1.0, 1.0, 1.0], [1.0, 0.0, 1.0, 1.0]];
+        let (grid, cells) = cube_grid(2);
+        let mut img = Image::new(grid.0 * face, grid.1 * face);
+        for (i, (cx, cy)) in cells.iter().enumerate() {
+            for y in 0..face {
+                for x in 0..face {
+                    img.set(cx * face + x, cy * face + y, cols[i]);
+                }
+            }
+        }
+        (img, cols)
+    }
+
+    #[test]
+    fn output_frame_width_projects_from_the_original_cube_faces() {
+        let (img, cols) = colored_cube(20);
+        // 60 x 40 atlas to a 40-wide frame: the 20-pixel faces do not line up with the new pixels.
+        let out = run_fx(
+            "ec.vr.converter",
+            &[("sourceProjection", Value::Enum(2)), ("targetProjection", Value::Enum(0)), ("outputFrameWidth", num(40.0))],
+            img.clone(),
+            0.0,
+            EffectEnv::default(),
+        );
+        assert_eq!((out.img.width, out.img.height), (40, 27));
+        assert!((out.scale - 40.0 / 60.0).abs() < 1e-9);
+        let pure = |p: &Px| cols.iter().any(|c| (0..4).all(|k| (p[k] - c[k]).abs() < 1e-4));
+        assert!(out.img.data.iter().all(pure), "a face bled into its neighbour");
+        // Sphere to Plane reads a cube-map input the same way.
+        let plane = run_fx("ec.vr.spheretoplane", &[("inputFormat", Value::Enum(2)), ("outputFrameWidth", num(40.0))], img, 0.0, EffectEnv::default());
+        assert_eq!((plane.img.width, plane.img.height), (40, 27));
+        assert!(plane.img.data.iter().all(pure), "a face bled into its neighbour");
+    }
+
+    #[test]
+    fn partial_field_fractal_noise_is_the_centre_of_the_full_sphere_result() {
+        let img = sphere_img(64, 32);
+        for (evo, kind) in [(0.0, 0u32), (120.0, 1)] {
+            let vals = [("evolution", num(evo)), ("fractalType", Value::Enum(kind)), ("opacity", num(60.0))];
+            let mut part: Vec<(&str, Value)> = vals.to_vec();
+            part.extend([("horizontalFieldOfView", num(180.0)), ("verticalFieldOfView", num(90.0))]);
+            let got = run_fx("ec.vr.fractalnoise", &part, img.clone(), 0.0, EffectEnv::default()).img;
+            // The full-sphere frame the 180 x 90 view sits in: twice as wide and tall, the view in the middle.
+            let canvas = img.crop(-32, -16, 128, 64);
+            let full = run_fx("ec.vr.fractalnoise", &vals, canvas, 0.0, EffectEnv::default()).img;
+            assert_eq!(got, full.crop(32, 16, 64, 32), "fractal type {kind}");
         }
     }
 
