@@ -10609,7 +10609,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Format: {}", "Format: {}"),
     ("Frame Aspect Ratio: {}", "Odnosi strane kadra: {}"),
     ("Frame Blending: {}", "Mešanje kadra: {}"),
-    ("Frame Rate:", "Brzina kadrov:"),
+    ("Frame Rate:", "Brzina kadra:"),
     ("Resolution:", "Rezolucija:"),
     ("Frame Render Time  {}ms", "Vreme renderovanja kadra  {}ms"),
     ("Frame Target:", "Cilj kadra:"),
