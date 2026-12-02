@@ -718,7 +718,7 @@ into a thread-local the natives borrow (nothing borrowed enters the JS heap); th
 targets is made active for that command only. `app.beginUndoGroup`/`endUndoGroup` fold the undo
 steps in between into one named step. Match names (`ADBE Transform Group`, `ADBE Position`,
 `ADBE Gaussian Blur 2`, `ADBE Vector Shape - Rect`…) come from a table in `matchnames.rs`; effect
-parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder, and
+parameters are `<effect match name>-0001…`. `File` reads are limited to the project's folder and what the user picked in the script's file dialogs, and
 writes and the network are refused, unless Preferences ▸ Scripting & Expressions ▸ Allow Scripts
 to Write Files and Access Network is on. Entry points: the `script.run` command
 (`Session::script`, set by the host), File ▸ Scripts ▸ Run Script File… (`.jsx`/`.js`; `.json`

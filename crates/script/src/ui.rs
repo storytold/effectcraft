@@ -225,6 +225,12 @@ pub(crate) fn native_file_dialog(_: &JsValue, args: &[JsValue], ctx: &mut Contex
             if ev.value.get("id").and_then(J::as_u64) == Some(u64::from(id)) {
                 forget();
                 let paths = ev.value.get("paths").cloned().unwrap_or(J::Null);
+                // The user's pick: this script may read it (and, for a folder, what is in it).
+                let _ = with_active(|a| {
+                    let picked: Vec<_> = paths.as_array().into_iter().flatten().filter_map(J::as_str).map(|p| (a.host, crate::runtime::normalize(p))).collect();
+                    a.session.script_ui.picked_paths.extend(picked);
+                    Ok(())
+                });
                 return Ok(js_str(&paths.to_string()));
             }
         } else if ev.kind == "close" {
@@ -517,6 +523,7 @@ fn receive(session: &mut Session, host: u32, end: HostEnd) -> crate::Outcome {
 fn forget_host(session: &mut Session, host: u32) {
     session.script_ui.windows.retain(|w| w.host != host);
     session.script_ui.file_dialogs.retain(|d| d.host != host);
+    session.script_ui.picked_paths.retain(|(h, _)| *h != host);
     session.script_ui.revision += 1;
 }
 
