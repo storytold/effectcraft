@@ -1217,6 +1217,13 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img = per_eye_fov(ctx, &b.img, |e, eye, k| {
         let (w, h) = (e.width as f64, e.height as f64);
         let noise_cell = (noise_px * k).max(1.0);
+        // Scanline Spacing is in layer pixels, and a scanline is one layer row tall: on the reduced
+        // work image the lines are `k` times as far apart and thin, so a work row takes the share of
+        // it that a scanline covers (the whole row at full size, where this is the plain modulo).
+        let work_spacing = spacing as f64 * k;
+        // Scanline length covered on [0, t): whole periods plus the part of the current one.
+        let covered = |t: f64| (t / work_spacing).floor() * k + (t % work_spacing).min(k);
+        let scan_cover = |y: u32| (covered(y as f64 + 1.0) - covered(y as f64)).clamp(0.0, 1.0);
         let bands = (complexity.round() / scale_y).max(1.0);
         let block_w = (w * scale_x).max(1.0);
         // (geometry shift, colour split, zoom) of one band / block at a point in time.
@@ -1253,7 +1260,7 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o = Image::new(e.width, e.height);
         o.rows_mut().for_each(|(y, row)| {
             let band = ((y as f64 / h) * bands + trans_y).floor() as i64 as u32;
-            let dark = if y % spacing == 0 { 1.0 - scan * 0.5 } else { 1.0 };
+            let dark = 1.0 - scan * 0.5 * scan_cover(y as u32) as f32;
             let mut cached: Option<(u32, [f64; 3], [f64; 3])> = None;
             for (x, px) in row.iter_mut().enumerate() {
                 let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -1657,6 +1664,39 @@ mod tests {
         // Target Point: a small region around the front; the back stays untouched.
         let t = run(&[("target/radius", num(30.0))], 0.0);
         assert_eq!(t.get(0, 32), img.get(0, 32), "behind the viewer");
+    }
+
+    #[test]
+    fn scanline_spacing_is_in_output_pixels_on_a_partial_field() {
+        let mut img = Image::new(128, 64);
+        img.data.iter_mut().for_each(|p| *p = [0.5, 0.5, 0.5, 1.0]);
+        // A 90 x 45 field works at half resolution; the spacing must still be 8 output rows.
+        let run = |scan: f64| {
+            let vals = [("scanlines", num(scan)), ("scanlineSpacing", num(8.0)), ("horizontalFieldOfView", num(90.0)), ("verticalFieldOfView", num(45.0))];
+            run_fx("ec.vr.digitalglitch", &vals, img.clone(), 0.0, EffectEnv::default()).img
+        };
+        let (on, off) = (run(100.0), run(0.0));
+        let row = |i: &Image, y: u32| (0..i.width).map(|x| i.get(x as i64, y as i64)[0] as f64).sum::<f64>();
+        let ratio: Vec<f64> = (0..64).map(|y| row(&on, y) / row(&off, y).max(1e-9)).collect();
+        let minima: Vec<usize> = (1..63).filter(|&y| ratio[y] < 0.97 && ratio[y] < ratio[y - 1] && ratio[y] <= ratio[y + 1]).collect();
+        assert!(minima.len() >= 4, "{minima:?}");
+        let mut gaps: Vec<usize> = minima.windows(2).map(|w| w[1] - w[0]).collect();
+        gaps.sort_unstable();
+        assert!((7..=9).contains(&gaps[gaps.len() / 2]), "scanlines {minima:?}");
+        // The default spacing of 2 is finer than the work rows: the picture keeps the same average darkening.
+        let mean = |fov: [f64; 2]| {
+            let go = |scan: f64| {
+                let vals = [("scanlines", num(scan)), ("horizontalFieldOfView", num(fov[0])), ("verticalFieldOfView", num(fov[1]))];
+                let o = run_fx("ec.vr.digitalglitch", &vals, img.clone(), 0.0, EffectEnv::default()).img;
+                (0..64).map(|y| row(&o, y)).sum::<f64>()
+            };
+            go(100.0) / go(0.0)
+        };
+        let (full, part) = (mean([360.0, 180.0]), mean([90.0, 45.0]));
+        assert!((full - part).abs() < 0.03, "{full} vs {part}");
+        // So does a very narrow field, where a work row spans several scanlines.
+        let narrow = mean([20.0, 10.0]);
+        assert!((full - narrow).abs() < 0.03, "{full} vs {narrow}");
     }
 
     #[test]
