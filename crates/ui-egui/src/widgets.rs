@@ -517,10 +517,13 @@ fn pointer_steps(ui: &Ui) -> Vec<(Step, egui::Pos2)> {
 fn drag_toggle(ui: &Ui, response: &Response, value: Option<bool>) -> Option<bool> {
     let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down(), i.pointer.primary_released()));
     let frame = ui.ctx().cumulative_frame_nr();
-    // clicked() reads Context input; do not call it while Context data is locked.
-    let clicked = response.clicked();
     // Whether the pointer at `pos` is over this checkbox itself (not a window above it).
     let over = |pos: egui::Pos2| response.rect.contains(pos) && ui.clip_rect().contains(pos) && ui.ctx().layer_id_at(pos) == Some(response.layer_id);
+    // A click by keyboard or accessibility, or by the pointer on the checkbox's hit area itself:
+    // egui also gives a widget clicks up to its interaction radius outside its rectangle, which
+    // would make the space just past a label toggle it. Read before the Context data lock below.
+    let clicked = response.flags.contains(egui::response::Flags::FAKE_PRIMARY_CLICKED)
+        || (response.clicked_by(egui::PointerButton::Primary) && ui.input(|i| i.pointer.interact_pos()).is_some_and(|p| response.rect.contains(p)));
     // Resolved before the data lock below: layer_id_at reads the Context.
     let steps: Vec<(Step, bool)> = pointer_steps(ui).into_iter().map(|(step, pos)| (step, over(pos))).collect();
     ui.data_mut(|data| {

@@ -8,6 +8,7 @@ use effectcraft_engine::project::LayerId;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use effectcraft_ui_egui::theme::Tokens;
+use effectcraft_ui_egui::widgets;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -68,6 +69,46 @@ fn panel_kit_checkbox_toggles_from_its_label_but_not_past_it() {
     assert!(clamp(&h), "a click past the label changes nothing");
     click(&mut h, pos2(r.min.x + 8.0, r.center().y));
     assert!(!clamp(&h), "the box itself still toggles");
+}
+
+/// egui gives a widget the clicks up to its interaction radius (5 pt) outside its rectangle;
+/// a click 2 pt past the label is still past it and changes nothing. Space on the focused
+/// checkbox (a click that is not the pointer's) still toggles it.
+#[test]
+fn a_click_just_past_the_label_changes_nothing_but_space_still_toggles() {
+    let (rect, label) = (Rect::from_min_size(pos2(20.0, 20.0), vec2(14.0, 14.0)), Rect::from_min_max(pos2(40.0, 21.0), pos2(100.0, 33.0)));
+    let id = egui::Id::unique("labelled-checkbox");
+    let mut h = Harness::builder().with_size(vec2(200.0, 80.0)).build_ui_state(
+        move |ui, on: &mut bool| {
+            let t = Tokens::for_kind(effectcraft_ui_egui::theme::ThemeKind::Dark);
+            if widgets::checkbox_labelled(ui, rect, label, *on, &t, id).changed() {
+                *on = !*on;
+            }
+        },
+        false,
+    );
+    h.run_steps(2);
+    let tap = |h: &mut Harness<'_, bool>, at: Pos2| {
+        h.event(Event::PointerMoved(at));
+        h.step();
+        for pressed in [true, false] {
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    tap(&mut h, pos2(label.max.x + 2.0, label.center().y));
+    assert!(!*h.state(), "a click just past the label changes nothing");
+    tap(&mut h, pos2(label.max.x - 2.0, label.center().y));
+    assert!(*h.state(), "one just inside it toggles");
+    h.ctx.memory_mut(|m| m.request_focus(id));
+    h.run_steps(2);
+    for pressed in [true, false] {
+        h.event(Event::Key { key: egui::Key::Space, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(2);
+    assert!(!*h.state(), "Space on the focused checkbox toggles it");
 }
 
 /// An Effect Controls checkbox (Checkbox Control): its name to the right of the box toggles it,
