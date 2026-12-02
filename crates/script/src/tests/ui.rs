@@ -414,11 +414,17 @@ fn files_picked_in_a_file_dialog_can_be_read_by_their_script() {
     let o = run_code(&mut s, &code, "pick.jsx");
     assert!(o.waiting, "{o:?}");
     answer(&mut s, dir.join("song.txt"));
+
+    // The pick belongs to the script that asked: another script, run while it still waits, can't read it
+    let other = format!("{PEEK} peek(new File({}))", q(dir.join("song.txt")));
+    let o = run_code(&mut s, &other, "other.jsx");
+    assert_eq!(o.result, json!("refused"), "{o:?}");
+
     answer(&mut s, media.clone());
     let r = answer(&mut s, dir.join("saved.txt"));
     assert_eq!(r["result"], json!(r#"[true,"song.txt","refused",1,"in media",false]"#), "{r}");
     assert!(!dir.join("saved.txt").exists());
-    // The pick belongs to the script that asked: another script has no access to it.
+    // Nor after the script ended
     let later = format!("{PEEK} peek(new File({})) + peek(new File({}))", q(dir.join("song.txt")), q(media.join("in.txt")));
     let o = run_code(&mut s, &later, "later.jsx");
     assert_eq!(o.result, json!("refusedrefused"), "{o:?}");
