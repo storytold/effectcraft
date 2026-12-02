@@ -30,6 +30,58 @@ enum Act {
     Resize(u32, [f32; 2]),
 }
 
+/// Where keyboard focus is inside a ScriptUI window this frame, for [`enter_default`].
+#[derive(Clone, Copy, PartialEq)]
+enum Focus {
+    /// A field or slider: Enter commits it and presses the default button.
+    Edit,
+    /// A multiline field: Enter belongs to it.
+    Keeps,
+}
+
+fn focus_key(win: u32) -> egui::Id {
+    egui::Id::unique(("sui-focus", win))
+}
+
+/// Forgets last frame's focus record, so a stale one never outlives a frame in which the window
+/// was blocked (and so not asked).
+fn clear_focus(ui: &egui::Ui, win: u32) {
+    ui.data_mut(|d| d.remove::<Focus>(focus_key(win)));
+}
+
+fn note_focus(ui: &egui::Ui, win: u32, f: Focus) {
+    ui.data_mut(|d| d.insert_temp(focus_key(win), f));
+}
+
+/// The button Enter presses in `w`: its default button, if it is enabled and shown.
+fn default_button(w: &Widget) -> Option<&Widget> {
+    if w.is_default && matches!(w.kind, WidgetKind::Button | WidgetKind::IconButton) {
+        return w.enabled.then_some(w);
+    }
+    if w.kind == WidgetKind::TabbedPanel {
+        return w.children.get(w.active_tab).and_then(default_button);
+    }
+    w.children.iter().filter(|c| c.visible).find_map(default_button)
+}
+
+/// Enter with focus in the window `win` (call after drawing it): runs the window's default
+/// button (`defaultElement`, or a dialog's OK) as a click, after the edit being committed (the
+/// field's own `Set`, queued while drawing). A multiline field keeps its Enter; so does a
+/// focused button, which Enter presses itself. A modal dialog takes Enter when nothing else has
+/// focus.
+fn enter_default(ui: &egui::Ui, win: u32, root: &Widget, modal: bool, acts: &mut Vec<Act>) {
+    let focus = ui.data(|d| d.get_temp::<Focus>(focus_key(win)));
+    ui.data_mut(|d| d.remove::<Focus>(focus_key(win)));
+    let pressed = ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.any());
+    let free = modal && ui.memory(|m| m.focused().is_none());
+    if !pressed || !(focus == Some(Focus::Edit) || free) {
+        return;
+    }
+    if let Some(b) = default_button(root) {
+        acts.push(Act::Click(win, b.id));
+    }
+}
+
 fn rect_of(origin: egui::Pos2, b: [f64; 4]) -> Rect {
     Rect::from_min_size(origin + vec2(b[0] as f32, b[1] as f32), vec2(b[2] as f32, b[3] as f32))
 }
@@ -165,6 +217,10 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let focused = ui.memory(|m| m.has_focus(id));
             if !focused {
                 buf = w.text.clone();
+            } else {
+                // Enter in a one-line field runs the window's default button; in a multiline
+                // one it is a new line.
+                note_focus(ui, win, if w.multiline { Focus::Keeps } else { Focus::Edit });
             }
             let te = if w.multiline { egui::TextEdit::multiline(&mut buf) } else { egui::TextEdit::singleline(&mut buf) };
             let te = te.id(id).interactive(!w.read_only).font(Tokens::ui(12.0));
@@ -210,6 +266,9 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 })
                 .inner;
             let r = tip(r);
+            if r.has_focus() {
+                note_focus(ui, win, Focus::Edit);
+            }
             if r.dragged() {
                 // Live: each step of the drag reaches the script (onChanging).
                 if r.changed() {
@@ -715,6 +774,7 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
         });
         let _ = r;
     }
+    let top_modal = windows.iter().rfind(|w| w.modal).map(|w| w.id);
     for w in &windows {
         let size = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
         let mut open = true;
@@ -729,8 +789,13 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
             .frame(egui::Frame::window(&ctx.global_style()).fill(t.panel_bg))
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+                clear_focus(ui, w.id);
                 draw_children(app, ui, rect.min, w.id, &w.root, &mut acts);
                 mouse_events(ui, rect.min, rect, w.id, &w.root, w.modal || !blocked, &mut acts);
+                if w.modal || !blocked {
+                    // Only the topmost modal takes Enter when nothing has focus.
+                    enter_default(ui, w.id, &w.root, top_modal == Some(w.id), &mut acts);
+                }
                 rect
             });
         if let Some(r) = resp {
@@ -767,8 +832,12 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     }
     let window = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
     panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, |ui, r| {
+        clear_focus(ui, id);
         draw_children(app, ui, r.min, id, &w.root, &mut acts);
         mouse_events(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal, &mut acts);
+        if !modal {
+            enter_default(ui, id, &w.root, false, &mut acts);
+        }
     });
     app.auto.add(&format!("scriptui.{id}"), rect, &w.title);
     let ctx = ui.ctx().clone();

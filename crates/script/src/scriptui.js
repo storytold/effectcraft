@@ -972,7 +972,8 @@ function __uiDispatch(winId, id, kind, valueJson) {
     // Dialog buttons without handlers: OK closes with 1, Cancel with 2.
     if (!handled && c.type === "button" && w.__kind === "dialog") {
       var n = String(c.name || c.properties.name || c.text).toLowerCase();
-      if (c === w.defaultElement || n === "ok") w.close(1);
+      // The same default-button resolution the host paints and Enter uses (__uiIsDefault).
+      if (__uiIsDefault(c)) w.close(1);
       else if (c === w.cancelElement || n === "cancel") w.close(2);
     }
     return;

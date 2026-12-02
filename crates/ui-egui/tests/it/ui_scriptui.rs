@@ -290,6 +290,52 @@ fn script_default_and_toggle_buttons() {
     h.state_mut().session.execute("scriptui.close", json!({"window": dialog.id})).unwrap();
 }
 
+/// Enter in a ScriptUI window presses its default button (`defaultElement`) after committing the
+/// edit, unless the focused field is multiline; a dialog's implicit OK button closes it the same
+/// way whether it is clicked or Enter is pressed.
+#[test]
+fn enter_runs_the_default_button() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Apply Tool");
+      var n = w.add("edittext", undefined, "Card", {name: "nameField"});
+      var notes = w.add("edittext", undefined, "", {name: "notes", multiline: true});
+      var go = w.add("button", undefined, "Apply", {name: "apply"});
+      go.onClick = function () { app.project.activeItem.layers.addSolid([0, 1, 0], n.text, 50, 50, 1); };
+      w.defaultElement = go;
+      w.show();
+      var d = new Window("dialog", "Accept");
+      d.add("button", undefined, "Cancel", {name: "cancel"});
+      d.add("button", undefined, "OK", {name: "accept"});
+      var r = d.show();
+      app.project.activeItem.layers.addNull().name = "dialog " + r;
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "enter.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    let win = |h: &Harness<'_, EffectcraftApp>, title: &str| h.state().session.script_ui.windows.iter().find(|w| w.title == title).unwrap().id;
+    // The modal dialog takes Enter first: its OK button is "accept", yet is the default (as painted).
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(layer_names(&h).contains(&"dialog 1".to_string()), "{:?}", layer_names(&h));
+    let id = win(&h, "Apply Tool");
+    let field = |n: &str| format!("scriptui.{id}.{n}");
+    // Editing the one-line field, then Enter: the edit is committed before Apply runs.
+    click(&mut h, &field("nameField"));
+    h.input_mut().events.push(Event::Text("X".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(layer_names(&h).iter().any(|n| n.contains('X') && n.len() == 5), "the typed text reaches Apply: {:?}", layer_names(&h));
+    // A multiline field keeps Enter for itself.
+    let before = layer_names(&h).len();
+    click(&mut h, &field("notes"));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(layer_names(&h).len(), before, "Enter in a multiline field adds no layer");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}
+
 #[test]
 fn history_panel_jumps_between_branches() {
     let mut h = harness();
