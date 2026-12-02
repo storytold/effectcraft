@@ -4873,10 +4873,17 @@ fn group_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
     let Some(parent) = parent.filter(|_| valid) else { return };
     if let Some((target, to, line_y)) = comp.layer(drag.layer).and_then(|layer| {
         shape_group_drop_target(layer, drag.uid, &g.hit_rows, ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(|p| p.y)?)
-    }) && target != parent.uid
-    {
+    }) {
         if dropped {
-            g.tl.actions.push(("prop.moveGroup".into(), json!({"layer": drag.layer.0, "prop": drag.uid, "parent": target, "index": to + 1})));
+            let same_parent = target == parent.uid;
+            let from = parent.children.iter().position(|node| node.uid() == drag.uid);
+            if !same_parent || Some(to) != from {
+                let mut args = json!({"layer": drag.layer.0, "prop": drag.uid, "index": to + 1});
+                if !same_parent {
+                    args["parent"] = json!(target);
+                }
+                g.tl.actions.push(("prop.moveGroup".into(), args));
+            }
         } else {
             ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
             g.tl.p.with_clip_rect(g.tl.rows_rect).line_segment([pos2(g.tl.rect.min.x, line_y), pos2(g.tl.graph_x0, line_y)], Stroke::new(2.0, g.tl.t.accent));
