@@ -218,7 +218,7 @@ fn plain_press(e: &egui::Event, key: egui::Key) -> bool {
 /// or widget outside the panel has the keyboard, and the focus wasn't reached with the keyboard
 /// (traversal goes on; Shift+Tab starts it).
 fn tab_is_mini_flowchart(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    if app.dialog.is_some()
+    if crate::panels::precomp::modal_open(app)
         || app.ui.start_screen
         || app.session.active_comp_id().is_none()
         || app.session.state.text_edit.is_some()
@@ -260,7 +260,7 @@ pub fn hold_mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context, r
     if app.session.script_ui.render_host.is_some() {
         return;
     }
-    let keys: &[egui::Key] = if app.ui.mini_flowchart.is_some() && app.dialog.is_none() {
+    let keys: &[egui::Key] = if app.ui.mini_flowchart.is_some() && !crate::panels::precomp::modal_open(app) {
         &[Tab, Escape, Enter, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown]
     } else if raw.events.iter().any(|e| plain_press(e, Tab)) && tab_is_mini_flowchart(app, ctx) {
         &[Tab]

@@ -21,7 +21,11 @@ struct Comps {
 
 /// Top ⊃ Main ⊃ Mid ⊃ Inner, with Mid active.
 fn nested() -> (Session, Comps) {
-    let mut s = Session::default();
+    nested_in(Session::default())
+}
+
+/// [`nested`] in `s` (a session with the script engine, to run a script).
+fn nested_in(mut s: Session) -> (Session, Comps) {
     s.execute("comp.new", json!({"name": "Main", "width": 160, "height": 90, "frameRate": 25, "duration": 1})).unwrap();
     let main = s.active_comp_id().unwrap();
     let l = s.execute("layer.newSolid", json!({"name": "Red", "color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
@@ -510,6 +514,34 @@ fn the_focused_comp_stays_in_view_when_a_branch_makes_a_column_taller() {
     assert_eq!(cols.iter().map(Vec::len).collect::<Vec<_>>(), vec![2, 64], "the second column grew, no column was added");
     let (view, focus) = (rect(&h, "flowchart.mini.view"), rect(&h, "flowchart.mini.focus"));
     assert!(view.expand(1.0).contains_rect(focus), "the focus {focus:?} is in the visible part {view:?}");
+}
+
+/// A modal ScriptUI dialog opened by a script while the Mini-Flowchart is open keeps the keyboard:
+/// it lives in `script_ui.windows` (not `app.dialog`), and the flowchart takes neither its keys
+/// nor the focus back.
+#[test]
+fn a_modal_scriptui_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
+    let (s, c) = nested_in(effectcraft_host::session());
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    let pill = mini_focus_widget(&h.ctx);
+    assert!(pill.is_some());
+    let code = r#"var d = new Window("dialog", "Confirm"); d.add("button", undefined, "OK", { name: "ok" }); d.show();"#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "confirm.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "the modal dialog is up");
+    let field = egui::Id::unique("a field in the dialog");
+    h.ctx.memory_mut(|m| m.request_focus(field));
+    h.run_steps(4);
+    assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill did not take the keyboard back from the dialog");
+    // The dialog's Enter and arrows are not the flowchart's: it stays open and the focus doesn't move.
+    let before = h.state().ui.mini_flow.focus;
+    key(&mut h, Key::ArrowRight, Modifiers::NONE);
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert_eq!(h.state().ui.mini_flow.focus, before, "the arrow did not move the flowchart's focus");
+    assert!(open(&h), "Enter did not open a comp");
+    assert_eq!(h.state().session.active_comp_id(), Some(c.mid));
 }
 
 /// A dialog opened while the Mini-Flowchart is open keeps the keyboard: the focused pill does not

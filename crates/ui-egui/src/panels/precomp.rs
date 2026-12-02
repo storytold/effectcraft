@@ -577,13 +577,20 @@ pub fn mini_expand_ring(state: &mut MiniFlowState, project: &Project, cid: ItemI
     }
 }
 
+/// Whether a modal dialog has the keyboard: an app dialog, or a modal ScriptUI window (which lives
+/// in `session.script_ui.windows`, not `app.dialog`). The Mini-Flowchart then takes no keys and
+/// requests no focus.
+pub fn modal_open(app: &EffectcraftApp) -> bool {
+    app.dialog.is_some() || app.session.script_ui.windows.iter().any(|w| w.modal)
+}
+
 /// The open Mini-Flowchart's keys, before the panels and the shortcuts see them: the arrows move
 /// the focus, Space shows one more level, Enter opens the focused comp, Escape or Tab closes it.
 /// Only unmodified presses are the popup's.
 pub fn mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space, Tab};
     let Some(cid) = mini_comp(app, ctx) else { return };
-    if app.dialog.is_some() {
+    if modal_open(app) {
         return;
     }
     let keys = [Escape, Tab, Enter, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown];
@@ -638,6 +645,8 @@ struct Placed {
     entry: MiniEntry,
     rect: Rect,
     role: u8,
+    /// Index in the placed list of the comp this one's link comes from (`None`: the focus).
+    parent: Option<usize>,
 }
 
 impl Placed {
@@ -747,15 +756,24 @@ fn mini_came_from(app: &EffectcraftApp, proj: &Project, cid: ItemId, focus: Item
 fn mini_place(l: &MiniLayout, rect: Rect) -> Vec<Placed> {
     let place = |c: usize, i: usize, n: usize| Rect::from_center_size(rect.center() + l.offset(c, i, n), vec2(MINI_COL_W, MINI_NODE_H));
     let centre = MiniEntry { key: MiniNode::default(), id: l.focus, more: false, open: false };
-    let mut out = vec![Placed { entry: centre, rect: place(l.ups.len(), 0, 1), role: 0 }];
+    let mut out = vec![Placed { entry: centre, rect: place(l.ups.len(), 0, 1), role: 0, parent: None }];
+    // Each column's parents are in the column before it, so one index of the nodes placed so far
+    // gives every comp its parent without searching the list again.
+    let mut index: std::collections::HashMap<(bool, Vec<u64>), usize> = std::collections::HashMap::new();
+    let mut push = |out: &mut Vec<Placed>, e: &MiniEntry, rect: Rect| {
+        let parent = e.key.parent();
+        let parent = if parent.is_centre() { Some(0) } else { index.get(&(parent.up, parent.path)).copied() };
+        index.insert((e.key.up, e.key.path.clone()), out.len());
+        out.push(Placed { entry: e.clone(), rect, role: 2, parent });
+    };
     for (k, col) in l.ups.iter().enumerate() {
         for (i, e) in col.iter().enumerate() {
-            out.push(Placed { entry: e.clone(), rect: place(l.ups.len() - 1 - k, i, col.len()), role: 2 });
+            push(&mut out, e, place(l.ups.len() - 1 - k, i, col.len()));
         }
     }
     for (k, col) in l.downs.iter().enumerate() {
         for (i, e) in col.iter().enumerate() {
-            out.push(Placed { entry: e.clone(), rect: place(l.ups.len() + 1 + k, i, col.len()), role: 2 });
+            push(&mut out, e, place(l.ups.len() + 1 + k, i, col.len()));
         }
     }
     out
@@ -767,14 +785,15 @@ fn mini_links(app: &EffectcraftApp, p: &egui::Painter, placed: &[Placed], came: 
     let t = &app.tokens;
     let mid = placed[0].rect;
     for e in placed.iter().filter(|e| e.role == 2) {
-        let parent = e.entry.key.parent();
-        let pr = if parent.is_centre() {
-            Some(if e.entry.key.up { mid.left_center() } else { mid.right_center() })
+        let Some(parent) = e.parent else { continue };
+        let root = parent == 0;
+        let pr = if root {
+            if e.entry.key.up { mid.left_center() } else { mid.right_center() }
         } else {
-            placed.iter().find(|o| o.role == 2 && o.entry.key == parent).map(Placed::outer)
+            let Some(p) = placed.get(parent) else { continue };
+            p.outer()
         };
-        let Some(pr) = pr else { continue };
-        let hot = parent.is_centre() && came == Some((e.entry.id.0, e.entry.key.up));
+        let hot = root && came == Some((e.entry.id.0, e.entry.key.up));
         let color = if hot { t.accent } else { t.text_dim };
         if e.entry.key.up {
             mini_link(p, pr, e.rect.right_center(), color);
@@ -825,7 +844,7 @@ fn mini_nodes(
             // focus or the shown levels change (not every frame: manual scrolling stays).
             ui.ctx().data_mut(|d| d.insert_temp(mini_focus_slot(), wid));
             // A dialog opened over it (Precompose) keeps its own text field's focus.
-            if !resp.has_focus() && app.dialog.is_none() {
+            if !resp.has_focus() && !modal_open(app) {
                 resp.request_focus();
             }
             if reveal {
