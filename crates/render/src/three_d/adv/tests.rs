@@ -293,6 +293,42 @@ fn a_normal_mapped_back_face_shades_with_the_front_normal_reversed() {
     assert_eq!(single(true), [0.0; 4]);
 }
 
+#[test]
+fn a_normal_map_does_not_change_the_shadow_bias() {
+    // The surface squarely faces a parallel light (geometric n·l = 1), while its normal map
+    // tilts the shading normal to n·l = 0.8. A caster 2 units in front sits between the
+    // geometric bias (1.5 texels) and the bias the mapped normal would give (2.4 texels), so
+    // the fragment is in shadow only when the bias follows the geometric surface. Front face
+    // (normal toward the light) and back face (normal away, reversed) alike.
+    let mut s = Scene { linear_io: true, ..Scene::default() };
+    s.materials = vec![Material { base: [1.0; 4], tex_normal: 0, double_sided: true, ..Material::default() }];
+    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    s.textures = vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
+    s.ortho = true;
+    s.cam_fwd = [0.0, 0.0, 1.0];
+    s.shadows = vec![flat_map(64, 1.0, 1.0)];
+    s.shadow_texels = vec![98.0; 64 * 64];
+    s.lights = vec![Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: 0,
+        shadow_darkness: 1.0,
+        shadow_diffusion: 0.0,
+    }];
+    for (normal, front) in [([0.0, 0.0, -1.0], true), ([0.0, 0.0, 1.0], false)] {
+        let f = shade::Frag { pos: [0.0, 0.0, 100.0], normal, uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], material: 0, front };
+        let Some(c) = shade::shade(&s, &f) else { panic!("front {front}: fragment discarded") };
+        assert!(c[..3].iter().all(|v| v.abs() < 1e-4), "front {front}: lit through the caster {c:?}");
+    }
+}
+
 // ---------------------------------------------------------------- full renderer
 
 fn project(w: u32, h: u32) -> (Project, ItemId) {

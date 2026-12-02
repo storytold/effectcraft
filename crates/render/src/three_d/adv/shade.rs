@@ -504,7 +504,8 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
     if !f.front {
         n = scale(n, -1.0);
     }
-    // Shadow lookups follow the geometric surface, not the normal map.
+    // Shadow lookups (the receiver plane and the slope bias) follow the geometric surface, not
+    // the normal map.
     let ng = n;
     if let Some(t) = tex(m.tex_normal) {
         let tn = [(t[0] * 2.0 - 1.0) * m.normal_scale, (t[1] * 2.0 - 1.0) * m.normal_scale, t[2] * 2.0 - 1.0];
@@ -534,7 +535,7 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
         if n_l <= 0.0 {
             continue;
         }
-        let sh = if m.receives_shadows { light_shadow(s, l, f.pos, ng, n_l) } else { 1.0 };
+        let sh = if m.receives_shadows { light_shadow(s, l, f.pos, ng, dot(ng, to_l)) } else { 1.0 };
         let b = brdf(BrdfSurface { base: rgb, metallic, roughness: rough, specular: m.specular_k, diffuse: m.diffuse_k }, n, v, to_l);
         for c in 0..3 {
             out[c] += b[c] * l.color[c] * k * sh;
@@ -550,7 +551,7 @@ pub fn shade(s: &Scene, f: &Frag) -> Option<[f32; 4]> {
         let f0 = [mix(0.04 * m.specular_k, rgb[0], metallic), mix(0.04 * m.specular_k, rgb[1], metallic), mix(0.04 * m.specular_k, rgb[2], metallic)];
         let (a, b) = env_brdf(n_v, rough);
         // The Environment light's shadow darkens its own diffuse and specular.
-        let sh = if m.receives_shadows { env_shadow(s, e, f.pos, ng, n) } else { 1.0 };
+        let sh = if m.receives_shadows { env_shadow(s, e, f.pos, ng, ng) } else { 1.0 };
         for c in 0..3 {
             let fs = f0[c] * a + b;
             out[c] += (irr[c] * rgb[c] * (1.0 - fs) * (1.0 - metallic) * m.diffuse_k + spec[c] * fs) * ao * sh;

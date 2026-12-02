@@ -561,7 +561,7 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         }
         var sh = 1.0;
         if (receives_shadows) {
-            sh = light_shadow(li, kind, l0.xyz, i32(l3.w), l4.x, i.pos, ng, n_l);
+            sh = light_shadow(li, kind, l0.xyz, i32(l3.w), l4.x, i.pos, ng, dot(ng, to_l));
         }
         let b = brdf(rgb, metallic, rough, spec_k, diff_k, n, v, to_l);
         acc = acc + b * l2.xyz * k * sh;
@@ -586,7 +586,7 @@ fn fs(i: VOut, @builtin(front_facing) front: bool) -> FOut {
         let fs = f0 * ab.x + vec3<f32>(ab.y);
         var esh = 1.0;
         if (receives_shadows) {
-            esh = env_shadow(i.pos, ng, n);
+            esh = env_shadow(i.pos, ng, ng);
         }
         acc = acc + (irr * rgb * (vec3<f32>(1.0) - fs) * (1.0 - metallic) * diff_k + spec * fs) * ao * esh;
     }
