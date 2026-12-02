@@ -433,8 +433,11 @@ impl Proj {
             }
             Some((x, y, Some(r))) => {
                 // Stay inside the face so neighbouring faces don't bleed in.
-                let x = x.clamp(r[0] + 0.5, r[2] - 0.5);
-                let y = y.clamp(r[1] + 0.5, r[3] - 0.5);
+                // A face under one pixel wide or high collapses to its centre (reversed
+                // bounds would panic in `clamp`).
+                let inset = |v: f64, lo: f64, hi: f64| if hi - lo >= 1.0 { v.clamp(lo + 0.5, hi - 0.5) } else { (lo + hi) / 2.0 };
+                let x = inset(x, r[0], r[2]);
+                let y = inset(y, r[1], r[3]);
                 img.sample_bilinear_clamped(x, y)
             }
         }
@@ -783,6 +786,9 @@ fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
     resize_frame(&mut b, gf(ctx, "outputFrameWidth", 0.0));
     b.img = per_eye(&b.img, layout(ctx), |e, _| {
         let (w, h) = (e.width, e.height);
+        if w == 0 || h == 0 {
+            return e.clone();
+        }
         // Output Frame Ratio: a frame of that width : height fitted in the middle of the layer.
         let (fw, fh) = if ratio > 0.0 {
             let r = ratio.clamp(0.05, 20.0);
@@ -1528,6 +1534,21 @@ mod tests {
                 let (px, py, _) = pr.pos(d, w, h).unwrap();
                 assert!((px - x).abs() < 1e-6 && (py - y).abs() < 1e-6, "kind {kind}: ({x},{y}) → ({px},{py})");
             }
+        }
+    }
+
+    #[test]
+    fn sphere_to_plane_survives_tiny_cube_faces_and_empty_images() {
+        for (w, h) in [(2u32, 2u32), (1, 1), (3, 2)] {
+            let img = sphere_img(w, h);
+            for fmt in 0..PROJECTIONS.len() as u32 {
+                let out = run_fx("ec.vr.spheretoplane", &[("inputFormat", Value::Enum(fmt))], img.clone(), 0.0, EffectEnv::default());
+                assert_eq!((out.img.width, out.img.height), (w, h));
+            }
+        }
+        for (w, h) in [(0u32, 0u32), (0, 4), (4, 0)] {
+            let out = run_fx("ec.vr.spheretoplane", &[("outputFrameRatio", Value::Scalar(2.0))], Image::new(w, h), 0.0, EffectEnv::default());
+            assert_eq!((out.img.width, out.img.height), (w, h));
         }
     }
 
