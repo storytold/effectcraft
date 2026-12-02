@@ -264,7 +264,7 @@ pub(crate) fn preview_compose(ctx: &EffectCtx, b: &mut Buf, orig: &Image) {
 
 /// How far the grain statistics read around a sample box: their high-pass subtracts a Gaussian
 /// of sigma 1.5, three box passes of radius 1 (`noise2::grain_stats_boxes`).
-const SAMPLE_REACH: usize = 3;
+pub(crate) const SAMPLE_REACH: usize = 3;
 
 /// Boxes (x, y, size in buffer px) where grain is sampled: the flattest of a grid of
 /// candidate boxes (real grain shows best where the picture has no detail). A box and the
@@ -630,8 +630,11 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             return b;
         }
     }
-    // The grain level measured in the sample boxes scales the smoothing.
-    let level = grain_level(sample.as_ref().unwrap_or(&b.img), &boxes);
+    // The grain level measured in the sample boxes scales the smoothing. A fixed Source Frame
+    // that is this frame is measured before Temporal Filtering, as it is from other frames
+    // (`self_at` gives the effect's input); Source Frame −1 (older projects) after it.
+    let fixed_now = crate::grain_shared::fixed_source_frame(ctx).then_some(&before);
+    let level = grain_level(sample.as_ref().or(fixed_now).unwrap_or(&b.img), &boxes);
     let passes = pr.f("noiseReductionSettings/passes").round().clamp(1.0, 8.0) as usize;
     let multichannel = pr.e("noiseReductionSettings/mode") == 0;
     let texture = (pr.f("fineTuning/texture") as f32).clamp(0.0, 1.0);

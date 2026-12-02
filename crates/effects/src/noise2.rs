@@ -8,7 +8,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::grain_shared::{
-    blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling_boxes, sampling_params,
+    blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling, sampling_boxes, sampling_params,
 };
 use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params};
 use crate::util::{Plane, gauss_plane, layer_or_self, premul, unpremul};
@@ -186,7 +186,7 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Sampling ▸ Source Frame: the source (and, for the compensation, this layer) is sampled
     // at that frame; the current one when it is this frame or can't be rendered.
     let source = layer_sample_frame(ctx, &b, "noiseSourceLayer").unwrap_or_else(|| layer_or_self(ctx, &b, "noiseSourceLayer", false, false));
-    let src_boxes = sampling_boxes(ctx, &source, b.scale, b.offset);
+    let (src_boxes, src_points): (Vec<_>, Vec<_>) = sampling(ctx, &source, b.scale, b.offset).into_iter().unzip();
     let box_col = ctx.params.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
     let own_img = || own_sample_frame(ctx, &b).unwrap_or_else(|| b.img.clone());
     if view == 1 || view == 2 {
@@ -205,21 +205,22 @@ fn match_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // No box with an opaque surround (a small layer inside transparent pixels) means no clean
     // sample: no grain to match, as After Effects applies none when its samples hold transparent
     // areas. The whole-image fallback of `grain_stats_boxes` would measure the edge again.
-    let clean_stats = |img: &Image, boxes: &[(usize, usize, usize)]| {
+    let clean_stats = |img: &Image, boxes: &[(usize, usize, usize)], points: &[usize]| {
         if boxes.is_empty() {
             return GrainStats::default();
         }
-        match sample_intensities(ctx, boxes.len()) {
+        match sample_intensities(ctx, points) {
             Some(weights) => weighted_stats(img, boxes, &weights),
             None => grain_stats_boxes(img, boxes),
         }
     };
-    let src_stats = clean_stats(&source, &src_boxes);
+    let src_stats = clean_stats(&source, &src_boxes, &src_points);
     let comp = (ctx.params.f("compensateForExistingNoise") / 100.0) as f32;
     // The own-layer boxes only matter for the compensation term; skip them when it is off.
     let own = if comp > 0.0 {
         let img = own_img();
-        clean_stats(&img, &sampling_boxes(ctx, &img, b.scale, b.offset))
+        let (boxes, points): (Vec<_>, Vec<_>) = sampling(ctx, &img, b.scale, b.offset).into_iter().unzip();
+        clean_stats(&img, &boxes, &points)
     } else {
         GrainStats::default()
     };

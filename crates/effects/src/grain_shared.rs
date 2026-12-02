@@ -118,12 +118,29 @@ fn manual(ctx: &EffectCtx) -> bool {
 }
 
 /// The sample boxes (x, y, size in buffer px) of the effect's Sampling settings in `img`, a
-/// buffer at `scale` and `offset`: the flattest boxes (Automatic), or boxes centred on the
-/// first Number of Samples (at most 10) Noise Sample Points, kept inside the image (Manual).
+/// buffer at `scale` and `offset`: see [`sampling`].
 pub(crate) fn sampling_boxes(ctx: &EffectCtx, img: &Image, scale: f64, offset: [f64; 2]) -> Vec<(usize, usize, usize)> {
+    sampling(ctx, img, scale, offset).into_iter().map(|(b, _)| b).collect()
+}
+
+/// Whether box `(x, y, s)` and the `SAMPLE_REACH` px around it are opaque in `img` (the rule
+/// automatic sampling applies: a transparent pixel there is black once unpremultiplied, and
+/// the grain statistics' high-pass would measure that edge as grain).
+fn opaque_surround(img: &Image, (x, y, s): (usize, usize, usize)) -> bool {
+    let reach = crate::noise::SAMPLE_REACH;
+    let (w, h) = (img.width as usize, img.height as usize);
+    let (x1, y1) = (x.saturating_add(s).saturating_add(reach).min(w), y.saturating_add(s).saturating_add(reach).min(h));
+    (y.saturating_sub(reach)..y1).all(|yy| (x.saturating_sub(reach)..x1).all(|xx| img.data.get(yy * w + xx).is_some_and(|p| p[3] > 0.5)))
+}
+
+/// The sample boxes with the index of the Noise Sample Point each came from: the flattest boxes
+/// (Automatic; indexed in order), or boxes centred on the first Number of Samples (at most 10)
+/// Noise Sample Points, kept inside the image, without those whose surround reaches transparent
+/// pixels (Manual).
+pub(crate) fn sampling(ctx: &EffectCtx, img: &Image, scale: f64, offset: [f64; 2]) -> Vec<((usize, usize, usize), usize)> {
     let s = sample_size(ctx, scale);
     if !manual(ctx) {
-        return crate::noise::sample_boxes(img, number_of_samples(ctx), s);
+        return crate::noise::sample_boxes(img, number_of_samples(ctx), s).into_iter().enumerate().map(|(i, b)| (b, i)).collect();
     }
     let (w, h) = (img.width as usize, img.height as usize);
     let s = s.min(w).min(h);
@@ -133,25 +150,32 @@ pub(crate) fn sampling_boxes(ctx: &EffectCtx, img: &Image, scale: f64, offset: [
     POINT_IDS
         .iter()
         .take(number_of_samples(ctx).min(POINT_IDS.len()))
-        .map(|id| {
+        .enumerate()
+        .map(|(i, id)| {
             let pt = ctx.params.get(id).map(Value::as_vec2).unwrap_or([0.0, 0.0]);
             let c = [pt[0] * scale + offset[0], pt[1] * scale + offset[1]];
             let corner = |v: f64, n: usize| {
                 let v = v - s as f64 * 0.5;
                 if v.is_finite() { v.round().clamp(0.0, n.saturating_sub(s) as f64) as usize } else { 0 }
             };
-            (corner(c[0], w), corner(c[1], h), s)
+            ((corner(c[0], w), corner(c[1], h), s), i)
         })
+        .filter(|(b, _)| opaque_surround(img, *b))
         .collect()
 }
 
-/// Match Grain's per-point Intensity weights of the manual sample boxes (`None` in Automatic
-/// sampling or without the controls).
-pub(crate) fn sample_intensities(ctx: &EffectCtx, n: usize) -> Option<Vec<f32>> {
+/// Match Grain's per-point Intensity weights of manual sample boxes from Noise Sample Points
+/// `points` (`None` in Automatic sampling or without the controls).
+pub(crate) fn sample_intensities(ctx: &EffectCtx, points: &[usize]) -> Option<Vec<f32>> {
     if !manual(ctx) || ctx.params.get(INTENSITY_IDS[0]).is_none() {
         return None;
     }
-    Some(INTENSITY_IDS.iter().take(n).map(|id| ctx.params.get(id).map(Value::as_f64).unwrap_or(1.0).max(0.0) as f32).collect())
+    Some(points.iter().map(|&i| INTENSITY_IDS.get(i).and_then(|id| ctx.params.get(id)).map(Value::as_f64).unwrap_or(1.0).max(0.0) as f32).collect())
+}
+
+/// The layer uses a fixed Source Frame (not −1, "the frame being rendered").
+pub(crate) fn fixed_source_frame(ctx: &EffectCtx) -> bool {
+    ctx.params.get("sampling/sourceFrame").is_some_and(|v| v.as_f64() >= 0.0)
 }
 
 /// The layer time of Sampling ▸ Source Frame (frames at the comp rate from the layer's start),
@@ -715,13 +739,21 @@ mod tests {
         assert_eq!(boxes[0], (6, 6, 9));
         assert_eq!(boxes[2], (55, 39, 9));
         // The buffer offset and scale place them in buffer pixels.
-        assert_eq!(sampling_boxes(&ctx, &Image::new(160, 120), 2.0, [10.0, 4.0])[0], (21, 15, 18));
-        assert_eq!(sample_intensities(&ctx, 3), Some(vec![1.0; 3]));
+        assert_eq!(sampling_boxes(&ctx, &Image::filled(160, 120, [0.5, 0.5, 0.5, 1.0]), 2.0, [10.0, 4.0])[0], (21, 15, 18));
+        // Transparent everywhere: no clean sample.
+        assert!(sampling_boxes(&ctx, &Image::new(160, 120), 2.0, [10.0, 4.0]).is_empty());
+        assert_eq!(sample_intensities(&ctx, &[0, 1, 2]), Some(vec![1.0; 3]));
+        // A box whose surround reaches transparent pixels is left out; the others keep their
+        // points (and so their Intensity).
+        let mut holed = img.clone();
+        holed.set(12, 3, [0.0; 4]);
+        let kept: Vec<usize> = sampling(&ctx, &holed, 1.0, [0.0, 0.0]).into_iter().map(|(_, i)| i).collect();
+        assert_eq!(kept, [1, 2]);
         // Automatic sampling ignores them.
         params.values.insert("sampling/samplingProcess".into(), Value::Enum(0));
         let ctx = EffectCtx { params: &params, time: 0.0, layer_size: [64.0, 48.0], seed: 0, adjustment: false, env: Default::default() };
         assert_eq!(sampling_boxes(&ctx, &img, 1.0, [0.0, 0.0]), crate::noise::sample_boxes(&img, 3, 9));
-        assert_eq!(sample_intensities(&ctx, 3), None);
+        assert_eq!(sample_intensities(&ctx, &[0, 1, 2]), None);
         // Match Grain's per-point Intensity scales each sample's grain: all 0, no grain.
         let h = host(noisy(64, 48, 0.1, 3));
         let env = EffectEnv { host: Some(&h), ..Default::default() };
