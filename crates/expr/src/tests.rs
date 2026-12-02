@@ -2009,7 +2009,7 @@ fn a_collapsed_essential_override_is_the_history_an_expression_reads() {
     let mut control = ids.prop(&essential::match_id(1), "Opacity", Value::Scalar(20.0));
     control.keys = vec![Keyframe::new(secs(0.0), Value::Scalar(20.0)), Keyframe::new(secs(1.0), Value::Scalar(80.0))];
     let mut group = ids.group(essential::GROUP, "Essential Properties");
-    group.kind = GroupKind::Essential { overridden: vec![control.uid] };
+    group.kind = GroupKind::Essential { overridden: vec![control.uid], bases: vec![] };
     group.children.push(control.into());
     instance.props.children.push(group.into());
     p.next_id = next;
