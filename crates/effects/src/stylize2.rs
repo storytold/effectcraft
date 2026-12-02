@@ -415,34 +415,46 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
+    // The tiled picture at tiling-space point (tx, ty) (origin at the original tile's corner),
+    // each tile flipped as the Tiling mode has it.
+    let tiled = |tx: f64, ty: f64| {
+        let (ix, mut fx) = tile_coord(tx, w);
+        let (iy, mut fy) = tile_coord(ty, h);
+        let odd = (ix + iy).rem_euclid(2) == 1;
+        let (flip_x, flip_y) = match mode {
+            1 => (ix.rem_euclid(2) == 1, iy.rem_euclid(2) == 1),
+            2 => (odd, false),
+            3 => (false, odd),
+            4 => (odd, odd),
+            _ => (false, false),
+        };
+        if flip_x {
+            fx = w - fx;
+        }
+        if flip_y {
+            fy = h - fy;
+        }
+        src.sample_bilinear(x0 + fx, y0 + fy)
+    };
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (ix, mut fx) = tile_coord(x as f64 + 0.5 - l, w);
-            let (iy, mut fy) = tile_coord(y as f64 + 0.5 - u, h);
-            let odd = (ix + iy).rem_euclid(2) == 1;
-            let (flip_x, flip_y) = match mode {
-                1 => (ix.rem_euclid(2) == 1, iy.rem_euclid(2) == 1),
-                2 => (odd, false),
-                3 => (false, odd),
-                4 => (odd, odd),
-                _ => (false, false),
-            };
-            if flip_x {
-                fx = w - fx;
-            }
-            if flip_y {
-                fy = h - fy;
-            }
+            let (tx, ty) = (x as f64 + 0.5 - l, y as f64 + 0.5 - u);
             *px = if blend > 0.0 {
-                let (tx, ty) = (fade(fx.min(w - fx), bw), fade(fy.min(h - fy), bh));
-                let row = |fy: f64| {
-                    let a = src.sample_bilinear(x0 + fx, y0 + fy);
-                    if tx > 0.0 { crate::util::lerp4(a, src.sample_bilinear(x0 + w - fx, y0 + fy), tx) } else { a }
+                // Blend with what the neighbouring tile shows at the mirror point across the
+                // nearest border (with that tile's own flip), so both sides meet on one colour.
+                let (_, lx) = tile_coord(tx, w);
+                let (_, ly) = tile_coord(ty, h);
+                let mx = if lx < w - lx { tx - 2.0 * lx } else { tx + 2.0 * (w - lx) };
+                let my = if ly < h - ly { ty - 2.0 * ly } else { ty + 2.0 * (h - ly) };
+                let (fx, fy) = (fade(lx.min(w - lx), bw), fade(ly.min(h - ly), bh));
+                let row = |ty: f64| {
+                    let a = tiled(tx, ty);
+                    if fx > 0.0 { crate::util::lerp4(a, tiled(mx, ty), fx) } else { a }
                 };
-                let a = row(fy);
-                if ty > 0.0 { crate::util::lerp4(a, row(h - fy), ty) } else { a }
+                let a = row(ty);
+                if fy > 0.0 { crate::util::lerp4(a, row(my), fy) } else { a }
             } else {
-                src.sample_bilinear(x0 + fx, y0 + fy)
+                tiled(tx, ty)
             };
         }
     });

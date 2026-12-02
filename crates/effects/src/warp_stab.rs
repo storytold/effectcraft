@@ -392,12 +392,15 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     let (ow, oh) = (((size[0] * sc).ceil() as u32).max(1), ((size[1] * sc).ceil() as u32).max(1));
     // Objective: Stabilize Target Layer warps the Target Layer's frame by this layer's analysis
     // (a layer shot alongside it, or a matching overlay); without a target the layer itself is
-    // stabilized.
+    // stabilized. The target is stretched over this layer's frame (so a proxy or a copy at
+    // another resolution lines up with the analysis) and resampled on a grid covering the whole
+    // frame: this layer's own buffer may cover only part of it.
     let target: Option<Buf> = (e(ctx.params, "advanced/objective") == 1)
         .then(|| {
             let lid = param(ctx.params, "advanced/targetLayer").and_then(Value::as_layer)?;
             let o = ctx.env.host?.layer(lid, true)?;
-            Some(Buf { img: crate::util::fit_layer(ctx, &buf, &o, true), offset: buf.offset, scale: buf.scale })
+            let grid = Buf { img: Image { width: ow, height: oh, data: vec![] }, offset: [0.0; 2], scale: sc };
+            Some(Buf { img: crate::util::fit_layer(ctx, &grid, &o, true), offset: grid.offset, scale: grid.scale })
         })
         .flatten();
     // Synthesized edges come from this layer's own neighbouring frames.
@@ -679,6 +682,41 @@ mod tests {
         assert_eq!(summary_key(&ps).unwrap(), before);
         ps.values.insert(ANALYSIS.into(), Value::Str(String::new()));
         assert!(analysis(&ps).is_none());
+    }
+
+    /// A Target Layer: red on the left half of the frame, green on the right.
+    struct Target;
+    impl crate::EffectHost for Target {
+        fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+            let img = crate::util::gen_image(64, 48, |x, _| if x < 32 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] });
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+    }
+
+    #[test]
+    fn stabilize_target_layer_covers_the_whole_frame() {
+        let json = analysis_json(10, 64.0, 48.0, |_| [0.0, 0.0]);
+        let mut ps = params(&json, 0, 1);
+        ps.values.insert("advanced/objective".into(), Value::Enum(1));
+        ps.values.insert("advanced/targetLayer".into(), Value::Layer(Some(7)));
+        let host = Target;
+        let ctx = EffectCtx {
+            params: &ps,
+            time: 2.0 / 25.0,
+            layer_size: [64.0, 48.0],
+            seed: 1,
+            adjustment: false,
+            env: EffectEnv { host: Some(&host), ..Default::default() },
+        };
+        // This layer's buffer covers only the left half of its frame (its content's bounds).
+        let out = render(&ctx, Buf { img: Image::filled(32, 48, [0.0, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 });
+        assert_eq!((out.img.width, out.img.height), (64, 48));
+        let (l, r) = (out.img.get(10, 24), out.img.get(50, 24));
+        assert!(l[0] > 0.99 && l[1] < 0.01, "left {l:?}");
+        assert!(r[1] > 0.99 && r[0] < 0.01, "the target's right half shows: {r:?}");
     }
 
     #[test]

@@ -157,3 +157,142 @@ fn new_parameters_follow_the_after_effects_order() {
         assert!(pos.windows(2).all(|w| w[0] < w[1]), "{name}: {pos:?}");
     }
 }
+
+// ---- Deferred review findings ----
+
+fn opaque(w: u32, h: u32, f: impl Fn(usize, usize) -> [f32; 3] + Sync) -> Image {
+    crate::util::gen_image(w, h, |x, y| {
+        let c = f(x, y);
+        [c[0], c[1], c[2], 1.0]
+    })
+}
+
+fn fx(id: &str, vals: &[(&str, Value)], img: Image) -> Image {
+    crate::run_fx(id, vals, img, 0.0, crate::EffectEnv::default()).img
+}
+
+/// Page Curl's corner drag puts the dragged corner on Fold Position whatever the curl radius:
+/// with the page flat behind the curl and with the corner still on the curl.
+#[test]
+fn page_curl_corner_drag_lands_the_corner_on_the_point_for_any_radius() {
+    let page = opaque(48, 40, |x, y| if x < 4 && y < 4 { [1.0, 0.0, 0.0] } else { [0.0, 0.0, 1.0] });
+    let target = (30.0, 25.0);
+    for radius in [0.5, 4.0, 15.0] {
+        let out = fx(
+            "ec.distort.ccpageturn",
+            &[("controls", Value::Enum(1)), ("foldPosition", Value::Vec2([target.0, target.1])), ("foldRadius", n(radius))],
+            page.clone(),
+        );
+        let (mut sx, mut sy, mut sw) = (0.0, 0.0, 0.0);
+        for y in 0..out.height {
+            for x in 0..out.width {
+                let p = out.get(x as i64, y as i64);
+                let w = (p[0] - p[2] - 0.3).max(0.0) as f64;
+                sx += w * (x as f64 + 0.5);
+                sy += w * (y as f64 + 0.5);
+                sw += w;
+            }
+        }
+        assert!(sw > 0.0, "radius {radius}: the corner is not visible");
+        let (cx, cy) = (sx / sw, sy / sw);
+        assert!((cx - target.0).hypot(cy - target.1) < 4.0, "radius {radius}: corner at ({cx:.1}, {cy:.1})");
+    }
+}
+
+/// Page Curl with the dragged corner still on its corner: the page is flat, so Render > Back
+/// Page shows nothing and the other render modes show the page unchanged.
+#[test]
+fn page_curl_corner_not_moved_shows_no_back_page() {
+    let page = image(48, 40);
+    let set = |render: u32| [("controls", Value::Enum(1)), ("foldPosition", Value::Vec2([0.0, 0.0])), ("render", Value::Enum(render))];
+    let back = fx("ec.distort.ccpageturn", &set(1), page.clone());
+    assert!(back.data.iter().all(|p| p[3] == 0.0), "Back Page of a flat page is empty");
+    for render in [0, 2] {
+        assert!(!differs(&fx("ec.distort.ccpageturn", &set(render), page.clone()), &page), "render {render}");
+    }
+}
+
+/// Edge Tile Repeat's Blend Borders blends with what the neighbouring tile really shows: with
+/// Unfold every border is already a mirror seam, so blending changes nothing.
+#[test]
+fn edge_tile_blend_borders_follows_the_neighbouring_tiles_flip() {
+    let src = opaque(48, 40, |x, y| [x as f32 / 48.0, y as f32 / 40.0, ((x * 7 + y * 3) % 11) as f32 / 11.0]);
+    let base = [("expandRight", n(30.0)), ("expandLeft", n(30.0)), ("expandDown", n(25.0)), ("expandUp", n(25.0)), ("tiling", Value::Enum(1))];
+    let mut blended = base.to_vec();
+    blended.push(("blendBorders", n(100.0)));
+    let (a, b) = (fx("ec.stylize.ccrepetile", &base, src.clone()), fx("ec.stylize.ccrepetile", &blended, src));
+    assert!(!differs(&a, &b), "Unfold borders are seamless, Blend Borders must leave them alone");
+}
+
+/// Plastic Shading's Ambient Light Color colours only the ambient term: a highlight keeps its
+/// colour, and the ambient share of the lighting is what changes.
+#[test]
+fn plastic_ambient_light_color_tints_only_the_ambient_term() {
+    let grey = [0.4f32, 0.4, 0.4];
+    let src = opaque(16, 12, |_, _| grey);
+    let base = [("height", n(0.0)), ("lightHeight", n(100.0)), ("ambient", n(100.0)), ("diffuse", n(0.0)), ("specular", n(100.0))];
+    let mut red = base.to_vec();
+    red.push(("ambientLightColor", Value::Color([1.0, 0.0, 0.0, 1.0])));
+    let (a, b) = (fx("ec.stylize.ccplastic", &base, src.clone()), fx("ec.stylize.ccplastic", &red, src));
+    let (pa, pb) = (a.get(8, 6), b.get(8, 6));
+    // Flat surface, no diffuse: the lighting is all ambient, so removing green and blue from the
+    // ambient light removes the surface's own green and blue but keeps the highlight's.
+    assert!((pa[0] - pb[0]).abs() < 1e-4, "red unchanged: {pa:?} vs {pb:?}");
+    for i in [1, 2] {
+        assert!(pb[i] > 0.1, "the highlight keeps its colour: {pb:?}");
+        assert!((pa[i] - grey[i] - pb[i]).abs() < 1e-4, "only the ambient term goes: {pa:?} vs {pb:?}");
+    }
+}
+
+/// Hexagonal Tiles' Lock Center Tile keeps the tile grid in place (centred on the layer) while
+/// Center moves the picture inside the tiles; off, the grid follows Center.
+#[test]
+fn hexagonal_tiles_lock_center_tile_keeps_the_grid_still() {
+    let src = opaque(48, 40, |x, y| [x as f32 / 48.0, y as f32 / 40.0, ((x * 7 + y * 3) % 11) as f32 / 11.0]);
+    let set = |lock: bool, center: [f64; 2]| [("radius", n(8.0)), ("center", Value::Vec2(center)), ("lockCenterTile", Value::Bool(lock))];
+    let locked = fx("ec.stylize.cchextile", &set(true, [18.0, 15.0]), src.clone());
+    let free = fx("ec.stylize.cchextile", &set(false, [18.0, 15.0]), src.clone());
+    // Locked: the tile at the layer's centre shows the picture around Center.
+    let want = src.get(18, 15);
+    assert!(locked.get(24, 20).iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} vs {want:?}", locked.get(24, 20));
+    // Free: the tile around Center shows it in place.
+    assert!(free.get(18, 15).iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-4));
+    assert!(differs(&locked, &free));
+    // With Center at the layer's centre both agree.
+    assert!(!differs(&fx("ec.stylize.cchextile", &set(true, [24.0, 20.0]), src.clone()), &fx("ec.stylize.cchextile", &set(false, [24.0, 20.0]), src)));
+}
+
+/// Plastic Shading with no ambient and no diffuse light: Ambient Light Color has no ambient
+/// term to colour, so it changes nothing.
+#[test]
+fn plastic_ambient_light_color_without_ambient_light_changes_nothing() {
+    let src = opaque(16, 12, |_, _| [0.4, 0.4, 0.4]);
+    let base = [("height", n(0.0)), ("ambient", n(0.0)), ("diffuse", n(0.0)), ("specular", n(0.0))];
+    let mut red = base.to_vec();
+    red.push(("ambientLightColor", Value::Color([1.0, 0.0, 0.0, 1.0])));
+    let (a, b) = (fx("ec.stylize.ccplastic", &base, src.clone()), fx("ec.stylize.ccplastic", &red, src));
+    assert!(!differs(&a, &b), "{:?} vs {:?}", a.get(8, 6), b.get(8, 6));
+}
+
+/// Plastic Shading lit by a coloured light: Ambient Light Color recolours the ambient light as
+/// it was lit, so channels the light colour already removed stay at zero (never negative).
+#[test]
+fn plastic_ambient_light_color_follows_the_light_colour() {
+    let src = opaque(16, 12, |_, _| [0.4, 0.4, 0.4]);
+    let base = [
+        ("height", n(0.0)),
+        ("lightColor", Value::Color([1.0, 0.0, 0.0, 1.0])),
+        ("lightIntensity", n(100.0)),
+        ("ambient", n(100.0)),
+        ("diffuse", n(100.0)),
+        ("specular", n(0.0)),
+    ];
+    let mut red = base.to_vec();
+    red.push(("ambientLightColor", Value::Color([1.0, 0.0, 0.0, 1.0])));
+    let (a, b) = (fx("ec.stylize.ccplastic", &base, src.clone()), fx("ec.stylize.ccplastic", &red, src));
+    let (pa, pb) = (a.get(8, 6), b.get(8, 6));
+    assert!((pa[0] - pb[0]).abs() < 1e-4, "red unchanged: {pa:?} vs {pb:?}");
+    for i in [1, 2] {
+        assert!(pb[i].abs() < 1e-4 && pa[i].abs() < 1e-4, "no green or blue to remove: {pa:?} vs {pb:?}");
+    }
+}

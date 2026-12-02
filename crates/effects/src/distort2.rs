@@ -654,12 +654,41 @@ fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // ---------------------------------------------------------------- Page Curl
 
+/// Page Curl corner drag: where the fold line sits, measured from the dragged point toward the
+/// corner `len` pixels away, so that the corner lands on the dragged point once the page wraps
+/// around a curl of radius `r`. Page material `u` pixels past the fold lands at `PI r - u` on
+/// the flat back page, or at `r sin(u / r)` (above the fold) while it is still on the curl.
+pub(crate) fn corner_fold_offset(len: f64, r: f64) -> f64 {
+    if !(len.is_finite() && r.is_finite()) || r <= 0.0 {
+        return len * 0.5;
+    }
+    if len >= PI * r {
+        return (len - PI * r) * 0.5;
+    }
+    // The corner is still on the curl: solve s + r sin((len - s) / r) = 0 for s in
+    // [len - PI r, 0], where the left side goes from negative to non-negative.
+    let g = |s: f64| s + r * ((len - s) / r).sin();
+    let (mut lo, mut hi) = (len - PI * r, 0.0);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if g(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mut f = b.to_px(ctx.params.v2("foldPosition"));
     let mut phi = ctx.params.f("foldDirection").to_radians();
+    let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
+    let render = ctx.params.e("render");
     // Controls: Classic UI takes Fold Position / Direction as set; a corner mode treats Fold
-    // Position as where that corner of the page has been dragged to, so the fold is the
-    // perpendicular bisector of the corner and the point and the corner side lifts.
+    // Position as where that corner of the page has been dragged to: the fold line is placed so
+    // that, after the page wraps around the curl of radius `r`, the corner lands exactly on
+    // that point, and the corner side lifts.
     let corner = match ctx.params.e("controls") {
         1 => Some((0.0, 0.0)),
         2 => Some((1.0, 0.0)),
@@ -674,15 +703,19 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let len = (vx * vx + vy * vy).sqrt();
         if len > 1e-6 {
             // n = (-sin phi, cos phi) must point from the dragged point to the corner.
-            phi = (-vx / len).atan2(vy / len);
-            f = ((c.0 + f.0) * 0.5, (c.1 + f.1) * 0.5);
+            let (nx, ny) = (vx / len, vy / len);
+            phi = (-nx).atan2(ny);
+            let s = corner_fold_offset(len, r);
+            f = (f.0 + s * nx, f.1 + s * ny);
         } else {
+            // The corner has not moved: the page lies flat, so there is no back page to show.
+            if render == 1 {
+                b.img.data.iter_mut().for_each(|p| *p = [0.0; 4]);
+            }
             return b;
         }
     }
-    let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
     let lam = ctx.params.f("lightDirection").to_radians();
-    let render = ctx.params.e("render");
     let bo = (ctx.params.f("backPageOpacity") / 100.0) as f32;
     let paper = ctx.params.color("paperColor");
     // The fold travels along `fd`; the lifted part lies on the other side (toward `n`).

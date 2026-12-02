@@ -278,10 +278,18 @@ impl BumpLight {
     /// Lit straight colour for surface normal `n`. Diffuse is normalised so that a flat surface
     /// keeps its colour; highlights add on top.
     fn shade(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3]) -> [f32; 3] {
+        self.shade_ambient(c, n, l, None)
+    }
+
+    /// [`Self::shade`] with the ambient term coloured by `ambient_color` (Ambient Light Color):
+    /// only the ambient share of the lighting changes; diffuse and highlights keep their colour.
+    fn shade_ambient(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3], ambient_color: Option<[f32; 3]>) -> [f32; 3] {
         let ndl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
         let flat = l[2].max(0.0);
         let base = self.ambient + self.diffuse * flat;
         let lit = if base > 1e-4 { (self.ambient + self.diffuse * ndl) / base } else { 1.0 };
+        // The ambient term's share of the normalised lighting (none when there is no light).
+        let ambient_share = if base > 1e-4 { self.ambient / base } else { 0.0 };
         let lit = 1.0 + (lit - 1.0) * self.intensity;
         // Blinn half vector with the viewer straight above.
         let hv = [l[0], l[1], l[2] + 1.0];
@@ -291,7 +299,14 @@ impl BumpLight {
         let mut o = [0.0f32; 3];
         for i in 0..3 {
             let hl_col = self.color[i] * (1.0 - self.metal) + c[i] * self.color[i] * self.metal;
-            o[i] = c[i] * lit * (1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0)) + spec * hl_col;
+            let light_col = 1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0);
+            // Ambient Light Color recolours the ambient contribution as it was lit (with the
+            // light's colour), never taking away more than the lighting put in.
+            let lit = match ambient_color {
+                Some(ac) => (lit + ambient_share * (ac[i] - 1.0)).max(0.0),
+                None => lit,
+            };
+            o[i] = c[i] * lit * light_col + spec * hl_col;
         }
         o
     }
@@ -346,8 +361,9 @@ fn plastic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let k = ctx.params.f("height") as f32 / 100.0 * 25.0;
     let light = BumpLight::from(ctx, &b);
-    // Ambient Light Color tints the ambient share of the lighting.
+    // Ambient Light Color tints only the ambient term of the lighting.
     let alc = ctx.params.color("ambientLightColor");
+    let ambient_color = (alc[..3] != [1.0, 1.0, 1.0]).then_some([alc[0], alc[1], alc[2]]);
     // Dust: specks of dirt that darken a share of the pixels.
     let dust = (ctx.params.f("dust") / 100.0).clamp(0.0, 1.0) as f32 * 0.25;
     let seed = ctx.seed;
@@ -359,14 +375,7 @@ fn plastic(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let (c, a) = unpremul(*px);
             let n = normal(&hf, x, y, k);
             let l = light.to_light(x as f64 + 0.5, y as f64 + 0.5);
-            let mut o = light.shade(c, n, l);
-            if alc[..3] != [1.0, 1.0, 1.0] {
-                let ndl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
-                let w = light.ambient / (light.ambient + light.diffuse * ndl).max(1e-4);
-                for i in 0..3 {
-                    o[i] *= 1.0 + (alc[i] - 1.0) * w;
-                }
-            }
+            let mut o = light.shade_ambient(c, n, l, ambient_color);
             if dust > 0.0 {
                 let h = crate::util::hash1(x as u32, y as u32, seed);
                 if h < dust {
@@ -405,12 +414,15 @@ fn hex_cell(x: f64, y: f64, r: f64) -> ((f64, f64), (i64, i64)) {
 /// Stable f64 hex-cell selection and source geometry for CPU and GPU renders.
 pub struct HexTile {
     r: f64,
+    /// Center: the point whose surrounding hexagon every tile shows.
     c: (f64, f64),
+    /// Where the tile grid is anchored (a tile is centred here): Center, or the layer's
+    /// centre with Lock Center Tile on.
+    g: (f64, f64),
     sn: f64,
     cs: f64,
     smear: f64,
     mode: u32,
-    lock: bool,
 }
 impl HexTile {
     /// No image pixels are read; only buffer geometry and parameters are used.
@@ -421,20 +433,18 @@ impl HexTile {
         let (sn, cs) = rot.sin_cos();
         let smear = (ctx.params.f("smearing") / 100.0).clamp(0.0, 1.0);
         let mode = ctx.params.e("render");
-        let lock = ctx.params.b("lockCenterTile");
-        Self { r, c, sn, cs, smear, mode, lock }
+        // Lock Center Tile: the tile grid stays where it is (centred on the layer) and moving
+        // Center slides the picture inside the tiles; off, the grid moves with Center.
+        let g = if ctx.params.b("lockCenterTile") { b.to_px([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]) } else { c };
+        Self { r, c, g, sn, cs, smear, mode }
     }
     /// Bilinear source position at a buffer pixel centre.
     pub fn source_at(&self, x: u32, y: u32) -> (f64, f64) {
-        let Self { r, c: (cx, cy), sn, cs, smear, mode, lock } = *self;
-        let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
+        let Self { r, c: (cx, cy), g: (gx, gy), sn, cs, smear, mode } = *self;
+        let (dx, dy) = (x as f64 + 0.5 - gx, y as f64 + 0.5 - gy);
         // Into the rotated tiling frame.
         let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
         let ((hx, hy), (qi, ri)) = hex_cell(u, v, r);
-        // Lock Center Tile: the middle hexagon keeps the original picture.
-        if lock && qi == 0 && ri == 0 {
-            return (x as f64 + 0.5, y as f64 + 0.5);
-        }
         let (mut lu, lv) = (u - hx, v - hy);
         let odd = (qi + ri).rem_euclid(2) == 1;
         match mode {
