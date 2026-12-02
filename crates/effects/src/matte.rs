@@ -145,11 +145,16 @@ fn refine(ctx: &EffectCtx, mut b: Buf, hard: bool) -> Buf {
     if chatter > 0.0 {
         let prev = frame_at(ctx.time - 1.0 / fps);
         let next = frame_at(ctx.time + 1.0 / fps);
+        // Chatter Reduction: how many frames each side are averaged in (1 = previous and next).
+        let reach = pr.get("chatterReduction").map_or(1.0, Value::as_f64).round().clamp(1.0, 4.0) as usize;
+        let outer: Vec<Plane> =
+            (2..=reach).filter_map(|k| Some((frame_at(ctx.time - k as f64 / fps)?, frame_at(ctx.time + k as f64 / fps)?))).flat_map(|(a, z)| [a, z]).collect();
         if let (Some(p), Some(n)) = (&prev, &next) {
             na.data.par_iter_mut().enumerate().for_each(|(i, v)| {
                 let (c, a, z) = (*v, p.data[i], n.data[i]);
                 let steady = (1.0 - (a - z).abs() / 0.5).clamp(0.0, 1.0);
-                *v = c + ((a + c + z) / 3.0 - c) * chatter * steady;
+                let mean = (a + c + z + outer.iter().map(|o| o.data[i]).sum::<f32>()) / (3 + outer.len()) as f32;
+                *v = c + (mean - c) * chatter * steady;
             });
         }
     }
@@ -246,6 +251,7 @@ pub fn specs() -> Vec<EffectSpec> {
     // Reduce Chatter and the motion-blur settings.
     let temporal = || {
         vec![
+            p("chatterReduction", "Chatter Reduction", num(1.0), slider(1.0, 4.0, 1.0, 4.0, 0)),
             p("reduceChatter", "Reduce Chatter", num(0.0), pct0()),
             check("useMotionBlur", "Use Motion Blur", false),
             p("motionBlur/motionBlurSamples", "Motion Blur Samples", num(16.0), slider(1.0, 64.0, 1.0, 64.0, 0)),
@@ -279,7 +285,7 @@ pub fn specs() -> Vec<EffectSpec> {
         p("feather", "Feather", num(0.0), pct0()),
         p("choke", "Choke", num(0.0), slider(-100.0, 100.0, -100.0, 100.0, 0)),
     ];
-    hard_params.extend(temporal());
+    hard_params.extend(temporal().into_iter().filter(|p| p.id != "chatterReduction"));
     hard_params.push(check("decontaminate", "Decontaminate Edge Colors", true));
     hard_params.extend(decon(&["decontaminationAmount", "extendWhereSmoothed", "increaseDecontaminationRadius", "viewDecontaminationMap"]));
     // Our extras: the analysed edge band's radius, alpha contrast and inversion.

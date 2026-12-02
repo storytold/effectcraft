@@ -55,6 +55,8 @@ pub const GROUPS: &[(&str, &str)] = &[
 ];
 
 pub const RESULTS: [&str; 2] = ["Smooth Motion", "No Motion"];
+/// Objective: stabilize this layer, or apply this layer's analysis to the Target Layer.
+pub const OBJECTIVES: [&str; 2] = ["Stabilize This Layer", "Stabilize Target Layer"];
 pub const METHODS: [&str; 4] = ["Position", "Position, Scale, Rotation", "Perspective", "Subspace Warp"];
 pub const FRAMINGS: [&str; 4] = ["Stabilize Only", "Stabilize, Crop", "Stabilize, Crop, Auto-scale", "Stabilize, Synthesize Edges"];
 
@@ -73,6 +75,7 @@ pub fn specs() -> Vec<EffectSpec> {
             p("borders/autoScale/actionSafeMargin", "Action-safe Margin", num(0.0), slider(0.0, 45.0, 0.0, 20.0, 0)),
             p("borders/additionalScale", "Additional Scale", num(100.0), slider(1.0, 1000.0, 50.0, 150.0, 0)),
             p("advanced/detailedAnalysis", "Detailed Analysis", Value::Bool(false), ParamUi::Checkbox),
+            p("advanced/fastAnalysis", "Fast Analysis", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/rollingShutterRipple", "Rolling Shutter Ripple", Value::Enum(0), popup(&["Automatic Reduction", "Enhanced Reduction"])),
             p("advanced/cropLessSmoothMore", "Crop Less <-> Smooth More", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 0)),
             p("advanced/synthesizeInputRange", "Synthesis Input Range (seconds)", num(1.0), slider(0.0, 10.0, 0.0, 5.0, 2)),
@@ -81,9 +84,12 @@ pub fn specs() -> Vec<EffectSpec> {
             p("advanced/edgeCropping/top", "Top", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
             p("advanced/edgeCropping/right", "Right", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
             p("advanced/edgeCropping/bottom", "Bottom", num(0.0), slider(0.0, 1000.0, 0.0, 50.0, 0)),
+            p("advanced/objective", "Objective", Value::Enum(0), popup(&OBJECTIVES)),
+            p("advanced/targetLayer", "Target Layer", Value::Layer(None), ParamUi::Layer),
             p("advanced/hideWarningBanner", "Hide Warning Banner", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/showTrackPoints", "Show Track Points", Value::Bool(false), ParamUi::Checkbox),
             p("advanced/trackPointSize", "Track Point Size", num(100.0), slider(0.0, 1000.0, 0.0, 200.0, 0)),
+            p("advanced/autoDeletePoints", "Auto-delete Points Across Time", Value::Bool(false), ParamUi::Checkbox),
             p(ANALYSIS, "Analysis", Value::Str(String::new()), ParamUi::Hidden),
             p(ANALYSIS_KEY, "Analysis Key", Value::Str(String::new()), ParamUi::Hidden),
         ],
@@ -384,7 +390,18 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
         None => inv.apply(p),
     };
     let (ow, oh) = (((size[0] * sc).ceil() as u32).max(1), ((size[1] * sc).ceil() as u32).max(1));
-    let synth = matches!(settings(ctx.params, 30.0).framing, Framing::SynthesizeEdges);
+    // Objective: Stabilize Target Layer warps the Target Layer's frame by this layer's analysis
+    // (a layer shot alongside it, or a matching overlay); without a target the layer itself is
+    // stabilized.
+    let target: Option<Buf> = (e(ctx.params, "advanced/objective") == 1)
+        .then(|| {
+            let lid = param(ctx.params, "advanced/targetLayer").and_then(Value::as_layer)?;
+            let o = ctx.env.host?.layer(lid, true)?;
+            Some(Buf { img: crate::util::fit_layer(ctx, &buf, &o, true), offset: buf.offset, scale: buf.scale })
+        })
+        .flatten();
+    // Synthesized edges come from this layer's own neighbouring frames.
+    let synth = target.is_none() && matches!(settings(ctx.params, 30.0).framing, Framing::SynthesizeEdges);
     let crop = [
         f(ctx.params, "advanced/edgeCropping/left").max(0.0),
         f(ctx.params, "advanced/edgeCropping/top").max(0.0),
@@ -393,7 +410,7 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     ];
     let valid = if synth { crop } else { [0.0, 0.0, size[0], size[1]] };
     let feather = if synth { f(ctx.params, "advanced/synthesizeEdgeFeather").max(0.0) } else { 0.0 };
-    let src = &buf;
+    let src = target.as_ref().unwrap_or(&buf);
     // Inside the frame, edge pixels extend to the frame's edge; outside it is transparent.
     let sample = |b: &Buf, q: [f64; 2]| {
         if q[0] < 0.0 || q[1] < 0.0 || q[0] > size[0] || q[1] > size[1] {
@@ -449,7 +466,22 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     }
     if b(ctx.params, "advanced/showTrackPoints") {
         let r = (2.5 * f(ctx.params, "advanced/trackPointSize") / 100.0 * sc).max(0.5);
+        // Auto-delete Points Across Time: keep only features that reappear (where the analysed
+        // motion puts them) in the previous or the next frame.
+        let persists = |q: &[f32; 2]| {
+            let p = [q[0] as f64, q[1] as f64];
+            [k.wrapping_sub(1), k + 1].into_iter().any(|j| {
+                a.frames.get(j).is_some_and(|fr| {
+                    let m = motion_between(&a, k, j).apply(p);
+                    fr.points.iter().any(|r| (r[0] as f64 - m[0]).hypot(r[1] as f64 - m[1]) <= 3.0)
+                })
+            })
+        };
+        let auto_delete = b(ctx.params, "advanced/autoDeletePoints");
         for q in &a.frames[k].points {
+            if auto_delete && !persists(q) {
+                continue;
+            }
             let Some(o) = pl.output_of(k, [q[0] as f64, q[1] as f64]) else { continue };
             dot(&mut out, [o[0] * sc, o[1] * sc], r, [0.25, 0.75, 1.0, 1.0]);
         }

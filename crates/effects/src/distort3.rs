@@ -154,6 +154,12 @@ fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let src = b.img.clone();
     let (w, hh) = (b.img.width as usize, b.img.height as usize);
     let span = (w.max(hh) as f64).max(1.0);
+    // Using: AE Lights replaces the effect's light with the comp's first light (none: unlit).
+    let (intensity, lc, point, lpos, lheight, ldir) = match crate::util::light_source(ctx, &b, "using") {
+        crate::util::LightSource::Effect => (intensity, lc, point, lpos, lheight, ldir),
+        crate::util::LightSource::Comp(Some(l)) => (1.0, [l.color[0], l.color[1], l.color[2], 1.0], l.point, l.pos, l.height_px / span * 100.0, l.to_light),
+        crate::util::LightSource::Comp(None) => (0.0, lc, false, lpos, lheight, ldir),
+    };
 
     // The source matte and the RGB refraction are separate in the oracle:
     // - the matte edge of a self step moves 5/9/14/18 px at Softness 5/10/20/40. A normal
@@ -367,11 +373,29 @@ fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad(grow.ceil().min(4096.0) as u32);
     }
     let floor = b.to_px(ctx.params.v2("floor"));
-    b.img = remap(&b.img, false, |x, y| {
-        let sy = floor.1 + (y - floor.1) * hinv;
-        let sx = floor.0 + (x - floor.0 - (floor.1 - y) * k) / xs;
-        Some((sx, sy))
-    });
+    let to_src = |x: f64, y: f64| (floor.0 + (x - floor.0 - (floor.1 - y) * k) / xs, floor.1 + (y - floor.1) * hinv);
+    b.img = remap(&b.img, false, |x, y| Some(to_src(x, y)));
+    // Set Color: the part of the layer rectangle the slant uncovers is filled with Color.
+    if ctx.params.b("setColor") {
+        let c = ctx.params.color("color");
+        let (lx, ly, lw, lh) = crate::util::layer_rect(ctx, &b);
+        for (y, row) in b.img.rows_mut().collect::<Vec<_>>() {
+            for (x, px) in row.iter_mut().enumerate() {
+                let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+                if fx < lx || fy < ly || fx > lx + lw || fy > ly + lh {
+                    continue;
+                }
+                let (sx, sy) = to_src(fx, fy);
+                if sx < lx || sy < ly || sx > lx + lw || sy > ly + lh {
+                    let under = premul([c[0], c[1], c[2]], c[3]);
+                    let k = 1.0 - px[3];
+                    for i in 0..4 {
+                        px[i] += under[i] * k;
+                    }
+                }
+            }
+        }
+    }
     b
 }
 
@@ -390,8 +414,14 @@ fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if l2 < 1e-12 || reach == 0.0 {
         return b;
     }
+    // Tip Type: Rounded smears beyond the end points (round caps); Flat stops at them.
+    let flat = ctx.params.e("tipType") == 1;
     b.img = remap(&b.img, false, |x, y| {
-        let t = (((x - from.0) * dx + (y - from.1) * dy) / l2).clamp(0.0, 1.0);
+        let raw = ((x - from.0) * dx + (y - from.1) * dy) / l2;
+        if flat && !(0.0..=1.0).contains(&raw) {
+            return Some((x, y));
+        }
+        let t = raw.clamp(0.0, 1.0);
         let (px, py) = (from.0 + dx * t, from.1 + dy * t);
         let d = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
         let w = (1.0 - d / radius).max(0.0);
@@ -931,6 +961,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("property", "Property", Value::Enum(0), popup(&crate::util::SRC_NAMES[..8])),
                 p("softness", "Softness", num(20.0), slider(0.0, 500.0, 0.0, 50.0, 1)),
                 p("cutAway", "Cut Away", num(25.0), pct()),
+                p("using", "Using", Value::Enum(0), popup(&["Effect Light", "AE Lights"])),
                 p("lightIntensity", "Light Intensity", num(100.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
                 p("lightColor", "Light Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("lightType", "Light Type", Value::Enum(0), popup(&["Distant Light", "Point Light"])),
@@ -984,6 +1015,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("stretching", "Stretching", Value::Bool(false), ParamUi::Checkbox),
                 p("height", "Height", num(100.0), slider(-1000.0, 1000.0, 0.0, 200.0, 1)),
                 p("floor", "Floor", pt(0.5, 1.0), ParamUi::Point),
+                p("setColor", "Set Color", Value::Bool(false), ParamUi::Checkbox),
+                p("color", "Color", col(0.0, 0.0, 0.0), ParamUi::Color),
             ],
             cc_slant,
         ),
@@ -995,6 +1028,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("to", "To", pt(0.65, 0.5), ParamUi::Point),
                 p("reach", "Reach", num(50.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("radius", "Radius", num(50.0), slider(0.0, 4000.0, 0.0, 400.0, 1)),
+                p("tipType", "Tip Type", Value::Enum(0), popup(&["Rounded", "Flat"])),
             ],
             cc_smear,
         ),

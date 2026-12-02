@@ -287,6 +287,23 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
+    // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
+    // single Jitter Speed, so the new speeds start from it.
+    let mut jitter_seed: Vec<(&str, f64)> = Vec::new();
+    if spec.id == "ec.transition.cardwipe" {
+        for (new, old) in [
+            ("positionJitter/yJitterSpeed", "positionJitter/jitterSpeed"),
+            ("positionJitter/zJitterSpeed", "positionJitter/jitterSpeed"),
+            ("rotationJitter/yRotJitterSpeed", "rotationJitter/rotJitterSpeed"),
+            ("rotationJitter/zRotJitterSpeed", "rotationJitter/rotJitterSpeed"),
+        ] {
+            if prop_at(g, new).is_none()
+                && let Some(pr) = prop_at(g, old)
+            {
+                jitter_seed.push((new, pr.value.as_f64()));
+            }
+        }
+    }
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
@@ -349,6 +366,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
+        }
+    }
+    for (id, v) in jitter_seed {
+        if let Some(pr) = prop_at(g, id) {
+            pr.value = Value::Scalar(v);
         }
     }
     if let Some(on) = back_self
@@ -731,6 +753,23 @@ mod tests {
             assert_eq!(g.get("backLayer").unwrap().ui, ParamUi::Layer);
             assert_eq!(g.get("backSelf").unwrap().value, Value::Bool(self_));
         }
+    }
+
+    #[test]
+    fn old_card_wipe_projects_seed_the_new_jitter_speeds_from_the_single_speed() {
+        let spec = find("ec.transition.cardwipe").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Card Wipe", [100.0, 50.0]);
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed", "rotationJitter/yRotJitterSpeed", "rotationJitter/zRotJitterSpeed"] {
+            let (grp, leaf) = id.split_once('/').unwrap();
+            take_prop(g.sub_mut(grp).unwrap(), leaf);
+        }
+        prop_at(&mut g, "positionJitter/jitterSpeed").unwrap().value = Value::Scalar(3.0);
+        prop_at(&mut g, "rotationJitter/rotJitterSpeed").unwrap().value = Value::Scalar(2.0);
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(prop_at(&mut g, "positionJitter/yJitterSpeed").unwrap().value, Value::Scalar(3.0));
+        assert_eq!(prop_at(&mut g, "positionJitter/zJitterSpeed").unwrap().value, Value::Scalar(3.0));
+        assert_eq!(prop_at(&mut g, "rotationJitter/zRotJitterSpeed").unwrap().value, Value::Scalar(2.0));
     }
 
     #[test]

@@ -41,6 +41,10 @@ fn rgb(c: [f32; 4]) -> [f32; 4] {
 // ---------------------------------------------------------------- CC Light Rays / Burst (generate2.rs)
 
 fn light_rays(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Toward Center or Allow Brightening off; the CPU effect renders it.
+    if ctx.params.e("direction") == 1 || !ctx.params.get("allowBrightening").is_none_or(|v| v.as_bool()) {
+        return None;
+    }
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
     let k = (pr.f("intensity") / 100.0 * 0.5).clamp(0.0, 0.95);
@@ -56,6 +60,10 @@ fn light_rays(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn light_burst(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Halo Alpha off; the CPU effect renders it.
+    if !ctx.params.get("haloAlpha").is_none_or(|v| v.as_bool()) {
+        return None;
+    }
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
     let inten = (pr.f("intensity") / 100.0) as f32;

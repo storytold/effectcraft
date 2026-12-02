@@ -195,7 +195,17 @@ pub(super) fn ocio_cst(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// The CDL the effect applies: the correction the File names (the one with CCC ID in a
+/// collection, else the first), or the Slope / Offset / Power / Saturation controls.
 pub(super) fn cdl_from_params(pr: &crate::Params) -> Cdl {
+    if let Some(x) = load_file(pr.s("file"))
+        && let super::lut::FileXform::Cdl(list) = &*x
+    {
+        let id = pr.s("cccId").trim();
+        if let Some((_, c)) = list.iter().find(|(i, _)| !id.is_empty() && i == id).or(list.first()) {
+            return *c;
+        }
+    }
     Cdl {
         slope: [pr.f("slopeRed"), pr.f("slopeGreen"), pr.f("slopeBlue")],
         offset: [pr.f("offsetRed"), pr.f("offsetGreen"), pr.f("offsetBlue")],

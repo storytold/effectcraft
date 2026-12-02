@@ -223,6 +223,12 @@ fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // ---- Strobe Light ----
 
+/// The seed of Strobe Light's random flashes: the effect's own seed moved by Random Seed (0 keeps
+/// it, so projects from before Random Seed flash as they did).
+pub fn strobe_seed(ctx: &EffectCtx) -> u32 {
+    ctx.seed.wrapping_add((ctx.params.f("randomSeed").round() as i64 as u32).wrapping_mul(0x9e37_79b9))
+}
+
 /// Whether Strobe Light flashes at `time` (also used by the GPU kernels).
 pub fn strobe_on(time: f64, duration: f64, period: f64, prob: f64, seed: u32) -> bool {
     if period <= 0.0 {
@@ -234,7 +240,8 @@ pub fn strobe_on(time: f64, duration: f64, period: f64, prob: f64, seed: u32) ->
 }
 
 fn strobe(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let on = strobe_on(ctx.time, ctx.params.f("strobeDuration"), ctx.params.f("strobePeriod"), ctx.params.f("randomStrobeProbability") / 100.0, ctx.seed);
+    let on =
+        strobe_on(ctx.time, ctx.params.f("strobeDuration"), ctx.params.f("strobePeriod"), ctx.params.f("randomStrobeProbability") / 100.0, strobe_seed(ctx));
     if !on {
         return b;
     }
@@ -353,6 +360,14 @@ fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
     let seg = std::f64::consts::TAU / n;
     let mirror = mode != 3;
+    // Floating Center: the pattern follows Center but keeps showing the middle of the layer,
+    // instead of the image around Center.
+    let origin = if ctx.params.b("floatingCenter") {
+        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+        (lx + lw * 0.5, ly + lh * 0.5)
+    } else {
+        c
+    };
     let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -362,7 +377,7 @@ fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if mirror && a > seg * 0.5 {
                 a = seg - a;
             }
-            *px = src.sample_bilinear_clamped(c.0 + r * (a + rot).cos(), c.1 + r * (a + rot).sin());
+            *px = src.sample_bilinear_clamped(origin.0 + r * (a + rot).cos(), origin.1 + r * (a + rot).sin());
         }
     });
     b
@@ -392,6 +407,11 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     if w < 1.0 || h < 1.0 {
         return b;
     }
+    // Blend Borders: within this share of the layer's size either side of a tile border the
+    // two edge pixels cross-fade, so both sides of the border meet on the same colour.
+    let blend = (ctx.params.f("blendBorders") / 100.0).clamp(0.0, 1.0);
+    let (bw, bh) = (blend * 0.5 * w, blend * 0.5 * h);
+    let fade = |d: f64, span: f64| if span > 0.0 && d < span { 0.5 * (1.0 - d / span) as f32 } else { 0.0 };
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
@@ -413,7 +433,17 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
             if flip_y {
                 fy = h - fy;
             }
-            *px = src.sample_bilinear(x0 + fx, y0 + fy);
+            *px = if blend > 0.0 {
+                let (tx, ty) = (fade(fx.min(w - fx), bw), fade(fy.min(h - fy), bh));
+                let row = |fy: f64| {
+                    let a = src.sample_bilinear(x0 + fx, y0 + fy);
+                    if tx > 0.0 { crate::util::lerp4(a, src.sample_bilinear(x0 + w - fx, y0 + fy), tx) } else { a }
+                };
+                let a = row(fy);
+                if ty > 0.0 { crate::util::lerp4(a, row(h - fy), ty) } else { a }
+            } else {
+                src.sample_bilinear(x0 + fx, y0 + fy)
+            };
         }
     });
     Buf { img: out, offset: [l, u], scale: s }
@@ -634,6 +664,7 @@ pub fn specs() -> Vec<EffectSpec> {
                     Value::Enum(0),
                     popup(&["Copy", "Add", "Subtract", "Multiply", "Difference", "Screen", "Lighten", "Darken"]),
                 ),
+                p("randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
             ],
             strobe,
         ),
@@ -675,6 +706,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("size", "Size", num(100.0), slider(1.0, 1000.0, 1.0, 400.0, 1)),
                 p("mirroring", "Mirroring", Value::Enum(0), popup(&["Flower", "Starlish", "Unfold", "Wheel", "Triangles"])),
                 p("rotation", "Rotation", num(0.0), ParamUi::Angle),
+                p("floatingCenter", "Floating Center", Value::Bool(false), ParamUi::Checkbox),
             ],
             kaleida,
         ),
@@ -687,6 +719,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("expandDown", "Expand Down", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("expandUp", "Expand Up", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("tiling", "Tiling", Value::Enum(0), popup(&["Repeat", "Unfold", "Checker Flip H", "Checker Flip V", "Checker Flip"])),
+                p("blendBorders", "Blend Borders", num(0.0), pct()),
             ],
             repetile,
         ),

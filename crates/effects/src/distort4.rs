@@ -35,7 +35,9 @@ fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, ren
 // ---------------------------------------------------------------- Dual Lens Warp
 
 fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0)];
+    // Finer Controls: both Amounts act at a tenth of their strength, for precise adjustment.
+    let finer = if ctx.params.b("finerControls") { 0.1 } else { 1.0 };
+    let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0 * finer), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0 * finer)];
     if knots.iter().all(|k| k.1 == 0.0) {
         return b;
     }
@@ -562,6 +564,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.distort.ccflomotion",
             "Dual Lens Warp",
             vec![
+                p("finerControls", "Finer Controls", Value::Bool(false), ParamUi::Checkbox),
                 p("knot1", "Knot 1", Value::Vec2([0.25, 0.5]), ParamUi::Point),
                 p("amount1", "Amount 1", num(50.0), slider(-400.0, 100.0, -100.0, 100.0, 1)),
                 p("knot2", "Knot 2", Value::Vec2([0.75, 0.5]), ParamUi::Point),
