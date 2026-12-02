@@ -78,8 +78,17 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
         }
         return;
     }
-    for c in w.children.iter().filter(|c| c.visible) {
-        draw_widget(app, ui, origin, win, c, acts);
+    // Toggle buttons side by side in a row with no spacing join into one segmented control.
+    let visible: Vec<&Widget> = w.children.iter().filter(|c| c.visible).collect();
+    let row = match w.orientation.as_str() {
+        "" => w.kind == WidgetKind::Group,
+        o => o == "row",
+    };
+    let segmented = row && w.spacing == Some(0.0);
+    let toggle = |c: Option<&&Widget>| segmented && c.is_some_and(|c| c.toggle && c.fixed_bounds.is_none());
+    for (i, c) in visible.iter().enumerate() {
+        let join = if toggle(Some(c)) { [i > 0 && toggle(visible.get(i.wrapping_sub(1))), toggle(visible.get(i + 1))] } else { [false; 2] };
+        draw_widget(app, ui, origin, win, c, join, acts);
     }
 }
 
@@ -88,7 +97,9 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
 /// script (replacing the default look, or on top of it when it called `drawOSControl()`) while
 /// buttons, checkboxes and radios still take clicks. Edits and clicks are appended to `acts` for
 /// [`perform`]; while a field or slider is in use its live value lives in egui temp data.
-fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, acts: &mut Vec<Act>) {
+/// `join` says whether a toggle button is joined to its left / right neighbour (square corners
+/// there: a segmented control).
+fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, join: [bool; 2], acts: &mut Vec<Act>) {
     let t = app.tokens;
     let services = app.session.services.clone();
     let rect = rect_of(origin, w.bounds);
@@ -130,7 +141,13 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             draw_children(app, ui, origin, win, w, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
-            let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, egui::Button::new(&w.text))).inner;
+            // A label too long for its button is cut short, never wrapped (ScriptUI buttons are one line).
+            let r = ui
+                .add_enabled_ui(w.enabled, |ui| {
+                    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+                    ui.put(rect, script_button(ui, w, join, &t))
+                })
+                .inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
@@ -261,6 +278,23 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     if custom && !w.kind.is_container() {
         paint_draw(ui, rect, &w.draw, &t, &*services);
     }
+}
+
+/// A button's look: the default button in the accent colour; a toggle button selected while
+/// pressed, its corners square where it joins a neighbour. The label is centred.
+fn script_button<'a>(ui: &egui::Ui, w: &'a Widget, join: [bool; 2], t: &Tokens) -> egui::Button<'a> {
+    let b = if w.is_default {
+        egui::Button::new(egui::RichText::new(&w.text).color(Color32::WHITE)).fill(if w.enabled { t.accent } else { t.accent.gamma_multiply(0.5) })
+    } else {
+        egui::Button::new(&w.text)
+    };
+    let b = if w.toggle { b.selected(w.checked) } else { b };
+    if join == [false; 2] {
+        return b;
+    }
+    let r = ui.style().visuals.widgets.inactive.corner_radius;
+    let (l, rr) = (if join[0] { 0 } else { r.nw }, if join[1] { 0 } else { r.ne });
+    b.corner_radius(egui::CornerRadius { nw: l, sw: l, ne: rr, se: rr })
 }
 
 /// A draw-list colour (`None` is the theme colour). Script colours are display (sRGB) values

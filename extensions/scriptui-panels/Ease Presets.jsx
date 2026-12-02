@@ -13,7 +13,7 @@
 // overall progress for shapes.
 //
 // Applied to selected keyframes, In eases each key's incoming side with the curve's in side, Out
-// its outgoing side with the curve's out side, In-Out both: a side is eased when it has a
+// its outgoing side with the curve's out side, Both does both: a side is eased when it has a
 // neighbouring key (selected or not; the neighbour isn't changed), its speeds scaled to the
 // segment on that side. So a selected pair gets the whole curve, and a single key works too.
 // Roving keys are skipped: they pass speed straight through (their sides stay linear), so an ease
@@ -201,7 +201,7 @@
     return out;
   }
 
-  // Ease the sides `mode` names ("In", "Out" or "In-Out") of every selected keyframe with `c`, in
+  // Ease the sides `mode` names ("In", "Out" or "Both") of every selected keyframe with `c`, in
   // one undo step: a side with a neighbouring key, scaled to the segment on that side. Returns
   // {eased, roving}: the number of keyframes eased, and of selected roving keyframes skipped.
   function applyCurve(c, mode, interpolation) {
@@ -253,22 +253,58 @@
 
   // ------------------------------------------------------------------ panel
 
+  // Presets on the left (in a frame with their Rename / Save / Delete buttons), the curve and
+  // its controls on the right, the status line under both.
   var ui = thisObj instanceof Panel ? thisObj : new Window("palette", "Ease Presets", undefined, { resizeable: true });
   ui.orientation = "column";
   ui.alignChildren = ["fill", "top"];
-  ui.spacing = 6;
+  ui.spacing = 8;
+  ui.margins = [10, 10, 10, 10];
 
   var user = loadUser();
   var working = BUILT_IN[0].curve;
   var refreshing = false;
 
-  var list = ui.add("listbox", undefined, [], { name: "presets" });
-  list.preferredSize = [220, 150];
+  var body = ui.add("group");
+  body.orientation = "row";
+  body.alignChildren = ["fill", "fill"];
+  body.spacing = 10;
+
+  var presetBox = body.add("panel", undefined, "Presets");
+  presetBox.orientation = "column";
+  presetBox.alignChildren = ["fill", "top"];
+  presetBox.spacing = 6;
+  presetBox.margins = [8, 14, 8, 8];
+
+  var list = presetBox.add("listbox", undefined, [], { name: "presets" });
+  list.preferredSize = [200, 214];
   list.helpTip = "Click a preset to apply it to the selected keyframes";
 
+  var nameField = presetBox.add("edittext", undefined, "", { name: "name" });
+  nameField.helpTip = "Preset name: type one, then Save (or Rename the selected preset)";
+
+  var edits = presetBox.add("group");
+  edits.orientation = "row";
+  edits.alignChildren = ["fill", "center"];
+  edits.spacing = 4;
+  function editButton(label, name, tip) {
+    var b = edits.add("button", undefined, label, { name: name });
+    b.preferredSize = [64, 24];
+    b.helpTip = tip;
+    return b;
+  }
+  var renameButton = editButton("Rename", "rename", "Rename the selected preset to the typed name");
+  var saveButton = editButton("Save", "save", "Save the curve as a preset with the typed name");
+  var deleteButton = editButton("Delete", "delete", "Delete the selected preset");
+
+  var right = body.add("group");
+  right.orientation = "column";
+  right.alignChildren = ["fill", "top"];
+  right.spacing = 6;
+
   // The working curve in the normalised value graph: keys at (0, 0) and (1, 1).
-  var graph = ui.add("group");
-  graph.preferredSize = [220, 110];
+  var graph = right.add("group");
+  graph.preferredSize = [248, 132];
   graph.onDraw = function () {
     var g = this.graphics, w = this.size.width, h = this.size.height;
     var lo = -0.35, hi = 1.35, m = 10;
@@ -308,38 +344,80 @@
     g.strokePath(accent);
   };
 
-  function field(row, label, name) {
-    row.add("statictext", undefined, label);
+  // A value as a slider with its number next to it (type any value in range into the number;
+  // the slider covers the usual ones). `places`: decimals shown.
+  var numbers = right.add("group");
+  numbers.orientation = "column";
+  numbers.alignChildren = ["fill", "center"];
+  numbers.spacing = 2;
+  function control(label, name, min, max, places, tip) {
+    var row = numbers.add("group");
+    row.orientation = "row";
+    row.spacing = 6;
+    var l = row.add("statictext", undefined, label);
+    l.preferredSize = [78, 16];
+    var s = row.add("slider", undefined, min, min, max, { name: name + "Slider" });
+    s.preferredSize = [112, 20];
+    s.helpTip = tip;
     var f = row.add("edittext", undefined, "", { name: name });
-    f.characters = 5;
-    return f;
+    f.characters = 4;
+    f.helpTip = tip;
+    s.onChanging = s.onChange = function () {
+      f.text = round(s.value, places);
+      onTyped();
+    };
+    return { field: f, slider: s, places: places };
   }
-  var outRow = ui.add("group");
-  var outInfluence = field(outRow, "Out %", "outInfluence");
-  var outSpeed = field(outRow, "Speed", "outSpeed");
-  var inRow = ui.add("group");
-  var inInfluence = field(inRow, "In %", "inInfluence");
-  var inSpeed = field(inRow, "Speed", "inSpeed");
+  var outInfluence = control("Out Influence", "outInfluence", MIN_INFLUENCE, 100, 1, "Out influence: how far into the segment the start's ease reaches (%)");
+  var outSpeed = control("Out Speed", "outSpeed", 0, 10, 2, "Out speed, relative to the segment's average (0 = at rest, 1 = linear)");
+  var inInfluence = control("In Influence", "inInfluence", MIN_INFLUENCE, 100, 1, "In influence: how far back into the segment the end's ease reaches (%)");
+  var inSpeed = control("In Speed", "inSpeed", 0, 10, 2, "In speed, relative to the segment's average (0 = at rest, 1 = linear)");
+  var CONTROLS = [outInfluence, outSpeed, inInfluence, inSpeed];
 
-  var modeRow = ui.add("group");
-  modeRow.add("statictext", undefined, "Ease");
-  var MODES = ["In", "Out", "In-Out"];
-  var mode = modeRow.add("dropdownlist", undefined, MODES, { name: "mode" });
-  mode.selection = 2;
-  mode.helpTip = "The sides of each selected keyframe to ease: incoming, outgoing or both";
+  // Which sides of each selected keyframe to ease: a segmented In / Out / Both switch (toggle
+  // buttons side by side, exactly one pressed).
+  var modeRow = right.add("group");
+  modeRow.orientation = "row";
+  modeRow.spacing = 6;
+  var modeLabel = modeRow.add("statictext", undefined, "Ease");
+  modeLabel.preferredSize = [78, 16];
+  var modeSwitch = modeRow.add("group");
+  modeSwitch.orientation = "row";
+  modeSwitch.spacing = 0;
+  var MODES = ["In", "Out", "Both"];
+  var MODE_TIPS = ["Ease each selected keyframe's incoming side", "Ease each selected keyframe's outgoing side", "Ease both sides of each selected keyframe"];
+  var mode = "Both";
+  var modeButtons = [];
+  function showMode() {
+    for (var i = 0; i < modeButtons.length; i++) modeButtons[i].value = MODES[i] === mode;
+  }
+  for (var mi = 0; mi < MODES.length; mi++) {
+    (function (m, tip) {
+      var b = modeSwitch.add("iconbutton", undefined, undefined, { name: "mode" + m, style: "toolbutton", toggle: true });
+      b.text = m;
+      b.preferredSize = [54, 24];
+      b.helpTip = tip;
+      b.onClick = function () {
+        mode = m;
+        showMode();
+      };
+      modeButtons.push(b);
+    })(MODES[mi], MODE_TIPS[mi]);
+  }
+  showMode();
 
-  var actions = ui.add("group");
+  var actions = right.add("group");
+  actions.orientation = "row";
+  actions.alignChildren = ["fill", "center"];
+  actions.spacing = 6;
   var applyButton = actions.add("button", undefined, "Apply", { name: "apply" });
+  applyButton.preferredSize = [128, 26];
+  applyButton.helpTip = "Ease the selected keyframes with the curve";
+  ui.defaultElement = applyButton;
   var fromKeys = actions.add("button", undefined, "From Keys", { name: "fromKeys" });
-  var nameRow = ui.add("group");
-  nameRow.alignChildren = ["fill", "center"];
-  var nameField = nameRow.add("edittext", undefined, "", { name: "name" });
-  nameField.characters = 14;
-  nameField.helpTip = "Preset name";
-  var saveButton = nameRow.add("button", undefined, "Save", { name: "save" });
-  var edits = ui.add("group");
-  var renameButton = edits.add("button", undefined, "Rename", { name: "rename" });
-  var deleteButton = edits.add("button", undefined, "Delete", { name: "delete" });
+  fromKeys.preferredSize = [114, 26];
+  fromKeys.helpTip = "Read the curve between two selected neighbouring keyframes";
+
   var status = ui.add("statictext", undefined, "", { name: "status" });
   status.alignment = ["fill", "top"];
 
@@ -348,17 +426,25 @@
     return String(Math.round(v * f) / f);
   }
 
+  // A control's slider at `v`, held to the slider's range.
+  function slide(ctl, v) {
+    ctl.slider.value = Math.min(ctl.slider.maxvalue, Math.max(ctl.slider.minvalue, v));
+  }
+
   function showCurve(c) {
     working = c;
-    outInfluence.text = round(c.outInfluence, 1);
-    outSpeed.text = round(c.outSpeed, 2);
-    inInfluence.text = round(c.inInfluence, 1);
-    inSpeed.text = round(c.inSpeed, 2);
+    var values = [c.outInfluence, c.outSpeed, c.inInfluence, c.inSpeed];
+    for (var i = 0; i < CONTROLS.length; i++) {
+      CONTROLS[i].field.text = round(values[i], CONTROLS[i].places);
+      slide(CONTROLS[i], values[i]);
+    }
   }
 
   // The curve typed into the fields (null when one isn't a number).
   function typedCurve() {
-    return sanitized(curve(parseFloat(outInfluence.text), parseFloat(outSpeed.text), parseFloat(inInfluence.text), parseFloat(inSpeed.text)));
+    var v = [];
+    for (var i = 0; i < CONTROLS.length; i++) v.push(parseFloat(CONTROLS[i].field.text));
+    return sanitized(curve(v[0], v[1], v[2], v[3]));
   }
 
   function presets() {
@@ -386,7 +472,7 @@
   }
 
   function apply(c, what) {
-    var m = mode.selection ? mode.selection.text : "In-Out";
+    var m = mode;
     // Linear is an interpolation type too, so its keys get diamond icons. Edited speeds
     // make a custom Bezier curve even while Linear remains selected in the list.
     var interpolation = list.selection && list.selection.text === "Linear" && c.outSpeed === 1 && c.inSpeed === 1 ? LINEAR : BEZIER;
@@ -407,11 +493,15 @@
     apply(all[i].curve, "“" + all[i].name + "”");
   };
 
+  // A typed number (or a moved slider) changes the working curve; the sliders follow the fields.
   var onTyped = function () {
     var c = typedCurve();
-    if (c) working = c;
+    if (!c) return;
+    working = c;
+    var values = [c.outInfluence, c.outSpeed, c.inInfluence, c.inSpeed];
+    for (var i = 0; i < CONTROLS.length; i++) slide(CONTROLS[i], values[i]);
   };
-  outInfluence.onChange = outSpeed.onChange = inInfluence.onChange = inSpeed.onChange = onTyped;
+  for (var ci = 0; ci < CONTROLS.length; ci++) CONTROLS[ci].field.onChange = onTyped;
 
   applyButton.onClick = function () {
     var c = typedCurve();

@@ -101,7 +101,11 @@ Supported controls: `panel`, `group`, `button`, `iconbutton`, `statictext`, `edi
 `tabbedpanel` / `tab` and `image`, with ScriptUI's automatic layout (`orientation`,
 `alignChildren`, `alignment`, `margins`, `spacing`, `preferredSize`), resource strings, event
 handlers (`onClick`, `onChange`, `onChanging`, `onClose`, `addEventListener`) and `onDraw` with
-ScriptUIGraphics. Mouse events (`addEventListener("mousedown" | "mouseup" | "mousemove" |
+ScriptUIGraphics. The window's default button (`defaultElement`; in a dialog without one, the
+button named or labelled `ok`) is drawn in the accent colour. An `iconbutton` made with
+`properties: {toggle: true}` flips its `value` when clicked and is drawn pressed while it is
+true; toggle buttons side by side in a row group with `spacing = 0` join into one segmented
+control. Mouse events (`addEventListener("mousedown" | "mouseup" | "mousemove" |
 "mouseover" | "mouseout" | "click", handler, capture?)`) reach the control under the pointer and
 its containers (capture, target, bubble; `stopPropagation()`), with a MouseEvent carrying
 `clientX`/`clientY` relative to the target, `button`, `detail` (click count) and the modifier
@@ -127,8 +131,9 @@ percent, and speed relative to the segment's average speed (1 = as fast as a str
 rest), so one curve fits any duration and change of value.
 
 * Click a preset to apply it to the selected keyframes of each selected property, in one undo
-  step. **Ease** chooses the sides (#1329): **In** eases each key's incoming side with the curve's
-  in side, **Out** its outgoing side with the curve's out side, **In-Out** (the default) both. A
+  step. The **In / Out / Both** switch chooses the sides (#1329): **In** eases each key's incoming
+  side with the curve's in side, **Out** its outgoing side with the curve's out side, **Both**
+  (the default) both. A
   side is eased when it has a neighbouring keyframe, selected or not (the neighbour doesn't
   change), with its speeds scaled to the segment on that side: per dimension, and along the
   motion path for spatial properties. So a single keyframe works, a selected pair gets the whole
@@ -136,8 +141,10 @@ rest), so one curve fits any duration and change of value.
   playing as it did (a Hold stays a Hold). Roving keyframes are skipped, and the status says how
   many: they pass speed straight through, so an ease on one wouldn't play (turn off Roving to
   ease it). The keys stay selected, so you can try another.
-* The drawing shows the working curve; type its numbers (Out % and Speed, In % and Speed) and
-  click Apply, or click From Keys to read the curve between the first selected pair of neighbouring keys.
+* The presets are on the left, framed with their Rename / Save / Delete buttons; the drawing on
+  the right shows the working curve. Set its Out and In influence and speed with the sliders (or
+  type a number next to one: the sliders cover influences of 0.1–100 % and speeds of 0–10, the
+  numbers take speeds within ±100) and click Apply, or click From Keys to read the curve between the first selected pair of neighbouring keys.
 * Save keeps the working curve under the typed name (replacing a preset of that name); Rename
   and Delete act on the selected preset of your own. The twelve built-in presets can't change.
 * User presets are kept with `app.settings` (section `Ease Presets`, key `userPresets`, in
