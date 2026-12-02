@@ -111,6 +111,8 @@ pub struct Renderer<'a> {
     through_lost: bool,
     /// Layer-space consumers must not use the viewport raster optimization.
     pub(crate) whole_raster: bool,
+    /// Original masked source of one correlated child/outer shutter sample. Only this layer may use it.
+    paired_effect_source: Option<(ItemId, u64, Tick, &'a Buf)>,
 }
 
 #[cfg(test)]

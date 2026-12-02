@@ -235,6 +235,25 @@ fn draw_layer_on(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas
     if opacity <= 0.0 {
         return Some(());
     }
+    if r.paired_effect_motion(ctx, layer) {
+        let backdrop = canvas.clone();
+        let mut accumulated = e.zeros(canvas.width, canvas.height);
+        r.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
+            let mut image = backdrop.clone();
+            draw_layer(e, sample, at, layer, &mut image)?;
+            accumulated = ops::warp(
+                e,
+                &accumulated,
+                &image,
+                &effectcraft_geom::Mat3::IDENTITY,
+                ops::WarpOptions { sampling: effectcraft_raster::Sampling::Nearest, mode: BlendMode::Normal, opacity: 1.0, seed: 0 },
+                Some(weight),
+            );
+            Some(())
+        })?;
+        *canvas = accumulated;
+        return Some(());
+    }
     if let Some(done) = draw_precomp(e, r, ctx, layer, canvas, opacity) {
         return done;
     }

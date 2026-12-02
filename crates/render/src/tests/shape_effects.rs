@@ -333,3 +333,90 @@ fn shape_effect_cache_tracks_returning_shutter_paths_with_the_same_center() {
         same_pixels(&render(&second, true), &expected);
     }
 }
+
+/// Original synthetic shape/precomp shutter paths; direction 1 cancels child motion, -1 adds to it.
+fn paired_motion_scene(direction: f64) -> (Project, ItemId, Tick) {
+    let (mut project, inner_id) = scene();
+    let time = FrameRate::FPS_30.tick_of(1);
+    let half_frame = Tick::from_seconds_f64(0.5 / 30.0);
+    let keys = |start: [f64; 3], end: [f64; 3]| vec![Keyframe::new(time - half_frame, Value::Vec3(start)), Keyframe::new(time + half_frame, Value::Vec3(end))];
+    let shutter = |comp: &mut effectcraft_project::Comp| {
+        comp.enable_motion_blur = true;
+        comp.shutter_angle = 360.0;
+        comp.shutter_phase = -180.0;
+        comp.motion_blur_samples = 16;
+        comp.motion_blur_adaptive_limit = 16;
+    };
+    let inner = project.comp_mut(inner_id).unwrap();
+    shutter(inner);
+    let shape = &mut inner.layers[0];
+    shape.switches.motion_blur = true;
+    shape.props.prop_mut("transform/position").unwrap().keys = keys([80.0, 50.0, 0.0], [120.0, 50.0, 0.0]);
+    let mut outer = inner.clone();
+    let mut precomp = build::layer(&mut project, &outer, "Counter-moving precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+    precomp.switches.collapse = true;
+    precomp.switches.motion_blur = true;
+    precomp.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+    precomp.props.prop_mut("transform/position").unwrap().keys = keys([20.0 * direction, 0.0, 0.0], [-20.0 * direction, 0.0, 0.0]);
+    outer.layers = vec![precomp].into();
+    let outer_id = project.add_item("Counter-motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+
+    (project, outer_id, time)
+}
+
+fn paired_sharp_average(project: &Project, comp_id: ItemId, time: Tick) -> Image {
+    let comp = project.comp(comp_id).unwrap();
+    let mut expected = Image::new(comp.width, comp.height);
+    let sharp = Renderer::new(project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    // Match the fixed shutter, including each time's real effect/placement rasterization.
+    for i in 0..16 {
+        let at = time + Tick::from_seconds_f64((i as f64 / 15.0 - 0.5) / 30.0);
+        let frame = sharp.comp_frame(comp_id, at);
+        for (dst, src) in expected.data.iter_mut().zip(frame.data) {
+            for channel in 0..4 {
+                dst[channel] += src[channel] / 16.0;
+            }
+        }
+    }
+    expected
+}
+
+/// Equal opposite child/precomp motion must pair at the same time rather than create ghost coverage.
+#[test]
+fn collapsed_shape_effect_motion_pairs_child_and_outer_shutter_times() {
+    let (project, outer_id, time) = paired_motion_scene(1.0);
+    let half_frame = Tick::from_seconds_f64(0.5 / 30.0);
+    let sharp = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
+    let before = sharp.comp_frame(outer_id, time - half_frame);
+    let after = sharp.comp_frame(outer_id, time + half_frame);
+    same_pixels(&before, &after);
+    assert!(before.get(100, 50)[3] > 0.99 && before.get(50, 50)[3] < 0.01, "paired shutter endpoints keep the rectangle stationary");
+    let actual = render_frame(&project, outer_id, time, 1.0);
+    assert!(
+        actual.get(100, 50)[3] > 0.99 && actual.get(50, 50)[3] < 0.01,
+        "equal opposite motion must not create cross-time ghost coverage: center {:?}, fringe {:?}",
+        actual.get(100, 50),
+        actual.get(50, 50)
+    );
+    same_pixels(&actual, &paired_sharp_average(&project, outer_id, time));
+}
+
+/// The paired path still blurs real net motion, also when a caller shares the ordinary layer cache.
+#[test]
+fn collapsed_shape_effect_motion_keeps_non_cancelling_blur_with_a_shared_cache() {
+    let cache = LayerCache::default();
+    for direction in [-1.0, 1.0, -1.0] {
+        let (project, comp_id, time) = paired_motion_scene(direction);
+        let expected = paired_sharp_average(&project, comp_id, time);
+        let mut renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        renderer.cache = Some(&cache);
+        let actual = renderer.comp_frame(comp_id, time);
+        if direction < 0.0 {
+            let sharp = Renderer::new(&project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() }).comp_frame(comp_id, time);
+            assert!(sharp.get(50, 50)[3] < 0.01 && expected.get(50, 50)[3] > 0.05, "the control must need actual motion blur");
+            assert!(actual.get(50, 50)[3] > 0.05, "pairing must retain real non-cancelling motion");
+        }
+        same_pixels(&actual, &expected);
+        same_pixels(&renderer.comp_frame(comp_id, time), &expected);
+    }
+}

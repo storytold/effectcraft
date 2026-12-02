@@ -194,6 +194,7 @@ impl<'a> Renderer<'a> {
             through: [None; MAX_THROUGH],
             through_lost: false,
             whole_raster: false,
+            paired_effect_source: None,
         }
     }
 
@@ -331,6 +332,7 @@ impl<'a> Renderer<'a> {
             through_lost: false,
             // Effects and nested renders need whole layer-space pixels.
             whole_raster: true,
+            paired_effect_source: None,
             ..*self
         }
     }
@@ -1448,7 +1450,7 @@ impl<'a> Renderer<'a> {
     }
 
     /// Source → masks, clamped/quantised to the project depth.
-    fn masked_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+    pub(crate) fn masked_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
         let (mut buf, quantized) = match self.content_times(ctx, layer) {
             Some(times) => (self.blurred_source(ctx, layer, &times)?, false),
             None => (self.source_with(ctx, layer, true)?, Self::prequantized_footage(layer)),
@@ -1462,6 +1464,12 @@ impl<'a> Renderer<'a> {
         Some(buf)
     }
 
+    /// Only the sampled layer at this exact time may reuse the original masked source. Effects reading
+    /// another layer or a historical input still render that input through its ordinary source path.
+    pub(crate) fn paired_effect_source_for(&self, ctx: &EvalCtx, layer: &Layer) -> Option<&Buf> {
+        self.paired_effect_source.filter(|(comp, id, time, _)| *comp == ctx.comp_id && *id == layer.id.0 && *time == ctx.time).map(|(_, _, _, source)| source)
+    }
+
     /// Shape masks stay in layer space. Their result is placed in comp coordinates before
     /// effects. The effect stack grows the painted rectangle to its logical
     /// comp-sized bounds when an effect needs that coverage.
@@ -1471,7 +1479,10 @@ impl<'a> Renderer<'a> {
         }
         // Keep the existing content and mask motion-blur policy in layer space. Reuse that
         // source for the placement samples, so masks are rasterised once with their own mode.
-        let source = self.masked_source(ctx, layer)?;
+        let source = match self.paired_effect_source_for(ctx, layer) {
+            Some(source) => std::borrow::Cow::Borrowed(source),
+            None => std::borrow::Cow::Owned(self.masked_source(ctx, layer)?),
+        };
         let times = self.effect_source_times(ctx, layer);
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
         let x0 = -source.offset[0] / source.scale;

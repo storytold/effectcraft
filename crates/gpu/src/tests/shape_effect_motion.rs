@@ -92,3 +92,57 @@ fn returning_shape_transform_effects_keep_native_cpu_gpu_motion_blur_and_cache()
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
+
+/// Original small collapsed-shape fixtures: counter-motion cancels, co-motion must still blur.
+#[test]
+fn collapsed_shape_effect_motion_pairs_native_cpu_gpu_samples() {
+    let Some(gpu) = gpu() else { return };
+    let cache = LayerCache::default();
+    for direction in [1.0, -1.0] {
+        let (mut s, time) = scene(false, 0.0);
+        let half_frame = Tick::from_seconds_f64(0.5 / 30.0);
+        let keys =
+            |start: [f64; 3], end: [f64; 3]| vec![Keyframe::new(time - half_frame, Value::Vec3(start)), Keyframe::new(time + half_frame, Value::Vec3(end))];
+        let inner_id = s.cid;
+        let inner = s.p.comp_mut(inner_id).unwrap();
+        inner.motion_blur_samples = 16;
+        inner.motion_blur_adaptive_limit = 16;
+        inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys([36.5, 30.5, 0.0], [60.5, 30.5, 0.0]);
+        let mut outer = inner.clone();
+        let mut precomp = build::layer(&mut s.p, &outer, "Paired precomp", LayerSource::Comp { item: inner_id }, (outer.width, outer.height), None);
+        precomp.switches.collapse = true;
+        precomp.switches.motion_blur = true;
+        set(&mut precomp, "transform/anchor", Value::Vec3([0.0; 3]));
+        precomp.props.prop_mut("transform/position").unwrap().keys = keys([12.0 * direction, 0.0, 0.0], [-12.0 * direction, 0.0, 0.0]);
+        outer.layers = vec![precomp].into();
+        s.cid = s.p.add_item("Paired motion", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+        let sharp = Renderer::new(&s.p, &Pattern, RenderOpts { motion_blur: false, ..Default::default() });
+        let mut reference = Image::new(s.comp.width, s.comp.height);
+        for i in 0..16 {
+            let frame = sharp.comp_frame_cpu(s.cid, time + Tick::from_seconds_f64((i as f64 / 15.0 - 0.5) / 30.0));
+            for (dst, src) in reference.data.iter_mut().zip(frame.data) {
+                for channel in 0..4 {
+                    dst[channel] += src[channel] / 16.0;
+                }
+            }
+        }
+        let mut cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..Default::default() });
+        cpu.cache = Some(&cache);
+        let host = cpu.comp_frame_cpu(s.cid, time);
+        let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..Default::default() });
+        renderer.cache = Some(&cache);
+        renderer.accel = Some(gpu);
+        let before = gpu.ctx.transfer_stats();
+        let device = gpu.render(&renderer, s.cid, time).expect("resident paired frame");
+        if gpu.ctx.name.ends_with("(Vulkan)") {
+            assert_eq!(gpu.ctx.transfer_stats().readbacks - before.readbacks, 1, "paired effects remain resident until final readback");
+        }
+        if direction > 0.0 {
+            assert!(device.get(48, 30)[3] > 0.99 && device.get(20, 30)[3] < 0.01, "counter-motion has no ghost coverage");
+        } else {
+            assert!(reference.get(20, 30)[3] > 0.05 && device.get(20, 30)[3] > 0.05, "real net motion must still blur");
+        }
+        same(&host, &reference);
+        same(&device, &reference);
+    }
+}

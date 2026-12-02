@@ -244,6 +244,9 @@ impl<'a> Renderer<'a> {
     /// effects. A returning path can agree at the content probe's first/middle/last times;
     /// inspect every bounded shutter sample without changing source or mask sampling.
     pub(crate) fn effect_source_times(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Vec<Tick>> {
+        if self.paired_effect_source_for(ctx, layer).is_some() {
+            return None;
+        }
         if let Some(times) = self.content_times(ctx, layer) {
             return Some(times);
         }
@@ -260,6 +263,64 @@ impl<'a> Renderer<'a> {
         let first = matrix(*times.first()?);
         let moves = times.iter().skip(1).any(|t| matrix(*t) != first);
         moves.then_some(times)
+    }
+
+    /// Whether a comp-space shape effect needs child and collapsed-ancestor motion sampled together.
+    /// A single pre-averaged child buffer would otherwise combine unrelated shutter times at placement.
+    pub fn paired_effect_motion(&self, ctx: &EvalCtx, layer: &Layer) -> bool {
+        if self.paired_effect_source.is_some()
+            || self.through_lost
+            || !ctx.effects_in_comp(layer)
+            || !self.mb_on(ctx, layer)
+            || !self.links().any(|link| link.blur)
+        {
+            return false;
+        }
+        let shutter = self.shutter(ctx);
+        if shutter.angle <= 0.0 {
+            return false;
+        }
+        let samples = if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize };
+        let (first_outer, first_time) = self.outer_at(ctx, shutter.offset(0, samples));
+        let first_child = ctx.at(first_time).layer_to_comp(layer).0;
+        let mut child_moves = false;
+        let mut outer_moves = false;
+        for i in 1..samples {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
+            child_moves |= ctx.at(time).layer_to_comp(layer).0 != first_child;
+            outer_moves |= outer != first_outer;
+        }
+        child_moves && outer_moves
+    }
+
+    /// Streams correlated effect/placement samples, keeping only one masked source and one result at a time.
+    /// Source/content and mask blur retain their original policy; only the baked transform and outer placement
+    /// advance together. The caller averages complete layer composites, including their blend and opacity.
+    pub fn sample_paired_effect_motion(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        mut draw: impl FnMut(&Renderer<'_>, &EvalCtx<'_>, f32) -> Option<()>,
+    ) -> Option<()> {
+        let source = self.masked_source(ctx, layer)?;
+        let shutter = self.shutter(ctx);
+        let minimum = if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize };
+        let samples = self.mb_samples(ctx, layer, &source).max(minimum);
+        for i in 0..samples {
+            let (outer, time) = self.outer_at(ctx, shutter.offset(i, samples));
+            let sample = Renderer {
+                outer,
+                through: [None; super::opts::MAX_THROUGH],
+                through_lost: false,
+                // These pixels also depend on the original masked source's context. Do not store them under
+                // an ordinary instantaneous-layer key or replace the unchanged renderer's cached buffers.
+                cache: None,
+                paired_effect_source: Some((ctx.comp_id, layer.id.0, time, &source)),
+                ..*self
+            };
+            draw(&sample, &ctx.at(time), 1.0 / samples as f32)?;
+        }
+        Some(())
     }
 
     /// The layer's source drawn at each of `times` and averaged (premultiplied) on the union of
@@ -335,7 +396,7 @@ impl<'a> Renderer<'a> {
     /// at least Samples Per Frame and at most the comp's Adaptive Sample Limit; a layer that
     /// does not move within the shutter is drawn once.
     fn mb_samples(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> usize {
-        if !self.blurred(ctx, layer) {
+        if self.paired_effect_source_for(ctx, layer).is_some() || !self.blurred(ctx, layer) {
             return 1;
         }
         let travel = self.shutter_travel(ctx, layer, buf);
@@ -459,6 +520,25 @@ impl<'a> Renderer<'a> {
         }
         if layer.switches.adjustment {
             self.draw_adjustment(ctx, layer, canvas, opacity);
+            return Region::Full;
+        }
+        if self.paired_effect_motion(ctx, layer) {
+            let backdrop = canvas.clone();
+            let mut accumulated = Image::new(canvas.width, canvas.height);
+            let mut sample_canvas = backdrop.clone();
+            let sampled = self.sample_paired_effect_motion(ctx, layer, |sample, at, weight| {
+                sample_canvas.data.clone_from(&backdrop.data);
+                sample.draw_layer(at, layer, &mut sample_canvas, blank);
+                for (dst, src) in accumulated.data.iter_mut().zip(&sample_canvas.data) {
+                    for channel in 0..4 {
+                        dst[channel] += src[channel] * weight;
+                    }
+                }
+                Some(())
+            });
+            if sampled.is_some() {
+                *canvas = accumulated;
+            }
             return Region::Full;
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
