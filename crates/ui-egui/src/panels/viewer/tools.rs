@@ -1,5 +1,6 @@
 use super::geometry::{cam_state, l2c, parent_inverse};
 use super::gesture::{Gesture, pen_id};
+use super::gizmo3d::{ARROW_GRAB, segment_distance};
 use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
@@ -11,12 +12,8 @@ pub(super) fn axis_drag(dir: [f64; 3], s: [f64; 2]) -> ([f64; 3], [f64; 3]) {
 
 /// The gizmo arrow under screen point `p`.
 pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2) -> Option<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])> {
-    let dist = |[a, b]: [Pos2; 2]| {
-        let ab = b - a;
-        let t = ((p - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
-        p.distance(a + ab * t)
-    };
-    hits.iter().filter(|h| dist(h.1) < 6.0).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
+    let dist = |s: [Pos2; 2]| segment_distance(p, s);
+    hits.iter().filter(|h| dist(h.1) < ARROW_GRAB).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
 }
 
 /// World to parent space for a 3D layer (identity without a parent).

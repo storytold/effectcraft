@@ -179,6 +179,11 @@ pub(super) fn handle_cursor(sq: &[Pos2], handle: usize) -> egui::CursorIcon {
         let e = at(handle - 3) - at(handle - 4);
         vec2(-e.y, e.x)
     };
+    resize_cursor(dir)
+}
+
+/// The resize pointer along the screen direction `dir`.
+pub(super) fn resize_cursor(dir: egui::Vec2) -> egui::CursorIcon {
     // Screen y points down: 45° is the south-east diagonal.
     let a = dir.y.atan2(dir.x).to_degrees().rem_euclid(180.0);
     if !(22.5..157.5).contains(&a) {

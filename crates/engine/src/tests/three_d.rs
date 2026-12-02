@@ -619,3 +619,18 @@ fn layout_panes_choose_their_view() {
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
 }
+
+/// The toolbar's Move | Rotate | Scale switch (`view.gizmoMode`): without a value it steps round
+/// the three, coming back to Move from the preferences' fourth choice, All together; an unknown
+/// mode is refused and changes nothing.
+#[test]
+fn the_gizmo_mode_steps_round_move_rotate_scale_and_refuses_unknown_modes() {
+    let mut s = Session::default();
+    let next = |s: &mut Session| s.execute("view.gizmoMode", json!({})).unwrap()["gizmoMode"].clone();
+    assert_eq!([next(&mut s), next(&mut s), next(&mut s), next(&mut s)], [json!("rotate"), json!("scale"), json!("move"), json!("rotate")]);
+    assert_eq!(s.execute("view.gizmoMode", json!({"value": "all"})).unwrap()["gizmoMode"], json!("all"));
+    assert_eq!(next(&mut s), json!("move"), "from All together the round starts again");
+    let e = s.execute("view.gizmoMode", json!({"value": "shear"})).unwrap_err().to_string();
+    assert!(e.contains("move") && e.contains("rotate") && e.contains("scale"), "{e}");
+    assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
+}
