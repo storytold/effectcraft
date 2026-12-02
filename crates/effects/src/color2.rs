@@ -980,7 +980,7 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
             });
             if blend > 0.0 {
                 let (orig, _) = unpremul(*px);
-                o = [0, 1, 2].map(|i| o[i] + (orig[i] - o[i]) * blend);
+                o = [0, 1, 2].map(|i| if blend >= 1.0 { orig[i] } else { o[i] + (orig[i] - o[i]) * blend });
             }
             *px = premul(o, a);
         }

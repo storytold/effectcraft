@@ -36,7 +36,11 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mut lpos = b.to_px(pr.v2("light/lightPosition"));
     let mut lz = pr.f("light/lightHeight") / 100.0 * span;
     let dir = refl + pr.f("light/lightDirection").to_radians();
-    let mut distant = [dir.cos() * 0.6, -dir.sin() * 0.6, pr.f("light/lightHeight") / 100.0];
+    let mut distant = {
+        let v = [dir.cos() * 0.6, -dir.sin() * 0.6, pr.f("light/lightHeight") / 100.0];
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1.0);
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
     match crate::util::light_source(ctx, &b, "light/using") {
         crate::util::LightSource::Effect => {}
         crate::util::LightSource::Comp(Some(l)) => {

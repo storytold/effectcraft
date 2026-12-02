@@ -470,6 +470,9 @@ pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Opt
             let mut acc = [0.0f32; 4];
             for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
                 if let Some((sx, sy)) = f(x as f64 + ox, y as f64 + oy) {
+                    // Pixels the warp leaves alone keep their exact value.
+                    let (px_x, px_y) = (x as f64 + ox, y as f64 + oy);
+                    let (sx, sy) = if (sx - px_x).abs() < 1e-9 && (sy - px_y).abs() < 1e-9 { (x as f64 + 0.5, y as f64 + 0.5) } else { (sx, sy) };
                     let s = sample(src, sx, sy, clamp);
                     for (a, v) in acc.iter_mut().zip(s) {
                         *a += v * 0.25;
