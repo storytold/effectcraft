@@ -156,11 +156,9 @@ fn arrow_keys_move_the_focus_with_the_camera_on_it_and_enter_opens_it() {
         let [x, y, w, hh] = h.state().auto.find("flowchart.mini.focus").expect("the focus is drawn").rect;
         egui::pos2(x + w / 2.0, y + hh / 2.0)
     };
-    let settle = |h: &mut Harness<'_, EffectcraftApp>| h.run_steps(20);
     let start = camera(&h);
-    // Right: Inner becomes the focus, in the camera's place.
+    // Right: Inner becomes the focus, in the camera's place on the next frame (no animation).
     key(&mut h, Key::ArrowRight, Modifiers::NONE);
-    settle(&mut h);
     assert_eq!(focus(&h), Some(c.inner));
     assert!((camera(&h) - start).length() < 1.0, "the camera stays on the focus");
     // Left goes back to Mid, then on to Main, which shows all its branches at once (Mid and Side)
@@ -168,16 +166,16 @@ fn arrow_keys_move_the_focus_with_the_camera_on_it_and_enter_opens_it() {
     key(&mut h, Key::ArrowLeft, Modifiers::NONE);
     assert_eq!(focus(&h), Some(c.mid));
     key(&mut h, Key::ArrowLeft, Modifiers::NONE);
-    settle(&mut h);
     assert_eq!(focus(&h), Some(c.main));
     assert!((camera(&h) - start).length() < 1.0, "the camera stays on the focus");
     for id in [c.mid, side, c.top] {
         assert!(shown(&h, &format!("flowchart.mini.{}", id.0)), "{id:?} is shown around Main");
     }
-    // Right goes back to Mid (where it came from), Down to its sibling Side, Up back to Mid.
+    // Right goes back to Mid (where it came from): the centre holds Mid alone, its sibling Side is
+    // not drawn there. Down steps to Side, Up back to Mid.
     key(&mut h, Key::ArrowRight, Modifiers::NONE);
     assert_eq!(focus(&h), Some(c.mid));
-    assert!(shown(&h, &format!("flowchart.mini.sibling.{}", side.0)), "Side is Mid's sibling, in its column");
+    assert!(!shown(&h, &format!("flowchart.mini.{}", side.0)), "only the focus is in the centre column");
     key(&mut h, Key::ArrowDown, Modifiers::NONE);
     assert_eq!(focus(&h), Some(side));
     key(&mut h, Key::ArrowUp, Modifiers::NONE);

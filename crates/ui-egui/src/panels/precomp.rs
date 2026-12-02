@@ -296,19 +296,12 @@ pub struct MiniFlowState {
     pub focus: Option<u64>,
     /// The comp the focus came from and whether the focus nests it (`true`: it moved to a comp
     /// that uses the previous one). The previous comp's other comps on that side are the focus's
-    /// siblings, in its column (Up / Down move between them).
+    /// siblings (Up / Down step to them; only the focus is drawn in the centre).
     #[serde(default)]
     pub from: Option<(u64, bool)>,
     /// Nodes whose next level is shown (paths from the focus).
     #[serde(default)]
     pub expanded: Vec<MiniNode>,
-    /// The camera has been placed since it opened (until then it jumps instead of easing).
-    #[serde(skip)]
-    pub placed: bool,
-    /// Where the new focus was, relative to the old one, when it moved: the flowchart slides from
-    /// there to its new place.
-    #[serde(skip)]
-    pub slide: Option<[f32; 2]>,
     /// The widget that had the keyboard focus when Tab opened it: it gets the focus back on close.
     #[serde(skip)]
     pub restore: Option<egui::Id>,
@@ -400,9 +393,9 @@ pub fn mini_columns(project: &Project, cid: ItemId, up: bool, expanded: &[MiniNo
 }
 
 /// Layout constants of the Mini-Flowchart.
-const MINI_COL_W: f32 = 150.0;
-const MINI_GAP: f32 = 64.0;
-const MINI_ROW: f32 = 34.0;
+const MINI_COL_W: f32 = 105.0;
+const MINI_GAP: f32 = 45.0;
+const MINI_ROW: f32 = 24.0;
 
 /// What the Mini-Flowchart shows around its focus comp.
 pub struct MiniLayout {
@@ -412,8 +405,8 @@ pub struct MiniLayout {
     pub ups: Vec<Vec<MiniEntry>>,
     /// The comps the focus nests (right), outward.
     pub downs: Vec<Vec<MiniEntry>>,
-    /// The centre column: the focus and its siblings (the other comps the previous focus is
-    /// linked to on that side), the focus at `centre`.
+    /// The focus and its siblings (the other comps the previous focus is linked to on that side),
+    /// the focus at `centre`: Up / Down step along it. Only the focus is drawn in the centre.
     pub column: Vec<ItemId>,
     pub centre: usize,
 }
@@ -452,50 +445,47 @@ impl MiniLayout {
         vec2(x, y)
     }
 
-    /// The focus's centre relative to the flowchart's centre.
+    /// The focus's centre relative to the flowchart's centre (alone in its column).
     fn focus_offset(&self) -> egui::Vec2 {
-        self.offset(self.ups.len(), self.centre, self.column.len())
+        self.offset(self.ups.len(), 0, 1)
     }
 }
 
 /// Move the Mini-Flowchart's focus with an arrow key, as in After Effects: the comp it arrives on
 /// becomes the centre, showing all its branches at once (the comps that use it on the left, the
 /// comps it uses on the right). Left / Right step to a comp that uses / is used by the focus (back
-/// to the previous one first), Up / Down to its siblings in the centre column.
+/// to the previous one first), Up / Down to its siblings (the previous comp's other comps on that
+/// side), each drawn alone in the centre when it is the focus.
 pub fn mini_nav(state: &mut MiniFlowState, key: egui::Key, project: &Project, cid: ItemId) {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     let g = NestGraph::new(project);
     let l = mini_layout_in(&g, project, cid, state);
-    let here = l.focus_offset();
-    let first = |cols: &[Vec<MiniEntry>], back: Option<u64>| -> Option<(usize, usize, ItemId)> {
+    let first = |cols: &[Vec<MiniEntry>], back: Option<u64>| -> Option<ItemId> {
         let col = cols.first()?;
         let i = back.and_then(|b| col.iter().position(|e| e.id.0 == b)).unwrap_or(0);
-        Some((i, col.len(), col.get(i)?.id))
+        Some(col.get(i)?.id)
     };
-    let (target, from, there) = match key {
+    let (target, from) = match key {
         ArrowLeft => {
             let back = state.from.filter(|(_, up)| !*up).map(|(p, _)| p);
-            let Some((i, n, id)) = first(&l.ups, back) else { return };
-            (id, Some((l.focus.0, true)), l.offset(l.ups.len() - 1, i, n))
+            let Some(id) = first(&l.ups, back) else { return };
+            (id, Some((l.focus.0, true)))
         }
         ArrowRight => {
             let back = state.from.filter(|(_, up)| *up).map(|(p, _)| p);
-            let Some((i, n, id)) = first(&l.downs, back) else { return };
-            (id, Some((l.focus.0, false)), l.offset(l.ups.len() + 1, i, n))
+            let Some(id) = first(&l.downs, back) else { return };
+            (id, Some((l.focus.0, false)))
         }
         ArrowUp | ArrowDown => {
             let i = if key == ArrowUp { l.centre.checked_sub(1) } else { Some(l.centre + 1) };
-            let Some((i, id)) = i.and_then(|i| l.column.get(i).map(|id| (i, *id))) else { return };
-            (id, state.from, l.offset(l.ups.len(), i, l.column.len()))
+            let Some(id) = i.and_then(|i| l.column.get(i).copied()) else { return };
+            (id, state.from)
         }
         _ => return,
     };
     state.focus = Some(target.0);
     state.from = from;
     state.expanded.clear();
-    // The flowchart around the new focus starts where the new focus was and slides to the camera.
-    let d = there - here;
-    state.slide = Some([d.x, d.y]);
 }
 
 /// Expand or collapse a node's next level (collapsing forgets the expanded nodes inside it).
@@ -605,12 +595,14 @@ pub fn mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// Mini-Flowchart geometry: a comp's pill height, an edge stub's width (a target of 24 px or more)
-/// and the gap between a pill and its stub.
-const MINI_NODE_H: f32 = 24.0;
-const MINI_STUB_W: f32 = 26.0;
-const MINI_STUB_GAP: f32 = 4.0;
-const MINI_MARGIN: f32 = 10.0;
+/// Mini-Flowchart geometry: a comp's pill height, an edge stub's size, the gap between a pill and
+/// its stub, the popup's margin and the comp names' size.
+const MINI_NODE_H: f32 = 17.0;
+const MINI_STUB_W: f32 = 18.0;
+const MINI_STUB_H: f32 = 15.0;
+const MINI_STUB_GAP: f32 = 3.0;
+const MINI_MARGIN: f32 = 7.0;
+const MINI_TEXT: f32 = 8.5;
 
 /// What an edge stub at a comp's outer side says: the chain goes on (click or Space shows it),
 /// that level is shown (click hides it), or the chain ends there.
@@ -621,7 +613,7 @@ enum Stub {
     End,
 }
 
-/// A drawn Mini-Flowchart comp. `role`: 0 the focus, 1 a sibling of it, 2 another comp.
+/// A drawn Mini-Flowchart comp. `role`: 0 the focus, 2 another comp.
 struct Placed {
     entry: MiniEntry,
     rect: Rect,
@@ -651,7 +643,7 @@ impl Placed {
 
 fn stub_rect(r: Rect, left: bool) -> Rect {
     let x = if left { r.min.x - MINI_STUB_GAP - MINI_STUB_W } else { r.max.x + MINI_STUB_GAP };
-    Rect::from_min_size(pos2(x, r.center().y - 11.0), vec2(MINI_STUB_W, 22.0))
+    Rect::from_min_size(pos2(x, r.center().y - MINI_STUB_H / 2.0), vec2(MINI_STUB_W, MINI_STUB_H))
 }
 
 /// A link the way a nested comp flows into the comp that uses it: a curve from `a` to `b` with
@@ -660,10 +652,10 @@ fn mini_link(p: &egui::Painter, a: egui::Pos2, b: egui::Pos2, color: Color32) {
     let mx = (a.x + b.x) / 2.0;
     let dir = if b.x < a.x { -1.0 } else { 1.0 };
     let tip = b;
-    let base = pos2(b.x - dir * 7.0, b.y);
+    let base = pos2(b.x - dir * 5.0, b.y);
     let curve = [a, pos2(mx, a.y), pos2(mx, b.y), base];
-    p.add(egui::epaint::CubicBezierShape::from_points_stroke(curve, false, Color32::TRANSPARENT, Stroke::new(1.5, color)));
-    p.add(egui::Shape::convex_polygon(vec![tip, pos2(base.x, b.y - 4.0), pos2(base.x, b.y + 4.0)], color, Stroke::NONE));
+    p.add(egui::epaint::CubicBezierShape::from_points_stroke(curve, false, Color32::TRANSPARENT, Stroke::new(1.25, color)));
+    p.add(egui::Shape::convex_polygon(vec![tip, pos2(base.x, b.y - 3.0), pos2(base.x, b.y + 3.0)], color, Stroke::NONE));
 }
 
 /// Paint a stub (an arrow, a joined line or an end bar); a stub with a next level is a button.
@@ -673,8 +665,8 @@ fn mini_stub(ui: &mut egui::Ui, t: &Tokens, s: Rect, left: bool, kind: Stub, key
     let hovered = resp.as_ref().is_some_and(egui::Response::hovered);
     p.rect_filled(s, s.height() / 2.0, if hovered { t.row_selected } else { t.hover });
     let (inner, outer) = if left { (s.right_center(), s.left_center()) } else { (s.left_center(), s.right_center()) };
-    let (inner, outer) = (inner + vec2(if left { -4.0 } else { 4.0 }, 0.0), outer + vec2(if left { 5.0 } else { -5.0 }, 0.0));
-    let stroke = Stroke::new(1.5, t.text_dim);
+    let (inner, outer) = (inner + vec2(if left { -3.0 } else { 3.0 }, 0.0), outer + vec2(if left { 3.5 } else { -3.5 }, 0.0));
+    let stroke = Stroke::new(1.25, t.text_dim);
     match kind {
         // The picture flows leftward: on the left a comp's parents are further out, on the right
         // its precomps come in from further out.
@@ -684,11 +676,11 @@ fn mini_stub(ui: &mut egui::Ui, t: &Tokens, s: Rect, left: bool, kind: Stub, key
         }
         Stub::Shown => {
             p.line_segment([inner, outer], stroke);
-            p.circle_filled(s.center(), 2.5, t.text_dim);
+            p.circle_filled(s.center(), 2.0, t.text_dim);
         }
         Stub::End => {
             p.line_segment([inner, outer], stroke);
-            p.line_segment([outer - vec2(0.0, 6.0), outer + vec2(0.0, 6.0)], stroke);
+            p.line_segment([outer - vec2(0.0, 4.0), outer + vec2(0.0, 4.0)], stroke);
         }
     }
     let Some(resp) = resp else { return (false, None) };
@@ -708,11 +700,11 @@ fn mini_pill(ui: &mut egui::Ui, t: &Tokens, r: Rect, label: &str, focus: bool, a
     let ring = if focus || active { Stroke::new(if focus { 2.0 } else { 1.5 }, t.accent) } else { Stroke::new(1.0, t.text_faint) };
     p.rect_stroke(r, rad, ring, egui::StrokeKind::Inside);
     if focus {
-        p.rect_stroke(r.expand(4.0), rad + 4.0, Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
+        p.rect_stroke(r.expand(3.0), rad + 3.0, Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
     }
     let col = if focus { t.tab_text_active } else { t.text };
-    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), Tokens::ui(11.5), col);
-    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 16.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(label.to_owned(), Tokens::ui(MINI_TEXT), col);
+    job.wrap = egui::text::TextWrapping::truncate_at_width(r.width() - 12.0);
     let galley = p.layout_job(job);
     let elided = galley.elided;
     p.galley(r.center() - galley.size() / 2.0, galley, col);
@@ -730,14 +722,12 @@ fn mini_came_from(app: &EffectcraftApp, proj: &Project, cid: ItemId, focus: Item
     }
 }
 
-/// Place every comp of the layout in `rect`: the focus, its siblings, then each column outward.
+/// Place every comp of the layout in `rect`: the focus alone in the centre, then each column
+/// outward.
 fn mini_place(l: &MiniLayout, rect: Rect) -> Vec<Placed> {
     let place = |c: usize, i: usize, n: usize| Rect::from_center_size(rect.center() + l.offset(c, i, n), vec2(MINI_COL_W, MINI_NODE_H));
-    let centre = |id: ItemId| MiniEntry { key: MiniNode::default(), id, more: false, open: false };
-    let mut out = vec![Placed { entry: centre(l.focus), rect: place(l.ups.len(), l.centre, l.column.len()), role: 0 }];
-    for (i, id) in l.column.iter().enumerate().filter(|(i, _)| *i != l.centre) {
-        out.push(Placed { entry: centre(*id), rect: place(l.ups.len(), i, l.column.len()), role: 1 });
-    }
+    let centre = MiniEntry { key: MiniNode::default(), id: l.focus, more: false, open: false };
+    let mut out = vec![Placed { entry: centre, rect: place(l.ups.len(), 0, 1), role: 0 }];
     for (k, col) in l.ups.iter().enumerate() {
         for (i, e) in col.iter().enumerate() {
             out.push(Placed { entry: e.clone(), rect: place(l.ups.len() - 1 - k, i, col.len()), role: 2 });
@@ -751,8 +741,8 @@ fn mini_place(l: &MiniLayout, rect: Rect) -> Vec<Placed> {
     out
 }
 
-/// Draw the links under the comps: every comp to the comp one level in, the focus's siblings to
-/// the comp the focus came from, and the link back the way the focus came in the accent.
+/// Draw the links under the comps: every comp to the comp one level in, and the link back the way
+/// the focus came in the accent.
 fn mini_links(app: &EffectcraftApp, p: &egui::Painter, placed: &[Placed], came: Option<(u64, bool)>) {
     let t = &app.tokens;
     let mid = placed[0].rect;
@@ -770,16 +760,6 @@ fn mini_links(app: &EffectcraftApp, p: &egui::Painter, placed: &[Placed], came: 
             mini_link(p, pr, e.rect.right_center(), color);
         } else {
             mini_link(p, e.rect.left_center(), pr, color);
-        }
-    }
-    // The siblings link to the previous focus like the focus does.
-    let Some((prev, up)) = app.ui.mini_flow.from else { return };
-    let Some(pr) = placed.iter().find(|o| o.role == 2 && o.entry.key.path.len() == 1 && o.entry.key.up != up && o.entry.id.0 == prev) else { return };
-    for s in placed.iter().filter(|s| s.role == 1) {
-        if up {
-            mini_link(p, pr.rect.left_center(), s.rect.right_center(), t.text_dim);
-        } else {
-            mini_link(p, s.rect.left_center(), pr.rect.right_center(), t.text_dim);
         }
     }
 }
@@ -812,21 +792,18 @@ fn mini_nodes(
             mini_stub(ui, &t, stub_rect(focus.rect, left), left, Stub::End, &MiniNode::default());
         }
     }
-    let column = l.column.len();
     for (n, e) in placed.iter().enumerate() {
         let id = e.entry.id;
         let label = name(proj, id);
         let wid = egui::Id::unique(("mfc", e.entry.key.up, e.entry.key.path.clone(), e.role, id.0));
         let resp = mini_pill(ui, &t, e.rect, &label, e.role == 0, id == cid, wid);
         let spoken = tr_args("Composition: {}", &[&label]);
-        let (pos, size) = if e.role == 2 { (n + 1, placed.len()) } else { (n.min(column - 1) + 1, column) };
-        crate::a11y::list_item(&resp, &spoken, e.role == 0, pos, size);
+        crate::a11y::list_item(&resp, &spoken, e.role == 0, n + 1, placed.len());
         if named.insert(id.0) {
             autos.push((format!("flowchart.mini.{}", id.0), e.rect, label.clone()));
         }
         autos.push(match e.role {
             0 => ("flowchart.mini.focus".into(), e.rect, label.clone()),
-            1 => (format!("flowchart.mini.sibling.{}", id.0), e.rect, label.clone()),
             _ => (e.entry.key.automation_id(), e.rect, label.clone()),
         });
         let mut toggled = false;
@@ -863,33 +840,22 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let below = app.ui.mini_flow.below;
     let screen = ctx.content_rect();
     let n_cols = l.ups.len() + 1 + l.downs.len();
-    let tallest = l.ups.iter().chain(l.downs.iter()).map(Vec::len).chain([l.column.len()]).max().unwrap_or(1).max(1);
+    let tallest = l.ups.iter().chain(l.downs.iter()).map(Vec::len).max().unwrap_or(1).max(1);
     let empty = l.ups.is_empty() && l.downs.is_empty();
     let pad = 2.0 * (MINI_STUB_GAP + MINI_STUB_W);
-    let size = vec2(n_cols as f32 * MINI_COL_W + (n_cols - 1) as f32 * MINI_GAP + pad, tallest as f32 * MINI_ROW + if empty { 24.0 } else { 6.0 });
+    let size = vec2(n_cols as f32 * MINI_COL_W + (n_cols - 1) as f32 * MINI_GAP + pad, tallest as f32 * MINI_ROW + if empty { 17.0 } else { 4.0 });
     // The "camera" is locked on the focused comp, as in After Effects: it stays at `at` and the
-    // flowchart slides around it (eased) as the arrows move the focus.
+    // flowchart is redrawn around it as the arrows move the focus (no animation).
     let (pivot, pos) = if below {
         (Align2::RIGHT_TOP, pos2(at[0], at[1]))
     } else {
         let f = l.focus_offset();
         let (x, y) = (MINI_MARGIN + size.x / 2.0 + f.x, MINI_MARGIN + size.y / 2.0 + f.y);
-        let id = |k: &str| egui::Id::unique(("mini-flowchart-camera", k));
-        let st = &mut app.ui.mini_flow;
-        if !st.placed {
-            st.placed = true;
-            st.slide = Some([0.0, 0.0]);
-        }
-        if let Some([dx, dy]) = st.slide.take() {
-            ctx.animate_value_with_time(id("dx"), dx, 0.0);
-            ctx.animate_value_with_time(id("dy"), dy, 0.0);
-        }
-        let (dx, dy) = (ctx.animate_value_with_time(id("dx"), 0.0, 0.12), ctx.animate_value_with_time(id("dy"), 0.0, 0.12));
-        (Align2::LEFT_TOP, pos2(at[0] - x + dx, at[1] - y + dy))
+        (Align2::LEFT_TOP, pos2(at[0] - x, at[1] - y))
     };
     let mut result = (MiniClick::default(), Vec::new());
     let area = egui::Area::new(egui::Id::unique("mini-flowchart")).order(egui::Order::Foreground).constrain(true).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
-        egui::Frame::popup(ui.style()).fill(t.panel_bg).inner_margin(egui::Margin::same(10)).show(ui, |ui| {
+        egui::Frame::popup(ui.style()).fill(t.panel_bg).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
             // The popup grows with every expanded level (up to the screen): the scroll area
             // asks for the whole flowchart rather than the size it had when it opened.
             let (max_w, max_h) = ((screen.width() - 60.0).max(200.0), (screen.height() - 60.0).max(100.0));
@@ -905,7 +871,7 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
                             pos2(rect.center().x, rect.max.y - 2.0),
                             Align2::CENTER_BOTTOM,
                             tr("No nested compositions"),
-                            Tokens::ui(10.5),
+                            Tokens::ui(MINI_TEXT),
                             t.text_faint,
                         );
                     }

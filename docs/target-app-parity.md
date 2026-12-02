@@ -477,10 +477,11 @@ Mocha and Cineware are third-party and not counted.
   the comps that nest it on the left and the comps it nests on the right, joined by arrows. The
   active comp keeps the accent colour wherever it is; the focused comp is outlined.
 - The "camera" is locked on the focused comp: **Left / Right** move the focus to a comp that nests
-  / is nested by it (back the way it came first), and the flowchart slides around it so the focus
-  stays in place. The comp the focus arrives on shows all its branches at once (a comp that nests
-  several comps shows them all, without reopening the popup); **Up / Down** move between the
-  focus's siblings in its column. Comps are pills joined by curved links; every outer comp has a
+  / is nested by it (back the way it came first), and the flowchart is redrawn around it, without
+  animation, so the focus stays in place. The centre column holds the focus alone. The comp the
+  focus arrives on shows all its branches at once (a comp that nests several comps shows them all,
+  without reopening the popup); **Up / Down** step to the focus's siblings (the other comps the
+  previous focus links to on that side). Comps are pills joined by curved links; every outer comp has a
   stub at its outer side: an arrow when the chain goes on (click it to show that level, again to
   hide it), an end bar when it stops there. **Space** shows one more level of every shown comp,
   and once all are shown folds them back. The link back the way the focus came (at first, the
@@ -491,10 +492,9 @@ Mocha and Cineware are third-party and not counted.
   to the widget that had it; a click on a comp opens it, a click outside closes. Only unmodified
   keys are the popup's: Ctrl, Alt or Shift with an arrow or Enter stay with the shortcuts.
 - Automation ids: `flowchart.mini.<comp>` (first appearance of a comp), every node
-  `flowchart.mini.up|down.<comp>.<comp>…` (its path from the focus), `flowchart.mini.focus`,
-  `flowchart.mini.sibling.<comp>` and a node's expand stub
-  `….expand`; `ui.inspect` shows the focus and expanded branches as `ui.mini_flow`.
-  Tests: `crates/ui-egui/tests/ui_mini_flowchart.rs`.
+  `flowchart.mini.up|down.<comp>.<comp>…` (its path from the focus), `flowchart.mini.focus` and
+  a node's expand stub `….expand`; `ui.inspect` shows the focus and expanded branches as
+  `ui.mini_flow`. Tests: `crates/ui-egui/tests/it/ui_mini_flowchart.rs`.
 
 ### Update: M13.5 long-tail polish
 
