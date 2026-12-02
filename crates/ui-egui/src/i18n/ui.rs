@@ -10716,7 +10716,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Ova kopija ne sadrži kredite modela."),
     ("No nested compositions", "Nema unutrašnjih kompozicija"),
     ("No shortcut", "Nema prečaca"),
-    ("No unlocked layer selected", "Nije izabran zaključan sloj"),
+    ("No unlocked layer selected", "Nije izabran otključan sloj"),
     ("No video", "Nema videa"),
     ("None", "Ništa"),
     ("Not applied: tick it in the list to add it.", "Nije primijenjeno: obeleži ga u listi da ga dodaš."),
