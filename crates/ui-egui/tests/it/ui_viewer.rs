@@ -2170,6 +2170,33 @@ fn puppet_starch_drag_onto_unmeshed_art_meshes_it() {
     }
 }
 
+/// A press-drag with the Starch or Overlap tool that ends off the art, where a click places
+/// nothing, adds no mesh: the pin stays on the pressed piece's mesh. The release used to mesh the
+/// unmeshed art nearest the pointer, which a click there never does. Still one undo step.
+#[test]
+fn puppet_starch_drag_released_off_the_art_adds_no_mesh() {
+    for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        for x in [[0, 25], [55, 80]] {
+            s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+        }
+        // Only the left piece has a mesh; the right piece is the unmeshed art nearest the release.
+        s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap();
+        h.run_steps(3);
+        let undo = h.state().session.history.undo.len();
+        // Released right of the Box (layer (130, 40)), on empty canvas.
+        let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [410.0, 180.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        let meshes = info["meshes"].as_array().unwrap().clone();
+        assert_eq!(meshes.len(), 1, "{kind}: a release off the art makes no mesh: {info}");
+        let kinds: Vec<String> = meshes[0]["pins"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(kinds, ["position", kind], "{kind}: the pin stays on the pressed piece's mesh");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+    }
+}
+
 /// Filled circles painted this frame (flattening nested shape lists).
 fn circles(h: &Harness<'_, EffectcraftApp>) -> Vec<egui::epaint::CircleShape> {
     fn walk(s: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {

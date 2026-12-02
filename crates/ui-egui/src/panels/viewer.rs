@@ -1190,6 +1190,13 @@ fn led_by_a_moved_ancestor(comp: &Comp, layers: &[MoveLayer]) -> Vec<bool> {
 
 /// Starts the gesture a new primary drag begins (pan, move, scale, a handle, a vertex, a marquee),
 /// unless an overlay claimed the press.
+/// The Puppet layer a pin tool's click at comp point `cpt` puts a pin on: the one whose mesh is
+/// under it, else one whose art is under it and takes a pin there. A press, a click and the end of
+/// a drag that placed a pin all ask this, so they agree on where a pin goes.
+fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, super::puppet_tool::Overlay)], cpt: [f64; 2]) -> Option<LayerId> {
+    super::puppet_tool::target(ectx, layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt))
+}
+
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let comp_rect = v.comp_rect;
     let zoom = v.zoom;
@@ -1218,9 +1225,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| {
-            layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt)
-        })
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
     if resp.drag_started()
         && !text_owns
@@ -1763,6 +1768,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gid = v.gid;
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let pin_hits = std::mem::take(&mut v.pin_hits);
+    let puppet_layers = std::mem::take(&mut v.puppet_layers);
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
@@ -1798,9 +1804,12 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                     }
                 }
                 Gesture::PuppetPin { layer, pin, inv, place } => {
-                    if place {
-                        // The new pin goes on the mesh under the release point, in the gesture's undo step.
-                        let c = map.to_comp(pos);
+                    let c = map.to_comp(pos);
+                    // The new pin goes where a click at the release point would put one (the mesh
+                    // there, or a new mesh on unmeshed art), in the gesture's undo step. Where a click
+                    // would place nothing on this layer (off the art, on another layer), the pin
+                    // stays on its mesh.
+                    if place && puppet_click_layer(app, ectx, &puppet_layers, c) == Some(layer) {
                         let lp = inv.apply(gv2(c[0], c[1]));
                         let q = json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "merge": drag_merge_key(ui)});
                         if let Err(e) = app.session.execute("puppet.movePin", q) {
@@ -1859,6 +1868,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     }
     v.vertex_hits = vertex_hits;
     v.pin_hits = pin_hits;
+    v.puppet_layers = puppet_layers;
 }
 
 /// Acts on a click in the viewer for the active tool (select, zoom, add or delete vertices),
@@ -1889,9 +1899,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| {
-            layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt)
-        })
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
     // A press an overlay passed on in the pass before (FORWARDED_PRIMARY) is a click here.
     let pass = ctx.cumulative_pass_nr();
