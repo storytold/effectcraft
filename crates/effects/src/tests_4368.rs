@@ -402,3 +402,21 @@ fn plastic_ambient_light_color_follows_the_light_intensity() {
     assert!(!differs(&a, &b), "{:?} vs {:?}", a.get(8, 6), b.get(8, 6));
     assert!(!differs(&a, &src), "unlit: the layer as it is");
 }
+
+/// Two-Point Bend's Preserve Length is CPU-only: the catalog keeps it off the GPU kernel.
+#[test]
+fn two_point_bend_preserve_length_is_not_gpu_supported() {
+    let s = crate::find("ec.distort.ccbendit").unwrap();
+    let ls = [48.0, 40.0];
+    let mut params = Params { values: s.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, ls))).collect() };
+    params.values.insert("bend".into(), n(60.0));
+    let ctx = |p: &Params| {
+        crate::catalog::gpu_supported(
+            "ec.distort.ccbendit",
+            &EffectCtx { params: p, time: 0.0, layer_size: ls, seed: 0, adjustment: false, env: Default::default() },
+        )
+    };
+    assert!(ctx(&params));
+    params.values.insert("distort".into(), Value::Enum(1));
+    assert!(!ctx(&params));
+}

@@ -293,3 +293,23 @@ fn bend_it_keeps_the_overlapping_rigid_end_intact() {
         check("Two-Point Bend overlapping end", Some(diff(&cpu.img, &out.img, 1.0 / 255.0)), 0.001);
     }
 }
+
+/// #4368: Two-Point Bend's Distort = Preserve Length is drawn on the CPU only: the GPU hands it
+/// to the CPU (Normal stays on the GPU).
+#[test]
+fn bend_it_preserve_length_renders_on_the_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccbendit").unwrap();
+    let buf = effectcraft_effects::Buf { img: pattern(7, 64, 48), offset: [0.0, 0.0], scale: 1.0 };
+    let gpu_runs = |distort: u32| {
+        let mut params = effectcraft_effects::Params {
+            values: spec.params.iter().map(|p| (p.id.to_owned(), effectcraft_effects::default_value(p, [64.0, 48.0]))).collect(),
+        };
+        params.values.insert("bend".into(), n(60.0));
+        params.values.insert("distort".into(), Value::Enum(distort));
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: [64.0, 48.0], seed: 0, adjustment: false, env: Default::default() };
+        effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx }], &buf, None).is_some()
+    };
+    assert!(gpu_runs(0), "Normal stays on the GPU");
+    assert!(!gpu_runs(1), "Preserve Length renders on the CPU");
+}
