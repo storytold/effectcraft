@@ -541,7 +541,9 @@ fn white_balance_gains(c: [f32; 4]) -> Option<[f32; 3]> {
     if c[..3].iter().any(|v| *v <= 1e-4) || l <= 1e-4 {
         return None;
     }
-    Some([l / c[0], l / c[1], l / c[2]].map(|g| g.clamp(0.0, 16.0)))
+    // No per-channel clamp: it would break the channel ratios and leave the picked colour tinted.
+    // The black-channel guard above bounds every gain (at most l / 1e-4).
+    Some([l / c[0], l / c[1], l / c[2]])
 }
 
 /// Color Grading: Basic Correction (input LUT, white balance, HDR range, tone, saturation),
@@ -1358,6 +1360,10 @@ mod tests {
         assert!((out[0] - out[1]).abs() < 1e-4 && (out[1] - out[2]).abs() < 1e-4, "{out:?}");
         // A grey pick changes nothing.
         assert!(close(&run("ec.color.lumetri", &[("basicCorrection/whiteBalance/whiteBalance", col(0.3, 0.3, 0.3))], img.clone()), &img, 1e-5));
+        // A pick with one very weak channel still neutralises itself (the gain is not clamped).
+        let weak = [0.001, 1.0, 1.0, 1.0];
+        let out = run("ec.color.lumetri", &[("basicCorrection/whiteBalance/whiteBalance", col(0.001, 1.0, 1.0))], Image::filled(2, 2, weak)).get(0, 0);
+        assert!((out[0] - out[1]).abs() < 1e-3 && (out[1] - out[2]).abs() < 1e-3, "{out:?}");
     }
 
     #[test]

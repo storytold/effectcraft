@@ -284,6 +284,53 @@ fn mirror(t: f64, len: f64) -> f64 {
     if m > len { 2.0 * len - m } else { m }
 }
 
+/// How a bilinear tap outside the image is read.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Edge {
+    Transparent,
+    Mirror,
+    Wrap,
+}
+
+/// `i` folded into `0..n` by `edge` (`None` = outside, transparent).
+fn edge_index(i: i64, n: i64, edge: Edge) -> Option<i64> {
+    if n <= 0 {
+        return None;
+    }
+    match edge {
+        Edge::Transparent => (0..n).contains(&i).then_some(i),
+        Edge::Wrap => Some(i.rem_euclid(n)),
+        Edge::Mirror => {
+            let m = i.rem_euclid(2 * n);
+            Some(if m >= n { 2 * n - 1 - m } else { m })
+        }
+    }
+}
+
+/// Bilinear sample at pixel coordinates (centres at +0.5) with the taps folded by `edge`.
+fn sample_edge(img: &Image, x: f64, y: f64, edge: Edge) -> [f32; 4] {
+    if edge == Edge::Transparent {
+        return img.sample_bilinear(x, y);
+    }
+    let (fx, fy) = (x - 0.5, y - 0.5);
+    let (x0, y0) = (fx.floor(), fy.floor());
+    let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
+    let (x0, y0) = (x0 as i64, y0 as i64);
+    let (w, h) = (i64::from(img.width), i64::from(img.height));
+    let tap = |dx: i64, dy: i64| match (edge_index(x0 + dx, w, edge), edge_index(y0 + dy, h, edge)) {
+        (Some(a), Some(b)) => img.get(a, b),
+        _ => [0.0; 4],
+    };
+    let (a, b, c, d) = (tap(0, 0), tap(1, 0), tap(0, 1), tap(1, 1));
+    let mut o = [0.0; 4];
+    for i in 0..4 {
+        let top = a[i] + (b[i] - a[i]) * tx;
+        let bot = c[i] + (d[i] - c[i]) * tx;
+        o[i] = top + (bot - top) * ty;
+    }
+    o
+}
+
 /// [`fbm`] with octave gain `gain` instead of 0.5 (Smoothness lowers it, so the finer octaves
 /// fade out).
 fn fbm_gain(u: f32, v: f32, z: f32, seed: u32, octaves: f32, gain: f32) -> f32 {
@@ -365,6 +412,15 @@ impl CurlField {
         // layer px per cell.
         let (ls, k) = (self.layer_size, 100.0);
         let (img, off, scale) = (&src.img, src.offset, src.scale);
+        // The bilinear taps follow the edge mode too, so a sample on the edge blends with the
+        // mirrored / wrapped neighbour, not with transparent black.
+        let edge = if mirror_edges {
+            Edge::Mirror
+        } else if mapping == 1 {
+            Edge::Wrap
+        } else {
+            Edge::Transparent
+        };
         pot.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
             for (x, v) in row.iter_mut().enumerate() {
                 let (u, vv) = self.uv(x, y);
@@ -381,7 +437,7 @@ impl CurlField {
                         *c = c.rem_euclid(len);
                     }
                 }
-                let p = img.sample_bilinear(o[0] * scale + off[0], o[1] * scale + off[1]);
+                let p = sample_edge(img, o[0] * scale + off[0], o[1] * scale + off[1], edge);
                 *v = luminance(p[0], p[1], p[2]);
             }
         });
@@ -472,10 +528,8 @@ fn curl_noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 v = v * swirl + gy * norm * (1.0 - swirl);
             }
             if let (Some(a), Some(c)) = (rx.get_mut(x), ry.get_mut(x)) {
-                // Vertical Bias adds a steady rise (positive) or fall (a constant field stays
-                // divergence-free).
                 *a = u;
-                *c = v - bias;
+                *c = v;
             }
         }
     });
@@ -487,6 +541,11 @@ fn curl_noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let k = (1.0 / ms.sqrt()) as f32;
             vx.data.iter_mut().chain(vy.data.iter_mut()).for_each(|v| *v *= k);
         }
+    }
+    // Vertical Bias adds a steady rise (positive) or fall (a constant field stays divergence-free).
+    // After the normalisation above, so it keeps its strength next to a layer's flow.
+    if bias != 0.0 {
+        vy.data.iter_mut().for_each(|c| *c -= bias);
     }
     // Density: below 100 % the flow only runs in patches of a coarser noise.
     let density = (fd("curlNoise/curlGeneration/density", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
@@ -623,6 +682,9 @@ fn curl_noise_params() -> Vec<crate::ParamSpec> {
         p("output/brightness", "Brightness", num(0.0), slider(-1000.0, 1000.0, -100.0, 100.0, 1)),
         p("output/clipHdrResults", "Clip HDR Results", Value::Bool(false), ParamUi::Checkbox),
         p("output/channel", "Channel", Value::Enum(0), popup(&CURL_CHANNELS)),
+        // Set on instances saved with the flat layout: `effect("Curl Noise")(n)` keeps reading the
+        // control that was number n then (`migrate::legacy_index_target`).
+        p(crate::migrate::LEGACY_INDEX_FLAG, "Legacy Indexing", Value::Bool(false), ParamUi::Hidden),
     ]
 }
 
@@ -945,6 +1007,8 @@ mod tests {
         let at = |vals: &[(&str, Value)], t: f64| curl(vals, grad.clone(), t, EffectEnv::default());
         // Still controls: the frame doesn't change over time.
         assert_eq!(at(&[], 0.0).data, at(&[], 1.0).data);
+        // The layer cache must key on the time, as Speed / Turbulence Speed need it.
+        assert!(crate::is_time_dependent("ec.noise.curlnoise"));
         for set in [vec![("inputNoise/speed", num(30.0)), ("inputNoise/direction", num(90.0))], vec![("curlNoise/curlGeneration/turbulenceSpeed", num(2.0))]] {
             assert!(differs(&at(&set, 0.0), &at(&set, 1.0)), "{set:?} still");
             assert_eq!(at(&set, 0.0).data, at(&[], 0.0).data, "{set:?} moved at time 0");
@@ -1010,6 +1074,73 @@ mod tests {
         let mut mirrored = tiled.to_vec();
         mirrored.push(("inputNoise/mirrorAtEdge", Value::Bool(true)));
         assert!(differs(&curl(&tiled, grad.clone(), 0.0, env), &curl(&mirrored, grad.clone(), 0.0, env)));
+    }
+
+    /// A layer source on the edge of its image (Mirror at Edge, Tile) is read with the taps
+    /// folded, not blended with transparent black: a constant opaque layer gives a constant field.
+    #[test]
+    fn curl_noise_layer_source_taps_follow_the_edge_mode() {
+        let host = FakeHost(Image::filled(16, 16, [0.5, 0.5, 0.5, 1.0]));
+        let env = EffectEnv { host: Some(&host), ..Default::default() };
+        let src = [("inputNoise/source", Value::Enum(1)), ("inputNoise/otherLayer", Value::Layer(Some(7))), ("output/view", Value::Enum(2))];
+        for (name, extra) in [("mirror", ("inputNoise/mirrorAtEdge", Value::Bool(true))), ("tile", ("inputNoise/sourceMapping", Value::Enum(1)))] {
+            let mut set = src.to_vec();
+            set.push(extra);
+            let out = curl(&set, curl_grad(), 0.0, env);
+            let worst = out.data.iter().map(|p| (p[0] - 0.5).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-4, "{name}: a seam pixel differs from the constant layer by {worst}");
+        }
+        // Transparent outside stays the rule otherwise.
+        assert_eq!(edge_index(-1, 4, Edge::Transparent), None);
+        assert_eq!(edge_index(-1, 4, Edge::Mirror), Some(0));
+        assert_eq!(edge_index(-1, 4, Edge::Wrap), Some(3));
+        assert_eq!(edge_index(4, 4, Edge::Mirror), Some(3));
+    }
+
+    /// Vertical Bias keeps its strength next to a layer's flow: only the layer's own velocity is
+    /// normalised.
+    #[test]
+    fn curl_noise_vertical_bias_scales_with_a_layer_source() {
+        let host = FakeHost(Image::filled(16, 16, [0.5, 0.5, 0.5, 1.0]));
+        let env = EffectEnv { host: Some(&host), ..Default::default() };
+        let flow = |bias: f64| {
+            let set = [
+                ("inputNoise/source", Value::Enum(1)),
+                ("inputNoise/otherLayer", Value::Layer(Some(7))),
+                ("inputNoise/mirrorAtEdge", Value::Bool(true)),
+                ("output/view", Value::Enum(1)),
+                ("curlNoise/curlGeneration/verticalBias", num(bias)),
+            ];
+            curl(&set, curl_grad(), 0.0, env).get(5, 5)[1]
+        };
+        let (none, weak, strong) = (flow(0.0), flow(25.0), flow(100.0));
+        assert!((none - 0.5).abs() < 1e-4, "no bias, flat layer: no flow ({none})");
+        assert!(strong < weak - 0.1 && weak < none - 0.1, "{none} {weak} {strong}");
+    }
+
+    /// An instance already in the grouped layout (saved without the Legacy Indexing switch) keeps
+    /// the grouped numbering when it is upgraded.
+    #[test]
+    fn curl_noise_grouped_instance_does_not_get_legacy_indexing() {
+        use effectcraft_project::build::Ids;
+        let spec = crate::find("ec.noise.curlnoise").unwrap();
+        let mut next = 1;
+        let mut ids = Ids(&mut next);
+        let mut g = crate::instantiate(spec, &mut ids, "Curl Noise", [64.0, 64.0]);
+        g.children.retain(|c| c.match_id() != crate::migrate::LEGACY_INDEX_FLAG);
+        assert!(crate::migrate::upgrade_instance(spec, &mut g, &mut ids, [64.0, 64.0]));
+        assert_eq!(g.get(crate::migrate::LEGACY_INDEX_FLAG).map(|p| p.value.clone()), Some(Value::Bool(false)));
+    }
+
+    /// A lattice coordinate past the i32 range (a large Speed over time) must not overflow.
+    #[test]
+    fn value_noise_survives_huge_coordinates() {
+        for c in [4_294_967_296.0f32, -4_294_967_296.0, 1e30, f32::MAX] {
+            let v = crate::generate::value_noise(0.5, c, c, 3);
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v), "{c}: {v}");
+            let v = crate::generate::value_noise(c, 0.5, 0.0, 3);
+            assert!(v.is_finite() && (0.0..=1.0).contains(&v), "{c}: {v}");
+        }
     }
 
     /// Input Noise from a layer at Scale 100 (offset at the layer centre) is that layer's
@@ -1078,6 +1209,9 @@ mod tests {
         }
         let fresh = crate::instantiate(spec, &mut ids, "Curl Noise", [64.0, 64.0]);
         assert_eq!(shape(&g), shape(&fresh));
+        // The old numbering is kept for expressions (`effect("Curl Noise")(2)`, expr tests).
+        assert_eq!(g.get(crate::migrate::LEGACY_INDEX_FLAG).map(|p| p.value.clone()), Some(Value::Bool(true)));
+        assert_eq!(fresh.get(crate::migrate::LEGACY_INDEX_FLAG).map(|p| p.value.clone()), Some(Value::Bool(false)));
         let params = crate::flatten_params(&g, &mut |p| p.value.clone());
         for ((_, _, v, _), new) in old.iter().zip([
             "output/view",
@@ -1096,7 +1230,7 @@ mod tests {
         assert_eq!(crate::migrate::current_param_id(spec, "offset"), Some("curlNoise/transform/offset"));
         // Every added control is at its default, which leaves the old render.
         for ps in spec.params.iter().filter(|ps| !old.iter().any(|(id, ..)| ps.id.ends_with(&format!("/{id}")))) {
-            if ps.id != "inputNoise/otherLayerSource" {
+            if ps.id != "inputNoise/otherLayerSource" && ps.id != crate::migrate::LEGACY_INDEX_FLAG {
                 assert_eq!(params.get(ps.id), Some(&crate::default_value(ps, [64.0, 64.0])), "{}", ps.id);
             }
         }

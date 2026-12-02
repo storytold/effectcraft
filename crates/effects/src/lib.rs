@@ -1494,6 +1494,8 @@ pub const TIME_DEPENDENT: &[&str] = &[
     "ec.noise.removegrain",
     "ec.noise.noisealpha",
     "ec.noise.noisehlsauto",
+    // Curl Noise's Speed and Turbulence Speed drift and evolve the noise with the layer time.
+    "ec.noise.curlnoise",
     "ec.obsolete.lightning",
     "ec.text.timecode",
     "ec.text.numbers",

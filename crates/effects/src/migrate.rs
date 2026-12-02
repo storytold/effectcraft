@@ -60,6 +60,35 @@ pub const PARAM_ID_ALIASES: &[(&str, &str, &str)] = &[
     ("ec.noise.curlnoise", "randomSeed", "inputNoise/randomSeed"),
 ];
 
+/// The hidden switch that marks an instance saved with the flat layout of an effect in
+/// [`LEGACY_INDEX_ORDER`].
+pub const LEGACY_INDEX_FLAG: &str = "legacyIndexing";
+
+/// Effects whose controls were all top-level before they moved into twirl-down groups: the spec
+/// ids in the order the old layout numbered them (1-based). An instance saved then is marked by
+/// [`LEGACY_INDEX_FLAG`], and `effect("..")(n)` keeps reading the control that was number n.
+pub const LEGACY_INDEX_ORDER: &[(&str, &[&str])] = &[(
+    "ec.noise.curlnoise",
+    &[
+        "output/view",
+        "output/displacementAmount",
+        "curlNoise/transform/scale",
+        "curlNoise/transform/rotation",
+        "curlNoise/transform/offset",
+        "inputNoise/complexity",
+        "curlNoise/curlGeneration/evolution",
+        "curlNoise/flowOptions/steps",
+        "curlNoise/flowOptions/edgeBehavior",
+        "inputNoise/randomSeed",
+    ],
+)];
+
+/// The spec id of the control that was number `n` (1-based) in the flat layout of `effect`.
+pub fn legacy_index_target(effect: &str, n: i64) -> Option<&'static str> {
+    let order = LEGACY_INDEX_ORDER.iter().find(|(e, _)| *e == effect)?.1;
+    order.get(usize::try_from(n).ok()?.checked_sub(1)?).copied()
+}
+
 /// Popup option labels renamed since they were first saved:
 /// `(effect id, param id, old label, new label)`.
 pub const POPUP_LABEL_ALIASES: &[(&str, &str, &str, &str)] = &[
@@ -298,6 +327,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
+    // An instance saved with the flat layout has its controls at the top level (a grouped one has
+    // only groups there): it keeps the old numbers for expressions (`LEGACY_INDEX_ORDER`).
+    let flat_layout = LEGACY_INDEX_ORDER.iter().any(|(e, order)| {
+        *e == spec.id && g.children.iter().any(|c| matches!(c, Node::Prop(p) if order.iter().any(|id| id.rsplit('/').next() == Some(p.match_id.as_str()))))
+    });
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
@@ -323,7 +357,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                     pr
                 }
                 None => {
-                    let v = legacy_default(spec.id, ps.id).unwrap_or_else(|| default_value(ps, layer_size));
+                    let v = if ps.id == LEGACY_INDEX_FLAG {
+                        Value::Bool(flat_layout)
+                    } else {
+                        legacy_default(spec.id, ps.id).unwrap_or_else(|| default_value(ps, layer_size))
+                    };
                     let mut pr = Property::new(ids.alloc(), leaf, ps.name, v).with_ui(ps.ui.clone());
                     pr.spatial = matches!(ps.ui, ParamUi::Point);
                     pr.hold_only |= matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer);
