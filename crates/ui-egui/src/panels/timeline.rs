@@ -4805,6 +4805,57 @@ fn layer_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
     // Quick Offset of layer bars: the last selected layer moves by whole frames with the pointer
 }
 
+/// A shape item can cross Contents boundaries. Inner Contents rows are elided, so the middle
+/// of a group header drops into that group; the header edges retain sibling insertion.
+/// Its fixed Transform row is an end-of-Contents target, not a reparentable container.
+fn shape_group_drop_target(layer: &Layer, moving: u64, rows: &[(Rect, Row)], py: f32) -> Option<(u64, usize, f32)> {
+    if layer.switches.locked || !matches!(layer.source, LayerSource::Shape) {
+        return None;
+    }
+    let root = layer.props.sub("contents")?;
+    let source = root.find_group(moving).filter(|g| g.is_instance())?;
+    let source_parent = root.parent_of(moving)?;
+    if source_parent.match_id != "contents" {
+        return None;
+    }
+    let (rect, row) = rows.iter().find(|(r, row)| row.layer == layer.id && py >= r.min.y && py <= r.max.y)?;
+    let RowKind::Group { uid, .. } = row.kind else { return None };
+    let anchor = root.find_group(uid)?;
+    let into = if anchor.uid == root.uid {
+        Some(root)
+    } else if anchor.match_id == "group" && (py - rect.center().y).abs() < rect.height() / 6.0 {
+        anchor.sub("contents")
+    } else if anchor.match_id == "transform" {
+        root.parent_of(uid).filter(|g| g.match_id == "group")?.sub("contents")
+    } else {
+        None
+    };
+    let (target, index, line_y) = if let Some(contents) = into {
+        let end = rows
+            .iter()
+            .filter(|(_, row)| row.layer == layer.id)
+            .filter_map(|(r, row)| {
+                let contained = match row.kind {
+                    RowKind::Group { uid, .. } => contents.find_group(uid).is_some(),
+                    RowKind::Prop { uid } => contents.find(uid).is_some(),
+                    _ => false,
+                };
+                contained.then_some(r.max.y)
+            })
+            .fold(rect.max.y, f32::max);
+        (contents, contents.children.iter().filter(|n| n.uid() != moving).count(), end)
+    } else {
+        let parent = root.parent_of(uid).filter(|g| g.match_id == "contents")?;
+        let after = py >= rect.center().y;
+        let index = parent.children.iter().filter(|n| n.uid() != moving).position(|n| n.uid() == uid)? + usize::from(after);
+        (parent, index, if after { rect.max.y } else { rect.min.y })
+    };
+    if source.find_group(target.uid).is_some() {
+        return None;
+    }
+    Some((target.uid, index, line_y))
+}
+
 /// Group reorder drag (#2210): a line where the dragged effect, mask or shape item lands among
 /// its siblings; the drop moves it there (`prop.moveGroup`). Escape cancels.
 fn group_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
@@ -4820,6 +4871,25 @@ fn group_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
         ctx.data_mut(|d| d.remove::<GroupDrag>(group_drag_id()));
     }
     let Some(parent) = parent.filter(|_| valid) else { return };
+    if let Some((target, to, line_y)) = comp.layer(drag.layer).and_then(|layer| {
+        shape_group_drop_target(layer, drag.uid, &g.hit_rows, ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(|p| p.y)?)
+    }) {
+        if dropped {
+            let same_parent = target == parent.uid;
+            let from = parent.children.iter().position(|node| node.uid() == drag.uid);
+            if !same_parent || Some(to) != from {
+                let mut args = json!({"layer": drag.layer.0, "prop": drag.uid, "index": to + 1});
+                if !same_parent {
+                    args["parent"] = json!(target);
+                }
+                g.tl.actions.push(("prop.moveGroup".into(), args));
+            }
+        } else {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            g.tl.p.with_clip_rect(g.tl.rows_rect).line_segment([pos2(g.tl.rect.min.x, line_y), pos2(g.tl.graph_x0, line_y)], Stroke::new(2.0, g.tl.t.accent));
+        }
+        return;
+    }
     let siblings: Vec<u64> = parent.children.iter().map(Node::uid).collect();
     let rows: Vec<(Rect, u64)> = g
         .hit_rows
