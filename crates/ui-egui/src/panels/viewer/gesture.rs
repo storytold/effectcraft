@@ -9,6 +9,9 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// Started on a gizmo arrow: the drag stays on that arrow's axis, and X, Y and Z are no
+        /// axis keys in it.
+        on_arrow: bool,
     },
     Camera {
         tool: Tool,
