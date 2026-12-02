@@ -619,3 +619,70 @@ fn layout_panes_choose_their_view() {
     let old: Views3D = serde_json::from_value(json!({"current": "Front"})).unwrap();
     assert_eq!((old.current, old.pane(0), old.pane(1), old.pane(2)), (View3D::Front, View3D::Top, View3D::Front, View3D::Right));
 }
+
+/// View `v`'s camera, as the viewer renders it.
+fn view_cam(s: &Session, v: View3D) -> effectcraft_render::three_d::CameraState {
+    let cid = s.active_comp_id().unwrap();
+    s.state.views3d[&cid].cam(v, 640.0, 360.0).state()
+}
+
+/// Viewer navigation (`navigate: true`) never edits the camera layer: on the Active Camera view a
+/// step moves Custom View 1 instead, which starts where the camera looks from, and adds no undo
+/// step. Without a camera layer it starts from the default camera, where the toolbar tools refuse.
+#[test]
+fn navigating_the_active_camera_view_moves_a_custom_view_from_the_camera() {
+    use effectcraft_geom::Vec3;
+    let mut s = session();
+    let cid = s.active_comp_id().unwrap();
+    let cam = s.execute("layer.newCamera", json!({"position": [200, 100, -700], "poi": [400, 220, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let (pos, poi) = (prop(&s, cam, "transform/position").as_vec3(), prop(&s, cam, "transform/poi").as_vec3());
+    let (undo, rev) = (s.history.undo.len(), s.revision);
+    s.execute("camera.orbit", json!({"yaw": 0, "pitch": 0, "navigate": true})).unwrap();
+    assert_eq!(s.state.views3d[&cid].current, View3D::Custom1);
+    let v = view_cam(&s, View3D::Custom1);
+    assert!((v.eye - Vec3::from(pos)).length() < 1e-6, "starts at the camera: {:?}", v.eye);
+    assert!((v.forward() - (Vec3::from(poi) - Vec3::from(pos)).normalize()).length() < 1e-9, "looking where the camera looks");
+    s.execute("camera.orbit", json!({"yaw": 20, "pitch": -10, "navigate": true})).unwrap();
+    assert!((view_cam(&s, View3D::Custom1).eye - Vec3::from(pos)).length() > 1.0, "the view turned");
+    assert_eq!((prop(&s, cam, "transform/position").as_vec3(), prop(&s, cam, "transform/poi").as_vec3()), (pos, poi), "the camera layer stayed put");
+    assert_eq!((s.history.undo.len(), s.revision), (undo, rev), "nothing to undo");
+    s.execute("view.3d.last", json!({})).unwrap();
+    assert_eq!(s.state.views3d[&cid].current, View3D::ActiveCamera, "Switch to Last 3D View goes back to the camera");
+    // No camera layer.
+    let mut s = session();
+    assert!(s.execute("camera.orbit", json!({"yaw": 20})).is_err(), "the toolbar tool needs a camera layer");
+    s.execute("camera.orbit", json!({"yaw": 0, "navigate": true})).unwrap();
+    let start = effectcraft_render::three_d::camera::default_camera(640.0, 360.0);
+    let v = view_cam(&s, View3D::Custom1);
+    assert!((v.eye - start.eye).length() < 1e-6 && (v.forward() - start.forward()).length() < 1e-9, "starts at the default camera");
+}
+
+/// Navigation never overwrites a custom view the user has changed: an orbit of the Active Camera
+/// view takes the first one still at its default, and with all three changed it refuses and
+/// moves nothing, neither a view nor the camera layer.
+#[test]
+fn navigating_the_active_camera_view_keeps_the_changed_custom_views() {
+    use effectcraft_geom::Vec3;
+    let mut s = session();
+    let cid = s.active_comp_id().unwrap();
+    let cam = s.execute("layer.newCamera", json!({"position": [200, 100, -700], "poi": [400, 220, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let pos = Vec3::from(prop(&s, cam, "transform/position").as_vec3());
+    // The user turns Custom View 1, then looks through the camera again.
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30, "pitch": -10})).unwrap();
+    let saved = s.state.views3d[&cid].cams[&View3D::Custom1];
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 0, "pitch": 0, "navigate": true})).unwrap();
+    assert_eq!(s.state.views3d[&cid].current, View3D::Custom2, "the next custom view still at its default");
+    assert!((view_cam(&s, View3D::Custom2).eye - pos).length() < 1e-6, "it starts at the camera");
+    assert_eq!(s.state.views3d[&cid].cams[&View3D::Custom1], saved, "Custom View 1 keeps its angle");
+    // With all three changed, nothing moves.
+    s.execute("view.set3DViewCamera", json!({"view": "custom3", "eye": [500, 0, -900]})).unwrap();
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    let before = s.state.views3d[&cid].clone();
+    let (layer, undo, rev) = (prop(&s, cam, "transform/position").as_vec3(), s.history.undo.len(), s.revision);
+    assert!(s.execute("camera.orbit", json!({"yaw": 20, "pitch": -10, "navigate": true})).is_err(), "says it cannot");
+    assert_eq!(s.state.views3d[&cid], before, "no view moved, still looking through the camera");
+    assert_eq!(prop(&s, cam, "transform/position").as_vec3(), layer, "the camera layer stayed put");
+    assert_eq!((s.history.undo.len(), s.revision), (undo, rev), "nothing to undo");
+}
