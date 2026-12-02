@@ -147,7 +147,11 @@ fn fov_canvas(w: u32, h: u32, hf: f64, vf: f64) -> FovCanvas {
 fn per_eye_fov(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64) -> Image + Sync) -> Image {
     let (hf, vf) = fov_of(ctx.params);
     per_eye(img, layout(ctx), |e, i| {
-        if hf >= 360.0 && vf >= 180.0 || e.width == 0 || e.height == 0 {
+        // An empty eye has nothing to filter (and the filters index into their input).
+        if e.width == 0 || e.height == 0 {
+            return e.clone();
+        }
+        if hf >= 360.0 && vf >= 180.0 {
             return f(e, i, 1.0);
         }
         let c = fov_canvas(e.width, e.height, hf, vf);
@@ -653,6 +657,9 @@ fn vr_denoise(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Pad an equirectangular image by `pad` pixels: wrapped columns, pole-continued rows.
 pub fn wrap_pad(img: &Image, pad: usize) -> Image {
+    if img.width == 0 || img.height == 0 {
+        return img.clone();
+    }
     let (w, h) = (img.width as i64, img.height as i64);
     let p = pad as i64;
     let mut out = Image::new((w + 2 * p) as u32, (h + 2 * p) as u32);
@@ -1922,6 +1929,34 @@ mod tests {
         for s in specs().iter().filter(|s| s.params.iter().any(|p| p.id == "horizontalFieldOfView")) {
             let o = run_fx(s.id, &[("horizontalFieldOfView", num(20.0)), ("verticalFieldOfView", num(10.0))], img.clone(), 0.0, EffectEnv::default()).img;
             assert_eq!((o.width, o.height), (64, 32), "{}", s.id);
+        }
+    }
+
+    #[test]
+    fn every_vr_effect_survives_empty_images_with_full_and_partial_fov() {
+        let on: Vec<(&str, Value)> = vec![
+            ("noiseLevel", num(50.0)),
+            ("sharpenAmount", num(50.0)),
+            ("aberrationRed", num(50.0)),
+            ("tilt", num(10.0)),
+            ("blurriness", num(12.0)),
+            ("glowBrightness", num(100.0)),
+            ("outputFrameRatio", num(2.0)),
+        ];
+        for s in specs() {
+            for fov in [(360.0, 180.0), (90.0, 60.0)] {
+                for layout in [0u32, 1, 2] {
+                    for (w, h) in [(0u32, 0u32), (0, 4), (4, 0), (1, 1)] {
+                        let mut ov = on.clone();
+                        ov.push(("horizontalFieldOfView", num(fov.0)));
+                        ov.push(("verticalFieldOfView", num(fov.1)));
+                        ov.push(("frameLayout", Value::Enum(layout)));
+                        ov.retain(|(k, _)| s.params.iter().any(|p| p.id == *k));
+                        let o = run_fx(s.id, &ov, Image::new(w, h), 0.0, EffectEnv::default()).img;
+                        assert_eq!((o.width, o.height), (w, h), "{} {fov:?} layout {layout}", s.id);
+                    }
+                }
+            }
         }
     }
 
