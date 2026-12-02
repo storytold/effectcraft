@@ -1644,14 +1644,25 @@ fn set_anchor(ctx: &egui::Context, comp: ItemId, layer: LayerId) {
 }
 
 /// The layers a Shift-click on `layer` (its name or its bar) selects: those from the last layer
-/// clicked (else the first selected) to it in stack order, but locked layers and layers the
-/// Timeline doesn't show. `None` without such a layer.
+/// clicked (else the first selected) to it, but locked layers and layers the Timeline doesn't
+/// show. `None` without such a layer.
 fn shift_range(ctx: &egui::Context, cid: ItemId, comp: &Comp, rows: &[Row], selected: &[LayerId], layer: LayerId) -> Option<Vec<u64>> {
     let anchor = ctx.data(|d| d.get_temp::<LayerId>(anchor_id(cid))).or_else(|| selected.first().copied())?;
+    layer_range(comp, rows, anchor, layer)
+}
+
+/// The selectable layers from `anchor` to `layer`, in the order a Shift-click reaches them: from
+/// the anchor towards the clicked layer, so the selection is ordered as if each layer had been
+/// clicked in turn (a Shift-click upwards ends with the topmost layer).
+fn layer_range(comp: &Comp, rows: &[Row], anchor: LayerId, layer: LayerId) -> Option<Vec<u64>> {
     let a = comp.layers.iter().position(|l| l.id == anchor)?;
     let b = comp.layers.iter().position(|l| l.id == layer)?;
     let span = comp.layers.iter().skip(a.min(b)).take(a.max(b) - a.min(b) + 1);
-    Some(span.filter(|l| !l.switches.locked && rows.iter().any(|r| r.layer == l.id)).map(|l| l.id.0).collect())
+    let mut ids: Vec<u64> = span.filter(|l| !l.switches.locked && rows.iter().any(|r| r.layer == l.id)).map(|l| l.id.0).collect();
+    if b < a {
+        ids.reverse();
+    }
+    Some(ids)
 }
 
 /// Set on the frame the reorder drag is released.

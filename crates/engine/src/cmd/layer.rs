@@ -92,7 +92,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_replace_source,
             replace_source
         ),
-        cmd!("layer.select", "Select Layers", [], None, "{layers: [id|name|#n], add?, toggle?}", has_comp, select),
+        cmd!(
+            "layer.select",
+            "Select Layers",
+            [],
+            None,
+            "{layers: [id|name|#n] (kept in this order: the selection is ordered, and add or toggle appends), add?, toggle?}",
+            has_comp,
+            select
+        ),
         cmd!("layer.selectNext", "Select Next Layer", [], Some("Cmd+ArrowDown"), "{add?}", has_comp, select_next),
         cmd!("layer.selectPrevious", "Select Previous Layer", [], Some("Cmd+ArrowUp"), "{add?}", has_comp, select_prev),
         cmd!("layer.extendSelectionNext", "Extend Selection to Next Layer", [], Some("Cmd+Shift+ArrowDown"), "{}", has_comp, |s, _| select_step(

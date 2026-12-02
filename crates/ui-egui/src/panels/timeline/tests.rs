@@ -1001,9 +1001,9 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     let (ls, ks) = go(pos2(10.0, 5.0), pos2(260.0, 65.0));
     assert_eq!(ls, [layers[0], layers[1]]);
     assert_eq!(keyed(&ks), [layers[0], layers[1]]);
-    // The same box dragged the other way: the same rows, the same keys.
+    // The same box dragged the other way: the same rows (selected from the lowest up), the same keys.
     let (ls, ks) = go(pos2(260.0, 65.0), pos2(10.0, 5.0));
-    assert_eq!((ls, keyed(&ks)), (vec![layers[0], layers[1]], vec![layers[0], layers[1]]));
+    assert_eq!((ls, keyed(&ks)), (vec![layers[1], layers[0]], vec![layers[0], layers[1]]));
     // Only over the outline: rows, no keys; only over the graph: keys, and the rows crossed.
     let (ls, ks) = go(pos2(10.0, 5.0), pos2(150.0, 65.0));
     assert_eq!((ls.len(), ks.len()), (2, 0), "a key under the outline isn't touched");
@@ -1017,4 +1017,53 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     // selected; a screen-fixed anchor would start the box below A and select only B.
     let (ls, _) = drag(pos2(10.0, 5.0), 0.0, pos2(260.0, 45.0), 20.0);
     assert_eq!(ls, [layers[0], layers[1]]);
+}
+
+fn four_layer_comp() -> (effectcraft_engine::Session, Vec<u64>, Vec<Row>) {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 4, "frameRate": 30})).unwrap();
+    for name in ["D", "C", "B", "A"] {
+        s.execute("layer.newSolid", json!({"name": name, "color": "#fff"})).unwrap();
+    }
+    // Stack order, top first: A, B, C, D.
+    let comp = s.active_comp().unwrap();
+    let layers: Vec<u64> = comp.layers.iter().map(|l| l.id.0).collect();
+    let rows = layers.iter().map(|id| Row { layer: LayerId(*id), depth: 0, kind: RowKind::Layer }).collect();
+    (s, layers, rows)
+}
+
+/// A box drawn from bottom to top selects the layers from the lowest up (the topmost comes last),
+/// and from top to bottom the other way, as After Effects orders a marquee selection; the order
+/// reaches the engine's selection, which Sequence Layers and Paste follow.
+#[test]
+fn a_box_selects_layers_in_the_order_it_sweeps_over_them() {
+    let (mut s, layers, rows) = four_layer_comp();
+    let comp = s.active_comp().unwrap().clone();
+    let tm = TMap { x0: 205.0, start: 0.0, pps: 100.0 };
+    let view = marquee::View { tm, top: 0.0, graph_x0: 200.0, graph_on: false };
+    let go = |from: Pos2, to: Pos2| {
+        let (paint, sel) = marquee::Anchor::press(&view, 0.0, from).selection(&view, 0.0, to);
+        marquee::targets(&comp, &rows, &tm, 0.0, 20.0, paint, &sel).0
+    };
+    // Rows are 20 pt: B is y 20..40, D is y 60..80.
+    let up = go(pos2(10.0, 75.0), pos2(10.0, 25.0));
+    assert_eq!(up, [layers[3], layers[2], layers[1]], "bottom to top: D, C, B");
+    let down = go(pos2(10.0, 25.0), pos2(10.0, 75.0));
+    assert_eq!(down, [layers[1], layers[2], layers[3]], "top to bottom: B, C, D");
+    s.execute("layer.select", json!({"layers": up})).unwrap();
+    assert_eq!(s.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>(), [layers[3], layers[2], layers[1]]);
+}
+
+/// A Shift-click range is ordered from the layer clicked before towards the one Shift-clicked.
+#[test]
+fn a_shift_click_range_is_ordered_from_the_anchor() {
+    let (s, layers, rows) = four_layer_comp();
+    let comp = s.active_comp().unwrap();
+    let id = |i: usize| LayerId(layers[i]);
+    assert_eq!(layer_range(comp, &rows, id(0), id(2)), Some(vec![layers[0], layers[1], layers[2]]));
+    assert_eq!(layer_range(comp, &rows, id(3), id(1)), Some(vec![layers[3], layers[2], layers[1]]));
+    assert_eq!(layer_range(comp, &rows, id(2), id(2)), Some(vec![layers[2]]));
+    // A layer the Timeline doesn't show is skipped, the order kept.
+    let shown: Vec<Row> = rows.iter().filter(|r| r.layer != id(2)).cloned().collect();
+    assert_eq!(layer_range(comp, &shown, id(3), id(0)), Some(vec![layers[3], layers[1], layers[0]]));
 }

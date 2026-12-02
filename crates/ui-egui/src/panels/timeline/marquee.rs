@@ -129,6 +129,9 @@ pub(super) fn scroll(app: &mut EffectcraftApp, g: &Rw) {
 pub(super) struct SelectionBox {
     pub keys: Rect,
     pub outline: bool,
+    /// Dragged from bottom to top: the layers are selected from the lowest up, as the box
+    /// sweeps over them (After Effects' selection order), so the topmost comes last.
+    pub upward: bool,
 }
 
 impl Anchor {
@@ -145,7 +148,7 @@ impl Anchor {
         let graph = self.outline_x.is_none() || pointer.x >= v.graph_x0;
         let keys =
             if graph && !v.graph_on { Rect::from_two_pos(pos2(tm.x(self.time), anchor.y), pos2(pointer.x.max(v.graph_x0), pointer.y)) } else { Rect::NOTHING };
-        (paint, SelectionBox { keys, outline: self.outline_x.is_some() || pointer.x < v.graph_x0 })
+        (paint, SelectionBox { keys, outline: self.outline_x.is_some() || pointer.x < v.graph_x0, upward: pointer.y < anchor.y })
     }
 }
 
@@ -172,6 +175,9 @@ pub(super) fn targets(
             layers.push(row.layer.0);
         }
         y = bottom;
+    }
+    if selection.upward {
+        layers.reverse();
     }
     (layers, keys_in_box(comp, rows, tm, top, rh, selection.keys))
 }
