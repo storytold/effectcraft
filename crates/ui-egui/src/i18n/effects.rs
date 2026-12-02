@@ -91,6 +91,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
     static GEORGIAN_CATALOG: Catalog = Catalog { rows: GEORGIAN, categories: GEORGIAN_CATEGORIES, index: OnceLock::new() };
     static SWEDISH_CATALOG: Catalog = Catalog { rows: SWEDISH, categories: SWEDISH_CATEGORIES, index: OnceLock::new() };
     static FRENCH_CATALOG: Catalog = Catalog { rows: FRENCH, categories: FRENCH_CATEGORIES, index: OnceLock::new() };
+    static BOSNIAN_CATALOG: Catalog = Catalog { rows: BOSNIAN, categories: BOSNIAN_CATEGORIES, index: OnceLock::new() };
     match language {
         "zh-hans" => Some(&SIMPLIFIED),
         "zh-hant" => Some(&TRADITIONAL),
@@ -100,6 +101,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
         "ka" => Some(&GEORGIAN_CATALOG),
         "sv" => Some(&SWEDISH_CATALOG),
         "fr" => Some(&FRENCH_CATALOG),
+        "bs" => Some(&BOSNIAN_CATALOG),
         _ => None,
     }
 }
@@ -2227,6 +2229,113 @@ const SWEDISH_CATEGORIES: &[(&str, &str)] = &[
     ("Utility", "Verktyg"),
 ];
 
+const BOSNIAN_CATEGORIES: &[(&str, &str)] = &[
+    ("3D Channel", "3D kanal"),
+    ("Audio", "Zvuk"),
+    ("Blur & Sharpen", "Razmazivanje i oštroća"),
+    ("Channel", "Kanal"),
+    ("Color Correction", "Korekcija boje"),
+    ("Distort", "Deformacija"),
+    ("Expression Controls", "Kontrole izraza"),
+    ("Generate", "Generiranje"),
+    ("Immersive Video", "Imersivni video"),
+    ("Keying", "Keying"),
+    ("Matte", "Matrica"),
+    ("Noise & Grain", "Šum i zrno"),
+    ("Obsolete", "Zastarjelo"),
+    ("Paint", "Bojanje"),
+    ("Perspective", "Perspektiva"),
+    ("Simulation", "Simulacija"),
+    ("Stylize", "Stilizacija"),
+    ("Text", "Tekst"),
+    ("Time", "Vrijeme"),
+    ("Transition", "Prelaz"),
+    ("Utility", "Alati"),
+];
+
+const BOSNIAN: &[Row] = &[
+    ("ec.3d.channelextract", "3D Channel Extract", "Izdvoj 3D kanala"),
+    ("ec.3d.cryptomatte", "Cryptomatte", "Cryptomatte"),
+    ("ec.3d.depthmatte", "Depth Matte", "Dubinska matrica"),
+    ("ec.3d.depthoffield", "Depth of Field", "Dubina polja"),
+    ("ec.3d.extractor", "EXtractoR", "EXtractoR"),
+    ("ec.3d.fog3d", "Fog 3D", "Magla 3D"),
+    ("ec.3d.identifier", "IDentifier", "IDentifier"),
+    ("ec.3d.idmatte", "ID Matte", "ID matrica"),
+    ("ec.3d.instance3d", "3D Layer Instance", "Instanca 3D sloja"),
+    ("ec.audio.backwards", "Backwards", "Nazad"),
+    ("ec.audio.basstreble", "Bass & Treble", "Bas i visoki tonovi"),
+    ("ec.audio.compressor", "Compressor", "Kompresor"),
+    ("ec.audio.delay", "Delay", "Kašnjenje"),
+    ("ec.audio.distortion", "Distortion", "Distortion"),
+    ("ec.audio.flangechorus", "Flange & Chorus", "Flanger & horus"),
+    ("ec.audio.gate", "Gate", "Gate"),
+    ("ec.audio.highlowpass", "High-Low Pass", "Visoko-nizki prolaz"),
+    ("ec.audio.modulator", "Modulator", "Modulator"),
+    ("ec.audio.parametriceq", "Parametric EQ", "Parametrički ekvalajzer"),
+    ("ec.audio.reverb", "Reverb", "Reverberacija"),
+    ("ec.audio.stereomixer", "Stereo Mixer", "Stereo miks"),
+    ("ec.audio.tone", "Tone", "Ton"),
+    ("ec.blur.bilateral", "Bilateral Blur", "Bilateralno razmazivanje"),
+    ("ec.blur.cameralens", "Camera Lens Blur", "Razmazivanje kameralense"),
+    ("ec.blur.directional", "Directional Blur", "Smjernito razmazivanje"),
+    ("ec.blur.fastbox", "Fast Box Blur", "Brz kutno razmazivanje"),
+    ("ec.blur.gaussian", "Gaussian Blur", "Gausovo razmazivanje"),
+    ("ec.blur.radial", "Radial Blur", "Radijalno razmazivanje"),
+    ("ec.blur.sharpen", "Sharpen", "Oštroćenje"),
+    ("ec.blur.smart", "Smart Blur", "Pametno razmazivanje"),
+    ("ec.blur.unsharp", "Unsharp Mask", "Unsharp Mask"),
+    ("ec.channel.arithmetic", "Arithmetic", "Aritmetika"),
+    ("ec.channel.blend", "Blend", "Mešanje"),
+    ("ec.channel.calculations", "Calculations", "Računanje"),
+    ("ec.channel.invert", "Invert", "Inverzija"),
+    ("ec.channel.minimax", "Minimax", "Minimaks"),
+    ("ec.channel.removeColorMatting", "Remove Color Matting", "Ukloni matiranje boje"),
+    ("ec.channel.setchannels", "Set Channels", "Postavi kanale"),
+    ("ec.channel.setmatte", "Set Matte", "Postavi matricu"),
+    ("ec.channel.shiftchannels", "Shift Channels", "Pomjeri kanale"),
+    ("ec.channel.solidcomposite", "Solid Composite", "Kompozicija punobojnog sloja"),
+    ("ec.color.autocolor", "Auto Color", "Automatska boja"),
+    ("ec.color.autocontrast", "Auto Contrast", "Automatski kontrast"),
+    ("ec.color.autolevels", "Auto Levels", "Automatski nivoi"),
+    ("ec.color.blackwhite", "Black & White", "Crno i bijelo"),
+    ("ec.color.brightnesscontrast", "Brightness & Contrast", "Jasnoća i kontrast"),
+    ("ec.color.curves", "Curves", "Krive"),
+    ("ec.color.exposure", "Exposure", "Ekspozicija"),
+    ("ec.color.huesaturation", "Hue/Saturation", "Ton/zasićenost"),
+    ("ec.color.levels", "Levels", "Nivoi"),
+    ("ec.color.lumetri", "Color Grading", "Obrada boje"),
+    ("ec.distort.mirror", "Mirror", "Ogledalo"),
+    ("ec.distort.offset", "Offset", "Pomak"),
+    ("ec.distort.polarcoordinates", "Polar Coordinates", "Polarne koordinate"),
+    ("ec.distort.transform", "Transform", "Transformacija"),
+    ("ec.generate.checkerboard", "Checkerboard", "Sahovnica"),
+    ("ec.generate.circle", "Circle", "Krug"),
+    ("ec.generate.fractalnoise", "Fractal Noise", "Fraktalni šum"),
+    ("ec.generate.grid", "Grid", "Mreža"),
+    ("ec.generate.ramp", "Ramp", "Prelaz"),
+    ("ec.keying.colorkey", "Color Key", "Ključ boje"),
+    ("ec.keying.lumakey", "Luma Key", "Ključ lumina"),
+    ("ec.matte.choke", "Choke", "Užićanje"),
+    ("ec.matte.matte", "Matte", "Matrica"),
+    ("ec.noise.addnoise", "Add Noise", "Dodaj šum"),
+    ("ec.paint.brush", "Brush", "Ščetka"),
+    ("ec.paint.cloneStamp", "Clone Stamp", "Pečat klona"),
+    ("ec.perspective.cornerpin", "Corner Pin", "Oboženi kut"),
+    ("ec.simulation.ccballaction", "CC Ball Action", "Kugla akcija CC"),
+    ("ec.simulation.ccfractaldust", "CC Fractal Dust", "Fraktalna prašina CC"),
+    ("ec.stylize.adjustcolor", "Adjust Color", "Prilagodi boju"),
+    ("ec.stylize.glow", "Glow", "Sijaj"),
+    ("ec.stylize.solarize", "Solarize", "Solarenje"),
+    ("ec.text.numbers", "Numbers", "Brojevi"),
+    ("ec.time.echo", "Echo", "Eho"),
+    ("ec.time.freezeframe", "Freeze Frame", "Zamrzni okvir"),
+    ("ec.time.timeslice", "Time Slice", "Vremeni komad"),
+    ("ec.transition.dissolve", "Dissolve", "Topljenje"),
+    ("ec.transition.iris", "Iris", "Diaphragm"),
+    ("ec.utility.guide", "Guide", "Smernica"),
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2235,7 +2344,7 @@ mod tests {
 
     #[test]
     fn legacy_effect_names_draw_current_labels_without_changing_custom_names() {
-        for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
+            for language in ["en", "ja", "zh-hans", "zh-hant", "fr", "sv", "ka", "bs", "cs", "de", "es", "pl", "pt-br", "ru", "uk"] {
             set_current(language);
             for spec in effects::registry() {
                 let translated = name(spec.id, spec.name);
@@ -2313,7 +2422,7 @@ mod tests {
     const COMPLETE: &[(&str, &[Row])] = &[("zh-hans", SIMPLIFIED_CHINESE), ("zh-hant", TRADITIONAL_CHINESE)];
 
     /// The languages whose tables are being filled in: guarded row by row.
-    const PARTIAL: &[(&str, &[Row])] = &[("ja", JAPANESE_EFFECTS), ("ka", GEORGIAN), ("sv", SWEDISH), ("fr", FRENCH)];
+    const PARTIAL: &[(&str, &[Row])] = &[("ja", JAPANESE_EFFECTS), ("ka", GEORGIAN), ("sv", SWEDISH), ("fr", FRENCH), ("bs", BOSNIAN)];
 
     /// A partial language may lag Simplified Chinese but may not invent ids or disagree about
     /// which effect an id names: a translator fills these tables row by row.
@@ -2348,6 +2457,7 @@ mod tests {
             ("ka", GEORGIAN_CATEGORIES),
             ("sv", SWEDISH_CATEGORIES),
             ("fr", FRENCH_CATEGORIES),
+            ("bs", BOSNIAN_CATEGORIES),
         ] {
             for (english, translated) in rows {
                 assert!(categories.contains(english), "{language} lists {english}, which is not a category");
