@@ -34,6 +34,7 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
@@ -1023,6 +1024,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("previewRegion", "Preview Region"),
     ("sampling", "Sampling"),
     ("temporalFiltering", "Temporal Filtering"),
+    // Add / Match / Remove Grain (`grain_shared`).
+    ("channelBalance", "Channel Balance"),
+    ("noiseSamplePoints", "Noise Sample Points"),
+    ("intensity", "Intensity"),
+    ("channelNoiseReduction", "Channel Noise Reduction"),
+    ("blendWithOriginal", "Blend with Original"),
+    ("colorMatching", "Color Matching"),
+    ("maskingLayer", "Masking Layer"),
     // Time: Timewarp.
     ("tuning", "Tuning"),
     ("motionBlur", "Motion Blur"),
