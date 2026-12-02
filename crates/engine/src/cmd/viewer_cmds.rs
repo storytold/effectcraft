@@ -461,6 +461,9 @@ fn split_locked(s: &mut Session, p: &Value) -> Result<Value> {
         Some(v) => effectcraft_render::three_d::View3D::from_id(v).ok_or_else(|| bad("view.splitLockedViewer", format!("unknown view `{v}`")))?,
         None => s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default(),
     };
+    if let effectcraft_render::three_d::View3D::Preset(id) = view {
+        super::view_presets::ensure_base(s, cid, id).map_err(|e| bad("view.splitLockedViewer", e))?;
+    }
     s.state.locked_viewer = Some(LockedViewer { comp: cid, view });
     s.events.push(crate::Event::ProjectChanged { revision: s.revision });
     Ok(json!({"comp": cid.0, "view": view.id()}))

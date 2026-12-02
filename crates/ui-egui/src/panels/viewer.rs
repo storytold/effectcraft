@@ -21,9 +21,11 @@ use crate::{EffectcraftApp, widgets};
 /// A 3D view's name in the interface's language: the View menu's row for its `view.3d.*` command,
 /// else the panel catalog, else the English source. The menu's rows carry After Effects' words —
 /// フロントビュー rather than フロント — so the viewer's dropdown and the comp's view label read
-/// the same names as View ▸ Switch 3D View.
+/// the same names as View ▸ Switch 3D View. A preset is named by the user: see
+/// [`super::view_presets::view_name`].
 pub(crate) fn view3d_label(v: View3D) -> &'static str {
     let id = match v {
+        View3D::Preset(_) => return crate::i18n::tr("Preset"),
         View3D::ActiveCamera => "view.3d.activeCamera",
         View3D::Default => "view.3d.default",
         View3D::Front => "view.3d.front",
@@ -838,7 +840,7 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
         let label = match (view, comp.active_camera(time)) {
             (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+            (v, _) => super::view_presets::view_name(app, Some(cid), v),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }

@@ -128,6 +128,10 @@ impl Prefs {
     pub fn normalize(&mut self) {
         self.version = PREFS_VERSION;
         self.comp_presets.retain(CompPreset::is_valid);
+        let after = self.view_presets.iter().map(|v| v.id.saturating_add(1)).max().unwrap_or(1);
+        self.view_preset_next_id = self.view_preset_next_id.max(after);
+        let mut ids = std::collections::HashSet::new();
+        self.view_presets.retain(|v| v.is_valid() && ids.insert(v.id));
         let mut seen = std::collections::HashSet::new();
         self.effects_favorites.retain(|id| !id.is_empty() && seen.insert(id.clone()));
         self.effects_favorites.truncate(MAX_EFFECTS_FAVORITES);
@@ -237,7 +241,7 @@ impl Prefs {
     }
 
     /// Reset one page (`general`, `labels`, `autoSave`…) or everything (`None`). Open Recent and
-    /// the saved composition presets are kept.
+    /// the saved composition and view presets are kept.
     pub fn reset(&mut self, page: Option<&str>) -> Result<(), String> {
         let d = Prefs::default();
         let Some(page) = page else {
@@ -250,6 +254,8 @@ impl Prefs {
                 effects_favorites: std::mem::take(&mut self.effects_favorites),
                 preview: std::mem::take(&mut self.preview),
                 comp_presets: std::mem::take(&mut self.comp_presets),
+                view_presets: std::mem::take(&mut self.view_presets),
+                view_preset_next_id: self.view_preset_next_id,
                 ..d
             };
             return Ok(());

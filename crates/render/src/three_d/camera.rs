@@ -6,6 +6,7 @@
 //! x right, y down and z forward (depth). The perspective projection maps camera space to comp
 //! pixels as `x' = zoom·x/z + w/2`; orthographic views use `x' = zoom·x + w/2`.
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
@@ -426,7 +427,7 @@ pub fn active_camera(ctx: &EvalCtx) -> CameraState {
 // ---------------------------------------------------------------- 3D views
 
 /// The viewer's 3D views (View ▸ Switch 3D View).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum View3D {
     #[default]
     ActiveCamera,
@@ -442,6 +443,8 @@ pub enum View3D {
     /// The comp's default camera (50 mm, looking at the comp centre), ignoring camera layers;
     /// orbitable like the custom views.
     Default,
+    /// One of the saved view presets (Settings ▸ 3D ▸ View Presets), by id.
+    Preset(u32),
 }
 
 impl View3D {
@@ -471,11 +474,12 @@ impl View3D {
             View3D::Custom2 => "Custom View 2",
             View3D::Custom3 => "Custom View 3",
             View3D::Default => "Default",
+            View3D::Preset(_) => "Preset",
         }
     }
-    /// Stable id used by commands (`activeCamera`, `front`, `custom1`…).
-    pub fn id(self) -> &'static str {
-        match self {
+    /// Stable id used by commands (`activeCamera`, `front`, `custom1`, `preset7`…).
+    pub fn id(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
             View3D::ActiveCamera => "activeCamera",
             View3D::Front => "front",
             View3D::Left => "left",
@@ -487,14 +491,56 @@ impl View3D {
             View3D::Custom2 => "custom2",
             View3D::Custom3 => "custom3",
             View3D::Default => "default",
-        }
+            View3D::Preset(n) => return Cow::Owned(format!("preset{n}")),
+        })
     }
     pub fn from_id(s: &str) -> Option<View3D> {
         let k: String = s.chars().filter(char::is_ascii_alphanumeric).collect::<String>().to_ascii_lowercase();
+        if let Some(n) = k.strip_prefix("preset").filter(|n| !n.is_empty()) {
+            return n.parse().ok().map(View3D::Preset);
+        }
         View3D::ALL.into_iter().find(|v| v.id().eq_ignore_ascii_case(&k) || v.label().replace(' ', "").eq_ignore_ascii_case(&k))
     }
     pub fn is_ortho(self) -> bool {
         matches!(self, View3D::Front | View3D::Left | View3D::Top | View3D::Back | View3D::Right | View3D::Bottom)
+    }
+    /// The stored name: the variant's name (as the derived form wrote it), `Preset7` for a preset.
+    fn name(self) -> Cow<'static, str> {
+        Cow::Borrowed(match self {
+            View3D::ActiveCamera => "ActiveCamera",
+            View3D::Front => "Front",
+            View3D::Left => "Left",
+            View3D::Top => "Top",
+            View3D::Back => "Back",
+            View3D::Right => "Right",
+            View3D::Bottom => "Bottom",
+            View3D::Custom1 => "Custom1",
+            View3D::Custom2 => "Custom2",
+            View3D::Custom3 => "Custom3",
+            View3D::Default => "Default",
+            View3D::Preset(n) => return Cow::Owned(format!("Preset{n}")),
+        })
+    }
+    fn from_name(s: &str) -> Option<View3D> {
+        if let Some(n) = s.strip_prefix("Preset") {
+            return n.parse().ok().map(View3D::Preset);
+        }
+        View3D::ALL.into_iter().find(|v| v.name() == s)
+    }
+}
+
+// A view is stored as a string, also as a key of `Views3D::cams` (JSON keys are strings, which a
+// derived form of `Preset(u32)` would not give).
+impl Serialize for View3D {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for View3D {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(d)?;
+        View3D::from_name(&s).ok_or_else(|| serde::de::Error::custom(format!("unknown 3D view `{s}`")))
     }
 }
 
@@ -538,8 +584,14 @@ pub fn default_view_cam(v: View3D, w: f64, h: f64) -> ViewCam {
         View3D::Custom1 => custom(30.0, -20.0),
         View3D::Custom2 => custom(0.0, -35.0),
         View3D::Custom3 => custom(-30.0, -20.0),
-        View3D::Default => ViewCam { eye: arr(vec3(w / 2.0, h / 2.0, -zoom)), poi: arr(c), down: [0.0, 1.0, 0.0], zoom, ortho: false },
+        // (A preset starts there until the comp is given the preset's camera.)
+        View3D::Default | View3D::Preset(_) => ViewCam { eye: arr(vec3(w / 2.0, h / 2.0, -zoom)), poi: arr(c), down: [0.0, 1.0, 0.0], zoom, ortho: false },
     }
+}
+
+/// A view camera that sees exactly what `cam` sees.
+pub fn view_cam_of(cam: &CameraState) -> ViewCam {
+    ViewCam { eye: arr(cam.eye), poi: arr(cam.eye + cam.forward() * cam.zoom), down: arr(cam.down()), zoom: cam.zoom, ortho: cam.ortho }
 }
 
 pub fn arr(v: Vec3) -> [f64; 3] {
@@ -560,6 +612,10 @@ pub struct Views3D {
     /// panes not present show their default ([`Views3D::DEFAULT_PANES`]).
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// The angle each view preset was shown with in this comp: what [`Views3D::cam`] gives
+    /// before the preset's view is moved, and what Reset 3D View goes back to.
+    #[serde(default)]
+    pub bases: BTreeMap<View3D, ViewCam>,
 }
 
 impl Views3D {
@@ -580,7 +636,11 @@ impl Views3D {
         self.panes[i] = v;
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
-        self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+        self.cams.get(&v).or_else(|| self.bases.get(&v)).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+    }
+    /// A preset whose view was moved since it was saved or picked.
+    pub fn is_changed(&self, v: View3D) -> bool {
+        matches!(v, View3D::Preset(_)) && matches!((self.cams.get(&v), self.bases.get(&v)), (Some(c), Some(b)) if c != b)
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {
