@@ -121,30 +121,45 @@ fn per_eye(img: &Image, layout: u32, f: impl Fn(&Image, usize) -> Image + Sync) 
     out
 }
 
+/// Where an eye of `w` x `h` pixels sits on its full-sphere canvas when the frame covers only
+/// `hf` x `vf` degrees: (work scale, work eye size, canvas size, offset of the eye in the canvas).
+/// A very narrow field would need a canvas many times the frame, so the work resolution drops
+/// (scale below 1) to keep the canvas at most four times the frame's pixels.
+struct FovCanvas {
+    k: f64,
+    eye: (u32, u32),
+    canvas: (u32, u32),
+    at: (i64, i64),
+}
+
+fn fov_canvas(w: u32, h: u32, hf: f64, vf: f64) -> FovCanvas {
+    let (fh, fv) = (360.0 / hf, 180.0 / vf);
+    let k = if fh * fv > 4.0 { (4.0 / (fh * fv)).sqrt() } else { 1.0 };
+    let (sw, sh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
+    let (cw, ch) = (((sw as f64 * fh).round() as u32).max(sw), ((sh as f64 * fv).round() as u32).max(sh));
+    FovCanvas { k, eye: (sw, sh), canvas: (cw, ch), at: (((cw - sw) / 2) as i64, ((ch - sh) / 2) as i64) }
+}
+
 /// [`per_eye`] for a frame covering only part of the sphere (see [`fov_params`]): each eye is
 /// placed in the middle of a transparent full-sphere canvas, `f` runs on that, and the middle is
-/// cropped back out. A very narrow field would need a canvas many times the frame, so the work
-/// resolution drops to keep it at most four times the frame's pixels.
-fn per_eye_fov(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize) -> Image + Sync) -> Image {
+/// cropped back out. `f` also gets the work scale (1 unless the field is very narrow, see
+/// [`FovCanvas`]) for its pixel-sized controls.
+fn per_eye_fov(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64) -> Image + Sync) -> Image {
     let (hf, vf) = fov_of(ctx.params);
     per_eye(img, layout(ctx), |e, i| {
         if hf >= 360.0 && vf >= 180.0 || e.width == 0 || e.height == 0 {
-            return f(e, i);
+            return f(e, i, 1.0);
         }
-        let (fh, fv) = (360.0 / hf, 180.0 / vf);
-        let k = if fh * fv > 4.0 { (4.0 / (fh * fv)).sqrt() } else { 1.0 };
-        let (sw, sh) = (((e.width as f64 * k).round() as u32).max(1), ((e.height as f64 * k).round() as u32).max(1));
+        let c = fov_canvas(e.width, e.height, hf, vf);
         let small;
-        let src = if k < 1.0 {
-            small = effectcraft_raster::warp::resample(e, sw, sh);
+        let src = if c.k < 1.0 {
+            small = effectcraft_raster::warp::resample(e, c.eye.0, c.eye.1);
             &small
         } else {
             e
         };
-        let (cw, ch) = (((sw as f64 * fh).round() as u32).max(sw), ((sh as f64 * fv).round() as u32).max(sh));
-        let (ox, oy) = (((cw - sw) / 2) as i64, ((ch - sh) / 2) as i64);
-        let out = f(&src.crop(-ox, -oy, cw, ch), i).crop(ox, oy, sw, sh);
-        if k < 1.0 { effectcraft_raster::warp::resample(&out, e.width, e.height) } else { out }
+        let out = f(&src.crop(-c.at.0, -c.at.1, c.canvas.0, c.canvas.1), i, c.k).crop(c.at.0, c.at.1, c.eye.0, c.eye.1);
+        if c.k < 1.0 { effectcraft_raster::warp::resample(&out, e.width, e.height) } else { out }
     })
 }
 
@@ -571,7 +586,7 @@ fn vr_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if s < 0.1 {
         return b;
     }
-    b.img = per_eye_fov(ctx, &b.img, |e, _| sphere_blur(e, s));
+    b.img = per_eye_fov(ctx, &b.img, |e, _, k| sphere_blur(e, s * k));
     b
 }
 
@@ -581,8 +596,8 @@ fn vr_sharpen(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let s = (1.5 * b.scale).max(0.5);
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
-        let bl = sphere_blur(e, s);
+    b.img = per_eye_fov(ctx, &b.img, |e, _, k| {
+        let bl = sphere_blur(e, s * k);
         let mut o = e.clone();
         o.data.par_iter_mut().zip(bl.data.par_iter()).for_each(|(p, q)| {
             for c in 0..3 {
@@ -599,16 +614,17 @@ fn vr_denoise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if level <= 0.0 {
         return b;
     }
-    let r = ((1.0 + level * 4.0) * b.scale).max(1.0) as usize;
+    let r_at = |k: f64| ((1.0 + level * 4.0) * b.scale * k).max(1.0) as usize;
     if ctx.params.e("noiseType") == 1 {
         // Salt-and-pepper speckles: a median removes isolated outliers outright.
-        let mr = ((level * 3.0 * b.scale).round() as usize).max(1);
-        b.img = per_eye_fov(ctx, &b.img, |e, _| crate::noise::median_image(e, mr));
+        let mr_at = |k: f64| ((level * 3.0 * b.scale * k).round() as usize).max(1);
+        b.img = per_eye_fov(ctx, &b.img, |e, _, k| crate::noise::median_image(e, mr_at(k)));
         return b;
     }
     let eps = (level * level * 0.02) as f32;
     let detail = (ctx.params.f("detail") / 100.0).clamp(0.0, 1.0) as f32;
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _, k| {
+        let r = r_at(k);
         // Guided filter (self-guided, per channel) on a frame padded with wrapped / pole-continued
         // pixels so the seam and poles are filtered like any other place.
         let pad = r * 2 + 1;
@@ -663,7 +679,7 @@ fn vr_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if bright <= 0.0 {
         return b;
     }
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _, k| {
         let mut hi = e.clone();
         hi.data.par_iter_mut().for_each(|p| {
             let (c, a) = unpremul(*p);
@@ -677,7 +693,7 @@ fn vr_glow(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             *p = [c[0] * a, c[1] * a, c[2] * a, a * k.min(1.0)];
         });
-        let g = sphere_blur(&hi, (radius * 0.5).max(0.5));
+        let g = sphere_blur(&hi, (radius * k * 0.5).max(0.5));
         let mut o = e.clone();
         o.data.par_iter_mut().zip(g.data.par_iter()).for_each(|(p, q)| {
             for c in 0..3 {
@@ -732,7 +748,7 @@ fn vr_rotate(ctx: &EffectCtx, mut b: Buf) -> Buf {
         m = transpose(m);
     }
     let eq = Proj { kind: 0, fov: 360.0 };
-    b.img = per_eye_fov(ctx, &b.img, |e, _| convert(e, eq, eq, e.width, e.height, Some(&m)));
+    b.img = per_eye_fov(ctx, &b.img, |e, _, _| convert(e, eq, eq, e.width, e.height, Some(&m)));
     b
 }
 
@@ -800,12 +816,22 @@ fn vr_plane_to_sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let feather = (ctx.params.f("feather") / 100.0).clamp(0.0, 1.0);
     let flat = Proj { kind: 5, fov };
     let eq = Proj { kind: 0, fov: 360.0 };
-    b.img = per_eye_fov(ctx, &b.img, |src, eye| {
+    let (hf, vf) = fov_of(ctx.params);
+    b.img = per_eye(&b.img, layout(ctx), |src, eye| {
         let half = if eye == 0 { -disparity / 2.0 } else { disparity / 2.0 };
         let m = mm(&proj, &rotation(tilt, pan + half, roll));
-        let mut out = convert(src, flat, eq, src.width, src.height, Some(&m));
+        // The picture is the whole flat source; only the sphere it is placed on is the canvas
+        // of the frame's field of view.
+        let (cw, ch, c) = if hf >= 360.0 && vf >= 180.0 || src.width == 0 || src.height == 0 {
+            (src.width, src.height, None)
+        } else {
+            let c = fov_canvas(src.width, src.height, hf, vf);
+            (c.canvas.0, c.canvas.1, Some(c))
+        };
+        let mut out = convert(src, flat, eq, cw, ch, Some(&m));
         if feather > 0.0 {
-            let (w, h) = (src.width as f64, src.height as f64);
+            let (w, h) = (cw as f64, ch as f64);
+            let aspect = src.height as f64 / src.width.max(1) as f64;
             let t = (fov / 2.0).to_radians().tan();
             out.rows_mut().for_each(|(y, row)| {
                 for (x, px) in row.iter_mut().enumerate() {
@@ -814,7 +840,7 @@ fn vr_plane_to_sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
                         continue;
                     }
                     let u = (d[0] / d[2] / t).abs();
-                    let v = (d[1] / d[2] / (t * h / w)).abs();
+                    let v = (d[1] / d[2] / (t * aspect)).abs();
                     let edge = 1.0 - u.max(v);
                     let k = (edge / feather).clamp(0.0, 1.0) as f32;
                     for c in px.iter_mut() {
@@ -823,7 +849,13 @@ fn vr_plane_to_sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 }
             });
         }
-        out
+        match c {
+            Some(c) => {
+                let out = out.crop(c.at.0, c.at.1, c.eye.0, c.eye.1);
+                if c.k < 1.0 { effectcraft_raster::warp::resample(&out, src.width, src.height) } else { out }
+            }
+            None => out,
+        }
     });
     b
 }
@@ -843,7 +875,7 @@ fn vr_chromatic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let falloff = (ctx.params.f("falloff") / 100.0).clamp(0.0, 1.0);
     // Falloff Invert keeps the aberration near the point of interest instead of away from it.
     let invert = ctx.params.b("falloffInvert");
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut o = Image::new(e.width, e.height);
         o.rows_mut().for_each(|(y, row)| {
@@ -929,17 +961,25 @@ fn vr_gradients(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Gradient Blend: 100 = the smooth inverse-distance blend, 0 = each place takes the colour
     // of its nearest point outright.
     let smooth = (gf(ctx, "gradientBlend", 100.0) / 100.0).clamp(0.0, 1.0);
+    let (hf, vf) = fov_of(pr);
+    let fov_full = hf >= 360.0 && vf >= 180.0;
     let pts: Vec<(V3, [f32; 4])> = (1..=8)
         .filter(|i| pr.b(&format!("enablePoint{i}")))
         .map(|i| {
             let p = pr.v2(&format!("point{i}"));
-            (equi_dir(p[0], p[1], lw, lh), pr.color(&format!("color{i}")))
+            let d = if fov_full {
+                equi_dir(p[0], p[1], lw, lh)
+            } else {
+                // The frame covers only part of the sphere: its point sits that much closer to the middle.
+                equi_dir(0.5 + (p[0] / lw - 0.5) / (360.0 / hf), 0.5 + (p[1] / lh - 0.5) / (180.0 / vf), 1.0, 1.0)
+            };
+            (d, pr.color(&format!("color{i}")))
         })
         .collect();
     if pts.is_empty() {
         return b;
     }
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut g = Image::new(e.width, e.height);
         g.rows_mut().for_each(|(y, row)| {
@@ -1005,7 +1045,7 @@ fn vr_fractal(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let prev = octave_rot[o - 1];
         octave_rot.push(mm(&step, &prev));
     }
-    b.img = per_eye_fov(ctx, &b.img, |e, _| {
+    b.img = per_eye_fov(ctx, &b.img, |e, _, _| {
         let (w, h) = (e.width as f64, e.height as f64);
         let mut g = Image::new(e.width, e.height);
         g.rows_mut().for_each(|(y, row)| {
@@ -1099,7 +1139,7 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Noise.
     let noise = (g("noise/strength", 0.0) / 100.0 * amp) as f32;
     let noise_qty = (g("noise/quantity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
-    let noise_cell = (g("noise/scale", 4.0).max(1.0) * b.scale).max(1.0);
+    let noise_px = g("noise/scale", 4.0).max(1.0) * b.scale;
     let noise_slot = ((base + g("noise/evolution", 0.0) / 360.0).floor() as i64) as u32;
     let noise_color = (g("noise/colorNoise", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     // Target Point.
@@ -1108,10 +1148,12 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (t_right, t_up) = (mv(&trot, [1.0, 0.0, 0.0]), mv(&trot, [0.0, 1.0, 0.0]));
     let poi_scale = g("poiScale", 100.0).max(0.0) / 100.0;
     let aspect = g("poiAspect", 1.0).clamp(0.01, 100.0);
+    let restricted = g("target/radius", 0.0) > 0.0;
     let radius = g("target/radius", 0.0).to_radians() * poi_scale;
     let feather = g("target/feather", 0.0).to_radians() * poi_scale;
-    b.img = per_eye_fov(ctx, &b.img, |e, eye| {
+    b.img = per_eye_fov(ctx, &b.img, |e, eye, k| {
         let (w, h) = (e.width as f64, e.height as f64);
+        let noise_cell = (noise_px * k).max(1.0);
         let bands = (complexity.round() / scale_y).max(1.0);
         let block_w = (w * scale_x).max(1.0);
         // (geometry shift, colour split, zoom) of one band / block at a point in time.
@@ -1164,7 +1206,7 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 };
                 let (shift, split) = (pg[0], pc[1]);
                 let (dx, dy) = (shift * w * 0.15 * hdisp, shift * h * 0.15 * vdisp);
-                let k = if radius > 0.0 {
+                let k = if restricted {
                     let d = equi_dir(fx, fy, w, h);
                     let mut a = angle(d, target);
                     if aspect != 1.0 {
@@ -2005,5 +2047,38 @@ mod tests {
         assert_ne!(tall, base.img);
         assert_ne!(sp(&[("inputFormat", Value::Enum(1))]).img, base.img, "input format");
         assert_ne!(sp(&[("tilt", num(30.0)), ("invertRotation", Value::Bool(true))]).img, sp(&[("tilt", num(30.0))]).img, "invert");
+    }
+
+    #[test]
+    fn partial_fov_keeps_points_pictures_and_target_restriction_true() {
+        // A positive target radius scaled to nothing stays a restriction (it does not turn into "everywhere").
+        let img = sphere_img(128, 64);
+        let run = |vals: &[(&str, Value)]| run_fx("ec.vr.digitalglitch", vals, img.clone(), 0.5, EffectEnv::default()).img;
+        let off = run(&[("target/radius", num(30.0)), ("poiScale", num(0.0)), ("geometric/verticalDisplacement", num(100.0))]);
+        assert_eq!(off, img);
+
+        // A gradient point keeps its colour at the point on a partial frame: point 1 (red) at the middle.
+        let g = |vals: &[(&str, Value)]| run_fx("ec.vr.colorgradients", vals, sphere_img(64, 32), 0.0, EffectEnv::default()).img;
+        let at = [
+            ("horizontalFieldOfView", num(180.0)),
+            ("enablePoint2", Value::Bool(false)),
+            ("enablePoint3", Value::Bool(false)),
+            ("enablePoint4", Value::Bool(false)),
+            ("enablePoint5", Value::Bool(false)),
+            ("point1", Value::Vec2([32.0, 16.0])),
+        ];
+        let o = g(&at);
+        let c = o.get(32, 16);
+        assert!(c[0] > 0.9 && c[1] < 0.1, "{c:?}");
+
+        // Plane to Sphere keeps the picture's size: the same 90 degrees wide on a 180 degree frame.
+        let mut flat = Image::new(64, 32);
+        flat.data.iter_mut().for_each(|p| *p = [1.0, 1.0, 1.0, 1.0]);
+        let pts = |vals: &[(&str, Value)]| run_fx("ec.vr.planetosphere", vals, flat.clone(), 0.0, EffectEnv::default()).img;
+        let covered = |i: &Image| i.data.iter().filter(|p| p[3] > 0.5).count() as f64 / i.data.len() as f64;
+        let whole = covered(&pts(&[]));
+        let part = covered(&pts(&[("horizontalFieldOfView", num(180.0)), ("verticalFieldOfView", num(180.0))]));
+        // Half the sphere's width in the frame: the picture covers about twice the share of it.
+        assert!((part / whole - 2.0).abs() < 0.3, "{whole} {part}");
     }
 }
