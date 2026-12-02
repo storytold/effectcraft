@@ -917,9 +917,25 @@ fn a_merged_decode_too_large_leaves_each_request_that_fits_its_planes() {
         });
         set_before_read(path, Some(hook));
     }
+    // After the merged decode is refused, the second request asks again only once the first is
+    // done with its planes: planes another request still holds count toward the limit, and the
+    // passes beside the picture's 4 planes are refused for now.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let done_rx = Mutex::new(done_rx);
+    let first_thread = std::thread::current().id();
+    let retrying: Hook = Arc::new(move |_: &str| {
+        if std::thread::current().id() != first_thread {
+            // (ends when the first request drops `done_tx`, after its planes, or panics)
+            let _ = done_rx.lock().unwrap().recv();
+        }
+    });
+    RETRYING.lock().unwrap().push((path.to_string(), retrying));
     let got_first = store.get(path, &source, &index, &first, Use::Other).map(|b| b.ids.clone());
+    // (every later round of the second request goes on at once)
+    drop(done_tx);
     let got_second = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
     set_before_read(path, None);
+    RETRYING.lock().unwrap().retain(|(p, _)| p != path);
     assert!(joined.load(Ordering::SeqCst));
     assert!(merged_seen.load(Ordering::SeqCst), "the second request joined the first one's decode");
     let got_first = got_first.expect("the picture alone fits");
