@@ -1127,13 +1127,20 @@ pub fn pin_count(fx: &PropGroup) -> usize {
 
 /// The deformed mesh for overlays: mesh, deformed vertices (layer space) per mesh group uid.
 pub fn overlay(buf: &Buf, params: &Params) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
+    overlay_without(buf, params, None)
+}
+
+/// [`overlay`] deformed as if pin `skip` were not there (it is still listed): the deformation a
+/// new pin is placed through, before it exists.
+pub fn overlay_without(buf: &Buf, params: &Params, skip: Option<u64>) -> Vec<(u64, Arc<Mesh>, Vec<[f64; 2]>, Vec<Pin>)> {
     let first = original(params);
     let refine = if first { legacy::rounds(params) } else { refinement_rounds(params) };
     parse(params)
         .into_iter()
         .map(|m| {
             let mesh = mesh_for(buf, &m);
-            let def = if first { legacy::solve(&mesh, &m.pins, refine) } else { solve_shared(&mesh, &m.pins, refine).to_vec() };
+            let solved: Vec<Pin> = m.pins.iter().filter(|p| Some(p.uid) != skip).copied().collect();
+            let def = if first { legacy::solve(&mesh, &solved, refine) } else { solve_shared(&mesh, &solved, refine).to_vec() };
             (m.uid, mesh, def, m.pins)
         })
         .collect()
