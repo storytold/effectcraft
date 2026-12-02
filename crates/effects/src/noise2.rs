@@ -308,7 +308,9 @@ fn edge_index(i: i64, n: i64, edge: Edge) -> Option<i64> {
 }
 
 /// Bilinear sample at pixel coordinates (centres at +0.5) with the taps folded by `edge`.
-fn sample_edge(img: &Image, x: f64, y: f64, edge: Edge) -> [f32; 4] {
+/// `rect` is the layer's own rectangle in buffer pixels `[x, y, w, h]` (the buffer may extend past it
+/// with padding): the taps fold inside it, so an edge sample blends with its in-layer neighbour.
+fn sample_edge(img: &Image, x: f64, y: f64, edge: Edge, rect: [i64; 4]) -> [f32; 4] {
     if edge == Edge::Transparent {
         return img.sample_bilinear(x, y);
     }
@@ -316,9 +318,8 @@ fn sample_edge(img: &Image, x: f64, y: f64, edge: Edge) -> [f32; 4] {
     let (x0, y0) = (fx.floor(), fy.floor());
     let (tx, ty) = ((fx - x0) as f32, (fy - y0) as f32);
     let (x0, y0) = (x0 as i64, y0 as i64);
-    let (w, h) = (i64::from(img.width), i64::from(img.height));
-    let tap = |dx: i64, dy: i64| match (edge_index(x0 + dx, w, edge), edge_index(y0 + dy, h, edge)) {
-        (Some(a), Some(b)) => img.get(a, b),
+    let tap = |dx: i64, dy: i64| match (edge_index(x0 + dx - rect[0], rect[2], edge), edge_index(y0 + dy - rect[1], rect[3], edge)) {
+        (Some(a), Some(b)) => img.get(a + rect[0], b + rect[1]),
         _ => [0.0; 4],
     };
     let (a, b, c, d) = (tap(0, 0), tap(1, 0), tap(0, 1), tap(1, 1));
@@ -414,6 +415,7 @@ impl CurlField {
         let (img, off, scale) = (&src.img, src.offset, src.scale);
         // The bilinear taps follow the edge mode too, so a sample on the edge blends with the
         // mirrored / wrapped neighbour, not with transparent black.
+        let rect = [off[0].round() as i64, off[1].round() as i64, (size[0] * scale).ceil().max(1.0) as i64, (size[1] * scale).ceil().max(1.0) as i64];
         let edge = if mirror_edges {
             Edge::Mirror
         } else if mapping == 1 {
@@ -437,7 +439,7 @@ impl CurlField {
                         *c = c.rem_euclid(len);
                     }
                 }
-                let p = sample_edge(img, o[0] * scale + off[0], o[1] * scale + off[1], edge);
+                let p = sample_edge(img, o[0] * scale + off[0], o[1] * scale + off[1], edge, rect);
                 *v = luminance(p[0], p[1], p[2]);
             }
         });
@@ -1095,6 +1097,25 @@ mod tests {
         assert_eq!(edge_index(-1, 4, Edge::Mirror), Some(0));
         assert_eq!(edge_index(-1, 4, Edge::Wrap), Some(3));
         assert_eq!(edge_index(4, 4, Edge::Mirror), Some(3));
+    }
+
+    /// The folded taps stay inside the layer's own rectangle when its buffer is padded.
+    #[test]
+    fn sample_edge_folds_inside_the_layer_not_the_padding() {
+        // 8x4 buffer: a 4x4 opaque layer at x 2..6, transparent padding around it.
+        let mut img = Image::new(8, 4);
+        for y in 0..4 {
+            for x in 2..6 {
+                img.set(x, y, [0.5, 0.5, 0.5, 1.0]);
+            }
+        }
+        let rect = [2, 0, 4, 4];
+        for edge in [Edge::Mirror, Edge::Wrap] {
+            for x in [2.0, 2.2, 5.9, 6.0] {
+                let p = sample_edge(&img, x, 2.0, edge, rect);
+                assert!((p[3] - 1.0).abs() < 1e-5 && (p[0] - 0.5).abs() < 1e-5, "{edge:?} x {x}: {p:?}");
+            }
+        }
     }
 
     /// Vertical Bias keeps its strength next to a layer's flow: only the layer's own velocity is
