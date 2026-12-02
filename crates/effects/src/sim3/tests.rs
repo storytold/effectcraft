@@ -273,6 +273,7 @@ fn bare(seed: u32) -> Pg {
         repel: 0.0,
         repel_radius: 0.0,
         repel_affects: Affects::default(),
+        repeller: Affects::default(),
         wall: None,
         wall_affects: Affects::default(),
         persistent: None,

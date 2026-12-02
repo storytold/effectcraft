@@ -23,3 +23,14 @@ pub(crate) fn h(i: u32, k: u32, seed: u32) -> f32 {
 pub(crate) fn hs(i: u32, k: u32, seed: u32) -> f32 {
     hash1(i, k, seed) * 2.0 - 1.0
 }
+
+/// Parameter `id` as a finite number, else `d` (missing in a hand-built parameter set, or not
+/// finite).
+pub(crate) fn fd(pr: &crate::Params, id: &str, d: f64) -> f64 {
+    pr.get(id).map(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d)
+}
+
+/// Checkbox `id`, else `d` when missing.
+pub(crate) fn bd(pr: &crate::Params, id: &str, d: bool) -> bool {
+    pr.get(id).map_or(d, Value::as_bool)
+}

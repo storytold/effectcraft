@@ -238,6 +238,8 @@ fn engine_resume_equals_from_scratch() {
             seed: 9,
             max: 10_000,
             flat: anim % 2 == 0,
+            floor: None,
+            hold: false,
         };
         let a: SimCache<PState> = SimCache::new(2);
         let b: SimCache<PState> = SimCache::new(2);
@@ -931,9 +933,9 @@ fn current_producer_positions_do_not_change_stepped_simulation_keys() {
             "ec.sim.ccparticleworld",
             &PW,
             &[
-                ("producer/producerX", "#1/producerX", num(80.0)),
-                ("producer/producerY", "#1/producerY", num(50.0)),
-                ("producer/producerZ", "#1/producerZ", num(0.0)),
+                ("producer/producerX", "#2/producerX", num(80.0)),
+                ("producer/producerY", "#2/producerY", num(50.0)),
+                ("producer/producerZ", "#2/producerZ", num(0.0)),
             ],
             ("longevity", num(2.0)),
         ),

@@ -2,7 +2,7 @@ use super::foam::{FOAM_TEXTURES, foam};
 use super::pixels::{
     BALL_COLORING, BALL_COLORING_MEDIUM, BALL_DISPLACE_BRIGHTNESS, BALL_DISPLACE_PROPERTIES, BALL_SHADING_DEFAULT, ball_action, pixel_polly, scatterize,
 };
-use super::shatter::{CD_PROPS, CD_SOURCES, SHATTER_PATTERNS, SHATTER_TEXTURE_MODES, card_dance, shatter};
+use super::shatter::{CD_PROPS, CD_ROTATION_ORDERS, CD_SOURCES, CD_TRANSFORMATION_ORDERS, SHATTER_PATTERNS, SHATTER_TEXTURE_MODES, card_dance, shatter};
 use super::surfaces::{caustics, wave_world};
 use super::{EffectSpec, ParamUi, Value, col, num, p, pct, popup, pt, slider, spec};
 
@@ -51,6 +51,8 @@ fn card_dance_params() -> Vec<crate::ParamSpec> {
         p("backLayer", "Back Layer", Value::Layer(None), ParamUi::Layer),
         p("gradientLayer1", "Gradient Layer 1", Value::Layer(None), ParamUi::Layer),
         p("gradientLayer2", "Gradient Layer 2", Value::Layer(None), ParamUi::Layer),
+        p("rotationOrder", "Rotation Order", Value::Enum(0), popup(&CD_ROTATION_ORDERS)),
+        p("transformationOrder", "Transformation Order", Value::Enum(0), popup(&CD_TRANSFORMATION_ORDERS)),
     ];
     let names: [[&'static str; 4]; 8] = [
         ["xPosition/xPosSource", "xPosition/xPosMultiplier", "xPosition/xPosOffset", "X Position"],

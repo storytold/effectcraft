@@ -9,15 +9,24 @@ fn mat_mul(a: &M3, b: &M3) -> M3 {
     std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
 }
 
-/// Rotation from Euler angles (radians), applied X then Y then Z.
-pub(super) fn rot_xyz(x: f64, y: f64, z: f64) -> M3 {
+/// Rotation by `x`, `y`, `z` (radians) about the axes in `order` (Card Dance's Rotation Order:
+/// 0 XYZ, 1 XZY, 2 YXZ, 3 YZX, 4 ZXY, 5 ZYX; the first named turns first).
+pub(super) fn rot_in_order(x: f64, y: f64, z: f64, order: u32) -> M3 {
     let (sx, cx) = x.sin_cos();
     let (sy, cy) = y.sin_cos();
     let (sz, cz) = z.sin_cos();
     let rx = [[1.0, 0.0, 0.0], [0.0, cx, -sx], [0.0, sx, cx]];
     let ry = [[cy, 0.0, sy], [0.0, 1.0, 0.0], [-sy, 0.0, cy]];
     let rz = [[cz, -sz, 0.0], [sz, cz, 0.0], [0.0, 0.0, 1.0]];
-    mat_mul(&rz, &mat_mul(&ry, &rx))
+    let [a, b, c] = match order {
+        1 => [&rx, &rz, &ry],
+        2 => [&ry, &rx, &rz],
+        3 => [&ry, &rz, &rx],
+        4 => [&rz, &rx, &ry],
+        5 => [&rz, &ry, &rx],
+        _ => [&rx, &ry, &rz],
+    };
+    mat_mul(c, &mat_mul(b, a))
 }
 
 /// Rotation by `angle` about unit `axis` (Rodrigues).
