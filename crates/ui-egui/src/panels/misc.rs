@@ -415,8 +415,8 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
     // Proportional Scrubbing (Ctrl+Alt / Cmd+Opt): the change spreads over the selected layers by
     // selection order, as in the Timeline.
     let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-    // Linked channels move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
-    let linked = app.ui.timeline.is_linked(uid, false) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
+    // Linked channels (on by default, #4077) move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
+    let linked = app.ui.timeline.is_linked(uid, true) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
     let mut actions: Vec<serde_json::Value> = vec![];
     // A scrub ended this frame: the edits below still join its undo step, the next scrub starts
     // another (#3234 review).

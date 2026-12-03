@@ -366,8 +366,8 @@ impl Default for ViewerState {
 
 impl TimelineState {
     /// Whether property `uid`'s chain link (Constrain Proportions) is on. One that starts linked
-    /// (Scale, Mask Feather) records a click in `unlinked`; one that starts unlinked (shape Size,
-    /// Audio Levels) records it in `linked`.
+    /// (Scale, Mask Feather, Audio Levels) records a click in `unlinked`; one that starts unlinked
+    /// (shape Size) records it in `linked`. A uid in neither set has its default link.
     pub fn is_linked(&self, uid: u64, linked_by_default: bool) -> bool {
         if linked_by_default { !self.unlinked.contains(&uid) } else { self.linked.contains(&uid) }
     }
@@ -493,12 +493,12 @@ pub struct TimelineState {
     /// the others grow with their text, up to 8 lines.
     #[serde(default)]
     pub expr_lines: BTreeMap<u64, usize>,
-    /// Scale and Mask Feather properties whose chain link (Constrain Proportions, on by default)
-    /// was turned off.
+    /// Scale, Mask Feather and Audio Levels properties whose chain link (Constrain Proportions or
+    /// Link Channels, on by default) was turned off.
     #[serde(default)]
     pub unlinked: BTreeSet<u64>,
-    /// Shape Rectangle and Ellipse Path Size (#2489) and Audio Levels (#2485) properties whose
-    /// chain link (off by default) was turned on.
+    /// Shape Rectangle and Ellipse Path Size (#2489) properties whose chain link (off by default)
+    /// was turned on.
     #[serde(default)]
     pub linked: BTreeSet<u64>,
     /// The project (its epoch) `unlinked` and `linked` belong to.
