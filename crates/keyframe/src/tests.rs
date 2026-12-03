@@ -20,12 +20,12 @@ fn time_reverse_handles_deserialized_tick_extremes() {
     // Tick's public serde representation can contain values beyond from_seconds_f64's cap.
     for (first, last) in [(i64::MIN, i64::MIN + 10), (i64::MAX - 10, i64::MAX), (i64::MIN, i64::MAX)] {
         let mut keys = vec![Keyframe::new(Tick(first), Value::Scalar(1.0)), Keyframe::new(Tick(last), Value::Scalar(2.0))];
-        time_reverse(&mut keys);
+        time_reverse(&mut keys, false);
         assert_eq!(keys[0].time, Tick(first));
         assert_eq!(keys[0].value, Value::Scalar(2.0));
         assert_eq!(keys[1].time, Tick(last));
         assert_eq!(keys[1].value, Value::Scalar(1.0));
-        time_reverse(&mut keys);
+        time_reverse(&mut keys, false);
         assert_eq!(keys[0].value, Value::Scalar(1.0));
     }
 }
@@ -127,6 +127,26 @@ fn keyed_orientation_matches_after_effects() {
     assert_eq!(evaluate_orientation(&[], s(0.5)), None);
 }
 
+#[test]
+fn orientation_uses_only_unmuted_keys_for_rotations_and_auto_ease() {
+    let mut keys: Vec<_> = [15.0, 0.0, 90.0, 20.0, 80.0, 60.0]
+        .into_iter()
+        .enumerate()
+        .map(|(i, angle)| {
+            let mut k = Keyframe::new(s(i as f64), Value::Vec3([0.0, angle, 0.0])).eased();
+            k.auto_bezier = true;
+            k.muted = matches!(i, 0 | 2 | 5);
+            k
+        })
+        .collect();
+    let active: Vec<_> = keys.iter().filter(|k| !k.muted).cloned().collect();
+    for t in [0.0, 1.5, 2.0, 2.5, 3.5, 5.0] {
+        assert_eq!(evaluate_orientation(&keys, s(t)), evaluate_orientation(&active, s(t)), "at {t}");
+    }
+    keys.iter_mut().for_each(|k| k.muted = true);
+    assert_eq!(evaluate_orientation(&keys, s(2.0)), None);
+}
+
 /// M13.15: agents set gradients as plain JSON, not only the tagged form `get` returns.
 #[test]
 fn gradients_coerce_from_plain_json() {
@@ -194,6 +214,64 @@ fn typed_gradient_round_trips_one_stop_and_rgba() {
     let cur = Value::Gradient(Gradient::default());
     assert_eq!(cur.coerce_json(&one.to_json()), Some(one.clone()));
     assert_eq!(cur.coerce_json(&serde_json::json!({"colors": [[0.25, [0.1, 0.2, 0.3, 0.7]]]})), None, "plain JSON needs two colours");
+}
+
+/// The sampler walks gradient stops in ascending position, so a gradient whose stops arrive in
+/// another order has to be sorted when it is read: it must look like the same stops in order.
+#[test]
+fn plain_gradient_opacity_stops_in_any_order_sample_alike() {
+    let g = Value::Gradient(Gradient::default());
+    let make = |ops: serde_json::Value| g.coerce_json(&serde_json::json!({"colors": ["#ffffff", "#ffffff"], "opacities": ops}));
+    let (reversed, ascending) = (make(serde_json::json!([[1, 1], [0, 0]])), make(serde_json::json!([[0, 0], [1, 1]])));
+    assert_eq!(reversed, ascending);
+    let Some(Value::Gradient(r)) = reversed else { panic!("plain gradient") };
+    assert!((r.sample(0.5)[3] - 0.5).abs() < 1e-6, "{r:?}");
+}
+
+/// The typed form (what prop.get returns, and what scripts may send back) sorts both tracks.
+#[test]
+fn tagged_gradient_stops_in_any_order_sample_alike() {
+    let g = Value::Gradient(Gradient::default());
+    let unordered = Gradient { colors: vec![(1.0, [0.0, 0.0, 1.0, 1.0]), (0.0, [1.0, 0.0, 0.0, 1.0])], opacities: vec![(1.0, 1.0), (0.0, 0.0)] };
+    let Some(Value::Gradient(t)) = g.coerce_json(&Value::Gradient(unordered).to_json()) else { panic!("tagged gradient") };
+    assert_eq!(t.colors, vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (1.0, [0.0, 0.0, 1.0, 1.0])]);
+    assert_eq!(t.opacities, vec![(0.0, 0.0), (1.0, 1.0)]);
+    let mid = t.sample(0.5);
+    assert!((mid[0] - 0.5).abs() < 1e-6 && (mid[3] - 0.5).abs() < 1e-6, "{mid:?}");
+}
+
+/// Sorting is stable: opacity stops at one position keep the order they were given in, in both
+/// forms, so a hard edge (full, then none, at 0.5) stays a hard edge after an earlier stop moves.
+#[test]
+fn gradient_opacity_stops_at_one_position_keep_their_order() {
+    let g = Value::Gradient(Gradient::default());
+    let given = [(0.5, 1.0_f32), (0.5, 0.0), (0.0, 1.0)];
+    let plain = serde_json::json!({"colors": ["#ffffff", "#ffffff"], "opacities": given});
+    let tagged = Value::Gradient(Gradient { colors: vec![(0.0, [1.0; 4]), (1.0, [1.0; 4])], opacities: given.to_vec() }).to_json();
+    for (form, json) in [("plain", plain), ("tagged", tagged)] {
+        let Some(Value::Gradient(r)) = g.coerce_json(&json) else { panic!("{form} gradient") };
+        assert_eq!(r.opacities, vec![(0.0, 1.0), (0.5, 1.0), (0.5, 0.0)], "{form}");
+        assert_eq!((r.sample(0.25)[3], r.sample(0.75)[3]), (1.0, 0.0), "{form}");
+    }
+}
+
+/// `-0.0` and `0.0` are one position, so stops given at them keep their order too (a plain total
+/// order would put the `-0.0` stop first and flip which of the two the sampler reads at 0).
+#[test]
+fn gradient_stops_at_signed_zero_keep_their_order() {
+    let g = Value::Gradient(Gradient::default());
+    let plain = serde_json::json!({"colors": [[0.0, "#ff0000"], [-0.0, "#0000ff"], [1.0, "#ffffff"]], "opacities": [[0.0, 1.0], [-0.0, 0.0], [1.0, 1.0]]});
+    let tagged = Value::Gradient(Gradient {
+        colors: vec![(0.0, [1.0, 0.0, 0.0, 1.0]), (-0.0, [0.0, 0.0, 1.0, 1.0]), (1.0, [1.0; 4])],
+        opacities: vec![(0.0, 1.0), (-0.0, 0.0), (1.0, 1.0)],
+    })
+    .to_json();
+    for (form, json) in [("plain", plain), ("tagged", tagged)] {
+        let Some(Value::Gradient(r)) = g.coerce_json(&json) else { panic!("{form} gradient") };
+        assert_eq!(r.opacities.iter().map(|s| s.1).collect::<Vec<_>>(), vec![1.0, 0.0, 1.0], "{form}");
+        assert_eq!(r.colors.iter().map(|s| s.1[0]).collect::<Vec<_>>(), vec![1.0, 0.0, 1.0], "{form}");
+        assert_eq!(r.sample(0.0)[3], 1.0, "{form}");
+    }
 }
 
 #[test]
@@ -489,10 +567,64 @@ fn time_reverse_mirrors_keys() {
     let mut keys =
         vec![Keyframe::new(s(1.0), Value::Scalar(0.0)).eased(), Keyframe::new(s(2.0), Value::Scalar(5.0)), Keyframe::new(s(4.0), Value::Scalar(10.0))];
     keys[0].out_interp = Interp::Hold;
-    time_reverse(&mut keys);
+    time_reverse(&mut keys, false);
     assert_eq!(keys.iter().map(|k| k.time.seconds().round() as i64).collect::<Vec<_>>(), vec![1, 3, 4]);
     assert_eq!(keys[0].value, Value::Scalar(10.0));
     assert_eq!(keys[2].in_interp, Interp::Hold);
+}
+
+/// #4273: a reversed animation plays the original backwards, so every sample of the reversed keys
+/// equals the original at the mirrored time. Value eases are signed slopes (their sign flips);
+/// spatial and Orientation eases are speeds along the path or arc (they stay positive).
+#[test]
+fn time_reverse_keeps_the_eased_curve_shape() {
+    let manual = |t: f64, v: Value, out: f64, inn: f64| {
+        let mut k = Keyframe::new(s(t), v).eased();
+        let n = k.out_ease.len();
+        k.out_ease = vec![Ease { speed: out, influence: 1.0 / 3.0 }; n];
+        k.in_ease = vec![Ease { speed: inn, influence: 1.0 / 3.0 }; n];
+        k
+    };
+    let assert_mirrored = |keys: &[Keyframe], arc: bool, eval: &dyn Fn(&[Keyframe], Tick) -> Value, tol: f64| {
+        let mut rev = keys.to_vec();
+        time_reverse(&mut rev, arc);
+        let (first, last) = (keys[0].time.0, keys[keys.len() - 1].time.0);
+        for i in 1..40 {
+            let t = first + (last - first) / 40 * i;
+            let (a, b) = (eval(keys, Tick(t)).components(), eval(&rev, Tick(first + last - t)).components());
+            assert!(a.iter().zip(&b).all(|(x, y)| (x - y).abs() < tol), "at {i}/40: {a:?} vs reversed {b:?}");
+        }
+    };
+    let value = |keys: &[Keyframe], t: Tick| evaluate(keys, t, false).unwrap_or(Value::Scalar(f64::NAN));
+    // The issue's case: 36.25 at 0.25 s must come back at 0.75 s.
+    let issue = [manual(0.0, Value::Scalar(0.0), 160.0, 0.0), manual(1.0, Value::Scalar(100.0), 0.0, 40.0)];
+    assert!((evaluate(&issue, s(0.25), false).unwrap().as_f64() - 36.25).abs() < 1e-6);
+    assert_mirrored(&issue, false, &value, 1e-6);
+    // Three keys whose middle key has different in and out speeds.
+    let three = [manual(0.0, Value::Scalar(0.0), 20.0, 0.0), manual(1.0, Value::Scalar(50.0), 90.0, -30.0), manual(3.0, Value::Scalar(10.0), 0.0, 5.0)];
+    assert_mirrored(&three, false, &value, 1e-6);
+    // A non-spatial vector (Scale) whose components move in opposite directions.
+    let scale = [manual(0.0, Value::Vec2([0.0, 100.0]), 160.0, 0.0), manual(1.0, Value::Vec2([100.0, 0.0]), 0.0, -40.0)];
+    assert_mirrored(&scale, false, &value, 1e-6);
+    // A curved motion path with manual tangents and unequal speeds along it.
+    let mut path = [manual(0.0, Value::Vec2([0.0, 0.0]), 300.0, 0.0), manual(1.0, Value::Vec2([100.0, 0.0]), 0.0, 60.0)];
+    for k in &mut path {
+        k.out_ease.truncate(1);
+        k.in_ease.truncate(1);
+        k.spatial_auto = false;
+    }
+    path[0].spatial_out = [30.0, 60.0, 0.0];
+    path[1].spatial_in = [-20.0, 40.0, 0.0];
+    let spatial = |keys: &[Keyframe], t: Tick| evaluate(keys, t, true).unwrap_or(Value::Scalar(f64::NAN));
+    assert_mirrored(&path, true, &spatial, 1e-2);
+    // Orientation turns at a speed along the shortest arc.
+    let mut turn = [manual(0.0, Value::Vec3([0.0; 3]), 200.0, 0.0), manual(1.0, Value::Vec3([80.0, 0.0, 0.0]), 0.0, 30.0)];
+    for k in &mut turn {
+        k.out_ease.truncate(1);
+        k.in_ease.truncate(1);
+    }
+    let orientation = |keys: &[Keyframe], t: Tick| evaluate_orientation(keys, t).unwrap_or(Value::Scalar(f64::NAN));
+    assert_mirrored(&turn, true, &orientation, 1e-6);
 }
 
 proptest::proptest! {
@@ -561,4 +693,73 @@ fn mute_round_trips_and_survives_value_replacement() {
     set_key(&mut keys, Keyframe::new(s(0.0), Value::Scalar(2.0)));
     assert!(keys[0].muted);
     assert_eq!(keys[0].value, Value::Scalar(2.0));
+}
+
+/// The position segment 0 → 1 through the arc-length table, whatever shortcut `segment_value` takes.
+fn table_position(keys: &[Keyframe], x: f64) -> [f64; 3] {
+    let (p0, p3) = (v3(&keys[0].value), v3(&keys[1].value));
+    let (_, out_t) = tangents_of(keys, 0);
+    let (in_t, _) = tangents_of(keys, 1);
+    let seg = SpatialSeg::new([p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3]);
+    seg.at_length(x * seg.length())
+}
+
+/// Arc-length tables built while `f` runs.
+fn tables_built_by(f: impl FnOnce()) -> usize {
+    let before = TABLES_BUILT.with(std::cell::Cell::get);
+    f();
+    TABLES_BUILT.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn straight_linear_position_skips_the_arc_table_and_matches_it() {
+    let (a, b) = ([3.0, 5.0, 0.0], [123.0, 45.0, -9.0]);
+    let two_keys = vec![Keyframe::new(s(0.0), Value::Vec3(a)), Keyframe::new(s(1.0), Value::Vec3(b))];
+    // Three collinear auto-Bezier keys: the first segment has non-zero handles that lie on its chord.
+    let line = vec![Keyframe::new(s(0.0), Value::Vec3(a)), Keyframe::new(s(1.0), Value::Vec3(b)), Keyframe::new(s(2.0), Value::Vec3([243.0, 85.0, -18.0]))];
+    for keys in [&two_keys, &line] {
+        let times: Vec<f64> = (1..=9).map(|i| i as f64 / 10.0).collect();
+        let mut got = vec![];
+        let built = tables_built_by(|| got = times.iter().map(|&t| evaluate(keys, s(t), true).unwrap().as_vec3()).collect());
+        assert_eq!(built, 0, "a straight linear segment needs no arc-length table");
+        for (&t, p) in times.iter().zip(&got) {
+            let chord = [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t];
+            let table = table_position(keys, t);
+            for k in 0..3 {
+                assert!((p[k] - chord[k]).abs() < 1e-9, "t={t} {p:?} vs chord {chord:?}");
+                assert!((p[k] - table[k]).abs() < 1e-6, "t={t} {p:?} vs table {table:?}");
+            }
+        }
+    }
+    assert!(tables_built_by(|| _ = table_position(&two_keys, 0.5)) == 1, "the helper really builds a table");
+}
+
+#[test]
+fn eased_straight_position_still_follows_the_arc_length_table() {
+    let (a, b) = ([0.0, 0.0, 0.0], [100.0, 0.0, 0.0]);
+    let keys = vec![Keyframe::new(s(0.0), Value::Vec3(a)).eased(), Keyframe::new(s(1.0), Value::Vec3(b)).eased()];
+    let mut p = [0.0; 3];
+    let built = tables_built_by(|| p = evaluate(&keys, s(0.25), true).unwrap().as_vec3());
+    assert_eq!(built, 1);
+    // Easy Ease is slow at the start: a quarter of the time covers well under a quarter of the line.
+    assert!(p[0] > 0.0 && p[0] < 20.0 && p[1] == 0.0 && p[2] == 0.0, "{p:?}");
+}
+
+#[test]
+fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(2.0), Value::Vec2([400.0, 0.0]));
+    a.spatial_auto = false;
+    b.spatial_auto = false;
+    a.spatial_out = [50.0, -300.0, 0.0];
+    b.spatial_in = [80.0, 250.0, 0.0];
+    let keys = vec![a, b];
+    for t in [0.2, 0.5, 1.0, 1.7] {
+        let mut p = [0.0; 3];
+        let built = tables_built_by(|| p = evaluate(&keys, s(t), true).unwrap().as_vec3());
+        assert_eq!(built, 1, "t={t}");
+        let want = table_position(&keys, t / 2.0);
+        assert!((p[0] - want[0]).abs() < 1e-9 && (p[1] - want[1]).abs() < 1e-9, "t={t} {p:?} vs {want:?}");
+    }
+    assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
 }

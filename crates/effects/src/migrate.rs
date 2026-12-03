@@ -171,6 +171,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         // Utility: Cineon Converter version 1, where Gamma 1.7 gave linear output
         // (`crate::utility::cineon_gamma`).
         ("ec.utility.cineon", "version") => Value::Scalar(1.0),
+        // Distort: Puppet rigs keep the solve and drawing they were made with (#2866).
+        ("ec.distort.puppet", "solverVersion") => Value::Enum(crate::puppet::SOLVER_ORIGINAL),
         _ => return None,
     })
 }
