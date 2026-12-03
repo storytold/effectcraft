@@ -1159,7 +1159,8 @@ mod tests {
         assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_err());
         let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
         assert!(e.contains("f_00001.png"), "{e}");
-        let no_quota = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder.clone()]});
+        let no_quota =
+            json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder.clone()]});
         assert!(c.check_lookup(&Lookup::RenderOutputs, &no_quota).is_ok());
         // Only queued items render: a finished one that would overflow doesn't count.
         let done = json!({"items": [{"status": "Done", "settings": {"storage_overflow": true}}, {"status": "Queued", "settings": {"storage_overflow": false}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
