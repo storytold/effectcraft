@@ -490,9 +490,8 @@ fn build_group(project: &Project, comp: ItemId, eg: &EssentialGraphics, old: Opt
                     let prev = prev.and_then(Node::as_prop);
                     let uid = prev.map(|p| p.uid).unwrap_or_else(&mut *alloc);
                     // An instance control is the instance's own value: it never carries the
-                    // source's swatch link or waiting keyframes (#3362), so an override can't lose to the link.
-                    let mut p =
-                        Property { uid, match_id: m, name: c.name.clone(), keys: vec![], expr: None, swatch: None, waiting_keys: vec![], ..src.clone() };
+                    // source's swatch link (#3362), so an override can't lose to the link.
+                    let mut p = Property { uid, match_id: m, name: c.name.clone(), keys: vec![], expr: None, swatch: None, ..src.clone() };
                     // Instance properties follow the source's look but are always editable.
                     p.static_only = false;
                     if let Some(prev) = prev.filter(|pp| over.contains(&pp.uid)) {
@@ -802,6 +801,7 @@ pub fn offset_ids(p: &mut Project, offset: u64) {
     for (_, mut it) in items {
         it.id = ItemId(it.id.0.saturating_add(offset));
         it.parent = it.parent.map(|f| ItemId(f.0.saturating_add(offset)));
+        it.swatch = it.swatch.map(|id| id.saturating_add(offset));
         if let ItemKind::Comp(c) = &mut it.kind {
             let c = std::sync::Arc::make_mut(c);
             for l in &mut c.layers {
@@ -874,7 +874,7 @@ fn offset_layer(l: &mut Layer, o: u64) {
                         }
                     };
                     fix(&mut p.value);
-                    for k in p.keys.iter_mut().chain(&mut p.waiting_keys) {
+                    for k in &mut p.keys {
                         fix(&mut k.value);
                     }
                     // Swatch ids come from the same counter as the rest (#3362).

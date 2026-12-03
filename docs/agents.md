@@ -481,10 +481,9 @@ build real projects through these interfaces; they are worked examples of everyt
   colour managed), so the renderer, scripts, Essential Graphics and exports all read an ordinary
   colour. Scripts see it as the property's `value`, and an expression on a linked property still
   applies and reads that colour. **Writing unlinks:** `prop.set`, `setValue`, Solid Settings or a
-  new keyframe on a linked colour drops the link and keeps what was written. Linking a keyed
-  colour moves its keyframes aside (the saved colour has none, so an older EffectCraft plays the
-  swatch's colour); `swatch.unlink` brings them back and they apply again. Anything else that ends
-  the link keeps the colour it showed and drops them. **Deleting** a swatch (`swatch.delete`) or a
+  new keyframe on a linked colour drops the link and keeps what was written. A colour with
+  keyframes can't be linked: remove its keyframes first. Animation presets keep colours, not
+  links. **Deleting** a swatch (`swatch.delete`) or a
   palette (`swatch.deletePalette`) unlinks what used it and keeps the colour it showed;
   `swatch.delete {replaceWith}` links it to another swatch instead. Deleting a theme does not
   unlink: a palette that showed it goes back to its base, and what links to it follows. Deleting

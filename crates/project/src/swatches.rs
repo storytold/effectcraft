@@ -9,16 +9,17 @@
 //! - A swatch's colours are in its own colour space ([`Swatch::space`], sRGB by default, as a hex
 //!   is). A linked colour takes the swatch's colour converted into the project's working space
 //!   when the project is colour managed; without a working space the numbers are used as they are.
-//! - A colour property links to a swatch by the swatch's id
-//!   ([`Property::swatch`](crate::Property::swatch)), a solid by its item ([`Swatches::solids`]).
-//!   After every edit [`sync`] writes each link's colour into the value it links, so everything
+//! - A static colour property links to a swatch by the swatch's id
+//!   ([`Property::swatch`](crate::Property::swatch)), a solid through its item
+//!   ([`Item::swatch`](crate::Item::swatch)). After every edit [`sync`] writes each link's colour into the value it links, so everything
 //!   that reads a stored value (the renderer, scripts, exporters, older versions of EffectCraft)
 //!   shows the swatch's colour. Writing a value while linked (a script's `setValue`, `prop.set`,
 //!   Solid Settings, a new keyframe) unlinks: what was written stays. A link whose swatch is gone is
 //!   dropped and keeps the colour it showed, so no link dangles.
-//! - A linked property's keyframes wait in [`Property::waiting_keys`](crate::Property::waiting_keys),
-//!   so it is a plain colour to everything that reads keyframes. They apply again when it is
-//!   unlinked; anything else that ends the link drops them.
+//! - An animated colour can't be linked: a link means "this static colour is the swatch". A linked
+//!   colour that gains keyframes is unlinked and the keyframes apply.
+//! - Swatch ids are local to a project: a link doesn't travel with a preset ([`unlink_group`]),
+//!   and a template or another project's links are remapped when it is merged in ([`absorb`]).
 //! - Palettes and swatches have a stable `key`, so a swatch is recognised when another project or
 //!   a template is merged in ([`absorb`]).
 //!
@@ -109,7 +110,7 @@ pub struct Swatch {
     pub themes: BTreeMap<ThemeId, [f64; 4]>,
 }
 
-/// The project's palettes and swatches, the theme it shows each palette in, and its linked solids.
+/// The project's palettes and swatches, and the theme it shows each palette in.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Swatches {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -119,14 +120,11 @@ pub struct Swatches {
     /// The theme each palette is shown in; a palette not here shows its base theme.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub active: BTreeMap<PaletteId, ThemeId>,
-    /// Solids linked to a swatch, by solid item id.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub solids: BTreeMap<u64, SwatchId>,
 }
 
 impl Swatches {
     pub fn is_empty(&self) -> bool {
-        self.palettes.is_empty() && self.list.is_empty() && self.active.is_empty() && self.solids.is_empty()
+        self.palettes.is_empty() && self.list.is_empty() && self.active.is_empty()
     }
     pub fn get(&self, id: SwatchId) -> Option<&Swatch> {
         self.list.iter().find(|s| s.id == id)
@@ -167,8 +165,22 @@ impl Swatches {
     }
     /// The theme `palette` is shown in: its active theme, else its base.
     pub fn theme_of(&self, palette: PaletteId) -> Option<ThemeId> {
-        let pal = self.palette(palette)?;
-        self.active.get(&palette).copied().filter(|t| pal.theme(*t).is_some()).or_else(|| pal.base())
+        self.shown_theme(self.palette(palette)?)
+    }
+    /// The theme `pal` is shown in, when the palette is already in hand.
+    pub fn shown_theme(&self, pal: &Palette) -> Option<ThemeId> {
+        self.active.get(&pal.id).copied().filter(|t| pal.theme(*t).is_some()).or_else(|| pal.base())
+    }
+    /// The theme every palette is shown in, by palette id, in one pass (the first palette of an id
+    /// is the one [`Swatches::palette`] finds).
+    pub fn shown_themes(&self) -> HashMap<PaletteId, ThemeId> {
+        let mut out = HashMap::with_capacity(self.palettes.len());
+        for pal in &self.palettes {
+            if let Some(t) = self.shown_theme(pal) {
+                out.entry(pal.id).or_insert(t);
+            }
+        }
+        out
     }
     /// A swatch's colour in `theme`, in its own colour space: its own colour in the base theme or
     /// where `theme` gives it none.
@@ -200,10 +212,11 @@ fn alloc(next_id: &mut u64) -> u64 {
 impl Swatches {
     /// What [`Swatches::linked`] gives for every swatch, in one pass.
     pub fn linked_colours(&self, settings: &ProjectSettings) -> HashMap<SwatchId, [f64; 4]> {
+        let themes = self.shown_themes();
         let mut out = HashMap::with_capacity(self.list.len());
         for s in &self.list {
             // The first swatch of an id is the one `get` finds.
-            out.entry(s.id).or_insert_with(|| to_working(self.color_in(s, self.theme_of(s.palette)), s.space, settings));
+            out.entry(s.id).or_insert_with(|| to_working(self.color_in(s, themes.get(&s.palette).copied()), s.space, settings));
         }
         out
     }
@@ -304,7 +317,7 @@ pub fn to_working(c: [f64; 4], space: ColorSpace, settings: &ProjectSettings) ->
 enum Fix {
     /// Take the linked colour.
     Write([f64; 4]),
-    /// Drop the link and keep the value (and any keyframes written), and the waiting keyframes.
+    /// Drop the link and keep the value (and any keyframes written).
     Unlink,
 }
 
@@ -405,9 +418,8 @@ fn collect_fixes(cid: ItemId, comp: &crate::Comp, old: Option<&crate::Comp>, unc
                 fixes.push((cid, l.id, pr.uid, Fix::Unlink));
                 return;
             };
-            // A linked colour has no keyframes of its own (they wait), so keyframes or a value
-            // that changed in this edit while the link stayed were written: what was written
-            // wins.
+            // A linked colour has no keyframes, so keyframes or a value that changed in this edit
+            // while the link stayed were written: what was written wins.
             let was = old_layer.and_then(|ol| ol.props.find(pr.uid)).filter(|op| op.swatch == Some(id));
             let fix = if !pr.keys.is_empty() {
                 Fix::Unlink
@@ -429,49 +441,38 @@ fn apply_fixes(p: &mut Project, fixes: Fixes) -> usize {
         let Some(pr) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_mut(uid)) else { continue };
         match fix {
             Fix::Write(c) => pr.value = Value::Color(c),
-            Fix::Unlink => {
-                pr.swatch = None;
-                pr.waiting_keys.clear();
-            }
+            Fix::Unlink => pr.swatch = None,
         }
         fixed += 1;
     }
     fixed
 }
 
-/// The colour of solid `item` in `project`, if it is a solid.
-fn solid_color(project: &Project, item: u64) -> Option<[f32; 3]> {
-    match project.item(ItemId(item)).map(|it| &it.kind) {
-        Some(ItemKind::Solid(s)) => Some(s.color),
+/// The colour of solid `item`, if it is a solid.
+fn solid_color(item: &crate::Item) -> Option<[f32; 3]> {
+    match &item.kind {
+        ItemKind::Solid(s) => Some(s.color),
         _ => None,
     }
 }
 
 fn sync_solids(before: &Project, p: &mut Project, colours: &HashMap<SwatchId, [f64; 4]>) -> usize {
-    if p.swatches.solids.is_empty() {
-        return 0;
-    }
-    let links: Vec<(u64, SwatchId)> = p.swatches.solids.iter().map(|(i, s)| (*i, *s)).collect();
     let mut fixed = 0;
-    for (item, id) in links {
-        let linked = colours.get(&id).copied().map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]);
-        let fix = match (solid_color(p, item), linked) {
+    for (id, item) in &mut p.items {
+        let Some(link) = item.swatch else { continue };
+        let linked = colours.get(&link).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]);
+        match (solid_color(item), linked) {
             (Some(now), Some(c)) if now == c => continue,
             (Some(now), Some(c)) => {
-                let written = before.swatches.solids.get(&item) == Some(&id) && solid_color(before, item).is_some_and(|b| b != now);
-                if written { Fix::Unlink } else { Fix::Write([f64::from(c[0]), f64::from(c[1]), f64::from(c[2]), 1.0]) }
-            }
-            _ => Fix::Unlink,
-        };
-        match fix {
-            Fix::Write(c) => {
-                if let Some(ItemKind::Solid(s)) = p.items.get_mut(&ItemId(item)).map(|it| &mut it.kind) {
-                    s.color = [c[0] as f32, c[1] as f32, c[2] as f32];
+                // A colour that changed in this edit while the link stayed was written: it wins.
+                let old = before.items.get(id).filter(|b| b.swatch == Some(link)).and_then(solid_color);
+                if old.is_some_and(|b| b != now) {
+                    item.swatch = None;
+                } else if let ItemKind::Solid(s) = &mut item.kind {
+                    s.color = c;
                 }
             }
-            Fix::Unlink => {
-                p.swatches.solids.remove(&item);
-            }
+            _ => item.swatch = None,
         }
         fixed += 1;
     }
@@ -481,7 +482,7 @@ fn sync_solids(before: &Project, p: &mut Project, colours: &HashMap<SwatchId, [f
 /// Bring a project read from a file within the caps and in line with its swatches, as an edit's
 /// [`sync`] would: palettes, swatches and each palette's themes cut to [`MAX_SWATCHES`] and
 /// [`MAX_THEMES`], theme colours for themes the palette doesn't have dropped, linked values given
-/// their swatch's colour, links to swatches or solids that are not there dropped (the value keeps
+/// their swatch's colour, links to swatches that are not there dropped (the value keeps
 /// its colour). One line goes to `notes` for each.
 pub fn repair(p: &mut Project, notes: &mut Vec<String>) {
     let s = &mut p.swatches;
@@ -523,7 +524,7 @@ pub fn repair(p: &mut Project, notes: &mut Vec<String>) {
     }
 }
 
-/// Shift every palette, theme and swatch id of `s` (and its solid links' item ids) by `o`, as
+/// Shift every palette, theme and swatch id of `s` by `o`, as
 /// [`crate::essential::offset_ids`] does for the rest of a project being merged in.
 pub fn offset(s: &mut Swatches, o: u64) {
     for p in &mut s.palettes {
@@ -538,7 +539,6 @@ pub fn offset(s: &mut Swatches, o: u64) {
         x.themes = std::mem::take(&mut x.themes).into_iter().map(|(t, c)| (t.saturating_add(o), c)).collect();
     }
     s.active = std::mem::take(&mut s.active).into_iter().map(|(p, t)| (p.saturating_add(o), t.saturating_add(o))).collect();
-    s.solids = std::mem::take(&mut s.solids).into_iter().map(|(i, x)| (i.saturating_add(o), x.saturating_add(o))).collect();
 }
 
 /// What [`absorb`] did with the incoming swatches.
@@ -656,11 +656,6 @@ pub fn absorb(target: &mut Swatches, incoming: Swatches) -> Absorbed {
         out.map.insert(incoming_swatch.id, incoming_swatch.id);
         target.list.push(Swatch { name, ..incoming_swatch });
     }
-    for (item, id) in incoming.solids {
-        if let Some(to) = out.map.get(&id) {
-            target.solids.insert(item, *to);
-        }
-    }
     out
 }
 
@@ -668,6 +663,7 @@ pub fn absorb(target: &mut Swatches, incoming: Swatches) -> Absorbed {
 /// link to a swatch that didn't come along is dropped, and the value keeps its colour.
 pub fn relink<'a>(items: impl Iterator<Item = &'a mut crate::Item>, map: &HashMap<SwatchId, SwatchId>) {
     for it in items {
+        it.swatch = it.swatch.and_then(|id| map.get(&id).copied());
         let ItemKind::Comp(c) = &mut it.kind else { continue };
         let linked = c.layers.iter().any(|l| {
             let mut any = false;
@@ -681,20 +677,22 @@ pub fn relink<'a>(items: impl Iterator<Item = &'a mut crate::Item>, map: &HashMa
             l.props.walk_mut(&mut |pr| {
                 if let Some(id) = pr.swatch {
                     pr.swatch = map.get(&id).copied();
-                    if pr.swatch.is_none() {
-                        pr.waiting_keys.clear();
-                    }
                 }
             });
         }
     }
 }
 
+/// Drop every swatch link in `group`, keeping the colours. Swatch ids are local to a project, so a
+/// group read from outside it (a preset) must not link to whatever swatch has that id here.
+pub fn unlink_group(group: &mut crate::PropGroup) {
+    group.walk_mut(&mut |pr| pr.swatch = None);
+}
+
 /// The swatches the `items` of `project` link to (the properties of its comps, and solids among
 /// them), with their palettes: what a template made of those items carries along.
 pub fn used_by(project: &Project, items: &[ItemId]) -> Swatches {
     let mut ids: Vec<SwatchId> = Vec::new();
-    let mut solids = BTreeMap::new();
     for id in items {
         match project.item(*id).map(|i| &i.kind) {
             Some(ItemKind::Comp(c)) => {
@@ -702,12 +700,7 @@ pub fn used_by(project: &Project, items: &[ItemId]) -> Swatches {
                     l.props.walk("", &mut |_, pr| ids.extend(pr.swatch));
                 }
             }
-            Some(ItemKind::Solid(_)) => {
-                if let Some(s) = project.swatches.solids.get(&id.0) {
-                    ids.push(*s);
-                    solids.insert(id.0, *s);
-                }
-            }
+            Some(ItemKind::Solid(_)) => ids.extend(project.item(*id).and_then(|i| i.swatch)),
             _ => {}
         }
     }
@@ -715,5 +708,5 @@ pub fn used_by(project: &Project, items: &[ItemId]) -> Swatches {
     let list: Vec<Swatch> = sw.list.iter().filter(|s| ids.contains(&s.id)).cloned().collect();
     let palettes: Vec<Palette> = sw.palettes.iter().filter(|p| list.iter().any(|s| s.palette == p.id)).cloned().collect();
     let active = sw.active.iter().filter(|(p, _)| palettes.iter().any(|x| x.id == **p)).map(|(p, t)| (*p, *t)).collect();
-    Swatches { palettes, list, active, solids }
+    Swatches { palettes, list, active }
 }
