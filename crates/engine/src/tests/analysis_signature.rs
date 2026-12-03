@@ -138,8 +138,11 @@ fn grain_above_the_brush_0_24() -> String {
     assert_eq!(grain.len(), 3);
     // The rest of the stack as 0.24 hashed it: the opened fixture, whose key the legacy text
     // reproduces (see `analyses_saved_by_0_24_survive_edits_that_keep_their_frames`), with the
-    // signature that gives that key.
-    let s = open(ANALYSED_0_24);
+    // signature that gives that key. The fixture's 3D Camera Tracker holds a stand-in Solve that
+    // 0.24 didn't have when it made the key; the first edit clears it (the solve is checked
+    // with the tracks), so the key is reproduced from the project as an edit leaves it.
+    let mut s = open(ANALYSED_0_24);
+    add_to_render_queue(&mut s);
     let c = s.project.comp(COMP).unwrap();
     let layer = c.layer(CLIP).unwrap();
     let size = crate::roto::layer_size(&s.project, c, layer);
@@ -175,7 +178,6 @@ fn grain_above_the_brush_0_24() -> String {
 /// changes: the Roto Brush's analysis below them is kept all the same, through save and reopen,
 /// and a changed control above it still clears it.
 #[test]
-#[ignore = "its 0.24 key is derived by reproducing 0.24's hash, and the last local run did not reproduce the fixture's own ROTO_INPUT_0_24 key from the opened project; unignore once that derivation is checked (not run since)"]
 fn legacy_roto_keys_survive_the_grain_controls_added_above_them() {
     let old = grain_above_the_brush_0_24();
     let mut s = open(&old);
