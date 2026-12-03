@@ -41,8 +41,8 @@ struct Tex {
     rect: [f64; 4],
 }
 
-/// What a render is for: (revision, comp, layer, time, view, scale).
-type TexKey = (u64, u64, u64, i64, usize, u32);
+/// What a render is for: (revision, project epoch, comp, layer, time, view, scale).
+type TexKey = (u64, u64, u64, u64, i64, usize, u32);
 
 /// A finished render, `None` when the layer has no pixels: the image and the layer-space rect it
 /// covers. The texture is uploaded on the UI thread, where the [`Tex`] is made.
@@ -86,10 +86,10 @@ impl Slot {
         self.shown = Some((key, tex));
     }
 
-    /// The last finished render, if it is of `key`'s comp and layer: an older revision, time,
+    /// The last finished render, if it is of `key`'s project, comp and layer: an older revision, time,
     /// view or scale may stand in while the new one renders, another layer's picture may not.
     fn last(&self, key: TexKey) -> Option<&Option<Tex>> {
-        self.shown.as_ref().filter(|(k, _)| (k.1, k.2) == (key.1, key.2)).map(|(_, t)| t)
+        self.shown.as_ref().filter(|(k, _)| (k.1, k.2, k.3) == (key.1, key.2, key.3)).map(|(_, t)| t)
     }
 }
 
@@ -162,7 +162,8 @@ struct Source<'a> {
 /// the frames it passed over instead of queueing a render for each. Only with nothing to draw yet
 /// — the panel just opened — does the frame wait up to [`RENDER_GRACE`] for it.
 fn render_tex(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, comp: &Arc<Comp>, layer: &Layer, view: usize, scale: f64) -> Option<Tex> {
-    let key = (app.session.revision, cid.0, layer.id.0, app.session.time().0, view, (scale * 1000.0) as u32);
+    // (comp and layer ids restart in every project: the epoch tells the projects apart)
+    let key = (app.session.revision, app.session.script_ui.project_epoch, cid.0, layer.id.0, app.session.time().0, view, (scale * 1000.0) as u32);
     let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Slot>>>(tex_id()).clone());
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.land(ctx);
@@ -604,5 +605,15 @@ mod render_tests {
         let other = app.session.active_comp().unwrap().layers.iter().find(|l| l.name == "Other").unwrap().id;
         let width = |t: &Tex| t.rect[2] - t.rect[0];
         assert!(frame(&app, &ctx, cid, other).is_none_or(|t| width(&t) < width(&first)), "the first layer's texture drawn for the second");
+
+        // Another project, reusing the same comp and layer ids: never the old project's picture.
+        let mut next = Session::default();
+        next.execute("comp.new", json!({"name": "Next", "width": 100, "height": 100, "duration": 4})).unwrap();
+        next.execute("layer.newSolid", json!({"name": "Small", "width": 10, "height": 10})).unwrap();
+        assert_eq!((next.active_comp_id().unwrap(), next.active_comp().unwrap().layers[0].id), (cid, id), "the ids are reused");
+        let (mut app, cid, id) = opened();
+        let old = landed(&app, &ctx, cid, id, None);
+        app.session.replace_project((*next.project).clone(), None);
+        assert!(frame(&app, &ctx, cid, id).is_none_or(|t| width(&t) < width(&old)), "the old project's texture drawn");
     }
 }
