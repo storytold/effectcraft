@@ -132,12 +132,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("keys.paste", "no compatible unlocked property to paste into (unlock the target or select a property of the same type)"));
     }
     s.edit("Paste Keyframes", merge_p(p), |proj, st| {
-        // An overridden Source Text: a pasted key replaces the key at its time, and takes that
-        // key's style base with it.
-        let owners: Vec<Option<Uid>> = plan
-            .iter()
-            .map(|(lid, uid, _)| proj.comp(cid)?.layer(*lid).and_then(|l| effectcraft_project::essential::text_base_owner(proj, l, *uid)))
-            .collect();
+        // An overridden Source Text: a pasted key replaces the key at its time and drops that
+        // key's style base.
+        let owners: Vec<Option<Uid>> =
+            plan.iter().map(|(lid, uid, _)| proj.comp(cid)?.layer(*lid).and_then(|l| effectcraft_project::essential::text_base_owner(proj, l, *uid))).collect();
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut sel = locked_selection(comp, &st.selected_keys);
         let retained = sel.len();

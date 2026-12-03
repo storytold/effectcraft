@@ -362,8 +362,8 @@ pub fn keep_text_key_base(layer: &mut Layer, uid: Uid, key_time: Tick) {
 }
 
 /// Carry the per-key style bases of the Source Text override `uid` (a [`text_base_owner`])
-/// through an edit that moves or deletes its keys, so each key keeps its own base: keys that look
-/// identical can still differ in what they own. `to` maps a key's layer time before the edit to
+/// through an edit that moves, deletes or replaces its keys, so each key keeps its own base:
+/// keys that look identical can still differ in what they own. `to` maps a key's layer time before the edit to
 /// its time after it (`None`: deleted); the base of a key that a moved key replaced goes.
 pub fn carry_text_key_bases(layer: &mut Layer, uid: Uid, to: &HashMap<Tick, Option<Tick>>) {
     let Some(base) = text_base_mut(layer, uid) else { return };
