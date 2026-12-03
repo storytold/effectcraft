@@ -948,6 +948,7 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let scale = ctx.params.f("scale") as f32;
     let offset = ctx.params.f("offset") as f32;
     let abs = ctx.params.b("absolute");
+    let blend = (ctx.params.f("blendWithOriginal") as f32 / 100.0).clamp(0.0, 1.0);
     let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
     if identity && scale == 1.0 && offset == 0.0 {
         return b;
@@ -973,10 +974,14 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     }
                 }
             }
-            let o = acc.map(|v| {
+            let mut o = acc.map(|v| {
                 let v = v * scale + offset;
                 (if abs { v.abs() } else { v }).max(0.0)
             });
+            if blend > 0.0 {
+                let (orig, _) = unpremul(*px);
+                o = [0, 1, 2].map(|i| if blend >= 1.0 { orig[i] } else { o[i] + (orig[i] - o[i]) * blend });
+            }
             *px = premul(o, a);
         }
     });
@@ -1023,6 +1028,7 @@ pub fn specs() -> Vec<EffectSpec> {
     k_params.push(p("scale", "Scale", num(1.0), slider(-100.0, 100.0, 0.0, 4.0, 3)));
     k_params.push(p("offset", "Offset", num(0.0), slider(-1.0, 1.0, -1.0, 1.0, 3)));
     k_params.push(p("absolute", "Absolute Value", Value::Bool(false), ParamUi::Checkbox));
+    k_params.push(p("blendWithOriginal", "Blend w. Original", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
     let curve = |id: &'static str, name: &'static str| p(id, name, Value::Str("0,0 1,1".into()), ParamUi::Hidden);
     vec![
         spec(

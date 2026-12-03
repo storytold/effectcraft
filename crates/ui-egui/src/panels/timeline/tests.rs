@@ -1018,3 +1018,134 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     let (ls, _) = drag(pos2(10.0, 5.0), 0.0, pos2(260.0, 45.0), 20.0);
     assert_eq!(ls, [layers[0], layers[1]]);
 }
+
+/// #4342: the real outline elides nested Contents; dropping below Stroke still targets it.
+#[test]
+fn shape_item_drop_resolves_nested_outline_and_dispatches_move() {
+    use effectcraft_engine::project::build::{self, Ids};
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Nested Trim", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let layer = LayerId(session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let cid = session.active_comp_id().unwrap();
+    let mut next = session.project.next_id;
+    let mut ids = Ids(&mut next);
+    let path = build::shape_rect(&mut ids, [40.0; 2], [0.0; 2], 0.0);
+    let stroke = build::shape_stroke(&mut ids, [1.0, 0.0, 0.0, 1.0], 4.0);
+    let stroke_uid = stroke.uid;
+    let group = build::shape_group(&mut ids, "Path and Stroke", vec![path, stroke]);
+    let group_uid = group.uid;
+    let nested = group.sub("contents").unwrap().uid;
+    let transform = group.sub("transform").unwrap().uid;
+    let trim = build::shape_trim(&mut ids, 0.0, 100.0, 0.0);
+    let moving = trim.uid;
+    let project = Arc::make_mut(&mut session.project);
+    let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
+    let root = contents.uid;
+    contents.children = vec![group.into(), trim.into()];
+    project.next_id = next + 1;
+    let mut app = EffectcraftApp::new(session);
+    app.ui.timeline.open_layers.insert(layer.0);
+    app.ui.timeline.open_groups.extend([root, group_uid]);
+    let comp = app.session.active_comp().unwrap().clone();
+    let rows: Vec<_> =
+        build_rows(&app, &comp).into_iter().enumerate().map(|(i, row)| (Rect::from_min_size(pos2(0.0, i as f32 * 24.0), vec2(500.0, 24.0)), row)).collect();
+    let rect = |uid| rows.iter().find_map(|(r, row)| matches!(row.kind, RowKind::Group { uid: u, .. } if u == uid).then_some(*r)).unwrap();
+    assert!(!rows.iter().any(|(_, row)| matches!(row.kind, RowKind::Group { uid, .. } if uid == nested)), "Contents is hidden in the actual outline");
+    let l = comp.layer(layer).unwrap();
+    let target = shape_group_drop_target(l, moving, &rows, rect(stroke_uid).max.y - 2.0).unwrap();
+    assert_eq!((target.0, target.1), (nested, 2));
+    assert_eq!(shape_group_drop_target(l, moving, &rows, rect(group_uid).center().y).map(|t| (t.0, t.1)), Some((nested, 2)));
+    assert_eq!(shape_group_drop_target(l, moving, &rows, rect(transform).center().y).map(|t| (t.0, t.1)), Some((nested, 2)));
+    assert!(shape_group_drop_target(l, group_uid, &rows, rect(group_uid).center().y).is_none(), "never drop a group into itself");
+    app.session.execute_checked("prop.moveGroup", json!({"layer": layer.0, "prop": moving, "parent": target.0, "index": target.1 + 1})).unwrap();
+    let moved = app.session.active_comp().unwrap().layer(layer).unwrap();
+    assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
+    assert_eq!(moved.props.find_group(nested).unwrap().groups().last().unwrap().uid, moving);
+    // The root Contents header offers a way back out of the elided nested list.
+    assert_eq!(shape_group_drop_target(moved, moving, &rows, rect(root).center().y).map(|t| (t.0, t.1)), Some((root, 1)));
+}
+
+/// A seeded row drag reaches the real release dispatcher, not just the target resolver.
+#[test]
+fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
+    use effectcraft_engine::project::build::{self, Ids};
+    for (same_parent, already_last) in [(true, true), (true, false), (false, false)] {
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("comp.new", json!({"name": "Header Drop", "width": 64, "height": 64, "duration": 2})).unwrap();
+        let layer = LayerId(session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+        let cid = session.active_comp_id().unwrap();
+        let mut next = session.project.next_id;
+        let mut ids = Ids(&mut next);
+        let path = build::shape_rect(&mut ids, [40.0; 2], [0.0; 2], 0.0);
+        let stroke = build::shape_stroke(&mut ids, [1.0, 0.0, 0.0, 1.0], 4.0);
+        let trim = build::shape_trim(&mut ids, 0.0, 100.0, 0.0);
+        let (path_uid, stroke_uid, moving) = (path.uid, stroke.uid, trim.uid);
+        let mut items = vec![path, stroke];
+        if same_parent {
+            items.insert(if already_last { items.len() } else { 0 }, trim.clone());
+        }
+        let group = build::shape_group(&mut ids, "Path and Stroke", items);
+        let group_uid = group.uid;
+        let nested = group.sub("contents").unwrap().uid;
+        let project = Arc::make_mut(&mut session.project);
+        let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
+        let root = contents.uid;
+        contents.children = vec![group.into()];
+        if !same_parent {
+            contents.children.push(trim.into());
+        }
+        project.next_id = next + 1;
+        let mut app = EffectcraftApp::new(session);
+        app.ui.timeline.open_layers.insert(layer.0);
+        app.ui.timeline.open_groups.extend([root, group_uid]);
+        let comp = app.session.project.comp_arc(cid).unwrap();
+        let rows: Vec<_> = build_rows(&app, &comp)
+            .into_iter()
+            .enumerate()
+            .map(|(i, row)| (Rect::from_min_size(pos2(0.0, 128.0 + i as f32 * 24.0), vec2(500.0, 24.0)), row))
+            .collect();
+        let row_rect = |uid| rows.iter().find_map(|(r, row)| matches!(row.kind, RowKind::Group { uid: u, .. } if u == uid).then_some(*r)).unwrap();
+        let (from, to) = (row_rect(moving).center(), row_rect(group_uid).center());
+        assert_eq!(shape_group_drop_target(comp.layer(layer).unwrap(), moving, &rows, to.y).map(|t| (t.0, t.1)), Some((nested, 2)));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let owner = egui::Id::unique("header-drop-regression");
+        let input = |pos, pressed| egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1000.0, 800.0))),
+            events: vec![
+                egui::Event::PointerMoved(pos),
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+            ],
+            ..Default::default()
+        };
+        ctx.run_ui(input(from, true), |_| {}).textures_delta.clear();
+        let mut actions = Vec::new();
+        ctx.run_ui(input(to, false), |ui| {
+            let tl = layout(&mut app, ui, ui.max_rect(), cid, &comp);
+            let mut rw = begin_rows(&mut app, ui, tl);
+            rw.hit_rows = rows.clone();
+            // Start after the row's drag-start path; exercise its exact release state.
+            ctx.data_mut(|d| d.insert_temp(group_drag_id(), GroupDrag { comp: cid, owner, layer, uid: moving }));
+            ctx.set_dragged_id(owner);
+            ctx.stop_dragging();
+            assert_eq!(ctx.drag_stopped_id(), Some(owner));
+            assert!(ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary)));
+            group_reorder_drag(ui, &mut rw);
+            actions = rw.tl.actions;
+        })
+        .textures_delta
+        .clear();
+        if same_parent && already_last {
+            assert!(actions.is_empty(), "an already appended item must not move to the beginning: {actions:?}");
+        } else {
+            assert_eq!(actions.len(), 1, "header drop must append, same_parent={same_parent}");
+            assert_eq!(actions[0].0, "prop.moveGroup");
+            assert_eq!(actions[0].1["index"], json!(3));
+            assert_eq!(actions[0].1.get("parent"), (!same_parent).then_some(json!(nested)).as_ref());
+        }
+        apply_actions(&mut app, &ctx, actions);
+        let moved = app.session.active_comp().unwrap().layer(layer).unwrap();
+        assert_eq!(moved.props.parent_of(moving).unwrap().uid, nested);
+        assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
+    }
+}
