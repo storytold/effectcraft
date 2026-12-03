@@ -10603,7 +10603,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Fill Target", "Cilj ispune"),
     ("Finished", "Završeno"),
     ("Flowchart: {}", "Dijagram toka: {}"),
-    ("Focus Distance", "Žižna udaljenost"),
+    ("Focus Distance", "Udaljenost fokusiranja"),
     ("Follow Feature Rotation and Scale", "Prati rotaciju i skaliranje featurea"),
     ("Footage: {}", "Footage: {}"),
     ("Format: {}", "Format: {}"),
