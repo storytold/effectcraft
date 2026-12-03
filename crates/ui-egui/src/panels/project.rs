@@ -698,7 +698,7 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
         }
         column_menu(app, &resp);
         if !matches!(*key, "name" | "label") {
-            column_drag(app, ui, &hp, &resp, *key, cl);
+            column_drag(app, ui, &hp, &resp, key, cl);
         }
     }
     let hresp = ui.interact(Rect::from_min_max(pos2(end_x, hdr.min.y), hdr.max), egui::Id::unique("proj-hdr-rest"), Sense::CLICK);
