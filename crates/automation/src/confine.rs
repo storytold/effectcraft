@@ -184,6 +184,10 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
+    /// The project's storage overflow folders and whether a storage quota is active
+    /// (`renderQueue.list`): Save Current Preview renders with Use Storage Overflow on, so with a
+    /// quota its frames can go on in those folders.
+    PreviewOverflow,
 }
 
 impl Confinement {
@@ -444,6 +448,9 @@ impl Confinement {
         if QUEUES_AN_OUTPUT.contains(&id) && !gave_a_file {
             lookups.push(Lookup::QueueDefault);
         }
+        if id == "render.saveCurrentPreview" {
+            lookups.push(Lookup::PreviewOverflow);
+        }
         if IMPLICIT_WRITES.contains(&id) && !(given && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
         }
@@ -483,20 +490,30 @@ impl Confinement {
                 // Where frames go when the output volume is full: set by the agent (checked then)
                 // or carried in an opened project, and a link may have appeared there since. Only
                 // a render that can overflow writes there: a storage quota is active and a queued
-                // item has Use Storage Overflow on.
-                let overflows = found.get("storageQuota").and_then(Value::as_bool) == Some(true)
-                    && items.iter().filter(|it| it.get("render").and_then(Value::as_bool) != Some(false)).any(|it| {
-                        it.get("settings").and_then(|s| s.get("storage_overflow")).and_then(Value::as_bool) != Some(false)
-                    });
-                let folders = if overflows { found.get("overflowFolders").and_then(Value::as_array) } else { None };
-                for folder in folders.into_iter().flatten().filter_map(Value::as_str) {
-                    if !folder.trim().is_empty() {
-                        self.check_overflow_folder(folder.trim())?;
-                    }
+                // item has Use Storage Overflow on (a finished item stays ticked but is not
+                // rendered again).
+                let queued = |it: &&Value| it.get("render").and_then(Value::as_bool) != Some(false) && it.get("status").and_then(Value::as_str) == Some("Queued");
+                if items.iter().filter(queued).any(|it| it.get("settings").and_then(|s| s.get("storage_overflow")).and_then(Value::as_bool) != Some(false)) {
+                    self.check_overflow_folders(found)?;
                 }
                 Ok(())
             }
+            // The preview's item always has Use Storage Overflow on.
+            Lookup::PreviewOverflow => self.check_overflow_folders(found),
         }
+    }
+
+    /// With a storage quota active (`storageQuota` in `renderQueue.list`), each of the project's
+    /// `overflowFolders` as the exporter joins it: unchanged, so a blank or padded entry (which an
+    /// opened project may carry) is a relative path and refused.
+    fn check_overflow_folders(&self, found: &Value) -> Result<()> {
+        if found.get("storageQuota").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        for folder in found.get("overflowFolders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            self.check_overflow_folder(folder)?;
+        }
+        Ok(())
     }
 }
 
@@ -1129,7 +1146,7 @@ mod tests {
         let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
         let folder = spill.to_string_lossy().into_owned();
         let set = json!({"folders": [folder.clone()]});
-        let queue = json!({"items": [{"settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
+        let queue = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
         // Missing, empty, and holding a link inside the write root: fine.
         let missing = json!({"folders": [write.join("later").to_string_lossy()]});
         assert!(c.check_command("renderQueue.setOverflowFolders", &missing).is_ok());
@@ -1142,8 +1159,23 @@ mod tests {
         assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_err());
         let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
         assert!(e.contains("f_00001.png"), "{e}");
-        let no_quota = json!({"items": [{"settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder]});
+        let no_quota = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder.clone()]});
         assert!(c.check_lookup(&Lookup::RenderOutputs, &no_quota).is_ok());
+        // Only queued items render: a finished one that would overflow doesn't count.
+        let done = json!({"items": [{"status": "Done", "settings": {"storage_overflow": true}}, {"status": "Queued", "settings": {"storage_overflow": false}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &done).is_ok());
+        // Save Current Preview overflows like a queued item with a quota active, and not without.
+        let preview = json!({"path": write.join("preview.mov").to_string_lossy()});
+        assert_eq!(c.check_command("render.saveCurrentPreview", &preview).unwrap(), [Lookup::PreviewOverflow]);
+        assert!(c.check_lookup(&Lookup::PreviewOverflow, &queue).is_err());
+        assert!(c.check_lookup(&Lookup::PreviewOverflow, &no_quota).is_ok());
+        // An opened project's blank or padded entry is joined as it is, relative to the process's
+        // folder: refused, not trimmed or skipped.
+        std::fs::remove_file(spill.join("f_00001.png")).unwrap();
+        for entry in [String::new(), format!(" {folder} ")] {
+            let queue = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [entry]});
+            assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_err(), "{entry:?}");
+        }
     }
 
     /// The app's own writes replace the entry at the path (a temporary file renamed over it), so

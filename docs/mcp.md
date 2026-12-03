@@ -24,9 +24,10 @@ write root, on the command path and in the app's own file writes: a write replac
 of writing through it, so a link in a read root that leads into a write root is refused. A storage
 overflow folder set with `renderQueue.setOverflowFolders` must hold no symbolic link that leads out
 of the write roots, since an overflowing frame is written through whatever link sits at its name.
-The same check runs again before a Render Queue render that can overflow (a storage quota is active
-and a queued item has Use Storage Overflow on), for folders an opened project carries and links
-added later. Content-aware fill needs `outputDir` inside a write root. Scripts
+The same check runs again before a Render Queue render or Save Current Preview that can overflow
+(a storage quota is active and, for the queue, a queued item has Use Storage Overflow on), for
+folders an opened project carries and links added later; there a blank or padded folder entry is
+refused, since it would be a path relative to the process's folder. Content-aware fill needs `outputDir` inside a write root. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.
