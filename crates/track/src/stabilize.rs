@@ -125,6 +125,9 @@ impl WarpAnalysis {
 pub struct AnalyzeOpts {
     /// Detailed Analysis: twice the resolution and more features.
     pub detailed: bool,
+    /// Fast Analysis: lower resolution and fewer features, for a quicker, rougher analysis.
+    /// Detailed Analysis wins when both are on.
+    pub fast: bool,
 }
 
 /// Incremental analysis: push the clip's frames in order.
@@ -143,7 +146,11 @@ fn round_pts(p: &[[f64; 2]], n: usize) -> Vec<[f32; 2]> {
 
 impl Analyzer {
     pub fn new(size: [f64; 2], opts: AnalyzeOpts) -> Analyzer {
-        let (side, want) = if opts.detailed { (640, 260) } else { (480, 160) };
+        let (side, want) = match (opts.detailed, opts.fast) {
+            (true, _) => (640, 260),
+            (false, true) => (320, 100),
+            _ => (480, 160),
+        };
         Analyzer { opts, prev: None, frames: vec![], size, trajectories: TrackAnalyzer::with_budget(size, side, want) }
     }
 
@@ -161,7 +168,11 @@ impl Analyzer {
 
     fn push_impl(&mut self, frame: &Frame, share_pyramid: bool) {
         let share_pyramid = share_pyramid && !self.opts.detailed;
-        let (max_side, max_feat) = if self.opts.detailed { (960, 700) } else { (480, 350) };
+        let (max_side, max_feat) = match (self.opts.detailed, self.opts.fast) {
+            (true, _) => (960, 700),
+            (false, true) => (320, 200),
+            _ => (480, 350),
+        };
         let factor = analysis_factor(frame.img.width, frame.img.height, max_side);
         let mut pyr = GrayPyramid::from_image(frame.img, frame.offset, factor, if share_pyramid { 4 } else { 3 });
         if share_pyramid {
@@ -908,8 +919,8 @@ mod tests {
             for (size, detailed) in [([321.0, 181.0], false), ([997.0, 565.0], false), ([97.0, 63.0], false), ([1281.0, 721.0], true)] {
                 let mut scene = Scene::new(12);
                 scene.size = size;
-                let mut shared = Analyzer::new(size, AnalyzeOpts { detailed });
-                let mut separate = Analyzer::new(size, AnalyzeOpts { detailed });
+                let mut shared = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
+                let mut separate = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 for k in 0..12 {
                     // Also cover partial downsample blocks, an offset/size change and the
                     // resulting reset of active features halfway through the clip.

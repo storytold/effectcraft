@@ -67,6 +67,78 @@ const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
 /// the analysis such a key kept. Add a row with every parameter an effect gains.
 #[rustfmt::skip]
 const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
+    // #4368: the smaller effects' missing properties.
+    ("ec.blur.ccvector", "ridgeSmoothness", Added::Default),
+    ("ec.blur.ccvector", "vectorMap", Added::Default),
+    ("ec.blur.ccvector", "property", Added::Default),
+    ("ec.blur.cccross", "repeatEdge", Added::Default),
+    ("ec.blur.radial", "randomSeed", Added::Default),
+    ("ec.channel.cccomposite", "topLayer", Added::Default),
+    ("ec.color.cckernel", "blendWithOriginal", Added::Default),
+    ("ec.color.cccolorneutralizer", "view", Added::Default),
+    ("ec.color.ociocdl", "file", Added::Default),
+    ("ec.color.ociocdl", "cccId", Added::Default),
+    ("ec.color.ociofile", "cccId", Added::Default),
+    ("ec.distort.bulge", "antialiasing", Added::Default),
+    ("ec.distort.wavewarp", "antialiasing", Added::Default),
+    ("ec.distort.turbulentdisplace", "antialiasing", Added::Default),
+    ("ec.distort.ccbendit", "distort", Added::Default),
+    ("ec.distort.ccpageturn", "controls", Added::Default),
+    ("ec.distort.ccpageturn", "backPage", Added::Default),
+    ("ec.distort.ccblobbylize", "using", Added::Default),
+    ("ec.distort.ccslant", "setColor", Added::Default),
+    ("ec.distort.ccslant", "color", Added::Default),
+    ("ec.distort.ccsmear", "tipType", Added::Default),
+    ("ec.distort.ccflomotion", "finerControls", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/fastAnalysis", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/objective", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/targetLayer", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/autoDeletePoints", Added::Default),
+    ("ec.generate.paintbucket", "invertFill", Added::Default),
+    ("ec.generate.radiowaves", "polygon/curveSize", Added::Default),
+    ("ec.generate.radiowaves", "polygon/curvyness", Added::Default),
+    ("ec.generate.cclightrays", "direction", Added::Default),
+    ("ec.generate.cclightrays", "allowBrightening", Added::Default),
+    ("ec.generate.cclightburst", "haloAlpha", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleWidth", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleHeight", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleSpeed", Added::Default),
+    ("ec.generate.ccgluegun", "light/using", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightIntensity", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightColor", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightType", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightHeight", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightPosition", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightDirection", Added::Default),
+    ("ec.generate.ccgluegun", "shading/ambient", Added::Default),
+    ("ec.generate.ccgluegun", "shading/diffuse", Added::Default),
+    ("ec.generate.ccgluegun", "shading/specular", Added::Default),
+    ("ec.generate.ccgluegun", "shading/roughness", Added::Default),
+    ("ec.generate.ccgluegun", "shading/metal", Added::Default),
+    ("ec.matte.refinesoft", "chatterReduction", Added::Default),
+    ("ec.perspective.cccylinder", "positionZ", Added::Default),
+    ("ec.perspective.cccylinder", "rotationOrder", Added::Default),
+    ("ec.perspective.cccylinder", "metal", Added::Default),
+    ("ec.perspective.ccsphere", "rotationOrder", Added::Default),
+    ("ec.perspective.ccsphere", "metal", Added::Default),
+    ("ec.perspective.ccsphere", "reflective", Added::Default),
+    ("ec.perspective.ccsphere", "reflectionMap", Added::Default),
+    ("ec.perspective.ccsphere", "internalShadows", Added::Default),
+    ("ec.perspective.ccsphere", "transparencyFalloff", Added::Default),
+    ("ec.perspective.ccspotlight", "gelLayer", Added::Default),
+    ("ec.perspective.ccenvironment", "horizontalPan", Added::Default),
+    ("ec.stylize.strobe", "randomSeed", Added::Default),
+    ("ec.stylize.cckaleida", "floatingCenter", Added::Default),
+    ("ec.stylize.ccrepetile", "blendBorders", Added::Default),
+    ("ec.stylize.ccplastic", "ambientLightColor", Added::Default),
+    ("ec.stylize.ccplastic", "dust", Added::Default),
+    ("ec.stylize.ccblockload", "scans", Added::Default),
+    ("ec.stylize.cchextile", "lockCenterTile", Added::Default),
+    ("ec.time.ccforcemotionblur", "shutterPhase", Added::Default),
+    ("ec.transition.cardwipe", "positionJitter/yJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
+    ("ec.transition.cardwipe", "positionJitter/zJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
+    ("ec.transition.cardwipe", "rotationJitter/yRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
+    ("ec.transition.cardwipe", "rotationJitter/zRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
     // #4368: Curl Noise's and Color Grading's missing After Effects controls.
     ("ec.noise.curlnoise", "inputNoise/source", Added::Default),
     ("ec.noise.curlnoise", "inputNoise/otherLayer", Added::Default),
@@ -119,6 +191,9 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
 enum Added {
     /// The parameter's default.
     Default,
+    /// A copy of the parameter at this path (the one it was split from): its value, keyframes
+    /// and expression.
+    SameAs(&'static str),
 }
 
 /// A control of an effect that 0.24.1 laid out flat: its path now, its 0.24.1 name, and its
@@ -178,6 +253,11 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
                 };
                 g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old))
             }
+            // Copied from the parameter it was split from, keyframes and expression included.
+            Added::SameAs(from) => match (g.prop(path), g.prop(from)) {
+                (Some(p), Some(f)) => p.value == f.value && p.keys == f.keys && p.expr == f.expr,
+                _ => false,
+            },
         };
         if as_old {
             take_at(&mut g, path);
@@ -420,9 +500,12 @@ mod tests {
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
     #[test]
     fn added_since_0_24_rows_name_real_parameters() {
-        for &(effect, path, _) in ADDED_SINCE_0_24 {
+        for &(effect, path, was) in ADDED_SINCE_0_24 {
             let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
             assert!(spec.params.iter().any(|ps| ps.id == path), "{effect}: {path}");
+            if let Added::SameAs(from) = was {
+                assert!(spec.params.iter().any(|ps| ps.id == from), "{effect}: {from}");
+            }
         }
         for &(effect, controls) in REGROUPED_SINCE_0_24 {
             let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
@@ -492,5 +575,53 @@ mod tests {
         let mut off = g.clone();
         off.prop_mut("vignette/active").unwrap().value = Value::Bool(false);
         assert!(effect_text(&off, SIZE).contains("match_id: \"active\""));
+    }
+
+    /// A new instance holds every added parameter at the value an old project gets, so the legacy
+    /// text leaves them all out, groups of only new parameters (Paint Beads' Light) included.
+    #[test]
+    fn added_parameters_at_their_old_value_are_left_out() {
+        let size = [320.0, 180.0];
+        for effect in ["ec.generate.ccgluegun", "ec.distort.warpstabilizer", "ec.transition.cardwipe", "ec.distort.ccpageturn"] {
+            let text = effect_text(&instance(effect, size), size);
+            for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect) {
+                let leaf = path.rsplit('/').next().unwrap_or(path);
+                assert!(!text.contains(&format!("match_id: {leaf:?}")), "{effect}: {path} kept");
+            }
+        }
+        let beads = effect_text(&instance("ec.generate.ccgluegun", size), size);
+        assert!(!beads.contains("match_id: \"light\"") && !beads.contains("match_id: \"shading\""), "{beads}");
+        let page = effect_text(&instance("ec.distort.ccpageturn", size), size);
+        assert!(!page.contains("backPageSource"), "the Back Page's source choice is left out too");
+    }
+
+    /// Once an added parameter differs from what an old project had, the frames differ: the
+    /// legacy text keeps it, so a saved key no longer matches.
+    #[test]
+    fn changed_added_parameters_are_kept() {
+        let size = [320.0, 180.0];
+        let mut warp = instance("ec.distort.warpstabilizer", size);
+        warp.prop_mut("advanced/fastAnalysis").unwrap().value = Value::Bool(true);
+        assert!(effect_text(&warp, size).contains("fastAnalysis"));
+        // Card Wipe's split speeds: left out while they match the single speed they came from.
+        let mut wipe = instance("ec.transition.cardwipe", size);
+        wipe.prop_mut("positionJitter/jitterSpeed").unwrap().value = Value::Scalar(3.0);
+        assert!(effect_text(&wipe, size).contains("yJitterSpeed"));
+        for path in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            wipe.prop_mut(path).unwrap().value = Value::Scalar(3.0);
+        }
+        let text = effect_text(&wipe, size);
+        assert!(!text.contains("yJitterSpeed") && !text.contains("zJitterSpeed\""), "{text}");
+        // An animated single speed: the migration copies its keyframes, which are left out too.
+        let speed = wipe.prop_mut("positionJitter/jitterSpeed").unwrap();
+        speed.keys = vec![effectcraft_project::Keyframe::new(Default::default(), Value::Scalar(5.0))];
+        let speed = speed.clone();
+        for path in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let p = wipe.prop_mut(path).unwrap();
+            (p.value, p.keys) = (speed.value.clone(), speed.keys.clone());
+        }
+        assert!(!effect_text(&wipe, size).contains("yJitterSpeed"));
+        wipe.prop_mut("positionJitter/yJitterSpeed").unwrap().keys.clear();
+        assert!(effect_text(&wipe, size).contains("yJitterSpeed"), "a different animation is kept");
     }
 }

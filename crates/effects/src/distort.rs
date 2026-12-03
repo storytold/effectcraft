@@ -25,6 +25,11 @@ fn remap(src: &Image, repeat: bool, f: impl Fn(f64, f64) -> (f64, f64) + Sync) -
     out
 }
 
+/// [`remap`] with the Antialiasing (Best Quality) 2x2 supersampling pass when `high`.
+fn remap_hq(src: &Image, repeat: bool, high: bool, f: impl Fn(f64, f64) -> (f64, f64) + Sync) -> Image {
+    if high { crate::util::remap_q(src, repeat, true, |x, y| Some(f(x, y))) } else { remap(src, repeat, f) }
+}
+
 fn twirl(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("angle").to_radians();
     // Twirl Radius is a percentage of the layer's larger dimension: 50 reaches the edges.
@@ -70,7 +75,7 @@ fn bulge(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pin = ctx.params.b("pinAllEdges");
     let (lx, ly, lw, lh) = layer_rect(ctx, &b);
     let edge = (lw.min(lh) * 0.1).max(1.0);
-    b.img = remap(&b.img, false, |x, y| {
+    b.img = remap_hq(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         let (dx, dy) = ((x - c.0) / rx, (y - c.1) / ry);
         let d2 = dx * dx + dy * dy;
         if d2 >= 1.0 {
@@ -173,7 +178,7 @@ fn wave_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let (x0, y0, lw, lh) = layer_rect(ctx, &b);
     let rect = (x0, y0, lw.max(1.0), lh.max(1.0));
-    b.img = remap(&b.img, false, |x, y| {
+    b.img = remap_hq(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         // Waves travel along `dir`; displacement is perpendicular to it.
         let along = x * dx + y * dy;
         let disp = wave_shape(kind, along / w * std::f64::consts::TAU + phase, seed) * h * wave_pin(pin, x, y, rect);
@@ -446,6 +451,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("center", "Bulge Center", pt(0.5, 0.5), ParamUi::Point),
                 p("height", "Bulge Height", num(1.0), slider(-4.0, 4.0, -4.0, 4.0, 2)),
                 p("taperRadius", "Taper Radius", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("antialiasing", "Antialiasing (Best Qual Only)", Value::Enum(0), popup(&["Low", "High"])),
                 p("pinAllEdges", "Pin All Edges", Value::Bool(false), ParamUi::Checkbox),
             ],
             bulge,
@@ -461,6 +467,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("speed", "Wave Speed", num(1.0), slider(-100.0, 100.0, -5.0, 5.0, 1)),
                 p("pinning", "Pinning", Value::Enum(0), popup(&WAVE_PINNING)),
                 p("phase", "Phase", num(0.0), ParamUi::Angle),
+                p("antialiasing", "Antialiasing (Best Quality)", Value::Enum(0), popup(&["Low", "High"])),
             ],
             wave_warp,
         ),
