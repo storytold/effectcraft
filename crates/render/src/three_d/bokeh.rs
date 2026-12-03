@@ -138,29 +138,30 @@ fn prefix_at(p: &[[f32; 4]], t: f64) -> [f32; 4] {
     [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f, a[3] + (b[3] - a[3]) * f]
 }
 
-/// Gather with span kernels: `(weight, spans)` pairs summed, then normalised by `norm`.
-fn span_gather(img: &Image, kernels: &[(f32, Vec<(i32, f64, f64)>)], norm: f32) -> Image {
+type WeightedSpans = [(f32, Vec<(i32, f64, f64)>)];
+
+/// Gather with span kernels: `(weight, spans)` pairs summed, then normalised.
+fn span_pixel(pre: &[Vec<[f32; 4]>], kernels: &WeightedSpans, inv: f32, x: usize, y: usize) -> [f32; 4] {
+    let mut acc = [0.0f32; 4];
+    for (wt, spans) in kernels {
+        for &(dy, x0, x1) in spans {
+            let Some(pr) = pre.get((y as i64 + i64::from(dy)) as usize) else { continue };
+            let (hi, lo) = (prefix_at(pr, x as f64 + x1 + 0.5), prefix_at(pr, x as f64 + x0 + 0.5));
+            for c in 0..4 {
+                acc[c] += (hi[c] - lo[c]) * wt;
+            }
+        }
+    }
+    acc.map(|v| v * inv)
+}
+
+fn span_gather(img: &Image, kernels: &WeightedSpans, norm: f32) -> Image {
     let pre = row_prefix(img);
-    let (w, h) = (img.width as usize, img.height as i64);
     let mut out = Image::new(img.width, img.height);
     let inv = 1.0 / norm;
-    out.data.par_chunks_mut(w.max(1)).enumerate().for_each(|(y, row)| {
+    out.rows_mut().for_each(|(y, row)| {
         for (x, o) in row.iter_mut().enumerate() {
-            let mut acc = [0.0f32; 4];
-            for (wt, spans) in kernels {
-                for &(dy, x0, x1) in spans {
-                    let sy = y as i64 + dy as i64;
-                    if sy < 0 || sy >= h {
-                        continue;
-                    }
-                    let pr = &pre[sy as usize];
-                    let (hi, lo) = (prefix_at(pr, x as f64 + x1 + 0.5), prefix_at(pr, x as f64 + x0 + 0.5));
-                    for c in 0..4 {
-                        acc[c] += (hi[c] - lo[c]) * wt;
-                    }
-                }
-            }
-            *o = acc.map(|v| v * inv);
+            *o = span_pixel(&pre, kernels, inv, x, y);
         }
     });
     out
@@ -288,21 +289,49 @@ pub fn progressive_blur(img: &Image, iris: &Iris, radius: &[f32]) -> Image {
     if levels.len() == 1 {
         return bokeh_blur(img, iris, levels[0] as f64);
     }
+    if iris.sides == 0 {
+        return progressive_box_blur(img, iris, radius, &levels);
+    }
+    let prepared: Vec<_> = levels.iter().map(|&r| kernel_spans(iris, r as f64).map(|(spans, norm)| (spans, 1.0 / norm))).collect();
+    let pre = row_prefix(img);
+    let width = img.width as usize;
+    let mut out = Image::new(img.width, img.height);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, o) in row.iter_mut().enumerate() {
+            let i = y * width + x;
+            let (level, mix) = blur_pair(&levels, radius[i]);
+            let sample = |k: usize| prepared[k].as_ref().map_or_else(|| img.data[i], |(spans, inv)| span_pixel(&pre, spans, *inv, x, y));
+            *o = mix_levels(sample(level), sample(level + 1), mix);
+        }
+    });
+    out
+}
+
+fn blur_pair(levels: &[f32], radius: f32) -> (usize, f32) {
     let (lo, hi, n) = (levels[0], levels[levels.len() - 1], levels.len());
+    let f = ((radius - lo) / (hi - lo) * (n - 1) as f32).clamp(0.0, (n - 1) as f32);
+    let k = (f.floor() as usize).min(n - 2);
+    (k, f - k as f32)
+}
+
+fn mix_levels(a: [f32; 4], b: [f32; 4], t: f32) -> [f32; 4] {
+    [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * t)
+}
+
+/// Keep the separable Fast Rectangle passes. A box level is cheap across an
+/// entire row, so each pass still produces a full image.
+fn progressive_box_blur(img: &Image, iris: &Iris, radius: &[f32], levels: &[f32]) -> Image {
     // A pixel blends only the two levels around its radius, so the levels are made in order and
     // only that pair is held: peak memory stays a few images whatever the level count, rather
     // than one image per level. Each level's blur is parallel over its rows.
     let mut out = Image::new(img.width, img.height);
-    let mut below = bokeh_blur(img, iris, lo as f64);
+    let mut below = bokeh_blur(img, iris, levels[0] as f64);
     for (k, &r) in levels.iter().enumerate().skip(1) {
         let above = bokeh_blur(img, iris, r as f64);
         out.data.par_iter_mut().enumerate().for_each(|(i, o)| {
-            let f = ((radius[i] - lo) / (hi - lo) * (n - 1) as f32).clamp(0.0, (n - 1) as f32);
-            let kk = (f.floor() as usize).min(n - 2);
-            if kk + 1 == k {
-                let t = f - kk as f32;
-                let (a, b) = (below.data[i], above.data[i]);
-                *o = [0, 1, 2, 3].map(|c| a[c] + (b[c] - a[c]) * t);
+            let (level, mix) = blur_pair(levels, radius[i]);
+            if level + 1 == k {
+                *o = mix_levels(below.data[i], above.data[i], mix);
             }
         });
         below = above;
@@ -394,5 +423,30 @@ mod tests {
         assert!(spread(1) <= 3, "top stays sharp: {}", spread(1));
         assert!(spread(39) >= 13, "bottom is wide: {}", spread(39));
         assert!(spread(20) > spread(1) && spread(20) < spread(39));
+    }
+
+    #[test]
+    fn varying_polygonal_iris_matches_full_level_images() {
+        let mut img = Image::new(37, 23);
+        for (i, pixel) in img.data.iter_mut().enumerate() {
+            let a = (i % 7) as f32 / 6.0;
+            *pixel = [a * 1.7, a * (i % 19) as f32 / 19.0, a * (i % 13) as f32 / 13.0, a];
+        }
+        let radius: Vec<_> = (0..img.data.len()).map(|i| (i * 3 % 101) as f32 / 8.0).collect();
+        let levels = blur_levels(&radius).expect("multiple blur levels");
+        assert_eq!(levels.len(), 8);
+        for iris in [Iris { sides: 3, rotation: 28.0, aspect: 1.6, fringe: 0.9, ..Default::default() }, Iris { sides: 7, roundness: 1.0, ..Default::default() }]
+        {
+            let full: Vec<_> = levels.iter().map(|&r| bokeh_blur(&img, &iris, r as f64)).collect();
+            let out = progressive_blur(&img, &iris, &radius);
+            for (i, &r) in radius.iter().enumerate() {
+                let (level, mix) = blur_pair(&levels, r);
+                assert_eq!(
+                    out.data[i].map(f32::to_bits),
+                    mix_levels(full[level].data[i], full[level + 1].data[i], mix).map(f32::to_bits),
+                    "pixel {i}, radius {r}, iris {iris:?}",
+                );
+            }
+        }
     }
 }
