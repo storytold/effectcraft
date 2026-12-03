@@ -446,9 +446,18 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
             // The fields show the value after the expression; `prop.set` writes (and a scrub takes
             // its change from) the keyframed value under it. So each channel is that value moved
             // by the change the edit makes to what is shown (every selected layer then moves by
-            // it), except a typed channel, which is set as typed.
-            let value: Vec<f64> =
-                value.iter().zip(values.iter().zip(raw)).enumerate().map(|(e, (n, (shown, r)))| if e == d && !scrub { *n } else { r + (n - shown) }).collect();
+            // it), except a typed channel, which is set as typed. A linked channel then follows by
+            // the typed channel's change to that value, as on the other selected layers.
+            let value: Vec<f64> = value
+                .iter()
+                .zip(values.iter().zip(raw))
+                .enumerate()
+                .map(|(e, (n, (shown, r)))| match (e == d, scrub) {
+                    (true, false) => *n,
+                    (false, false) if linked => r + (nv - raw[d]),
+                    _ => r + (n - shown),
+                })
+                .collect();
             params["value"] = json!(value);
             actions.push(params);
         }

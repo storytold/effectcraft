@@ -339,6 +339,18 @@ fn typing_into_expression_driven_levels_sets_the_value_under_the_expression() {
     assert_eq!(label(&h, RIGHT), db(-2.0));
 }
 
+/// With Link Channels on, a typed channel of expression-driven levels moves the other channel's
+/// value under the expression by the same dB as its own, so the stored balance is kept.
+#[test]
+fn typing_into_linked_expression_driven_levels_keeps_the_balance_under_the_expression() {
+    let mut s = effectcraft_host::session();
+    let l = sound_layer(&mut s, [-6.0, -12.0]);
+    s.execute("prop.setExpression", json!({"layer": l, "path": "audio/levels", "expression": "value + [10, 10]"})).unwrap();
+    let mut h = linked_harness(s, l);
+    type_value(&mut h, LEFT, "-5");
+    assert_eq!(levels(&h, l).value.components(), vec![-5.0, -11.0], "both rise 1 dB under the expression");
+}
+
 /// A narrow Audio panel (200-230 px) still shows the level fields, labelled "L" / "R", and keeps
 /// them inside the panel.
 #[test]
