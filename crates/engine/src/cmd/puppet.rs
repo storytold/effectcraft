@@ -64,6 +64,16 @@ impl PuppetSource<'_> {
         })
     }
 
+    /// The flattened parameters of the Puppet effect `fx_uid` alone, without rendering the layer's
+    /// input: the meshes and pins ([`puppet::parse`]) come from these, so a caller that needs a
+    /// pin's current rotation or scale can have it without the cost [`Self::eval`] pays for pixels.
+    pub fn params(self, cid: ItemId, lid: LayerId, fx_uid: Uid, t: Tick) -> Option<Params> {
+        self.with_input(cid, lid, fx_uid, t, |_, ctx, layer, index| {
+            let g = layer.effects()?.groups().nth(index)?;
+            Some(effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p)))
+        })
+    }
+
     /// Whether [`Self::eval`]'s input pixels come from the layer cache once rendered
     /// ([`Renderer::layer_input_cacheable`]), so evaluating again after an edit elsewhere is cheap;
     /// `false` when they are rendered again every time (a precomp layer's nested composition).

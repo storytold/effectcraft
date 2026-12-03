@@ -138,6 +138,22 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
     slot.shown.as_ref().and_then(|(_, ov)| ov.clone())
 }
 
+/// Pin `pin`'s rotation (°) and scale (1 = 100 %) as the project holds them at comp time `t`.
+///
+/// A rotate or scale gesture must start from these, not from the drawn [`PinHit`]: the overlay on
+/// screen may be one a worker rendered for an earlier revision or time (see [`overlay`]), and
+/// `puppet.setPin` writes an *absolute* value, so a drag seeded from a stale one overwrites the
+/// pin's current rotation or scale with the old one. The parameters are read without rendering the
+/// layer's input, so this costs nothing on the press.
+pub fn pin_now(app: &EffectcraftApp, cid: ItemId, layer: &Layer, pin: u64, t: Tick) -> Option<(f64, f64)> {
+    let fx = layer.effects()?.groups().find(|g| puppet::is_puppet(g))?;
+    let s = &app.session;
+    let src = PuppetSource { project: &s.project, footage: &*s.footage, expr: s.expr.as_deref(), cache: &s.layer_cache };
+    let params = src.params(cid, layer.id, fx.uid, t)?;
+    let p = puppet::parse(&params).into_iter().flat_map(|m| m.pins).find(|p| p.uid == pin)?;
+    Some((p.rotation, p.scale))
+}
+
 /// The overlay of the Puppet effect `fx` of layer `lid` (see [`overlay`]) from `src`.
 fn evaluate(src: PuppetSource<'_>, cid: ItemId, lid: LayerId, fx: effectcraft_engine::project::Uid, t: Tick) -> Option<Overlay> {
     let (buf, params) = src.eval(cid, lid, fx, t)?;
@@ -388,5 +404,32 @@ mod overlay_tests {
         assert!(!src.input_cacheable(cid, id, fx, Tick(0)), "a precomp's input is rendered every time");
         let direct = evaluate(src, cid, id, fx, Tick(0)).unwrap();
         assert_eq!(second[0].2, direct[0].2, "the same deformed mesh as evaluating on the spot");
+    }
+
+    /// A rotate or scale gesture reads the pin's turn from the project, not from the drawn
+    /// overlay. The overlay may be one a worker rendered before the turn changed, and
+    /// `puppet.setPin` writes an absolute value, so seeding a drag from it would write the old
+    /// turn back over the current one.
+    #[test]
+    fn a_pins_turn_is_read_from_the_project_not_from_a_stale_overlay() {
+        let (mut app, cid, id) = pinned(true);
+        let ctx = egui::Context::default();
+        // Only Advanced and Bend pins turn and scale, so only they can be dragged by a ring.
+        app.session.execute("puppet.addPin", json!({"layer": id.0, "kind": "advanced", "position": [1200, 700]})).unwrap();
+        let first = landed(&app, &ctx, cid, id, None);
+        let pin = first.iter().flat_map(|(_, _, _, pins)| pins).find(|p| p.kind == PinKind::Advanced).expect("an advanced pin").uid;
+        let turn_of = |ov: &Overlay| ov.iter().flat_map(|(_, _, _, pins)| pins).find(|p| p.uid == pin).map(|p| p.rotation);
+
+        app.session.execute("puppet.setPin", json!({"layer": id.0, "pin": pin, "rotation": 30.0})).unwrap();
+        let drawn = landed(&app, &ctx, cid, id, Some(&first));
+        assert_eq!(turn_of(&drawn), Some(30.0), "the overlay was rendered for the 30 degree turn");
+
+        // The turn changes; the overlay on screen is still the one rendered for 30 degrees.
+        app.session.execute("puppet.setPin", json!({"layer": id.0, "pin": pin, "rotation": 80.0})).unwrap();
+        let stale = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0)).expect("the last overlay");
+        assert_eq!(turn_of(&stale), Some(30.0), "still the stale overlay");
+
+        let (turn, _) = pin_now(&app, cid, &layer(&app, cid, id), pin, Tick(0)).expect("the pin now");
+        assert_eq!(turn, 80.0, "a gesture starts from the turn the project holds, not the drawn 30");
     }
 }
