@@ -269,6 +269,14 @@ impl Confinement {
         Ok(())
     }
 
+    /// A storage overflow folder is inside a write root and holds no symbolic link that leads
+    /// outside them: a frame that overflows is written to the output's file name directly in it
+    /// (`<folder>/f_00001.png`), through whatever link sits at that name.
+    fn check_overflow_folder(&self, folder: &str) -> Result<()> {
+        let real = self.check(folder, Access::Write)?;
+        self.check_no_outward_links(&real, folder)
+    }
+
     /// `dir` holds no symbolic link that leads outside the write roots.
     fn check_no_outward_links(&self, dir: &Path, output: &str) -> Result<()> {
         // A folder that does not exist yet holds no link; one that can't be listed might.
@@ -360,7 +368,7 @@ impl Confinement {
                     // The engine trims each overflow folder and skips blank and non-string entries.
                     Some(s) if id == "renderQueue.setOverflowFolders" => {
                         if !s.trim().is_empty() {
-                            self.check(s.trim(), access)?;
+                            self.check_overflow_folder(s.trim())?;
                         }
                     }
                     None if id == "renderQueue.setOverflowFolders" => {}
@@ -449,6 +457,13 @@ impl Confinement {
                     }
                     if let Some(p) = it.get("logPath").and_then(Value::as_str) {
                         self.check(p, Access::Write)?;
+                    }
+                }
+                // Where frames go when the output volume is full: set by the agent (checked then)
+                // or carried in an opened project, and a link may have appeared there since.
+                for folder in found.get("overflowFolders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if !folder.trim().is_empty() {
+                        self.check_overflow_folder(folder.trim())?;
                     }
                 }
                 Ok(())
@@ -631,9 +646,21 @@ impl ConfinedServices {
         self.confinement.check(path, Access::Read).is_ok()
     }
 
-    /// `path` may be written: it is inside a write root.
+    /// `path` may be written: it is inside a write root, and so is the entry at `path` itself. A
+    /// writer may replace that entry instead of writing through it (`atomic_write` renames a
+    /// temporary file over it), so a link in a read root that leads into a write root does not
+    /// make its own place writable.
     fn may_write(&self, path: &str) -> std::io::Result<()> {
-        self.confinement.check(path, Access::Write).map(drop).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+        let denied = |e: Error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string());
+        self.confinement.check(path, Access::Write).map_err(denied)?;
+        let p = Path::new(path);
+        let entry = p.parent().and_then(resolve).zip(p.file_name()).map(|(dir, name)| dir.join(name));
+        if !entry.is_some_and(|e| self.confinement.write.iter().any(|w| e.starts_with(w))) {
+            return Err(denied(Error::BadArgs(format!(
+                "cannot write `{path}`: it is a link whose own place is outside the automation write roots, and writing replaces it there"
+            ))));
+        }
+        Ok(())
     }
 }
 
@@ -1062,6 +1089,59 @@ mod tests {
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A frame that overflows is written to its file name directly in the overflow folder: a
+    /// link there that leads out of the write roots refuses the folder when it is set and, for
+    /// folders an opened project carries or links added later, when the queue renders.
+    #[cfg(unix)]
+    #[test]
+    fn overflow_folders_with_links_out_of_the_write_roots_are_refused() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (write, outside) = (tmp.path().join("out"), tmp.path().join("elsewhere"));
+        let spill = write.join("spill");
+        for d in [&spill, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        let folder = spill.to_string_lossy().into_owned();
+        let set = json!({"folders": [folder.clone()]});
+        let queue = json!({"items": [], "overflowFolders": [folder.clone()]});
+        // Missing, empty, and holding a link inside the write root: fine.
+        let missing = json!({"folders": [write.join("later").to_string_lossy()]});
+        assert!(c.check_command("renderQueue.setOverflowFolders", &missing).is_ok());
+        assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_ok());
+        std::fs::write(write.join("kept.png"), b"x").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), spill.join("f_00002.png")).unwrap();
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        // Frame 1's overflow name leads outside: refused when set and when rendering.
+        std::os::unix::fs::symlink(outside.join("victim"), spill.join("f_00001.png")).unwrap();
+        assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_err());
+        let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
+        assert!(e.contains("f_00001.png"), "{e}");
+    }
+
+    /// The app's own writes replace the entry at the path (a temporary file renamed over it), so
+    /// a link in a read root that leads to a file in a write root is not written: the new file
+    /// would land in the read root. A link inside the write root still is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_read_root_into_a_write_root_is_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write) = (tmp.path().join("in"), tmp.path().join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(write.join("kept.png"), b"old").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), read.join("animation_img0.png")).unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), write.join("alias.png")).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), c);
+        let link = read.join("animation_img0.png");
+        assert!(services.write_file(&link.to_string_lossy(), b"new").is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link in the read root is left as it was");
+        services.write_file(&write.join("alias.png").to_string_lossy(), b"new").unwrap();
     }
 
     /// Gaps in the file checks of a confined session (#4363), one case table each: the files the
