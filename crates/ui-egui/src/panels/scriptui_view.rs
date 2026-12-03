@@ -344,8 +344,8 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
 /// pressed, its corners square where it joins a neighbour. The label is centred.
 fn script_button<'a>(ui: &egui::Ui, w: &'a Widget, join: [bool; 2], t: &Tokens) -> egui::Button<'a> {
     let b = if w.is_default {
-        let fill = default_button_fill(t.accent);
-        egui::Button::new(egui::RichText::new(&w.text).color(Color32::WHITE)).fill(if w.enabled { fill } else { fill.gamma_multiply(0.5) })
+        let fill = t.primary_fill;
+        egui::Button::new(egui::RichText::new(&w.text).color(t.on_primary)).fill(if w.enabled { fill } else { fill.gamma_multiply(0.5) })
     } else {
         egui::Button::new(&w.text)
     };
@@ -356,19 +356,6 @@ fn script_button<'a>(ui: &egui::Ui, w: &'a Widget, join: [bool; 2], t: &Tokens) 
     let r = ui.style().visuals.widgets.inactive.corner_radius;
     let (l, rr) = (if join[0] { 0 } else { r.nw }, if join[1] { 0 } else { r.ne });
     b.corner_radius(egui::CornerRadius { nw: l, sw: l, ne: rr, se: rr })
-}
-
-/// The default button's fill: the accent, darkened just enough that its white label reaches
-/// the WCAG 4.5:1 text contrast (the theme accent `#2d8ceb` alone gives about 3.5:1).
-fn default_button_fill(accent: Color32) -> Color32 {
-    let mut fill = accent;
-    for _ in 0..64 {
-        if crate::theme::contrast_ratio(fill, Color32::WHITE) >= 4.5 {
-            break;
-        }
-        fill = fill.lerp_to_gamma(Color32::BLACK, 0.04);
-    }
-    fill
 }
 
 /// A draw-list colour (`None` is the theme colour). Script colours are display (sRGB) values
@@ -913,26 +900,6 @@ mod tests {
         };
         assert_eq!(default_button(&window(true)).map(|b| b.id), Some(3));
         assert!(default_button(&window(false)).is_none());
-    }
-
-    /// PR #4359 review: the default button's white label on the plain accent fill was about
-    /// 3.5:1. Every theme, at every interface brightness, now reaches 4.5:1, and the fill stays
-    /// a blue close to the accent (a lighter accent is left as it is).
-    #[test]
-    fn default_button_label_reaches_text_contrast() {
-        use crate::theme::{ThemeKind, Tokens, contrast_ratio};
-        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
-            for b in [-1.0, -0.5, 0.0, 0.5, 1.0] {
-                let t = Tokens::for_kind(kind).with_brightness(b);
-                let fill = default_button_fill(t.accent);
-                let ratio = contrast_ratio(fill, Color32::WHITE);
-                assert!(ratio >= 4.5, "{kind:?} at brightness {b}: white on {fill:?} is {ratio:.2}:1");
-                assert!(ratio < 5.5, "{kind:?} at brightness {b}: {fill:?} darkened further than needed");
-                assert!(fill.b() > fill.r() && fill.b() > fill.g(), "{fill:?} is still a blue");
-            }
-        }
-        let dark_enough = Color32::from_rgb(0x10, 0x40, 0x90);
-        assert_eq!(default_button_fill(dark_enough), dark_enough, "an accent that already passes is kept");
     }
 
     /// Twelve frames of a ScriptUI panel docked in `dock`, with the app's solid scroll bars
