@@ -497,6 +497,12 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
     assert!(h.query_by_label("Copy Frame to Clipboard").is_none(), "not the layer menu");
     assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
 
+    // Reveal Source Text In Timeline twirls the layer open on its Source Text.
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.timeline.layer_reveal.get(&lid), Some(&vec!["sourceText".to_string()]), "the Timeline reveals Source Text");
+    right_click(&mut h);
+
     // Point text becomes paragraph text with its lines where they were.
     let before = layout(&h);
     h.get_by_label("Convert to Paragraph Text").click();

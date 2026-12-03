@@ -989,6 +989,7 @@ fn reveal_targets(kind: &str) -> Option<(&'static str, &'static [&'static str])>
         "maskOpacity" => ("masks", &["opacity"]),
         "levels" => ("audio", &["levels"]),
         "timeRemap" => ("", &["timeRemap"]),
+        "sourceText" => ("text", &["sourceText"]),
         "animated" | "expressions" => ("", &[]),
         _ => return None,
     })

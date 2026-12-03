@@ -854,9 +854,12 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
         actions.push(("window.panel".into(), json!({"panel": "paragraph"})));
         ui.close();
     }
-    // The Timeline has no Source Text reveal yet.
-    let reveal = ui.add_enabled(false, egui::Button::new(crate::i18n::tr("Reveal Source Text In Timeline")));
-    app.auto.add("viewer.typeMenu.revealSourceText", reveal.rect, "Reveal Source Text In Timeline");
+    let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
+    app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
+    if r.clicked() {
+        actions.push(("timeline.reveal.sourceText".into(), json!({})));
+        ui.close();
+    }
 }
 
 fn exec(app: &mut EffectcraftApp, id: &str, p: Value) -> Option<Value> {
