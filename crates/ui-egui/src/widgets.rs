@@ -1108,15 +1108,35 @@ pub const EDGE_KEY_STEP: f32 = 10.0;
 /// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
 /// `None` while none of it shows, except while it is dragged or has the focus: an edge moved out
 /// of `clip` keeps its drag or its keyboard, so the pointer or the arrow keys can bring it back.
+/// Such an edge's rect is empty (not positive): it takes no clicks and draws nothing outside
+/// `clip`, so callers register and paint it only while `edge.is_positive()`.
 pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> Option<(Response, Rect)> {
     let edge = full.intersect(clip);
-    if edge.is_positive() {
+    if edge.is_positive() || ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
         Some((ui.interact(edge, id, Sense::click_and_drag()), edge))
-    } else if ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
-        Some((ui.interact(full, id, Sense::click_and_drag()), edge))
     } else {
         None
     }
+}
+
+/// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
+/// from `top` to `bottom` while hovered, dragged or focused (focused: twice as thick, in the
+/// text colour, which keeps 3:1 against the header in every theme), only where `edge` shows.
+pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: Rect, x: f32, (top, bottom): (f32, f32), t: &Tokens) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if (resp.hovered() || resp.dragged() || resp.has_focus()) && edge.is_positive() && edge.x_range().contains(x) {
+        let stroke = if resp.has_focus() { Stroke::new(2.0, t.text) } else { Stroke::new(1.0, t.text_dim) };
+        painter.with_clip_rect(painter.clip_rect().intersect(edge)).line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    }
+}
+
+/// Name a [`resize_edge`] for assistive technology: a slider called `name` ("Resize the Name
+/// column") whose value is the column's `width`, with how the keyboard moves it.
+pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize"));
 }
 
 /// How far a [`resize_edge`] moved this pass: the primary button's drag, plus Left / Right Arrow

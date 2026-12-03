@@ -584,14 +584,14 @@ impl Vis {
         COLUMNS.iter().filter(|c| c.0 != "name" && self.shown(c.0)).map(|c| self.width(c.0)).sum()
     }
     /// The room the outline adds right of the last column for property values ([`VALUE_W`]):
-    /// none while the Switches column is right of the name column (the values sit over it, as in
-    /// After Effects), else what the shown columns right of where the values start (see
+    /// none while the Switches column is shown right of the name column (the values sit over it,
+    /// as in After Effects), else what the shown columns right of where the values start (see
     /// [`Cols::value_x`]) leave short of it.
     fn value_reserve(&self) -> f32 {
         let ids = self.order.map(|i| COLUMNS[i].0);
         let at = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0);
         let name = at("name");
-        if at("switches") > name {
+        if self.switches && at("switches") > name {
             return 0.0;
         }
         let right: Vec<&str> = ids[name + 1..].iter().copied().filter(|id| self.shown(id)).collect();
@@ -627,8 +627,8 @@ struct Cols {
     stretch: f32,
     end: f32,
     /// Where property, group and expression rows start their values: the Switches column when it
-    /// is right of the name column (After Effects' place), else right after the name column and
-    /// a Comment column beside it.
+    /// is shown right of the name column (After Effects' place), else right after the name column
+    /// and the Comment and Parent & Link columns beside it.
     value_x: f32,
 }
 
@@ -669,7 +669,7 @@ fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
     }
     let [av, keys, label, num, name, comment, switches, mode, parent, in_, out, duration, stretch] = at;
     let name_end = name + name_w;
-    let value_x = if switches >= name_end {
+    let value_x = if vis.switches && switches >= name_end {
         switches
     } else {
         // Past the Comment and Parent & Link columns right after the name, in either order: their
@@ -3030,14 +3030,11 @@ fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: 
         let Some((resp, edge)) = crate::widgets::resize_edge(ui, full, hdr_rect, egui::Id::unique(("tl-col-edge", id))) else { continue };
         let label = COLUMNS.iter().find(|c| c.0 == id).map_or(id, |c| c.1);
         let label = if id == "name" && app.ui.timeline.source_name { "Source Name" } else { label };
-        app.auto.add(&format!("timeline.header.{id}.edge"), edge, "Drag to resize the column; double-click for its default width");
-        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr_args("Resize the {} column", &[&tr(label)])));
-        if resp.hovered() || resp.dragged() {
-            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        if edge.is_positive() {
+            app.auto.add(&format!("timeline.header.{id}.edge"), edge, "Drag to resize the column; double-click for its default width");
         }
-        if resp.hovered() || resp.dragged() || resp.has_focus() {
-            hp.line_segment([pos2(x + w, ch.min.y + 3.0), pos2(x + w, ch.max.y - 3.0)], Stroke::new(1.0, g.t.text_dim));
-        }
+        crate::widgets::resize_edge_info(&resp, &tr_args("Resize the {} column", &[&tr(label)]), w);
+        crate::widgets::resize_edge_cue(ui, &hp, &resp, edge, x + w, (ch.min.y + 3.0, ch.max.y - 3.0), &g.t);
         // A right-click on the edge opens the header's menu, for the column the edge ends.
         if resp.secondary_clicked() {
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), id));
