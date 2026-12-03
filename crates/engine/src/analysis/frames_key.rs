@@ -652,7 +652,7 @@ impl Text {
         // uid: the uid is written for a property with an expression. UI hints and the 2D/3D-only
         // and hold-only flags say where and how it can be edited, not what it evaluates to.
         // A swatch link writes the swatch's colour into `value` after every edit (#3362), so the
-        // value carries the colour: the link itself and its waiting keyframes don't evaluate.
+        // value carries the colour: the link itself doesn't evaluate.
         let Property {
             uid,
             match_id,
@@ -668,7 +668,6 @@ impl Text {
             shown_dims: _,
             static_only: _,
             swatch: _,
-            waiting_keys: _,
         } = pr;
         self.str("prop", match_id);
         self.str("name", name);

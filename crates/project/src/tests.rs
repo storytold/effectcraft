@@ -847,24 +847,37 @@ fn absorbing_swatches_matches_by_key_then_by_name_and_colour_and_renames_clashes
     let mut t = target.clone();
     let mut inc = palette(100, "sponsor", "Sponsor", &["A", "B"], (109, "Accent", navy), &[]);
     inc.active.insert(100, 102);
-    inc.solids.insert(555, 109);
     let a = absorb(&mut t, inc);
     assert_eq!(a.added, vec!["Accent".to_string()]);
-    assert_eq!((t.palettes.len(), t.active.get(&100), t.solids.get(&555)), (2, Some(&102), Some(&109)));
+    assert_eq!((t.palettes.len(), t.active.get(&100)), (2, Some(&102)));
 }
 
 #[test]
 fn offsetting_ids_moves_every_swatch_reference() {
     let mut sw = palette(1, "k", "Brand", &["Light", "Dark"], (9, "Navy", [0.0, 0.0, 1.0, 1.0]), &[(1, [1.0, 1.0, 1.0, 1.0])]);
     sw.active.insert(1, 3);
-    sw.solids.insert(40, 9);
     crate::swatches::offset(&mut sw, 1000);
     assert_eq!(sw.palettes[0].id, 1001);
     assert_eq!(sw.palettes[0].themes.iter().map(|t| t.id).collect::<Vec<_>>(), vec![1002, 1003]);
     assert_eq!((sw.list[0].id, sw.list[0].palette), (1009, 1001));
     assert!(sw.list[0].themes.contains_key(&1003));
     assert_eq!(sw.active.get(&1001), Some(&1003));
-    assert_eq!(sw.solids.get(&1040), Some(&1009));
+}
+
+#[test]
+fn a_solids_link_follows_its_swatch_through_an_id_offset_and_a_merge() {
+    let (mut p, _, _) = project_with_linked_colour([0.1, 0.2, 0.4, 1.0]);
+    let solid = p.items.iter().find(|(_, i)| matches!(i.kind, ItemKind::Solid(_))).map(|(id, _)| *id).unwrap();
+    p.items.get_mut(&solid).unwrap().swatch = Some(9);
+    crate::essential::offset_ids(&mut p, 1000);
+    let moved = p.items.get(&crate::ItemId(solid.0 + 1000)).map(|i| i.swatch);
+    assert_eq!(moved, Some(Some(1009)));
+    // A swatch that didn't come along drops the link.
+    let map = std::collections::HashMap::from([(1009, 9)]);
+    crate::swatches::relink(p.items.values_mut(), &map);
+    assert_eq!(p.items.get(&crate::ItemId(solid.0 + 1000)).and_then(|i| i.swatch), Some(9));
+    crate::swatches::relink(p.items.values_mut(), &Default::default());
+    assert_eq!(p.items.get(&crate::ItemId(solid.0 + 1000)).and_then(|i| i.swatch), None);
 }
 
 #[test]
@@ -912,16 +925,15 @@ fn opening_a_project_gives_linked_colours_their_swatchs_colour() {
 }
 
 #[test]
-fn opening_a_project_drops_links_to_swatches_and_solids_that_are_not_there() {
+fn opening_a_project_drops_links_to_swatches_that_are_not_there() {
     let (mut p, cid, uid) = project_with_linked_colour([1.0, 0.0, 0.0, 1.0]);
     p.swatches.list.clear();
-    // A solid link to an item that is not there, and one to a swatch that is not there.
+    // A solid linked to a swatch that is not there.
     let solid = p.items.iter().find(|(_, i)| matches!(i.kind, ItemKind::Solid(_))).map(|(id, _)| id.0).unwrap();
-    p.swatches.solids.insert(777, 9);
-    p.swatches.solids.insert(solid, 9);
+    p.items.get_mut(&crate::ItemId(solid)).unwrap().swatch = Some(9);
     let (q, notes) = Project::from_json_repaired(&p.to_json()).expect("opens");
     assert_eq!(colour_of(&q, cid, uid), Some((Value::Color([1.0, 0.0, 0.0, 1.0]), None)), "unlinked, keeps its colour");
-    assert!(q.swatches.solids.is_empty(), "{:?}", q.swatches.solids);
+    assert!(q.items.values().all(|i| i.swatch.is_none()), "unlinked");
     assert_eq!(notes.len(), 1, "{notes:?}");
 }
 

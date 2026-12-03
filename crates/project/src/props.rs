@@ -93,11 +93,6 @@ pub struct Property {
     /// swatch's colour.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub swatch: Option<crate::swatches::SwatchId>,
-    /// The keyframes a colour had when it was linked to a swatch. While it is linked `keys` is
-    /// empty, so everything that reads keyframes (the renderer, scripts, exporters, older builds)
-    /// sees a plain colour; [`Property::unlink_swatch`] puts these back.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub waiting_keys: Vec<Keyframe>,
 }
 
 /// The derived format, with `swatch` only when the property is linked: `Debug` text is hashed
@@ -106,23 +101,7 @@ pub struct Property {
 /// a field added to [`Property`] doesn't compile until it is decided here whether it prints.
 impl std::fmt::Debug for Property {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Property {
-            uid,
-            match_id,
-            name,
-            value,
-            keys,
-            expr,
-            ui,
-            spatial,
-            hold_only,
-            three_d_only,
-            two_d_only,
-            shown_dims,
-            static_only,
-            swatch,
-            waiting_keys,
-        } = self;
+        let Property { uid, match_id, name, value, keys, expr, ui, spatial, hold_only, three_d_only, two_d_only, shown_dims, static_only, swatch } = self;
         let mut d = f.debug_struct("Property");
         d.field("uid", uid)
             .field("match_id", match_id)
@@ -139,9 +118,6 @@ impl std::fmt::Debug for Property {
             .field("static_only", static_only);
         if let Some(s) = swatch {
             d.field("swatch", s);
-        }
-        if !waiting_keys.is_empty() {
-            d.field("waiting_keys", waiting_keys);
         }
         d.finish()
     }
@@ -165,7 +141,6 @@ impl Property {
             shown_dims: 0,
             static_only: false,
             swatch: None,
-            waiting_keys: Vec::new(),
         }
     }
     pub fn with_ui(mut self, ui: ParamUi) -> Property {
@@ -175,25 +150,6 @@ impl Property {
     pub fn spatial(mut self) -> Property {
         self.spatial = true;
         self
-    }
-    /// Link to swatch `id`: the keyframes wait in [`Property::waiting_keys`] until it is unlinked.
-    pub fn link_swatch(&mut self, id: crate::swatches::SwatchId) {
-        if !self.keys.is_empty() {
-            self.waiting_keys = std::mem::take(&mut self.keys);
-        }
-        self.swatch = Some(id);
-    }
-    /// Drop the swatch link, keeping `value`, and let the waiting keyframes apply again. `false`
-    /// when it was not linked.
-    pub fn unlink_swatch(&mut self) -> bool {
-        if self.swatch.take().is_none() {
-            return false;
-        }
-        if self.keys.is_empty() {
-            self.keys = std::mem::take(&mut self.waiting_keys);
-        }
-        self.waiting_keys.clear();
-        true
     }
     pub fn is_animated(&self) -> bool {
         !self.keys.is_empty()

@@ -271,6 +271,9 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let nid = proj.add_item(&name, it.label, it.parent, kind);
+            if let Some(copy) = proj.items.get_mut(&nid) {
+                copy.swatch = it.swatch;
+            }
             created.push(nid);
         }
         st.project_selection = created.clone();
