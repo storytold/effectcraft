@@ -8,7 +8,7 @@
 //! keep their configured budgets. The periodic readings behind the cache budgets run on a
 //! background thread ([`Watch`]): on Windows they start PowerShell, which takes about a second.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use serde::Serialize;
@@ -152,11 +152,17 @@ pub fn parse_freebsd_sysctl(text: &str) -> Option<SysMemory> {
     Some(SysMemory { total, available: free.saturating_mul(page).min(total) })
 }
 
-/// The physical memory this process uses now (its resident set, the working set on Windows), in
-/// bytes; `None` where it can't be read (the browser). Cheap: the memory accountant reads it
-/// with each balance (at most every 250 ms).
+/// The memory this process uses now, in bytes: its resident set, and on Windows the larger of
+/// the working set and the private commit (#4406: Windows fails an allocation when the commit
+/// limit is reached, however much of the process is paged out, so the working set alone lets a
+/// render run into it); `None` where it can't be read (the browser). Cheap: the memory accountant
+/// reads it with each balance (at most every 250 ms).
 pub fn process_memory() -> Option<u64> {
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(target_os = "windows")]
+    {
+        memory_stats::memory_stats().and_then(|m| u64::try_from(m.physical_mem.max(m.virtual_mem)).ok())
+    }
+    #[cfg(all(not(target_arch = "wasm32"), not(target_os = "windows")))]
     {
         memory_stats::memory_stats().and_then(|m| u64::try_from(m.physical_mem).ok())
     }
@@ -164,6 +170,29 @@ pub fn process_memory() -> Option<u64> {
     {
         None
     }
+}
+
+/// The most this process could commit at the last memory reading on Windows ([`memory`]): what
+/// it had committed plus the system's free commit (commit limit minus commit charge), in bytes;
+/// 0 until read and on other systems.
+static COMMIT_CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// The most this process could commit at the last memory reading (#4406), Windows only: a page
+/// file smaller than the RAM puts the commit limit below what the RAM-based limits allow, and an
+/// allocation past it aborts the process. `None` until read and on other systems.
+pub fn commit_ceiling() -> Option<u64> {
+    Some(COMMIT_CEILING.load(Ordering::Relaxed)).filter(|c| *c > 0)
+}
+
+/// The process limits (`(purge_at, hard_at)`, [`crate::prefs::Prefs::process_limits`]) kept
+/// within the commit ceiling ([`commit_ceiling`]): the hard limit a margin (a tenth, at least
+/// 1 GB) under it and the purge limit at its usual share of the hard one, so the caches give way
+/// before Windows refuses an allocation. Unchanged while the ceiling is unknown.
+pub fn fit_commit(limits: (u64, u64), ceiling: Option<u64>) -> (u64, u64) {
+    let Some(ceiling) = ceiling else { return limits };
+    let hard = limits.1.min(ceiling.saturating_sub((ceiling / 10).max(1 << 30)));
+    let purge = limits.0.min(u64::try_from(u128::from(hard) * u128::from(crate::prefs::PROCESS_PURGE_PERCENT) / 100).unwrap_or(hard));
+    (purge, hard)
 }
 
 /// Total and available physical memory, when the system reports them.
@@ -185,10 +214,19 @@ pub fn memory() -> Option<SysMemory> {
     {
         let text = run(
             "powershell",
-            &["-NoProfile", "-Command", "$o=Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory)\""],
+            &[
+                "-NoProfile",
+                "-Command",
+                "$o=Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $($o.FreeVirtualMemory)\"",
+            ],
         )?;
         let mut it = text.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
-        return Some(SysMemory { total: it.next()? * 1024, available: it.next()? * 1024 });
+        let (total, available) = (it.next()? * 1024, it.next()? * 1024);
+        if let (Some(free_commit), Some(m)) = (it.next(), memory_stats::memory_stats()) {
+            let committed = u64::try_from(m.virtual_mem).unwrap_or(0);
+            COMMIT_CEILING.store(committed.saturating_add(free_commit.saturating_mul(1024)), Ordering::Relaxed);
+        }
+        return Some(SysMemory { total, available });
     }
     #[allow(unreachable_code)]
     None
