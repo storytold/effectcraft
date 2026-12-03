@@ -562,8 +562,10 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     let out = with_prop(s, "Change Property", merge_p(p), cid, lid, uid, |pr, lt| {
         let cur = pr.value_at(lt);
         let mut nv = cur.coerce_json(&v).ok_or_else(|| bad("prop.set", format!("can't use {v} for a {} property", cur.kind_name())))?;
-        // The requested value, before the range clamp: the other selected keys move by this change.
-        let requested = nv.clone();
+        // A capped percentage's other selected keys move by the requested change, before the clamp
+        // (After Effects: 95 and 20 scrubbed +20 end at 100 and 40); a slider's move by the change
+        // the edited key actually made, as they always have.
+        let requested = (!matches!(pr.ui, effectcraft_project::ParamUi::Slider { .. })).then(|| nv.clone());
         // Clamp to slider ranges and capped percentages.
         if let Some((min, max)) = range
             && let effectcraft_keyframe::Value::Scalar(x) = nv
@@ -576,8 +578,8 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         // other time, it only edits that key.
         if selected.len() > 1 && target == lt && selected.contains(&target) && key_at(&pr.keys, target).is_some() && nv.interpolates() {
             let stored = key_at(&pr.keys, target).and_then(|i| pr.keys.get(i)).map(|k| k.value.components()).unwrap_or_default();
-            // The requested change, not the clamped one: each other key clamps on its own below.
-            let delta: Vec<f64> = requested.components().iter().zip(&stored).map(|(n, o)| n - o).collect();
+            // Each other key clamps on its own below.
+            let delta: Vec<f64> = requested.as_ref().unwrap_or(&nv).components().iter().zip(&stored).map(|(n, o)| n - o).collect();
             for k in pr.keys.iter_mut().filter(|k| k.time != target && selected.contains(&k.time)) {
                 let moved: Vec<f64> = k.value.components().iter().zip(&delta).map(|(c, d)| c + d).collect();
                 k.value = k.value.with_components(&moved);
