@@ -124,6 +124,25 @@ fn linked_audio_levels_move_both_channels_by_the_same_db() {
     assert_eq!(keys[0], vec![-4.0, -16.0], "unlinked by the click, the right channel stays");
 }
 
+/// An expression that offsets the channels differently shows other values than the stored ones. A
+/// linked typed Left sets the stored Left as typed and moves the stored Right by the same change, so
+/// the stored balance stays (as in the Audio panel).
+#[test]
+fn linked_typing_into_expression_driven_levels_keeps_the_stored_balance() {
+    // The host session has the expression runtime.
+    let mut s = effectcraft_host::session();
+    comps(&mut s);
+    let (l, uid) = add_sound_layer(&mut s, [-6.0, -12.0]);
+    s.execute("prop.setExpression", json!({"layer": l, "path": "audio/levels", "expression": "value + [10, 0]"})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    reveal(&mut h, l, uid);
+    type_value(&mut h, &format!("timeline.prop.{uid}.value.0"), "-5");
+    assert_eq!(levels_of(&h, l), vec![-5.0, -11.0], "both stored channels rise 1 dB; the shown +10 dB offset on Left is not written into Right");
+}
+
 /// With several layers selected, a linked typed Left sets each layer's Left and moves its Right
 /// by that layer's own change: every layer keeps its own balance.
 #[test]
