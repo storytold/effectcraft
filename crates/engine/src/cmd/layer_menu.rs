@@ -241,9 +241,9 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `layer.centerAnchor {layers?}`: move the Anchor Point to the centre of the layer's content and
-/// keep the layer in place on every frame ([`move_anchor`]). Locked layers, and layers whose Scale,
-/// Rotation or Orientation has an expression or that auto-orient along a path, are skipped; an
-/// error when no layer is left.
+/// keep the layer in place on every frame ([`move_anchor`]). Locked layers, and layers whose Anchor
+/// Point, Position, Scale, Rotation or Orientation has an expression or that auto-orient along a
+/// path (or, in 3D, towards the camera), are skipped; an error when no layer is left.
 fn center_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "layer.centerAnchor";
     let (cid, ids) = layers_p(s, p)?;
@@ -251,16 +251,21 @@ fn center_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     // The Position shift follows the keys of Scale, Rotation and Orientation. An expression on one
     // of them, or Auto-Orient along the path (the renderer turns the layer by the direction of its
-    // Position, which the shift changes), moves the layer in a way the keys don't show.
+    // Position, which the shift changes) or, on a 3D layer, towards the camera (the turn depends on
+    // where Position puts the layer), moves the layer in a way the keys don't show. An expression on
+    // Anchor Point or Position would override the moved values the command writes, so the layer
+    // would jump (Quick Set Anchor skips those layers too).
     let driven = |l: &effectcraft_project::Layer| {
-        let expr = l.transform().is_some_and(|tr| TURNING_3D.iter().any(|m| tr.get(m).is_some_and(|p| p.has_expression())));
-        expr || l.auto_orient == effectcraft_project::AutoOrient::AlongPath
+        const WRITTEN: [&str; 5] = ["anchor", "position", "positionX", "positionY", "positionZ"];
+        let expr = l.transform().is_some_and(|tr| TURNING_3D.iter().chain(&WRITTEN).any(|m| tr.get(m).is_some_and(|p| p.has_expression())));
+        let facing = l.is_3d() && l.auto_orient == effectcraft_project::AutoOrient::TowardsCamera;
+        expr || facing || l.auto_orient == effectcraft_project::AutoOrient::AlongPath
     };
     let ids: Vec<LayerId> = ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !driven(l))).collect();
     if ids.is_empty() {
         return Err(bad(
             c,
-            "Center Anchor Point works on layers whose Scale, Rotation and Orientation have no expression and that do not auto-orient along a path",
+            "Center Anchor Point works on layers whose Anchor Point, Position, Scale, Rotation and Orientation have no expression and that do not auto-orient along a path or towards the camera",
         ));
     }
     move_anchor(s, cid, &ids, "Center Anchor Point", false, |[x0, y0, x1, y1]| [(x0 + x1) / 2.0, (y0 + y1) / 2.0])
@@ -335,7 +340,8 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 /// frame over the span of those keys and its own (one shift can't keep the layer in place while it
 /// turns or scales), thinned to the keys a straight run between neighbours doesn't already give.
 /// Only keys are read: callers skip layers whose Scale, Rotation or Orientation is
-/// expression-driven or that auto-orient along their path.
+/// expression-driven or that auto-orient along their path (Center Anchor Point also those facing
+/// the camera in 3D, and both those with an expression on Anchor Point or Position).
 fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, strict: bool, target: impl Fn([f64; 4]) -> [f64; 2]) -> Result<Value> {
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;

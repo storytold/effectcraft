@@ -298,6 +298,29 @@ fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
     assert!(s.execute("layer.centerAnchor", json!({"layers": [a]})).is_err());
 }
 
+/// An expression on Position would override the moved Position, and a 3D layer that faces the
+/// camera turns with the shifted Position: Center Anchor Point skips both and moves the plain layer.
+#[test]
+fn center_anchor_skips_position_expressions_and_camera_facing_3d_layers() {
+    for case in ["position", "towardsCamera"] {
+        let mut s = comp();
+        let plain = solid(&mut s, "#00ff00");
+        let other = solid(&mut s, "#0000ff");
+        if case == "position" {
+            s.execute("prop.setExpression", json!({"layer": other, "path": "transform/position", "expression": "[100, 50]"})).unwrap();
+        } else {
+            s.execute("layer.setSwitch", json!({"layers": [other], "switch": "threeD", "value": true})).unwrap();
+            s.execute("layer.autoOrient", json!({"layers": [other], "mode": "towardsCamera"})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": other, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+        let before = layer(&s, other);
+        let r = s.execute("layer.centerAnchor", json!({"layers": [plain, other]})).unwrap();
+        assert_eq!(r["layers"], 1, "{case}: only the plain layer changed");
+        assert_eq!(layer(&s, other), before, "{case}: the layer is untouched");
+        assert!(s.execute("layer.centerAnchor", json!({"layers": [other]})).is_err(), "{case}: nothing to do");
+    }
+}
+
 /// Inclusive bounds of samples whose alpha is above one half, plus the frame size and the count.
 fn opaque_bounds(s: &Session, t: Tick) -> (u32, u32, i64, i64, i64, i64, u32) {
     let img = s.render(s.active_comp_id().unwrap(), t, Default::default());
