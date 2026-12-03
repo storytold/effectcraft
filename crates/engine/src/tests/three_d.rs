@@ -343,6 +343,20 @@ fn camera_layers_are_listed_and_picked_by_name() {
     assert!(s.execute("view.set3DView", json!({"view": "front", "layer": wide})).is_err());
 }
 
+/// #3273: undoing a picked camera's creation lets go of the pick, so the next camera, which gets
+/// the same layer id, is not looked through as if it had been picked.
+#[test]
+fn undoing_a_picked_camera_lets_go_of_the_pick() {
+    let mut s = session();
+    let picked = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Wide");
+    assert!(s.undo());
+    let next = s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(next, picked, "the new camera reuses the undone one's id");
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+}
+
 #[test]
 fn camera_tools_edit_active_camera_with_undo() {
     let mut s = session();

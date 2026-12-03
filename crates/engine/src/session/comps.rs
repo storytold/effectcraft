@@ -27,8 +27,18 @@ impl Session {
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
         let project = self.project.clone();
         self.retain_mask_reveals_in(&project);
+        self.retain_camera_picks_in(&project);
         self.sanitize_state();
         commands::text_edit::after_replacement(self, before);
+    }
+
+    /// Let go of cameras picked in a 3D View menu that the restored state lacks: undo can rewind
+    /// the layer id allocator, and a camera created next with the same id is not the one picked.
+    fn retain_camera_picks_in(&mut self, project: &crate::Project) {
+        for (cid, views) in &mut self.state.views3d {
+            let comp = project.comp(*cid);
+            views.cameras.retain(|_, id| comp.and_then(|c| c.layer(*id)).is_some_and(|l| l.is_camera()));
+        }
     }
 
     /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
