@@ -19,7 +19,14 @@ roots too: footage outside them shows as missing (#2131), and the files the app 
 (the images of an imported vector or Lottie file and a template's media go beside the file they
 came from) are written only inside a write root: from a file in a read-only root such an import
 succeeds without that media and says so in its `warnings`, so copy the file into a write root
-first. Content-aware fill needs `outputDir` inside a write root. Scripts
+first. A file is written only when the link target and the entry's own place both sit inside a
+write root, on the command path and in the app's own file writes: a write replaces a link instead
+of writing through it, so a link in a read root that leads into a write root is refused. A storage
+overflow folder set with `renderQueue.setOverflowFolders` must hold no symbolic link that leads out
+of the write roots, since an overflowing frame is written through whatever link sits at its name.
+The same check runs again before a Render Queue render that can overflow (a storage quota is active
+and a queued item has Use Storage Overflow on), for folders an opened project carries and links
+added later. Content-aware fill needs `outputDir` inside a write root. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.

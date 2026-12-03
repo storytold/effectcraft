@@ -220,6 +220,22 @@ impl Confinement {
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
     }
 
+    /// The entry at `path` itself (its folder resolved, its own name kept) is inside a write root.
+    /// A file write may replace that entry instead of writing through it (a temporary file renamed
+    /// over it), so a link in a read root that leads into a write root does not make its own place
+    /// writable. A folder is written into, not replaced.
+    fn check_own_place(&self, path: &str) -> Result<()> {
+        let p = Path::new(path);
+        if p.is_dir() {
+            return Ok(());
+        }
+        let entry = p.parent().and_then(resolve).zip(p.file_name()).map(|(dir, name)| dir.join(name));
+        if entry.is_some_and(|e| self.write.iter().any(|w| e.starts_with(w))) {
+            return Ok(());
+        }
+        Err(Error::BadArgs(format!("cannot write `{path}`: it is a link whose own place is outside the automation write roots, and writing replaces it there")))
+    }
+
     /// A render output's folder holds no symbolic link that leads outside the write roots. An
     /// image sequence is written to numbered names (`out_[#####].png` → `out_00001.png`, and a
     /// sequence output without `#` gets `_00001` too) that the check of its template never
@@ -378,6 +394,9 @@ impl Confinement {
                     Some(s) => {
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
+                        if access == Access::Write {
+                            self.check_own_place(s)?;
+                        }
                         if QUEUES_AN_OUTPUT.contains(&id) || (id.starts_with("renderQueue.") && id != "renderQueue.setOverflowFolders") {
                             self.check_render_folder(s)?;
                         }
@@ -392,6 +411,7 @@ impl Confinement {
             if let Some(p) = params.get(*key).filter(|v| !v.is_null()) {
                 let p = p.as_str().ok_or_else(|| Error::BadArgs(format!("`{id}`: `{key}` must be a path")))?;
                 self.check(p, Access::Write)?;
+                self.check_own_place(p)?;
             }
         }
         // Any other absolute path the command is given.
@@ -434,8 +454,9 @@ impl Confinement {
     pub fn check_lookup(&self, lookup: &Lookup, found: &Value) -> Result<()> {
         match lookup {
             Lookup::ProjectFile => match found.get("path").and_then(Value::as_str) {
-                // Increment and Save writes beside it.
-                Some(p) => self.check(p, Access::Write).map(drop),
+                // Save replaces it and Increment and Save writes beside it: both where the entry
+                // itself sits, not where a link there leads.
+                Some(p) => self.check(p, Access::Write).and_then(|_| self.check_own_place(p)),
                 None => Err(Error::BadArgs("the project has no file yet: give `path` (Save As) inside an automation write root".into())),
             },
             // A saved project's default output sits beside it, and rendering checks it then.
@@ -460,8 +481,15 @@ impl Confinement {
                     }
                 }
                 // Where frames go when the output volume is full: set by the agent (checked then)
-                // or carried in an opened project, and a link may have appeared there since.
-                for folder in found.get("overflowFolders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                // or carried in an opened project, and a link may have appeared there since. Only
+                // a render that can overflow writes there: a storage quota is active and a queued
+                // item has Use Storage Overflow on.
+                let overflows = found.get("storageQuota").and_then(Value::as_bool) == Some(true)
+                    && items.iter().filter(|it| it.get("render").and_then(Value::as_bool) != Some(false)).any(|it| {
+                        it.get("settings").and_then(|s| s.get("storage_overflow")).and_then(Value::as_bool) != Some(false)
+                    });
+                let folders = if overflows { found.get("overflowFolders").and_then(Value::as_array) } else { None };
+                for folder in folders.into_iter().flatten().filter_map(Value::as_str) {
                     if !folder.trim().is_empty() {
                         self.check_overflow_folder(folder.trim())?;
                     }
@@ -653,14 +681,7 @@ impl ConfinedServices {
     fn may_write(&self, path: &str) -> std::io::Result<()> {
         let denied = |e: Error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string());
         self.confinement.check(path, Access::Write).map_err(denied)?;
-        let p = Path::new(path);
-        let entry = p.parent().and_then(resolve).zip(p.file_name()).map(|(dir, name)| dir.join(name));
-        if !entry.is_some_and(|e| self.confinement.write.iter().any(|w| e.starts_with(w))) {
-            return Err(denied(Error::BadArgs(format!(
-                "cannot write `{path}`: it is a link whose own place is outside the automation write roots, and writing replaces it there"
-            ))));
-        }
-        Ok(())
+        self.confinement.check_own_place(path).map_err(denied)
     }
 }
 
@@ -1093,7 +1114,8 @@ mod tests {
 
     /// A frame that overflows is written to its file name directly in the overflow folder: a
     /// link there that leads out of the write roots refuses the folder when it is set and, for
-    /// folders an opened project carries or links added later, when the queue renders.
+    /// folders an opened project carries or links added later, when the queue renders with a
+    /// storage quota active (without one, nothing overflows).
     #[cfg(unix)]
     #[test]
     fn overflow_folders_with_links_out_of_the_write_roots_are_refused() {
@@ -1107,7 +1129,7 @@ mod tests {
         let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
         let folder = spill.to_string_lossy().into_owned();
         let set = json!({"folders": [folder.clone()]});
-        let queue = json!({"items": [], "overflowFolders": [folder.clone()]});
+        let queue = json!({"items": [{"settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
         // Missing, empty, and holding a link inside the write root: fine.
         let missing = json!({"folders": [write.join("later").to_string_lossy()]});
         assert!(c.check_command("renderQueue.setOverflowFolders", &missing).is_ok());
@@ -1120,6 +1142,8 @@ mod tests {
         assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_err());
         let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
         assert!(e.contains("f_00001.png"), "{e}");
+        let no_quota = json!({"items": [{"settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &no_quota).is_ok());
     }
 
     /// The app's own writes replace the entry at the path (a temporary file renamed over it), so
@@ -1142,6 +1166,27 @@ mod tests {
         assert!(services.write_file(&link.to_string_lossy(), b"new").is_err());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link in the read root is left as it was");
         services.write_file(&write.join("alias.png").to_string_lossy(), b"new").unwrap();
+    }
+
+    /// Writes that don't go through the file services (Save As, a timeline export's staging
+    /// beside its file) are refused up front too when the path is a link in a read root that leads
+    /// into a write root; a link inside the write root is still accepted.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_writing_to_a_link_in_a_read_root_is_refused() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write) = (tmp.path().join("in"), tmp.path().join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(write.join("kept.ecproj"), b"old").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.ecproj"), read.join("link.ecproj")).unwrap();
+        std::os::unix::fs::symlink(write.join("kept.ecproj"), write.join("alias.ecproj")).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let e = c.check_command("file.saveAs", &json!({"path": read.join("link.ecproj").to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("own place"), "{e}");
+        assert!(c.check_command("file.saveAs", &json!({"path": write.join("alias.ecproj").to_string_lossy()})).is_ok());
     }
 
     /// Gaps in the file checks of a confined session (#4363), one case table each: the files the
