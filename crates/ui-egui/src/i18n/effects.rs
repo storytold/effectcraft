@@ -2232,7 +2232,7 @@ const SWEDISH_CATEGORIES: &[(&str, &str)] = &[
 const BOSNIAN_CATEGORIES: &[(&str, &str)] = &[
     ("3D Channel", "3D kanal"),
     ("Audio", "Zvuk"),
-    ("Blur & Sharpen", "Zamagljenje i oštroćenje"),
+    ("Blur & Sharpen", "Zamagljenje i izoštravanje"),
     ("Channel", "Kanal"),
     ("Color Correction", "Korekcija boje"),
     ("Distort", "Deformacija"),
