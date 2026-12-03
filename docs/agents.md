@@ -479,10 +479,9 @@ build real projects through these interfaces; they are worked examples of everyt
   swatch}`) or a solid (`item`) to a swatch. After every edit the swatch's colour is written into
   the linked value in the same undo step (converted into the working space when the project is
   colour managed), so the renderer, scripts, Essential Graphics and exports all read an ordinary
-  colour. Scripts see it as the property's `value`, and an expression on a linked property still
-  applies and reads that colour. **Writing unlinks:** `prop.set`, `setValue`, Solid Settings or a
-  new keyframe on a linked colour drops the link and keeps what was written. A colour with
-  keyframes can't be linked: remove its keyframes first. Animation presets keep colours, not
+  colour. Scripts see it as the property's `value`. **Writing unlinks:** `prop.set`, `setValue`,
+  Solid Settings, a new keyframe or an expression on a linked colour drops the link and keeps what
+  was written. A colour with keyframes or an expression can't be linked: remove them first. Animation presets keep colours, not
   links. **Deleting** a swatch (`swatch.delete`) or a
   palette (`swatch.deletePalette`) unlinks what used it and keeps the colour it showed;
   `swatch.delete {replaceWith}` links it to another swatch instead. Deleting a theme does not

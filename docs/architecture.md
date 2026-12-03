@@ -599,11 +599,11 @@ ZIPs: `manifest.json` (controls), `project.ecproj` (the comp and its dependencie
 **Swatches** (`project::swatches`, `engine::cmd::swatches`): `Project::swatches` holds palettes (each
 with its themes, the first being its base), swatches (a name, a colour space, a colour and a colour per
 theme) and the theme each palette shows. A static colour `Property` links to a swatch with
-`Property::swatch`, a solid with `Item::swatch`; an animated colour can't be linked. `swatches::sync` runs in `Session::edit` after every edit, before the
+`Property::swatch`, a solid with `Item::swatch`; a colour with keyframes or an expression can't be linked. `swatches::sync` runs in `Session::edit` after every edit, before the
 Essential Properties are rebuilt and again after them (a control keeps its targets equal), and writes each linked swatch's colour (converted into the working
 space when the project is colour managed) into the linked value, so nothing at render time reads the
-swatch table: the render caches and the disk cache key already see the value. A value or keyframes
-written while the link stayed unlink it; a link to a swatch that is gone is dropped and the value keeps
+swatch table: the render caches and the disk cache key already see the value. A value, keyframes
+or an expression written while the link stayed unlink it (a value counts as written even when it equals the swatch's new colour); a link to a swatch that is gone is dropped and the value keeps
 its colour. Swatch ids are local to a project: animation presets drop their links
 (`swatches::unlink_group`), and templates and Import Project remap them (`swatches::relink`).
 Palette, theme and swatch ids come from `Project::next_id`, so
