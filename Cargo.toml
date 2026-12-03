@@ -36,8 +36,8 @@ craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.
 # Craft Link. These two crates are in craft-libs pull requests that are still open: craft-command
 # (#431) and craft-ipc (#433). They are independent crates, so each pins its own PR head. Move both
 # to the merged commit.
-craft-command = { git = "https://github.com/storytold/craft-libs", rev = "924abe09023460e91e4f445512e392718666fa86", version = "=0.1.0" }
-craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "a346c50303129490218ffc2e8f7e646435bd8efe", version = "=0.1.0" }
+craft-command = { git = "https://github.com/storytold/craft-libs", rev = "c6c1ab55f7b3a79d05dbdc5f7aa5be9f82d34d88", version = "=0.1.0" }
+craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "eb15b43f545156cd34a8377b69cff4c762760af4", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 # internal
 effectcraft-time = { path = "crates/time" }
