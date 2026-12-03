@@ -3,8 +3,12 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
+use std::sync::Arc;
+
+use craft_command::{Interceptor, Interest, Owner, Verdict};
 use effectcraft_engine::Session;
-use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::dock::PanelKind;
+use effectcraft_ui_egui::{EffectcraftApp, menus};
 use egui_kittest::Harness;
 
 /// The per-tick hook runs on a logic tick that never paints, the per-frame hook does not.
@@ -35,4 +39,40 @@ fn the_per_tick_hook_runs_on_a_logic_tick_and_the_per_frame_hook_does_not() {
     }
     assert_eq!(ticks.get(), ticks_painted + 3, "every logic tick runs the per-tick hook");
     assert_eq!(frames.get(), frames_painted, "a logic tick never draws, so it never runs the per-frame hook");
+}
+
+/// A plug-in gate that vetoes every call it is shown.
+struct Veto(Interest);
+
+impl Interceptor<Session> for Veto {
+    fn interest(&self) -> &Interest {
+        &self.0
+    }
+    fn before(&self, _s: &mut Session, _call: &craft_command::Call) -> Verdict {
+        Verdict::Veto { reason: "not now".into(), by: "test".into() }
+    }
+    fn after(&self, _call: &craft_command::CallInfo, _out: &craft_command::Outcome) {}
+}
+
+/// With the Render Queue focused, Close closes that panel in the UI and never reaches `execute`.
+/// A plug-in that vetoes `file.close` must still stop it, and a panel it did not veto still closes.
+#[test]
+fn a_plugin_veto_stops_close_on_the_render_queue_too() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(800.0, 600.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    h.run_steps(2);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    app.ui.focused = PanelKind::RenderQueue;
+    let owner = Owner { plugin_id: Arc::from("test"), generation: 1 };
+    app.session.hooks.register(&owner, Arc::new(Veto(Interest { globs: vec!["file.close".into()], priority: 0 })));
+    let vetoed = menus::invoke(app, &ctx, "file.close", serde_json::json!({}));
+    assert!(vetoed.as_ref().is_err_and(|e| e.contains("not now")), "{vetoed:?}");
+    assert_eq!(app.ui.focused, PanelKind::RenderQueue, "a vetoed close leaves the panel focused");
+    // Control: without the gate the same call goes through.
+    app.session.hooks.unregister_owner(&owner);
+    app.ui.focused = PanelKind::RenderQueue;
+    assert!(menus::invoke(app, &ctx, "file.close", serde_json::json!({})).is_ok());
 }

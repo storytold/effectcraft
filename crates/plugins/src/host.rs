@@ -59,6 +59,8 @@ pub struct PluginHost {
     pub(crate) ui: Mutex<UiState>,
     /// What `restore` found at start: id and state of every stored plug-in.
     pub restored: Vec<(String, PluginState)>,
+    /// The effect registry's generation at the last [`PluginHost::effects_changed`].
+    effects_seen: std::sync::atomic::AtomicU64,
 }
 
 impl PluginHost {
@@ -90,7 +92,17 @@ impl PluginHost {
         manager.attach_surfaces(surfaces.clone());
         crate::formats::attach(&surfaces.formats);
         let restored = manager.restore()?;
-        let host = Arc::new(PluginHost { manager, bridge, services, hook_host, surfaces, registry, ui: Mutex::new(UiState::default()), restored });
+        let host = Arc::new(PluginHost {
+            manager,
+            bridge,
+            services,
+            hook_host,
+            surfaces,
+            registry,
+            ui: Mutex::new(UiState::default()),
+            restored,
+            effects_seen: std::sync::atomic::AtomicU64::new(effectcraft_effects::plugin::generation()),
+        });
         crate::commands::register(&host).map_err(LifecycleError::Manifest)?;
         host.note_restored();
         Ok(host)
@@ -98,6 +110,16 @@ impl PluginHost {
 
     pub(crate) fn ui_state(&self) -> MutexGuard<'_, UiState> {
         self.ui.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether a plug-in effect was registered or unregistered since the last call. The one place
+    /// every lifecycle path meets: the manager window, the control commands, a reload, a
+    /// disable, and the legacy loader all change the effect registry, so none of them has to
+    /// remember to invalidate the frames kept.
+    pub fn effects_changed(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let now = effectcraft_effects::plugin::generation();
+        self.effects_seen.swap(now, Ordering::AcqRel) != now
     }
 
     /// On every logic tick, on the session thread: serve the jobs other threads queued and show

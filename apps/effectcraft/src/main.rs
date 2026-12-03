@@ -513,6 +513,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // Scripts in Scripts/Startup run before a project opens (a failing one is reported in
             // a toast).
             let _ = session.execute("file.runStartupScripts", json!({}));
+            // The plug-in host starts before any file opens, so a reader a saved plug-in provides
+            // is registered when the launch files import.
+            let plugins = start_plugins(&mut session);
             let recovery = if control_port.is_none() { session.begin_recovery() } else { None };
             let project = files.iter().find(|f| is_project_file(f)).cloned();
             if let Some(p) = project {
@@ -523,16 +526,25 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 let _ = session.execute("file.openDemoProject", json!({}));
             }
             let media: Vec<String> = files.iter().filter(|f| !is_project_file(f)).cloned().collect();
-            if !media.is_empty()
-                && let Err(e) = session.execute("file.import", json!({"paths": media}))
-            {
-                log::warn!("import: {e}");
+            if !media.is_empty() {
+                match session.execute("file.import", json!({"paths": media})) {
+                    // A file that does not import is listed in the result, and the command still succeeds.
+                    Ok(result) => {
+                        let errors: Vec<&str> = result["errors"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+                        for error in &errors {
+                            log::warn!("import: {error}");
+                        }
+                        if let Some(first) = errors.first() {
+                            session.toast(format!("{} of {} launch files did not import: {first}", errors.len(), media.len()));
+                        }
+                    }
+                    Err(e) => log::warn!("import: {e}"),
+                }
             }
             let show_home = home.unwrap_or(session.prefs.startup.show_home_on_launch && files.is_empty() && control_port.is_none());
             // The ScriptUI panels open when the app last quit open again (a failing one is
             // reported in a toast and forgotten).
             let _ = session.execute("window.restoreScriptPanels", json!({}));
-            let plugins = start_plugins(&mut session);
             let mut app = EffectcraftApp::new(session);
             if let Some(host) = plugins {
                 let serving = std::sync::Arc::clone(&host);

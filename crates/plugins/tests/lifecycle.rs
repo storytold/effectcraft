@@ -84,8 +84,12 @@ fn plugins_install_run_unload_and_reload_and_link_back_still_answers() {
     assert_eq!(peer.methods(), ["link.focus", "app.activate"]);
     let _ = std::fs::remove_dir_all(result.parent().unwrap());
 
+    // Whichever way an effect comes or goes, the host reports it, so the frames kept are dropped.
+    assert!(host.effects_changed(), "the install registered an effect");
+
     // Disable unloads: the effect leaves the registry and the command leaves the table.
     host.manager.disable(PIXELS).unwrap();
+    assert!(host.effects_changed(), "the disable unregistered the effect");
     assert!(plugin(&quad_id()).is_none() && !listed(&quad_id()));
     host.manager.disable(EDIT).unwrap();
     assert!(session.execute(&command(), json!({})).is_err());
@@ -103,6 +107,34 @@ fn plugins_install_run_unload_and_reload_and_link_back_still_answers() {
     assert!(plugin(&quad_id()).is_none() && !listed(&quad_id()));
     host.manager.remove(EDIT).unwrap();
     assert!(host.surfaces.is_empty());
+
+    // An effect with the same id may already be installed from the legacy Plug-ins folder. The registry
+    // refuses the package's copy, and removing the package must leave the legacy effect alone.
+    struct Legacy(effectcraft_effects::plugin::PluginManifest);
+    impl effectcraft_effects::plugin::EffectPlugin for Legacy {
+        fn manifest(&self) -> &effectcraft_effects::plugin::PluginManifest {
+            &self.0
+        }
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let manifest = effectcraft_effects::plugin::PluginManifest {
+        api: 1,
+        id: quad_id(),
+        name: "Legacy quad".into(),
+        category: "Test Plug-ins".into(),
+        version: String::new(),
+        author: String::new(),
+        description: String::new(),
+        params: Vec::new(),
+    };
+    effectcraft_effects::plugin::register_plugin(Arc::new(Legacy(manifest))).expect("the id is free after the removal above");
+    install(&host, &pixels_package());
+    assert!(plugin(&quad_id()).is_some_and(|p| p.manifest().name == "Legacy quad"), "the legacy effect keeps the id");
+    host.manager.remove(PIXELS).unwrap();
+    assert!(plugin(&quad_id()).is_some(), "removing the package took the legacy effect out of the registry");
+    assert!(effectcraft_effects::plugin::unregister_plugin(&quad_id()));
 }
 
 #[test]

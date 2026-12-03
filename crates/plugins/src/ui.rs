@@ -61,6 +61,14 @@ pub fn serve(host: &PluginHost, ctx: &egui::Context, session: &mut Session) {
     if host.pump(session) > 0 {
         ctx.request_repaint();
     }
+    if host.effects_changed() {
+        // An effect came or went (install, enable, disable, remove, a reload, or a control command):
+        // frames kept in memory or on disk were rendered without that change.
+        if let Err(e) = session.execute("edit.purge", serde_json::json!({"what": "memoryAndDisk"})) {
+            log::warn!("plug-ins: the frame caches were not purged after an effect change: {e}");
+        }
+        ctx.request_repaint();
+    }
 }
 
 /// Draw the plug-in windows and carry out what the user did in them. Call once per painted frame

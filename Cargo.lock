@@ -3210,6 +3210,7 @@ dependencies = [
  "bytemuck",
  "chrono",
  "craft-behavior",
+ "craft-command",
  "craft-host",
  "craft-ipc",
  "craft-keymap",

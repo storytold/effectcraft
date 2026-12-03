@@ -31,6 +31,7 @@
 //! The WebAssembly ABI is versioned separately ([`WASM_API_VERSION`]): ABI 1 is `ec_render`;
 //! ABI 2 adds `ec_render2`, which receives the layer's previous and next frames.
 
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock, RwLock};
 
 use effectcraft_keyframe::Value;
@@ -475,6 +476,15 @@ pub fn plugin(id: &str) -> Option<Arc<dyn EffectPlugin>> {
     (0..MAX_PLUGINS).find_map(|i| slot_read(i).plugin.clone().filter(|p| p.manifest().id == id))
 }
 
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Changes whenever a plug-in effect is registered or unregistered. A frame rendered before the
+/// change may have used an effect that is gone, or lacked one that is there, so a caller that
+/// keeps frames compares this with the value it saw and drops them when it differs.
+pub fn generation() -> u64 {
+    GENERATION.load(Ordering::Acquire)
+}
+
 /// Unload a registered plug-in effect: it leaves the listings and its instances pass pixels
 /// through. Its slot is reused when a plug-in with the same id registers again. False if no
 /// plug-in has that id.
@@ -484,6 +494,7 @@ pub fn unregister_plugin(id: &str) -> bool {
     if let Ok(mut specs) = plugin_specs().write() {
         specs.retain(|s| s.id != id);
     }
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     true
 }
 
@@ -556,6 +567,7 @@ pub fn register_plugin(plugin: Arc<dyn EffectPlugin>) -> Result<&'static EffectS
     };
     guard.plugin = Some(plugin);
     specs.push(spec);
+    GENERATION.fetch_add(1, Ordering::AcqRel);
     Ok(spec)
 }
 

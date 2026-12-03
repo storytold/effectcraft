@@ -63,6 +63,8 @@ test-support = []
 [dev-dependencies]
 # This crate's own integration tests build it with `test-support` (see `[features]`).
 effectcraft-ui-egui = { workspace = true, features = ["test-support"] }
+# A test registers a plug-in style gate on the session.
+craft-command = { workspace = true }
 # Fonts for kittest: the workspace `egui` features are what test roots resolve, but stating them
 # here documents the requirement (kittest's own dev-dependencies do not propagate to consumers).
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
