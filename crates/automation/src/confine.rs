@@ -9,7 +9,8 @@
 //! Render Queue) are checked against where they would write. Queueing a render without naming
 //! its output needs a saved project, because the default output of an unsaved one is the home
 //! folder. In a headless session the footage and other files a project or an imported file names
-//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). Commands that run
+//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]), and the files the
+//! app writes for itself are written only inside a write root. Commands that run
 //! code or open other applications (scripts, ScriptUI panels and the events that reach them,
 //! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
 //! and network access the user withheld.
@@ -156,6 +157,12 @@ const WRITES: &[(&str, &[&str])] = &[
     ("help.exportRepro", &["path"]),
     // `path` / `output` may also be a file-name template, as for render.preRender.
     ("file.createProxy", &["path", "output"]),
+    // The fill's frames, and the spill beside them, are written to this folder (a relative one
+    // is the process's).
+    ("contentFill.generate", &["outputDir"]),
+    ("layer.newContentAwareFill", &["outputDir"]),
+    // Where a render goes on when its output volume is full: not a path the queue lists.
+    ("renderQueue.setOverflowFolders", &["folders"]),
 ];
 
 /// Commands that write where they are not told: the project's file, the Render Queue's outputs.
@@ -302,7 +309,11 @@ impl Confinement {
         }
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
-                let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
+                // The engine reads the id the same way and refuses a step without one, but a
+                // step this check does not understand is not one it may wave through.
+                let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else {
+                    return Err(Error::BadArgs("a step in a batch needs `command` (a command id) while file access is confined".into()));
+                };
                 let inner_params = step.get("params").cloned().unwrap_or(Value::Null);
                 // A whole `params` given as a `$N` reference becomes an earlier step's result
                 // only as the batch runs, so none of its file paths would have been checked
@@ -341,13 +352,14 @@ impl Confinement {
                 v => vec![v],
             };
             for p in paths {
-                // A Render Queue output may name a template instead of a file.
+                // A Render Queue output may name a template instead of a file, but not one that
+                // is a drive, home or `file:` form: the render would resolve it elsewhere.
                 match p.as_str() {
-                    Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
+                    Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) && !looks_absolute(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
-                        if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
+                        if QUEUES_AN_OUTPUT.contains(&id) || (id.starts_with("renderQueue.") && id != "renderQueue.setOverflowFolders") {
                             self.check_render_folder(s)?;
                         }
                     }
@@ -586,7 +598,9 @@ impl FootageSource for ConfinedFootage {
 
 /// The session's file reads, only inside the read roots: what a project or an imported file
 /// pulls in by itself (an SVG's or Lottie's images, a timeline's media) is checked like a path
-/// the agent gives. Writes are left to the command checks.
+/// the agent gives. So are the files the app writes for itself (the images of an imported vector
+/// or Lottie file and a template's media go beside the file they came from): only inside a write
+/// root.
 pub struct ConfinedServices {
     inner: Arc<dyn Services>,
     confinement: Confinement,
@@ -600,6 +614,11 @@ impl ConfinedServices {
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
+
+    /// `path` may be written: it is inside a write root.
+    fn may_write(&self, path: &str) -> std::io::Result<()> {
+        self.confinement.check(path, Access::Write).map(drop).map_err(|e| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string()))
+    }
 }
 
 impl Services for ConfinedServices {
@@ -612,6 +631,7 @@ impl Services for ConfinedServices {
         self.inner.file_fingerprint(path)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.may_write(path)?;
         self.inner.write_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
@@ -621,6 +641,8 @@ impl Services for ConfinedServices {
         if self.inside(path) { self.inner.stamp(path) } else { None }
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        // Before the inner one creates the file's folder.
+        self.may_write(path)?;
         self.inner.store_file(path, data)
     }
     fn list_dir(&self, dir: &str) -> Vec<String> {
@@ -636,9 +658,10 @@ impl Services for ConfinedServices {
 
 /// Whether a `prefs.set` key reaches the Scripting page. `Prefs::set` turns the key into a JSON
 /// pointer (`key.replace('.', "/")`), so `scripting/allowScriptsWriteFiles` resolves as well as
-/// the dotted spelling, and the page on its own replaces every setting on it.
+/// the dotted spelling, and the page on its own replaces every setting on it. Any segment counts,
+/// not only the first: a leading separator or space must not hide the page.
 fn is_scripting_pref(key: &str) -> bool {
-    key.split(['.', '/']).next().is_some_and(|page| page.eq_ignore_ascii_case("scripting"))
+    key.split(['.', '/']).any(|segment| segment.trim().eq_ignore_ascii_case("scripting"))
 }
 
 /// The settings `prefs.set` is given: `key`, and the keys of `values`.
@@ -667,6 +690,13 @@ fn looks_like_path(s: &str) -> bool {
     s.contains(['/', '\\']) || Path::new(s).extension().is_some()
 }
 
+/// Whether `s` is written as an absolute place: a root, `~`, a drive or a `file:` URL.
+fn looks_absolute(s: &str) -> bool {
+    let t = s.trim();
+    let drive = t.len() > 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') || drive || t.to_ascii_lowercase().starts_with("file:")
+}
+
 /// Strings in `v` (recursively, except under the top-level `skip` keys) that are absolute paths,
 /// `~` paths or `file:` URLs.
 fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
@@ -675,13 +705,7 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
             return;
         }
         match v {
-            Value::String(s) => {
-                let t = s.trim();
-                let drive = t.len() > 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-                if t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') || drive || t.to_ascii_lowercase().starts_with("file:") {
-                    out.push(t.to_string());
-                }
-            }
+            Value::String(s) if looks_absolute(s) => out.push(s.trim().to_string()),
             Value::Array(a) => a.iter().for_each(|x| walk(x, out, depth + 1)),
             Value::Object(o) => o.values().for_each(|x| walk(x, out, depth + 1)),
             _ => {}
@@ -753,8 +777,10 @@ mod tests {
     /// (checked when the queue renders), or is listed in `NOT_FILES`.
     #[test]
     fn every_command_with_file_parameters_is_classified() {
-        const FILE_KEYS: &[&str] =
-            &["path", "paths", "folder", "file", "files", "dir", "directory", "output", "outputs", "source", "target", "projectPath", "footageDir"];
+        const FILE_KEYS: &[&str] = &[
+            "path", "paths", "folder", "folders", "file", "files", "dir", "directory", "output", "outputs", "outputDir", "source", "target", "projectPath",
+            "footageDir",
+        ];
         let mut missing = vec![];
         for spec in effectcraft_engine::command_specs() {
             let Some(params) = effectcraft_engine::commands::accepted_params(spec.params) else { continue };
@@ -1006,5 +1032,85 @@ mod tests {
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Gaps in the file checks of a confined session (#4363), one case table each: the files the
+    /// app writes for itself (`write_file`, `store_file`), a folder parameter no table listed, a
+    /// Render Queue output that is a drive, home or `file:` form without a separator or extension,
+    /// a batch step without a command, and a `prefs.set` key that does not start with the page.
+    #[test]
+    fn file_checks_a_confined_session_was_missing_are_made() {
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        /// Notes the writes it is let through, touching no disk.
+        #[derive(Default)]
+        struct Noting(Mutex<Vec<String>>);
+        impl Services for Noting {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn write_file(&self, path: &str, _: &[u8]) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(path.to_string());
+                Ok(())
+            }
+            fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+                self.write_file(path, data)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write, outside) = (tmp.path().join("in"), tmp.path().join("out"), tmp.path().join("elsewhere"));
+        for d in [&read, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+
+        // 2: what an import writes beside its source goes only into a write root.
+        let noting = Arc::new(Noting::default());
+        let services = ConfinedServices::new(noting.clone(), c.clone());
+        let allowed = p(&write, "a.png");
+        for bad in ["a.png".to_string(), p(&read, "a.png"), p(&outside, "a.png")] {
+            assert!(services.write_file(&bad, b"x").is_err(), "write_file {bad}");
+            assert!(services.store_file(&bad, b"x").is_err(), "store_file {bad}");
+        }
+        services.write_file(&allowed, b"x").unwrap();
+        services.store_file(&allowed, b"x").unwrap();
+        assert_eq!(*noting.0.lock().unwrap(), [allowed.clone(), allowed], "only the write root's file reached the host");
+
+        // 3: folders the tables did not list, relative or outside a write root.
+        for id in ["contentFill.generate", "layer.newContentAwareFill"] {
+            for bad in ["fill".to_string(), p(&read, "fill"), p(&outside, "fill")] {
+                assert!(c.check_command(id, &json!({"outputDir": bad})).is_err(), "{id} outputDir={bad}");
+            }
+            assert!(c.check_command(id, &json!({"outputDir": p(&write, "fill")})).is_ok(), "{id} in a write root");
+        }
+        let overflow = |folders: Vec<String>| c.check_command("renderQueue.setOverflowFolders", &json!({"folders": folders}));
+        for bad in [vec!["spill".to_string()], vec![p(&outside, "spill")], vec![p(&write, "spill"), p(&read, "spill")]] {
+            assert!(overflow(bad.clone()).is_err(), "overflow folders {bad:?}");
+        }
+        assert!(overflow(vec![p(&write, "spill")]).is_ok());
+
+        // 4: a template name is let through, a drive, home or `file:` form is checked as a path.
+        for id in ["render.preRender", "file.createProxy"] {
+            for bad in ["C:evil", "~evil", "file:evil"] {
+                assert!(c.check_command(id, &json!({"output": bad})).is_err(), "{id} output={bad}");
+            }
+            assert!(c.check_command(id, &json!({"output": "[compName]_out"})).is_ok(), "{id} template name");
+        }
+
+        // 5: a batch step the check cannot read an id from.
+        for step in [json!({"params": {"path": p(&write, "x.ecproj")}}), json!("file.save"), json!({"command": 7})] {
+            assert!(c.check_command("engine.batch", &json!({"steps": [step.clone()]})).is_err(), "step {step}");
+        }
+
+        // 6: the Scripting page behind a leading separator or space.
+        for key in [".scripting.allowScriptsWriteFiles", "/scripting/allowScriptsWriteFiles", " scripting"] {
+            for params in [json!({"key": key, "value": true}), json!({"values": {key: true}})] {
+                assert!(c.check_command("prefs.set", &params).is_err(), "{params}");
+            }
+        }
+        assert!(c.check_command("prefs.set", &json!({"key": "general.showToolTips", "value": false})).is_ok());
     }
 }
