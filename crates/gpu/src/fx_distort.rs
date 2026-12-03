@@ -90,6 +90,10 @@ fn twirl(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn bulge(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Antialiasing (Best Quality) = High supersamples on the CPU.
+    if ctx.params.e("antialiasing") == 1 {
+        return None;
+    }
     let rx = (ctx.params.f("hradius") * b.scale).max(1.0);
     let ry = (ctx.params.f("vradius") * b.scale).max(1.0);
     let c = b.to_px(ctx.params.v2("center"));
@@ -106,6 +110,10 @@ fn bulge(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Antialiasing (Best Quality) = High supersamples on the CPU.
+    if ctx.params.e("antialiasing") == 1 {
+        return None;
+    }
     let h = ctx.params.f("height") * b.scale;
     let w = (ctx.params.f("width") * b.scale).max(1.0);
     let dir = ctx.params.f("direction").to_radians();
@@ -172,6 +180,10 @@ fn cc_lens(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn turbulent(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Antialiasing (Best Quality) = High supersamples on the CPU.
+    if ctx.params.e("antialiasing") == 1 {
+        return None;
+    }
     let Some(amount) = effectcraft_effects::turbulent_amount_px(ctx, b.scale) else {
         return Some(b);
     };

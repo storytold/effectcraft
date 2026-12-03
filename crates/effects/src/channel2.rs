@@ -193,7 +193,9 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
         15 => BlendMode::StencilAlpha,
         _ => BlendMode::Normal,
     };
-    let original = ctx.env.host.and_then(|h| h.original()).map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale));
+    // Top Layer: a chosen layer takes the place of the original as what is composited.
+    let top = ctx.layer_param("topLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
+    let original = top.or_else(|| ctx.env.host.and_then(|h| h.original()).map(|o| crate::util::fit_buffer(o, b.img.width, b.img.height, b.offset, b.scale)));
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let result = *px;
         let orig = original.as_ref().and_then(|o| o.data.get(i)).copied().unwrap_or(result).map(|v| v * op);
@@ -323,6 +325,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.channel.cccomposite",
             "Source Composite",
             vec![
+                layer_param("topLayer", "Top Layer"),
                 p("opacity", "Opacity", num(100.0), pct()),
                 p("compositeOriginal", "Composite Original", Value::Enum(0), popup(&CC_COMPOSITE_MODES)),
                 p("rgbOnly", "RGB Only", Value::Bool(false), ParamUi::Checkbox),

@@ -74,6 +74,29 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
     (frames, source, base, opts, disk, content)
 }
 
+#[test]
+fn export_suspension_drops_prefetch_and_resumes_without_losing_cached_frames() {
+    let (frames, src, base, opts, _, _) = disk_fixture(&[]);
+    let cid = ItemId(base.comp);
+    let idle = FrameKey { frame: 1, ..base };
+    let prefetch = FrameKey { frame: 2, ..base };
+    frames.cache.lock().unwrap().insert(base, img());
+    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 2);
+    frames.suspend_background(true);
+    assert_eq!(frames.inflight(), 0, "queued automatic frames must release their admission keys");
+    assert!(frames.is_cached(&base), "an export must not purge the preview");
+    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 0, "new automatic work waits for the export");
+    frames.request_urgent(&src, idle, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 1, "explicit viewer requests still work");
+    frames.suspend_background(false);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 2, "prefetch resumes after the export");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
@@ -688,8 +711,8 @@ fn prefetch_renders_the_frames_the_playhead_reaches_first() {
     assert_eq!(f.inflight(), 6, "frame 5, behind the playhead, is no longer in flight");
 }
 
-/// #4185: switching composition tabs drops the inactive comp's queued background frames and
-/// calls off the one rendering, while the frames it already cached stay.
+/// #4185: switching composition tabs drops the inactive comp's queued frames and calls off its
+/// running non-urgent local frames (background and prefetch), while the frames it already cached stay.
 #[test]
 fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
     let mut f = Frames::default();
@@ -701,29 +724,75 @@ fn switching_comps_drops_and_calls_off_the_inactive_comps_frames() {
         f.request_background(&src, FrameKey { comp: 1, ..key(1, frame, 0) }, a, Tick::ZERO, RenderOpts::default());
     }
     f.request(&src, FrameKey { comp: 1, ..key(1, 4, 0) }, a, Tick::ZERO, RenderOpts::default());
-    // One of them is already rendering.
-    let cancel = Arc::new(AtomicBool::new(false));
-    let running = FrameKey { comp: 1, ..key(1, 5, 0) };
-    f.queue.lock().unwrap().running_cancels.push(RunningCancel { key: running, cancel: cancel.clone(), urgent: false, background: true, remote: false });
+    // Running background caching and look-ahead prefetch are called off; urgent and remote jobs
+    // stay untouched.
+    let cancel_bg = Arc::new(AtomicBool::new(false));
+    let cancel_prefetch = Arc::new(AtomicBool::new(false));
+    let cancel_urgent = Arc::new(AtomicBool::new(false));
+    let cancel_remote = Arc::new(AtomicBool::new(false));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 5, 0) },
+            cancel: cancel_bg.clone(),
+            urgent: false,
+            background: true,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 6, 0) },
+            cancel: cancel_prefetch.clone(),
+            urgent: false,
+            background: false,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 7, 0) },
+            cancel: cancel_urgent.clone(),
+            urgent: true,
+            background: false,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 8, 0) },
+            cancel: cancel_remote.clone(),
+            urgent: false,
+            background: false,
+            remote: true,
+        });
+    }
     f.focus_comp(Some(b));
     assert!(f.queue.lock().unwrap().jobs.is_empty(), "the inactive comp's queued frames are dropped");
     assert_eq!(f.inflight(), 0, "and forgotten in flight");
-    assert!(cancel.load(Ordering::Relaxed), "the inactive comp's running background frame is called off");
+    assert!(cancel_bg.load(Ordering::Relaxed), "the inactive comp's running background frame is called off");
+    assert!(cancel_prefetch.load(Ordering::Relaxed), "the inactive comp's running prefetch is called off");
+    assert!(!cancel_urgent.load(Ordering::Relaxed), "a viewer-requested frame is not called off");
+    assert!(!cancel_remote.load(Ordering::Relaxed), "a remote render is not called off");
     // The frames it had cached stay.
     insert(&f, key(1, 7, 0));
     f.focus_comp(Some(a));
     f.focus_comp(Some(b));
     assert!(f.is_cached(&key(1, 7, 0)), "switching tabs keeps the cache of the tab left behind");
-    // Off, the queued frames of the other comps are kept.
+    // Off, the queued and running frames of the other comps are kept.
     f.set_only_cache_active_comp(false);
     f.focus_comp(Some(a));
     f.request_background(&src, FrameKey { comp: 1, ..key(1, 9, 0) }, a, Tick::ZERO, RenderOpts::default());
+    let toggle_prefetch_cancel = Arc::new(AtomicBool::new(false));
+    f.queue.lock().unwrap().running_cancels.push(RunningCancel {
+        key: FrameKey { comp: 1, ..key(1, 10, 0) },
+        cancel: toggle_prefetch_cancel.clone(),
+        urgent: false,
+        background: false,
+        remote: false,
+    });
     f.focus_comp(Some(b));
     assert_eq!(f.inflight(), 1);
-    // Turning the setting on drops them now.
+    assert!(!toggle_prefetch_cancel.load(Ordering::Relaxed));
+    // Turning the setting on drops and calls them off now.
     f.set_only_cache_active_comp(true);
     assert!(f.queue.lock().unwrap().jobs.is_empty());
     assert_eq!(f.inflight(), 0);
+    assert!(toggle_prefetch_cancel.load(Ordering::Relaxed), "turning the setting on calls off running prefetch");
 }
 
 /// #4185: the active comp's frames render before an inactive tab's, even a background frame
@@ -1028,6 +1097,60 @@ fn a_playing_preview_drops_the_other_comps_frames() {
     assert_eq!(queued, [(1, 1, false)]);
     drop(q);
     assert_eq!((f.inflight_for(ItemId(1)), f.inflight_for(ItemId(2))), (1, 0));
+}
+
+/// #4185 + #4248: suspending automatic preview caching during an export drops demoted
+/// replacements while keeping still-running renders in flight until they release, and drops
+/// another comp's replacement that loses urgency on a new viewer request while suspended.
+#[test]
+fn export_suspension_drops_non_urgent_replacements_and_keeps_urgent_ones() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_only_cache_active_comp(false);
+    let src = idle_source();
+    let (a, b) = (ItemId(1), ItemId(2));
+    let ka = FrameKey { comp: a.0, ..key(1, 5, 0) };
+    let kb = FrameKey { comp: b.0, ..key(1, 6, 0) };
+    let cancel_a = Arc::new(AtomicBool::new(true));
+    let cancel_b = Arc::new(AtomicBool::new(true));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(ka);
+        q.running_cancels.push(RunningCancel { key: ka, cancel: cancel_a, urgent: false, background: false, remote: false });
+        q.running.insert(kb);
+        q.running_cancels.push(RunningCancel { key: kb, cancel: cancel_b, urgent: false, background: false, remote: false });
+    }
+    f.inflight.lock().unwrap().extend([ka, kb]);
+
+    // Viewer asks for ka, then a prefetch for ka arrives while ka's called-off render still runs:
+    // the replacement stays urgent.
+    f.request_urgent(&src, ka, a, Tick::ZERO, RenderOpts::default());
+    f.request(&src, ka, a, Tick::ZERO, RenderOpts::default());
+    assert!(f.queue.lock().unwrap().requeue.get(&ka).expect("urgent replacement").urgent);
+
+    // An urgent request for kb demotes ka's replacement.
+    f.request_urgent(&src, kb, b, Tick::ZERO, RenderOpts::default());
+    assert!(!f.queue.lock().unwrap().requeue.get(&ka).expect("demoted").urgent);
+
+    // Suspending automatic work drops the demoted replacement ka, keeping ka in flight only until
+    // its cancelled render finishes, while urgent replacement kb stays.
+    f.suspend_background(true);
+    {
+        let q = f.queue.lock().unwrap();
+        assert!(!q.requeue.contains_key(&ka), "demoted replacement is dropped during export");
+        assert!(q.requeue.contains_key(&kb), "explicit viewer replacement survives");
+    }
+    assert!(f.inflight.lock().unwrap().contains(&ka), "running render still owns inflight key");
+    f.worker().release(ka, false, false);
+    assert!(!f.inflight.lock().unwrap().contains(&ka), "release clears dropped replacement's key");
+
+    // A new urgent request on comp A while suspended drops kb's replacement (which loses urgency).
+    let ka2 = FrameKey { comp: a.0, ..key(1, 8, 0) };
+    f.request_urgent(&src, ka2, a, Tick::ZERO, RenderOpts::default());
+    assert!(!f.queue.lock().unwrap().requeue.contains_key(&kb), "demoted replacement is dropped while suspended");
+    assert!(f.inflight.lock().unwrap().contains(&kb), "running render still owns kb until release");
+    f.worker().release(kb, false, false);
+    assert!(!f.inflight.lock().unwrap().contains(&kb));
 }
 
 /// A decoder that works in parallel, as the renderer does, in a comp that shows it.

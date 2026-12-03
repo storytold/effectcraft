@@ -1583,16 +1583,13 @@ impl Frames {
 
     /// The active composition changed: its frames come first (see [`Queue::best_of`]). With
     /// Settings ▸ Previews ▸ Only Cache Active Composition on, the other comps' queued frames
-    /// are dropped and their running background frames called off; frames already cached stay.
+    /// are dropped and their running non-urgent local frames (background and prefetch) called
+    /// off; frames already cached stay.
     pub fn focus_comp(&self, comp: Option<ItemId>) {
         let (Ok(mut q), Ok(mut inf)) = (self.queue.lock(), self.inflight.lock()) else { return };
         q.active_comp = comp.map(|c| c.0);
         if q.only_cache_active_comp {
-            let active = q.active_comp;
-            drop_jobs(&mut q, &mut inf, |j| !j.urgent && Some(j.key.comp) != active, |r| r.background && Some(r.key.comp) != active);
-            // A replacement only starts on a request for its comp, and an inactive comp gets
-            // none: it would wait (and hold its key in flight) until the viewer comes back.
-            drop_requeues(&mut q, &mut inf, active);
+            drop_inactive_comp_jobs(&mut q, &mut inf);
         }
     }
 
@@ -1602,9 +1599,7 @@ impl Frames {
         let (Ok(mut q), Ok(mut inf)) = (self.queue.lock(), self.inflight.lock()) else { return };
         q.only_cache_active_comp = enabled;
         if enabled {
-            let active = q.active_comp;
-            drop_jobs(&mut q, &mut inf, |j| !j.urgent && Some(j.key.comp) != active, |r| r.background && Some(r.key.comp) != active);
-            drop_requeues(&mut q, &mut inf, active);
+            drop_inactive_comp_jobs(&mut q, &mut inf);
         }
     }
 
@@ -1672,6 +1667,16 @@ impl Frames {
             .unwrap_or(false)
     }
 
+    /// Give exports the workers used by automatic preview caching. Already running frames
+    /// finish normally; cached frames and explicit viewer requests remain available.
+    pub fn suspend_background(&self, suspended: bool) {
+        let Ok(mut q) = self.queue.lock() else { return };
+        q.background_suspended = suspended;
+        if suspended && let Ok(mut inf) = self.inflight.lock() {
+            drop_jobs(&mut q, &mut inf, |j| !j.urgent, |_| false);
+        }
+    }
+
     fn request_with(&self, src: &RenderSource, key: FrameKey, comp: ItemId, t: Tick, opts: RenderOpts, want: Want) {
         let urgent = want == Want::Viewer;
         // The frame on screen sets the scale evictions keep: a prefetch or a passive viewer at
@@ -1690,6 +1695,9 @@ impl Frames {
             return;
         }
         let Ok(mut q) = self.queue.lock() else { return };
+        if q.background_suspended && !urgent {
+            return;
+        }
         let Ok(mut inf) = self.inflight.lock() else { return };
         // Jobs for an older project revision can never be shown: drop them.
         let before = q.jobs.len() + q.requeue.len();
@@ -1705,8 +1713,9 @@ impl Frames {
             // into the cache. During edits the viewer advances through compatible completed
             // revisions; scrubbing holds its last frame until the requested time is in (#284).
             // Other comps' viewer frames become prefetch.
+            let suspended = q.background_suspended;
             q.jobs.retain(|j| {
-                let superseded = j.urgent && j.key != key && j.key.comp == key.comp;
+                let superseded = j.key != key && ((j.urgent && j.key.comp == key.comp) || suspended);
                 if superseded {
                     inf.remove(&j.key);
                 }
@@ -1738,7 +1747,7 @@ impl Frames {
                 }
             }
             // Pending replacements follow the same rule: only the newest viewer frame is urgent.
-            drop_superseded_requeues(&mut q, &mut inf, key);
+            drop_superseded_requeues(&mut q, &mut inf, key, suspended);
             for (k, j) in &mut q.requeue {
                 j.urgent = *k == key;
                 if *k == key {
@@ -1750,10 +1759,12 @@ impl Frames {
             // A running render called off because its comp was inactive can't be reused: it may
             // have read only part of its footage. Queue a replacement for when it finishes.
             if q.running_cancels.iter().any(|r| r.key == key && !r.remote && r.cancel.load(Ordering::Relaxed)) {
-                q.seq += 1;
-                let seq = q.seq;
-                let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, seq, cancel: Arc::default() };
-                q.requeue.insert(key, job);
+                if q.requeue.get(&key).is_none_or(|j| urgent || (j.background && want == Want::Prefetch)) {
+                    q.seq += 1;
+                    let seq = q.seq;
+                    let job = Job { key, src: src.clone(), comp, t, opts, urgent, background: want == Want::Background, seq, cancel: Arc::default() };
+                    q.requeue.insert(key, job);
+                }
                 drop(inf);
                 drop(q);
                 return;
@@ -2427,6 +2438,7 @@ struct Queue {
     /// Frames whose running render was called off, to render again once it finishes (see
     /// [`Frames::request_urgent`]): a called-off render may have read only part of its footage.
     requeue: HashMap<FrameKey, Job>,
+    background_suspended: bool,
     running: HashSet<FrameKey>,
     urgent_running: usize,
     /// The running jobs and how to call them off.
@@ -2435,7 +2447,7 @@ struct Queue {
     /// The composition whose frames render first (see [`Frames::focus_comp`]).
     active_comp: Option<u64>,
     /// Settings ▸ Previews ▸ Only Cache Active Composition: the other comps' queued frames are
-    /// dropped and their running background frames called off.
+    /// dropped and their running non-urgent local frames called off.
     only_cache_active_comp: bool,
     /// The playing preview, if any: its prefetch renders nearest first.
     playhead: Option<Playhead>,
@@ -2475,6 +2487,7 @@ impl Default for Queue {
         Queue {
             jobs: Vec::new(),
             requeue: HashMap::new(),
+            background_suspended: false,
             running: HashSet::new(),
             urgent_running: 0,
             running_cancels: Vec::new(),
@@ -2495,19 +2508,30 @@ impl Default for Queue {
     }
 }
 
-/// Drop the replacements of `key`'s comp that are for other frames: the viewer now shows this
-/// time. A demoted replacement (another comp's frame became urgent) would otherwise wait, and
-/// hold its key, until that frame is asked for again. A dropped key leaves `inflight` unless its
-/// render still runs (`release` then removes it).
-fn drop_superseded_requeues(q: &mut Queue, inflight: &mut HashSet<FrameKey>, key: FrameKey) {
+/// Drop the replacements of `key`'s comp that are for other frames (the viewer now shows
+/// this time) and, when automatic caching is `suspended`, any other comp's replacement that
+/// loses urgency. A demoted replacement (another comp's frame became urgent) would otherwise
+/// wait, and hold its key, until that frame is asked for again. A dropped key leaves `inflight`
+/// unless its render still runs (`release` then removes it).
+fn drop_superseded_requeues(q: &mut Queue, inflight: &mut HashSet<FrameKey>, key: FrameKey, suspended: bool) {
     let running = &q.running;
     q.requeue.retain(|k, _| {
-        let drop = *k != key && k.comp == key.comp;
+        let drop = *k != key && (k.comp == key.comp || suspended);
         if drop && !running.contains(k) {
             inflight.remove(k);
         }
         !drop
     });
+}
+
+/// Drop the inactive comps' queued non-urgent jobs, call off their running non-urgent local jobs
+/// (both background caching and look-ahead prefetch), and drop their pending replacements.
+fn drop_inactive_comp_jobs(q: &mut Queue, inflight: &mut HashSet<FrameKey>) {
+    let active = q.active_comp;
+    drop_jobs(q, inflight, |j| !j.urgent && Some(j.key.comp) != active, |r| !r.urgent && !r.remote && Some(r.key.comp) != active);
+    // A replacement only starts on a request for its comp, and an inactive comp gets none: it
+    // would wait (and hold its key in flight) until the viewer comes back.
+    drop_requeues(q, inflight, active);
 }
 
 /// Drop the pending replacements (see [`Queue::requeue`]) of the comps other than `active`.

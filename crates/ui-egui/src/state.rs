@@ -515,6 +515,20 @@ pub struct TimelineState {
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
+    /// What a box being dragged in the Timeline would select (#2858). The rows show it as
+    /// selected while the box moves; the release commits it through the selection commands and
+    /// Escape drops it, so the engine's selection changes only through commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marquee_preview: Option<SelectionPreview>,
+}
+
+/// A selection shown in the Timeline but not yet made: layers, properties and keys, as the
+/// selection commands would leave them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionPreview {
+    pub layers: Vec<effectcraft_engine::project::LayerId>,
+    pub props: Vec<(effectcraft_engine::project::LayerId, u64)>,
+    pub keys: Vec<effectcraft_engine::KeyRef>,
 }
 
 pub fn default_tl_columns() -> BTreeSet<String> {
@@ -561,6 +575,7 @@ impl Default for TimelineState {
             columns: default_tl_columns(),
             source_name: false,
             scroll_to: None,
+            marquee_preview: None,
         }
     }
 }
@@ -591,6 +606,10 @@ pub struct TextColorPick {
     pub field: String,
     /// Preserve the edited character range when focus moves from the panel to the viewer.
     pub range: Option<[usize; 2]>,
+    /// Without a range, the selected text layers when the pick was armed: the sample goes to
+    /// them even if the selection changes before the click (#2862). Empty: `layer` alone.
+    #[serde(default)]
+    pub layers: Vec<u64>,
 }
 
 /// Effects & Presets contents-menu options.

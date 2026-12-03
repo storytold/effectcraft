@@ -128,11 +128,14 @@ impl ShapePath {
         if self.len() != o.len() {
             return if t < 1.0 { self.clone() } else { o.clone() };
         }
-        let l = |a: &[[f64; 2]], b: &[[f64; 2]]| a.iter().zip(b).map(|(p, q)| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t]).collect();
+        let interpolate = |p: [f64; 2], q: [f64; 2]| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+        let handles = |a: &[[f64; 2]], b: &[[f64; 2]]| {
+            (0..self.len()).map(|i| interpolate(a.get(i).copied().unwrap_or_default(), b.get(i).copied().unwrap_or_default())).collect()
+        };
         ShapePath {
-            vertices: l(&self.vertices, &o.vertices),
-            in_tangents: l(&self.in_tangents, &o.in_tangents),
-            out_tangents: l(&self.out_tangents, &o.out_tangents),
+            vertices: self.vertices.iter().zip(&o.vertices).map(|(&p, &q)| interpolate(p, q)).collect(),
+            in_tangents: handles(&self.in_tangents, &o.in_tangents),
+            out_tangents: handles(&self.out_tangents, &o.out_tangents),
             closed: self.closed,
             // Feather points interpolate when both keys have the same points.
             feather: if self.feather.len() == o.feather.len() {
@@ -230,6 +233,12 @@ fn sample_stops<T: Copy>(stops: &[(f64, T)], t: f64, lerp: impl Fn(T, T, f64) ->
     stops.last().map(|s| s.1)
 }
 
+/// Orders two gradient stop positions for a stable sort. `-0.0` and `0.0` are the same position
+/// (`total_cmp` would put `-0.0` first and so reorder stops given at one position).
+fn cmp_position(a: f64, b: f64) -> std::cmp::Ordering {
+    if a == b { std::cmp::Ordering::Equal } else { a.total_cmp(&b) }
+}
+
 /// A gradient written the way people (and agents) write it: `{colors: [[pos, color]…],
 /// opacities?: [[pos, alpha]…]}`, `[[pos, color]…]` or `[color, color…]` (evenly spaced), where a
 /// colour is `"#rrggbb"` or `[r, g, b, a?]` (0–1). Opacity stops default to the colours' alpha.
@@ -281,8 +290,10 @@ fn gradient_json(j: &serde_json::Value) -> Option<Gradient> {
         _ => return None,
     };
     let mut colors = colors;
-    colors.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    colors.sort_by(|a, b| cmp_position(a.0, b.0));
+    let mut opacities = opacities.unwrap_or_else(|| colors.iter().map(|(p, c)| (*p, c[3])).collect());
+    // The sampler reads stops in ascending position. The sort is stable: stops at one position keep their order.
+    opacities.sort_by(|a, b| cmp_position(a.0, b.0));
     Some(Gradient { colors: colors.into_iter().map(|(p, c)| (p, [c[0], c[1], c[2], 1.0])).collect(), opacities })
 }
 
@@ -479,6 +490,15 @@ impl Value {
             Value::Gradient(_) => serde_json::from_value::<Value>(j.clone())
                 .ok()
                 .filter(|v| matches!(v, Value::Gradient(g) if g.colors.len() <= MAX_GRADIENT_STOPS && g.opacities.len() <= MAX_GRADIENT_STOPS))
+                .map(|v| match v {
+                    // Stops given out of order sample as if in order, as the plain form's do.
+                    Value::Gradient(mut g) => {
+                        g.colors.sort_by(|a, b| cmp_position(a.0, b.0));
+                        g.opacities.sort_by(|a, b| cmp_position(a.0, b.0));
+                        Value::Gradient(g)
+                    }
+                    v => v,
+                })
                 .or_else(|| gradient_json(j).map(Value::Gradient)),
         }
     }
@@ -496,6 +516,29 @@ impl Value {
             Value::Layer(l) => json!(l),
             Value::Text(t) => json!(t.text),
             v => serde_json::to_value(v).unwrap_or_default(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{Keyframe, ShapePath, Value, evaluate};
+    use effectcraft_time::Tick;
+
+    #[test]
+    fn animated_paths_treat_missing_handles_as_corners() {
+        let mut corner = ShapePath::polygon(&[[0.0, 0.0], [80.0, 0.0]], false);
+        corner.in_tangents.truncate(1);
+        corner.out_tangents.clear();
+        let mut curve = corner.clone();
+        curve.in_tangents = vec![[0.0; 2], [-16.0, 8.0]];
+        curve.out_tangents = vec![[0.0, 40.0], [0.0; 2]];
+
+        for (first, last) in [(&corner, &curve), (&curve, &corner)] {
+            let keys = [Keyframe::new(Tick(0), Value::Path(first.clone())), Keyframe::new(Tick(100), Value::Path(last.clone()))];
+            let Some(Value::Path(mid)) = evaluate(&keys, Tick(50), false) else { panic!("expected a sampled path") };
+            assert_eq!(mid.in_tangents, [[0.0; 2], [-8.0, 4.0]]);
+            assert_eq!(mid.out_tangents, [[0.0, 20.0], [0.0; 2]]);
         }
     }
 }

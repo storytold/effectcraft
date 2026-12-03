@@ -27,6 +27,11 @@ pub struct KeyClip {
     pub path: String,
     /// Keys with times relative to the earliest copied key (layer time).
     pub keys: Vec<effectcraft_keyframe::Keyframe>,
+    /// Set by Paste Reversed Keyframes on the mirrored copy it pastes: the keys' sides are already
+    /// swapped, and `keys.paste` still has to flip the signs of the ease speeds for the property
+    /// each key lands in, which may be of another kind than the source.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mirrored: bool,
 }
 
 /// A selected mask vertex: layer, mask group uid, vertex index.
