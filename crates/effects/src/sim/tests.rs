@@ -954,9 +954,9 @@ fn current_producer_positions_do_not_change_stepped_simulation_keys() {
             "ec.sim.ccparticleworld",
             &PW,
             &[
-                ("producer/producerX", "#2/producerX", num(80.0)),
-                ("producer/producerY", "#2/producerY", num(50.0)),
-                ("producer/producerZ", "#2/producerZ", num(0.0)),
+                ("producer/producerX", "#1/producerX", num(80.0)),
+                ("producer/producerY", "#1/producerY", num(50.0)),
+                ("producer/producerZ", "#1/producerZ", num(0.0)),
             ],
             ("longevity", num(2.0)),
         ),

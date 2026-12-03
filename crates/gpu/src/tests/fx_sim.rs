@@ -88,6 +88,24 @@ fn weather_and_star_burst() {
     case("ec.sim.ccstarburst", &[("gridSpacing", n(4.0)), ("blendWithOriginal", n(40.0)), ("size", n(160.0))], 0.9, 0.0);
 }
 
+/// #4368: Ground Level % and Embed Depth % with Background Influence left at its default stay on
+/// the GPU (`catalog::gpu_supported`) and match the CPU: the clipped streaks and fading flakes
+/// are in the shared sprite plan.
+#[test]
+fn weather_ground_on_the_gpu() {
+    for (id, amount) in [("ec.sim.ccrainfall", ("drops", n(800.0))), ("ec.sim.ccsnowfall", ("flakes", n(800.0)))] {
+        case(id, &[amount.clone(), ("size", n(4.0)), ("extras/groundLevel", n(55.0))], 0.6, 0.0);
+        case(id, &[amount.clone(), ("size", n(4.0)), ("extras/groundLevel", n(40.0)), ("extras/embedDepth", n(80.0))], 1.1, 0.0);
+    }
+    // Snowfall's tumbling flat flakes and stochastic sway, over a ground.
+    case(
+        "ec.sim.ccsnowfall",
+        &[("flakes", n(500.0)), ("size", n(6.0)), ("wiggle/flakeFlatness", n(80.0)), ("wiggle/stochasticWiggle", on()), ("extras/groundLevel", n(60.0))],
+        0.9,
+        0.0,
+    );
+}
+
 #[test]
 fn bubbles_drizzle_mercury() {
     case("ec.sim.ccbubbles", &[("bubbleAmount", n(60.0)), ("bubbleSize", n(3.0))], 0.5, 0.0);

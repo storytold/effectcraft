@@ -470,7 +470,7 @@ pub(super) fn hold_release(rates: &mut [f64], producers: &[[f32; 3]]) {
 pub(super) const PW: Stepped = Stepped {
     cache: &PW_CACHE,
     salt: 1,
-    skip: &[PW_EFFECT_CAMERA, PW_GUIDES, PW_LOOK, "extras/depthCue/", "extras/lightDirection/", "extras/compositeWithOriginal"],
+    skip: &[PW_EFFECT_CAMERA, PW_LOOK, "extras/depthCue/", "extras/lightDirection/", "extras/compositeWithOriginal"],
     producer: ProducerPath::Components { x: "producer/producerX", y: "producer/producerY", z: "producer/producerZ" },
     k: PW_RATE,
     gpu: true,
@@ -578,7 +578,5 @@ pub(super) fn type_sprite(kind: u32, x: f32, y: f32, r: f32, c: [f32; 4], veloci
 
 /// CC Particle World's Extras ▸ Effect Camera parameters (id prefix).
 pub(super) const PW_EFFECT_CAMERA: &str = "extras/effectCamera/";
-/// Particle Emitter 3D's Grid & Guides (id prefix): Composition panel guides only.
-pub(super) const PW_GUIDES: &str = "gridGuides/";
 /// Particle Emitter 3D's Particle group (id prefix): how particles look, not how they move.
 pub(super) const PW_LOOK: &str = "particle/";

@@ -1088,7 +1088,6 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("affects", "Affects"),
     ("options", "Options"),
     ("repeller", "Repeller"),
-    ("gridGuides", "Grid & Guides"),
     ("floor", "Floor"),
     ("texture", "Texture"),
     ("customColorMap", "Custom Color Map"),

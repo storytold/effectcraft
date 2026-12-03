@@ -14,17 +14,6 @@ const ADDED: &[(&str, &[&str])] = &[
     (
         "ec.sim.ccparticleworld",
         &[
-            "gridGuides/position",
-            "gridGuides/radius",
-            "gridGuides/motionPath",
-            "gridGuides/motionPathFrames",
-            "gridGuides/grid",
-            "gridGuides/gridPosition",
-            "gridGuides/gridAxis",
-            "gridGuides/gridSubdivisions",
-            "gridGuides/gridSize",
-            "gridGuides/horizon",
-            "gridGuides/axisBox",
             "physics/floor/floorPosition",
             "physics/floor/particleVisibility",
             "physics/floor/renderAnimation",
@@ -109,17 +98,6 @@ fn added_controls_sit_where_after_effects_shows_them() {
         (
             "ec.sim.ccparticleworld",
             &[
-                "Position",
-                "Radius",
-                "Motion Path",
-                "Motion Path Frames",
-                "Grid",
-                "Grid Position",
-                "Grid Axis",
-                "Grid Subdivisions",
-                "Grid Size",
-                "Horizon",
-                "Axis Box",
                 "Birth Rate",
                 "Longevity (sec)",
                 "Position X",
@@ -359,7 +337,6 @@ fn added_controls_sit_where_after_effects_shows_them() {
     let spec = crate::find("ec.sim.ccparticleworld").unwrap();
     let mut next = 1;
     let g = crate::instantiate(spec, &mut Ids(&mut next), "Particle Emitter 3D", [100.0, 50.0]);
-    assert_eq!(g.sub("gridGuides").map(|s| s.name.as_str()), Some("Grid & Guides"));
     let extras = g.sub("extras").unwrap();
     assert_eq!(extras.sub("depthCue").map(|s| s.name.as_str()), Some("Depth Cue"));
     assert_eq!(g.sub("particle").and_then(|p| p.sub("texture")).map(|s| s.name.as_str()), Some("Texture"));
@@ -472,6 +449,72 @@ fn gpu_runs_only_what_it_draws() {
     // Drawn into the shared sprite plans: the GPU keeps them.
     assert!(ok("ec.sim.ccsnowfall", &[("extras/groundLevel", num(50.0)), ("wiggle/flakeFlatness", num(80.0))]));
     assert!(ok("ec.sim.ccparticleworld", &[("particle/opacityMap", Value::Enum(1)), ("extras/compositeWithOriginal", Value::Bool(true))]));
+    // Ground Level / Embed Depth alone, Background Influence left at its default: the GPU keeps
+    // them (they shape the shared sprite plan: `ground_reaches_the_plan_the_gpu_draws`).
+    for id in ["ec.sim.ccrainfall", "ec.sim.ccsnowfall"] {
+        assert!(ok(id, &[("extras/groundLevel", num(50.0))]), "{id}: ground level");
+        assert!(ok(id, &[("extras/groundLevel", num(40.0)), ("extras/embedDepth", num(60.0))]), "{id}: embed depth");
+    }
+}
+
+/// The GPU raster draws `sprite_plan` as is, so the ground must already be in the plan: with
+/// Ground Level and Embed Depth set (Background Influence at its default) no drop or flake of the
+/// plan reaches below the floor, while without a ground some do.
+#[test]
+fn ground_reaches_the_plan_the_gpu_draws() {
+    let lh = 40.0f32;
+    for (id, n) in [("ec.sim.ccrainfall", "drops"), ("ec.sim.ccsnowfall", "flakes")] {
+        let spec = crate::find(id).unwrap();
+        let plan = |vals: &[(&str, Value)]| {
+            let mut pr = crate::Params { values: spec.params.iter().map(|p| (p.id.to_string(), crate::default_value(p, [40.0, 40.0]))).collect() };
+            pr.values.insert(n.to_string(), num(3000.0));
+            for (k, v) in vals {
+                pr.values.insert(k.to_string(), v.clone());
+            }
+            let ctx = EffectCtx { params: &pr, time: 1.0, layer_size: [40.0, 40.0], seed: 1, adjustment: false, env: EffectEnv::default() };
+            assert!(crate::catalog::gpu_supported(id, &ctx), "{id} {vals:?}: on the GPU");
+            let b = Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 };
+            crate::sprite_plan(id, &ctx, &b).unwrap()
+        };
+        // How low a visible sprite reaches (layer px: the buffer is the layer at scale 1): a
+        // streak's lower end, a flake's centre (the ground fades flakes by their centre, so a
+        // soft flake's rim may overlap it by its radius, as on the CPU).
+        let lowest = |p: &SpritePlan| {
+            p.sprites
+                .iter()
+                .filter(|s| s.c[3] > 1e-5)
+                .map(|s| match s.shape {
+                    Shape::Line { dy, .. } => s.y.max(s.y + dy),
+                    _ => s.y,
+                })
+                .fold(f32::MIN, f32::max)
+        };
+        assert!(lowest(&plan(&[])) > lh * 0.75, "{id}: falls past the middle without a ground");
+        let ground = lh * 0.5;
+        let landed = plan(&[("extras/groundLevel", num(50.0))]);
+        assert!(!landed.sprites.is_empty(), "{id}: still falling above the ground");
+        assert!(lowest(&landed) <= ground + 1e-3, "{id}: below the ground: {}", lowest(&landed));
+        // Embed Depth 100 %: sinks by at most a quarter of the layer.
+        let sunk = plan(&[("extras/groundLevel", num(50.0)), ("extras/embedDepth", num(100.0))]);
+        assert!(lowest(&sunk) > ground, "{id}: embedded below the ground");
+        assert!(lowest(&sunk) <= ground + lh * 0.25 + 1e-3, "{id}: sunk too far: {}", lowest(&sunk));
+    }
+}
+
+/// Particle Emitter 3D's Grid & Guides is deferred until the Composition panel draws its
+/// overlay: no control is offered that would do nothing, and the Producer group stays first.
+#[test]
+fn grid_and_guides_are_deferred_until_the_viewer_draws_them() {
+    let spec = crate::find("ec.sim.ccparticleworld").unwrap();
+    assert!(spec.params.iter().all(|p| !p.id.starts_with("gridGuides/")), "Grid & Guides params are exposed");
+    let mut next = 1;
+    let g = crate::instantiate(spec, &mut Ids(&mut next), "Particle Emitter 3D", [100.0, 50.0]);
+    assert!(g.sub("gridGuides").is_none());
+    let first_group = g.children.iter().find_map(|c| match c {
+        Node::Group(s) => Some(s.match_id.as_str()),
+        _ => None,
+    });
+    assert_eq!(first_group, Some("producer"));
 }
 
 fn ramp(w: u32, hh: u32) -> Image {
