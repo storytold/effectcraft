@@ -218,9 +218,12 @@ pub fn input_key(p: &Project, comp: ItemId, layer: &Layer, uid: Uid) -> String {
 }
 
 fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved: &str) -> bool {
+    // Legacy keys place point defaults on the layer (only worked out when one is tried).
+    let size = std::cell::OnceCell::new();
+    let size = || *size.get_or_init(|| p.comp(comp).map(|c| layer_size(p, c, layer)).unwrap_or_default());
     frames_key::key_matches(p, comp, layer, saved, |signature, era| match era {
         Era::Current => frames_key::input_key_of(signature, layer, uid),
-        Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid),
+        Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid, size()),
     })
 }
 

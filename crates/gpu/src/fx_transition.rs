@@ -438,6 +438,10 @@ fn shading(ctx: &EffectCtx, b: &GBuf, p: &mut Params) {
 }
 
 fn cylinder(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Rotation Order, Position Z or Metal; the CPU effect renders it.
+    if ctx.params.e("rotationOrder") != 0 || ctx.params.f("positionZ") != 0.0 || ctx.params.f("metal") != 0.0 {
+        return None;
+    }
     let pr = ctx.params;
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let r = (pr.f("radius") / 100.0 * w / std::f64::consts::TAU).max(0.5);
@@ -478,6 +482,10 @@ fn rot_xyz(rx: f64, ry: f64, rz: f64) -> [[f64; 3]; 3] {
 }
 
 fn sphere(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Rotation Order, Metal, Reflective, Internal Shadows or Transparency Falloff; the CPU effect renders it.
+    if ctx.params.e("rotationOrder") != 0 || ["metal", "reflective", "internalShadows", "transparencyFalloff"].iter().any(|k| ctx.params.f(k) != 0.0) {
+        return None;
+    }
     let pr = ctx.params;
     let r = (pr.f("radius") * b.scale).max(0.5);
     let c = b.to_px(pr.v2("offset"));
@@ -494,6 +502,10 @@ fn sphere(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a Gel Layer; the CPU effect renders it.
+    if matches!(ctx.params.get("gelLayer"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
+        return None;
+    }
     let pr = ctx.params;
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let from = b.to_px(pr.v2("from"));
@@ -513,6 +525,10 @@ fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 // ---------------------------------------------------------------- CC Environment / 3D Glasses (perspective2.rs)
 
 fn environment(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Horizontal Pan; the CPU effect renders it.
+    if ctx.params.f("horizontalPan") != 0.0 {
+        return None;
+    }
     let pr = ctx.params;
     let (mut env, es, eo, esz) = match ctx.layer_param("environment", true) {
         Some(o) => (e.g.upload_image(&o.buf.img)?, o.buf.scale, o.buf.offset, o.size),
@@ -581,6 +597,10 @@ fn bender(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn blobbylize(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Using AE Lights; the CPU effect renders it.
+    if ctx.params.e("using") == 1 {
+        return None;
+    }
     let pr = ctx.params;
     let soft = pr.f("softness").max(0.0) * b.scale;
     let blob = layer_or_self(e, ctx, &b, "blobLayer")?;

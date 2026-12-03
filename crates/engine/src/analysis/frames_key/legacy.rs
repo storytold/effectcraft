@@ -2,7 +2,8 @@
 //! keyed with them. They hash derived `Debug` text, so `tests::analysis_signature` pins keys
 //! those releases saved: if a type change alters this text, write that part out here.
 
-use effectcraft_project::{Footage, GroupKind, ItemId, ItemKind, Layer, LayerSource, ParamUi, Project, PropGroup, Uid};
+use effectcraft_keyframe::Value;
+use effectcraft_project::{Footage, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
 
 use super::fnv;
 
@@ -31,8 +32,9 @@ pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String
     vec![signature_with_source(p, comp, layer, &src)]
 }
 
-/// A Roto Brush Input Key as 0.22–0.24 made it from a [`signatures`] entry.
-pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid) -> String {
+/// A Roto Brush Input Key as 0.22–0.24 made it from a [`signatures`] entry, for a layer of
+/// `layer_size` (layer pixels).
+pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [f64; 2]) -> String {
     if let Some(m) = layer.masks() {
         s.push_str(&format!("{m:?}"));
     }
@@ -41,7 +43,7 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid) -> String {
             if g.uid == uid {
                 break;
             }
-            s.push_str(&effect_text(g));
+            s.push_str(&effect_text(g, layer_size));
         }
     }
     format!("{:016x}", fnv(&s))
@@ -58,12 +60,106 @@ const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
 ];
 
+/// Parameters effects gained after 0.24.1, as (effect, parameter path, the value the parameter
+/// takes in a project those releases saved). Those releases hashed each effect without them, and
+/// opening such a project adds them, so [`effect_text`] leaves one out while it still holds that
+/// value (unanimated, no expression): a parameter added above a Roto Brush would otherwise drop
+/// the analysis such a key kept. Add a row with every parameter an effect gains.
+#[rustfmt::skip]
+const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
+    // #4368: the smaller effects' missing properties.
+    ("ec.blur.ccvector", "ridgeSmoothness", Added::Default),
+    ("ec.blur.ccvector", "vectorMap", Added::Default),
+    ("ec.blur.ccvector", "property", Added::Default),
+    ("ec.blur.cccross", "repeatEdge", Added::Default),
+    ("ec.blur.radial", "randomSeed", Added::Default),
+    ("ec.channel.cccomposite", "topLayer", Added::Default),
+    ("ec.color.cckernel", "blendWithOriginal", Added::Default),
+    ("ec.color.cccolorneutralizer", "view", Added::Default),
+    ("ec.color.ociocdl", "file", Added::Default),
+    ("ec.color.ociocdl", "cccId", Added::Default),
+    ("ec.color.ociofile", "cccId", Added::Default),
+    ("ec.distort.bulge", "antialiasing", Added::Default),
+    ("ec.distort.wavewarp", "antialiasing", Added::Default),
+    ("ec.distort.turbulentdisplace", "antialiasing", Added::Default),
+    ("ec.distort.ccbendit", "distort", Added::Default),
+    ("ec.distort.ccpageturn", "controls", Added::Default),
+    ("ec.distort.ccpageturn", "backPage", Added::Default),
+    ("ec.distort.ccblobbylize", "using", Added::Default),
+    ("ec.distort.ccslant", "setColor", Added::Default),
+    ("ec.distort.ccslant", "color", Added::Default),
+    ("ec.distort.ccsmear", "tipType", Added::Default),
+    ("ec.distort.ccflomotion", "finerControls", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/fastAnalysis", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/objective", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/targetLayer", Added::Default),
+    ("ec.distort.warpstabilizer", "advanced/autoDeletePoints", Added::Default),
+    ("ec.generate.paintbucket", "invertFill", Added::Default),
+    ("ec.generate.radiowaves", "polygon/curveSize", Added::Default),
+    ("ec.generate.radiowaves", "polygon/curvyness", Added::Default),
+    ("ec.generate.cclightrays", "direction", Added::Default),
+    ("ec.generate.cclightrays", "allowBrightening", Added::Default),
+    ("ec.generate.cclightburst", "haloAlpha", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleWidth", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleHeight", Added::Default),
+    ("ec.generate.ccgluegun", "wobbleSpeed", Added::Default),
+    ("ec.generate.ccgluegun", "light/using", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightIntensity", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightColor", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightType", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightHeight", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightPosition", Added::Default),
+    ("ec.generate.ccgluegun", "light/lightDirection", Added::Default),
+    ("ec.generate.ccgluegun", "shading/ambient", Added::Default),
+    ("ec.generate.ccgluegun", "shading/diffuse", Added::Default),
+    ("ec.generate.ccgluegun", "shading/specular", Added::Default),
+    ("ec.generate.ccgluegun", "shading/roughness", Added::Default),
+    ("ec.generate.ccgluegun", "shading/metal", Added::Default),
+    ("ec.matte.refinesoft", "chatterReduction", Added::Default),
+    ("ec.perspective.cccylinder", "positionZ", Added::Default),
+    ("ec.perspective.cccylinder", "rotationOrder", Added::Default),
+    ("ec.perspective.cccylinder", "metal", Added::Default),
+    ("ec.perspective.ccsphere", "rotationOrder", Added::Default),
+    ("ec.perspective.ccsphere", "metal", Added::Default),
+    ("ec.perspective.ccsphere", "reflective", Added::Default),
+    ("ec.perspective.ccsphere", "reflectionMap", Added::Default),
+    ("ec.perspective.ccsphere", "internalShadows", Added::Default),
+    ("ec.perspective.ccsphere", "transparencyFalloff", Added::Default),
+    ("ec.perspective.ccspotlight", "gelLayer", Added::Default),
+    ("ec.perspective.ccenvironment", "horizontalPan", Added::Default),
+    ("ec.stylize.strobe", "randomSeed", Added::Default),
+    ("ec.stylize.cckaleida", "floatingCenter", Added::Default),
+    ("ec.stylize.ccrepetile", "blendBorders", Added::Default),
+    ("ec.stylize.ccplastic", "ambientLightColor", Added::Default),
+    ("ec.stylize.ccplastic", "dust", Added::Default),
+    ("ec.stylize.ccblockload", "scans", Added::Default),
+    ("ec.stylize.cchextile", "lockCenterTile", Added::Default),
+    ("ec.time.ccforcemotionblur", "shutterPhase", Added::Default),
+    ("ec.transition.cardwipe", "positionJitter/yJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
+    ("ec.transition.cardwipe", "positionJitter/zJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
+    ("ec.transition.cardwipe", "rotationJitter/yRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
+    ("ec.transition.cardwipe", "rotationJitter/zRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
+];
+
+/// The value an [`ADDED_SINCE_0_24`] parameter takes in a project saved before it existed.
+#[derive(Clone, Copy)]
+enum Added {
+    /// The parameter's default.
+    Default,
+    /// A copy of the parameter at this path (the one it was split from): its value, keyframes
+    /// and expression.
+    SameAs(&'static str),
+}
+
 /// An effect instance as 0.22–0.24 wrote it into a Roto Brush Input Key: its derived `Debug`,
-/// with the [`SLIDERS_0_24`] ranges in place of today's.
-pub(crate) fn effect_text(g: &PropGroup) -> String {
+/// with the [`SLIDERS_0_24`] ranges in place of today's and without the [`ADDED_SINCE_0_24`]
+/// parameters that still hold the value they take in such a project. `layer_size` (layer
+/// pixels) places point defaults.
+pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
-    if rows.peek().is_none() {
+    let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
+    if rows.peek().is_none() && added.peek().is_none() {
         return format!("{g:?}");
     }
     let mut g = g.clone();
@@ -72,7 +168,70 @@ pub(crate) fn effect_text(g: &PropGroup) -> String {
             p.ui = ParamUi::Slider { min, max, slider_min, slider_max, decimals };
         }
     }
+    let spec = effectcraft_effects::find(effect);
+    let mut left_out = false;
+    for &(_, path, was) in added {
+        let as_old = match was {
+            Added::Default => {
+                let Some(old) = spec.and_then(|s| s.params.iter().find(|ps| ps.id == path)).map(|ps| effectcraft_effects::default_value(ps, layer_size)) else {
+                    continue;
+                };
+                g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old))
+            }
+            // Copied from the parameter it was split from, keyframes and expression included.
+            Added::SameAs(from) => match (g.prop(path), g.prop(from)) {
+                (Some(p), Some(f)) => p.value == f.value && p.keys == f.keys && p.expr == f.expr,
+                _ => false,
+            },
+        };
+        if as_old {
+            take_at(&mut g, path);
+            left_out = true;
+            // A layer parameter's source choice came with it (`pathSource`, at its default).
+            let companion = effectcraft_effects::layer_source_id(path);
+            if g.prop(&companion).is_some_and(|p| unanimated(p) && matches!(p.ui, ParamUi::Hidden) && p.value == Value::Enum(2)) {
+                take_at(&mut g, &companion);
+            }
+        }
+    }
+    if left_out {
+        drop_empty_groups(&mut g);
+    }
     format!("{g:?}")
+}
+
+fn unanimated(p: &Property) -> bool {
+    p.keys.is_empty() && p.expr.is_none()
+}
+
+/// Equal values; points within a thousandth of a pixel (point defaults are computed).
+fn same_value(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Vec2(a), Value::Vec2(b)) => (a[0] - b[0]).abs() < 1e-3 && (a[1] - b[1]).abs() < 1e-3,
+        _ => a == b,
+    }
+}
+
+/// Remove the property at `path` (`group/param`, by match id) from `g`.
+fn take_at(g: &mut PropGroup, path: &str) {
+    let (parent, leaf) = match path.rsplit_once('/') {
+        Some((groups, leaf)) => (groups.split('/').try_fold(g, |g, m| g.sub_mut(m)), leaf),
+        None => (Some(g), path),
+    };
+    if let Some(parent) = parent {
+        parent.children.retain(|c| !matches!(c, Node::Prop(p) if p.match_id == leaf));
+    }
+}
+
+/// Remove the twirl-down groups left empty once [`ADDED_SINCE_0_24`] parameters are left out
+/// (a group of only new parameters did not exist either).
+fn drop_empty_groups(g: &mut PropGroup) {
+    for c in &mut g.children {
+        if let Node::Group(sub) = c {
+            drop_empty_groups(sub);
+        }
+    }
+    g.children.retain(|c| !matches!(c, Node::Group(sub) if sub.children.is_empty()));
 }
 
 /// A footage item as 0.23–0.24 wrote it into a signature (without `placed_page` before 0.23),
@@ -172,4 +331,75 @@ fn signature_with_source(p: &Project, comp: ItemId, layer: &Layer, src: &str) ->
         layer.props.get("timeRemap")
     );
     format!("{:016x}", fnv(&s))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use effectcraft_project::build::Ids;
+
+    fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
+        let spec = effectcraft_effects::find(effect).unwrap();
+        effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
+    #[test]
+    fn added_since_0_24_rows_name_real_parameters() {
+        for &(effect, path, was) in ADDED_SINCE_0_24 {
+            let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
+            assert!(spec.params.iter().any(|ps| ps.id == path), "{effect}: {path}");
+            if let Added::SameAs(from) = was {
+                assert!(spec.params.iter().any(|ps| ps.id == from), "{effect}: {from}");
+            }
+        }
+    }
+
+    /// A new instance holds every added parameter at the value an old project gets, so the legacy
+    /// text leaves them all out, groups of only new parameters (Paint Beads' Light) included.
+    #[test]
+    fn added_parameters_at_their_old_value_are_left_out() {
+        let size = [320.0, 180.0];
+        for effect in ["ec.generate.ccgluegun", "ec.distort.warpstabilizer", "ec.transition.cardwipe", "ec.distort.ccpageturn"] {
+            let text = effect_text(&instance(effect, size), size);
+            for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect) {
+                let leaf = path.rsplit('/').next().unwrap_or(path);
+                assert!(!text.contains(&format!("match_id: {leaf:?}")), "{effect}: {path} kept");
+            }
+        }
+        let beads = effect_text(&instance("ec.generate.ccgluegun", size), size);
+        assert!(!beads.contains("match_id: \"light\"") && !beads.contains("match_id: \"shading\""), "{beads}");
+        let page = effect_text(&instance("ec.distort.ccpageturn", size), size);
+        assert!(!page.contains("backPageSource"), "the Back Page's source choice is left out too");
+    }
+
+    /// Once an added parameter differs from what an old project had, the frames differ: the
+    /// legacy text keeps it, so a saved key no longer matches.
+    #[test]
+    fn changed_added_parameters_are_kept() {
+        let size = [320.0, 180.0];
+        let mut warp = instance("ec.distort.warpstabilizer", size);
+        warp.prop_mut("advanced/fastAnalysis").unwrap().value = Value::Bool(true);
+        assert!(effect_text(&warp, size).contains("fastAnalysis"));
+        // Card Wipe's split speeds: left out while they match the single speed they came from.
+        let mut wipe = instance("ec.transition.cardwipe", size);
+        wipe.prop_mut("positionJitter/jitterSpeed").unwrap().value = Value::Scalar(3.0);
+        assert!(effect_text(&wipe, size).contains("yJitterSpeed"));
+        for path in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            wipe.prop_mut(path).unwrap().value = Value::Scalar(3.0);
+        }
+        let text = effect_text(&wipe, size);
+        assert!(!text.contains("yJitterSpeed") && !text.contains("zJitterSpeed\""), "{text}");
+        // An animated single speed: the migration copies its keyframes, which are left out too.
+        let speed = wipe.prop_mut("positionJitter/jitterSpeed").unwrap();
+        speed.keys = vec![effectcraft_project::Keyframe::new(Default::default(), Value::Scalar(5.0))];
+        let speed = speed.clone();
+        for path in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let p = wipe.prop_mut(path).unwrap();
+            (p.value, p.keys) = (speed.value.clone(), speed.keys.clone());
+        }
+        assert!(!effect_text(&wipe, size).contains("yJitterSpeed"));
+        wipe.prop_mut("positionJitter/yJitterSpeed").unwrap().keys.clear();
+        assert!(effect_text(&wipe, size).contains("yJitterSpeed"), "a different animation is kept");
+    }
 }
