@@ -1102,6 +1102,63 @@ pub fn menu_style(style: &mut egui::Style) {
     style.spacing.item_spacing.y = 0.0;
 }
 
+/// How far the Left / Right Arrow keys move a focused column edge (points per press).
+pub const EDGE_KEY_STEP: f32 = 10.0;
+
+/// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
+/// `None` while none of it shows, except while it is dragged or has the focus: an edge moved out
+/// of `clip` keeps its drag or its keyboard, so the pointer or the arrow keys can bring it back.
+/// Such an edge's rect is empty (not positive): it takes no clicks and draws nothing outside
+/// `clip`, so callers register and paint it only while `edge.is_positive()`.
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> Option<(Response, Rect)> {
+    let edge = full.intersect(clip);
+    if edge.is_positive() || ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
+        Some((ui.interact(edge, id, Sense::click_and_drag()), edge))
+    } else {
+        None
+    }
+}
+
+/// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
+/// from `top` to `bottom` while hovered, dragged or focused (focused: twice as thick, in the
+/// text colour, which keeps 3:1 against the header in every theme), only where `edge` shows.
+pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: Rect, x: f32, (top, bottom): (f32, f32), t: &Tokens) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if (resp.hovered() || resp.dragged() || resp.has_focus()) && edge.is_positive() && edge.x_range().contains(x) {
+        let stroke = if resp.has_focus() { Stroke::new(2.0, t.text) } else { Stroke::new(1.0, t.text_dim) };
+        painter.with_clip_rect(painter.clip_rect().intersect(edge)).line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    }
+}
+
+/// Name a [`resize_edge`] for assistive technology: a slider called `name` ("Resize the Name
+/// column") whose value is the column's `width`, with how the keyboard moves it.
+pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize"));
+}
+
+/// How far a [`resize_edge`] moved this pass: the primary button's drag, a screen reader's
+/// increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
+/// (egui would move the focus with them); Tab and Escape still leave it.
+pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
+    let requests = ui.input(|i| {
+        i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 } + requests * EDGE_KEY_STEP;
+    if !resp.has_focus() {
+        return dragged;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    dragged + (right as f32 - left as f32) * EDGE_KEY_STEP
+}
+
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).
 pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
     egui::Popup::context_menu(resp).style(menu_style).show(add_contents)

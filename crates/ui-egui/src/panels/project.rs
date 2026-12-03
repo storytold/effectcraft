@@ -579,6 +579,13 @@ impl Columns {
 
 /// Narrowest Name column (points).
 const MIN_NAME_W: f32 = 120.0;
+/// Narrowest an edge drag leaves an optional column (points).
+const MIN_OPT_W: f32 = 30.0;
+
+/// An optional column's width: as dragged at its header's edge, else its default.
+fn opt_width(app: &EffectcraftApp, key: &str, default: f32) -> f32 {
+    app.ui.project_col_widths.get(key).copied().filter(|w| w.is_finite()).unwrap_or(default).max(MIN_OPT_W)
+}
 
 /// The Name column width that shows every listed name in full: indent, twirl and icon, the
 /// name, and room for a problem marker.
@@ -621,14 +628,16 @@ fn layout_columns(app: &mut EffectcraftApp, rect: Rect, fit: f32) -> Columns {
     // Optional columns wider than the panel scroll horizontally under the frozen Name and Label
     // columns (Shift+wheel / trackpad over the list, or the scroll bar under it).
     let opt_x0 = label_x + 16.0;
-    let natural_end = opt_x0 + app.ui.project_columns.iter().filter_map(|k| COLUMNS.iter().find(|c| c.0 == k)).map(|c| c.2 + 4.0).sum::<f32>();
+    let opt_w: f32 = app.ui.project_columns.iter().filter_map(|k| COLUMNS.iter().find(|c| c.0 == k)).map(|c| opt_width(app, c.0, c.2) + 4.0).sum();
+    let natural_end = opt_x0 + opt_w;
     let overflow = (natural_end - rect.max.x + 4.0).max(0.0);
     app.ui.project_hscroll = app.ui.project_hscroll.clamp(0.0, overflow);
     let hscroll = app.ui.project_hscroll;
     let mut x = opt_x0 - hscroll;
     for key in app.ui.project_columns.clone() {
         if let Some((k, l, w)) = COLUMNS.iter().find(|c| c.0 == key) {
-            cols.push((k, l, x, *w));
+            let w = opt_width(app, k, *w);
+            cols.push((k, l, x, w));
             x += w + 4.0;
         }
     }
@@ -647,7 +656,9 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
         if hr.width() <= 0.0 {
             continue;
         }
-        let resp = ui.interact(hr.intersect(hdr), egui::Id::unique(("proj-sort", *key)), Sense::click());
+        // An optional column's header also drags sideways to move the column.
+        let sense = if matches!(*key, "name" | "label") { Sense::click() } else { Sense::click_and_drag() };
+        let resp = ui.interact(hr.intersect(hdr), egui::Id::unique(("proj-sort", *key)), sense);
         hp.with_clip_rect(hr).text(
             pos2(*x, hdr.center().y),
             Align2::LEFT_CENTER,
@@ -686,25 +697,89 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
             }
         }
         column_menu(app, &resp);
+        if !matches!(*key, "name" | "label") {
+            column_drag(app, ui, &hp, &resp, key, cl);
+        }
     }
     let hresp = ui.interact(Rect::from_min_max(pos2(end_x, hdr.min.y), hdr.max), egui::Id::unique("proj-hdr-rest"), Sense::CLICK);
     column_menu(app, &hresp);
-    // The Name column's right edge: drag to resize it, double-click to fit the names again.
+    name_edge(app, ui, &hp, hdr, cl);
+    opt_edges(app, ui, &hp, hdr, cl);
+    app.auto.add("project.columns", hdr, "Columns (right-click to show or hide)");
+}
+
+/// An optional column's header dragged sideways: the accent line shows where the column goes
+/// (before the column whose left half the pointer is over), and the drop moves it there.
+fn column_drag(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, resp: &egui::Response, key: &'static str, cl: &Columns) {
+    let dropped = resp.drag_stopped_by(egui::PointerButton::Primary);
+    if !resp.dragged_by(egui::PointerButton::Primary) && !dropped {
+        return;
+    }
+    let Some(px) = ui.input(|i| i.pointer.latest_pos()).map(|p| p.x) else { return };
+    let opt: Vec<(&'static str, f32, f32)> = cl.cols.iter().skip(2).map(|(k, _, x, w)| (*k, *x, *w)).collect();
+    let (before, line_x) = opt.iter().find(|(_, x, w)| px < x - 4.0 + w / 2.0).map_or((None, cl.end_x - 4.0), |(k, x, _)| (Some(*k), x - 4.0));
+    if !dropped {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        let r = hp.clip_rect();
+        hp.line_segment([pos2(line_x, r.min.y + 1.0), pos2(line_x, r.max.y - 1.0)], Stroke::new(2.0, app.tokens.accent));
+    }
+    // Dropped where it already is (on itself or the column after it): nothing moves.
+    let next = opt.iter().position(|c| c.0 == key).and_then(|i| opt.get(i + 1)).map(|c| c.0);
+    if dropped
+        && before != Some(key)
+        && before != next
+        && let Err(e) = move_column(&mut app.ui.project_columns, key, before)
+    {
+        app.ui.status = e;
+    }
+}
+
+/// The Name column's right edge: drag to resize it, double-click to fit the names again; focused,
+/// Left / Right Arrow narrow or widen it.
+fn name_edge(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
     let edge = Rect::from_center_size(pos2(hdr.min.x + cl.name_w + 5.0, hdr.center().y), vec2(8.0, hdr.height()));
     let eresp = ui.interact(edge, egui::Id::unique("proj-name-edge"), Sense::click_and_drag());
     app.auto.add("project.nameColumn.edge", edge, "Drag to resize the Name column; double-click to fit the names");
-    if eresp.hovered() || eresp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, t.text_dim));
-    }
+    crate::widgets::resize_edge_cue(ui, hp, &eresp, edge, edge.center().x, (hdr.min.y + 3.0, hdr.max.y - 3.0), &app.tokens);
+    let delta = crate::widgets::resize_edge_delta(ui, &eresp);
     if eresp.double_clicked() {
         app.ui.project_name_w = None;
-    } else if eresp.dragged() {
+    } else if delta != 0.0 {
         let max_w = name_max_w(app, hdr.width());
-        app.ui.project_name_w = Some((app.ui.project_name_w.unwrap_or(cl.name_w).min(max_w) + eresp.drag_delta().x).clamp(MIN_NAME_W, max_w));
+        app.ui.project_name_w = Some((app.ui.project_name_w.unwrap_or(cl.name_w).min(max_w) + delta).clamp(MIN_NAME_W, max_w));
     }
-    eresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Resize the Name column")));
-    app.auto.add("project.columns", hdr, "Columns (right-click to show or hide)");
+    crate::widgets::resize_edge_info(&eresp, crate::i18n::tr("Resize the Name column"), cl.name_w);
+}
+
+/// The optional columns' right edges in the header: drag one to resize its column, double-click
+/// it for the column's default width; focused, Left / Right Arrow narrow or widen it.
+fn opt_edges(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
+    for (key, label, x, w) in cl.cols.iter().skip(2) {
+        // In the gap before the next column.
+        let full = Rect::from_center_size(pos2(x + w - 2.0, hdr.center().y), vec2(8.0, hdr.height()));
+        let Some((eresp, edge)) = crate::widgets::resize_edge(ui, full, cl.opt_clip(hdr), egui::Id::unique(("proj-col-edge", *key))) else { continue };
+        if edge.is_positive() {
+            app.auto.add(&format!("project.column.{key}.edge"), edge, "Drag to resize the column; double-click for its default width");
+        }
+        crate::widgets::resize_edge_cue(ui, hp, &eresp, edge, full.center().x, (hdr.min.y + 3.0, hdr.max.y - 3.0), &app.tokens);
+        // A right-click on the edge opens the header's Columns menu.
+        column_menu(app, &eresp);
+        let delta = crate::widgets::resize_edge_delta(ui, &eresp);
+        let width = if eresp.double_clicked() {
+            Some(None)
+        } else if delta != 0.0 {
+            Some(Some(w + delta))
+        } else {
+            None
+        };
+        if let Some(width) = width
+            && let Err(e) = set_column_width(&mut app.ui, key, width)
+        {
+            app.ui.status = e;
+        }
+        let column = crate::i18n::tr(label);
+        crate::widgets::resize_edge_info(&eresp, &crate::i18n::tr_args("Resize the {} column", &[&column]), *w);
+    }
 }
 
 /// An item row's context menu: Composition Settings, Delete, Rename, Duplicate, labels and the
@@ -1533,13 +1608,53 @@ fn column_menu(app: &mut EffectcraftApp, resp: &egui::Response) {
     });
 }
 
-/// Show or hide a column, keeping the canonical column order.
+/// Show or hide a column. A column shown again goes before the first shown column that comes
+/// after it in the canonical order, so a dragged order stays as it is.
 pub fn set_column(cols: &mut Vec<String>, key: &str, on: bool) {
-    cols.retain(|c| c != key);
-    if on {
-        cols.push(key.to_string());
-        cols.sort_by_key(|c| COLUMNS.iter().position(|x| x.0 == c).unwrap_or(usize::MAX));
+    if !on {
+        cols.retain(|c| c != key);
+        return;
     }
+    if cols.iter().any(|c| c == key) {
+        return;
+    }
+    let rank = |c: &str| COLUMNS.iter().position(|x| x.0 == c).unwrap_or(usize::MAX);
+    let at = cols.iter().position(|c| rank(c) > rank(key)).unwrap_or(cols.len());
+    cols.insert(at, key.to_string());
+}
+
+/// Moves shown optional column `key` to just before shown column `before` (`None`: to the end).
+pub fn move_column(cols: &mut Vec<String>, key: &str, before: Option<&str>) -> Result<(), String> {
+    for c in std::iter::once(key).chain(before) {
+        if !cols.iter().any(|s| s == c) {
+            return Err(format!("`{c}` is not a shown Project column (shown: {})", cols.join(", ")));
+        }
+    }
+    if before == Some(key) {
+        return Ok(());
+    }
+    cols.retain(|c| c != key);
+    let at = before.and_then(|b| cols.iter().position(|c| c == b)).unwrap_or(cols.len());
+    cols.insert(at, key.to_string());
+    Ok(())
+}
+
+/// Sets an optional column's width (at least [`MIN_OPT_W`]), or with `None` gives it its default
+/// width again. Returns the width it now has.
+pub fn set_column_width(ui: &mut crate::state::UiState, key: &str, width: Option<f32>) -> Result<f32, String> {
+    let Some((_, _, default)) = COLUMNS.iter().find(|c| c.0 == key) else {
+        return Err(format!("unknown Project column `{key}` (one of: {})", COLUMNS.map(|c| c.0).join(", ")));
+    };
+    match width {
+        Some(w) if !w.is_finite() => return Err("the width must be a finite number".into()),
+        Some(w) => {
+            ui.project_col_widths.insert(key.to_string(), w.max(MIN_OPT_W));
+        }
+        None => {
+            ui.project_col_widths.remove(key);
+        }
+    }
+    Ok(ui.project_col_widths.get(key).copied().unwrap_or(*default).max(MIN_OPT_W))
 }
 
 #[cfg(test)]

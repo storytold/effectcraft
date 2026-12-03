@@ -414,8 +414,81 @@ const TIME_W: f32 = 72.0;
 const STRETCH_W: f32 = 60.0;
 const PARENT_W: f32 = 116.0;
 const MODES_W: f32 = 92.0 + 112.0;
+/// The name column's width before its edge is dragged (it also fills a wider pane).
+const NAME_W: f32 = 190.0;
+/// The narrowest the name column gets.
+const MIN_NAME_W: f32 = 120.0;
+/// The narrowest an edge drag leaves the other resizable columns.
+const MIN_COL_W: f32 = 40.0;
+/// The room property values get in After Effects' default columns: the Switches and Parent &
+/// Link columns they sit over.
+const VALUE_W: f32 = SW * 8.0 + 6.0 + PARENT_W;
 
-#[derive(Clone, Copy, Default)]
+/// The columns whose header's right edge drags to resize them, with their default widths: the
+/// columns that show text. The others hold icons or fixed-size menus.
+pub const RESIZABLE: [(&str, f32); 6] =
+    [("name", NAME_W), ("comment", COMMENT_W), ("in", TIME_W), ("out", TIME_W), ("duration", TIME_W), ("stretch", STRETCH_W)];
+
+/// A resizable column's width: as dragged, else its default. `None` for a column of fixed width.
+pub fn column_width(tl: &crate::state::TimelineState, id: &str) -> Option<f32> {
+    let (_, default) = RESIZABLE.iter().find(|c| c.0 == id)?;
+    let min = if id == "name" { MIN_NAME_W } else { MIN_COL_W };
+    Some(tl.column_widths.get(id).copied().filter(|w| w.is_finite()).unwrap_or(*default).max(min))
+}
+
+/// Sets a resizable column's width (at least its minimum), or with `None` gives it its default
+/// width again. Returns the width it now has.
+pub fn set_column_width(tl: &mut crate::state::TimelineState, id: &str, width: Option<f32>) -> Result<f32, String> {
+    if !RESIZABLE.iter().any(|c| c.0 == id) {
+        return Err(format!("column `{id}` can't be resized (one of: {})", RESIZABLE.map(|c| c.0).join(", ")));
+    }
+    match width {
+        Some(w) if !w.is_finite() => return Err("the width must be a finite number".into()),
+        Some(w) => {
+            let min = if id == "name" { MIN_NAME_W } else { MIN_COL_W };
+            tl.column_widths.insert(id.to_string(), w.max(min));
+        }
+        None => {
+            tl.column_widths.remove(id);
+        }
+    }
+    Ok(column_width(tl, id).unwrap_or(MIN_COL_W))
+}
+
+/// The columns left to right: the order dragged in the headers, else After Effects' ([`COLUMNS`]).
+pub fn column_order(tl: &crate::state::TimelineState) -> Vec<&'static str> {
+    let mut out: Vec<&'static str> = Vec::with_capacity(COLUMNS.len());
+    for id in tl.column_order.iter().filter_map(|id| COLUMNS.iter().find(|c| c.0 == id.as_str())).map(|c| c.0).chain(COLUMNS.map(|c| c.0)) {
+        if !out.contains(&id) {
+            out.push(id);
+        }
+    }
+    out
+}
+
+/// Moves column `id` to just before column `before`, or to the end with `None`.
+pub fn move_column(tl: &mut crate::state::TimelineState, id: &str, before: Option<&str>) -> Result<(), String> {
+    let known = |c: &str| COLUMNS.iter().find(|k| k.0 == c).map(|k| k.0);
+    let unknown = |c: &str| format!("unknown column `{c}` (one of: {})", COLUMNS.map(|c| c.0).join(", "));
+    let id = known(id).ok_or_else(|| unknown(id))?;
+    if let Some(b) = before
+        && known(b).is_none()
+    {
+        return Err(unknown(b));
+    }
+    if before == Some(id) {
+        return Ok(());
+    }
+    let mut order = column_order(tl);
+    order.retain(|c| *c != id);
+    let at = before.and_then(|b| order.iter().position(|c| *c == b)).unwrap_or(order.len());
+    order.insert(at, id);
+    tl.column_order = if order == COLUMNS.map(|c| c.0) { vec![] } else { order.into_iter().map(String::from).collect() };
+    Ok(())
+}
+
+/// The shown columns, their widths and their order: what places them.
+#[derive(Clone, Copy)]
 struct Vis {
     av: bool,
     keys: bool,
@@ -429,11 +502,25 @@ struct Vis {
     out: bool,
     duration: bool,
     stretch: bool,
+    /// The name column's width before it fills a wider pane.
+    name_w: f32,
+    comment_w: f32,
+    in_w: f32,
+    out_w: f32,
+    duration_w: f32,
+    stretch_w: f32,
+    /// The columns left to right, as indices into [`COLUMNS`].
+    order: [usize; 13],
 }
 
 impl Vis {
     fn of(tl: &crate::state::TimelineState) -> Vis {
         let v = |id| column_visible(tl, id);
+        let w = |id| column_width(tl, id).unwrap_or(MIN_COL_W);
+        let mut order = [0; 13];
+        for (slot, id) in order.iter_mut().zip(column_order(tl)) {
+            *slot = COLUMNS.iter().position(|c| c.0 == id).unwrap_or(0);
+        }
         Vis {
             av: v("av"),
             keys: v("keys"),
@@ -447,26 +534,79 @@ impl Vis {
             out: v("out"),
             duration: v("duration"),
             stretch: v("stretch"),
+            name_w: w("name"),
+            comment_w: w("comment"),
+            in_w: w("in"),
+            out_w: w("out"),
+            duration_w: w("duration"),
+            stretch_w: w("stretch"),
+            order,
+        }
+    }
+    /// Is column `id` shown?
+    fn shown(&self, id: &str) -> bool {
+        match id {
+            "av" => self.av,
+            "keys" => self.keys,
+            "label" => self.label,
+            "num" => self.num,
+            "name" => true,
+            "comment" => self.comment,
+            "switches" => self.switches,
+            "modes" => self.modes,
+            "parent" => self.parent,
+            "in" => self.in_,
+            "out" => self.out,
+            "duration" => self.duration,
+            _ => self.stretch,
+        }
+    }
+    /// Column `id`'s width when shown (the name column's before it fills a wider pane).
+    fn width(&self, id: &str) -> f32 {
+        match id {
+            "av" => AV_W,
+            "keys" => KEYS_W,
+            "label" => LABEL_W,
+            "num" => NUM_W,
+            "name" => self.name_w,
+            "comment" => self.comment_w,
+            "switches" => SW * 8.0 + 6.0,
+            "modes" => MODES_W,
+            "parent" => PARENT_W,
+            "in" => self.in_w,
+            "out" => self.out_w,
+            "duration" => self.duration_w,
+            _ => self.stretch_w,
         }
     }
     /// Width of every visible column but the name.
     fn fixed(&self) -> f32 {
-        let w = |on: bool, w: f32| if on { w } else { 0.0 };
-        w(self.av, AV_W)
-            + w(self.keys, KEYS_W)
-            + w(self.label, LABEL_W)
-            + w(self.num, NUM_W)
-            + w(self.comment, COMMENT_W)
-            + w(self.switches, SW * 8.0 + 6.0)
-            + w(self.modes, MODES_W)
-            + w(self.parent, PARENT_W)
-            + w(self.in_, TIME_W)
-            + w(self.out, TIME_W)
-            + w(self.duration, TIME_W)
-            + w(self.stretch, STRETCH_W)
+        COLUMNS.iter().filter(|c| c.0 != "name" && self.shown(c.0)).map(|c| self.width(c.0)).sum()
+    }
+    /// The room the outline adds right of the last column for property values ([`VALUE_W`]):
+    /// what the shown columns from where the values start (see [`Cols::value_x`]: the Switches
+    /// column when it is shown right of the name column, as in After Effects) leave short of it.
+    fn value_reserve(&self) -> f32 {
+        let ids = self.order.map(|i| COLUMNS[i].0);
+        let at = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0);
+        let name = at("name");
+        let right: Vec<&str> = ids[name + 1..].iter().copied().filter(|id| self.shown(id)).collect();
+        let skip = if self.switches && at("switches") > name {
+            right.iter().position(|id| *id == "switches").unwrap_or(0)
+        } else {
+            right.iter().take_while(|id| matches!(**id, "comment" | "parent")).count()
+        };
+        let room: f32 = right[skip..].iter().map(|id| self.width(id)).sum();
+        (VALUE_W - room).max(0.0)
+    }
+    /// The outline's width when the name column has its own width: the columns and the room
+    /// for property values after them.
+    fn natural(&self) -> f32 {
+        self.fixed() + self.name_w + self.value_reserve()
     }
 }
 
+/// Where each column starts (a hidden one: where it would), left to right in the dragged order.
 struct Cols {
     vis: Vis,
     av: f32,
@@ -486,55 +626,67 @@ struct Cols {
     duration: f32,
     stretch: f32,
     end: f32,
+    /// Where property, group and expression rows start their values: the Switches column when it
+    /// is shown right of the name column (After Effects' place), else right after the name column
+    /// and the Comment and Parent & Link columns beside it.
+    value_x: f32,
+}
+
+impl Cols {
+    /// Column `id`'s left edge and width, if it is shown.
+    fn span(&self, id: &str) -> Option<(f32, f32)> {
+        let x = match id {
+            "av" => self.av,
+            "keys" => self.keys,
+            "label" => self.label,
+            "num" => self.num,
+            "name" => return Some((self.name, self.name_end - self.name)),
+            "comment" => self.comment,
+            "switches" => self.switches,
+            "modes" => self.mode,
+            "parent" => self.parent,
+            "in" => self.in_,
+            "out" => self.out,
+            "duration" => self.duration,
+            "stretch" => self.stretch,
+            _ => return None,
+        };
+        self.vis.shown(id).then_some((x, self.vis.width(id)))
+    }
 }
 
 fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
-    let name_w = (width - vis.fixed()).max(120.0);
+    // The name column fills the width the other columns and the property values leave.
+    let name_w = (width - vis.fixed() - vis.value_reserve()).max(MIN_NAME_W);
+    let mut at = [x0; 13];
     let mut x = x0;
-    let mut next = |on: bool, w: f32| {
-        let at = x;
-        if on {
-            x += w;
+    for i in vis.order {
+        let id = COLUMNS[i].0;
+        at[i] = x;
+        if vis.shown(id) {
+            x += if id == "name" { name_w } else { vis.width(id) };
         }
-        at
+    }
+    let [av, keys, label, num, name, comment, switches, mode, parent, in_, out, duration, stretch] = at;
+    let name_end = name + name_w;
+    let value_x = if vis.switches && switches >= name_end {
+        switches
+    } else {
+        // Past the Comment and Parent & Link columns right after the name, in either order: their
+        // cells (the Parent pick whip) stay clear of the values.
+        let mut v = name_end;
+        while let Some(id) = [("comment", comment), ("parent", parent)].into_iter().find(|&(id, x)| vis.shown(id) && (x - v).abs() < 0.5).map(|c| c.0) {
+            v += vis.width(id);
+        }
+        v
     };
-    let av = next(vis.av, AV_W);
-    let keys = next(vis.keys, KEYS_W);
-    let label = next(vis.label, LABEL_W);
-    let num = next(vis.num, NUM_W);
-    let name = next(true, name_w);
-    let comment = next(vis.comment, COMMENT_W);
-    let switches = next(vis.switches, SW * 8.0 + 6.0);
-    let mode = next(vis.modes, 92.0);
-    let trkmat = next(vis.modes, 112.0);
-    let parent = next(vis.parent, PARENT_W);
-    let in_ = next(vis.in_, TIME_W);
-    let out = next(vis.out, TIME_W);
-    let duration = next(vis.duration, TIME_W);
-    let stretch = next(vis.stretch, STRETCH_W);
-    let end = next(true, 0.0);
-    Cols { vis, av, keys, label, num, name, name_end: name + name_w, comment, switches, mode, trkmat, parent, in_, out, duration, stretch, end }
+    let trkmat = if vis.modes { mode + 92.0 } else { mode };
+    Cols { vis, av, keys, label, num, name, name_end, comment, switches, mode, trkmat, parent, in_, out, duration, stretch, end: x, value_x }
 }
 
 /// Which column a header x position falls in.
 fn column_at(cw: &Cols, x: f32) -> Option<&'static str> {
-    let v = cw.vis;
-    let spans = [
-        ("av", v.av, cw.av, cw.av + AV_W),
-        ("keys", v.keys, cw.keys, cw.keys + KEYS_W),
-        ("label", v.label, cw.label, cw.label + LABEL_W),
-        ("num", v.num, cw.num, cw.num + NUM_W),
-        ("name", true, cw.name, cw.name_end),
-        ("comment", v.comment, cw.comment, cw.comment + COMMENT_W),
-        ("switches", v.switches, cw.switches, cw.switches + SW * 8.0 + 6.0),
-        ("modes", v.modes, cw.mode, cw.mode + MODES_W),
-        ("parent", v.parent, cw.parent, cw.parent + PARENT_W),
-        ("in", v.in_, cw.in_, cw.in_ + TIME_W),
-        ("out", v.out, cw.out, cw.out + TIME_W),
-        ("duration", v.duration, cw.duration, cw.duration + TIME_W),
-        ("stretch", v.stretch, cw.stretch, cw.stretch + STRETCH_W),
-    ];
-    spans.into_iter().find(|(_, on, a, b)| *on && x >= *a && x < *b).map(|s| s.0)
+    COLUMNS.iter().map(|c| c.0).find(|id| cw.span(id).is_some_and(|(a, w)| x >= a && x < a + w))
 }
 
 /// The column headers that show an icon or a symbol instead of a name, and what hovering one
@@ -1810,10 +1962,10 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     let colhdr_h = 22.0;
     let footer_h = 24.0;
     let vis = Vis::of(&app.ui.timeline);
-    let left_w = (vis.fixed() + 190.0).clamp(420.0, (rect.width() * 0.72).max(420.0));
+    let left_w = vis.natural().clamp(420.0, (rect.width() * 0.72).max(420.0));
     // Columns wider than the pane scroll horizontally (Shift+wheel / trackpad over the outline,
     // or the scroll bar above the footer); the name column keeps its minimum width.
-    let natural_w = vis.fixed() + 190.0;
+    let natural_w = vis.natural();
     let overflow = (natural_w - left_w).max(0.0);
     app.ui.timeline.outline_scroll = app.ui.timeline.outline_scroll.clamp(0.0, overflow);
     let oscroll = app.ui.timeline.outline_scroll;
@@ -2696,7 +2848,12 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
     // Column headers scroll with the outline and never spill into the time ruler.
     let hp = p.with_clip_rect(Rect::from_min_max(ch.min, pos2(graph_x0 - 1.0, ch.max.y)));
     let hic = |icon: Icon, x: f32| icons::paint(&hp, Rect::from_center_size(pos2(x, hy), vec2(12.0, 12.0)), icon, t.text_dim);
-    let htext = |x: f32, s: &str| hp.text(pos2(x, hy), Align2::LEFT_CENTER, crate::i18n::tr(s), Tokens::ui(11.0), t.text_dim);
+    // A title stays inside its column: a narrowed column cuts it.
+    let htext = |col: &str, x: f32, s: &str| {
+        let Some((a, w)) = cw.span(col) else { return };
+        let clip = Rect::from_min_max(pos2(a, ch.min.y), pos2(a + w, ch.max.y)).intersect(hp.clip_rect());
+        hp.with_clip_rect(clip).text(pos2(x, hy), Align2::LEFT_CENTER, crate::i18n::tr(s), Tokens::ui(11.0), t.text_dim);
+    };
     if vis.av {
         hic(Icon::Eye, cw.av + 10.0);
         hic(Icon::Speaker, cw.av + 28.0);
@@ -2704,18 +2861,18 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         hic(Icon::Lock, cw.av + 64.0);
     }
     if vis.keys {
-        htext(cw.keys + 6.0, "Keys");
+        htext("keys", cw.keys + 6.0, "Keys");
     }
     if vis.label {
         icons::paint(&hp, Rect::from_center_size(pos2(cw.label + 10.0, hy), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
     }
     if vis.num {
-        htext(cw.num + 6.0, "#");
+        htext("num", cw.num + 6.0, "#");
     }
     let name_hdr = if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" };
-    htext(cw.name + 22.0, name_hdr);
+    htext("name", cw.name + 22.0, name_hdr);
     if vis.comment {
-        htext(cw.comment + 6.0, "Comment");
+        htext("comment", cw.comment + 6.0, "Comment");
     }
     if vis.switches {
         for (i, icon) in
@@ -2725,18 +2882,16 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         }
     }
     if vis.modes {
-        htext(cw.mode + 4.0, "Mode");
-        htext(cw.mode + 74.0, "T");
-        htext(cw.trkmat + 4.0, "Track Matte");
+        htext("modes", cw.mode + 4.0, "Mode");
+        htext("modes", cw.mode + 74.0, "T");
+        htext("modes", cw.trkmat + 4.0, "Track Matte");
     }
     if vis.parent {
         icons::paint(&hp, Rect::from_center_size(pos2(cw.parent + 10.0, hy), vec2(12.0, 12.0)), Icon::PickWhip, t.text_dim);
-        htext(cw.parent + 20.0, "Parent & Link");
+        htext("parent", cw.parent + 20.0, "Parent & Link");
     }
-    for (on, x, s) in [(vis.in_, cw.in_, "In"), (vis.out, cw.out, "Out"), (vis.duration, cw.duration, "Duration"), (vis.stretch, cw.stretch, "Stretch")] {
-        if on {
-            htext(x + 6.0, s);
-        }
+    for (col, x, s) in [("in", cw.in_, "In"), ("out", cw.out, "Out"), ("duration", cw.duration, "Duration"), ("stretch", cw.stretch, "Stretch")] {
+        htext(col, x + 6.0, s);
     }
 }
 
@@ -2745,7 +2900,6 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
     let rect = g.rect;
     let header_h = g.header_h;
     let colhdr_h = g.colhdr_h;
-    let vis = g.vis;
     let graph_x0 = g.graph_x0;
     let top = g.top;
     let ctx = g.ctx.clone();
@@ -2753,7 +2907,9 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
     let actions = &mut g.actions;
     let ch = Rect::from_min_max(pos2(rect.min.x, top + header_h), pos2(rect.max.x, top + header_h + colhdr_h));
     let hdr_rect = Rect::from_min_max(ch.min, pos2(graph_x0 - 1.0, ch.max.y));
-    let hresp = ui.interact(hdr_rect, egui::Id::unique("tl-colhdr"), Sense::click());
+    // Click (the name's: Source Name / Layer Name), right-click (the column menu) and drag
+    // sideways (move the column).
+    let hresp = ui.interact(hdr_rect, egui::Id::unique("tl-colhdr"), Sense::click_and_drag());
     app.auto.add("timeline.header", hdr_rect, "Columns (right-click)");
     // The icon-only headers say what they are on hover. Hover-only, on top of the header: its
     // clicks and right-click menu still go to the header.
@@ -2773,22 +2929,8 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         }
     }
     for (id, label) in COLUMNS {
-        if let Some(x0) = match id {
-            "av" => vis.av.then_some((cw.av, AV_W)),
-            "keys" => vis.keys.then_some((cw.keys, KEYS_W)),
-            "label" => vis.label.then_some((cw.label, LABEL_W)),
-            "num" => vis.num.then_some((cw.num, NUM_W)),
-            "name" => Some((cw.name, cw.name_end - cw.name)),
-            "comment" => vis.comment.then_some((cw.comment, COMMENT_W)),
-            "switches" => vis.switches.then_some((cw.switches, SW * 8.0 + 6.0)),
-            "modes" => vis.modes.then_some((cw.mode, MODES_W)),
-            "parent" => vis.parent.then_some((cw.parent, PARENT_W)),
-            "in" => vis.in_.then_some((cw.in_, TIME_W)),
-            "out" => vis.out.then_some((cw.out, TIME_W)),
-            "duration" => vis.duration.then_some((cw.duration, TIME_W)),
-            _ => vis.stretch.then_some((cw.stretch, STRETCH_W)),
-        } {
-            app.auto.add(&format!("timeline.header.{id}"), Rect::from_min_size(pos2(x0.0, ch.min.y), vec2(x0.1, colhdr_h)), label);
+        if let Some((x, w)) = cw.span(id) {
+            app.auto.add(&format!("timeline.header.{id}"), Rect::from_min_size(pos2(x, ch.min.y), vec2(w, colhdr_h)), label);
         }
     }
     if hresp.clicked()
@@ -2801,28 +2943,111 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         let under = hresp.interact_pointer_pos().and_then(|pt| column_at(cw, pt.x));
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), under.unwrap_or("")));
     }
-    crate::widgets::context_menu(&hresp, |ui| {
-        let under: &str = ctx.data(|d| d.get_temp(egui::Id::unique("tl-colhdr-under"))).unwrap_or("");
-        if !under.is_empty() && under != "name" && ui.button(crate::i18n::tr("Hide This")).clicked() {
-            actions.push(("timeline.column".into(), json!({"column": under, "visible": false})));
-            ui.close();
-        }
-        ui.menu_button(crate::i18n::tr("Columns"), |ui| {
-            for (id, label) in COLUMNS {
-                let label = if id == "name" { if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" } } else { label };
-                let on = column_visible(&app.ui.timeline, id);
-                if ui.add_enabled(id != "name", egui::Button::new(crate::i18n::tr(label)).selected(on)).clicked() {
-                    actions.push(("timeline.column".into(), json!({"column": id, "visible": !on})));
-                    ui.close();
-                }
+    crate::widgets::context_menu(&hresp, |ui| column_menu(app, ui, &mut *actions));
+    column_header_move(ui, &hresp, g, hdr_rect);
+    column_header_edges(app, ui, g, ch, hdr_rect);
+}
+
+/// The column header's context menu: Hide This (the column right-clicked), the Columns to show
+/// and Show Source Name / Layer Name.
+fn column_menu(app: &EffectcraftApp, ui: &mut egui::Ui, actions: &mut Vec<(String, serde_json::Value)>) {
+    let under: &str = ui.ctx().data(|d| d.get_temp(egui::Id::unique("tl-colhdr-under"))).unwrap_or("");
+    if !under.is_empty() && under != "name" && ui.button(crate::i18n::tr("Hide This")).clicked() {
+        actions.push(("timeline.column".into(), json!({"column": under, "visible": false})));
+        ui.close();
+    }
+    ui.menu_button(crate::i18n::tr("Columns"), |ui| {
+        for (id, label) in COLUMNS {
+            let label = if id == "name" { if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" } } else { label };
+            let on = column_visible(&app.ui.timeline, id);
+            if ui.add_enabled(id != "name", egui::Button::new(crate::i18n::tr(label)).selected(on)).clicked() {
+                actions.push(("timeline.column".into(), json!({"column": id, "visible": !on})));
+                ui.close();
             }
-        });
-        if ui.button(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
-            actions.push(("timeline.sourceName".into(), json!({})));
-            ui.close();
         }
     });
-    let _ = cw.end;
+    if ui.button(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
+        actions.push(("timeline.sourceName".into(), json!({})));
+        ui.close();
+    }
+}
+
+/// Dragging a column header sideways moves its column (`timeline.moveColumn`) to where the
+/// accent line shows: before the column whose left half the pointer is over.
+fn column_header_move(ui: &egui::Ui, hresp: &egui::Response, g: &mut Tl, hdr_rect: Rect) {
+    let cw = &g.cw;
+    let drag_id = egui::Id::unique("tl-colhdr-drag");
+    if hresp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(origin) = ui.input(|i| i.pointer.press_origin())
+        && let Some(col) = column_at(cw, origin.x)
+    {
+        ui.ctx().data_mut(|d| d.insert_temp(drag_id, col));
+    }
+    let Some(col) = ui.ctx().data(|d| d.get_temp::<&'static str>(drag_id)) else { return };
+    if let Some(pt) = ui.input(|i| i.pointer.latest_pos()) {
+        let (before, x) = column_drop(cw, pt.x);
+        if hresp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+            let hp = g.p.with_clip_rect(hdr_rect);
+            hp.line_segment([pos2(x, hdr_rect.min.y + 1.0), pos2(x, hdr_rect.max.y - 1.0)], Stroke::new(2.0, g.t.accent));
+        }
+        // Dropped where it already is (on itself or the shown column after it): nothing moves,
+        // not even past hidden columns.
+        let shown: Vec<&str> = cw.vis.order.map(|i| COLUMNS[i].0).into_iter().filter(|id| cw.vis.shown(id)).collect();
+        let next = shown.iter().position(|c| *c == col).and_then(|i| shown.get(i + 1)).copied();
+        if hresp.drag_stopped_by(egui::PointerButton::Primary) && before != Some(col) && before != next {
+            g.actions.push(("timeline.moveColumn".into(), json!({"column": col, "before": before})));
+        }
+    }
+    if !hresp.dragged() {
+        ui.ctx().data_mut(|d| d.remove::<&'static str>(drag_id));
+    }
+}
+
+/// Where a header dropped at `x` puts the dragged column: before the shown column whose left half
+/// `x` is in (`None`: after the last), and the x of that edge.
+fn column_drop(cw: &Cols, x: f32) -> (Option<&'static str>, f32) {
+    for id in cw.vis.order.map(|i| COLUMNS[i].0) {
+        if let Some((a, w)) = cw.span(id)
+            && x < a + w / 2.0
+        {
+            return (Some(id), a);
+        }
+    }
+    (None, cw.end)
+}
+
+/// The right edges of the resizable column headers: drag one to resize its column
+/// (`timeline.columnWidth`), double-click it for the column's default width; focused, Left /
+/// Right Arrow narrow or widen it.
+fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: Rect, hdr_rect: Rect) {
+    let cw = &g.cw;
+    let actions = &mut g.actions;
+    let hp = g.p.with_clip_rect(hdr_rect);
+    for (id, _) in RESIZABLE {
+        let Some((x, w)) = cw.span(id) else { continue };
+        let full = Rect::from_center_size(pos2(x + w, ch.center().y), vec2(8.0, ch.height()));
+        let Some((resp, edge)) = crate::widgets::resize_edge(ui, full, hdr_rect, egui::Id::unique(("tl-col-edge", id))) else { continue };
+        let label = COLUMNS.iter().find(|c| c.0 == id).map_or(id, |c| c.1);
+        let label = if id == "name" && app.ui.timeline.source_name { "Source Name" } else { label };
+        if edge.is_positive() {
+            app.auto.add(&format!("timeline.header.{id}.edge"), edge, "Drag to resize the column; double-click for its default width");
+        }
+        crate::widgets::resize_edge_info(&resp, &tr_args("Resize the {} column", &[&tr(label)]), w);
+        crate::widgets::resize_edge_cue(ui, &hp, &resp, edge, x + w, (ch.min.y + 3.0, ch.max.y - 3.0), &g.t);
+        // A right-click on the edge opens the header's menu, for the column the edge ends.
+        if resp.secondary_clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), id));
+        }
+        crate::widgets::context_menu(&resp, |ui| column_menu(app, ui, &mut *actions));
+        // From the width shown: a name column filling a wide pane narrows from there.
+        let delta = crate::widgets::resize_edge_delta(ui, &resp);
+        if resp.double_clicked() {
+            actions.push(("timeline.columnWidth".into(), json!({"column": id})));
+        } else if delta != 0.0 {
+            actions.push(("timeline.columnWidth".into(), json!({"column": id, "width": w + delta})));
+        }
+    }
 }
 
 /// Scrolls an expression editor or the requested layer / property into view.
@@ -3028,7 +3253,8 @@ fn layer_twirl_and_icon(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw,
     let cy = rc.cy;
     // Row click → select; double-click → rename; drag → reorder. Registered before the
     // twirl and the name field so those sit on top and get their clicks.
-    let row_x0 = if vis.num { cw.num } else { cw.name + 16.0 };
+    // The `#` cell is part of the row's handle while it sits right before the name.
+    let row_x0 = if vis.num && (cw.num + NUM_W - cw.name).abs() < 0.5 { cw.num } else { cw.name + 16.0 };
     let row_resp =
         ui.interact(Rect::from_min_max(pos2(row_x0, r.min.y), pos2(cw.name_end, r.max.y)), egui::Id::unique(("row", layer.id.0)), Sense::click_and_drag());
     // Twirl + icon + name.
@@ -3701,7 +3927,7 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let RowKind::Group { uid, name, .. } = &rc.row.kind else { return };
     let group_edit: Option<(u64, u64, String)> = ctx.data(|d| d.get_temp(group_rename_id()));
     if let Some((_, _, mut buf)) = group_edit.filter(|(rl, ru, _)| *rl == layer.id.0 && ru == uid) {
-        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((cw.switches - 4.0).max(indent + 60.0), r.max.y - 2.0));
+        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((cw.value_x - 4.0).max(indent + 60.0), r.max.y - 2.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
         let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(field.width()));
         app.auto.add(&format!("timeline.group.{uid}.nameEdit"), er.rect, &buf);
@@ -3733,10 +3959,10 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
     let layer = rc.layer;
     let cy = rc.cy;
     let RowKind::Group { uid, .. } = &rc.row.kind else { return };
-    text_anim_popups(app, ui, &lp, layer, *uid, pos2(cw.switches, cy), &mut *actions);
-    shape_add_popup(app, ui, &lp, layer, *uid, pos2(cw.switches, cy), &mut *actions);
+    text_anim_popups(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
+    shape_add_popup(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
     if *uid == GEOM_BIT | layer.id.0 {
-        let lr = lp.text(pos2(cw.switches + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent);
+        let lr = lp.text(pos2(cw.value_x + 6.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Change Renderer…"), Tokens::ui(11.5), t.accent);
         let resp = ui
             .interact(lr, egui::Id::unique(("tl-change-renderer", layer.id.0)), Sense::click())
             .on_hover_text(crate::i18n::tr("Composition Settings ▸ 3D Renderer"));
@@ -3748,7 +3974,7 @@ fn group_popups(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &Ro
             ui_actions.push(UiAct::ChangeRenderer);
         }
     }
-    dash_buttons(app, ui, &lp, layer, *uid, pos2(cw.switches, cy), &mut *actions);
+    dash_buttons(app, ui, &lp, layer, *uid, pos2(cw.value_x, cy), &mut *actions);
 }
 
 /// Mask mode and inverted, inline.
@@ -3764,7 +3990,7 @@ fn group_mask_mode(ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
     if let Some(g) = layer.props.find_group(*uid)
         && let GroupKind::Mask { mode, inverted, .. } = g.kind
     {
-        let mr = Rect::from_min_size(pos2(cw.switches + 4.0, cy - 9.0), vec2(80.0, 18.0));
+        let mr = Rect::from_min_size(pos2(cw.value_x + 4.0, cy - 9.0), vec2(80.0, 18.0));
         let pop = egui::Id::unique(("maskmode", uid));
         if widgets::dropdown(ui, mr, mode.label(), &t, egui::Id::unique(("mm", uid))).clicked() {
             widgets::open_popup(ui, pop);
@@ -3791,7 +4017,7 @@ fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let r = rc.r;
     let indent = rc.indent;
     let RowKind::Group { uid, name, fx, .. } = &rc.row.kind else { return };
-    let gr_rect = Rect::from_min_max(pos2(indent + 8.0, r.min.y), pos2(cw.switches, r.max.y));
+    let gr_rect = Rect::from_min_max(pos2(indent + 8.0, r.min.y), pos2(cw.value_x, r.max.y));
     // Effects, masks, shape items and animators drag to a new place among their siblings.
     let group = layer.props.find_group(*uid);
     let movable = !layer.switches.locked && group.is_some_and(PropGroup::is_instance);
@@ -3956,7 +4182,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     lp.text(pos2(indent + 12.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Expression:"), Tokens::ui(11.5), t.text_dim);
     lp.text(pos2(indent + 82.0, cy), Align2::LEFT_CENTER, &prop.name, Tokens::ui(11.5), t.text);
     // "=" enable switch and the property pick whip (AE's expression controls).
-    let en_r = Rect::from_center_size(pos2(cw.switches + 10.0, cy), vec2(16.0, 16.0));
+    let en_r = Rect::from_center_size(pos2(cw.value_x + 10.0, cy), vec2(16.0, 16.0));
     let en = ui.interact(en_r, egui::Id::unique(("expr-en", uid)), Sense::click()).on_hover_text(crate::i18n::tr("Enable Expression"));
     lp.rect_stroke(en_r.shrink(1.0), 2.0, Stroke::new(1.0, t.separator), StrokeKind::Inside);
     let expr_col = t.expr_text;
@@ -3969,7 +4195,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
         app,
         ui,
         &lp,
-        Rect::from_center_size(pos2(cw.switches + 30.0, cy), vec2(15.0, 15.0)),
+        Rect::from_center_size(pos2(cw.value_x + 30.0, cy), vec2(15.0, 15.0)),
         (WHIP_EXPR, layer.id.0, *uid),
         WhipText {
             auto: &format!("timeline.prop.{uid}.pickWhip"),
@@ -4000,7 +4226,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     if let Some(check) = app.session.expr_check
         && let Err(e) = check(&ex.text)
     {
-        let wr = Rect::from_center_size(pos2(cw.switches + 50.0, cy), vec2(14.0, 14.0));
+        let wr = Rect::from_center_size(pos2(cw.value_x + 50.0, cy), vec2(14.0, 14.0));
         lp.text(wr.center(), Align2::CENTER_CENTER, "⚠", Tokens::ui(12.0), Color32::from_rgb(0xf0, 0xa0, 0x30));
         let _ = ui.interact(wr, egui::Id::unique(("expr-err", uid)), Sense::hover()).on_hover_text(e);
     }
@@ -4018,7 +4244,7 @@ fn expr_language_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
     let cy = rc.cy;
     let RowKind::Expr { uid, .. } = &rc.row.kind else { return };
     // ⓕ: the Expression Language menu inserts at the cursor.
-    let lang_r = Rect::from_center_size(pos2(cw.switches + 70.0, cy), vec2(16.0, 16.0));
+    let lang_r = Rect::from_center_size(pos2(cw.value_x + 70.0, cy), vec2(16.0, 16.0));
     let lang = ui.interact(lang_r, egui::Id::unique(("expr-lang", uid)), Sense::click()).on_hover_text(crate::i18n::tr("Expression Language Menu"));
     lp.circle_stroke(lang_r.center(), 6.5, Stroke::new(1.0, if lang.hovered() { t.text } else { t.text_dim }));
     lp.text(lang_r.center(), Align2::CENTER_CENTER, "f", Tokens::semibold(10.0), if lang.hovered() { t.text } else { t.text_dim });
@@ -4264,7 +4490,7 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let pname = if prop.has_expression() { format!("{base}  =") } else { base };
     lp.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(cw.switches - 2.0, r.max.y));
+    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(cw.value_x - 2.0, r.max.y));
     let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
@@ -4311,7 +4537,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let uid = &prop.uid;
 
     let value = ectx.value(layer, prop);
-    let vx = (cw.switches + 4.0).max(name_x + 120.0);
+    let vx = (cw.value_x + 4.0).max(name_x + 120.0);
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy));
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
     if !dims.is_empty() {
@@ -5320,7 +5546,7 @@ fn layer_cells(
     let ctx = ui.ctx().clone();
     let lid = layer.id.0;
     if cw.vis.comment {
-        let cr = Rect::from_min_max(pos2(cw.comment + 4.0, r.min.y + 1.0), pos2(cw.comment + COMMENT_W - 4.0, r.max.y - 1.0));
+        let cr = Rect::from_min_max(pos2(cw.comment + 4.0, r.min.y + 1.0), pos2(cw.comment + cw.vis.comment_w - 4.0, r.max.y - 1.0));
         let edit_id = egui::Id::unique("tl-comment-edit");
         let editing: Option<(u64, String)> = ctx.data(|d| d.get_temp(edit_id));
         app.auto.add(&format!("timeline.layer.{lid}.comment"), cr, &layer.comment);
@@ -5346,23 +5572,24 @@ fn layer_cells(
         }
     }
     let fd = comp.frame_duration().seconds();
-    let cells = [
-        (cw.vis.in_, cw.in_, "in", layer.in_point.seconds()),
-        (cw.vis.out, cw.out, "out", layer.out_point.seconds()),
-        (cw.vis.duration, cw.duration, "duration", (layer.out_point - layer.in_point).seconds()),
-    ];
-    for (on, x, kind, secs) in cells {
-        if !on {
-            continue;
-        }
-        let cr = Rect::from_min_max(pos2(x + 2.0, r.min.y + 1.0), pos2(x + TIME_W - 2.0, r.max.y - 1.0));
+    let cells = [("in", layer.in_point.seconds()), ("out", layer.out_point.seconds()), ("duration", (layer.out_point - layer.in_point).seconds())];
+    for (kind, secs) in cells {
+        let Some((x, w)) = cw.span(kind) else { continue };
+        let cr = Rect::from_min_max(pos2(x + 2.0, r.min.y + 1.0), pos2(x + w - 2.0, r.max.y - 1.0));
         let tc = if kind == "duration" {
             crate::panels::duration(&app.session, comp, Tick::from_seconds_f64(secs))
         } else {
             crate::panels::timecode(&app.session, comp, Tick::from_seconds_f64(secs))
         };
         let resp = ui.interact(cr, egui::Id::unique(("tl-cell", kind, lid)), Sense::drag()).on_hover_text(crate::i18n::tr("Drag to change"));
-        lp.text(pos2(cr.min.x + 4.0, cy), Align2::LEFT_CENTER, &tc, Tokens::mono(11.0), if resp.hovered() || resp.dragged() { t.hot_text } else { t.timecode });
+        // Clipped to the cell: a narrowed column cuts its text.
+        lp.with_clip_rect(cr.intersect(lp.clip_rect())).text(
+            pos2(cr.min.x + 4.0, cy),
+            Align2::LEFT_CENTER,
+            &tc,
+            Tokens::mono(11.0),
+            if resp.hovered() || resp.dragged() { t.hot_text } else { t.timecode },
+        );
         app.auto.add(&format!("timeline.layer.{lid}.{kind}"), cr, &tc);
         if resp.hovered() || resp.dragged() {
             ctx.set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
@@ -5390,10 +5617,16 @@ fn layer_cells(
         }
     }
     if cw.vis.stretch {
-        let cr = Rect::from_min_max(pos2(cw.stretch + 2.0, r.min.y + 1.0), pos2(cw.stretch + STRETCH_W - 2.0, r.max.y - 1.0));
+        let cr = Rect::from_min_max(pos2(cw.stretch + 2.0, r.min.y + 1.0), pos2(cw.stretch + cw.vis.stretch_w - 2.0, r.max.y - 1.0));
         let label = format!("{:.1}%", layer.stretch * 100.0);
         let resp = ui.interact(cr, egui::Id::unique(("tl-stretch", lid)), Sense::click()).on_hover_text(crate::i18n::tr("Time Stretch…"));
-        lp.text(pos2(cr.min.x + 4.0, cy), Align2::LEFT_CENTER, &label, Tokens::ui(11.5), if resp.hovered() { t.hot_text } else { t.text });
+        lp.with_clip_rect(cr.intersect(lp.clip_rect())).text(
+            pos2(cr.min.x + 4.0, cy),
+            Align2::LEFT_CENTER,
+            &label,
+            Tokens::ui(11.5),
+            if resp.hovered() { t.hot_text } else { t.text },
+        );
         app.auto.add(&format!("timeline.layer.{lid}.stretch"), cr, &label);
         if resp.clicked() {
             actions.push(("layer.select".into(), json!({"layers": [lid]})));

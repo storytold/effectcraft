@@ -5,6 +5,7 @@ use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::{Event, Pos2, Rect, pos2, vec2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 fn harness(w: f32) -> Harness<'static, EffectcraftApp> {
@@ -38,6 +39,32 @@ pub(crate) fn drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2) {
     h.run_steps(2);
 }
 
+/// One drag through `path`: pressed at its first point, moved to each next one in steps,
+/// released at its last.
+fn drag_path(h: &mut Harness<'_, EffectcraftApp>, path: &[Pos2]) {
+    h.input_mut().events.push(Event::PointerMoved(path[0]));
+    h.input_mut().events.push(Event::PointerButton { pos: path[0], button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    for leg in path.windows(2) {
+        for i in 1..=8 {
+            h.input_mut().events.push(Event::PointerMoved(leg[0] + (leg[1] - leg[0]) * (i as f32 / 8.0)));
+            h.step();
+        }
+    }
+    let end = path[path.len() - 1];
+    h.input_mut().events.push(Event::PointerButton { pos: end, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+}
+
+/// Presses and releases `key` with no modifier.
+fn press_key(h: &mut Harness<'_, EffectcraftApp>, key: egui::Key) {
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        h.step();
+    }
+    h.run_steps(2);
+}
+
 #[test]
 fn timeline_outline_columns_scroll_horizontally() {
     let mut h = harness(1100.0);
@@ -56,8 +83,9 @@ fn timeline_outline_columns_scroll_horizontally() {
     assert!(s > 50.0, "{s}");
     let name1 = rect(&h, "timeline.header.name").min.x;
     assert!((name0 - name1 - s).abs() < 1.0, "the columns moved by the scroll: {name0} → {name1} ({s})");
-    // The scroll is clamped to the overflow and resets when the columns fit again.
-    for c in ["keys", "comment", "modes", "parent", "in", "out", "duration", "stretch"] {
+    // The scroll is clamped to the overflow and resets when the columns fit again (A/V hidden
+    // too: with Parent & Link hidden the outline keeps the values' room after Switches).
+    for c in ["av", "keys", "comment", "modes", "parent", "in", "out", "duration", "stretch"] {
         effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": c, "visible": false})).unwrap();
     }
     h.run_steps(3);
@@ -350,6 +378,184 @@ fn timeline_header_icons_explain_themselves_on_hover() {
     }
     h.run_steps(3);
     assert!(h.query_by_label("Hide This").is_some(), "the column menu opens under a header icon");
+}
+
+/// #2747, #3685: dragging the Layer Name header's right edge widens the column and moves the
+/// columns after it; a double-click on the edge gives it its default width again. Dragging a
+/// header moves its column, and the rows' cells follow it.
+#[test]
+fn timeline_columns_resize_and_move_by_dragging_headers() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "in", "visible": true})).unwrap();
+    h.run_steps(3);
+    let name0 = rect(&h, "timeline.header.name");
+    let next0 = rect(&h, "timeline.header.switches").min.x;
+    let edge = rect(&h, "timeline.header.name.edge").center();
+    drag(&mut h, edge, edge + vec2(80.0, 0.0));
+    let name1 = rect(&h, "timeline.header.name");
+    assert!(name1.width() > name0.width() + 40.0, "{name0:?} → {name1:?}");
+    assert!(rect(&h, "timeline.header.switches").min.x > next0 + 40.0, "the next column moved right");
+    // A double-click, one press per step as the runtime takes them. The name header's own click
+    // switches Layer Name / Source Name; one on the edge must not.
+    let source_name = h.state().ui.timeline.source_name;
+    let edge = rect(&h, "timeline.header.name.edge").center();
+    h.input_mut().events.push(Event::PointerMoved(edge));
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+    assert!(h.state().ui.timeline.column_widths.is_empty());
+    assert!((rect(&h, "timeline.header.name").width() - name0.width()).abs() < 1.0);
+    assert_eq!(h.state().ui.timeline.source_name, source_name, "the edge's clicks don't toggle Source Name");
+    // A drag that takes the edge past the time graph and back: the column keeps following it.
+    let edge = rect(&h, "timeline.header.name.edge").center();
+    drag_path(&mut h, &[edge, pos2(1390.0, edge.y), edge + vec2(30.0, 0.0)]);
+    let w = h.state().ui.timeline.column_widths["name"];
+    assert!(w < name0.width() + 100.0, "the drag back narrowed the column again: {w}");
+    // Focused, the edge resizes the column with Left / Right Arrow. Assistive technology reads it
+    // as a slider with the column's width and the keys that move it.
+    let node = h.get_by_label("Resize the Layer Name column");
+    let a = node.accesskit_node();
+    assert_eq!(a.role(), egui::accesskit::Role::Slider);
+    assert!(
+        a.numeric_value().is_some_and(|v| v > 100.0) && a.description().is_some_and(|d| d.contains("arrow")),
+        "{:?} {:?}",
+        a.numeric_value(),
+        a.description()
+    );
+    node.focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowRight);
+    assert!((h.state().ui.timeline.column_widths["name"] - (w + 10.0)).abs() < 0.01);
+    // A screen reader's own increase request moves it the same step.
+    h.get_by_label("Resize the Layer Name column").increment_accesskit();
+    h.run_steps(2);
+    assert!((h.state().ui.timeline.column_widths["name"] - (w + 20.0)).abs() < 0.01);
+    h.get_by_label("Resize the Layer Name column").decrement_accesskit();
+    h.run_steps(2);
+    assert!((h.state().ui.timeline.column_widths["name"] - (w + 10.0)).abs() < 0.01);
+
+    // Drag the In header onto the left half of the name header: In now sits before the name.
+    let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let from = rect(&h, "timeline.header.in").center();
+    let name = rect(&h, "timeline.header.name");
+    drag(&mut h, from, pos2(name.min.x + 10.0, name.center().y));
+    h.run_steps(2);
+    let hin = rect(&h, "timeline.header.in");
+    assert!(hin.max.x <= rect(&h, "timeline.header.name").min.x + 1.0, "{hin:?}");
+    let cell = rect(&h, &format!("timeline.layer.{lid}.in")).center().x;
+    assert!(hin.min.x < cell && cell < hin.max.x, "the layer's In cell sits under its header");
+}
+
+/// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
+/// outline keeps room after it for the property values, which then sit inside the outline instead of
+/// under the time graph, clear of the Parent & Link column's property pick whip.
+#[test]
+fn timeline_values_stay_in_the_outline_with_the_name_column_last() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, uid) = (layer.id.0, layer.props.prop("transform/opacity").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.opacity", json!({})).unwrap();
+    // The default order with Switches hidden: the values start after the Parent & Link column.
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "switches", "visible": false})).unwrap();
+    h.run_steps(4);
+    let value = rect(&h, &format!("timeline.prop.{uid}.value"));
+    let whip = rect(&h, &format!("timeline.prop.{uid}.propertyPickWhip"));
+    assert!(value.min.x >= whip.max.x, "the value {value:?} is clear of the pick whip {whip:?}");
+    assert!(value.max.x <= rect(&h, "timeline.header").max.x);
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "switches", "visible": true})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "name"})).unwrap();
+    h.run_steps(4);
+    let value = rect(&h, &format!("timeline.prop.{uid}.value"));
+    let outline = rect(&h, "timeline.header");
+    assert!(value.min.x >= rect(&h, "timeline.header.name").max.x, "{value:?}");
+    assert!(value.max.x <= outline.max.x, "the value {value:?} is inside the outline {outline:?}");
+    // Switches moved after the name, last: the values start over it and the outline still holds
+    // a 3D Position's three wide numbers.
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [-10000.0, -10000.0, -10000.0]})).unwrap();
+    let position = h.state().session.active_comp().unwrap().layers[0].props.prop("transform/position").unwrap().uid;
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "switches"})).unwrap();
+    h.run_steps(4);
+    let z = rect(&h, &format!("timeline.prop.{position}.value.2"));
+    let outline = rect(&h, "timeline.header");
+    assert!(z.min.x >= rect(&h, "timeline.header.switches").min.x, "{z:?}");
+    assert!(z.max.x <= outline.max.x, "the value {z:?} is inside the outline {outline:?}");
+}
+
+/// #2747: in the Project panel an optional column's header edge drags to resize it, moving the
+/// next column, and a double-click gives it its default width again; dragging a header moves
+/// its column.
+#[test]
+fn project_columns_resize_and_move_by_dragging_headers() {
+    let mut h = harness(1400.0);
+    h.state_mut().ui.start_screen = false;
+    // The narrowest Name column leaves room for the optional columns.
+    h.state_mut().ui.project_name_w = Some(1.0);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("type"));
+    let size0 = rect(&h, "project.sort.size").min.x;
+    let edge = rect(&h, "project.column.type.edge").center();
+    drag(&mut h, edge, edge + vec2(40.0, 0.0));
+    assert!(rect(&h, "project.sort.size").min.x > size0 + 20.0, "the Size column moved right");
+    let edge = rect(&h, "project.column.type.edge").center();
+    h.input_mut().events.push(Event::PointerMoved(edge));
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+    assert!(h.state().ui.project_col_widths.is_empty());
+    assert!((rect(&h, "project.sort.size").min.x - size0).abs() < 1.0);
+    // A drag that takes the edge out of the header and back: the column keeps following it.
+    let edge = rect(&h, "project.column.type.edge").center();
+    let out = pos2(rect(&h, "project.columns").max.x + 150.0, edge.y);
+    drag_path(&mut h, &[edge, out, edge + vec2(20.0, 0.0)]);
+    let w = h.state().ui.project_col_widths["type"];
+    assert!(w < 84.0 + 30.0, "the drag back narrowed the column again: {w}");
+    // Focused, an edge resizes its column with Left / Right Arrow, the Name column's too.
+    h.get_by_label("Resize the Type column").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowLeft);
+    assert!((h.state().ui.project_col_widths["type"] - (w - 10.0)).abs() < 0.01);
+    // Widened by keys until its edge leaves the header, it still narrows by keys.
+    for key in [egui::Key::ArrowRight, egui::Key::ArrowLeft] {
+        for _ in 0..60 {
+            for pressed in [true, false] {
+                h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+            }
+        }
+        h.run_steps(3);
+        if key == egui::Key::ArrowRight {
+            assert!(h.state().auto.find("project.column.type.edge").is_none(), "an edge outside the header is not offered to automation");
+        }
+    }
+    assert!((h.state().ui.project_col_widths["type"] - (w - 10.0)).abs() < 0.01);
+    h.state_mut().ui.project_name_w = Some(140.0);
+    h.get_by_label("Resize the Name column").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowLeft);
+    assert_eq!(h.state().ui.project_name_w, Some(130.0));
+
+    // Drag the Size header onto the left half of the Type header.
+    let size = rect(&h, "project.sort.size");
+    let ty = rect(&h, "project.sort.type");
+    drag(&mut h, pos2(size.min.x + 8.0, size.center().y), pos2(ty.min.x + 5.0, ty.center().y));
+    assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("size"));
+    h.run_steps(2);
+    assert!(rect(&h, "project.sort.size").max.x <= rect(&h, "project.sort.type").min.x + 1.0);
+    // The same through the command (keyboard and automation); a hidden column can't move.
+    let ctx = h.ctx.clone();
+    let r = effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "project.moveColumn", json!({"column": "fps", "before": "size"})).unwrap();
+    assert_eq!(r["order"][0], "fps");
+    assert!(effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "project.moveColumn", json!({"column": "path"})).is_err());
 }
 
 /// The Project panel's Name column edge drags to resize the column, and a double-click on the

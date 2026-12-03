@@ -61,6 +61,21 @@ pub(crate) fn name_value(r: &Response, label: &str, value: &str) {
     });
 }
 
+/// A slider set to `value` (shown as a whole number), with `description` saying how to move it.
+/// It takes the screen reader's own increase and decrease requests; the caller counts them
+/// (`InputState::num_accesskit_action_requests`).
+pub(crate) fn slider(r: &Response, label: &str, value: f32, description: &str) {
+    node(r, |n| {
+        n.set_role(Role::Slider);
+        n.add_action(egui::accesskit::Action::Increment);
+        n.add_action(egui::accesskit::Action::Decrement);
+        n.set_label(label);
+        n.set_numeric_value(f64::from(value));
+        n.set_value(format!("{value:.0}"));
+        n.set_description(description);
+    });
+}
+
 /// A push button; `enabled` false marks it disabled for assistive technology (it stays visible).
 pub(crate) fn button(r: &Response, label: &str, enabled: bool) {
     node(r, |n| {
