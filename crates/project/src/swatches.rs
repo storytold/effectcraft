@@ -321,8 +321,64 @@ pub fn sync(before: &Project, p: &mut Project) -> usize {
     sync_properties(before, p, table_changed, &colours) + sync_solids(before, p, &colours)
 }
 
+/// What an edit's first swatch sync leaves for the second, which follows the Essential Graphics
+/// sync ([`sync_edit`] and [`Synced::resync`]).
+pub struct Synced {
+    colours: HashMap<SwatchId, [f64; 4]>,
+    /// Every comp as the first pass left it.
+    comps: Vec<(ItemId, std::sync::Arc<crate::Comp>)>,
+}
+
+/// [`sync`] for an edit, which does nothing when neither `before` nor `p` has swatches: links to
+/// swatches that aren't there are dropped when a file is read ([`repair`]) and an import relinks
+/// them, so none are left to fix. Gives what [`Synced::resync`] needs, or `None` when the edited
+/// project has no swatch to link to (the first pass has then unlinked everything).
+///
+/// Call it before the Essential Properties follow their comps, whose copies of a linked colour
+/// (the control's targets) the second pass has to check, so `resync` after them.
+pub fn sync_edit(before: &Project, p: &mut Project) -> Option<Synced> {
+    if before.swatches.is_empty() && p.swatches.is_empty() {
+        return None;
+    }
+    let table_changed = p.swatches != before.swatches || p.settings.working_space != before.settings.working_space;
+    let colours = p.swatches.linked_colours(&p.settings);
+    sync_properties(before, p, table_changed, &colours);
+    sync_solids(before, p, &colours);
+    if colours.is_empty() {
+        return None;
+    }
+    let comps = p
+        .items
+        .iter()
+        .filter_map(|(id, it)| match &it.kind {
+            ItemKind::Comp(c) => Some((*id, std::sync::Arc::clone(c))),
+            _ => None,
+        })
+        .collect();
+    Some(Synced { colours, comps })
+}
+
+impl Synced {
+    /// The second pass: a control whose targets the Essential Properties keep equal has written the
+    /// others, so a linked colour in a comp they changed is checked against the comp as the first
+    /// pass left it. Comps they left alone, and solids (they never touch), are not looked at.
+    pub fn resync(self, p: &mut Project) -> usize {
+        let mut fixes = Vec::new();
+        for (cid, old) in &self.comps {
+            let Some(ItemKind::Comp(comp)) = p.items.get(cid).map(|it| &it.kind) else { continue };
+            if std::sync::Arc::ptr_eq(old, comp) {
+                continue;
+            }
+            collect_fixes(*cid, comp, Some(old), false, &self.colours, &mut fixes);
+        }
+        apply_fixes(p, fixes)
+    }
+}
+
+type Fixes = Vec<(ItemId, LayerId, Uid, Fix)>;
+
 fn sync_properties(before: &Project, p: &mut Project, table_changed: bool, colours: &HashMap<SwatchId, [f64; 4]>) -> usize {
-    let mut fixes: Vec<(ItemId, LayerId, Uid, Fix)> = Vec::new();
+    let mut fixes: Fixes = Vec::new();
     for (cid, item) in &p.items {
         let ItemKind::Comp(comp) = &item.kind else { continue };
         let old = before.items.get(cid).and_then(|it| match &it.kind {
@@ -333,31 +389,41 @@ fn sync_properties(before: &Project, p: &mut Project, table_changed: bool, colou
         if unchanged && !table_changed {
             continue;
         }
-        for l in comp.layers.iter() {
-            let old_layer = if unchanged { None } else { old.and_then(|o| o.layer(l.id)) };
-            l.props.walk("", &mut |_, pr| {
-                let Some(id) = pr.swatch else { return };
-                let (Value::Color(v), Some(c)) = (&pr.value, colours.get(&id).copied()) else {
-                    fixes.push((*cid, l.id, pr.uid, Fix::Unlink));
-                    return;
-                };
-                // A linked colour has no keyframes of its own (they wait), so keyframes or a value
-                // that changed in this edit while the link stayed were written: what was written
-                // wins.
-                let was = old_layer.and_then(|ol| ol.props.find(pr.uid)).filter(|op| op.swatch == Some(id));
-                let fix = if !pr.keys.is_empty() {
-                    Fix::Unlink
-                } else if *v == c {
-                    return;
-                } else if was.is_some_and(|op| op.value != pr.value) {
-                    Fix::Unlink
-                } else {
-                    Fix::Write(c)
-                };
-                fixes.push((*cid, l.id, pr.uid, fix));
-            });
-        }
+        collect_fixes(*cid, comp, old.map(|o| &**o), unchanged, colours, &mut fixes);
     }
+    apply_fixes(p, fixes)
+}
+
+/// What each linked value of `comp` needs, given `old`, the comp before the edit (`unchanged`: it
+/// is the same comp, so nothing in it was written).
+fn collect_fixes(cid: ItemId, comp: &crate::Comp, old: Option<&crate::Comp>, unchanged: bool, colours: &HashMap<SwatchId, [f64; 4]>, fixes: &mut Fixes) {
+    for l in comp.layers.iter() {
+        let old_layer = if unchanged { None } else { old.and_then(|o| o.layer(l.id)) };
+        l.props.for_each_prop(&mut |pr| {
+            let Some(id) = pr.swatch else { return };
+            let (Value::Color(v), Some(c)) = (&pr.value, colours.get(&id).copied()) else {
+                fixes.push((cid, l.id, pr.uid, Fix::Unlink));
+                return;
+            };
+            // A linked colour has no keyframes of its own (they wait), so keyframes or a value
+            // that changed in this edit while the link stayed were written: what was written
+            // wins.
+            let was = old_layer.and_then(|ol| ol.props.find(pr.uid)).filter(|op| op.swatch == Some(id));
+            let fix = if !pr.keys.is_empty() {
+                Fix::Unlink
+            } else if *v == c {
+                return;
+            } else if was.is_some_and(|op| op.value != pr.value) {
+                Fix::Unlink
+            } else {
+                Fix::Write(c)
+            };
+            fixes.push((cid, l.id, pr.uid, fix));
+        });
+    }
+}
+
+fn apply_fixes(p: &mut Project, fixes: Fixes) -> usize {
     let mut fixed = 0;
     for (cid, lid, uid, fix) in fixes {
         let Some(pr) = p.comp_mut(cid).and_then(|c| c.layer_mut(lid)).and_then(|l| l.props.find_mut(uid)) else { continue };
