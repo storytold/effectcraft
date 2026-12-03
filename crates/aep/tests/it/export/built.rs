@@ -248,7 +248,8 @@ fn solid_options_carry_the_version_and_size_after_effects_writes() {
     }
     let (mut p, c, _) = simple();
     add_layer(&mut p, c, "N", LayerSource::Null, (100, 100));
-    let file = parse(&export_all(&p).bytes).expect("parse");
+    let exported = export_all(&p);
+    let file = parse(&exported.bytes).expect("parse");
     let mut optis = Vec::new();
     solid_optis(&file.chunks, &mut optis);
     assert_eq!(optis.len(), 2, "the solid and the null's hidden solid");
