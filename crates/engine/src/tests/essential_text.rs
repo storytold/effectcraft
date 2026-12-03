@@ -410,6 +410,36 @@ fn time_reversing_identical_keys_keeps_each_keys_style() {
     assert_eq!(k[1].1.fill, [0.0, 1.0, 0.0, 1.0], "the follower, now last, turns green");
 }
 
+/// Transform Keyframes moves the selected follower past the untouched identical owner (a time
+/// offset): each key keeps its own base, so only the follower turns green.
+#[test]
+fn transforming_a_follower_past_an_identical_owner_keeps_each_keys_style() {
+    let (mut s, bubble, text, _, main, inst, uid) = follower_and_identical_owner();
+    s.execute("keys.transform", json!({"timeOffset": 1.0})).unwrap();
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k.iter().map(|k| k.0).collect::<Vec<_>>(), vec![0.5, 1.0]);
+    assert_eq!(k[0].1.fill, [1.0, 0.0, 0.0, 1.0], "the untouched owner stays red");
+    assert_eq!(k[1].1.fill, [0.0, 1.0, 0.0, 1.0], "the transformed follower turns green");
+}
+
+/// A copy of the owner is pasted over the follower: it replaces that key and its base, and, like
+/// any copy of a key that owns its red, stays red with the owner. The follower's base used to
+/// stay at that time, so the pasted copy followed the master.
+#[test]
+fn pasting_a_copy_of_an_owner_over_a_follower_leaves_the_copy_its_own_style() {
+    let (mut s, bubble, text, _, main, inst, uid) = follower_and_identical_owner();
+    s.state.selected_keys = vec![crate::KeyRef { layer: LayerId(inst), prop: uid, time: effectcraft_time::Tick::from_seconds_f64(0.5) }];
+    s.execute("keys.copy", json!({})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("keys.paste", json!({})).unwrap();
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k.iter().map(|k| k.0).collect::<Vec<_>>(), vec![0.0, 0.5]);
+    assert_eq!(k[0].1.fill, [1.0, 0.0, 0.0, 1.0], "the pasted copy of the owner stays red");
+    assert_eq!(k[1].1.fill, [1.0, 0.0, 0.0, 1.0], "the owner stays red");
+}
+
 /// Two keys on an override at 0 s and 0.5 s: (session, bubble, text layer, control, main,
 /// instance, property uid). `first` is the value of the first key, `second` of the second.
 fn two_keys(first: impl FnOnce(TextDoc) -> TextDoc, second: impl FnOnce(TextDoc) -> TextDoc) -> (Session, ItemId, u64, u64, ItemId, u64, u64) {

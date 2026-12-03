@@ -1191,6 +1191,14 @@ pub(crate) fn text_base_owners(project: &effectcraft_project::Project, cid: Item
         .collect()
 }
 
+/// For each of the edited properties `edited` (layer, property), the property whose style bases
+/// the edit carries along: its [`text_base_owners`] entry, except that a mirror of a source
+/// control that is edited too leaves the shared bases to the source's keys (they win over the
+/// mirror's when the edit is synced). The result is in the order of `edited`.
+pub(crate) fn carrying_owners(owners: &TextBaseOwners, edited: &[(LayerId, Uid)]) -> Vec<Option<Uid>> {
+    edited.iter().map(|&(lid, uid)| owners.get(&(lid, uid)).copied().filter(|owner| *owner == uid || !edited.contains(&(lid, *owner)))).collect()
+}
+
 /// Move keys `from` to the layer times `to` gives (from a key's layer and layer time). A key
 /// landing on another key of its property replaces it, roving keys follow their neighbours and
 /// keys of locked layers stay. Returns the keys' new references in `from`'s order: the selection
@@ -1210,8 +1218,7 @@ pub(crate) fn move_key_refs(
     // A mirror and its source control share one set of bases: they move once, with the source's
     // keys when those move too (they win over the mirror's when the edit is synced).
     let mut carried_owners = std::collections::HashSet::new();
-    let owner_of = |lid, uid| owners.get(&(lid, uid)).copied().filter(|owner| *owner == uid || !groups.contains_key(&(lid, *owner)));
-    let carries: Vec<_> = groups.keys().map(|&(lid, uid)| owner_of(lid, uid)).collect();
+    let carries = carrying_owners(owners, &groups.keys().copied().collect::<Vec<_>>());
     for (((lid, uid), times), owner) in groups.into_iter().zip(carries) {
         let Some(l) = comp.layer_mut(lid) else { continue };
         let at = |time| KeyRef { layer: lid, prop: uid, time };

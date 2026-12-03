@@ -218,8 +218,8 @@ pub struct EssentialBase {
     /// own (a new key) starts from: the master as it was at the last sync.
     pub doc: Box<effectcraft_keyframe::TextDoc>,
     /// A keyframed override: each key's own base, so what one key followed never makes another
-    /// key's own value count as following. Moving, deleting and time-reversing keys carry these
-    /// (`essential::carry_text_key_bases`); otherwise a key's base is found by its value (a value
+    /// key's own value count as following. Moving, deleting, time-reversing, transforming and
+    /// pasting keys carry these (`essential::carry_text_key_bases`); otherwise a key's base is found by its value (a value
     /// match beats a time match; keys of equal value pair in time order) and else by its time.
     /// The full rule (more keys of a value than bases, copies) is on `essential::key_bases`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

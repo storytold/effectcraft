@@ -17,8 +17,9 @@
 //!   the attributes it changed itself; the others follow the master's restyles. A Set of an
 //!   overridden Source Text rebases what it changed ([`TextDoc::rebase`]), so the value set
 //!   stays the instance's own. A keyframed override has a base per key
-//!   ([`EssentialBase::keys`]). Moving, deleting and time-reversing keys carry each key's base
-//!   with it ([`carry_text_key_bases`]), and the last key deleted or the key sampled when the stopwatch
+//!   ([`EssentialBase::keys`]). Moving, deleting, time-reversing and transforming keys carry each
+//!   key's base with it, and a key pasted over another takes its place
+//!   ([`carry_text_key_bases`]). The last key deleted or the key sampled when the stopwatch
 //!   is turned off leaves its base to the static value ([`keep_text_key_base`]); keys that look
 //!   identical can own different styles. Other edits that retime keys find a key's base by the
 //!   value recorded with it, then by time.
@@ -796,10 +797,10 @@ fn mark_overrides(before: &Project, after: &mut Project) {
 /// a copy of them) when they all have the same one, else (just added) it starts from the master
 /// as it is now.
 ///
-/// Moving, deleting and time-reversing keys retime or drop their bases in the same edit
-/// ([`carry_text_key_bases`]), so there each key finds its own base at its time. Edits that don't
-/// carry them leave only time and value to go by: two keys of equal value that trade times
-/// cannot be told apart, so the bases stay with the times.
+/// Moving, deleting, time-reversing, transforming and pasting keys retime or drop their bases in
+/// the same edit ([`carry_text_key_bases`]), so there each key finds its own base at its time.
+/// An edit that doesn't carry them leaves only time and value to go by: two keys of equal value
+/// that trade times cannot be told apart, so the bases stay with the times.
 fn key_bases(keys: &[Keyframe], bases: &[EssentialKeyBase]) -> Vec<Option<usize>> {
     let mut ordered: Vec<_> = bases.iter().enumerate().collect();
     ordered.sort_by_key(|(_, base)| base.time);
