@@ -247,14 +247,7 @@ pub(crate) fn modal_fit(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &
 
 /// [`modal_fit`] that remembers a user-dragged size (clamped to `[min_size, modal_space]`) via a
 /// bottom-right resize grip.
-fn modal_resizable(
-    ctx: &egui::Context,
-    title: &str,
-    default_size: egui::Vec2,
-    min_size: egui::Vec2,
-    t: &Tokens,
-    body: impl FnOnce(&mut egui::Ui, f32),
-) {
+fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, min_size: egui::Vec2, t: &Tokens, body: impl FnOnce(&mut egui::Ui, f32)) {
     let space = modal_space(ctx);
     let id = egui::Id::unique(("modal", title));
     let size_id = id.with("size");
