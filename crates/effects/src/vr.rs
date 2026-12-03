@@ -62,7 +62,7 @@ pub fn cpu_only(id: &str, pr: &crate::Params) -> bool {
         "ec.vr.converter" => off("outputFrameWidth", 0.0) || pr.b("invertRotation"),
         "ec.vr.spheretoplane" => off("inputFormat", 0.0) || off("outputFrameWidth", 0.0) || off("outputFrameRatio", 0.0) || pr.b("invertRotation"),
         "ec.vr.planetosphere" => {
-            pr.e("frameLayout") != 0
+            (pr.e("frameLayout") != 0 && split_eyes(pr))
                 || ["stereoDisparity", "rotateProjection/tilt", "rotateProjection/pan", "rotateProjection/roll"].iter().any(|k| off(k, 0.0))
         }
         "ec.vr.fractalnoise" => ["subSettings/subTilt", "subSettings/subPan", "subSettings/subRoll"].iter().any(|k| off(k, 0.0)),
@@ -140,7 +140,8 @@ fn per_eye_to(img: &Image, layout: u32, out: (u32, u32), f: impl Fn(&Image, usiz
 /// Where an eye of `w` x `h` pixels sits on its full-sphere canvas when the frame covers only
 /// `hf` x `vf` degrees: (work scale, work eye size, canvas size, offset of the eye in the canvas).
 /// A very narrow field would need a canvas many times the frame, so the work resolution drops
-/// (scale below 1) to keep the canvas at most four times the frame's pixels.
+/// (scale below 1) to keep the canvas at most [`fov_canvas_budget`] pixels: four times the
+/// frame's, after the work size is rounded to whole pixels.
 struct FovCanvas {
     k: f64,
     eye: (u32, u32),
@@ -148,12 +149,41 @@ struct FovCanvas {
     at: (i64, i64),
 }
 
+/// Most pixels the full-sphere canvas of a `w` x `h` eye may have for a field `fh` x `fv` times
+/// smaller than the sphere: four times the eye's, but never less than the canvas of a one-pixel
+/// eye (a frame only a few pixels big cannot shrink below one pixel; that canvas is at most
+/// 360 x 180).
+fn fov_canvas_budget(w: u32, h: u32, fh: f64, fv: f64) -> u64 {
+    let one = (fh.round().max(1.0) as u64).saturating_mul(fv.round().max(1.0) as u64);
+    (u64::from(w).saturating_mul(u64::from(h)).saturating_mul(4)).max(one)
+}
+
 fn fov_canvas(w: u32, h: u32, hf: f64, vf: f64) -> FovCanvas {
-    let (fh, fv) = (360.0 / hf, 180.0 / vf);
-    let k = if fh * fv > 4.0 { (4.0 / (fh * fv)).sqrt() } else { 1.0 };
-    let (sw, sh) = (((w as f64 * k).round() as u32).max(1), ((h as f64 * k).round() as u32).max(1));
-    let (cw, ch) = (((sw as f64 * fh).round() as u32).max(sw), ((sh as f64 * fv).round() as u32).max(sh));
-    FovCanvas { k, eye: (sw, sh), canvas: (cw, ch), at: (((cw - sw) / 2) as i64, ((ch - sh) / 2) as i64) }
+    let (fh, fv) = (360.0 / hf.clamp(1.0, 360.0), 180.0 / vf.clamp(1.0, 180.0));
+    let budget = fov_canvas_budget(w, h, fh, fv);
+    let size = |k: f64| {
+        let (sw, sh) = (((w as f64 * k).round() as u32).clamp(1, w.max(1)), ((h as f64 * k).round() as u32).clamp(1, h.max(1)));
+        let (cw, ch) = (((sw as f64 * fh).round() as u32).max(sw), ((sh as f64 * fv).round() as u32).max(sh));
+        ((sw, sh), (cw, ch))
+    };
+    let mut k = if fh * fv > 4.0 { (4.0 / (fh * fv)).sqrt() } else { 1.0 };
+    let (mut eye, mut canvas) = size(k);
+    // Rounding to whole pixels, and the one-pixel minimum, can push the canvas past the budget:
+    // shrink the work scale until it fits (a one-pixel eye always does).
+    for _ in 0..32 {
+        let px = u64::from(canvas.0) * u64::from(canvas.1);
+        if px <= budget {
+            break;
+        }
+        k *= (budget as f64 / px as f64).sqrt() * 0.99;
+        (eye, canvas) = size(k);
+    }
+    if u64::from(canvas.0) * u64::from(canvas.1) > budget {
+        (eye, canvas) = size(0.0);
+        k = f64::from(eye.0) / f64::from(w.max(1));
+    }
+    let at = (i64::from((canvas.0 - eye.0) / 2), i64::from((canvas.1 - eye.1) / 2));
+    FovCanvas { k, eye, canvas, at }
 }
 
 /// [`per_eye`] for a frame covering only part of the sphere (see [`fov_params`]): each eye is
@@ -467,14 +497,22 @@ impl Proj {
         let (w, h) = (img.width as f64, img.height as f64);
         match self.pos(d, w, h) {
             None => [0.0; 4],
-            Some((x, y, None)) => {
+            Some((x, y, r)) => self.sample_at(img, x, y, r),
+        }
+    }
+
+    /// Sample image `img` (in this projection) at frame position (x, y), staying inside the cube
+    /// face `r` when there is one (see [`Proj::pos`]).
+    fn sample_at(&self, img: &Image, x: f64, y: f64, r: Option<[f64; 4]>) -> Px {
+        match r {
+            None => {
                 if self.kind == 0 {
                     sample_equi(img, x, y)
                 } else {
                     img.sample_bilinear_clamped(x, y)
                 }
             }
-            Some((x, y, Some(r))) => {
+            Some(r) => {
                 // Stay inside the face so neighbouring faces don't bleed in: clamp to the pixel centres
                 // inside it, lower edge inclusive and upper edge exclusive like `Proj::dir` assigns
                 // them (a face edge off the pixel grid must not pull in the pixel it cuts through).
@@ -506,6 +544,89 @@ pub fn convert(src: &Image, from: Proj, to: Proj, w: u32, h: u32, rot: Option<&[
                 }
                 None => [0.0; 4],
             };
+        }
+    });
+    out
+}
+
+/// Most sub-samples per output pixel along each axis when [`convert_filtered`] shrinks.
+const MAX_FOOTPRINT_TAPS: usize = 8;
+
+/// A source position and the cube face to stay in (see [`Proj::pos`]); None when not visible.
+type SrcPos = Option<(f64, f64, Option<[f64; 4]>)>;
+
+/// [`convert`] that keeps minification filtering: where an output pixel covers more than one
+/// source pixel (a large panorama rendered to a smaller frame, or a part of the projection that
+/// is squeezed), it averages a grid of samples spread over that pixel's footprint in the source
+/// instead of reading one bilinear sample, so fine detail averages out rather than aliasing or
+/// disappearing. The footprint is measured from the source positions of the neighbouring output
+/// pixels, and every sample stays in the source eye it is given and in the cube face the pixel's
+/// centre falls in. Where the source is not shrunk this is exactly [`convert`].
+pub fn convert_filtered(src: &Image, from: Proj, to: Proj, w: u32, h: u32, rot: Option<&[[f64; 3]; 3]>) -> Image {
+    let mut out = Image::new(w, h);
+    let (fw, fh) = (w as f64, h as f64);
+    let (sw, sh) = (src.width as f64, src.height as f64);
+    // Source position (and cube face) seen at output position (x, y).
+    let at = |x: f64, y: f64| -> SrcPos {
+        let d = to.dir(x, y, fw, fh)?;
+        let d = match rot {
+            Some(m) => mtv(m, d),
+            None => d,
+        };
+        from.pos(d, sw, sh)
+    };
+    // Source step between two output positions, when both are visible and on the same face.
+    let step = |a: &SrcPos, b: &SrcPos| -> Option<[f64; 2]> {
+        let (&(ax, ay, ar), &(bx, by, br)) = (a.as_ref()?, b.as_ref()?);
+        if ar != br {
+            return None;
+        }
+        let mut dx = bx - ax;
+        if from.kind == 0 && sw > 0.0 {
+            // Equirectangular wraps around: the short way round the seam.
+            dx = (dx + sw / 2.0).rem_euclid(sw) - sw / 2.0;
+        }
+        Some([dx, by - ay])
+    };
+    let taps = |j: [f64; 2]| {
+        let n = j[0].hypot(j[1]).round();
+        if n.is_finite() { (n as usize).clamp(1, MAX_FOOTPRINT_TAPS) } else { 1 }
+    };
+    out.rows_mut().for_each(|(y, row)| {
+        let cy = y as f64 + 0.5;
+        // This row's positions (one past the end, for the last pixel's step) and the next row's.
+        let here: Vec<SrcPos> = (0..=row.len()).map(|x| at(x as f64 + 0.5, cy)).collect();
+        let below: Vec<SrcPos> = (0..row.len()).map(|x| at(x as f64 + 0.5, cy + 1.0)).collect();
+        for (x, px) in row.iter_mut().enumerate() {
+            let Some(Some((sx, sy, r))) = here.get(x).copied() else {
+                *px = [0.0; 4];
+                continue;
+            };
+            let p0 = Some((sx, sy, r));
+            let jx = here
+                .get(x + 1)
+                .and_then(|n| step(&p0, n))
+                .or_else(|| x.checked_sub(1).and_then(|i| here.get(i)).and_then(|p| step(p, &p0)))
+                .unwrap_or([0.0; 2]);
+            let jy = below.get(x).and_then(|n| step(&p0, n)).or_else(|| step(&at(x as f64 + 0.5, cy - 1.0), &p0)).unwrap_or([0.0; 2]);
+            let (nx, ny) = (taps(jx), taps(jy));
+            if nx == 1 && ny == 1 {
+                *px = from.sample_at(src, sx, sy, r);
+                continue;
+            }
+            let mut acc = [0.0f32; 4];
+            for j in 0..ny {
+                let v = (j as f64 + 0.5) / ny as f64 - 0.5;
+                for i in 0..nx {
+                    let u = (i as f64 + 0.5) / nx as f64 - 0.5;
+                    let s = from.sample_at(src, sx + jx[0] * u + jy[0] * v, sy + jx[1] * u + jy[1] * v, r);
+                    for (a, c) in acc.iter_mut().zip(s) {
+                        *a += c;
+                    }
+                }
+            }
+            let inv = 1.0 / (nx * ny) as f32;
+            *px = acc.map(|a| a * inv);
         }
     });
     out
@@ -825,7 +946,18 @@ fn vr_converter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let target = frame_target(&b, width);
     let size = target.map_or((b.img.width, b.img.height), |(w, h, _)| (w, h));
-    b.img = per_eye_to(&b.img, layout(ctx), size, |e, _, (dw, dh)| convert(e, from, to, dw, dh, Some(&m)));
+    // A frame of another size keeps minification filtering (the GPU renderer never resizes, so
+    // frame-sized conversions stay as it renders them).
+    let resized = target.is_some();
+    b.img =
+        per_eye_to(
+            &b.img,
+            layout(ctx),
+            size,
+            |e, _, (dw, dh)| {
+                if resized { convert_filtered(e, from, to, dw, dh, Some(&m)) } else { convert(e, from, to, dw, dh, Some(&m)) }
+            },
+        );
     grow_frame(&mut b, target);
     b
 }
@@ -854,7 +986,8 @@ fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
         } else {
             (w, h)
         };
-        let view = convert(e, from, flat, fw, fh, Some(&m));
+        // As in VR Converter, a resized frame keeps minification filtering.
+        let view = if target.is_some() { convert_filtered(e, from, flat, fw, fh, Some(&m)) } else { convert(e, from, flat, fw, fh, Some(&m)) };
         if (fw, fh) == (w, h) {
             return view;
         }
@@ -870,19 +1003,30 @@ fn vr_sphere_to_plane(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// VR Plane to Sphere's hidden Split Eyes version flag: whether the instance places the picture
+/// on each eye of a stereo Frame Layout. Instances saved before it existed (the flag is missing,
+/// or a loaded project's upgrade sets it off, see `migrate::legacy_default`) keep rendering the
+/// whole frame as one sphere, as they always did; new instances split the eyes.
+fn split_eyes(pr: &crate::Params) -> bool {
+    pr.get("splitEyes").is_some_and(Value::as_bool)
+}
+
 fn vr_plane_to_sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // The layer is a flat picture placed on the sphere, Scale degrees wide.
     let fov = ctx.params.f("scale").clamp(1.0, 179.0);
     let (tilt, pan, roll) = (ctx.params.f("tilt"), ctx.params.f("pan"), ctx.params.f("roll"));
     // Rotate Projection turns the whole sphere after the picture is placed on it.
     let proj = rotation(gf(ctx, "rotateProjection/tilt", 0.0), gf(ctx, "rotateProjection/pan", 0.0), gf(ctx, "rotateProjection/roll", 0.0));
+    // Instances made before the picture was placed per eye render the frame as one sphere
+    // whatever its Frame Layout (see [`split_eyes`]).
+    let lay = if split_eyes(ctx.params) { layout(ctx) } else { 0 };
     // Stereo Disparity: the two eyes see the picture this many degrees apart.
-    let disparity = if layout(ctx) == 0 { 0.0 } else { gf(ctx, "stereoDisparity", 0.0) };
+    let disparity = if lay == 0 { 0.0 } else { gf(ctx, "stereoDisparity", 0.0) };
     let feather = (ctx.params.f("feather") / 100.0).clamp(0.0, 1.0);
     let flat = Proj { kind: 5, fov };
     let eq = Proj { kind: 0, fov: 360.0 };
     let (hf, vf) = fov_of(ctx.params);
-    b.img = per_eye(&b.img, layout(ctx), |src, eye| {
+    b.img = per_eye(&b.img, lay, |src, eye| {
         let half = if eye == 0 { -disparity / 2.0 } else { disparity / 2.0 };
         let m = mm(&proj, &rotation(tilt, pan + half, roll));
         // The picture is the whole flat source; only the sphere it is placed on is the canvas
@@ -1216,16 +1360,35 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let restricted = g("target/radius", 0.0) > 0.0;
     let radius = g("target/radius", 0.0).to_radians() * poi_scale;
     let feather = g("target/feather", 0.0).to_radians() * poi_scale;
+    // How much of the glitch reaches direction `d` (Target Point; 1 everywhere when unrestricted).
+    let reach = |d: V3| {
+        if !restricted {
+            return 1.0;
+        }
+        let mut a = angle(d, target);
+        if aspect != 1.0 {
+            // POI Aspect: vertical distances count aspect times as much.
+            let (lx, ly) = (dot(d, t_right), dot(d, t_up));
+            let n = lx.hypot(ly);
+            if n > 1e-9 {
+                a *= lx.hypot(ly * aspect) / n;
+            }
+        }
+        if a <= radius {
+            1.0
+        } else if feather > 0.0 {
+            (1.0 - (a - radius) / feather).clamp(0.0, 1.0)
+        } else {
+            0.0
+        }
+    };
     b.img = per_eye_fov(ctx, &b.img, |e, eye, k| {
         let (w, h) = (e.width as f64, e.height as f64);
         let noise_cell = (noise_px * k).max(1.0);
-        // Scanline Spacing is in layer pixels, and a scanline is one layer row tall: on the reduced
-        // work image the lines are `k` times as far apart and thin, so a work row takes the share of
-        // it that a scanline covers (the whole row at full size, where this is the plain modulo).
-        let work_spacing = spacing as f64 * k;
-        // Scanline length covered on [0, t): whole periods plus the part of the current one.
-        let covered = |t: f64| (t / work_spacing).floor() * k + (t % work_spacing).min(k);
-        let scan_cover = |y: u32| (covered(y as f64 + 1.0) - covered(y as f64)).clamp(0.0, 1.0);
+        // Scanlines are one layer row tall, Scanline Spacing layer rows apart: on a reduced work
+        // image (k < 1) they are finer than its rows, so they are drawn afterwards at the eye's
+        // own resolution (see `scanlines_at_eye_resolution`) and not here.
+        let work_scan = if k < 1.0 { 0.0 } else { scan };
         let bands = (complexity.round() / scale_y).max(1.0);
         let block_w = (w * scale_x).max(1.0);
         // (geometry shift, colour split, zoom) of one band / block at a point in time.
@@ -1262,7 +1425,7 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o = Image::new(e.width, e.height);
         o.rows_mut().for_each(|(y, row)| {
             let band = ((y as f64 / h) * bands + trans_y).floor() as i64 as u32;
-            let dark = 1.0 - scan * 0.5 * scan_cover(y as u32) as f32;
+            let dark = if y % spacing == 0 { 1.0 - work_scan * 0.5 } else { 1.0 };
             let mut cached: Option<(u32, [f64; 3], [f64; 3])> = None;
             for (x, px) in row.iter_mut().enumerate() {
                 let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -1278,27 +1441,7 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 };
                 let (shift, split) = (pg[0], pc[1]);
                 let (dx, dy) = (shift * w * 0.15 * hdisp, shift * h * 0.15 * vdisp);
-                let k = if restricted {
-                    let d = equi_dir(fx, fy, w, h);
-                    let mut a = angle(d, target);
-                    if aspect != 1.0 {
-                        // POI Aspect: vertical distances count aspect times as much.
-                        let (lx, ly) = (dot(d, t_right), dot(d, t_up));
-                        let n = lx.hypot(ly);
-                        if n > 1e-9 {
-                            a *= lx.hypot(ly * aspect) / n;
-                        }
-                    }
-                    if a <= radius {
-                        1.0
-                    } else if feather > 0.0 {
-                        (1.0 - (a - radius) / feather).clamp(0.0, 1.0)
-                    } else {
-                        0.0
-                    }
-                } else {
-                    1.0
-                };
+                let k = if restricted { reach(equi_dir(fx, fy, w, h)) } else { 1.0 };
                 let orig = e.data[y * e.width as usize + x];
                 if k <= 0.0 {
                     *px = orig;
@@ -1333,7 +1476,51 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
         });
         o
     });
+    if scan > 0.0 {
+        b.img = scanlines_at_eye_resolution(ctx, b.img, scan, spacing, &reach);
+    }
     b
+}
+
+/// VR Digital Glitch's scanlines for eyes that were glitched on a reduced work image (a very
+/// narrow field of view, see [`FovCanvas`]): every `spacing`-th row of the eye itself darkens by
+/// `scan` / 2, scaled by how much of the glitch reaches it (`reach` of the row's direction on the
+/// full-sphere canvas the eye sits in). Eyes worked on at full size already have their scanlines.
+fn scanlines_at_eye_resolution(ctx: &EffectCtx, img: Image, scan: f32, spacing: usize, reach: &(impl Fn(V3) -> f64 + Sync)) -> Image {
+    let (hf, vf) = fov_of(ctx.params);
+    if hf >= 360.0 && vf >= 180.0 {
+        return img;
+    }
+    per_eye(&img, layout(ctx), |e, _| {
+        let mut o = e.clone();
+        if e.width == 0 || e.height == 0 {
+            return o;
+        }
+        let c = fov_canvas(e.width, e.height, hf, vf);
+        if c.k >= 1.0 {
+            return o;
+        }
+        // Eye pixel → position on the work canvas the glitch's directions were taken on.
+        let (kx, ky) = (c.eye.0 as f64 / e.width as f64, c.eye.1 as f64 / e.height as f64);
+        let (cw, ch) = (c.canvas.0 as f64, c.canvas.1 as f64);
+        o.rows_mut().for_each(|(y, row)| {
+            if y % spacing.max(1) != 0 {
+                return;
+            }
+            let cy = c.at.1 as f64 + (y as f64 + 0.5) * ky;
+            for (x, px) in row.iter_mut().enumerate() {
+                let k = reach(equi_dir(c.at.0 as f64 + (x as f64 + 0.5) * kx, cy, cw, ch));
+                if k <= 0.0 {
+                    continue;
+                }
+                let d = 1.0 - scan * 0.5 * k as f32;
+                for v in px.iter_mut().take(3) {
+                    *v *= d;
+                }
+            }
+        });
+        o
+    })
 }
 
 fn ang(id: &'static str, name: &'static str) -> crate::ParamSpec {
@@ -1526,6 +1713,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 ang("rotateProjection/tilt", "Projection Tilt (X Axis)"),
                 ang("rotateProjection/pan", "Projection Pan (Y Axis)"),
                 ang("rotateProjection/roll", "Projection Roll (Z Axis)"),
+                // Version flag, see [`split_eyes`].
+                p("splitEyes", "Split Eyes", Value::Bool(true), ParamUi::Hidden),
             ],
             vr_plane_to_sphere,
         ),
@@ -1699,6 +1888,101 @@ mod tests {
         // So does a very narrow field, where a work row spans several scanlines.
         let narrow = mean([20.0, 10.0]);
         assert!((full - narrow).abs() < 0.03, "{full} vs {narrow}");
+    }
+
+    #[test]
+    fn partial_field_canvas_stays_within_its_pixel_budget() {
+        // A 4000 x 1 strip at 10 x 170 degrees: the work height rounds up to one pixel, which
+        // used to give a 46656 x 1 canvas against a 16000 pixel budget.
+        let c = fov_canvas(4000, 1, 10.0, 170.0);
+        assert!(u64::from(c.canvas.0) * u64::from(c.canvas.1) <= 16_000, "{:?}", c.canvas);
+        for (w, h) in [(4000u32, 1u32), (1, 4000), (1, 1), (2, 1), (7, 3), (33, 5), (640, 360), (1920, 1080), (4096, 2048)] {
+            for (hf, vf) in [(1.0, 1.0), (10.0, 170.0), (350.0, 2.0), (33.3, 17.7), (90.0, 45.0), (180.0, 90.0), (200.0, 100.0), (359.0, 179.0)] {
+                let (fh, fv) = (360.0 / hf, 180.0 / vf);
+                let c = fov_canvas(w, h, hf, vf);
+                let px = u64::from(c.canvas.0) * u64::from(c.canvas.1);
+                assert!(px <= fov_canvas_budget(w, h, fh, fv), "{w}x{h} at {hf}x{vf}: canvas {:?}", c.canvas);
+                assert!(px <= (4 * u64::from(w) * u64::from(h)).max(360 * 180), "{w}x{h} at {hf}x{vf}: canvas {:?}", c.canvas);
+                assert!((1..=w).contains(&c.eye.0) && (1..=h).contains(&c.eye.1), "{w}x{h} at {hf}x{vf}: eye {:?}", c.eye);
+                assert!(c.canvas.0 >= c.eye.0 && c.canvas.1 >= c.eye.1);
+                assert!(c.k > 0.0 && c.k <= 1.0);
+            }
+        }
+        // Effects on such a strip still render at its size.
+        let strip = sphere_img(400, 1);
+        let vals = [("blurriness", num(5.0)), ("horizontalFieldOfView", num(10.0)), ("verticalFieldOfView", num(170.0))];
+        let out = run_fx("ec.vr.blur", &vals, strip, 0.0, EffectEnv::default()).img;
+        assert_eq!((out.width, out.height), (400, 1));
+    }
+
+    #[test]
+    fn partial_field_scanlines_alternate_at_the_default_spacing() {
+        let mut img = Image::new(128, 64);
+        img.data.iter_mut().for_each(|p| *p = [0.5, 0.5, 0.5, 1.0]);
+        // A 90 x 45 field works at half resolution; with only scanlines on, the default spacing
+        // of 2 must still darken every other output row, not tint the whole picture evenly.
+        let run = |scan: f64, radius: f64| {
+            let vals = [
+                ("geometricDistortion", num(0.0)),
+                ("colorDistortion", num(0.0)),
+                ("scanlines", num(scan)),
+                ("target/radius", num(radius)),
+                ("horizontalFieldOfView", num(90.0)),
+                ("verticalFieldOfView", num(45.0)),
+            ];
+            run_fx("ec.vr.digitalglitch", &vals, img.clone(), 0.0, EffectEnv::default()).img
+        };
+        let off = run(0.0, 0.0);
+        let ratio = |i: &Image, x: u32, y: u32| i.get(x as i64, y as i64)[0] / off.get(x as i64, y as i64)[0].max(1e-9);
+        let on = run(100.0, 0.0);
+        for y in 0..64u32 {
+            let want = if y % 2 == 0 { 0.5 } else { 1.0 };
+            for x in [0u32, 40, 64, 127] {
+                assert!((ratio(&on, x, y) - want).abs() < 1e-3, "row {y} column {x}: {}", ratio(&on, x, y));
+            }
+        }
+        // Target Point still limits them: a 10 degree region at the front darkens the middle
+        // rows but not the frame's sides, 45 degrees away.
+        let t = run(100.0, 10.0);
+        assert!((ratio(&t, 64, 32) - 0.5).abs() < 1e-3, "{}", ratio(&t, 64, 32));
+        assert!((ratio(&t, 64, 33) - 1.0).abs() < 1e-3, "{}", ratio(&t, 64, 33));
+        assert!((ratio(&t, 0, 32) - 1.0).abs() < 1e-3, "{}", ratio(&t, 0, 32));
+    }
+
+    #[test]
+    fn shrinking_output_frame_width_keeps_minification_filtering() {
+        // A one-pixel dark line every four columns of a 512 x 256 panorama.
+        let mut img = Image::new(512, 256);
+        for y in 0..256 {
+            for x in 0..512 {
+                let v = if x % 4 == 0 { 0.0 } else { 1.0 };
+                img.set(x, y, [v, v, v, 1.0]);
+            }
+        }
+        // Equirectangular to equirectangular at a quarter of the width: each output pixel covers
+        // four source columns, one of them dark, so the lines average to an even 75% grey
+        // instead of vanishing (one bilinear sample reads only the two light columns between).
+        let eq = run_fx(
+            "ec.vr.converter",
+            &[("sourceProjection", Value::Enum(0)), ("targetProjection", Value::Enum(0)), ("outputFrameWidth", num(128.0))],
+            img.clone(),
+            0.0,
+            EffectEnv::default(),
+        )
+        .img;
+        assert_eq!((eq.width, eq.height), (128, 64));
+        for (i, p) in eq.data.iter().enumerate() {
+            assert!((p[0] - 0.75).abs() < 0.02 && (p[3] - 1.0).abs() < 1e-4, "pixel {i}: {p:?}");
+        }
+        // Sphere to Plane shrinking a wide view the same way: in the middle of the view, where an
+        // output pixel spans several lines, every pixel is a mix of the lines and the gaps, never
+        // a clean gap or a clean line (towards the sides the flat view magnifies again).
+        let plane = run_fx("ec.vr.spheretoplane", &[("horizontalFov", num(120.0)), ("outputFrameWidth", num(32.0))], img, 0.0, EffectEnv::default()).img;
+        assert_eq!((plane.width, plane.height), (32, 16));
+        for x in 8..24 {
+            let p = plane.get(x, 8);
+            assert!((0.55..=0.95).contains(&p[0]), "column {x}: {p:?}");
+        }
     }
 
     #[test]
