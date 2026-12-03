@@ -384,41 +384,22 @@ fn rec709_decode(v: f32) -> f32 {
 /// Parameter ids of one hue/saturation curve.
 struct HueCurveIds {
     active: &'static str,
-    selector: &'static str,
     curve: &'static str,
 }
 
-const fn hue_curve(active: &'static str, selector: &'static str, curve: &'static str) -> HueCurveIds {
-    HueCurveIds { active, selector, curve }
+const fn hue_curve(active: &'static str, curve: &'static str) -> HueCurveIds {
+    HueCurveIds { active, curve }
 }
 
-/// The hue/saturation curves: ids, curve name, selector name.
-const HUE_CURVES: [(HueCurveIds, &str, &str); 5] = [
-    (
-        hue_curve("curves/hueSaturationCurves/hueVsSatActive", "curves/hueSaturationCurves/hueVsSatSelector", "curves/hueSaturationCurves/hueVsSat"),
-        "Hue vs Sat",
-        "Hue (vs Sat) Selector",
-    ),
-    (
-        hue_curve("curves/hueSaturationCurves/hueVsHueActive", "curves/hueSaturationCurves/hueVsHueSelector", "curves/hueSaturationCurves/hueVsHue"),
-        "Hue vs Hue",
-        "Hue (vs Hue) Selector",
-    ),
-    (
-        hue_curve("curves/hueSaturationCurves/hueVsLumaActive", "curves/hueSaturationCurves/hueVsLumaSelector", "curves/hueSaturationCurves/hueVsLuma"),
-        "Hue vs Luma",
-        "Hue (vs Luma) Selector",
-    ),
-    (
-        hue_curve("curves/hueSaturationCurves/lumaVsSatActive", "curves/hueSaturationCurves/lumaVsSatSelector", "curves/hueSaturationCurves/lumaVsSat"),
-        "Luma vs Sat",
-        "Luma (vs Sat) Selector",
-    ),
-    (
-        hue_curve("curves/hueSaturationCurves/satVsSatActive", "curves/hueSaturationCurves/satVsSatSelector", "curves/hueSaturationCurves/satVsSat"),
-        "Sat vs Sat",
-        "Sat (vs Sat) Selector",
-    ),
+/// The hue/saturation curves: ids and curve name. After Effects also shows a colour Selector
+/// above each curve, an eyedropper that adds points to it; it is left out until the curve editor
+/// can add those points (#4368): a stored colour that changes nothing would only mislead.
+const HUE_CURVES: [(HueCurveIds, &str); 5] = [
+    (hue_curve("curves/hueSaturationCurves/hueVsSatActive", "curves/hueSaturationCurves/hueVsSat"), "Hue vs Sat"),
+    (hue_curve("curves/hueSaturationCurves/hueVsHueActive", "curves/hueSaturationCurves/hueVsHue"), "Hue vs Hue"),
+    (hue_curve("curves/hueSaturationCurves/hueVsLumaActive", "curves/hueSaturationCurves/hueVsLuma"), "Hue vs Luma"),
+    (hue_curve("curves/hueSaturationCurves/lumaVsSatActive", "curves/hueSaturationCurves/lumaVsSat"), "Luma vs Sat"),
+    (hue_curve("curves/hueSaturationCurves/satVsSatActive", "curves/hueSaturationCurves/satVsSat"), "Sat vs Sat"),
 ];
 
 /// HSL Secondary's Show Mask styles.
@@ -929,14 +910,9 @@ pub fn specs() -> Vec<EffectSpec> {
         pts("curves/rgbCurves/green", "Green Curve", "0,0 1,1"),
         pts("curves/rgbCurves/blue", "Blue Curve", "0,0 1,1"),
     ]);
-    // Each hue/saturation curve: Active, the colour its points were last picked from with the
-    // eyedropper (transparent = none), the curve.
-    for (ids, name, selector) in HUE_CURVES {
-        lum.extend([
-            p(ids.active, "Active", Value::Bool(true), ParamUi::Checkbox),
-            p(ids.selector, selector, Value::Color([0.0; 4]), ParamUi::Color),
-            pts(ids.curve, name, ""),
-        ]);
+    // Each hue/saturation curve: Active, the curve.
+    for (ids, name) in HUE_CURVES {
+        lum.extend([p(ids.active, "Active", Value::Bool(true), ParamUi::Checkbox), pts(ids.curve, name, "")]);
     }
     lum.extend([
         p("colorWheels/active", "Active", Value::Bool(true), ParamUi::Checkbox),
@@ -1310,11 +1286,12 @@ mod tests {
         assert!(pos("curves/rgbCurves/hdrRange") < pos("curves/rgbCurves/master"));
         for c in ["hueVsSat", "hueVsHue", "hueVsLuma", "lumaVsSat", "satVsSat"] {
             let curve = pos(&format!("curves/hueSaturationCurves/{c}"));
-            assert_eq!(
-                [pos(&format!("curves/hueSaturationCurves/{c}Active")), pos(&format!("curves/hueSaturationCurves/{c}Selector"))],
-                [curve - 2, curve - 1]
-            );
+            assert_eq!(pos(&format!("curves/hueSaturationCurves/{c}Active")), curve - 1);
         }
+        // The curves' colour Selectors are left out: picking one adds points to its curve in
+        // After Effects, which the curve editor can't do yet, so they would change nothing.
+        let inert: Vec<&str> = ids.iter().copied().filter(|id| id.ends_with("Selector")).collect();
+        assert!(inert.is_empty(), "{inert:?}");
         assert!(pos("colorWheels/hdrWhite") < pos("colorWheels/shadowsWheel"));
         assert!(
             pos("hslSecondary/key/setColor") < pos("hslSecondary/key/addColor") && pos("hslSecondary/key/removeColor") < pos("hslSecondary/key/hueEnabled")
@@ -1436,7 +1413,6 @@ mod tests {
         let added = |id: &str| {
             id.ends_with("active")
                 || id.ends_with("Active")
-                || id.ends_with("Selector")
                 || id.ends_with("Color")
                 || id.contains("customGrade")
                 || ["basicCorrection/whiteBalance/whiteBalance", "creative/colorSpace", "curves/rgbCurves/hdrRange", "colorWheels/hdrWhite"].contains(&id)

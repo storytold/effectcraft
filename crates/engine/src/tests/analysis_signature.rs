@@ -103,7 +103,47 @@ fn legacy_roto_keys_hash_the_0_24_blurriness_range() {
     let blur = layer.effects().and_then(|fx| fx.groups().find(|g| is_blur(&g.kind))).expect("the fixture has a Gaussian Blur above the Roto Brush");
     let mut as_0_24 = blur.clone();
     as_0_24.get_mut("blurriness").unwrap().ui = ParamUi::Slider { min: 0.0, max: 3000.0, slider_min: 0.0, slider_max: 50.0, decimals: 1 };
-    assert_eq!(crate::analysis::frames_key::legacy::effect_text(blur), format!("{as_0_24:?}"));
+    assert_eq!(crate::analysis::frames_key::legacy::effect_text(blur, [0.0; 2]), format!("{as_0_24:?}"));
+}
+
+/// `analysed-0.24.ecproj` with a Curl Noise in its 0.24.1 flat layout between the Gaussian Blur
+/// and the Roto Brush, and the Roto Brush key 0.24.1's key code gives it (#4368).
+const CURL_0_24: &str = include_str!("fixtures/analysed-curl-0.24.ecproj");
+const ROTO_INPUT_CURL_0_24: &str = "aee4af1d23193670";
+const CURL: u64 = 121;
+
+/// #4368: opening moves the Curl Noise's flat controls into After Effects' groups and adds its new
+/// controls at their defaults. The Roto Brush below keeps the analysis its 0.24.1 key covers,
+/// after edits and a save, and a render-affecting change to the Curl Noise still clears it.
+#[test]
+fn legacy_roto_keys_survive_curl_noise_moving_into_groups() {
+    let mut s = open(CURL_0_24);
+    let curl = |s: &Session| s.project.comp(COMP).unwrap().layer(CLIP).unwrap().props.find_group(CURL).unwrap().clone();
+    assert!(curl(&s).sub("output").is_some() && curl(&s).get("view").is_none(), "migrated into the groups");
+    let before = saved(&s);
+    assert_eq!(before[2], ("saved frozen".into(), ROTO_INPUT_CURL_0_24.into()));
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before);
+    // Saved (grouped now) and reopened, the key still matches.
+    let mut s = open(&s.project.to_json());
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before);
+
+    for (path, value) in [
+        ("effects/#4/curlNoise/curlGeneration/swirl", json!(50)),
+        ("effects/#4/output/contrast", json!(150)),
+        ("effects/#4/output/channel", json!(2)),
+        ("effects/#4/output/displacementAmount", json!(10)),
+    ] {
+        s.execute_checked("prop.set", json!({"layer": CLIP.0, "path": path, "value": value})).unwrap();
+        let after = saved(&s);
+        assert_eq!(after[2].0, "", "{path} keeps the frozen matte");
+        assert_ne!(after[2].1, ROTO_INPUT_CURL_0_24, "{path}");
+        // The Curl Noise is below the Warp Stabilizer and the 3D Camera Tracker.
+        assert_eq!(after[..2], before[..2], "{path}");
+        s.execute_checked("edit.undo", json!({})).unwrap();
+        assert_eq!(saved(&s), before, "{path}");
+    }
 }
 
 /// The text keys are made from today, written field by field (#3536). It changes only when this
