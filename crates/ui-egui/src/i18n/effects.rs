@@ -2311,7 +2311,7 @@ const BOSNIAN: &[Row] = &[
     ("ec.distort.transform", "Transform", "Transformacija"),
     ("ec.generate.checkerboard", "Checkerboard", "Sahovnica"),
     ("ec.generate.circle", "Circle", "Krug"),
-    ("ec.generate.fractalnoise", "Fractal Noise", "Fraktalni šum"),
+    ("ec.noise.fractal", "Fractal Noise", "Fraktalni šum"),
     ("ec.generate.grid", "Grid", "Mreža"),
     ("ec.key.colorkey", "Color Key", "Ključ boje"),
     ("ec.key.luma", "Luma Key", "Ključ lumina"),
