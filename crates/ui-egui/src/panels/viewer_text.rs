@@ -797,19 +797,32 @@ fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
     [2.0 * r[0] - moved[0], 2.0 * r[1] - moved[1], w, h]
 }
 
-/// The anchor-point change that keeps paragraph text `doc` of layer `id` where it is when its box
+/// The `prop.set` steps that keep paragraph text `doc` of layer `id` where it is when its box
 /// goes: point text lays out from the layer origin, so the first line moves by the difference and
-/// the anchor moves with it. `None` when the text has no line or the anchor is not known.
-fn point_text_anchor(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Option<[f64; 3]> {
+/// the anchor moves with it. A keyed Anchor Point moves every key by that same difference, so the
+/// animation stays as it was; an unkeyed one is set once. Empty when the text has no line or the
+/// anchor is not known.
+fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<Value> {
     let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
-    let before = first_line(doc)?;
     let mut point = doc.clone();
     point.box_size = None;
-    let after = first_line(&point)?;
-    let comp = app.session.active_comp()?;
-    let layer = comp.layer(LayerId(id))?;
-    let anchor = layer.props.prop("transform/anchor")?.value_at(layer.layer_time(app.session.time())).as_vec3();
-    Some([anchor[0] + after[0] - before[0], anchor[1] + after[1] - before[1], anchor[2]])
+    let (Some(before), Some(after)) = (first_line(doc), first_line(&point)) else { return Vec::new() };
+    let delta = [after[0] - before[0], after[1] - before[1]];
+    let Some(comp) = app.session.active_comp() else { return Vec::new() };
+    let Some(layer) = comp.layer(LayerId(id)) else { return Vec::new() };
+    let Some(anchor) = layer.props.prop("transform/anchor") else { return Vec::new() };
+    let moved = |v: [f64; 3]| [v[0] + delta[0], v[1] + delta[1], v[2]];
+    let step = |value: [f64; 3], time: Option<f64>| {
+        let mut p = json!({"layer": id, "path": "transform/anchor", "value": value});
+        if let Some(t) = time {
+            p["time"] = json!(t);
+        }
+        json!({"command": "prop.set", "params": p})
+    };
+    if anchor.keys.is_empty() {
+        return vec![step(moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3()), None)];
+    }
+    anchor.keys.iter().map(|k| step(moved(k.value.as_vec3()), Some(k.time.seconds()))).collect()
 }
 
 /// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
@@ -858,9 +871,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
                 steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
             } else {
                 steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": Value::Null}}));
-                if let Some(anchor) = point_text_anchor(app, *id, doc) {
-                    steps.push(json!({"command": "prop.set", "params": {"layer": id, "path": "transform/anchor", "value": anchor}}));
-                }
+                steps.extend(point_text_anchor_steps(app, *id, doc));
             }
         }
         if !steps.is_empty() {
