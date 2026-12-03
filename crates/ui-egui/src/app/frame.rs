@@ -24,10 +24,27 @@ impl EffectcraftApp {
     /// in their order, ahead of the retries and new requests (#3328: a backlog of slow requests
     /// kept the window from painting until all had run).
     fn drain_control(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(rx) = self.control_rx.take() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        let agents = match self.agents.as_mut() {
+            Some(agents) => {
+                agents.sync(&craft_ui::runtime::windows::WindowHost::of(ctx));
+                true
+            }
+            None => false,
+        };
+        #[cfg(target_arch = "wasm32")]
+        let agents = false;
+        let rx = self.control_rx.take();
+        if rx.is_none() && !agents {
+            return;
+        }
         let mut reqs: Vec<(ControlRequest, Option<f64>)> = std::mem::take(&mut self.control_backlog);
         reqs.extend(std::mem::take(&mut self.deferred).into_iter().map(|(req, deadline)| (req, Some(deadline))));
-        while let Ok(req) = rx.try_recv() {
+        while let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            reqs.push((req, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Some(req) = self.agents.as_mut().and_then(crate::agents::Agents::next_request) {
             reqs.push((req, None));
         }
         let started = web_time::Instant::now();
@@ -44,7 +61,21 @@ impl EffectcraftApp {
             // (a request's three seconds of retries count from when it first ran)
             let deadline = deadline.unwrap_or(now + 3.0);
             let reply = req.reply.clone();
-            match control::handle(self, ctx, &req, now) {
+            // An agent's request runs behind its gate; input it queues keeps the gate until a UI
+            // pass has applied it (`agent_input`).
+            let queued = self.synthetic.len();
+            let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
+            let outer = match &gate {
+                Some(gate) => self.session.command_gate.replace(gate.clone()),
+                None => self.session.command_gate.clone(),
+            };
+            let outcome = control::handle(self, ctx, &req, now);
+            self.session.command_gate = outer;
+            if gate.is_some() && self.synthetic.len() > queued {
+                self.agent_input = gate;
+                self.session.command_gate = self.agent_input.clone();
+            }
+            match outcome {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
@@ -86,7 +117,7 @@ impl EffectcraftApp {
         if !self.control_backlog.is_empty() {
             ctx.request_repaint();
         }
-        self.control_rx = Some(rx);
+        self.control_rx = rx;
         self.finish_job_waiters(ctx);
     }
 
@@ -467,6 +498,10 @@ impl EffectcraftApp {
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
+        // The agent's input has all been applied: what runs next is the person's again.
+        if self.synthetic.is_empty() && self.agent_input.take().is_some() {
+            self.session.command_gate = None;
+        }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass
         // egui throws away cannot produce an early success reply.
@@ -716,7 +751,7 @@ impl EffectcraftApp {
             let last: f64 = ctx.data(|d| d.get_temp(key)).unwrap_or(0.0);
             if now - last >= 10.0 {
                 ctx.data_mut(|d| d.insert_temp(key, now));
-                match self.session.execute("file.watchFolder.poll", serde_json::json!({})) {
+                match self.session.without_gate(|s| s.execute("file.watchFolder.poll", serde_json::json!({}))) {
                     Ok(r) => {
                         if let Some(n) = r["rendered"].as_array().map(Vec::len).filter(|n| *n > 0) {
                             self.ui.status = format!("Watch Folder: rendered {n} project(s)");

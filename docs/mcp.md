@@ -1,7 +1,15 @@
 # MCP conventions
 
-Run `effectcraft-cli mcp` for a headless session, or `effectcraft-cli mcp --bridge 9877`
-to use the desktop app's control channel. Existing ports are unchanged.
+Run `effectcraft-cli mcp`: it reaches the open EffectCraft window while the ArtCraft Launcher's
+Settings › AI agents switch lets agents use EffectCraft, and runs headless otherwise
+([agents.md](agents.md#agents-in-the-open-window)). `--headless` always runs headless, and
+`--when-closed launch|headless|error` chooses what happens while EffectCraft is closed.
+`effectcraft-cli mcp --bridge 9877` (deprecated) still drives a desktop app started with
+`--control 9877`.
+
+`agent_folders` (no arguments) names the folders the session's file commands may use:
+`read_folder` and `write_folder`, or `unrestricted: true` for a session started without
+automation roots.
 
 ## Confining file access
 

@@ -18,6 +18,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::EFFECTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod audio;
 pub mod automation;
 pub mod bench;
@@ -385,6 +387,12 @@ pub struct EffectcraftApp {
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<agents::Agents>,
+    /// The gate of the agent whose queued input is still being applied: the commands that input
+    /// runs are the agent's, and stay inside its agent folders.
+    pub(crate) agent_input: Option<effectcraft_engine::CommandGate>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).

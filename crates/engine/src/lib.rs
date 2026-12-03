@@ -298,7 +298,15 @@ pub struct Session {
     /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
     /// writes with one, #3328).
     pub output_guards: std::sync::atomic::AtomicU64,
+    /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
+    /// while it runs an agent's request, so the agent stays inside its agent folders.
+    pub command_gate: Option<CommandGate>,
 }
+
+/// A check run before a command (id, params), with the session to look things up in: `Err` refuses
+/// the command with that reason. While it runs, the session has no gate, so the commands it runs
+/// to look things up aren't checked again.
+pub type CommandGate = Arc<dyn Fn(&mut Session, &str, &Value) -> std::result::Result<(), String> + Send + Sync>;
 
 /// The count behind [`Session::running_for_script`]; only the engine changes it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -431,6 +439,7 @@ impl Default for Session {
             aux_needs: None,
             script_calls: ScriptCalls::default(),
             output_guards: Default::default(),
+            command_gate: None,
         }
     }
 }

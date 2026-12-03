@@ -704,3 +704,118 @@ fn an_element_that_moves_while_the_ui_settles_is_captured_where_it_is() {
     assert_eq!(value["ok"], true, "{value}");
     assert_eq!((value["result"]["width"].as_u64(), value["result"]["height"].as_u64()), (Some(300), Some(200)), "{value}");
 }
+
+// ---------------------------------------------------------------- agents in the open window
+
+/// What an agent may do when its folder is `root`: commands and files that name a `path` only
+/// inside it (the desktop app builds the real one from `effectcraft_automation::confine`).
+fn agent_scope(root: &std::path::Path) -> Arc<control::AgentScope> {
+    let root = root.canonicalize().unwrap();
+    let inside = {
+        let root = root.clone();
+        move |path: &str| if std::path::Path::new(path).starts_with(&root) { Ok(()) } else { Err(format!("cannot write `{path}`: outside the agent folders")) }
+    };
+    let gate_inside = inside.clone();
+    let gate: effectcraft_engine::CommandGate =
+        Arc::new(move |_: &mut Session, _: &str, params: &serde_json::Value| params.get("path").and_then(|p| p.as_str()).map_or(Ok(()), &gate_inside));
+    Arc::new(control::AgentScope { gate, check_write: Box::new(inside), folders: json!({"write_folder": root}) })
+}
+
+/// Queues an agent's request with `scope`; its reply.
+fn send_agent(
+    app: &mut EffectcraftApp,
+    scope: &Arc<control::AgentScope>,
+    method: &str,
+    params: serde_json::Value,
+) -> std::sync::mpsc::Receiver<serde_json::Value> {
+    let (reply_tx, reply) = std::sync::mpsc::channel();
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(ControlRequest::for_agent(method.into(), params, reply_tx, scope.clone())).unwrap();
+    app.control_rx = Some(rx);
+    reply
+}
+
+#[test]
+fn an_agents_request_stays_inside_its_agent_folders() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let (agent_dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let scope = agent_scope(agent_dir.path());
+    let save = |path: &std::path::Path| json!({"command": "file.saveAs", "params": {"path": path.to_string_lossy()}});
+    let outside = other.path().join("outside.ecproj");
+    let reply = send_agent(&mut app, &scope, "engine.execute", save(&outside));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert_eq!(value["ok"], false, "{value}");
+    assert!(!outside.exists(), "the agent saved outside its folder");
+    assert!(app.session.command_gate.is_none(), "the gate outlived the agent's request");
+    let inside = agent_dir.path().canonicalize().unwrap().join("inside.ecproj");
+    let reply = send_agent(&mut app, &scope, "engine.execute", save(&inside));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(inside.exists());
+    // A screenshot or frame file outside is refused; a frame without one comes back inline.
+    let shot = other.path().join("shot.png");
+    for method in ["ui.screenshot", "render.frame"] {
+        let reply = send_agent(&mut app, &scope, method, json!({"path": shot.to_string_lossy()}));
+        hidden_tick(&mut app, &ctx, &frame);
+        let value = reply.try_recv().unwrap();
+        assert!(value["error"].as_str().is_some_and(|e| e.contains("outside the agent folders")), "{method}: {value}");
+    }
+    let reply = send_agent(&mut app, &scope, "render.frame", json!({"max_side": 16}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert!(value["result"]["png"].is_string() && value["result"].get("path").is_none(), "{value}");
+    // The person's own channel isn't confined.
+    let reply = send(&mut app, "engine.execute", save(&outside));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(outside.exists());
+}
+
+#[test]
+fn agent_folders_names_the_agents_folders_and_the_persons_channel_is_unrestricted() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let reply = send_agent(&mut app, &agent_scope(agent_dir.path()), control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert_eq!(value["result"]["write_folder"].as_str().map(std::path::PathBuf::from), Some(agent_dir.path().canonicalize().unwrap()), "{value}");
+    let reply = send(&mut app, control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"], true);
+}
+
+#[test]
+fn input_an_agent_queues_runs_behind_its_gate_until_a_pass_applied_it() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let agent_dir = tempfile::tempdir().unwrap();
+    let reply = send_agent(&mut app, &agent_scope(agent_dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.session.command_gate.is_some(), "the commands the agent's key runs must stay inside its folders");
+    let mut passes = 0;
+    while reply.try_recv().is_err() {
+        passes += 1;
+        assert!(passes < 40, "the key must be applied within a few passes");
+        let mut raw = raw(egui::vec2(800.0, 480.0));
+        pass(&mut app, &ctx, &frame, &mut raw);
+    }
+    assert!(app.session.command_gate.is_none(), "after the agent's input, what runs is the person's again");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn agents_cannot_change_the_agent_settings() {
+    let ctx = headless();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    app.session.command_gate = Some(agent_scope(agent_dir.path()).gate.clone());
+    let e = crate::menus::invoke(&mut app, &ctx, crate::agents::SETTINGS_COMMAND, json!({"writeRoot": "/"})).unwrap_err();
+    assert!(e.contains("Agents can't change the agent settings"), "{e}");
+}

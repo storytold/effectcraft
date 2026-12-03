@@ -526,8 +526,15 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
                 "render.frame" => render_frame(&session, p),
                 "ui.screenshot" => {
                     let png = crate::encode_png(8, 8, vec![128; 256], 0).unwrap();
-                    std::fs::write(p["path"].as_str().unwrap(), png).unwrap();
-                    json!({"ok": true, "result": {"path": p["path"]}})
+                    match p["path"].as_str() {
+                        Some(path) => {
+                            std::fs::write(path, png).unwrap();
+                            json!({"ok": true, "result": {"path": path}})
+                        }
+                        // `base64: true`: the PNG inline, as the app answers it.
+                        None if p["base64"] == true => json!({"ok": true, "result": {"png": base64::encode(&png)}}),
+                        None => json!({"ok": false, "error": "ui.screenshot: give `path` or `base64`"}),
+                    }
                 }
                 "ui.key" => json!({"ok": true, "result": null}),
                 m => json!({"ok": false, "error": format!("unknown method `{m}`")}),

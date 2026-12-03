@@ -15,7 +15,8 @@
 //! - `ui.viewer.locate {x, y}`: screen point of a comp pixel; `ui.viewer.hit {x, y}`: comp pixel at a screen point
 //! - `ui.timeline.locate {layer, time?}`: screen point of a layer bar (at a comp time)
 //! - `ui.playback {action: play|stop|toggle}`
-//! - `ui.screenshot {path?, panel?, id?}`: PNG of the window (or one panel / element, resolved when the capture is issued)
+//! - `ui.screenshot {path?, base64?, panel?, id?}`: PNG of the window (or one panel / element, resolved when the capture is issued)
+//! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //! - `render.frame {comp?, time?, max_side?, path?, base64?}`: PNG of a comp frame rendered by the session
 //! - `ui.resize {width, height}` / `ui.focus` / `app.quit {force?}` (a modified project asks to save first unless `force`)
 //!
@@ -41,6 +42,32 @@ pub struct ControlRequest {
     /// timeout): a request not begun by then is not run (#3328: requests that had timed out ran
     /// later, one after another, and a client that went on sending kept the window busy).
     pub abandoned: Arc<std::sync::atomic::AtomicBool>,
+    /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
+    /// do. `None` for the person's own channel (`--control`).
+    pub agent: Option<Arc<AgentScope>>,
+}
+
+/// The control method `effectcraft-cli mcp`'s `agent_folders` tool calls.
+pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
+
+/// The `agent_folders` answer on the person's own channel (`--control`), which isn't confined.
+fn unrestricted_folders() -> Value {
+    json!({
+        "read_folder": null,
+        "write_folder": null,
+        "unrestricted": true,
+        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+    })
+}
+
+/// What an agent's requests may do in the open window: the commands they run, and the input they
+/// queue while it is applied, pass `gate` (the agent folders, as a headless agent session checks
+/// them); files they name to write must pass `check_write`.
+pub struct AgentScope {
+    pub gate: effectcraft_engine::CommandGate,
+    pub check_write: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    /// The `agent_folders` answer: the folders the requests may use.
+    pub folders: Value,
 }
 
 impl ControlRequest {
@@ -48,7 +75,12 @@ impl ControlRequest {
     /// receive the UI thread's reply.
     pub fn new(method: impl Into<String>, params: Value) -> (Self, std::sync::mpsc::Receiver<Value>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { method: method.into(), params, reply: tx, abandoned: Default::default() }, rx)
+        (Self { method: method.into(), params, reply: tx, abandoned: Default::default(), agent: None }, rx)
+    }
+
+    /// An agent's request answered on `reply`, which may do what `scope` allows.
+    pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
+        Self { method, params, reply, abandoned: Default::default(), agent: Some(scope) }
     }
 
     /// Whether the sender stopped waiting for the reply ([`ControlRequest::abandoned`]).
@@ -240,15 +272,48 @@ pub fn handle(app: &mut EffectcraftApp, ctx: &egui::Context, req: &ControlReques
     {
         return err(effectcraft_engine::scriptui::RENDER_WAIT_MESSAGE);
     }
-    match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, &req.method, p),
+    if req.method == AGENT_FOLDERS_METHOD {
+        return ok(req.agent.as_ref().map_or_else(unrestricted_folders, |scope| scope.folders.clone()));
+    }
+    if let Some(scope) = &req.agent {
+        match agent_paths(&req.method, p, scope) {
+            Ok(Some(p)) => return handle_method(app, ctx, &req.method, &p, now),
+            Ok(None) => {}
+            Err(e) => return err(e),
+        }
+    }
+    handle_method(app, ctx, &req.method, p, now)
+}
+
+/// An agent's request that names a file to write: `Err` outside the agent folders. A screenshot
+/// or frame that names no file comes back inline (`Some` params) instead of going to a temporary
+/// file, which is outside them.
+fn agent_paths(method: &str, p: &Value, scope: &AgentScope) -> Result<Option<Value>, String> {
+    if !matches!(method, "ui.screenshot" | "render.frame") {
+        return Ok(None);
+    }
+    if let Some(path) = p.get("path").and_then(Value::as_str) {
+        (scope.check_write)(path)?;
+        return Ok(None);
+    }
+    let mut inline = p.clone();
+    if let Some(o) = inline.as_object_mut() {
+        o.insert("base64".into(), json!(true));
+        o.remove("write");
+    }
+    Ok(Some(inline))
+}
+
+fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p: &Value, now: f64) -> Outcome {
+    match method {
+        "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, method, p),
         "engine.commands" => engine_commands(app, p),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items(app)).unwrap_or_default()),
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.elements" => elements(app, p),
         "ui.set" => set_ui(app, ctx, p),
-        "ui.panel.show" | "ui.panel.close" => panel(app, &req.method, p),
-        "ui.click" | "ui.move" => click_or_move(app, &req.method, p),
+        "ui.panel.show" | "ui.panel.close" => panel(app, method, p),
+        "ui.click" | "ui.move" => click_or_move(app, method, p),
         "ui.drag" => drag(app, p),
         "ui.scroll" => scroll(app, p),
         "ui.key" => key(app, p),
@@ -738,7 +803,13 @@ fn screenshot(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outco
     }
     // Request a repaint without raising the window or taking keyboard focus.
     app.raise_for_control(ctx);
-    Outcome::Screenshot { path: s("path").map(str::to_string), target }
+    let inline = cfg!(target_arch = "wasm32") || p.get("base64").and_then(Value::as_bool).unwrap_or(false);
+    let path = match s("path") {
+        Some(path) => Some(path.to_string()),
+        None if inline => None,
+        None => Some(std::env::temp_dir().join("effectcraft-screenshot.png").to_string_lossy().to_string()),
+    };
+    Outcome::Screenshot { path, target }
 }
 
 /// Asks the viewport for an inner size of `width`×`height` pixels (default 1600×1000).
@@ -900,16 +971,15 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
             rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
         }
     }
-    if path.is_none() && cfg!(target_arch = "wasm32") {
-        // no file system on the web: inline PNG
+    let Some(path) = path else {
+        // Inline: the web has no file system, and an agent's screenshot stays out of other folders.
         return match encode_png(&rgba, cw as u32, ch as u32) {
             Ok(png) => json!({"ok": true, "result": {"png": base64(&png), "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e}),
         };
-    }
-    let path = path.map(str::to_string).unwrap_or_else(|| std::env::temp_dir().join("effectcraft-screenshot.png").to_string_lossy().to_string());
+    };
     match encode_png(&rgba, cw as u32, ch as u32) {
-        Ok(png) => match std::fs::write(&path, png) {
+        Ok(png) => match std::fs::write(path, png) {
             Ok(()) => json!({"ok": true, "result": {"path": path, "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         },

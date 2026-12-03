@@ -187,6 +187,35 @@ impl Confinement {
         Ok(Self { read, write })
     }
 
+    /// The read roots (resolved); the write roots may be read too.
+    pub fn read_roots(&self) -> &[PathBuf] {
+        &self.read
+    }
+
+    /// The write roots (resolved).
+    pub fn write_roots(&self) -> &[PathBuf] {
+        &self.write
+    }
+
+    /// The check the desktop app runs before each command of an agent's request
+    /// (`Session::command_gate`): [`Confinement::check_command`], with its lookups made in the
+    /// session the command runs in, as [`crate::Backend::exec`] makes them headless.
+    pub fn gate(self) -> effectcraft_engine::CommandGate {
+        Arc::new(move |session: &mut effectcraft_engine::Session, id: &str, params: &Value| {
+            let empty = Value::Object(Default::default());
+            let params = if params.is_null() { &empty } else { params };
+            for lookup in self.check_command(id, params).map_err(|e| e.to_string())? {
+                let query = match lookup {
+                    Lookup::ProjectFile | Lookup::QueueDefault => "project.summary",
+                    Lookup::RenderOutputs => "renderQueue.list",
+                };
+                let found = session.execute(query, empty.clone()).map_err(|e| e.to_string())?;
+                self.check_lookup(&lookup, &found).map_err(|e| e.to_string())?;
+            }
+            Ok(())
+        })
+    }
+
     fn roots(&self, access: Access) -> impl Iterator<Item = &PathBuf> {
         let read = if access == Access::Read { &self.read[..] } else { &[] };
         read.iter().chain(&self.write)

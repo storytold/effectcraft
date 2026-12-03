@@ -70,6 +70,9 @@ impl EffectcraftApp {
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input: None,
             deferred: vec![],
             control_backlog: vec![],
             control_budget: CONTROL_BUDGET,
@@ -157,6 +160,19 @@ impl EffectcraftApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
+    }
+
+    /// Lets agents into this window while the ArtCraft Launcher's switch names EffectCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the Agents page of Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
     }
 }
 

@@ -1,0 +1,159 @@
+//! Plain `effectcraft-cli mcp` ([`crate::agents::live`]): the open window while agents may use it,
+//! found through the connection file the window publishes; otherwise a session without a window.
+//! The window here is a fake that authenticates like the framework's control server
+//! (`craft_automation::security::ServerHandshake`) and records the methods it was sent.
+
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+
+use craft_automation::security::{AuthStep, ServerHandshake, generate_token};
+use craft_control::agents::{Connection, TOKEN_FILE, WhenAppClosed, write_connection};
+use serde_json::{Value, json};
+
+use crate::agents::{LiveConfig, live};
+use crate::{Backend, McpServer, Session};
+
+fn temp(tag: &str) -> PathBuf {
+    static N: AtomicUsize = AtomicUsize::new(0);
+    let d = std::env::temp_dir().join(format!("effectcraft-agents-{tag}-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+/// A window holding `token` on a loopback port: the methods it ran after authentication.
+fn fake_window(token: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let seen = Arc::new(Mutex::new(vec![]));
+    let log = seen.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let (token, log) = (token.clone(), log.clone());
+            std::thread::spawn(move || {
+                let mut out = stream.try_clone().unwrap();
+                let mut handshake = ServerHandshake::new();
+                let mut authenticated = false;
+                for line in BufReader::new(stream).lines().map_while(Result::ok) {
+                    if !authenticated {
+                        let (reply, step) = handshake.reply(&line, &token);
+                        writeln!(out, "{reply}").unwrap();
+                        match step {
+                            AuthStep::Authenticated => authenticated = true,
+                            AuthStep::Challenged => {}
+                            AuthStep::Rejected => return,
+                        }
+                        continue;
+                    }
+                    let req: Value = serde_json::from_str(&line).unwrap();
+                    let method = req["method"].as_str().unwrap_or_default().to_string();
+                    log.lock().unwrap().push(method.clone());
+                    writeln!(out, "{}", json!({"id": req["id"], "ok": true, "result": {"from": "window", "method": method}})).unwrap();
+                }
+            });
+        }
+    });
+    (port, seen)
+}
+
+/// Publishes a window on `port` in `dir` as the app does, its token file holding `token`.
+fn publish(dir: &Path, port: u16, token: &str) {
+    std::fs::write(dir.join(TOKEN_FILE), token).unwrap();
+    write_connection(dir, &Connection::new(port, dir.join(TOKEN_FILE), "EffectCraft test")).unwrap();
+}
+
+fn config(dir: &Path, allowed: fn() -> bool) -> LiveConfig {
+    let mut cfg = LiveConfig::new(dir.to_path_buf(), Box::new(|| Ok(Backend::headless(Session::default()))));
+    cfg.allowed = allowed;
+    cfg.default_folder = Some(dir.join("Agents").join("EffectCraft"));
+    cfg
+}
+
+fn allowed() -> bool {
+    true
+}
+
+fn not_allowed() -> bool {
+    false
+}
+
+#[test]
+fn without_the_switch_the_session_runs_headless_with_the_commands_folders() {
+    let dir = temp("off");
+    let mut b = live(config(&dir, not_allowed));
+    b.exec("comp.new", json!({"name": "Here"})).unwrap();
+    assert_eq!(b.exec("comp.info", json!({})).unwrap()["name"], "Here", "the comp is in this process's session");
+    // Not confined without roots, and it says so instead of naming no folder.
+    assert_eq!(b.agent_folders().unwrap()["unrestricted"], true);
+    // The command's folders confine it; the app's agent folder isn't used without the switch.
+    let roots = temp("off-roots");
+    let mut cfg = config(&dir, not_allowed);
+    cfg.read_roots = vec![roots.clone()];
+    cfg.write_root = Some(roots.clone());
+    let mut b = live(cfg);
+    let folders = b.agent_folders().unwrap();
+    assert_eq!(folders["write_folder"].as_str().map(PathBuf::from), Some(roots.canonicalize().unwrap()), "{folders}");
+    assert!(!dir.join("Agents").exists(), "the default agent folder was made for a session that doesn't use it");
+}
+
+#[test]
+fn with_the_switch_on_calls_reach_the_open_window() {
+    let dir = temp("on");
+    let token = generate_token().unwrap();
+    let (port, seen) = fake_window(token.clone());
+    publish(&dir, port, &token);
+    let mut b = live(config(&dir, allowed));
+    let r = b.exec("project.summary", json!({})).unwrap();
+    assert_eq!(r["from"], "window", "{r}");
+    assert_eq!(b.agent_folders().unwrap()["method"], crate::agents::FOLDERS_METHOD, "the window answers agent_folders");
+    assert_eq!(*seen.lock().unwrap(), ["engine.execute", crate::agents::FOLDERS_METHOD]);
+    // Every tool is listed, the window's included.
+    let mut server = McpServer::new(live(config(&dir, allowed)));
+    let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    let tools: Value = serde_json::from_str(&server.handle_line(&line).unwrap()).unwrap();
+    let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(names.contains(&"screenshot") && names.contains(&"agent_folders"), "{names:?}");
+}
+
+#[test]
+fn a_listener_that_cannot_prove_it_holds_the_token_gets_nothing() {
+    let dir = temp("token");
+    let (port, seen) = fake_window(generate_token().unwrap());
+    // The token file names another token than the listener holds (a program on a stale port).
+    publish(&dir, port, &generate_token().unwrap());
+    let mut b = live(config(&dir, allowed));
+    let e = b.exec("project.summary", json!({})).unwrap_err().to_string();
+    assert!(e.contains("could not prove"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "a request reached a listener without the token: {:?}", seen.lock().unwrap());
+}
+
+#[test]
+fn a_closed_app_follows_the_closed_app_choice() {
+    let dir = temp("closed");
+    // A connection file a crashed window left behind: nothing listens on its port.
+    let port = TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap().port();
+    publish(&dir, port, &generate_token().unwrap());
+    let mut cfg = config(&dir, allowed);
+    cfg.when_closed = Some(WhenAppClosed::Error);
+    let e = live(cfg).exec("project.summary", json!({})).unwrap_err().to_string();
+    assert!(e.contains("isn't running"), "{e}");
+    // Headless: the agent folder, created when used; nothing outside it is written.
+    let mut cfg = config(&dir, allowed);
+    cfg.when_closed = Some(WhenAppClosed::Headless);
+    let mut b = live(cfg);
+    let folders = b.agent_folders().unwrap();
+    let agent = dir.join("Agents").join("EffectCraft").canonicalize().unwrap();
+    assert_eq!(folders["write_folder"].as_str().map(PathBuf::from), Some(agent.clone()), "{folders}");
+    let outside = temp("closed-outside").join("out.ecproj");
+    let e = b.exec("file.saveAs", json!({"path": outside.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("outside the automation roots"), "{e}");
+    assert!(!outside.exists());
+    b.exec("file.saveAs", json!({"path": agent.join("in.ecproj").to_string_lossy()})).unwrap();
+    assert!(agent.join("in.ecproj").exists());
+    // A tool that needs the window says there is none.
+    let e = b.control("ui.inspect", json!({})).unwrap_err().to_string();
+    assert!(e.contains("needs the open EffectCraft window"), "{e}");
+}

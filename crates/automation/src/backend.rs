@@ -11,6 +11,8 @@ pub struct Backend {
     target: Target,
     /// File access confined to folders (`--automation-read-root` / `--automation-write-root`).
     confinement: Option<Confinement>,
+    /// What a tool that needs the window answers here.
+    no_window: &'static str,
 }
 
 enum Target {
@@ -18,6 +20,9 @@ enum Target {
     Headless(Box<Session>),
     /// A running desktop app reached over its control channel: everything, plus the live UI.
     Bridge(BridgeClient),
+    /// Plain `effectcraft-cli mcp`: the open window while agents may use it, otherwise a headless
+    /// session, looked up before every call ([`crate::agents::live`]).
+    Live(Box<crate::agents::Live>),
 }
 
 /// A rendered comp frame.
@@ -38,12 +43,54 @@ pub struct Pixels {
 
 impl Backend {
     pub fn headless(session: Session) -> Self {
-        Backend { target: Target::Headless(Box::new(session)), confinement: None }
+        Backend { target: Target::Headless(Box::new(session)), confinement: None, no_window: NEED_BRIDGE }
     }
 
     /// Bridge to the app's control channel at `addr` (`9877` or `127.0.0.1:9877`).
     pub fn bridge(addr: &str) -> Result<Self> {
-        Ok(Backend { target: Target::Bridge(BridgeClient::new(addr)?), confinement: None })
+        Ok(Self::window(BridgeClient::new(addr)?))
+    }
+
+    /// The desktop app reached through `client`.
+    pub fn window(client: BridgeClient) -> Self {
+        Backend { target: Target::Bridge(client), confinement: None, no_window: NEED_BRIDGE }
+    }
+
+    /// The open window or a headless session, looked up before every call.
+    pub(crate) fn live(live: crate::agents::Live) -> Self {
+        Backend { target: Target::Live(Box::new(live)), confinement: None, no_window: NEED_BRIDGE }
+    }
+
+    /// A headless session of plain `mcp`: a tool that needs the window says there is none.
+    pub(crate) fn set_no_window(&mut self) {
+        self.no_window = NO_WINDOW;
+    }
+
+    /// Where a live backend sends this call: the window's client or the headless session. `None`
+    /// for the other backends, which run calls themselves.
+    fn routed(&self) -> Result<Option<std::sync::Arc<std::sync::Mutex<Backend>>>> {
+        let Target::Live(live) = &self.target else { return Ok(None) };
+        Ok(Some(match live.resolve().map_err(crate::agents::route_error)? {
+            craft_control::agents::Route::Window(w) => w,
+            craft_control::agents::Route::Headless(h) => h,
+        }))
+    }
+
+    /// Whether this is plain `mcp`'s live backend.
+    pub fn is_live(&self) -> bool {
+        matches!(self.target, Target::Live(_))
+    }
+
+    /// The folders this session's file commands may use (the `agent_folders` tool): the window
+    /// answers from the folders it opened for agents.
+    pub fn agent_folders(&mut self) -> Result<Value> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).agent_folders();
+        }
+        match &mut self.target {
+            Target::Bridge(b) => b.call(crate::agents::FOLDERS_METHOD, json!({})),
+            _ => Ok(crate::agents::folders_answer(self.confinement.as_ref())),
+        }
     }
 
     /// Confine the files the commands run here may read and write ([`Confinement`]). In-process,
@@ -61,19 +108,24 @@ impl Backend {
         self.confinement.as_ref()
     }
 
+    /// Whether the window's tools may work here: a bridge, or the live backend, which may reach
+    /// the open window.
     pub fn is_bridge(&self) -> bool {
-        matches!(self.target, Target::Bridge(_))
+        matches!(self.target, Target::Bridge(_) | Target::Live(_))
     }
 
     pub fn session(&mut self) -> Option<&mut Session> {
         match &mut self.target {
             Target::Headless(s) => Some(s),
-            Target::Bridge(_) => None,
+            Target::Bridge(_) | Target::Live(_) => None,
         }
     }
 
     /// Run an engine command by id (checked against the [`Confinement`], if any).
     pub fn exec(&mut self, id: &str, params: Value) -> Result<Value> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).exec(id, params);
+        }
         let params = if params.is_null() { json!({}) } else { params };
         if let Some(c) = self.confinement.clone() {
             for lookup in c.check_command(id, &params)? {
@@ -95,6 +147,7 @@ impl Backend {
                 Ok(r?)
             }
             Target::Bridge(b) => b.call("engine.execute", json!({"command": id, "params": params})),
+            Target::Live(_) => Err(Error::Other(UNROUTED.into())),
         }
     }
 
@@ -112,9 +165,12 @@ impl Backend {
 
     /// Call a raw control-channel method (bridge only).
     pub fn control(&mut self, method: &str, params: Value) -> Result<Value> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).control(method, params);
+        }
         match &mut self.target {
             Target::Bridge(b) => b.call(method, if params.is_null() { json!({}) } else { params }),
-            Target::Headless(_) => Err(Error::BadArgs(NEED_BRIDGE.into())),
+            Target::Headless(_) | Target::Live(_) => Err(Error::BadArgs(self.no_window.into())),
         }
     }
 
@@ -133,6 +189,9 @@ impl Backend {
     /// Render and save in the owning session. In bridge mode, checking and writing are one
     /// desktop operation, so another command cannot make the destination protected in between.
     pub fn render_to_file(&mut self, comp: Option<&Value>, time: Option<f64>, max_side: u32, transparent: bool, path: &str) -> Result<Frame> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).render_to_file(comp, time, max_side, transparent, path);
+        }
         if let Some(confinement) = self.confinement() {
             confinement.check(path, crate::confine::Access::Write)?;
         }
@@ -143,7 +202,11 @@ impl Backend {
     /// [`Backend::render_with`] at comp time `time` seconds, as pixels instead of a PNG, longest
     /// side at most `max_side` (0 = full size).
     pub fn render_pixels(&mut self, comp: Option<&Value>, time: f64, max_side: u32, transparent: bool) -> Result<Pixels> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).render_pixels(comp, time, max_side, transparent);
+        }
         match &mut self.target {
+            Target::Live(_) => Err(Error::Other(UNROUTED.into())),
             Target::Headless(s) => {
                 let cid = s.resolve_comp(comp).map_err(|_| no_comp(comp))?;
                 let t = Tick::from_seconds_f64(time);
@@ -167,6 +230,9 @@ impl Backend {
     /// frame. Returns the absolute path to give [`Backend::write_composed`]. The desktop app
     /// only saves frames it renders itself, so this is headless only.
     pub fn composed_output(&mut self, path: &str) -> Result<String> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).composed_output(path);
+        }
         if let Some(confinement) = self.confinement() {
             confinement.check(path, crate::confine::Access::Write)?;
         }
@@ -177,21 +243,28 @@ impl Backend {
                 s.refuse_export(&absolute)?;
                 Ok(absolute)
             }
-            Target::Bridge(_) => Err(Error::BadArgs(NO_BRIDGED_SHEET.into())),
+            Target::Bridge(_) | Target::Live(_) => Err(Error::BadArgs(NO_BRIDGED_SHEET.into())),
         }
     }
 
     /// Save bytes composed here to a path from [`Backend::composed_output`], through the session,
     /// which refuses the files the project reads.
     pub fn write_composed(&mut self, path: &str, bytes: &[u8]) -> Result<()> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).write_composed(path, bytes);
+        }
         match &mut self.target {
             Target::Headless(s) => Ok(s.write_output(path, bytes)?),
-            Target::Bridge(_) => Err(Error::BadArgs(NO_BRIDGED_SHEET.into())),
+            Target::Bridge(_) | Target::Live(_) => Err(Error::BadArgs(NO_BRIDGED_SHEET.into())),
         }
     }
 
     fn render_output(&mut self, comp: Option<&Value>, time: Option<f64>, max_side: u32, transparent: bool, path: Option<&str>) -> Result<Frame> {
+        if let Some(inner) = self.routed()? {
+            return lock(&inner).render_output(comp, time, max_side, transparent, path);
+        }
         match &mut self.target {
+            Target::Live(_) => Err(Error::Other(UNROUTED.into())),
             Target::Headless(s) => {
                 if let Some(path) = path {
                     s.refuse_export(path)?;
@@ -254,6 +327,17 @@ fn no_comp(comp: Option<&Value>) -> Error {
         None => Error::BadArgs("no active composition: create one (execute_command comp.new) or open a project".into()),
     }
 }
+
+/// A live session's backend, whichever thread used it last.
+fn lock(inner: &std::sync::Mutex<Backend>) -> std::sync::MutexGuard<'_, Backend> {
+    inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// A live backend runs nothing itself: [`Backend::routed`] hands each call on first.
+const UNROUTED: &str = "the live session found no window and no headless session for this call";
+
+/// What a tool that needs the window answers in plain `mcp`'s session without one.
+pub const NO_WINDOW: &str = "this tool needs the open EffectCraft window, and this session has none: open EffectCraft and turn on the ArtCraft Launcher's Settings › AI agents switch, or start `effectcraft-cli mcp --when-closed launch`";
 
 pub const NEED_BRIDGE: &str =
     "this tool drives the live app: start it with `effectcraft --control 9877` and run the MCP server as `effectcraft-cli mcp --bridge 9877`";
