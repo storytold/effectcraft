@@ -26,6 +26,7 @@ pub fn checkbox(app: &mut EffectcraftApp, ui: &mut egui::Ui, at: egui::Pos2, aut
     let label = ui.painter().text(pos2(r.max.x + 6.0, r.center().y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), t.text);
     let resp = widgets::checkbox_labelled(ui, r, label, on, &t, egui::Id::unique(("kit-cb", auto)));
     let clicked = resp.changed();
+    widgets::checkbox_semantics(&resp, text, on != clicked);
     // The box and its label, both of which toggle it.
     app.auto.add(auto, resp.rect, text);
     if clicked { !on } else { on }

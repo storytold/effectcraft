@@ -673,6 +673,14 @@ pub fn label_painter(p: &egui::Painter, right: f32) -> egui::Painter {
     p.with_clip_rect(clip)
 }
 
+/// Tell assistive technology what the checkbox behind `resp` is: a check box called `name`,
+/// checked when `on`, disabled when the response is. Call it after the checkbox with the name
+/// its label shows, so a screen reader speaks the same text the user clicks.
+pub fn checkbox_semantics(resp: &Response, name: &str, on: bool) {
+    let enabled = resp.enabled();
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, enabled, on, name));
+}
+
 /// The box drawn in `rect`, sensing clicks and drags in `hit`.
 fn checkbox_hit(ui: &mut Ui, rect: Rect, hit: Rect, on: bool, t: &Tokens, id: egui::Id) -> Response {
     let mut resp = ui.interact(hit, id, Sense::click());

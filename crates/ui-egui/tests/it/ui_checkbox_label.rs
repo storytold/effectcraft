@@ -273,3 +273,61 @@ fn a_narrow_paint_panel_keeps_the_difference_box_out_of_the_overlay_label() {
         assert_eq!(h.state().session.state.paint.show_overlay, show, "{width}: and leaves Show Overlay alone");
     }
 }
+
+/// A screen reader sees these checkboxes as check boxes: the panel kit's (Video Scopes' Clamp
+/// Signal) and Effect Controls' (Checkbox Control) expose the check box role, the name their
+/// label shows and their checked state, which follows a click; a disabled one says so.
+#[test]
+fn checkboxes_expose_role_name_and_state_to_assistive_technology() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let toggled = |h: &Harness<'_, EffectcraftApp>, name: &str| {
+        let node = h.get_by_role_and_label(Role::CheckBox, name);
+        let a = node.accesskit_node();
+        assert!(!a.is_disabled(), "{name} is enabled");
+        a.toggled()
+    };
+
+    let mut s = Session::default();
+    s.prefs.disk.disk_cache_enabled = false;
+    s.execute("comp.new", json!({"name": "Labels", "width": 32, "height": 18, "duration": 1})).unwrap();
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::LumetriScopes);
+    app.toggle_maximize(PanelKind::LumetriScopes);
+    let mut h = harness(app);
+    assert_eq!(toggled(&h, "Clamp Signal"), Some(Toggled::True));
+    let r = rect_of(&h, "scopes.clamp");
+    click(&mut h, pos2(r.max.x - 3.0, r.center().y));
+    assert!(!h.state().ui.scopes.clamp);
+    assert_eq!(toggled(&h, "Clamp Signal"), Some(Toggled::False), "the state follows the click");
+
+    let mut s = Session::default();
+    s.prefs.disk.disk_cache_enabled = false;
+    s.execute("comp.new", json!({"name": "Labels", "width": 32, "height": 18, "frameRate": 30, "duration": 1})).unwrap();
+    let lid = s.execute("layer.newSolid", json!({"name": "Controls", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("effect.apply", json!({"layers": [lid], "effect": "Checkbox Control"})).unwrap();
+    s.state.selected_layers = vec![LayerId(lid)];
+    s.state.selected_props.clear();
+    let mut app = EffectcraftApp::new(s);
+    app.show_panel(PanelKind::EffectControls);
+    app.toggle_maximize(PanelKind::EffectControls);
+    let mut h = harness(app);
+    assert_eq!(toggled(&h, "Checkbox"), Some(Toggled::False));
+    let r = h.get_by_role_and_label(Role::CheckBox, "Checkbox").accesskit_node().bounding_box().unwrap();
+    click(&mut h, pos2((r.x0 + 8.0) as f32, ((r.y0 + r.y1) / 2.0) as f32));
+    assert_eq!(toggled(&h, "Checkbox"), Some(Toggled::True), "the state follows the click");
+
+    // In a disabled row the check box reports that it is unavailable.
+    let mut h = Harness::builder().with_size(vec2(300.0, 80.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_ui_state(
+        |ui, app: &mut EffectcraftApp| {
+            app.auto.begin_frame();
+            ui.disable();
+            effectcraft_ui_egui::panels::panel_kit::checkbox(app, ui, pos2(10.0, 10.0), "test.off", "Unavailable", true);
+        },
+        EffectcraftApp::new(Session::default()),
+    );
+    h.run_steps(2);
+    let node = h.get_by_role_and_label(Role::CheckBox, "Unavailable");
+    assert!(node.accesskit_node().is_disabled(), "a disabled checkbox says so");
+    assert_eq!(node.accesskit_node().toggled(), Some(Toggled::True));
+}
