@@ -1316,9 +1316,9 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         // A key left over from the previous drag would fold this pin into that drag's undo step.
                         app.session.history.merge_key = None;
                         let merge = drag_merge_key(ui);
-                        let pin = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
+                        let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
                         let inv = fx2c(ectx, l).inverse()?;
-                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap") })
+                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
                     }),
                 }
             }
@@ -1349,7 +1349,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     };
                     return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
                 }
-                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false })
+                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
             // The cursor variants turn about / pan at / dolly towards the point under the press;
             // the engine resolves it on the first step and the drag keeps it (`pivot`).
@@ -1803,15 +1803,17 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         Err(e) => app.ui.status = e.to_string(),
                     }
                 }
-                Gesture::PuppetPin { layer, pin, inv, place } => {
+                Gesture::PuppetPin { layer, pin, inv, place, made_mesh } => {
                     let c = map.to_comp(pos);
                     // The new pin goes where a click at the release point would put one (the mesh
                     // there, or a new mesh on unmeshed art), in the gesture's undo step. Where a click
                     // would place nothing on this layer (off the art, on another layer), the pin
-                    // stays on its mesh.
+                    // stays on its mesh. A mesh the press made for the pin goes if the pin leaves it
+                    // empty (`madeMesh`): a click at the release point would not have made it.
                     if place && puppet_click_layer(app, ectx, &puppet_layers, c) == Some(layer) {
                         let lp = inv.apply(gv2(c[0], c[1]));
-                        let q = json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "merge": drag_merge_key(ui)});
+                        let q =
+                            json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "madeMesh": made_mesh, "merge": drag_merge_key(ui)});
                         if let Err(e) = app.session.execute("puppet.movePin", q) {
                             app.ui.status = e.to_string();
                         }

@@ -226,7 +226,10 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = vec![(lid, pin_uid)];
         Ok((fx_uid, mesh_uid, pin_uid))
     })?;
-    Ok(json!({"effect": fx, "mesh": mesh, "pin": pin, "rest": [target.map(|x| x.1).unwrap_or(at)[0], target.map(|x| x.1).unwrap_or(at)[1]]}))
+    // `newMesh`: this add made the mesh (a press-drag hands it to `puppet.movePin` as `madeMesh`).
+    Ok(
+        json!({"effect": fx, "mesh": mesh, "pin": pin, "newMesh": target.is_none(), "rest": [target.map(|x| x.1).unwrap_or(at)[0], target.map(|x| x.1).unwrap_or(at)[1]]}),
+    )
 }
 
 /// The pin groups of a layer's Puppet effects, in stack order.
@@ -403,15 +406,25 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Placement::NewMesh(_)) => to,
         None => dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to),
     };
+    // `madeMesh`: the mesh the press that placed this pin made for it. When the placement takes the
+    // pin off it, that mesh is left with no pins and is removed in the same edit (a click at the
+    // release point would never have made it). A mesh that was there before the gesture stays.
+    let made = if placed.is_some() { p.get("madeMesh").and_then(Value::as_u64) } else { None };
     let opts = MeshOpts { density: s.state.puppet.density, expansion: s.state.puppet.expansion, triangles: s.state.puppet.triangles };
     s.edit("Move Puppet Pin", merge_p(p), |proj, st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
+        // The made mesh goes when this pin is its only one and the placement is on another mesh.
+        let drop = made.filter(|m| {
+            !matches!(placed, Some(Placement::Mesh(to, _)) if to == *m)
+                && l.props.find_group(*m).is_some_and(|g| g.match_id == "mesh" && puppet::pins(g).map(|g| g.uid).eq([uid]))
+        });
         let mesh = match placed {
             Some(Placement::Mesh(m, _)) => Some(m),
             Some(Placement::NewMesh(fu)) => {
                 let pg = l.props.sub_mut("effects").and_then(|fx| fx.find_group_mut(fu)).ok_or_else(|| bad(cmd, "Puppet effect gone"))?;
-                let n = puppet::meshes(pg).count();
+                // Named as if the dropped mesh were already gone, as a click would name it.
+                let n = puppet::meshes(pg).filter(|g| Some(g.uid) != drop).count();
                 let g = puppet::mesh_group(&mut Ids(&mut next), &format!("Mesh {}", n + 1), to, &opts);
                 let u = g.uid;
                 pg.children.push(g.into());
@@ -421,6 +434,11 @@ fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
         };
         if let Some(m) = mesh {
             rehome_pin(&mut l.props, uid, m).ok_or_else(|| bad(cmd, "pin or mesh gone"))?;
+        }
+        if let Some(m) = drop
+            && let Some(parent) = l.props.parent_of_mut(m)
+        {
+            parent.children.retain(|c| c.uid() != m);
         }
         let g = l.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
         let kind = PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0));
@@ -796,7 +814,15 @@ pub fn specs() -> Vec<CommandSpec> {
             has_comp,
             add_pin
         ),
-        cmd!("puppet.movePin", "Move Puppet Pin", [], None, "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?, place?}", has_comp, move_pin),
+        cmd!(
+            "puppet.movePin",
+            "Move Puppet Pin",
+            [],
+            None,
+            "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?, place?, madeMesh?: uid (the mesh the press that placed the pin made; removed when the placement leaves it empty)}",
+            has_comp,
+            move_pin
+        ),
         cmd!(
             "puppet.setPin",
             "Edit Puppet Pin",

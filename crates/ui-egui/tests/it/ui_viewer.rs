@@ -2197,6 +2197,53 @@ fn puppet_starch_drag_released_off_the_art_adds_no_mesh() {
     }
 }
 
+/// The first Starch or Overlap press-drag on a piece with no mesh makes a mesh there for the pin;
+/// when the release puts the pin on another piece, that mesh is removed in the same undo step, as a
+/// click at the release point never makes it. It used to stay behind, empty: Show Mesh outlined
+/// it and the renderer kept rasterizing it. Two islands, with the release piece meshed and with no
+/// Puppet effect at all; a mesh that was there before the gesture stays, even when left empty.
+#[test]
+fn puppet_starch_drag_off_unmeshed_art_leaves_no_mesh_behind() {
+    // (only the right piece meshed, a pinless mesh on the left before the gesture)
+    for (right_meshed, left_empty_mesh) in [(true, false), (false, false), (true, true)] {
+        for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+            let case = format!("{kind}, right meshed {right_meshed}, empty left mesh {left_empty_mesh}");
+            let (mut h, id) = puppet_tool_harness(tool);
+            let s = &mut h.state_mut().session;
+            for x in [[0, 25], [55, 80]] {
+                s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+            }
+            if left_empty_mesh {
+                let pin = s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap()["pin"].as_u64().unwrap();
+                s.execute("puppet.removePin", json!({"layer": id, "pins": [pin]})).unwrap();
+            }
+            if right_meshed {
+                s.execute("puppet.addPin", json!({"layer": id, "position": [68, 40]})).unwrap();
+            }
+            h.run_steps(3);
+            let meshes_before = if left_empty_mesh { 2 } else { 1 };
+            let undo = h.state().session.history.undo.len();
+            // Press on the left piece, release on the right one.
+            let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [348.0, 205.0]));
+            hold_drag(&mut h, from, to, Default::default());
+            let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+            let meshes = info["meshes"].as_array().unwrap().clone();
+            assert_eq!(meshes.len(), meshes_before, "{case}: no mesh left behind on the pressed piece: {info}");
+            let kinds = |m: &serde_json::Value| m["pins"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            let want: Vec<&str> = if right_meshed { vec!["position", kind] } else { vec![kind] };
+            assert_eq!(kinds(meshes.last().unwrap()), want, "{case}: the pin is on the released-on piece's mesh");
+            if left_empty_mesh {
+                assert!(kinds(&meshes[0]).is_empty(), "{case}: the earlier mesh stays, as it was: {info}");
+            }
+            assert_eq!(h.state().session.history.undo.len(), undo + 1, "{case}: one undo step");
+            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+            let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+            let after = info["meshes"].as_array().unwrap().len();
+            assert_eq!(after, usize::from(right_meshed) + usize::from(left_empty_mesh), "{case}: undo takes the whole gesture back: {info}");
+        }
+    }
+}
+
 /// Filled circles painted this frame (flattening nested shape lists).
 fn circles(h: &Harness<'_, EffectcraftApp>) -> Vec<egui::epaint::CircleShape> {
     fn walk(s: &egui::Shape, out: &mut Vec<egui::epaint::CircleShape>) {
