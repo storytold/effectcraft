@@ -344,16 +344,21 @@ fn camera_layers_are_listed_and_picked_by_name() {
 }
 
 /// #3273: undoing a picked camera's creation lets go of the pick, so the next camera, which gets
-/// the same layer id, is not looked through as if it had been picked.
+/// the same layer id, is not looked through as if it had been picked; and a history jump to the
+/// other branch, where that id is the first camera again, lets go of the second one's pick.
 #[test]
 fn undoing_a_picked_camera_lets_go_of_the_pick() {
     let mut s = session();
     let picked = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    let wide_state = crate::history::state_id(&s.project);
     s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
     assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Wide");
     assert!(s.undo());
     let next = s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap()["layer"].as_u64().unwrap();
     assert_eq!(next, picked, "the new camera reuses the undone one's id");
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Tele"})).unwrap();
+    assert!(s.goto_history(&wide_state));
     assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
 }
 

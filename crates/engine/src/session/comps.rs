@@ -34,7 +34,7 @@ impl Session {
 
     /// Let go of cameras picked in a 3D View menu that the restored state lacks: undo can rewind
     /// the layer id allocator, and a camera created next with the same id is not the one picked.
-    fn retain_camera_picks_in(&mut self, project: &crate::Project) {
+    pub(crate) fn retain_camera_picks_in(&mut self, project: &crate::Project) {
         for (cid, views) in &mut self.state.views3d {
             let comp = project.comp(*cid);
             views.cameras.retain(|_, id| comp.and_then(|c| c.layer(*id)).is_some_and(|l| l.is_camera()));
