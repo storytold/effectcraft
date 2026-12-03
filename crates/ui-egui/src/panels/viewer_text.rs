@@ -797,6 +797,21 @@ fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
     [2.0 * r[0] - moved[0], 2.0 * r[1] - moved[1], w, h]
 }
 
+/// The anchor-point change that keeps paragraph text `doc` of layer `id` where it is when its box
+/// goes: point text lays out from the layer origin, so the first line moves by the difference and
+/// the anchor moves with it. `None` when the text has no line or the anchor is not known.
+fn point_text_anchor(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Option<[f64; 3]> {
+    let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
+    let before = first_line(doc)?;
+    let mut point = doc.clone();
+    point.box_size = None;
+    let after = first_line(&point)?;
+    let comp = app.session.active_comp()?;
+    let layer = comp.layer(LayerId(id))?;
+    let anchor = layer.props.prop("transform/anchor")?.value_at(layer.layer_time(app.session.time())).as_vec3();
+    Some([anchor[0] + after[0] - before[0], anchor[1] + after[1] - before[1], anchor[2]])
+}
+
 /// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
 /// Type tool active instead of the generic layer menu. Chosen commands go to `actions`.
 pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: &[u64], actions: &mut Vec<(String, Value)>) {
@@ -823,17 +838,33 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     crate::menus::submenu_at(app, ui, &["Animation", "Animate Text"], &mut chosen);
     crate::menus::submenu_at(app, ui, &["Animation", "Add Text Selector"], &mut chosen);
     crate::menus::entry_for(app, ui, "text.removeAllAnimators", &mut chosen);
-    actions.extend(chosen);
+    if chosen.is_some() {
+        // The commands act on the selection: the menu's text layers, not a shape or a locked layer next to them.
+        actions.push(("layer.select".into(), json!({"layers": ids})));
+        actions.extend(chosen);
+    }
     ui.separator();
-    // Point text becomes paragraph text and the other way round, each layer by its own type.
+    // The label names the type every selected text layer becomes; those that already are it stay.
+    // Point text has no lines to box while it is empty.
     let to_paragraph = first.box_size.is_none();
     let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
-    let r = ui.button(crate::i18n::tr(label));
+    let r = ui.add_enabled(!to_paragraph || !first.text.is_empty(), egui::Button::new(crate::i18n::tr(label)));
     app.auto.add("viewer.typeMenu.convert", r.rect, label);
     if r.clicked() {
-        for (id, doc) in docs.iter().filter(|(_, d)| d.box_size.is_none() == to_paragraph) {
-            let bx = if to_paragraph { json!(paragraph_box_around(doc)) } else { Value::Null };
-            actions.push(("layer.setText".into(), json!({"layer": id, "box": bx})));
+        // One undo step for all the layers.
+        let mut steps = Vec::new();
+        for (id, doc) in docs.iter().filter(|(_, d)| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty())) {
+            if to_paragraph {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
+            } else {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": Value::Null}}));
+                if let Some(anchor) = point_text_anchor(app, *id, doc) {
+                    steps.push(json!({"command": "prop.set", "params": {"layer": id, "path": "transform/anchor", "value": anchor}}));
+                }
+            }
+        }
+        if !steps.is_empty() {
+            actions.push(("engine.batch".into(), json!({"label": label, "steps": steps})));
         }
         ui.close();
     }
@@ -857,7 +888,7 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
     app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
     if r.clicked() {
-        actions.push(("timeline.reveal.sourceText".into(), json!({})));
+        actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));
         ui.close();
     }
 }

@@ -453,15 +453,15 @@ fn type_tool_drag_makes_paragraph_text_with_box_handles() {
 }
 
 /// #4323: with the Type tool active, right-clicking text opens the text menu, not the layer menu.
-/// Convert to Paragraph Text puts the text in a box without moving it, Convert to Point Text takes
-/// the box away, and the Horizontal / Vertical radios set the text direction.
+/// Convert to Point Text takes a paragraph box away and Convert to Paragraph Text puts the text in
+/// a box again, both without moving the text; the Horizontal / Vertical radios set the direction.
 #[test]
 fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion() {
     use egui::accesskit::Role;
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
-    let lid =
-        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    // Paragraph text, as a drag with the Type tool makes it.
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
     s.execute("edit.deselectAll", json!({})).unwrap();
     let mut h = harness(EffectcraftApp::new(s));
     h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
@@ -477,7 +477,12 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
         h.run_steps(3);
     };
     let doc = |h: &Harness<'_, EffectcraftApp>| layer_doc(&h.state().session, LayerId(lid)).unwrap();
-    let layout = |h: &Harness<'_, EffectcraftApp>| effectcraft_engine::text::layout_doc(&doc(h));
+    // The first line's start relative to the anchor point: where the text sits on the comp, as the position does not change.
+    let first_line = |h: &Harness<'_, EffectcraftApp>| {
+        let line = effectcraft_engine::text::layout_doc(&doc(h)).line_boxes[0];
+        let anchor = h.state().session.active_comp().unwrap().layer(LayerId(lid)).unwrap().props.prop("transform/anchor").unwrap().value.as_vec3();
+        (line[0] - anchor[0], line[1] - anchor[1])
+    };
 
     right_click(&mut h);
     for label in [
@@ -488,7 +493,7 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
         "Animate Text",
         "Add Text Selector",
         "Remove All Text Animators",
-        "Convert to Paragraph Text",
+        "Convert to Point Text",
         "Show Text Panels",
         "Reveal Source Text In Timeline",
     ] {
@@ -497,27 +502,31 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
     assert!(h.query_by_label("Copy Frame to Clipboard").is_none(), "not the layer menu");
     assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
 
-    // Reveal Source Text In Timeline twirls the layer open on its Source Text.
+    // Reveal Source Text In Timeline twirls the layer open on its Source Text, and a second choice keeps it shown.
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    right_click(&mut h);
     h.get_by_label("Reveal Source Text In Timeline").click();
     h.run_steps(3);
     assert_eq!(h.state().ui.timeline.layer_reveal.get(&lid), Some(&vec!["sourceText".to_string()]), "the Timeline reveals Source Text");
     right_click(&mut h);
 
-    // Point text becomes paragraph text with its lines where they were.
-    let before = layout(&h);
-    h.get_by_label("Convert to Paragraph Text").click();
-    h.run_steps(3);
-    let after = layout(&h);
-    assert!(doc(&h).box_size.is_some(), "the text is paragraph text now");
-    assert_eq!(after.lines, before.lines, "the box is wide enough for the lines");
-    assert!((after.line_boxes[0][0] - before.line_boxes[0][0]).abs() < 2.0, "the first line keeps its x");
-    assert!((after.line_boxes[0][1] - before.line_boxes[0][1]).abs() < 2.0, "the first line keeps its baseline");
-
-    // ... and back.
-    right_click(&mut h);
+    // The box goes, the text stays where it was.
+    let before = first_line(&h);
     h.get_by_label("Convert to Point Text").click();
     h.run_steps(3);
-    assert!(doc(&h).box_size.is_none(), "the text is point text again");
+    let after = first_line(&h);
+    assert!(doc(&h).box_size.is_none(), "the text is point text now");
+    assert!((after.0 - before.0).abs() < 2.0 && (after.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {after:?}");
+
+    // ... and a box comes back around the lines without wrapping them or moving them.
+    right_click(&mut h);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let again = first_line(&h);
+    assert!(doc(&h).box_size.is_some(), "the text is paragraph text again");
+    assert_eq!(effectcraft_engine::text::layout_doc(&doc(&h)).lines, 1, "the box is wide enough for the line");
+    assert!((again.0 - before.0).abs() < 2.0 && (again.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {again:?}");
 
     right_click(&mut h);
     h.get_by_role_and_label(Role::RadioButton, "Vertical").click();
