@@ -567,8 +567,9 @@ mod tests {
         let g = instance("ec.color.lumetri", SIZE);
         let text = effect_text(&g, SIZE);
         for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == "ec.color.lumetri") {
-            let leaf = path.rsplit('/').next().unwrap_or(path);
-            assert!(!text.contains(&format!("match_id: {leaf:?}")), "{path} kept");
+            // (by the whole property: a group may share its match name, as White Balance does)
+            let p = g.prop(path).unwrap_or_else(|| panic!("{path}"));
+            assert!(!text.contains(&format!("{p:?}")), "{path} kept");
         }
         assert!(!text.contains("customGrade"), "{text}");
         assert!(text.contains("match_id: \"vignetteAmount\""));

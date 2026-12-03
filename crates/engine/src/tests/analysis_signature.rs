@@ -107,9 +107,10 @@ fn legacy_roto_keys_hash_the_0_24_blurriness_range() {
 }
 
 /// `analysed-0.24.ecproj` with a Curl Noise in its 0.24.1 flat layout between the Gaussian Blur
-/// and the Roto Brush, and the Roto Brush key 0.24.1's key code gives it (#4368).
+/// and the Roto Brush, and the Roto Brush key 0.24.1's key code gives it (#4368), with the 3D
+/// Camera Tracker's stand-in solve cleared as for [`ROTO_INPUT_0_24`].
 const CURL_0_24: &str = include_str!("fixtures/analysed-curl-0.24.ecproj");
-const ROTO_INPUT_CURL_0_24: &str = "aee4af1d23193670";
+const ROTO_INPUT_CURL_0_24: &str = "c18dc6b93cc10762";
 const CURL: u64 = 121;
 
 /// #4368: opening moves the Curl Noise's flat controls into After Effects' groups and adds its new
