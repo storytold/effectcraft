@@ -218,6 +218,50 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(layer(&s, a).auto_orient, effectcraft_project::AutoOrient::AlongPath);
 }
 
+/// Center Anchor Point on a layer whose Rotation and Scale are keyed keeps every corner where it
+/// was on every frame, not only at the current time (#3835), and undoes in one step.
+#[test]
+fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("prop.set", json!({"layer": a, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    for (time, rotation, scale) in [(0.0, 0, [100, 100]), (2.0, 90, [50, 150])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/scale", "time": time, "value": scale})).unwrap();
+    }
+    // Before, between and after the keys; the command runs at another frame.
+    let frames = [0, 11, 30, 47, 60, 75];
+    let corners = |s: &Session| -> Vec<[f64; 2]> {
+        let cid = s.active_comp_id().unwrap();
+        let comp = s.project.comp(cid).unwrap();
+        let l = comp.layer(effectcraft_project::LayerId(a)).unwrap();
+        frames
+            .iter()
+            .flat_map(|&f| {
+                let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, comp.frame_rate.tick_of(f));
+                let m = ctx.layer_to_comp(l).0;
+                [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|p| {
+                    let q = m.apply(effectcraft_geom::vec2(p[0], p[1]));
+                    [q.x, q.y]
+                })
+            })
+            .collect()
+    };
+    let before = corners(&s);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let undo = s.history.undo.len();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    assert_eq!(layer(&s, a).props.prop("transform/anchor").unwrap().value.as_vec2(), [100.0, 50.0]);
+    for (b, n) in before.iter().zip(corners(&s)) {
+        assert!((b[0] - n[0]).abs() < 1e-6 && (b[1] - n[1]).abs() < 1e-6, "a corner moved, {b:?} → {n:?}");
+    }
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    let l = layer(&s, a);
+    assert_eq!(l.props.prop("transform/anchor").unwrap().value.as_vec2(), [0.0, 0.0]);
+    assert!(!l.props.prop("transform/position").unwrap().is_animated(), "undo removes the Position keys");
+}
+
 /// Inclusive bounds of samples whose alpha is above one half, plus the frame size and the count.
 fn opaque_bounds(s: &Session, t: Tick) -> (u32, u32, i64, i64, i64, i64, u32) {
     let img = s.render(s.active_comp_id().unwrap(), t, Default::default());

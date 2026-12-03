@@ -298,63 +298,136 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     move_anchor(s, cid, &flat, "Quick Set Anchor", true, |[x0, y0, x1, y1]| [at(x0, x1, col), at(y0, y1, row)])
 }
 
-/// Move each layer's Anchor Point to `target(content bounds)` (layer space) and offset Position
-/// by the matching amount, so the layer stays put over its whole animation. Layers without content
-/// bounds (an empty text or shape layer) are left alone; with `strict` it is an error when none of
-/// the layers has any, so the command does not report success for a no-op.
+/// Move each layer's Anchor Point to `target(content bounds)` (layer space, bounds at the current
+/// time) and offset Position so the layer stays put over its whole animation. Layers without
+/// content bounds (an empty text or shape layer) are left alone; with `strict` it is an error when
+/// none of the layers has any, so the command does not report success for a no-op.
+///
+/// The anchor moves by one layer-space delta at every time: a keyed Anchor Point has every key
+/// moved by it, so its path keeps its shape. Position moves by that delta through the layer's own
+/// scale, rotation and orientation, in its parent's space. When that shift is the same at every key
+/// and frame, every Position key moves by it; otherwise Position is keyed with the shift of each
+/// frame over the span of those keys and its own (one shift can't keep the layer in place while it
+/// turns or scales). Only keys count: an expression or Auto-Orient is read at the current time.
 fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, strict: bool, target: impl Fn([f64; 4]) -> [f64; 2]) -> Result<Value> {
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, t);
-    let mut centers = vec![];
+    let mut plans = vec![];
     for lid in ids {
         let Some(l) = comp.layer(*lid) else { continue };
         if let Some(b) = effectcraft_render::content_bounds(&ctx, l) {
-            centers.push((*lid, target(b)));
+            plans.push((*lid, anchor_plan(&ctx, l, target(b))));
         }
     }
-    if strict && centers.is_empty() {
+    if strict && plans.is_empty() {
         return Err(bad("layer.quickSetAnchor", "none of the layers has content to anchor to (empty text or shape layers have no bounds)"));
     }
     s.edit(label, None, |proj, _| {
-        for (lid, c) in &centers {
+        for (lid, plan) in &plans {
             let l = layer_mut(proj, cid, *lid)?;
-            let lt = l.layer_time(t);
             let Some(tr) = l.transform_mut() else { continue };
-            let get = |tr: &effectcraft_project::PropGroup, m: &str, d: [f64; 3]| tr.get(m).map(|p| p.value_at(lt).as_vec3()).unwrap_or(d);
-            let anchor = get(tr, "anchor", [0.0; 3]);
-            let scale = get(tr, "scale", [100.0; 3]);
-            let rot = tr.get("rotation").map(|p| p.value_at(lt).as_f64()).unwrap_or(0.0).to_radians();
-            let (dx, dy) = ((c[0] - anchor[0]) * scale[0] / 100.0, (c[1] - anchor[1]) * scale[1] / 100.0);
-            let (sn, cs) = rot.sin_cos();
-            let shift = [dx * cs - dy * sn, dx * sn + dy * cs];
-            if let Some(a) = tr.get_mut("anchor") {
-                a.set_value_at(lt, KV::Vec3([c[0], c[1], anchor[2]]));
-            }
-            // Shift every key so the layer stays put over its whole animation (X and Y Position
-            // when the dimensions are separated).
-            let offset = |pr: &mut effectcraft_project::Property, f: &dyn Fn(&KV) -> KV| {
-                pr.value = f(&pr.value);
-                for k in &mut pr.keys {
-                    k.value = f(&k.value);
+            for (m, value, keys) in plan {
+                let Some(pr) = tr.get_mut(m) else { continue };
+                pr.value = value.clone();
+                for (time, v) in keys {
+                    effectcraft_keyframe::set_key(&mut pr.keys, Keyframe::new(*time, v.clone()));
                 }
-            };
-            if tr.get("positionX").is_some() {
-                for (m, d) in [("positionX", shift[0]), ("positionY", shift[1])] {
-                    if let Some(pr) = tr.get_mut(m) {
-                        offset(pr, &|v| KV::Scalar(v.as_f64() + d));
-                    }
-                }
-            } else if let Some(pr) = tr.get_mut("position") {
-                offset(pr, &|v| {
-                    let c = v.as_vec3();
-                    KV::Vec3([c[0] + shift[0], c[1] + shift[1], c[2]])
-                });
             }
         }
         Ok(())
     })?;
-    Ok(json!({"layers": centers.len()}))
+    Ok(json!({"layers": plans.len()}))
+}
+
+/// One property's new static value and the keys to set (layer time, value).
+type PropPlan = (&'static str, KV, Vec<(Tick, KV)>);
+
+/// What [`move_anchor`] writes for one layer to put its anchor at `c` (layer space), worked out
+/// from the unchanged project so every value is read before any is written.
+fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer, c: [f64; 2]) -> Vec<PropPlan> {
+    let Some(tr) = l.transform() else { return vec![] };
+    let lt = l.layer_time(ctx.time);
+    let mut out = vec![];
+    let anchor = tr.get("anchor").map(|p| p.value_at(lt).as_vec3()).unwrap_or([0.0; 3]);
+    let delta = [c[0] - anchor[0], c[1] - anchor[1], 0.0];
+    if let Some(a) = tr.get("anchor") {
+        let add = |v: &KV| {
+            let v = v.as_vec3();
+            KV::Vec3([v[0] + delta[0], v[1] + delta[1], v[2]])
+        };
+        if a.keys.is_empty() {
+            out.push(("anchor", KV::Vec3([c[0], c[1], anchor[2]]), vec![]));
+        } else {
+            out.push(("anchor", add(&a.value), a.keys.iter().map(|k| (k.time, add(&k.value))).collect()));
+        }
+    }
+    // The shift at comp time `t`: the delta through the layer's own transform (with its pixel
+    // aspect, as the renderer applies it), which lands in the parent's space like Position.
+    let par = ctx.par_ratio(l);
+    let shift = |t: Tick| {
+        let v = ctx.at(t).local_matrix(l).apply_vec(effectcraft_geom::Vec3::from([delta[0] * par, delta[1], delta[2]]));
+        [v.x, v.y, v.z]
+    };
+    let members: Vec<(&'static str, Option<usize>)> = if tr.get("positionX").is_some() {
+        // Z Position only counts on a 3D layer.
+        let dims = if l.is_3d() { 3 } else { 2 };
+        [("positionX", 0), ("positionY", 1), ("positionZ", 2)].into_iter().take(dims).filter(|(m, _)| tr.get(m).is_some()).map(|(m, i)| (m, Some(i))).collect()
+    } else {
+        vec![("position", None)]
+    };
+    let moved = |v: &KV, d: [f64; 3], i: Option<usize>| match i {
+        Some(i) => KV::Scalar(v.as_f64() + d[i]),
+        None => {
+            let p = v.as_vec3();
+            KV::Vec3([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
+        }
+    };
+    let turning: &[&str] = if l.is_3d() { &["scale", "rotation", "rotationX", "rotationY", "orientation"] } else { &["scale", "rotation"] };
+    let key_times = |ms: &[&str]| -> Vec<Tick> { ms.iter().filter_map(|m| tr.get(m)).flat_map(|p| p.keys.iter().map(|k| k.time)).collect() };
+    let now = shift(ctx.time);
+    let constant = |out: &mut Vec<PropPlan>| {
+        // The same shift at every time: move the static value and every key by it.
+        for &(m, i) in &members {
+            let Some(pr) = tr.get(m) else { continue };
+            out.push((m, moved(&pr.value, now, i), pr.keys.iter().map(|k| (k.time, moved(&k.value, now, i))).collect()));
+        }
+    };
+    let changing = key_times(turning);
+    if changing.is_empty() {
+        constant(&mut out);
+        return out;
+    }
+    // The shift may change with time: work it out on Position's own key times, those of the
+    // transform keys and every comp frame between the first and the last of them.
+    let mut times = changing;
+    times.extend(key_times(&members.iter().map(|(m, _)| *m).collect::<Vec<_>>()));
+    let (lo, hi) = (times.iter().min().copied().unwrap_or(lt), times.iter().max().copied().unwrap_or(lt));
+    let (a, b) = (l.comp_time(lo), l.comp_time(hi));
+    let (a, b) = (a.min(b), a.max(b));
+    let rate = ctx.comp.frame_rate;
+    let mut frames: Vec<(Tick, Tick)> = times.iter().map(|&k| (l.comp_time(k), k)).collect();
+    let mut f = rate.frame_at(a);
+    while rate.tick_of(f) <= b {
+        let ct = rate.tick_of(f);
+        if ct >= a {
+            frames.push((ct, l.layer_time(ct)));
+        }
+        f += 1;
+    }
+    frames.sort_by_key(|(_, k)| *k);
+    frames.dedup_by_key(|(_, k)| *k);
+    let shifts: Vec<(Tick, [f64; 3])> = frames.iter().map(|&(ct, k)| (k, shift(ct))).collect();
+    // A centred anchor, one key or equal keys: nothing changes over time, so no keys are added.
+    if shifts.iter().all(|(_, d)| d.iter().zip(now).all(|(x, y)| (x - y).abs() < 1e-9)) {
+        constant(&mut out);
+        return out;
+    }
+    for (m, i) in members {
+        let Some(pr) = tr.get(m) else { continue };
+        out.push((m, moved(&pr.value, now, i), shifts.iter().map(|&(k, d)| (k, moved(&pr.value_at(k), d, i))).collect()));
+    }
+    out
 }
 
 // ---------------------------------------------------------------- masks
