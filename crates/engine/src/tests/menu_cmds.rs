@@ -218,6 +218,31 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(layer(&s, a).auto_orient, effectcraft_project::AutoOrient::AlongPath);
 }
 
+/// The corners of layer `a` (a 200×100 solid) in the comp at each of `frames`.
+fn corners(s: &Session, a: u64, frames: &[i64]) -> Vec<[f64; 2]> {
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let l = comp.layer(effectcraft_project::LayerId(a)).unwrap();
+    frames
+        .iter()
+        .flat_map(|&f| {
+            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, comp.frame_rate.tick_of(f));
+            let m = ctx.layer_to_comp(l).0;
+            [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|p| {
+                let q = m.apply(effectcraft_geom::vec2(p[0], p[1]));
+                [q.x, q.y]
+            })
+        })
+        .collect()
+}
+
+/// Every corner within the 0.01 px Position tolerance (plus rounding) of where it was.
+fn same_corners(before: &[[f64; 2]], after: &[[f64; 2]]) {
+    for (b, n) in before.iter().zip(after) {
+        assert!((b[0] - n[0]).hypot(b[1] - n[1]) < 0.02, "a corner moved, {b:?} → {n:?}");
+    }
+}
+
 /// Center Anchor Point on a layer whose Rotation and Scale are keyed keeps every corner where it
 /// was on every frame, not only at the current time (#3835), and undoes in one step.
 #[test]
@@ -231,35 +256,46 @@ fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
     }
     // Before, between and after the keys; the command runs at another frame.
     let frames = [0, 11, 30, 47, 60, 75];
-    let corners = |s: &Session| -> Vec<[f64; 2]> {
-        let cid = s.active_comp_id().unwrap();
-        let comp = s.project.comp(cid).unwrap();
-        let l = comp.layer(effectcraft_project::LayerId(a)).unwrap();
-        frames
-            .iter()
-            .flat_map(|&f| {
-                let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, comp.frame_rate.tick_of(f));
-                let m = ctx.layer_to_comp(l).0;
-                [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|p| {
-                    let q = m.apply(effectcraft_geom::vec2(p[0], p[1]));
-                    [q.x, q.y]
-                })
-            })
-            .collect()
-    };
-    let before = corners(&s);
+    let before = corners(&s, a, &frames);
     s.execute("time.set", json!({"time": 0.5})).unwrap();
     let undo = s.history.undo.len();
     s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
     assert_eq!(layer(&s, a).props.prop("transform/anchor").unwrap().value.as_vec2(), [100.0, 50.0]);
-    for (b, n) in before.iter().zip(corners(&s)) {
-        assert!((b[0] - n[0]).abs() < 1e-6 && (b[1] - n[1]).abs() < 1e-6, "a corner moved, {b:?} → {n:?}");
-    }
+    same_corners(&before, &corners(&s, a, &frames));
     assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
     s.execute("edit.undo", json!({})).unwrap();
     let l = layer(&s, a);
     assert_eq!(l.props.prop("transform/anchor").unwrap().value.as_vec2(), [0.0, 0.0]);
     assert!(!l.props.prop("transform/position").unwrap().is_animated(), "undo removes the Position keys");
+}
+
+/// With a keyed Anchor Point and an eased Position key as well, the layer still stays put, and
+/// where the shift no longer changes (after the Rotation keys, on a straight Position run) no
+/// frame gets a key. A layer that auto-orients along its path is refused.
+#[test]
+fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    for (time, anchor, rotation) in [(0.0, [0, 0], 0), (1.0, [50, 20], 60)] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/anchor", "time": time, "value": anchor})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+    }
+    // On one line, so the run after 1 s is straight; the key at 1 s eases in.
+    for (time, position) in [(0.0, [100, 100]), (1.0, [200, 150]), (10.0, [1100, 600])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": time, "value": position})).unwrap();
+    }
+    s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/position", "time": 1.0}]})).unwrap();
+    s.execute("keys.easyEaseIn", json!({})).unwrap();
+    let frames = [0, 9, 20, 30, 31, 45, 150, 280, 300];
+    let before = corners(&s, a, &frames);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    same_corners(&before, &corners(&s, a, &frames));
+    let keys = layer(&s, a).props.prop("transform/position").unwrap().keys.len();
+    assert!(keys < 60, "{keys} Position keys for the 301 frames from 0 to 10 s");
+
+    s.execute("layer.autoOrient", json!({"layers": [a], "mode": "alongPath"})).unwrap();
+    assert!(s.execute("layer.centerAnchor", json!({"layers": [a]})).is_err());
 }
 
 /// Inclusive bounds of samples whose alpha is above one half, plus the frame size and the count.

@@ -1,7 +1,7 @@
 //! Layer menu: quality / sampling / frame blending, switches, transform dialogs, masks on existing
 //! layers, markers, track matte shortcuts, open/reveal, and Keyframe Assistant ▸ Sequence Layers.
 
-use effectcraft_keyframe::{Keyframe, ShapePath, Value as KV};
+use effectcraft_keyframe::{Interp, Keyframe, ShapePath, Value as KV};
 use effectcraft_project::{FrameBlend, GroupKind, ItemId, LayerId, LayerSource, Marker, MaskMode, MatteKind, Node, Quality, Sampling, TrackMatte, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
@@ -240,11 +240,35 @@ fn set_transform(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+/// `layer.centerAnchor {layers?}`: move the Anchor Point to the centre of the layer's content and
+/// keep the layer in place on every frame ([`move_anchor`]). Locked layers, and layers whose Scale,
+/// Rotation or Orientation has an expression or that auto-orient along a path, are skipped; an
+/// error when no layer is left.
 fn center_anchor(s: &mut Session, p: &Value) -> Result<Value> {
+    let c = "layer.centerAnchor";
     let (cid, ids) = layers_p(s, p)?;
-    let ids = super::unlocked(s, cid, ids, "layer.centerAnchor")?;
+    let ids = super::unlocked(s, cid, ids, c)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    // The Position shift follows the keys of Scale, Rotation and Orientation. An expression on one
+    // of them, or Auto-Orient along the path (the renderer turns the layer by the direction of its
+    // Position, which the shift changes), moves the layer in a way the keys don't show.
+    let driven = |l: &effectcraft_project::Layer| {
+        let expr = l.transform().is_some_and(|tr| TURNING_3D.iter().any(|m| tr.get(m).is_some_and(|p| p.has_expression())));
+        expr || l.auto_orient == effectcraft_project::AutoOrient::AlongPath
+    };
+    let ids: Vec<LayerId> = ids.into_iter().filter(|id| comp.layer(*id).is_some_and(|l| !driven(l))).collect();
+    if ids.is_empty() {
+        return Err(bad(
+            c,
+            "Center Anchor Point works on layers whose Scale, Rotation and Orientation have no expression and that do not auto-orient along a path",
+        ));
+    }
     move_anchor(s, cid, &ids, "Center Anchor Point", false, |[x0, y0, x1, y1]| [(x0 + x1) / 2.0, (y0 + y1) / 2.0])
 }
+
+/// The transform properties whose keys change the Position shift of an anchor move: the first two
+/// on a 2D layer, all on a 3D one.
+const TURNING_3D: [&str; 5] = ["scale", "rotation", "rotationX", "rotationY", "orientation"];
 
 /// The nine points Quick Set Anchor offers, as `(name, column, row)`: column 0 is the left edge
 /// of the layer's content, 2 the right; row 0 the top, 2 the bottom.
@@ -276,11 +300,12 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, c)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    // The anchor is set at the current time and the Position shift is worked out from the current
-    // Anchor Point, Scale and Rotation, so a layer where any of them changes over time would move
-    // at other frames: it is skipped like a 3D one. So is a layer whose Position is expression-
-    // driven (the expression would override the shifted value and the layer would jump), and one
-    // that orients itself along its path (the renderer adds the path direction to Rotation).
+    // Quick Set Anchor is kept to 2D layers whose Anchor Point, Scale and Rotation don't change
+    // over time, by choice: there the move is one shift of every Position key and adds none
+    // (Center Anchor Point keys Position on every frame where the shift changes). A layer whose
+    // Position is expression-driven is skipped too (the expression would override the shifted
+    // value and the layer would jump), and so is one that orients itself along its path (the
+    // renderer adds the path direction to Rotation).
     let changes = |l: &effectcraft_project::Layer| {
         let Some(tr) = l.transform() else { return false };
         let moving = ["anchor", "scale", "rotation"].iter().any(|m| tr.get(m).is_some_and(|p| p.is_animated() || p.has_expression()));
@@ -308,7 +333,9 @@ fn quick_set_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 /// scale, rotation and orientation, in its parent's space. When that shift is the same at every key
 /// and frame, every Position key moves by it; otherwise Position is keyed with the shift of each
 /// frame over the span of those keys and its own (one shift can't keep the layer in place while it
-/// turns or scales). Only keys count: an expression or Auto-Orient is read at the current time.
+/// turns or scales), thinned to the keys a straight run between neighbours doesn't already give.
+/// Only keys are read: callers skip layers whose Scale, Rotation or Orientation is
+/// expression-driven or that auto-orient along their path.
 fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, strict: bool, target: impl Fn([f64; 4]) -> [f64; 2]) -> Result<Value> {
     let t = s.time();
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -330,9 +357,7 @@ fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, stric
             for (m, value, keys) in plan {
                 let Some(pr) = tr.get_mut(m) else { continue };
                 pr.value = value.clone();
-                for (time, v) in keys {
-                    effectcraft_keyframe::set_key(&mut pr.keys, Keyframe::new(*time, v.clone()));
-                }
+                pr.keys = keys.clone();
             }
         }
         Ok(())
@@ -340,8 +365,12 @@ fn move_anchor(s: &mut Session, cid: ItemId, ids: &[LayerId], label: &str, stric
     Ok(json!({"layers": plans.len()}))
 }
 
-/// One property's new static value and the keys to set (layer time, value).
-type PropPlan = (&'static str, KV, Vec<(Tick, KV)>);
+/// One property's new static value and its new keys (all of them; none when it stays unkeyed).
+type PropPlan = (&'static str, KV, Vec<Keyframe>);
+
+/// How far (comp pixels in the parent's space) a frame's Position may be from the straight run
+/// between the keys around it before it gets a key of its own.
+const POSITION_TOLERANCE: f64 = 0.01;
 
 /// What [`move_anchor`] writes for one layer to put its anchor at `c` (layer space), worked out
 /// from the unchanged project so every value is read before any is written.
@@ -359,7 +388,7 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
         if a.keys.is_empty() {
             out.push(("anchor", KV::Vec3([c[0], c[1], anchor[2]]), vec![]));
         } else {
-            out.push(("anchor", add(&a.value), a.keys.iter().map(|k| (k.time, add(&k.value))).collect()));
+            out.push(("anchor", add(&a.value), a.keys.iter().map(|k| Keyframe { value: add(&k.value), ..k.clone() }).collect()));
         }
     }
     // The shift at comp time `t`: the delta through the layer's own transform (with its pixel
@@ -383,14 +412,14 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
             KV::Vec3([p[0] + d[0], p[1] + d[1], p[2] + d[2]])
         }
     };
-    let turning: &[&str] = if l.is_3d() { &["scale", "rotation", "rotationX", "rotationY", "orientation"] } else { &["scale", "rotation"] };
+    let turning = if l.is_3d() { &TURNING_3D[..] } else { &TURNING_3D[..2] };
     let key_times = |ms: &[&str]| -> Vec<Tick> { ms.iter().filter_map(|m| tr.get(m)).flat_map(|p| p.keys.iter().map(|k| k.time)).collect() };
     let now = shift(ctx.time);
     let constant = |out: &mut Vec<PropPlan>| {
         // The same shift at every time: move the static value and every key by it.
         for &(m, i) in &members {
             let Some(pr) = tr.get(m) else { continue };
-            out.push((m, moved(&pr.value, now, i), pr.keys.iter().map(|k| (k.time, moved(&k.value, now, i))).collect()));
+            out.push((m, moved(&pr.value, now, i), pr.keys.iter().map(|k| Keyframe { value: moved(&k.value, now, i), ..k.clone() }).collect()));
         }
     };
     let changing = key_times(turning);
@@ -398,34 +427,118 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
         constant(&mut out);
         return out;
     }
-    // The shift may change with time: work it out on Position's own key times, those of the
+    // The shift may change with time: sample it on Position's own key times, those of the
     // transform keys and every comp frame between the first and the last of them.
+    let names: Vec<&str> = members.iter().map(|(m, _)| *m).collect();
+    let own = key_times(&names);
     let mut times = changing;
-    times.extend(key_times(&members.iter().map(|(m, _)| *m).collect::<Vec<_>>()));
+    times.extend(&own);
     let (lo, hi) = (times.iter().min().copied().unwrap_or(lt), times.iter().max().copied().unwrap_or(lt));
     let (a, b) = (l.comp_time(lo), l.comp_time(hi));
     let (a, b) = (a.min(b), a.max(b));
+    // The comp tick whose layer time is `k` exactly, so a Hold key at `k` is not read a tick early
+    // under a fractional stretch.
+    let at_key = |k: Tick| {
+        let c = l.comp_time(k);
+        [c, c + Tick(1), c - Tick(1)].into_iter().find(|&c| l.layer_time(c) == k).unwrap_or(c)
+    };
+    // (comp tick, layer time, must keep): key times come first among equal layer times.
+    let mut samples: Vec<(Tick, Tick, bool)> = times.iter().map(|&k| (at_key(k), k, true)).collect();
     let rate = ctx.comp.frame_rate;
-    let mut frames: Vec<(Tick, Tick)> = times.iter().map(|&k| (l.comp_time(k), k)).collect();
     let mut f = rate.frame_at(a);
     while rate.tick_of(f) <= b {
         let ct = rate.tick_of(f);
         if ct >= a {
-            frames.push((ct, l.layer_time(ct)));
+            samples.push((ct, l.layer_time(ct), false));
         }
         f += 1;
     }
-    frames.sort_by_key(|(_, k)| *k);
-    frames.dedup_by_key(|(_, k)| *k);
-    let shifts: Vec<(Tick, [f64; 3])> = frames.iter().map(|&(ct, k)| (k, shift(ct))).collect();
+    samples.sort_by_key(|&(_, k, must)| (k, !must));
+    samples.dedup_by_key(|s| s.1);
+    let shifts: Vec<[f64; 3]> = samples.iter().map(|&(ct, ..)| shift(ct)).collect();
     // A centred anchor, one key or equal keys: nothing changes over time, so no keys are added.
-    if shifts.iter().all(|(_, d)| d.iter().zip(now).all(|(x, y)| (x - y).abs() < 1e-9)) {
+    if shifts.iter().all(|d| d.iter().zip(now).all(|(x, y)| (x - y).abs() < 1e-9)) {
         constant(&mut out);
         return out;
     }
-    for (m, i) in members {
+    // Where each sample puts the layer's Position (combined, in the parent's space).
+    let target: Vec<[f64; 3]> = samples
+        .iter()
+        .zip(&shifts)
+        .map(|(&(_, k, _), d)| {
+            let mut p = [0.0; 3];
+            for &(m, i) in &members {
+                let Some(pr) = tr.get(m) else { continue };
+                match i {
+                    Some(i) => p[i] = pr.value_at(k).as_f64() + d[i],
+                    None => {
+                        let v = pr.value_at(k).as_vec3();
+                        p = [v[0] + d[0], v[1] + d[1], v[2] + d[2]];
+                    }
+                }
+            }
+            p
+        })
+        .collect();
+    // Whether a Position channel holds its value after layer time `k` (its last key at or before
+    // `k` is a Hold key): keys added there hold too, so the jump stays at the original key.
+    let holds = |m: &str, k: Tick| tr.get(m).and_then(|p| p.keys.iter().rev().find(|key| key.time <= k)).is_some_and(|key| key.out_interp == Interp::Hold);
+    let held: Vec<bool> = samples.iter().map(|&(_, k, _)| names.iter().any(|m| holds(*m, k))).collect();
+    // Keep every key time, and the frames on both sides of each original Position key: its own
+    // ease and spatial handles shape the segments next to it, which stay one frame long.
+    let n = samples.len();
+    let mut keep: Vec<bool> = samples.iter().map(|s| s.2).collect();
+    for (j, s) in samples.iter().enumerate() {
+        if own.contains(&s.1) {
+            keep[j.saturating_sub(1)] = true;
+            if j + 1 < n {
+                keep[j + 1] = true;
+            }
+        }
+    }
+    keep[0] = true;
+    keep[n - 1] = true;
+    // Drop a frame when the run from the last kept sample to the next one (straight, or held after
+    // a Hold key) passes within the tolerance of it and of every frame dropped before it.
+    let secs = |t: Tick| t.seconds();
+    let fits = |from: usize, to: usize| {
+        let (t0, t1) = (secs(samples[from].1), secs(samples[to].1));
+        (from + 1..to).all(|m| {
+            let x = (secs(samples[m].1) - t0) / (t1 - t0).max(1e-12);
+            let near = |q: [f64; 3]| (0..3).map(|d| (q[d] - target[m][d]).powi(2)).sum::<f64>().sqrt() <= POSITION_TOLERANCE;
+            let line = std::array::from_fn(|d| target[from][d] + (target[to][d] - target[from][d]) * x);
+            near(line) && (!held[from] || near(target[from]))
+        })
+    };
+    let mut last = 0;
+    for (j, k) in keep.iter_mut().enumerate().skip(1) {
+        // The last sample is always kept, so `j + 1` is a sample.
+        if *k || !fits(last, j + 1) {
+            *k = true;
+            last = j;
+        }
+    }
+    for &(m, i) in &members {
         let Some(pr) = tr.get(m) else { continue };
-        out.push((m, moved(&pr.value, now, i), shifts.iter().map(|&(k, d)| (k, moved(&pr.value_at(k), d, i))).collect()));
+        let value_of = |p: [f64; 3]| match i {
+            Some(i) => KV::Scalar(p[i]),
+            None => KV::Vec3(p),
+        };
+        let mut keys = vec![];
+        for (j, &(_, k, _)) in samples.iter().enumerate().filter(|(j, _)| keep[*j]) {
+            let key = match pr.keys.iter().find(|key| key.time == k) {
+                // An original key keeps its timing; manual spatial handles, drawn for its old
+                // neighbours, would overshoot the one-frame segments now next to it.
+                Some(key) => Keyframe { value: value_of(target[j]), spatial_auto: true, ..key.clone() },
+                None => {
+                    // A straight run (no spatial handles), or a held one after a Hold key.
+                    let key = Keyframe { spatial_auto: false, ..Keyframe::new(k, value_of(target[j])) };
+                    if holds(m, k) { key.hold() } else { key }
+                }
+            };
+            keys.push(key);
+        }
+        out.push((m, moved(&pr.value, now, i), keys));
     }
     out
 }
