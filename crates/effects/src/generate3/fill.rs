@@ -13,16 +13,53 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let strength = (pr.f("strength") / 100.0) as f32;
     let glue_only = pr.e("style") == 1;
     let src = b.img.clone();
-    let light = [refl.cos() * 0.6, -refl.sin() * 0.6, 0.53];
     let beads = (density.round() as usize).clamp(1, 32);
     let seed = ctx.seed;
+    // Wobble: every bead drifts on its own small ellipse (Width x Height, in pixels), turning
+    // Speed times a second.
+    let (ww, wh) = (pr.f("wobbleWidth") * b.scale, pr.f("wobbleHeight") * b.scale);
+    let wobble_phase = ctx.time * pr.f("wobbleSpeed") * 2.0 * PI;
     let centers: Vec<([f64; 2], f64)> = (0..beads)
         .map(|i| {
             let a = hash1(i as u32, 1, seed) as f64 * 2.0 * PI;
             let d = if i == 0 { 0.0 } else { hash1(i as u32, 2, seed) as f64 * rad * 0.35 };
-            ([q.0 + a.cos() * d, q.1 + a.sin() * d], rad * (0.75 + 0.25 * hash1(i as u32, 3, seed) as f64))
+            let ph = wobble_phase + hash1(i as u32, 4, seed) as f64 * 2.0 * PI;
+            ([q.0 + a.cos() * d + ph.sin() * ww, q.1 + a.sin() * d + ph.cos() * wh], rad * (0.75 + 0.25 * hash1(i as u32, 3, seed) as f64))
         })
         .collect();
+    // Lighting. The effect light is a distant one at the Reflection angle turned by Light
+    // Direction (or a point light at Light Position); AE Lights use the comp's first light.
+    // Light Height is a share of the layer's larger side (not the buffer's, which earlier
+    // effects may have padded).
+    let span = (ctx.layer_size[0].max(ctx.layer_size[1]) * b.scale).max(1.0);
+    let mut inten = (pr.f("light/lightIntensity") / 100.0) as f32;
+    let mut lcol = pr.color("light/lightColor");
+    let mut point = pr.e("light/lightType") == 1;
+    let mut lpos = b.to_px(pr.v2("light/lightPosition"));
+    let mut lz = pr.f("light/lightHeight") / 100.0 * span;
+    let dir = refl + pr.f("light/lightDirection").to_radians();
+    let mut distant = {
+        let v = [dir.cos() * 0.6, -dir.sin() * 0.6, pr.f("light/lightHeight") / 100.0];
+        let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1.0);
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    match crate::util::light_source(ctx, &b, "light/using") {
+        crate::util::LightSource::Effect => {}
+        crate::util::LightSource::Comp(Some(l)) => {
+            inten = 1.0;
+            lcol = [l.color[0], l.color[1], l.color[2], 1.0];
+            point = l.point;
+            lpos = l.pos;
+            lz = l.height_px;
+            distant = l.to_light;
+        }
+        crate::util::LightSource::Comp(None) => inten = 0.0,
+    }
+    let ambient = (pr.f("shading/ambient") / 100.0) as f32;
+    let diffuse = (pr.f("shading/diffuse") / 100.0) as f32;
+    let specular = (pr.f("shading/specular") / 100.0) as f32;
+    let shininess = (1.0 / pr.f("shading/roughness").clamp(0.001, 1.0)).min(500.0);
+    let metal = (pr.f("shading/metal") / 100.0).clamp(0.0, 1.0) as f32;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
@@ -45,14 +82,24 @@ pub(super) fn glue_gun(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 continue;
             }
             let nrm = [best.1[0], best.1[1], best.0];
+            let light = if point {
+                let v = [lpos.0 - fx, lpos.1 - fy, lz];
+                let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-9);
+                [v[0] / n, v[1] / n, v[2] / n]
+            } else {
+                distant
+            };
             let ndl = (nrm[0] * light[0] + nrm[1] * light[1] + nrm[2] * light[2]).max(0.0);
-            let spec = ndl.powi(24) as f32;
+            let spec = ndl.powf(shininess) as f32 * specular * inten;
             // Refraction: look through the bead.
             let s = src.sample_bilinear_clamped(fx - nrm[0] * best.2 * 0.5 * strength as f64, fy - nrm[1] * best.2 * 0.5 * strength as f64);
             let edge = smoothstep(0.0, 0.15, best.0 as f32);
-            let shade = 0.65 + 0.35 * ndl as f32;
-            let g = [s[0] * shade + spec, s[1] * shade + spec, s[2] * shade + spec, s[3].max(0.6)];
-            let gp = [g[0].min(g[3] + spec), g[1].min(g[3] + spec), g[2].min(g[3] + spec), g[3].min(1.0)];
+            let (sc, _) = unpremul(s);
+            let lit = |i: usize| ambient + diffuse * ndl as f32 * inten * lcol[i];
+            // Metal tints the highlight with the bead's colour instead of the light's.
+            let hl = |i: usize| spec * lcol[i] * (1.0 + metal * (sc[i] - 1.0));
+            let g = [s[0] * lit(0) + hl(0), s[1] * lit(1) + hl(1), s[2] * lit(2) + hl(2), s[3].max(0.6)];
+            let gp = [g[0].min(g[3] + hl(0)), g[1].min(g[3] + hl(1)), g[2].min(g[3] + hl(2)), g[3].min(1.0)];
             let base = if glue_only { [0.0; 4] } else { *px };
             *px = crate::util::lerp4(base, gp, edge * strength.clamp(0.0, 1.0).max(0.3));
             px[3] = px[3].clamp(0.0, 1.0);
@@ -117,6 +164,10 @@ pub fn paint_bucket_region(ctx: &EffectCtx, b: &Buf) -> Plane {
                 }
             }
         }
+    }
+    // Invert Fill paints everything except the flooded region.
+    if pr.b("invertFill") {
+        region.data.iter_mut().for_each(|v| *v = 1.0 - *v);
     }
     region
 }

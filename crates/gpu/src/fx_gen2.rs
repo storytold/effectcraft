@@ -461,6 +461,20 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 fn glue_gun(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
+    // Not on the GPU path: Wobble, Light or Shading away from their defaults (the kernel draws
+    // the default light); the CPU effect renders them.
+    let spec = effectcraft_effects::find("ec.generate.ccgluegun")?;
+    let custom = spec.params.iter().filter(|ps| ps.id.starts_with("wobble") || ps.id.starts_with("light/") || ps.id.starts_with("shading/")).any(|ps| {
+        let default = effectcraft_effects::default_value(ps, ctx.layer_size);
+        match (pr.get(ps.id), &default) {
+            (Some(effectcraft_keyframe::Value::Vec2(v)), effectcraft_keyframe::Value::Vec2(d)) => (v[0] - d[0]).abs() > 1e-6 || (v[1] - d[1]).abs() > 1e-6,
+            (Some(v), d) => v != d,
+            (None, _) => false,
+        }
+    });
+    if custom {
+        return None;
+    }
     let q = b.to_px(pr.v2("brushPosition"));
     let rad = (pr.f("strokeWidth") * b.scale * 0.5).max(0.5);
     let refl = pr.f("reflection").to_radians();

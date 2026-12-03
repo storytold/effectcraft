@@ -130,6 +130,10 @@ pub(crate) fn gauss_plane(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64) -> GpuI
 // ---------------------------------------------------------------- blurs (blur2, blur3)
 
 fn cross_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Repeat Edge Pixels; the CPU effect renders it.
+    if ctx.params.b("repeatEdge") {
+        return None;
+    }
     let rx = (ctx.params.f("radiusX").max(0.0) * b.scale).round() as usize;
     let ry = (ctx.params.f("radiusY").max(0.0) * b.scale).round() as usize;
     if rx == 0 && ry == 0 {
@@ -163,6 +167,13 @@ fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn vector_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Ridge Smoothness, another Property or a Vector Map; the CPU effect renders it.
+    if ctx.params.f("ridgeSmoothness") > 0.0
+        || ctx.params.e("property") != 4
+        || matches!(ctx.params.get("vectorMap"), Some(effectcraft_keyframe::Value::Layer(Some(_))))
+    {
+        return None;
+    }
     let amount = ctx.params.f("amount").max(0.0) * b.scale;
     if amount < 0.5 {
         return Some(b);
@@ -255,6 +266,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = pr.color("highlightColor");
         }
         "ec.channel.cccomposite" => {
+            if matches!(pr.get("topLayer"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
+                // A Top Layer is composited on the CPU.
+                return None;
+            }
             if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
                 let fitted = effectcraft_effects::util::fit_buffer(source, b.img.width, b.img.height, b.offset, b.scale);
                 original = Some(e.g.upload_image(&fitted)?);
@@ -293,10 +308,11 @@ fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let nlev = (w.max(h).max(2) as f64).log2().ceil() as u32;
-    let lp = c * (nlev + 1) as f64;
+    let passes = effectcraft_effects::block_reveal_passes(ctx.params.get("scans").map_or(32.0, effectcraft_keyframe::Value::as_f64), nlev);
+    let lp = c * passes as f64;
     let done = lp.floor() as u32;
     let frac = (lp - done as f64) as f32;
-    let size = |k: u32| 1usize << (nlev - k.min(nlev));
+    let size = |k: u32| effectcraft_effects::block_reveal_size(passes, nlev, k);
     let means = |e: &mut Enc, s: usize| {
         let mut p = Params::default();
         p.u[0][0] = s as u32;
@@ -343,6 +359,10 @@ fn burn_film(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 // ---------------------------------------------------------------- CC Glass / CC Plastic (stylize3)
 
 fn bump(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Dust or an Ambient Light Color; the CPU effect renders it.
+    if id == "ec.stylize.ccplastic" && (ctx.params.f("dust") > 0.0 || ctx.params.color("ambientLightColor")[..3] != [1.0, 1.0, 1.0]) {
+        return None;
+    }
     let glass = id == "ec.stylize.ccglass";
     // stylize3::height_field.
     let src = crate::fx_key::fitted(e, ctx, &b, effectcraft_effects::bump_layer_id(ctx), true, false)?.unwrap_or_else(|| b.img.clone());

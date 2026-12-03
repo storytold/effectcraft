@@ -19,6 +19,9 @@ pub fn specs() -> Vec<EffectSpec> {
             "OCIO CDL Transform",
             cc,
             vec![
+                // A .cc / .ccc / .cdl file replaces the controls below with its correction.
+                p("file", "File", Value::Str(String::new()), crate::file_ui(&["cc", "ccc", "cdl"])),
+                p("cccId", "CCC ID", Value::Str(String::new()), ParamUi::Text),
                 p("slopeRed", "Slope Red", num(1.0), sl(0.0, 100.0, 0.0, 4.0)),
                 p("slopeGreen", "Slope Green", num(1.0), sl(0.0, 100.0, 0.0, 4.0)),
                 p("slopeBlue", "Slope Blue", num(1.0), sl(0.0, 100.0, 0.0, 4.0)),

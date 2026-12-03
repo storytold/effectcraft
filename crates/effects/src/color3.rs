@@ -170,6 +170,8 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let contrast = (ctx.params.f("contrast") / 100.0) as f32;
     let darks = (ctx.params.f("darks") / 100.0) as f32;
     let brights = (ctx.params.f("brights") / 100.0) as f32;
+    // View: Correction shows the colour shift being applied, as a deviation from mid grey.
+    let correction_view = ctx.params.e("view") == 1;
     map_colour(&mut b, |_, c| {
         let l = luminance(c[0], c[1], c[2]).clamp(0.0, 1.0);
         let ws = 1.0 - smoothstep(0.0, 0.5, l);
@@ -180,10 +182,17 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o = [0.0; 3];
         for k in 0..3 {
             let d = off[0][k] * ws + off[1][k] * wm + off[2][k] * wh;
+            if correction_view {
+                o[k] = (0.5 + d * keep).max(0.0);
+                continue;
+            }
             let mut v = c[k] + d * keep;
             v = 0.5 + (v - 0.5) * (1.0 + contrast);
             v += darks * 0.25 * (1.0 - l).powi(2) + brights * 0.25 * l * l;
             o[k] = v.max(0.0);
+        }
+        if correction_view {
+            return o;
         }
         [lerp(o[0], c[0], orig), lerp(o[1], c[1], orig), lerp(o[2], c[2], orig)]
     });
@@ -847,6 +856,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("darks", "Darks", num(0.0), bipolar()),
                 p("brights", "Brights", num(0.0), bipolar()),
                 p("contrast", "Contrast", num(0.0), bipolar()),
+                p("view", "View", Value::Enum(0), popup(&["Final Output", "Correction"])),
             ],
             color_neutralizer,
         ),
