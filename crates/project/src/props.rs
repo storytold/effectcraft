@@ -526,6 +526,15 @@ impl PropGroup {
             }
         }
     }
+    /// Visit every property depth-first, without building the uid-paths [`PropGroup::walk`] gives.
+    pub fn for_each_prop<'a>(&'a self, f: &mut dyn FnMut(&'a Property)) {
+        for c in &self.children {
+            match c {
+                Node::Prop(pr) => f(pr),
+                Node::Group(g) => g.for_each_prop(f),
+            }
+        }
+    }
     pub fn walk_mut(&mut self, f: &mut dyn FnMut(&mut Property)) {
         for c in &mut self.children {
             match c {
