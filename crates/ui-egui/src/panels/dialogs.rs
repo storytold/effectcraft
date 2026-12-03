@@ -322,7 +322,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         Dialog::TrackTarget => super::tracker::target_dialog(app, ctx, &t),
         Dialog::TrackApply => super::tracker::apply_dialog(app, ctx, &t),
         Dialog::RenderTemplates => super::rq_templates::show(app, ctx, &t),
-        Dialog::UnsavedChanges => super::unsaved::show(app, ctx, &t),
+        Dialog::UnsavedChanges => super::unsaved::show(app, ctx),
         Dialog::DeleteItems => super::delete_items::show(app, ctx, &t),
         Dialog::AepLosses => super::aep_losses::show(app, ctx, &t),
         Dialog::Unprecompose => super::unprecompose::show(app, ctx, &t),
@@ -551,13 +551,13 @@ pub(crate) fn press_key(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui
 }
 
 /// The letter that answers the open confirmation with Cmd (Ctrl elsewhere): Cmd+D is Delete in
-/// Delete Items, Delete Template and Delete Preset, Cmd+R is Revert in Revert Project. The native menu bar hands these keys back
-/// while the prompt is open ([`crate::native_menu::activate`]).
+/// Delete Items, Delete Template and Delete Preset, and Don't Save in Unsaved Changes. The native menu bar hands these
+/// keys back while the prompt is open ([`crate::native_menu::activate`]).
 pub(crate) fn command_key(app: &EffectcraftApp) -> Option<egui::Key> {
     match app.dialog? {
         Dialog::DeleteItems | Dialog::DeleteTemplate => Some(egui::Key::D),
         Dialog::Shortcuts if super::shortcut_editor::confirming(app) => Some(egui::Key::D),
-        Dialog::UnsavedChanges if super::unsaved::is_revert(app) => Some(egui::Key::R),
+        Dialog::UnsavedChanges if !super::unsaved::is_revert(app) => Some(egui::Key::D),
         _ => None,
     }
 }
