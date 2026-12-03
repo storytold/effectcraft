@@ -368,7 +368,9 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     let name1 = rect(&h, "timeline.header.name");
     assert!(name1.width() > name0.width() + 40.0, "{name0:?} → {name1:?}");
     assert!(rect(&h, "timeline.header.switches").min.x > next0 + 40.0, "the next column moved right");
-    // A double-click, one press per step as the runtime takes them.
+    // A double-click, one press per step as the runtime takes them. The name header's own click
+    // switches Layer Name / Source Name; one on the edge must not.
+    let source_name = h.state().ui.timeline.source_name;
     let edge = rect(&h, "timeline.header.name.edge").center();
     h.input_mut().events.push(Event::PointerMoved(edge));
     for _ in 0..2 {
@@ -379,6 +381,7 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     h.run_steps(3);
     assert!(h.state().ui.timeline.column_widths.is_empty());
     assert!((rect(&h, "timeline.header.name").width() - name0.width()).abs() < 1.0);
+    assert_eq!(h.state().ui.timeline.source_name, source_name, "the edge's clicks don't toggle Source Name");
 
     // Drag the In header onto the left half of the name header: In now sits before the name.
     let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
@@ -423,6 +426,7 @@ fn project_columns_resize_and_move_by_dragging_headers() {
     let ty = rect(&h, "project.sort.type");
     drag(&mut h, pos2(size.min.x + 8.0, size.center().y), pos2(ty.min.x + 5.0, ty.center().y));
     assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("size"));
+    h.run_steps(2);
     assert!(rect(&h, "project.sort.size").max.x <= rect(&h, "project.sort.type").min.x + 1.0);
     // The same through the command (keyboard and automation); a hidden column can't move.
     let ctx = h.ctx.clone();
