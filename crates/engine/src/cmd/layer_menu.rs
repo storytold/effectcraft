@@ -483,7 +483,7 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
     // Whether a Position channel holds its value after layer time `k` (its last key at or before
     // `k` is a Hold key): keys added there hold too, so the jump stays at the original key.
     let holds = |m: &str, k: Tick| tr.get(m).and_then(|p| p.keys.iter().rev().find(|key| key.time <= k)).is_some_and(|key| key.out_interp == Interp::Hold);
-    let held: Vec<bool> = samples.iter().map(|&(_, k, _)| names.iter().any(|m| holds(*m, k))).collect();
+    let held: Vec<bool> = samples.iter().map(|&(_, k, _)| names.iter().any(|m| holds(m, k))).collect();
     // Keep every key time, and the frames on both sides of each original Position key: its own
     // ease and spatial handles shape the segments next to it, which stay one frame long.
     let n = samples.len();
