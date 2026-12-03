@@ -485,6 +485,8 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
         (line[0] - anchor[0], line[1] - anchor[1])
     };
 
+    // Away from the Timeline, so the reveal below has to bring it up.
+    h.state_mut().ui.focused = PanelKind::Project;
     right_click(&mut h);
     for label in [
         "Edit Text...",
@@ -504,9 +506,11 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
     assert!(h.query_by_label_contains("Copy Frame to Clipboard").is_none(), "not the layer menu");
     assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
 
-    // Reveal Source Text In Timeline twirls the layer open on its Source Text, and a second choice keeps it shown.
+    // Reveal Source Text In Timeline twirls the layer open on its Source Text and brings the
+    // Timeline up, and a second choice keeps it shown.
     h.get_by_label("Reveal Source Text In Timeline").click();
     h.run_steps(3);
+    assert_eq!(h.state().ui.focused, PanelKind::Timeline, "the Timeline comes up");
     right_click(&mut h);
     h.get_by_label("Reveal Source Text In Timeline").click();
     h.run_steps(3);
@@ -556,6 +560,36 @@ fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion
     h.get_by_role_and_label(Role::RadioButton, "Vertical").click();
     h.run_steps(3);
     assert!(doc(&h).vertical, "the Vertical radio sets vertical text");
+}
+
+/// #4323: the text menu's label follows the first selected text layer, but its conversion is
+/// enabled when any of them converts: an empty point text layer first does not block boxing the
+/// point text next to it, and stays point text itself.
+#[test]
+fn type_tool_menu_converts_when_any_selected_layer_can() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let empty = s.execute("layer.newText", json!({"text": ""})).unwrap()["layer"].as_u64().unwrap();
+    let full =
+        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [empty, full]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    // On the point text's first word: it is selected already, so the selection stays as it is.
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(180.0, 175.0) * (comp.width() / 640.0);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(at));
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let doc = |h: &Harness<'_, EffectcraftApp>, id: u64| layer_doc(&h.state().session, LayerId(id)).unwrap();
+    assert!(doc(&h, full).box_size.is_some(), "the point text with text becomes paragraph text");
+    assert!(doc(&h, empty).box_size.is_none(), "the empty one stays point text");
 }
 
 /// #866: Layer ▸ New ▸ Text (menu or its shortcut) puts an insertion point in the comp, as After

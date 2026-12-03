@@ -858,15 +858,16 @@ pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: 
     }
     ui.separator();
     // The label names the type every selected text layer becomes; those that already are it stay.
-    // Point text has no lines to box while it is empty.
+    // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
     let to_paragraph = first.box_size.is_none();
     let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
-    let r = ui.add_enabled(!to_paragraph || !first.text.is_empty(), egui::Button::new(crate::i18n::tr(label)));
+    let converts = |d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty());
+    let r = ui.add_enabled(docs.iter().any(|(_, d)| converts(d)), egui::Button::new(crate::i18n::tr(label)));
     app.auto.add("viewer.typeMenu.convert", r.rect, label);
     if r.clicked() {
         // One undo step for all the layers.
         let mut steps = Vec::new();
-        for (id, doc) in docs.iter().filter(|(_, d)| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty())) {
+        for (id, doc) in docs.iter().filter(|(_, d)| converts(d)) {
             if to_paragraph {
                 steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
             } else {
