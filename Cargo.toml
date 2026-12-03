@@ -37,7 +37,7 @@ craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.
 # (#431) and craft-ipc (#433). They are independent crates, so each pins its own PR head. Move both
 # to the merged commit.
 craft-command = { git = "https://github.com/storytold/craft-libs", rev = "c6c1ab55f7b3a79d05dbdc5f7aa5be9f82d34d88", version = "=0.1.0" }
-craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "eb15b43f545156cd34a8377b69cff4c762760af4", version = "=0.1.0" }
+craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "a9ec5a414b23e6bc49c2e322ff6c5bf5e3e80b57", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 # internal
 effectcraft-time = { path = "crates/time" }
