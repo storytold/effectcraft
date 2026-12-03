@@ -41,8 +41,8 @@ struct Tex {
     rect: [f64; 4],
 }
 
-/// What a render is for: (revision, layer, time, view, scale).
-type TexKey = (u64, u64, i64, usize, u32);
+/// What a render is for: (revision, comp, layer, time, view, scale).
+type TexKey = (u64, u64, u64, i64, usize, u32);
 
 /// A finished render, `None` when the layer has no pixels: the image and the layer-space rect it
 /// covers. The texture is uploaded on the UI thread, where the [`Tex`] is made.
@@ -86,9 +86,10 @@ impl Slot {
         self.shown = Some((key, tex));
     }
 
-    /// The texture to draw now: the last one that finished, whatever it was rendered for.
-    fn tex(&self) -> Option<Tex> {
-        self.shown.as_ref().and_then(|(_, t)| t.clone())
+    /// The last finished render, if it is of `key`'s comp and layer: an older revision, time,
+    /// view or scale may stand in while the new one renders, another layer's picture may not.
+    fn last(&self, key: TexKey) -> Option<&Option<Tex>> {
+        self.shown.as_ref().filter(|(k, _)| (k.1, k.2) == (key.1, key.2)).map(|(_, t)| t)
     }
 }
 
@@ -149,19 +150,19 @@ struct Source<'a> {
     layer: &'a Layer,
 }
 
-/// The layer's rendered view `view` at `scale`, kept in egui's temp data per revision, layer,
-/// time, view and scale.
+/// The layer's rendered view `view` at `scale`, kept in egui's temp data per revision, comp,
+/// layer, time, view and scale.
 ///
 /// The render used to run in the frame: a source decode, the masks and the effects up to `view`,
 /// on the UI thread, whenever the key changed. The key holds the time and the revision, so that
 /// was every step of a scrub and every edit anywhere in the project — the panel's preview stalled
 /// the whole window (#2516 is the same cost under the Puppet tools). Now a frame starts the
-/// render on a worker and draws the panel's last texture until it lands, repainting when it does.
+/// render on a worker and draws the layer's last texture until it lands, repainting when it does.
 /// One render at a time: while one is in flight a newer key waits for it, so a fast scrub drops
 /// the frames it passed over instead of queueing a render for each. Only with nothing to draw yet
 /// — the panel just opened — does the frame wait up to [`RENDER_GRACE`] for it.
 fn render_tex(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, comp: &Arc<Comp>, layer: &Layer, view: usize, scale: f64) -> Option<Tex> {
-    let key = (app.session.revision, layer.id.0, app.session.time().0, view, (scale * 1000.0) as u32);
+    let key = (app.session.revision, cid.0, layer.id.0, app.session.time().0, view, (scale * 1000.0) as u32);
     let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Slot>>>(tex_id()).clone());
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     slot.land(ctx);
@@ -175,13 +176,13 @@ fn render_tex(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, comp: &Arc
         // An inline render (the web, or a failed spawn) is taken first, without the clock
         // `recv_timeout` reads, which the web doesn't have. Waited for only while there is
         // nothing to draw: with a texture up, every edit would block the frame for the grace.
-        let waited = rx.try_recv().ok().or_else(|| if slot.shown.is_none() { rx.recv_timeout(RENDER_GRACE).ok() } else { None });
+        let waited = rx.try_recv().ok().or_else(|| if slot.last(key).is_none() { rx.recv_timeout(RENDER_GRACE).ok() } else { None });
         match waited {
             Some(r) => slot.keep(ctx, key, r),
             None => slot.job = Some((key, rx)),
         }
     }
-    slot.tex()
+    slot.last(key).cloned().flatten()
 }
 
 /// The layer's view `view` at `scale` and `time`, in layer space (the layer cache makes a repeat
@@ -337,7 +338,7 @@ fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, ba
 }
 
 /// The Layer panel: one layer in its own space with its masks and effects up to the View menu's
-/// choice, rendered synchronously at a zoom/pan the panel keeps (the last Fit magnification is
+/// choice, rendered off the UI thread, at a zoom/pan the panel keeps (the last Fit magnification is
 /// published for the View menu). Wheel or pinch zooms about the pointer, the Hand tool or
 /// Space-drag pans, and the Zoom tool clicks zoom. The paint tools record a stroke's layer-space
 /// points while dragging and run `paint.stroke` on release (or on a click); Alt-click with the
@@ -402,7 +403,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let painter = p.with_clip_rect(area);
     super::viewer::checker(&painter, frame);
 
-    // Render (synchronously; the layer cache makes repeats cheap).
+    // Render off the UI thread (see [`render_tex`]).
     let ppp = ctx.pixels_per_point() as f64;
     let scale = (zoom * ppp).clamp(0.05, 1.0);
     let scale = if scale > 0.75 {
@@ -598,5 +599,10 @@ mod render_tests {
         app.session.execute("layer.newSolid", json!({"name": "Other", "width": 10, "height": 10})).unwrap();
         let after = frame(&app, &ctx, cid, id).expect("the last texture");
         assert_eq!(after.tex.id(), before.tex.id(), "an edit elsewhere does not render in the frame");
+
+        // Another layer in the panel: never the first layer's picture under the second's name.
+        let other = app.session.active_comp().unwrap().layers.iter().find(|l| l.name == "Other").unwrap().id;
+        let width = |t: &Tex| t.rect[2] - t.rect[0];
+        assert!(frame(&app, &ctx, cid, other).is_none_or(|t| width(&t) < width(&first)), "the first layer's texture drawn for the second");
     }
 }
