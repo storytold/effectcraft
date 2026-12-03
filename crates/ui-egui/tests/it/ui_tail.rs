@@ -433,6 +433,9 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     h.get_by_label("Resize the Layer Name column").increment_accesskit();
     h.run_steps(2);
     assert!((h.state().ui.timeline.column_widths["name"] - (w + 20.0)).abs() < 0.01);
+    h.get_by_label("Resize the Layer Name column").decrement_accesskit();
+    h.run_steps(2);
+    assert!((h.state().ui.timeline.column_widths["name"] - (w + 10.0)).abs() < 0.01);
 
     // Drag the In header onto the left half of the name header: In now sits before the name.
     let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
@@ -472,8 +475,9 @@ fn timeline_values_stay_in_the_outline_with_the_name_column_last() {
     assert!(value.min.x >= rect(&h, "timeline.header.name").max.x, "{value:?}");
     assert!(value.max.x <= outline.max.x, "the value {value:?} is inside the outline {outline:?}");
     // Switches moved after the name, last: the values start over it and the outline still holds
-    // a 3D Position's three numbers.
+    // a 3D Position's three wide numbers.
     h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [-10000.0, -10000.0, -10000.0]})).unwrap();
     let position = h.state().session.active_comp().unwrap().layers[0].props.prop("transform/position").unwrap().uid;
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "switches"})).unwrap();
