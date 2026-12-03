@@ -730,7 +730,7 @@ fn send_agent(
 ) -> std::sync::mpsc::Receiver<serde_json::Value> {
     let (reply_tx, reply) = std::sync::mpsc::channel();
     let (tx, rx) = std::sync::mpsc::channel();
-    tx.send(ControlRequest::for_agent(method.into(), params, reply_tx, scope.clone())).unwrap();
+    tx.send(ControlRequest::for_agent(method.into(), params, reply_tx, scope.clone(), None)).unwrap();
     app.control_rx = Some(rx);
     reply
 }
@@ -818,4 +818,48 @@ fn agents_cannot_change_the_agent_settings() {
     app.session.command_gate = Some(agent_scope(agent_dir.path()).gate.clone());
     let e = crate::menus::invoke(&mut app, &ctx, crate::agents::SETTINGS_COMMAND, json!({"writeRoot": "/"})).unwrap_err();
     assert!(e.contains("Agents can't change the agent settings"), "{e}");
+}
+
+#[test]
+fn an_agents_request_past_its_deadline_or_with_odd_params_does_not_run() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let scope = agent_scope(agent_dir.path());
+    // The agents channel stopped waiting: the request is skipped, not run late.
+    let (reply_tx, reply) = std::sync::mpsc::channel();
+    let past = craft_ui::runtime::motion::now().checked_sub(std::time::Duration::from_secs(1));
+    let request = ControlRequest::for_agent("engine.execute".into(), json!({"command": "comp.new", "params": {"name": "Late"}}), reply_tx, scope.clone(), past);
+    let (tx, rx) = std::sync::mpsc::channel();
+    tx.send(request).unwrap();
+    app.control_rx = Some(rx);
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(reply.try_recv().is_err() && !has_comp(&app, "Late"), "a request nobody waits for ran");
+    // `null` params are `{}`: a frame comes back inline; other non-objects are refused.
+    let reply = send_agent(&mut app, &scope, "render.frame", serde_json::Value::Null);
+    hidden_tick(&mut app, &ctx, &frame);
+    let value = reply.try_recv().unwrap();
+    assert!(value["result"]["png"].is_string() && value["result"].get("path").is_none(), "{value}");
+    let reply = send_agent(&mut app, &scope, "render.frame", json!([]));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], false);
+}
+
+#[test]
+fn the_persons_channel_is_not_confined_while_an_agents_input_waits() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let (agent_dir, other) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let _ = send_agent(&mut app, &agent_scope(agent_dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.session.command_gate.is_some(), "the agent's input is pending");
+    let outside = other.path().join("person.ecproj");
+    let reply = send(&mut app, "engine.execute", json!({"command": "file.saveAs", "params": {"path": outside.to_string_lossy()}}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(outside.exists());
+    assert!(app.session.command_gate.is_some(), "the agent's pending input keeps its gate");
 }

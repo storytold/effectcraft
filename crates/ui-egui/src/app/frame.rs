@@ -65,10 +65,8 @@ impl EffectcraftApp {
             // pass has applied it (`agent_input`).
             let queued = self.synthetic.len();
             let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
-            let outer = match &gate {
-                Some(gate) => self.session.command_gate.replace(gate.clone()),
-                None => self.session.command_gate.clone(),
-            };
+            // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
+            let outer = std::mem::replace(&mut self.session.command_gate, gate.clone());
             let outcome = control::handle(self, ctx, &req, now);
             self.session.command_gate = outer;
             if gate.is_some() && self.synthetic.len() > queued {

@@ -35,8 +35,8 @@ switch names EffectCraft (behind the suite's `AI-MCP` flag):
 - **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
   port and no token, and EffectCraft may start, quit or change port while the client stays
   connected. The CLI checks that the window holds the token before it sends anything (challenge
-  handshake). Without a window the session runs headless; a session that went headless stays
-  headless.
+  handshake). While agents aren't let in, the session runs headless. While they are and EffectCraft
+  is closed, the closed-app choice below decides. A session that went headless stays headless.
 - **When EffectCraft is closed**, Settings › AI Agents decides:
   - start EffectCraft and wait (the default);
   - use a session without a window, with the agent folders;
@@ -46,7 +46,8 @@ switch names EffectCraft (behind the suite's `AI-MCP` flag):
   never uses the window. So do `--autosave` and the project options (`--project`, `--demo`,
   `--empty`).
 - **Agent folders.** Agent requests open files only from the agent folders and save only into
-  them, in the window too: the Automation Read and Write Folders on the Agents page, or
+  them, in the window too (one exception: in the window, footage that a project opened from the agent
+  folder already names is read wherever it is; #4387): the Automation Read and Write Folders on the Agents page, or
   `Documents/ArtCraft/Agents/EffectCraft` (created when first used) when they are empty. The checks
   are the same as for `--automation-read-root` / `--automation-write-root` (see
   [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
@@ -54,6 +55,8 @@ switch names EffectCraft (behind the suite's `AI-MCP` flag):
   without a file comes back inline. A folder that can't be used means no file access, never
   unrestricted access, and the Agents page says why. The `agent_folders` tool names the folders the
   session really uses. Agents can't change the agent settings; only the person can.
+  `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
+  they must pass both those and the window's agent folders.
 - **Settings › AI Agents** (shown with the `AI-MCP` flag) has the launcher's state, the port agents
   connect on, Control Port, the two folders and the closed-app choice. These settings are saved as
   you change them, in `agents.json` in the settings folder, where `effectcraft-cli mcp` reads them.

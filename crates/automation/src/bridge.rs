@@ -6,7 +6,7 @@
 //! its own proof, so the token never crosses the wire and a program that took a stale port learns
 //! nothing derived from it.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
@@ -14,6 +14,9 @@ use serde_json::{Value, json};
 
 use crate::{Error, Result};
 
+/// The longest handshake reply read: the challenge's two hex nonces and proofs are a few hundred
+/// bytes, and a listener that can't prove it holds the token gets no more than this read.
+const HANDSHAKE_REPLY_LIMIT: u64 = 64 * 1024;
 /// Slightly longer than the app's own 60 s per-request timeout, so its error reply wins.
 const READ_TIMEOUT: Duration = Duration::from_secs(65);
 /// The desktop control protocol's request-line limit, excluding the newline.
@@ -180,10 +183,13 @@ fn round_trip(conn: &mut (BufReader<TcpStream>, TcpStream), method: &str, params
     );
     w.write_all(line.as_bytes()).and_then(|()| w.flush()).map_err(|e| Error::Bridge(e.to_string()))?;
     let mut buf = String::new();
-    match r.read_line(&mut buf) {
+    match r.by_ref().take(HANDSHAKE_REPLY_LIMIT).read_line(&mut buf) {
         Ok(0) => return Err(Error::Bridge("connection closed by the app".into())),
         Ok(_) => {}
         Err(e) => return Err(Error::Bridge(e.to_string())),
+    }
+    if !buf.ends_with('\n') {
+        return Err(Error::Bridge(format!("the handshake reply is longer than {HANDSHAKE_REPLY_LIMIT} bytes; the agent token was not used")));
     }
     let v: Value = serde_json::from_str(&buf).map_err(|e| Error::Bridge(format!("bad reply: {e}")))?;
     Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {

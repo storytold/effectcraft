@@ -142,7 +142,7 @@ impl Agents {
     pub fn next_request(&mut self) -> Option<ControlRequest> {
         let scope = self.scope.clone()?;
         let request = self.channel.as_mut()?.next_request()?;
-        Some(ControlRequest::for_agent(request.method, request.params, request.reply, scope))
+        Some(ControlRequest::for_agent(request.method, request.params, request.reply, scope, request.deadline))
     }
 
     /// `agents.settings`: without params, the settings and where the link stands; with params,

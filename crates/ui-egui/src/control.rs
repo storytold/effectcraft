@@ -45,6 +45,9 @@ pub struct ControlRequest {
     /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    /// When the sender stops waiting (the agents channel's reply deadline): a request not begun by
+    /// then is not run, as with [`ControlRequest::abandoned`].
+    pub deadline: Option<web_time::Instant>,
 }
 
 /// The control method `effectcraft-cli mcp`'s `agent_folders` tool calls.
@@ -75,17 +78,18 @@ impl ControlRequest {
     /// receive the UI thread's reply.
     pub fn new(method: impl Into<String>, params: Value) -> (Self, std::sync::mpsc::Receiver<Value>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { method: method.into(), params, reply: tx, abandoned: Default::default(), agent: None }, rx)
+        (Self { method: method.into(), params, reply: tx, abandoned: Default::default(), agent: None, deadline: None }, rx)
     }
 
-    /// An agent's request answered on `reply`, which may do what `scope` allows.
-    pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        Self { method, params, reply, abandoned: Default::default(), agent: Some(scope) }
+    /// An agent's request answered on `reply`, which may do what `scope` allows; its sender stops
+    /// waiting at `deadline`.
+    pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>, deadline: Option<web_time::Instant>) -> Self {
+        Self { method, params, reply, abandoned: Default::default(), agent: Some(scope), deadline }
     }
 
     /// Whether the sender stopped waiting for the reply ([`ControlRequest::abandoned`]).
     pub fn is_abandoned(&self) -> bool {
-        self.abandoned.load(std::sync::atomic::Ordering::SeqCst)
+        self.abandoned.load(std::sync::atomic::Ordering::SeqCst) || self.deadline.is_some_and(|d| craft_ui::runtime::motion::now() >= d)
     }
 }
 
@@ -276,6 +280,12 @@ pub fn handle(app: &mut EffectcraftApp, ctx: &egui::Context, req: &ControlReques
         return ok(req.agent.as_ref().map_or_else(unrestricted_folders, |scope| scope.folders.clone()));
     }
     if let Some(scope) = &req.agent {
+        let empty = json!({});
+        let p = match p {
+            Value::Null => &empty,
+            Value::Object(_) => p,
+            _ => return err("params must be an object"),
+        };
         match agent_paths(&req.method, p, scope) {
             Ok(Some(p)) => return handle_method(app, ctx, &req.method, &p, now),
             Ok(None) => {}

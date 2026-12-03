@@ -1,7 +1,8 @@
 # MCP conventions
 
 Run `effectcraft-cli mcp`: it reaches the open EffectCraft window while the ArtCraft Launcher's
-Settings › AI agents switch lets agents use EffectCraft, and runs headless otherwise
+Settings › AI agents switch lets agents use EffectCraft, runs headless while it doesn't, and
+follows the closed-app choice while it does and EffectCraft is closed
 ([agents.md](agents.md#agents-in-the-open-window)). `--headless` always runs headless, and
 `--when-closed launch|headless|error` chooses what happens while EffectCraft is closed.
 `effectcraft-cli mcp --bridge 9877` (deprecated) still drives a desktop app started with

@@ -154,14 +154,22 @@ pub(crate) type Live = shared::Live<Arc<Mutex<Backend>>, Arc<Mutex<Backend>>>;
 /// Plain `effectcraft-cli mcp`: every call goes to the open window while the person lets agents
 /// use it, otherwise to a headless session; a closed app follows the closed-app choice. The lookup
 /// is the shared `craft_control::agents::Live`; a session that went headless stays headless.
-pub fn live(cfg: LiveConfig) -> Backend {
+pub fn live(cfg: LiveConfig) -> Result<Backend> {
     let LiveConfig { config_dir, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } = cfg;
     let consent = move |dir: &Path| Consent::new(allowed(), read_settings(dir));
-    let connect = |w: &shared::Window| -> std::result::Result<Arc<Mutex<Backend>>, String> {
+    // The command's folders bind the window too: its calls must pass them here and the window's
+    // agent folders there, so an agent reaches only what both allow.
+    let own_roots =
+        (!read_roots.is_empty() || write_root.is_some()).then(|| Confinement::new(&read_roots, &write_root.iter().cloned().collect::<Vec<_>>())).transpose()?;
+    let connect = move |w: &shared::Window| -> std::result::Result<Arc<Mutex<Backend>>, String> {
         let mut client = BridgeClient::agents(w.port, w.token.clone());
         // Signs in now, so a listener that can't prove it holds the token is never used.
         client.sign_in_now().map_err(|e| e.to_string())?;
-        Ok(Arc::new(Mutex::new(Backend::window(client))))
+        let mut window = Backend::window(client);
+        if let Some(roots) = &own_roots {
+            window.confine(roots.clone());
+        }
+        Ok(Arc::new(Mutex::new(window)))
     };
     let settings_dir = config_dir.clone();
     let make_headless = move |folders: &HeadlessFolders| -> std::result::Result<Arc<Mutex<Backend>>, String> {
@@ -186,7 +194,7 @@ pub fn live(cfg: LiveConfig) -> Backend {
     shared_cfg.launch = launch;
     shared_cfg.launch_timeout = launch_timeout;
     shared_cfg.default_folder = default_folder;
-    Backend::live(shared::Live::new(shared_cfg))
+    Ok(Backend::live(shared::Live::new(shared_cfg)))
 }
 
 /// The error a live call reports when no window and no session can serve it.

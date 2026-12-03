@@ -83,7 +83,7 @@ fn not_allowed() -> bool {
 #[test]
 fn without_the_switch_the_session_runs_headless_with_the_commands_folders() {
     let dir = temp("off");
-    let mut b = live(config(&dir, not_allowed));
+    let mut b = live(config(&dir, not_allowed)).unwrap();
     b.exec("comp.new", json!({"name": "Here"})).unwrap();
     assert_eq!(b.exec("comp.info", json!({})).unwrap()["name"], "Here", "the comp is in this process's session");
     // Not confined without roots, and it says so instead of naming no folder.
@@ -93,7 +93,7 @@ fn without_the_switch_the_session_runs_headless_with_the_commands_folders() {
     let mut cfg = config(&dir, not_allowed);
     cfg.read_roots = vec![roots.clone()];
     cfg.write_root = Some(roots.clone());
-    let mut b = live(cfg);
+    let mut b = live(cfg).unwrap();
     let folders = b.agent_folders().unwrap();
     assert_eq!(folders["write_folder"].as_str().map(PathBuf::from), Some(roots.canonicalize().unwrap()), "{folders}");
     assert!(!dir.join("Agents").exists(), "the default agent folder was made for a session that doesn't use it");
@@ -105,13 +105,13 @@ fn with_the_switch_on_calls_reach_the_open_window() {
     let token = generate_token().unwrap();
     let (port, seen) = fake_window(token.clone());
     publish(&dir, port, &token);
-    let mut b = live(config(&dir, allowed));
+    let mut b = live(config(&dir, allowed)).unwrap();
     let r = b.exec("project.summary", json!({})).unwrap();
     assert_eq!(r["from"], "window", "{r}");
     assert_eq!(b.agent_folders().unwrap()["method"], crate::agents::FOLDERS_METHOD, "the window answers agent_folders");
     assert_eq!(*seen.lock().unwrap(), ["engine.execute", crate::agents::FOLDERS_METHOD]);
     // Every tool is listed, the window's included.
-    let mut server = McpServer::new(live(config(&dir, allowed)));
+    let mut server = McpServer::new(live(config(&dir, allowed)).unwrap());
     let line = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
     let tools: Value = serde_json::from_str(&server.handle_line(&line).unwrap()).unwrap();
     let names: Vec<&str> = tools["result"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
@@ -124,7 +124,7 @@ fn a_listener_that_cannot_prove_it_holds_the_token_gets_nothing() {
     let (port, seen) = fake_window(generate_token().unwrap());
     // The token file names another token than the listener holds (a program on a stale port).
     publish(&dir, port, &generate_token().unwrap());
-    let mut b = live(config(&dir, allowed));
+    let mut b = live(config(&dir, allowed)).unwrap();
     let e = b.exec("project.summary", json!({})).unwrap_err().to_string();
     assert!(e.contains("could not prove"), "{e}");
     assert!(seen.lock().unwrap().is_empty(), "a request reached a listener without the token: {:?}", seen.lock().unwrap());
@@ -138,12 +138,12 @@ fn a_closed_app_follows_the_closed_app_choice() {
     publish(&dir, port, &generate_token().unwrap());
     let mut cfg = config(&dir, allowed);
     cfg.when_closed = Some(WhenAppClosed::Error);
-    let e = live(cfg).exec("project.summary", json!({})).unwrap_err().to_string();
+    let e = live(cfg).unwrap().exec("project.summary", json!({})).unwrap_err().to_string();
     assert!(e.contains("isn't running"), "{e}");
     // Headless: the agent folder, created when used; nothing outside it is written.
     let mut cfg = config(&dir, allowed);
     cfg.when_closed = Some(WhenAppClosed::Headless);
-    let mut b = live(cfg);
+    let mut b = live(cfg).unwrap();
     let folders = b.agent_folders().unwrap();
     let agent = dir.join("Agents").join("EffectCraft").canonicalize().unwrap();
     assert_eq!(folders["write_folder"].as_str().map(PathBuf::from), Some(agent.clone()), "{folders}");
@@ -156,4 +156,47 @@ fn a_closed_app_follows_the_closed_app_choice() {
     // A tool that needs the window says there is none.
     let e = b.control("ui.inspect", json!({})).unwrap_err().to_string();
     assert!(e.contains("needs the open EffectCraft window"), "{e}");
+}
+
+#[test]
+fn the_commands_folders_bind_calls_to_the_window_too() {
+    let dir = temp("roots");
+    let token = generate_token().unwrap();
+    let (port, seen) = fake_window(token.clone());
+    publish(&dir, port, &token);
+    let roots = temp("roots-own");
+    let mut cfg = config(&dir, allowed);
+    cfg.read_roots = vec![roots.clone()];
+    cfg.write_root = Some(roots.clone());
+    let mut b = live(cfg).unwrap();
+    let outside = temp("roots-outside").join("out.ecproj");
+    let e = b.exec("file.saveAs", json!({"path": outside.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("outside the automation roots"), "{e}");
+    assert!(seen.lock().unwrap().is_empty(), "the save outside the command's folders reached the window");
+    let inside = roots.canonicalize().unwrap().join("in.ecproj");
+    assert_eq!(b.exec("file.saveAs", json!({"path": inside.to_string_lossy()})).unwrap()["from"], "window");
+}
+
+#[test]
+fn a_handshake_reply_without_an_end_is_not_read_forever() {
+    let dir = temp("endless");
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    // Every connection (the lookup probes the port first) gets far more than any handshake reply,
+    // and never a line end.
+    std::thread::spawn(move || {
+        for mut stream in listener.incoming().flatten() {
+            std::thread::spawn(move || {
+                let chunk = vec![b'x'; 16 * 1024];
+                for _ in 0..64 {
+                    if stream.write_all(&chunk).is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    publish(&dir, port, &generate_token().unwrap());
+    let e = live(config(&dir, allowed)).unwrap().exec("project.summary", json!({})).unwrap_err().to_string();
+    assert!(e.contains("longer than"), "{e}");
 }

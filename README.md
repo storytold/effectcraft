@@ -177,7 +177,7 @@ but not UI-only commands or bridge-only `ui_*` tools.
 
 - **MCP server:** `effectcraft-cli mcp` speaks the Model Context Protocol over stdio. It drives
   the open window while the ArtCraft Launcher's Settings › AI agents switch lets agents use
-  EffectCraft, and runs headless otherwise ([docs/agents.md](docs/agents.md#agents-in-the-open-window)). Tools cover commands, the project and property
+  EffectCraft, runs headless while it doesn't, and follows the closed-app choice while EffectCraft is closed ([docs/agents.md](docs/agents.md#agents-in-the-open-window)). Tools cover commands, the project and property
   tree, keyframes and rendered frames. This repository ships a ready [`.mcp.json`](.mcp.json).
 - **Command line:** one-shot calls with JSON output, for example
   `effectcraft-cli set Main '#1' transform/position '[100,360]' --time 0 main.ecproj --save`

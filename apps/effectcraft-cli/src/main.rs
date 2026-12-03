@@ -904,6 +904,11 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
         return usage_err("--when-closed is for a session that may use the open window: --headless, --autosave and the project options always run without it");
     }
     let config_dir = effectcraft_host::config_dir();
+    if config_dir.is_none() && when_closed.is_some_and(|w| w != craft_control::agents::WhenAppClosed::Headless) {
+        return Err(Failure::Error(
+            "--when-closed launch and error need EffectCraft's settings folder to find the open window, and there is none: set EFFECTCRAFT_CONFIG_DIR, or use --when-closed headless".into(),
+        ));
+    }
     let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
         let mut b = backend(args, false)?;
         if !read.is_empty() || !write.is_empty() {
@@ -922,7 +927,7 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
     cfg.read_roots = read;
     cfg.write_root = write.into_iter().next();
     cfg.launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, agents::APP_EXE));
-    Ok(agents::live(cfg))
+    Ok(agents::live(cfg)?)
 }
 
 fn positional<const N: usize>(args: &Args, usage: &str) -> Result<[String; N], Failure> {
