@@ -46,7 +46,7 @@ pub fn resolve(stored: &str, project: Option<&str>) -> Result<PathBuf, NotFollow
         let p = Path::new(p);
         std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf())
     });
-    craft_docpath::resolve_absolute(stored, project.as_deref()).map_err(|why| match why {
+    resolve_absolute(stored, project.as_deref()).map_err(|why| match why {
         // Resolved, but still relative: it would be taken from the working directory, which the
         // project does not choose. A Windows drive or share path (`C:\x`) stays invalid outside
         // Windows even with a project.
@@ -55,6 +55,20 @@ pub fn resolve(stored: &str, project: Option<&str>) -> Result<PathBuf, NotFollow
         }
         why => NotFollowed::Refused(why),
     })
+}
+
+/// [`craft_docpath::resolve_absolute`], except that on wasm32 a path with a root (`/x`, the browser build's file
+/// table) counts as absolute: `wasm32-unknown-unknown`'s std has no absolute paths, so the shared check refused
+/// every stored footage path and a reopened project showed all its footage as missing.
+#[cfg(target_arch = "wasm32")]
+fn resolve_absolute(raw: &str, document: Option<&Path>) -> Result<PathBuf, Refused> {
+    let path = craft_docpath::resolve(raw, document)?;
+    if path.has_root() { Ok(path) } else { Err(Refused::Invalid) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn resolve_absolute(raw: &str, document: Option<&Path>) -> Result<PathBuf, Refused> {
+    craft_docpath::resolve_absolute(raw, document)
 }
 
 /// Whether `p` is a Windows drive or share path, which a project cannot make absolute outside Windows.
