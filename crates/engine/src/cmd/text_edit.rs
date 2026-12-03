@@ -502,12 +502,10 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let r = match range_p(p) {
         Some(r) => r.start.min(n)..r.end.min(n),
         None if !e.is_empty() => e.range(),
+        None if forward && word => e.caret..effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret),
+        // A caret inside a cluster (a click between ก and its tone mark) still removes all of it.
         None if forward => {
-            e.caret..if word {
-                effectcraft_keyframe::text_doc::word_right(&doc.text, e.caret)
-            } else {
-                effectcraft_keyframe::text_doc::next_cluster(&doc.text, e.caret).min(n)
-            }
+            effectcraft_keyframe::text_doc::cluster_start(&doc.text, e.caret)..effectcraft_keyframe::text_doc::next_cluster(&doc.text, e.caret).min(n)
         }
         None => (if word { effectcraft_keyframe::text_doc::word_left(&doc.text, e.caret) } else { e.caret.saturating_sub(1) })..e.caret,
     };

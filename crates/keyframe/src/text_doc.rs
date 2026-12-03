@@ -1299,25 +1299,46 @@ fn cluster_bases(text: &str) -> Vec<usize> {
     out
 }
 
+/// The character range of the grapheme cluster holding `ci` (the one starting at `ci` when it is
+/// a boundary), or `len..len` at the end. Stops at the cluster, so a caret near the start of a long
+/// text doesn't segment the rest of it.
+fn cluster_around(text: &str, ci: usize) -> Range<usize> {
+    use unicode_segmentation::UnicodeSegmentation;
+    let mut pos = 0;
+    for g in text.graphemes(true) {
+        let end = pos + g.chars().count();
+        if ci < end {
+            return pos..end;
+        }
+        pos = end;
+    }
+    pos..pos
+}
+
 /// The character index after the grapheme cluster at `ci`: where Right and Delete go, so a
 /// letter with its vowel and tone mark (กี่) is one step.
 pub fn next_cluster(text: &str, ci: usize) -> usize {
-    let bases = cluster_bases(text);
-    let mut i = (ci + 1).min(bases.len());
-    while i < bases.len() && bases[i] < i {
-        i += 1;
-    }
-    i
+    cluster_around(text, ci).end
+}
+
+/// The character index where the grapheme cluster holding `ci` starts: the start of a Delete from a
+/// caret that sits inside a cluster, so the whole cluster goes.
+pub fn cluster_start(text: &str, ci: usize) -> usize {
+    cluster_around(text, ci).start
 }
 
 /// The character index where the grapheme cluster before `ci` starts: where Left goes.
 pub fn prev_cluster(text: &str, ci: usize) -> usize {
-    let bases = cluster_bases(text);
-    let i = ci.min(bases.len());
-    if i == 0 {
-        return 0;
+    use unicode_segmentation::UnicodeSegmentation;
+    let (mut pos, mut start) = (0, 0);
+    for g in text.graphemes(true) {
+        if pos >= ci {
+            break;
+        }
+        start = pos;
+        pos += g.chars().count();
     }
-    bases[i - 1]
+    start
 }
 
 /// For each character, whether it belongs to a word: a letter or digit, or a mark on one (Thai
@@ -1405,6 +1426,10 @@ mod tests {
         assert_eq!(prev_cluster(t, 2), 0, "from inside a cluster, back to its start");
         let n = t.chars().count();
         assert_eq!(next_cluster(t, n), n);
+        assert_eq!(next_cluster(t, 1), 3, "from inside a cluster, to its end");
+        assert_eq!(cluster_start(t, 1), 0, "and its start");
+        assert_eq!(cluster_start(t, 3), 3);
+        assert_eq!(cluster_start(t, n), n);
         assert_eq!(word_right(t, 0), 5, "the tone mark doesn't end the word");
         assert_eq!(word_left(t, n), 6);
         assert_eq!(word_at(t, 1), 0..5);

@@ -1540,3 +1540,12 @@ fn thai_letters_with_their_marks_are_one_caret_step() {
     s.execute("text.delete", json!({})).unwrap();
     assert_eq!(doc(&s, t).text, "ปี น้");
 }
+
+/// A caret clicked between a letter and its tone mark still deletes the whole cluster forward.
+#[test]
+fn delete_forward_from_inside_a_thai_cluster_removes_all_of_it() {
+    let (mut s, t) = editing("กี่ปี", 1);
+    s.execute("text.delete", json!({"direction": "forward"})).unwrap();
+    assert_eq!(doc(&s, t).text, "ปี");
+    assert_eq!(sel(&s).1, 0);
+}
