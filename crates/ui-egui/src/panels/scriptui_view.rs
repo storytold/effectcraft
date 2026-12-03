@@ -98,10 +98,11 @@ fn register(app: &mut EffectcraftApp, win: u32, w: &Widget, rect: Rect) {
 fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, acts: &mut Vec<Act>) {
     let t = app.tokens;
     if w.kind == WidgetKind::TabbedPanel {
-        // Tab headers, then the active tab only.
+        // Tab headers (hidden tabs have none; the rest keep their index in `children`, which
+        // `active_tab` counts in), then the active tab only.
         let r = rect_of(origin, w.bounds);
         let mut x = r.min.x;
-        for (i, tab) in w.children.iter().enumerate() {
+        for (i, tab) in w.children.iter().enumerate().filter(|(_, t)| t.visible) {
             let tw = (tab.text.chars().count() as f32 * 7.0 + 20.0).max(48.0);
             let hr = Rect::from_min_size(pos2(x, r.min.y), vec2(tw, 22.0));
             let active = i == w.active_tab;

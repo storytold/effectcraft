@@ -336,6 +336,34 @@ fn enter_runs_the_default_button() {
     h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
 }
 
+/// PR #4359 review: a tab hidden with `visible = false` has no header to draw, register or click,
+/// and the tabs after it still match their own header (clicking the active one again changes
+/// nothing).
+#[test]
+fn hidden_tabs_have_no_header() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Tabs");
+      var tp = w.add("tabbedpanel", undefined, undefined, {name: "tabs"});
+      tp.add("tab", undefined, "One", {name: "one"});
+      tp.add("tab", undefined, "Two", {name: "two"}).visible = false;
+      tp.add("tab", undefined, "Three", {name: "three"});
+      tp.onChange = function () { app.project.activeItem.layers.addNull().name = "tab " + tp.selection.text; };
+      w.show();
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "tabs.jsx"})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    h.run_steps(3);
+    let id = h.state().session.script_ui.windows.iter().find(|w| w.title == "Tabs").unwrap().id;
+    assert!(h.state().auto.find(&format!("scriptui.{id}.one")).is_some(), "a shown tab has a header");
+    assert!(h.state().auto.find(&format!("scriptui.{id}.two")).is_none(), "a hidden tab has no header");
+    click(&mut h, &format!("scriptui.{id}.three"));
+    assert_eq!(layer_names(&h), ["tab Three"]);
+    click(&mut h, &format!("scriptui.{id}.three"));
+    assert_eq!(layer_names(&h), ["tab Three"], "the active tab's header is the one after the hidden tab");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}
+
 #[test]
 fn history_panel_jumps_between_branches() {
     let mut h = harness();
