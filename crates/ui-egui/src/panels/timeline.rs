@@ -423,14 +423,8 @@ const MIN_COL_W: f32 = 40.0;
 
 /// The columns whose header's right edge drags to resize them, with their default widths: the
 /// columns that show text. The others hold icons or fixed-size menus.
-pub const RESIZABLE: [(&str, f32); 6] = [
-    ("name", NAME_W),
-    ("comment", COMMENT_W),
-    ("in", TIME_W),
-    ("out", TIME_W),
-    ("duration", TIME_W),
-    ("stretch", STRETCH_W),
-];
+pub const RESIZABLE: [(&str, f32); 6] =
+    [("name", NAME_W), ("comment", COMMENT_W), ("in", TIME_W), ("out", TIME_W), ("duration", TIME_W), ("stretch", STRETCH_W)];
 
 /// A resizable column's width: as dragged, else its default. `None` for a column of fixed width.
 pub fn column_width(tl: &crate::state::TimelineState, id: &str) -> Option<f32> {
@@ -5555,11 +5549,7 @@ fn layer_cells(
         }
     }
     let fd = comp.frame_duration().seconds();
-    let cells = [
-        ("in", layer.in_point.seconds()),
-        ("out", layer.out_point.seconds()),
-        ("duration", (layer.out_point - layer.in_point).seconds()),
-    ];
+    let cells = [("in", layer.in_point.seconds()), ("out", layer.out_point.seconds()), ("duration", (layer.out_point - layer.in_point).seconds())];
     for (kind, secs) in cells {
         let Some((x, w)) = cw.span(kind) else { continue };
         let cr = Rect::from_min_max(pos2(x + 2.0, r.min.y + 1.0), pos2(x + w - 2.0, r.max.y - 1.0));
