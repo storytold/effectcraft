@@ -863,7 +863,10 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
     // (the web has no file system: inline unless a path is given)
     let inline = p.get("base64").and_then(Value::as_bool).unwrap_or(cfg!(target_arch = "wasm32") && p.get("path").is_none());
     if inline && !p.get("write").and_then(Value::as_bool).unwrap_or(false) {
-        out["png"] = json!(base64(&png));
+        out["png"] = match inline_png(&rgba, w, h) {
+            Ok(png) => json!(png),
+            Err(e) => return err(e),
+        };
         return ok(out);
     }
     let path = p
@@ -872,7 +875,10 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         .map(str::to_string)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-frame-{}.png", std::process::id())).to_string_lossy().to_string());
     if inline {
-        out["png"] = json!(base64(&png));
+        out["png"] = match inline_png(&rgba, w, h) {
+            Ok(png) => json!(png),
+            Err(e) => return err(e),
+        };
     }
     match s.write_output_guarded(&guard, &path, &png) {
         Ok(()) => {
@@ -973,8 +979,8 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
     }
     let Some(path) = path else {
         // Inline: the web has no file system, and an agent's screenshot stays out of other folders.
-        return match encode_png(&rgba, cw as u32, ch as u32) {
-            Ok(png) => json!({"ok": true, "result": {"png": base64(&png), "width": cw, "height": ch}}),
+        return match inline_png(&rgba, cw as u32, ch as u32) {
+            Ok(png) => json!({"ok": true, "result": {"png": png, "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e}),
         };
     };
@@ -985,6 +991,18 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
         },
         Err(e) => json!({"ok": false, "error": e}),
     }
+}
+
+/// A PNG for a reply, compressed and in base64: a reply line has a limit (8 MiB on the agents
+/// channel), which an uncompressed window or frame passes.
+fn inline_png(rgba: &[u8], w: u32, h: u32) -> Result<String, String> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("png: {e}"))?;
+    Ok(base64(&png))
 }
 
 /// Minimal PNG encoder (stored deflate blocks, no compression dependency).

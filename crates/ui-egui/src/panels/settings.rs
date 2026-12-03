@@ -1070,7 +1070,7 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
 
 /// Draw the Settings dialog, including its translated page list and the selected page's controls.
 /// The Agents page's id: drawn by the shared Agents page, not from the engine's schema.
-const AGENTS_PAGE: &str = "agents";
+pub(crate) const AGENTS_PAGE: &str = "agents";
 
 /// The Agents page: the shared page of the Craft apps over the saved agent settings, shown with the
 /// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
