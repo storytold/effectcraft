@@ -17,7 +17,8 @@
 //!   Solid Settings, a new keyframe) unlinks: what was written stays. A link whose swatch is gone is
 //!   dropped and keeps the colour it showed, so no link dangles.
 //! - An animated colour can't be linked: a link means "this static colour is the swatch". A linked
-//!   colour that gains keyframes is unlinked and the keyframes apply.
+//!   colour that gains keyframes is unlinked and the keyframes apply. The same goes for an
+//!   expression: it can't be linked, and a linked colour that gains one is unlinked and keeps its value.
 //! - Swatch ids are local to a project: a link doesn't travel with a preset ([`unlink_group`]),
 //!   and a template or another project's links are remapped when it is merged in ([`absorb`]).
 //! - Palettes and swatches have a stable `key`, so a swatch is recognised when another project or
@@ -418,15 +419,14 @@ fn collect_fixes(cid: ItemId, comp: &crate::Comp, old: Option<&crate::Comp>, unc
                 fixes.push((cid, l.id, pr.uid, Fix::Unlink));
                 return;
             };
-            // A linked colour has no keyframes, so keyframes or a value that changed in this edit
-            // while the link stayed were written: what was written wins.
+            // A linked colour has no keyframes and no expression, so keyframes, an expression or a
+            // value that changed in this edit while the link stayed were written: what was written
+            // wins, even when it equals the swatch's new colour.
             let was = old_layer.and_then(|ol| ol.props.find(pr.uid)).filter(|op| op.swatch == Some(id));
-            let fix = if !pr.keys.is_empty() {
+            let fix = if !pr.keys.is_empty() || pr.has_expression() || was.is_some_and(|op| op.value != pr.value) {
                 Fix::Unlink
             } else if *v == c {
                 return;
-            } else if was.is_some_and(|op| op.value != pr.value) {
-                Fix::Unlink
             } else {
                 Fix::Write(c)
             };
@@ -462,12 +462,14 @@ fn sync_solids(before: &Project, p: &mut Project, colours: &HashMap<SwatchId, [f
         let Some(link) = item.swatch else { continue };
         let linked = colours.get(&link).map(|c| [c[0] as f32, c[1] as f32, c[2] as f32]);
         match (solid_color(item), linked) {
-            (Some(now), Some(c)) if now == c => continue,
             (Some(now), Some(c)) => {
-                // A colour that changed in this edit while the link stayed was written: it wins.
+                // A colour that changed in this edit while the link stayed was written: it wins,
+                // even when it equals the swatch's new colour.
                 let old = before.items.get(id).filter(|b| b.swatch == Some(link)).and_then(solid_color);
                 if old.is_some_and(|b| b != now) {
                     item.swatch = None;
+                } else if now == c {
+                    continue;
                 } else if let ItemKind::Solid(s) = &mut item.kind {
                     s.color = c;
                 }
