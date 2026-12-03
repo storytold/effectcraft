@@ -395,6 +395,21 @@ fn deleting_the_last_key_keeps_its_style_in_the_static_value() {
     assert_eq!((doc.fill, doc.size), ([1.0, 0.0, 0.0, 1.0], 70.0));
 }
 
+/// Time-Reverse swaps the times of two identical keys, one following the master and one owning its
+/// red: the owner takes its own base to the other end and stays red, the follower turns green.
+/// Matching equal keys by time order used to swap the ownership.
+#[test]
+fn time_reversing_identical_keys_keeps_each_keys_style() {
+    let (mut s, bubble, text, _, main, inst, uid) = follower_and_identical_owner();
+    s.state.selected_keys.push(crate::KeyRef { layer: LayerId(inst), prop: uid, time: effectcraft_time::Tick::from_seconds_f64(0.5) });
+    s.execute("keys.timeReverse", json!({})).unwrap();
+    s.execute("layer.setText", json!({"comp": bubble.0, "layer": text, "fill": "#00ff00"})).unwrap();
+    let k = key_docs(&s, main, inst, uid);
+    assert_eq!(k.iter().map(|k| k.0).collect::<Vec<_>>(), vec![0.0, 0.5]);
+    assert_eq!(k[0].1.fill, [1.0, 0.0, 0.0, 1.0], "the owner, now first, stays red");
+    assert_eq!(k[1].1.fill, [0.0, 1.0, 0.0, 1.0], "the follower, now last, turns green");
+}
+
 /// Two keys on an override at 0 s and 0.5 s: (session, bubble, text layer, control, main,
 /// instance, property uid). `first` is the value of the first key, `second` of the second.
 fn two_keys(first: impl FnOnce(TextDoc) -> TextDoc, second: impl FnOnce(TextDoc) -> TextDoc) -> (Session, ItemId, u64, u64, ItemId, u64, u64) {
