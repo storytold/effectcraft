@@ -123,14 +123,9 @@ fn writing_a_linked_value_unlinks_it() {
     run(&mut s, "swatch.link", json!({"item": item, "swatch": "Navy"}));
     assert!(close([solid_color(&s, item)[0], solid_color(&s, item)[1], solid_color(&s, item)[2], 1.0], TEAL));
     run(&mut s, "file.replaceWithSolid", json!({"item": item, "color": "#c0a040"}));
-    assert!(!s.project.swatches.solids.contains_key(&item), "the written colour wins");
+    assert_eq!(s.project.item(ItemId(item)).unwrap().swatch, None, "the written colour wins");
     let c = solid_color(&s, item);
     assert!(close([c[0], c[1], c[2], 1.0], SAND));
-}
-
-/// The property as saved, to see what an older build (which knows no `swatch`) would read.
-fn saved(s: &Session, l: u64) -> Value {
-    serde_json::to_value(fill(s, l)).unwrap()
 }
 
 /// Two green keys on the Fill colour of layer `l`.
@@ -140,41 +135,35 @@ fn key_green(s: &mut Session, l: u64) {
 }
 
 #[test]
-fn linking_a_keyed_colour_sets_its_keys_aside_and_unlinking_brings_them_back() {
+fn an_animated_colour_cannot_be_linked_and_nothing_changes() {
     let (mut s, comp, l) = setup();
     key_green(&mut s, l);
-    assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "keyed green");
     run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
-    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
-    assert!(close(px(&s, comp), NAVY), "linked: the swatch, not the keys");
-    // Saved without keyframes, so a build that ignores `swatch` plays the colour, not the keys.
-    assert!(fill(&s, l).keys.is_empty());
-    assert!(saved(&s, l).get("keys").is_none(), "{}", saved(&s, l));
-    assert_eq!(saved(&s, l)["waiting_keys"].as_array().map(Vec::len), Some(2));
-    let back = Project::from_json(&s.project.to_json()).unwrap();
-    assert_eq!(back.swatches, s.project.swatches);
-    run(&mut s, "swatch.unlink", json!({"layer": l, "path": FILL}));
-    assert_eq!(fill(&s, l).keys.len(), 2, "the keys are back");
-    assert!(saved(&s, l).get("waiting_keys").is_none());
-    assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "unlinked: the keys apply again");
+    let before = s.project.clone();
+    let e = s.execute_checked("swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"})).unwrap_err().to_string();
+    assert!(e.contains("is animated: remove its keyframes"), "{e}");
+    assert!(s.project.same_content(&before), "the project is unchanged");
+    assert_eq!((fill(&s, l).swatch, fill(&s, l).keys.len()), (None, 2));
+    assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "the keys still play");
+    // adopt leaves it alone as well.
+    run(&mut s, "swatch.edit", json!({"swatch": "Navy", "color": [0.0, 1.0, 0.0]}));
+    assert_eq!(run(&mut s, "swatch.adopt", json!({}))["properties"], json!(0));
 }
 
 #[test]
-fn a_linked_keyed_colour_exports_as_a_static_colour() {
+fn a_linked_colour_exports_as_a_static_colour() {
     let (mut s, comp, l) = setup();
-    key_green(&mut s, l);
     let keyframes = |s: &mut Session| run(s, "file.exportAep", json!({"path": "unused.aep", "dryRun": true}))["report"]["exported"]["keyframes"].as_u64();
-    assert_eq!(keyframes(&mut s), Some(2), "unlinked, the keys are written");
     let lottie = |s: &Session| {
         let opts = effectcraft_lottie::ExportOptions::default();
         effectcraft_lottie::export_comp(&s.project, comp, &opts, &|_| None).unwrap().to_string_compact()
     };
-    let keyed = lottie(&s);
+    let plain = lottie(&s);
     run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
     run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
-    assert_eq!(keyframes(&mut s), Some(0), "linked, the .aep gets the colour");
+    assert_eq!(keyframes(&mut s), Some(0), "the .aep gets the colour");
     let linked = lottie(&s);
-    assert_ne!(linked, keyed);
+    assert_ne!(linked, plain, "the swatch's colour is exported");
     assert!(!linked.contains("\"k\":[{"), "no keyframed property in the Lottie file: {linked}");
 }
 
@@ -189,7 +178,7 @@ fn deleting_a_swatch_keeps_the_colours_it_showed_and_undo_brings_it_back() {
     assert_eq!(r["unlinked"], json!(2));
     // No link is left pointing at nothing, and nothing changes colour.
     assert_eq!(fill(&s, l).swatch, None);
-    assert!(s.project.swatches.solids.is_empty());
+    assert!(s.project.items.values().all(|it| it.swatch.is_none()));
     assert!(close(px(&s, comp), TEAL));
     let c = solid_color(&s, item);
     assert!(close([c[0], c[1], c[2], 1.0], TEAL));
@@ -204,26 +193,6 @@ fn deleting_a_swatch_keeps_the_colours_it_showed_and_undo_brings_it_back() {
     assert_eq!(r["relinked"], json!(2));
     assert!(close(px(&s, comp), SAND));
     assert_eq!(run(&mut s, "swatch.usage", json!({"swatch": "Sand"}))["solids"].as_array().unwrap().len(), 1);
-}
-
-#[test]
-fn deleting_the_swatch_of_a_keyed_colour_keeps_the_colour_it_showed() {
-    let (mut s, comp, l) = setup();
-    key_green(&mut s, l);
-    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
-    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
-    run(&mut s, "swatch.delete", json!({"swatch": "Navy"}));
-    assert_eq!(fill(&s, l).swatch, None);
-    assert!(close(px(&s, comp), NAVY), "not the keys: {:?}", px(&s, comp));
-    assert!(close(rgb(stored(&s, l)), NAVY));
-    assert!(fill(&s, l).keys.is_empty());
-    assert!(saved(&s, l).get("waiting_keys").is_none(), "the waiting keys are dropped");
-    // One undo brings the swatch, the link and the waiting keys back.
-    run(&mut s, "edit.undo", json!({}));
-    assert!(fill(&s, l).swatch.is_some());
-    assert_eq!(saved(&s, l)["waiting_keys"].as_array().map(Vec::len), Some(2));
-    run(&mut s, "swatch.unlink", json!({"layer": l, "path": FILL}));
-    assert!(close(px(&s, comp), [0.0, 1.0, 0.0]));
 }
 
 #[test]
@@ -532,11 +501,14 @@ fn setting_a_key_on_a_linked_colour_unlinks_it_and_the_key_applies() {
     run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [0.0, 1.0, 0.0, 1.0]}));
     assert_eq!(fill(&s, l).swatch, None, "a new key unlinks");
     assert!(close(px(&s, comp), [0.0, 1.0, 0.0]), "and applies: {:?}", px(&s, comp));
-    // (A script's setValueAtTime calls prop.addKey.)
+    // (A script's setValueAtTime calls prop.addKey.) With its key removed it links again, and
+    // a key written then unlinks it again.
+    run(&mut s, "prop.toggleKey", json!({"layer": l, "path": FILL}));
+    assert!(fill(&s, l).keys.is_empty());
     run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
     assert!(close(px(&s, comp), NAVY));
     run(&mut s, "prop.addKey", json!({"layer": l, "path": FILL, "time": 0, "value": [1.0, 1.0, 0.0, 1.0]}));
-    assert_eq!(fill(&s, l).swatch, None, "changing a key unlinks");
+    assert_eq!(fill(&s, l).swatch, None, "a key written unlinks");
     assert!(close(px(&s, comp), [1.0, 1.0, 0.0]));
 }
 
@@ -659,4 +631,73 @@ fn an_import_with_no_room_says_what_it_left_out() {
     run(&mut t, "file.importProject", json!({"path": proj.to_string_lossy()}));
     let msg = toast(&mut t).unwrap();
     assert!(msg.contains("left out") && msg.contains("themes") && msg.contains("Dark (theme of Palette)"), "{msg}");
+}
+
+#[test]
+fn duplicating_a_linked_solid_keeps_the_link_and_deleting_it_leaves_none() {
+    let (mut s, _, l) = setup();
+    let item = solid_item(&s, l);
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"item": item, "swatch": "Navy"}));
+    let copy = run(&mut s, "project.duplicate", json!({"items": [item]}))["items"][0].as_u64().unwrap();
+    assert!(s.project.item(ItemId(copy)).is_some_and(|it| it.swatch.is_some()), "the copy is linked");
+    assert_eq!(run(&mut s, "swatch.usage", json!({"swatch": "Navy"}))["solids"].as_array().map(Vec::len), Some(2));
+    // The copy follows a swatch edit.
+    run(&mut s, "swatch.edit", json!({"swatch": "Navy", "color": "#20b0a0"}));
+    let c = solid_color(&s, copy);
+    assert!(close([c[0], c[1], c[2], 1.0], TEAL), "{c:?}");
+    // Deleting a linked solid leaves no link behind, and the swatch counts one use less.
+    run(&mut s, "project.delete", json!({"items": [copy]}));
+    assert!(s.project.item(ItemId(copy)).is_none());
+    assert_eq!(run(&mut s, "swatch.usage", json!({"swatch": "Navy"}))["solids"].as_array().map(Vec::len), Some(1));
+    assert_eq!(run(&mut s, "swatch.list", json!({}))["swatches"][0]["uses"], json!(1));
+}
+
+#[test]
+fn a_saved_preset_keeps_colours_and_drops_links_to_swatches_of_another_project() {
+    let (mut s, _, l) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    let lay = s.active_comp().unwrap().layer(LayerId(l)).unwrap().clone();
+    let fx = lay.effects().unwrap().groups().next().unwrap().uid;
+    s.state.selected_layers = vec![LayerId(l)];
+    s.state.selected_props = vec![(LayerId(l), fx)];
+    let file = std::env::temp_dir().join(format!("ec-swatch-preset-{}.ecpreset", std::process::id()));
+    run(&mut s, "anim.savePreset", json!({"path": file}));
+    let text = std::fs::read_to_string(&file).unwrap();
+    std::fs::remove_file(&file).unwrap();
+    assert!(!text.contains("\"swatch\""), "the preset holds no link: {text}");
+
+    // Another project, where the same id names a different swatch.
+    let mut t = Session::default();
+    run(&mut t, "comp.new", json!({"width": 16, "height": 16, "frameRate": 25, "duration": 2}));
+    let m = run(&mut t, "layer.newSolid", json!({"color": "#ffffff"}))["layer"].as_u64().unwrap();
+    let other = run(&mut t, "swatch.new", json!({"name": "Sand", "color": "#c0a040"}))["id"].as_u64().unwrap();
+    // A preset written by a build that kept the link names that swatch id.
+    let mut preset: Value = serde_json::from_str(&text).unwrap();
+    fn link(v: &mut Value, id: u64) {
+        match v {
+            Value::Object(o) => {
+                if o.contains_key("value") && o.get("match") == Some(&json!("color")) {
+                    o.insert("swatch".into(), json!(id));
+                }
+                o.values_mut().for_each(|x| link(x, id));
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| link(x, id)),
+            _ => {}
+        }
+    }
+    link(&mut preset, other);
+    assert!(preset.to_string().contains("\"swatch\""), "the test preset carries a link");
+    run(&mut t, "anim.applyPreset", json!({"preset": preset, "layers": [m]}));
+    let lay = t.active_comp().unwrap().layer(LayerId(m)).unwrap();
+    let mut colour = None;
+    lay.props.walk("", &mut |_, pr| {
+        if pr.match_id == "color" {
+            colour = Some((pr.swatch, pr.value.clone()));
+        }
+    });
+    let (swatch, value) = colour.expect("the Fill's colour");
+    assert_eq!(swatch, None, "nothing links to the unrelated swatch");
+    assert_eq!(value, effectcraft_project::Value::Color(stored(&s, l)), "the colour stays the preset's, not Sand");
 }

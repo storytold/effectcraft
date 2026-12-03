@@ -6,6 +6,7 @@ use std::collections::BTreeMap;
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
+use effectcraft_project::swatches;
 use effectcraft_project::{GroupKind, Layer, LayerId, LayerSource, Node, Project, PropGroup, Property, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
@@ -124,6 +125,8 @@ fn save_preset(s: &mut Session, p: &Value) -> Result<Value> {
         .min()
         .unwrap_or(Tick::ZERO);
     for g in effects.iter_mut().map(|(_, g)| g).chain(&mut animators) {
+        // Swatch ids are the project's own: a preset keeps the colours, not the links.
+        swatches::unlink_group(g);
         retime_effect(g, 1.0, "anim.savePreset", |t| Ok(Tick(t.0.checked_sub(first.0).ok_or_else(|| effect_time_error("anim.savePreset"))?)))?;
     }
     let props_json: Vec<Value> = props
@@ -173,7 +176,8 @@ fn preset_animators(doc: &Value) -> Result<Vec<PropGroup>> {
         Some(Value::Array(list)) => list
             .iter()
             .map(|v| {
-                let g: PropGroup = serde_json::from_value(v.clone()).map_err(|e| bad_file(e.to_string()))?;
+                let mut g: PropGroup = serde_json::from_value(v.clone()).map_err(|e| bad_file(e.to_string()))?;
+                swatches::unlink_group(&mut g);
                 if g.match_id == "animator" { Ok(g) } else { Err(bad_file(format!("`{}` is not an animator", g.match_id))) }
             })
             .collect(),
@@ -200,6 +204,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut effects: Vec<PropGroup> =
         doc["effects"].as_array().map(|a| a.iter().filter_map(|v| serde_json::from_value(v.clone()).ok()).collect()).unwrap_or_default();
+    // A preset's links name another project's swatches.
+    effects.iter_mut().for_each(swatches::unlink_group);
     // Older presets stored effect keys at the source layer's times.
     if doc[PRESET_TAG].as_u64().unwrap_or(1) < RELATIVE_EFFECT_KEYS
         && let Some(first) = earliest_key(&effects)

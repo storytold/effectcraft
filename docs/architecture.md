@@ -598,15 +598,14 @@ ZIPs: `manifest.json` (controls), `project.ecproj` (the comp and its dependencie
 `poster.png`; importing offsets every id past the project's (`essential::offset_ids`).
 **Swatches** (`project::swatches`, `engine::cmd::swatches`): `Project::swatches` holds palettes (each
 with its themes, the first being its base), swatches (a name, a colour space, a colour and a colour per
-theme), the theme each palette shows, and the solids linked to a swatch. A colour `Property` links to
-a swatch with `Property::swatch`. `swatches::sync` runs in `Session::edit` after every edit, before the
+theme) and the theme each palette shows. A static colour `Property` links to a swatch with
+`Property::swatch`, a solid with `Item::swatch`; an animated colour can't be linked. `swatches::sync` runs in `Session::edit` after every edit, before the
 Essential Properties are rebuilt and again after them (a control keeps its targets equal), and writes each linked swatch's colour (converted into the working
 space when the project is colour managed) into the linked value, so nothing at render time reads the
 swatch table: the render caches and the disk cache key already see the value. A value or keyframes
 written while the link stayed unlink it; a link to a swatch that is gone is dropped and the value keeps
-its colour. Linking moves a colour's keyframes into `Property::waiting_keys`, so while it is linked
-`keys` is empty and the renderer, scripts, exporters and older builds see a plain colour;
-`Property::unlink_swatch` (`swatch.unlink`) puts them back, and any other end of the link drops them.
+its colour. Swatch ids are local to a project: animation presets drop their links
+(`swatches::unlink_group`), and templates and Import Project remap them (`swatches::relink`).
 Palette, theme and swatch ids come from `Project::next_id`, so
 `essential::offset_ids` shifts them and `Project::fix_next_id` counts them. `swatches::absorb` merges
 another project's or a template's swatches by key, then by palette, name and colours, and

@@ -171,15 +171,15 @@ fn use_counts(project: &Project) -> HashMap<SwatchId, usize> {
             });
         }
     }
-    for id in project.swatches.solids.values() {
-        *count.entry(*id).or_default() += 1;
+    for id in project.items.values().filter_map(|it| it.swatch) {
+        *count.entry(id).or_default() += 1;
     }
     count
 }
 
 fn palette_json(project: &Project, pal: &Palette) -> Value {
     let sw = &project.swatches;
-    let active = sw.theme_of(pal.id);
+    let active = sw.shown_theme(pal);
     json!({
         "id": pal.id,
         "key": pal.key,
@@ -190,9 +190,9 @@ fn palette_json(project: &Project, pal: &Palette) -> Value {
     })
 }
 
-fn swatch_json(project: &Project, s: &Swatch, uses: usize) -> Value {
-    let sw = &project.swatches;
-    let shown = sw.resolve(s.id).unwrap_or(s.color);
+/// `theme` is the theme the swatch's palette is shown in.
+fn swatch_json(project: &Project, s: &Swatch, theme: Option<ThemeId>, uses: usize) -> Value {
+    let shown = project.swatches.color_in(s, theme);
     let themes: serde_json::Map<String, Value> = s.themes.iter().map(|(t, c)| (t.to_string(), json!(c))).collect();
     json!({
         "id": s.id, "key": s.key, "palette": s.palette, "name": s.name, "space": s.space.id(),
@@ -204,9 +204,10 @@ fn swatch_json(project: &Project, s: &Swatch, uses: usize) -> Value {
 fn list(s: &mut Session, _: &Value) -> Result<Value> {
     let p = &*s.project;
     let count = use_counts(p);
+    let themes = p.swatches.shown_themes();
     Ok(json!({
         "palettes": p.swatches.palettes.iter().map(|x| palette_json(p, x)).collect::<Vec<_>>(),
-        "swatches": p.swatches.list.iter().map(|x| swatch_json(p, x, count.get(&x.id).copied().unwrap_or(0))).collect::<Vec<_>>(),
+        "swatches": p.swatches.list.iter().map(|x| swatch_json(p, x, themes.get(&x.palette).copied(), count.get(&x.id).copied().unwrap_or(0))).collect::<Vec<_>>(),
     }))
 }
 
@@ -302,7 +303,7 @@ fn new_swatch(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let proj = &*s.project;
     let x = proj.swatches.get(id).ok_or_else(|| bad(c, "the swatch was not made"))?;
-    Ok(swatch_json(proj, x, 0))
+    Ok(swatch_json(proj, x, proj.swatches.theme_of(x.palette), 0))
 }
 
 fn edit_swatch(s: &mut Session, p: &Value) -> Result<Value> {
@@ -355,7 +356,7 @@ fn edit_swatch(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     let proj = &*s.project;
     let x = proj.swatches.get(id).ok_or_else(|| bad(c, "the swatch no longer exists"))?;
-    Ok(swatch_json(proj, x, use_counts(proj).get(&id).copied().unwrap_or(0)))
+    Ok(swatch_json(proj, x, proj.swatches.theme_of(x.palette), use_counts(proj).get(&id).copied().unwrap_or(0)))
 }
 
 /// Delete a swatch. Everything linked to it keeps the colour it shows, unlinked; with
@@ -379,10 +380,8 @@ fn delete_swatch(s: &mut Session, p: &Value) -> Result<Value> {
                     pr.swatch = Some(to);
                 }
             }
-            for v in proj.swatches.solids.values_mut() {
-                if *v == id {
-                    *v = to;
-                }
+            for it in proj.items.values_mut().filter(|it| it.swatch == Some(id)) {
+                it.swatch = Some(to);
             }
         }
         // Without a replacement the edit's sync unlinks what linked to it, keeping its colour.
@@ -484,7 +483,7 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
     if p.get("item").is_some() {
         let item = solid_p(&s.project, p, c)?;
         s.edit("Link to Swatch", None, |proj, _| {
-            proj.swatches.solids.insert(item, id);
+            proj.items.get_mut(&ItemId(item)).ok_or_else(|| bad(c, "the solid no longer exists"))?.swatch = Some(id);
             Ok(())
         })?;
         return Ok(json!({"item": item, "swatch": id}));
@@ -500,24 +499,25 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
         if !matches!(pr.value, KV::Color(_)) {
             return Err(bad(c, format!("`{}` is not a colour property", pr.name)));
         }
-        // Keyframes wait aside (unlinking shows them again).
-        pr.link_swatch(id);
+        if pr.is_animated() {
+            return Err(bad(c, format!("`{}` is animated: remove its keyframes to link it to a swatch", pr.name)));
+        }
+        pr.swatch = Some(id);
         Ok(())
     })?;
     Ok(json!({"layer": lid.0, "prop": uid, "swatch": id}))
 }
 
-/// Unlink a colour property or a solid: it keeps the colour it shows (a property's keyframes, if
-/// any, apply again).
+/// Unlink a colour property or a solid: it keeps the colour it shows.
 fn unlink(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "swatch.unlink";
     if p.get("item").is_some() {
         let item = solid_p(&s.project, p, c)?;
-        if !s.project.swatches.solids.contains_key(&item) {
+        if s.project.item(ItemId(item)).is_some_and(|it| it.swatch.is_none()) {
             return Err(bad(c, "the solid is not linked to a swatch"));
         }
         s.edit("Unlink Swatch", None, |proj, _| {
-            proj.swatches.solids.remove(&item);
+            proj.items.get_mut(&ItemId(item)).ok_or_else(|| bad(c, "the solid no longer exists"))?.swatch = None;
             Ok(())
         })?;
         return Ok(json!({"item": item}));
@@ -526,7 +526,7 @@ fn unlink(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Unlink Swatch", None, |proj, _| {
         let l = super::layer_mut(proj, cid, lid)?;
         let pr = l.props.find_mut(uid).ok_or_else(|| bad(c, "the property no longer exists"))?;
-        if !pr.unlink_swatch() {
+        if pr.swatch.take().is_none() {
             return Err(bad(c, format!("`{}` is not linked to a swatch", pr.name)));
         }
         Ok(())
@@ -541,27 +541,21 @@ fn usage(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|u| u.4 == id)
         .map(|(comp, layer, prop, name, _)| json!({"comp": comp.0, "layer": layer.0, "prop": prop, "name": name}))
         .collect();
-    let solids: Vec<Value> = s
-        .project
-        .swatches
-        .solids
-        .iter()
-        .filter(|(_, sw)| **sw == id)
-        .map(|(item, _)| json!({"item": item, "name": s.project.item(ItemId(*item)).map(|i| i.name.clone())}))
-        .collect();
+    let solids: Vec<Value> =
+        s.project.items.iter().filter(|(_, it)| it.swatch == Some(id)).map(|(item, it)| json!({"item": item.0, "name": it.name})).collect();
     Ok(json!({"swatch": id, "uses": props, "solids": solids}))
 }
 
-/// Link every colour property and solid whose colour (alpha too) matches what a swatch shows: how a project
-/// made with fixed colours (or a palette comp read by expressions) takes up its swatches.
-/// Properties already linked, keyframed or driven by an expression are left alone, and so are
-/// the solids of adjustment layers; with `comp`, only that comp's properties (no solids).
 /// Whether `uid` is a control in the layer's Essential Properties group. Rebuilding that group
 /// never carries a link, so a swatch can't be linked to one.
 fn is_instance_control(layer: &effectcraft_project::Layer, uid: Uid) -> bool {
     effectcraft_project::essential::group(layer).is_some_and(|g| g.find(uid).is_some())
 }
 
+/// Link every colour property and solid whose colour (alpha too) matches what a swatch shows: how a project
+/// made with fixed colours (or a palette comp read by expressions) takes up its swatches.
+/// Properties already linked, keyframed or driven by an expression are left alone, and so are
+/// the solids of adjustment layers; with `comp`, only that comp's properties (no solids).
 /// `tolerance` is per channel (0..1, default half a level of 8 bits); `dryRun` only counts.
 fn adopt(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "swatch.adopt";
@@ -611,7 +605,7 @@ fn adopt(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         proj.items
             .iter()
-            .filter(|(id, _)| !proj.swatches.solids.contains_key(&id.0) && !adjustment.contains(&id.0))
+            .filter(|(id, it)| it.swatch.is_none() && !adjustment.contains(&id.0))
             .filter_map(|(id, it)| match &it.kind {
                 ItemKind::Solid(sol) => matching([f64::from(sol.color[0]), f64::from(sol.color[1]), f64::from(sol.color[2]), 1.0]).map(|sw| (id.0, sw)),
                 _ => None,
@@ -634,7 +628,9 @@ fn adopt(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             for (item, sw) in &solids {
-                proj.swatches.solids.insert(*item, *sw);
+                if let Some(it) = proj.items.get_mut(&ItemId(*item)) {
+                    it.swatch = Some(*sw);
+                }
             }
             Ok(())
         })?;
@@ -707,7 +703,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link to Swatch",
             [],
             None,
-            "{swatch: id|name, palette?, layer?, path|prop? (a colour property's path or uid), comp?, item? (a solid's id or name, instead of a property)} (an expression on the property still applies and reads the swatch colour as `value`; keyframes wait until it is unlinked)",
+            "{swatch: id|name, palette?, layer?, path|prop? (a colour property's path or uid), comp?, item? (a solid's id or name, instead of a property)} (an expression on the property still applies and reads the swatch colour as `value`; an animated colour can't be linked)",
             always,
             link
         ),
