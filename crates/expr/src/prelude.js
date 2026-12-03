@@ -438,6 +438,11 @@ __Path.prototype.points = function () { return this.__pts; };
 __Path.prototype.inTangents = function () { return this.__in; };
 __Path.prototype.outTangents = function () { return this.__out; };
 __Path.prototype.isClosed = function () { return this.__closed; };
+// A path's own value used to reach scripts as [points, inTangents, outTangents, closed], so saved
+// expressions such as `createPath(value[0], value[1], value[2], false)` still read it by index.
+['__pts', '__in', '__out', '__closed'].forEach(function (k, i) {
+  Object.defineProperty(__Path.prototype, i, { get: function () { return this[k]; }, set: function (x) { this[k] = x; } });
+});
 // pointOnPath / tangentOnPath: a point (or unit tangent) at a fraction of the path's arc length.
 __Path.prototype.pointOnPath = function (pct) { return __pathAt(this, pct === undefined ? 0.5 : pct, false); };
 __Path.prototype.tangentOnPath = function (pct) { return __pathAt(this, pct === undefined ? 0.5 : pct, true); };

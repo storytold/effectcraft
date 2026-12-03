@@ -887,6 +887,12 @@ fn path_rigs_read_properties_the_paths_own_closed_flag_and_the_layer_surface() {
     assert!(path("createPath([[0, 0], [50, 50]], [], [], thisProperty.isClosed())").closed);
     assert!(!path("createPath([[0, 0], [50, 50]], [], [], !thisProperty.isClosed())").closed);
     assert_eq!(path("createPath(thisProperty.points(), value.inTangents(), thisProperty.outTangents(), false)").vertices, path("value").vertices);
+    // Saved expressions read the own value by index, its layout before it became a Path.
+    let indexed = path("createPath(value[0], value[1], value[2], !value[3])");
+    let own = path("value");
+    assert!(!own.vertices.is_empty());
+    assert_eq!((&indexed.vertices, &indexed.in_tangents, &indexed.out_tangents), (&own.vertices, &own.in_tangents, &own.out_tangents));
+    assert_ne!(indexed.closed, own.closed);
     // A layer's surface is where `fromComp` already lands, for 2D and 3D layers alike.
     assert_eq!(f.pos("fromCompToSurface([50, 40])", 0.0), f.pos("fromComp([50, 40])", 0.0));
     assert_eq!(f.pos("thisComp.layer(\"B\").fromCompToSurface([50, 40], 0.5)", 0.0), f.pos("thisComp.layer(\"B\").fromComp([50, 40], 0.5)", 0.0));
