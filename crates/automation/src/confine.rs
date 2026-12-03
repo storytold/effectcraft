@@ -125,6 +125,8 @@ const READS: &[(&str, &[&str])] = &[
     ("file.checkOutput", &["path"]),
     // Reads the template at `path`; what it writes is in `MIXED_WRITES`.
     ("templates.create", &["path"]),
+    // Reads the ICC profile at `icc` (`""` clears it).
+    ("view.customRgb", &["icc"]),
 ];
 
 /// Commands that read some parameters (listed in [`READS`]) and write others.
@@ -355,6 +357,15 @@ impl Confinement {
                 // A Render Queue output may name a template instead of a file, but not one that
                 // is a drive, home or `file:` form: the render would resolve it elsewhere.
                 match p.as_str() {
+                    // The engine trims each overflow folder and skips blank and non-string entries.
+                    Some(s) if id == "renderQueue.setOverflowFolders" => {
+                        if !s.trim().is_empty() {
+                            self.check(s.trim(), access)?;
+                        }
+                    }
+                    None if id == "renderQueue.setOverflowFolders" => {}
+                    // An empty `icc` takes the profile away.
+                    Some(s) if id == "view.customRgb" && s.trim().is_empty() => {}
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) && !looks_absolute(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
@@ -390,6 +401,11 @@ impl Confinement {
         // Require a single explicit path so missing, null or array parameters cannot bypass it.
         if id == "help.exportRepro" && params.get("path").and_then(Value::as_str).is_none() {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
+        }
+        // The default folder of a fill is the system's temporary folder or one beside the project,
+        // which only the engine knows: name it.
+        if matches!(id, "contentFill.generate" | "layer.newContentAwareFill") && params.get("outputDir").and_then(Value::as_str).is_none() {
+            return Err(Error::BadArgs(format!("`{id}`: give `outputDir` inside an automation write root while file access is confined")));
         }
         let mut lookups = vec![];
         // An output the agent did not name is derived from where the project sits: the Default
@@ -778,7 +794,21 @@ mod tests {
     #[test]
     fn every_command_with_file_parameters_is_classified() {
         const FILE_KEYS: &[&str] = &[
-            "path", "paths", "folder", "folders", "file", "files", "dir", "directory", "output", "outputs", "outputDir", "source", "target", "projectPath",
+            "path",
+            "paths",
+            "folder",
+            "folders",
+            "file",
+            "files",
+            "dir",
+            "directory",
+            "output",
+            "outputs",
+            "outputDir",
+            "icc",
+            "source",
+            "target",
+            "projectPath",
             "footageDir",
         ];
         let mut missing = vec![];
@@ -1085,12 +1115,23 @@ mod tests {
                 assert!(c.check_command(id, &json!({"outputDir": bad})).is_err(), "{id} outputDir={bad}");
             }
             assert!(c.check_command(id, &json!({"outputDir": p(&write, "fill")})).is_ok(), "{id} in a write root");
+            // Left out, the fill goes to a default folder only the engine knows.
+            assert!(c.check_command(id, &json!({})).is_err(), "{id} without outputDir");
         }
         let overflow = |folders: Vec<String>| c.check_command("renderQueue.setOverflowFolders", &json!({"folders": folders}));
         for bad in [vec!["spill".to_string()], vec![p(&outside, "spill")], vec![p(&write, "spill"), p(&read, "spill")]] {
             assert!(overflow(bad.clone()).is_err(), "overflow folders {bad:?}");
         }
+        // As the engine reads the list: entries are trimmed, blank and non-string ones skipped.
         assert!(overflow(vec![p(&write, "spill")]).is_ok());
+        assert!(overflow(vec![format!(" {} ", p(&write, "spill")), "  ".to_string()]).is_ok());
+        assert!(c.check_command("renderQueue.setOverflowFolders", &json!({"folders": [7, null, p(&write, "spill")]})).is_ok());
+        // `view.customRgb` reads the ICC profile it is given; an empty one clears it.
+        for bad in ["a.icc".to_string(), p(&outside, "a.icc")] {
+            assert!(c.check_command("view.customRgb", &json!({"icc": bad})).is_err(), "icc={bad}");
+        }
+        assert!(c.check_command("view.customRgb", &json!({"icc": p(&read, "a.icc")})).is_ok());
+        assert!(c.check_command("view.customRgb", &json!({"icc": ""})).is_ok());
 
         // 4: a template name is let through, a drive, home or `file:` form is checked as a path.
         for id in ["render.preRender", "file.createProxy"] {

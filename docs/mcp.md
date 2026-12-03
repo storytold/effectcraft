@@ -17,7 +17,9 @@ project, since an unsaved one's default output would go to the home folder (#247
 session the footage a project names, and what an imported file pulls in, is read only inside the
 roots too: footage outside them shows as missing (#2131), and the files the app writes for itself
 (the images of an imported vector or Lottie file and a template's media go beside the file they
-came from) are written only inside a write root. Scripts
+came from) are written only inside a write root: from a file in a read-only root such an import
+succeeds without that media and says so in its `warnings`, so copy the file into a write root
+first. Content-aware fill needs `outputDir` inside a write root. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.
