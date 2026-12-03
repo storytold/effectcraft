@@ -161,6 +161,9 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
     // agent folders there, so an agent reaches only what both allow.
     let own_roots =
         (!read_roots.is_empty() || write_root.is_some()).then(|| Confinement::new(&read_roots, &write_root.iter().cloned().collect::<Vec<_>>())).transpose()?;
+    // The live backend itself is confined to them too, so the tools that pass the command checks
+    // (`control`, `ui_click`…) are refused here as in every other confined session.
+    let outer_roots = own_roots.clone();
     let connect = move |w: &shared::Window| -> std::result::Result<Arc<Mutex<Backend>>, String> {
         let mut client = BridgeClient::agents(w.port, w.token.clone());
         // Signs in now, so a listener that can't prove it holds the token is never used.
@@ -194,7 +197,11 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
     shared_cfg.launch = launch;
     shared_cfg.launch_timeout = launch_timeout;
     shared_cfg.default_folder = default_folder;
-    Ok(Backend::live(shared::Live::new(shared_cfg)))
+    let mut live = Backend::live(shared::Live::new(shared_cfg));
+    if let Some(roots) = outer_roots {
+        live.confine(roots);
+    }
+    Ok(live)
 }
 
 /// The error a live call reports when no window and no session can serve it.

@@ -909,6 +909,13 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
             "--when-closed launch and error need EffectCraft's settings folder to find the open window, and there is none: set EFFECTCRAFT_CONFIG_DIR, or use --when-closed headless".into(),
         ));
     }
+    // With agents let in, a session that can't read the agent settings mustn't quietly run
+    // without their folders.
+    if config_dir.is_none() && args.opt("--bridge").is_none() && !headless && when_closed.is_none() && agents::allowed_now() {
+        return Err(Failure::Error(
+            "EffectCraft has no settings folder, so plain mcp can't read the agent settings: set EFFECTCRAFT_CONFIG_DIR, or use --headless with --automation-read-root / --automation-write-root".into(),
+        ));
+    }
     let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
         let mut b = backend(args, false)?;
         if !read.is_empty() || !write.is_empty() {

@@ -175,6 +175,14 @@ fn the_commands_folders_bind_calls_to_the_window_too() {
     assert!(seen.lock().unwrap().is_empty(), "the save outside the command's folders reached the window");
     let inside = roots.canonicalize().unwrap().join("in.ecproj");
     assert_eq!(b.exec("file.saveAs", json!({"path": inside.to_string_lossy()})).unwrap()["from"], "window");
+    // Tools that pass the command checks are refused, as in every confined session.
+    for (tool, args) in
+        [("control", json!({"method": "render.frame", "params": {"path": outside.to_string_lossy(), "write": true}})), ("ui_click", json!({"x": 1, "y": 1}))]
+    {
+        let e = crate::tools::run(&mut b, tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
+        assert!(e.contains("not available while file access is confined"), "{tool}: {e}");
+    }
+    assert_eq!(seen.lock().unwrap().len(), 1, "only the save inside reached the window: {:?}", seen.lock().unwrap());
 }
 
 #[test]
