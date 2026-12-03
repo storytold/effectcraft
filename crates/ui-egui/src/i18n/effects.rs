@@ -2279,7 +2279,7 @@ const BOSNIAN: &[Row] = &[
     ("ec.blur.bilateral", "Bilateral Blur", "Bilateralno razmazivanje"),
     ("ec.blur.cameralens", "Camera Lens Blur", "Razmazivanje kameralense"),
     ("ec.blur.directional", "Directional Blur", "Usmjereno razmazivanje"),
-    ("ec.blur.fastbox", "Fast Box Blur", "Brzo razmazivanje kutije"),
+    ("ec.blur.fastbox", "Fast Box Blur", "Brzo razmazivanje (Box Blur)"),
     ("ec.blur.gaussian", "Gaussian Blur", "Gausovo razmazivanje"),
     ("ec.blur.radial", "Radial Blur", "Radijalno razmazivanje"),
     ("ec.blur.sharpen", "Sharpen", "Oštroćenje"),
