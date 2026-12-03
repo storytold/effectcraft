@@ -667,6 +667,21 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 crate::panels::timeline::COLUMNS.iter().map(|c| c.0).filter(|c| crate::panels::timeline::column_visible(&app.ui.timeline, c)).collect();
             return Ok(json!({"columns": shown}));
         }
+        "timeline.columnWidth" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.columnWidth: need `column`")?;
+            let width = match params.get("width") {
+                None | Some(Value::Null) => None,
+                Some(w) => Some(w.as_f64().ok_or("timeline.columnWidth: `width` must be a number")? as f32),
+            };
+            let width = crate::panels::timeline::set_column_width(&mut app.ui.timeline, col, width)?;
+            return Ok(json!({"column": col, "width": width}));
+        }
+        "timeline.moveColumn" => {
+            let col = params.get("column").and_then(Value::as_str).ok_or("timeline.moveColumn: need `column`")?;
+            let before = params.get("before").and_then(Value::as_str);
+            crate::panels::timeline::move_column(&mut app.ui.timeline, col, before)?;
+            return Ok(json!({"order": crate::panels::timeline::column_order(&app.ui.timeline)}));
+        }
         "timeline.sourceName" => {
             let tl = &mut app.ui.timeline;
             tl.source_name = params.get("value").and_then(Value::as_bool).unwrap_or(!tl.source_name);

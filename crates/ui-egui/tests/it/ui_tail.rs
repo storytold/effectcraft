@@ -352,6 +352,80 @@ fn timeline_header_icons_explain_themselves_on_hover() {
     assert!(h.query_by_label("Hide This").is_some(), "the column menu opens under a header icon");
 }
 
+/// #2747, #3685: dragging the Layer Name header's right edge widens the column and moves the
+/// columns after it; a double-click on the edge gives it its default width again. Dragging a
+/// header moves its column, and the rows' cells follow it.
+#[test]
+fn timeline_columns_resize_and_move_by_dragging_headers() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "in", "visible": true})).unwrap();
+    h.run_steps(3);
+    let name0 = rect(&h, "timeline.header.name");
+    let next0 = rect(&h, "timeline.header.switches").min.x;
+    let edge = rect(&h, "timeline.header.name.edge").center();
+    drag(&mut h, edge, edge + vec2(80.0, 0.0));
+    let name1 = rect(&h, "timeline.header.name");
+    assert!(name1.width() > name0.width() + 40.0, "{name0:?} → {name1:?}");
+    assert!(rect(&h, "timeline.header.switches").min.x > next0 + 40.0, "the next column moved right");
+    // A double-click, one press per step as the runtime takes them.
+    let edge = rect(&h, "timeline.header.name.edge").center();
+    h.input_mut().events.push(Event::PointerMoved(edge));
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+    assert!(h.state().ui.timeline.column_widths.is_empty());
+    assert!((rect(&h, "timeline.header.name").width() - name0.width()).abs() < 1.0);
+
+    // Drag the In header onto the left half of the name header: In now sits before the name.
+    let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let from = rect(&h, "timeline.header.in").center();
+    let name = rect(&h, "timeline.header.name");
+    drag(&mut h, from, pos2(name.min.x + 10.0, name.center().y));
+    h.run_steps(2);
+    let hin = rect(&h, "timeline.header.in");
+    assert!(hin.max.x <= rect(&h, "timeline.header.name").min.x + 1.0, "{hin:?}");
+    let cell = rect(&h, &format!("timeline.layer.{lid}.in")).center().x;
+    assert!(hin.min.x < cell && cell < hin.max.x, "the layer's In cell sits under its header");
+}
+
+/// #2747: in the Project panel an optional column's header edge drags to resize it, moving the
+/// next column, and a double-click gives it its default width again; dragging a header moves
+/// its column.
+#[test]
+fn project_columns_resize_and_move_by_dragging_headers() {
+    let mut h = harness(1400.0);
+    h.state_mut().ui.start_screen = false;
+    // The narrowest Name column leaves room for the optional columns.
+    h.state_mut().ui.project_name_w = Some(1.0);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("type"));
+    let size0 = rect(&h, "project.sort.size").min.x;
+    let edge = rect(&h, "project.column.type.edge").center();
+    drag(&mut h, edge, edge + vec2(40.0, 0.0));
+    assert!(rect(&h, "project.sort.size").min.x > size0 + 20.0, "the Size column moved right");
+    let edge = rect(&h, "project.column.type.edge").center();
+    h.input_mut().events.push(Event::PointerMoved(edge));
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+        h.step();
+        h.input_mut().events.push(Event::PointerButton { pos: edge, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    }
+    h.run_steps(3);
+    assert!(h.state().ui.project_col_widths.is_empty());
+    assert!((rect(&h, "project.sort.size").min.x - size0).abs() < 1.0);
+
+    // Drag the Size header onto the left half of the Type header.
+    let size = rect(&h, "project.sort.size");
+    let ty = rect(&h, "project.sort.type");
+    drag(&mut h, pos2(size.min.x + 8.0, size.center().y), pos2(ty.min.x + 5.0, ty.center().y));
+    assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("size"));
+    assert!(rect(&h, "project.sort.size").max.x <= rect(&h, "project.sort.type").min.x + 1.0);
+}
+
 /// The Project panel's Name column edge drags to resize the column, and a double-click on the
 /// edge fits the names again.
 #[test]
