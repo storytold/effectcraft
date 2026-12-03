@@ -383,7 +383,7 @@ fn reveal_output_opens_the_folder_of_the_rendered_file() {
     assert!(s.is_enabled("renderQueue.revealOutput"));
     // Not rendered: nothing to show yet, and the error says so.
     let err = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap_err().to_string();
-    assert!(err.contains("has not been rendered yet"), "{err}");
+    assert!(err.contains("has not been rendered yet") && !err.contains("Output To"), "{err}");
     s.execute("renderQueue.render", json!({})).unwrap();
     assert_eq!(std::path::Path::new(s.project.render_queue[0].last_output.as_deref().unwrap()), out);
     // The mock exporter writes nothing; the real one leaves the file here.
@@ -396,9 +396,11 @@ fn reveal_output_opens_the_folder_of_the_rendered_file() {
     assert_eq!(urls.len(), 1, "{urls:?}");
     assert!(urls[0].starts_with("file://") && urls[0].ends_with(&folder), "the output's folder: {urls:?}");
     assert_eq!(r["url"], urls[0]);
-    // A deleted render is reported, not opened.
+    // A render deleted since is reported as gone (not as never rendered), and nothing opens.
     std::fs::remove_file(&out).unwrap();
-    assert!(s.execute("renderQueue.revealOutput", json!({"item": id})).is_err());
+    let err = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap_err().to_string();
+    assert!(err.contains("is no longer there") && !err.contains("has not been rendered"), "{err}");
+    assert!(!s.drain_events().iter().any(|e| matches!(e, Event::OpenUrl(_))));
     // An unknown item is an error, and an empty queue disables the command.
     assert!(s.execute("renderQueue.revealOutput", json!({"item": id + 1000})).is_err());
     s.execute("renderQueue.remove", json!({"item": id})).unwrap();
