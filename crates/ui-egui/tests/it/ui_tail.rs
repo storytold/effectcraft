@@ -83,8 +83,9 @@ fn timeline_outline_columns_scroll_horizontally() {
     assert!(s > 50.0, "{s}");
     let name1 = rect(&h, "timeline.header.name").min.x;
     assert!((name0 - name1 - s).abs() < 1.0, "the columns moved by the scroll: {name0} → {name1} ({s})");
-    // The scroll is clamped to the overflow and resets when the columns fit again.
-    for c in ["keys", "comment", "modes", "parent", "in", "out", "duration", "stretch"] {
+    // The scroll is clamped to the overflow and resets when the columns fit again (A/V hidden
+    // too: with Parent & Link hidden the outline keeps the values' room after Switches).
+    for c in ["av", "keys", "comment", "modes", "parent", "in", "out", "duration", "stretch"] {
         effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": c, "visible": false})).unwrap();
     }
     h.run_steps(3);
