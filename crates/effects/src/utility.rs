@@ -618,6 +618,7 @@ mod tests {
     /// #3493: a LUT file was read once per process; an edited or newly created file never loaded.
     #[test]
     fn a_lut_file_is_read_again_once_it_changes() {
+        let _serial = file_cache::serial_lut_test();
         const BLACK: &str = "LUT_1D_SIZE 2\n0 0 0\n0 0 0\n";
         const WHITE: &str = "LUT_1D_SIZE 2\n1 1 1\n1 1 1\n";
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-{}", std::process::id()));
@@ -655,6 +656,7 @@ mod tests {
     /// frames made before it apart moves.
     #[test]
     fn check_lut_files_forgets_a_changed_file() {
+        let _serial = file_cache::serial_lut_test();
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-check-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -674,6 +676,7 @@ mod tests {
     /// The cache keeps at most [`MAX_CACHED_LUTS`] LUTs, the least recently used going first.
     #[test]
     fn the_lut_cache_is_bounded() {
+        let _serial = file_cache::serial_lut_test();
         // (text no other test loads: a load elsewhere would make it recently used)
         let oldest = format!("TITLE \"bounded first\"\n{}", identity_cube(2));
         let first = load_lut(&oldest).unwrap();
@@ -692,6 +695,7 @@ mod tests {
     /// changes, though no render loads it again first.
     #[test]
     fn a_file_whose_lut_left_the_cache_is_still_followed() {
+        let _serial = file_cache::serial_lut_test();
         let dir = std::env::temp_dir().join(format!("ec-fx-3493-evicted-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

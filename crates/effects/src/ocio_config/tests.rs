@@ -457,6 +457,7 @@ fn an_ocio_config_and_its_luts_are_read_again_once_they_change() {
 /// interface's watcher), and the config's files name it (frame and layer cache keys hold them).
 #[test]
 fn check_lut_files_notices_a_configs_lut() {
+    let _serial = crate::file_cache::serial_lut_test();
     let dir = std::env::temp_dir().join(format!("ec-fx-3538-check-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
