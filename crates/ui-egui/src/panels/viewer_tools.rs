@@ -676,6 +676,37 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
     })
 }
 
+/// The 3D View popup above `anchor`: views by their translated names, camera layers by their own
+/// names, which are neither translated nor read as separators. Rows register
+/// `viewer.view3dItem.<n>`; returns the row chosen this frame.
+fn view3d_popup(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    anchor: Rect,
+    choices: &[effectcraft_engine::render::three_d::ViewChoice],
+    views: &effectcraft_engine::render::three_d::Views3D,
+    comp: &Comp,
+) -> Option<usize> {
+    let pid = egui::Id::unique("vw-cam-pop");
+    if !widgets::popup_is_open(ui, pid) {
+        return None;
+    }
+    let h = choices.len() as f32 * 21.0 + 14.0;
+    widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, choices.len(), 0, |ui| {
+        ui.set_min_width(170.0);
+        let mut chosen = None;
+        for (i, c) in choices.iter().enumerate() {
+            let label = crate::panels::viewer::choice_label(c);
+            let r = ui.selectable_label(views.is_chosen(comp, 0, c), label.as_str());
+            app.auto.add(&format!("viewer.view3dItem.{i}"), r.rect, &label);
+            if r.clicked() {
+                chosen = Some(i);
+            }
+        }
+        chosen
+    })
+}
+
 /// Flip the open flag of the popup with `id`; the caller that owns the popup reads the same flag.
 fn toggle_popup(ui: &egui::Ui, id: &str) {
     let pid = egui::Id::unique(id).with("open");
@@ -991,8 +1022,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         app.auto.add_response("viewer.view3d", &response, "3D View");
         // Active Camera, every camera layer of the comp by name, then the other views.
         let choices = effectcraft_engine::render::three_d::view_choices(comp);
-        let items: Vec<(String, bool)> = choices.iter().map(|c| (crate::panels::viewer::choice_label(c), views.is_chosen(comp, 0, c))).collect();
-        if let Some(c) = popup(app, ui, "vw-cam-pop", r, &items, "view3dItem").and_then(|i| choices.get(i)) {
+        if let Some(c) = view3d_popup(app, ui, r, &choices, &views, comp).and_then(|i| choices.get(i)) {
             let mut params = json!({"view": c.view.id()});
             if let Some((id, _)) = &c.camera {
                 params["layer"] = json!(id.0);

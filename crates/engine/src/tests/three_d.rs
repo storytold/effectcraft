@@ -328,6 +328,14 @@ fn camera_layers_are_listed_and_picked_by_name() {
     let comp = s.active_comp().unwrap();
     let views = &s.state.views3d[&cid];
     assert_eq!(views.through_camera(comp, s.time_of(cid), 1).map(|l| l.id.0), Some(wide));
+    // A picked camera that is deleted falls back to the active camera.
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    s.execute("edit.clear", json!({"layers": [wide]})).unwrap();
+    assert!(s.view_camera(cid).is_none());
+    let q = s.execute("view.get3D", json!({})).unwrap();
+    assert_eq!(q["label"], "Active Camera");
+    let rows = effectcraft_render::three_d::view_choices(s.active_comp().unwrap());
+    assert!(s.state.views3d[&cid].is_chosen(s.active_comp().unwrap(), 0, &rows[0]));
     // Active Camera goes back to the topmost camera; `layer` names cameras only, for Active Camera.
     s.execute("view.3d.activeCamera", json!({})).unwrap();
     assert!(s.view_camera(cid).is_none());
