@@ -584,18 +584,18 @@ impl Vis {
         COLUMNS.iter().filter(|c| c.0 != "name" && self.shown(c.0)).map(|c| self.width(c.0)).sum()
     }
     /// The room the outline adds right of the last column for property values ([`VALUE_W`]):
-    /// none while the Switches column is shown right of the name column (the values sit over it,
-    /// as in After Effects), else what the shown columns right of where the values start (see
-    /// [`Cols::value_x`]) leave short of it.
+    /// what the shown columns from where the values start (see [`Cols::value_x`]: the Switches
+    /// column when it is shown right of the name column, as in After Effects) leave short of it.
     fn value_reserve(&self) -> f32 {
         let ids = self.order.map(|i| COLUMNS[i].0);
         let at = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0);
         let name = at("name");
-        if self.switches && at("switches") > name {
-            return 0.0;
-        }
         let right: Vec<&str> = ids[name + 1..].iter().copied().filter(|id| self.shown(id)).collect();
-        let skip = right.iter().take_while(|id| matches!(**id, "comment" | "parent")).count();
+        let skip = if self.switches && at("switches") > name {
+            right.iter().position(|id| *id == "switches").unwrap_or(0)
+        } else {
+            right.iter().take_while(|id| matches!(**id, "comment" | "parent")).count()
+        };
         let room: f32 = right[skip..].iter().map(|id| self.width(id)).sum();
         (VALUE_W - room).max(0.0)
     }

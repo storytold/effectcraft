@@ -429,6 +429,10 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     h.run_steps(2);
     press_key(&mut h, egui::Key::ArrowRight);
     assert!((h.state().ui.timeline.column_widths["name"] - (w + 10.0)).abs() < 0.01);
+    // A screen reader's own increase request moves it the same step.
+    h.get_by_label("Resize the Layer Name column").increment_accesskit();
+    h.run_steps(2);
+    assert!((h.state().ui.timeline.column_widths["name"] - (w + 20.0)).abs() < 0.01);
 
     // Drag the In header onto the left half of the name header: In now sits before the name.
     let lid = h.state().session.active_comp().unwrap().layers[0].id.0;
@@ -442,8 +446,8 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     assert!(hin.min.x < cell && cell < hin.max.x, "the layer's In cell sits under its header");
 }
 
-/// #2747, #3685: with the name column moved last, or the Switches column hidden, the outline
-/// keeps room after it for the property values, which then sit inside the outline instead of
+/// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
+/// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.
 #[test]
 fn timeline_values_stay_in_the_outline_with_the_name_column_last() {
@@ -467,6 +471,17 @@ fn timeline_values_stay_in_the_outline_with_the_name_column_last() {
     let outline = rect(&h, "timeline.header");
     assert!(value.min.x >= rect(&h, "timeline.header.name").max.x, "{value:?}");
     assert!(value.max.x <= outline.max.x, "the value {value:?} is inside the outline {outline:?}");
+    // Switches moved after the name, last: the values start over it and the outline still holds
+    // a 3D Position's three numbers.
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    let position = h.state().session.active_comp().unwrap().layers[0].props.prop("transform/position").unwrap().uid;
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "switches"})).unwrap();
+    h.run_steps(4);
+    let z = rect(&h, &format!("timeline.prop.{position}.value.2"));
+    let outline = rect(&h, "timeline.header");
+    assert!(z.min.x >= rect(&h, "timeline.header.switches").min.x, "{z:?}");
+    assert!(z.max.x <= outline.max.x, "the value {z:?} is inside the outline {outline:?}");
 }
 
 /// #2747: in the Project panel an optional column's header edge drags to resize it, moving the

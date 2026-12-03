@@ -1139,11 +1139,16 @@ pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
     crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize"));
 }
 
-/// How far a [`resize_edge`] moved this pass: the primary button's drag, plus Left / Right Arrow
-/// while it has the focus ([`EDGE_KEY_STEP`] narrower or wider per press). A focused edge keeps
-/// the arrows (egui would move the focus with them); Tab and Escape still leave it.
+/// How far a [`resize_edge`] moved this pass: the primary button's drag, a screen reader's
+/// increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
+/// (egui would move the focus with them); Tab and Escape still leave it.
 pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
-    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 };
+    let requests = ui.input(|i| {
+        i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 } + requests * EDGE_KEY_STEP;
     if !resp.has_focus() {
         return dragged;
     }
