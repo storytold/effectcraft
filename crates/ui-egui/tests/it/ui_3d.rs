@@ -267,7 +267,9 @@ fn each_layout_pane_chooses_its_own_view() {
     }
     assert!(present(&h, "front") && has_camera(&h, "front"));
     // Pane 2 (the Front view) becomes the Left view.
-    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
+    // The list is Active Camera, the comp's camera layers by name, then the other views.
+    let rows = effectcraft_engine::render::three_d::view_choices(h.state().session.active_comp().unwrap());
+    let left = rows.iter().position(|c| c.view == View3D::Left).unwrap();
     click_id(&mut h, "viewer.view.2.type");
     click_id(&mut h, &format!("viewer.view.2.typeItem.{left}"));
     settle(&mut h);
@@ -277,6 +279,12 @@ fn each_layout_pane_chooses_its_own_view() {
     assert!(present(&h, "top") && present(&h, "right"), "the other panes keep their views");
     let cid = h.state().session.active_comp_id().unwrap();
     assert_eq!(h.state().session.state.views3d[&cid].pane(1), View3D::Left);
+    // The first pane picks the comp's camera layer by name from the same list.
+    click_id(&mut h, "viewer.view.1.type");
+    click_id(&mut h, "viewer.view.1.typeItem.1");
+    settle(&mut h);
+    assert_eq!(h.state().auto.find("viewer.view.activeCamera").unwrap().label, "Camera 1");
+    assert!(h.state().session.state.views3d[&cid].cameras.contains_key(&1));
     // The Active Camera view of a pane does not draw the camera it looks through.
     h.state_mut().session.execute("view.setPaneView", json!({"pane": 1, "view": "activeCamera"})).unwrap();
     settle(&mut h);

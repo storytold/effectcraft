@@ -9,7 +9,8 @@
 use std::collections::BTreeMap;
 
 use effectcraft_geom::{Mat4, Vec2, Vec3, vec2, vec3};
-use effectcraft_project::{AutoOrient, Layer};
+use effectcraft_project::{AutoOrient, Comp, Layer, LayerId};
+use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::EvalCtx;
@@ -560,6 +561,28 @@ pub struct Views3D {
     /// panes not present show their default ([`Views3D::DEFAULT_PANES`]).
     #[serde(default)]
     pub panes: Vec<View3D>,
+    /// Camera layers picked by name in a 3D View menu, by pane (0 = the main view, 1 to 3 the
+    /// extra panes): a pane whose view is Active Camera looks through its camera layer instead
+    /// of the comp's topmost active camera. Panes not present use the active camera.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub cameras: BTreeMap<usize, LayerId>,
+}
+
+/// One row of a 3D View menu: a view, and for the rows of the comp's camera layers that layer
+/// (with its name).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewChoice {
+    pub view: View3D,
+    pub camera: Option<(LayerId, String)>,
+}
+
+/// The rows of a 3D View menu for `comp`, as After Effects lists them: Active Camera, then every
+/// camera layer of the comp by name (top of the stack first), then the other views.
+pub fn view_choices(comp: &Comp) -> Vec<ViewChoice> {
+    let mut rows = vec![ViewChoice { view: View3D::ActiveCamera, camera: None }];
+    rows.extend(comp.layers.iter().filter(|l| l.is_camera()).map(|l| ViewChoice { view: View3D::ActiveCamera, camera: Some((l.id, l.name.clone())) }));
+    rows.extend(View3D::ALL.into_iter().filter(|v| *v != View3D::ActiveCamera).map(|view| ViewChoice { view, camera: None }));
+    rows
 }
 
 impl Views3D {
@@ -581,6 +604,50 @@ impl Views3D {
     }
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
         self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
+    }
+    /// The view of pane `pane` (0 = the main view, 1 to 3 the extra panes of a multi-view layout).
+    pub fn pane_view(&self, pane: usize) -> View3D {
+        if pane == 0 { self.current } else { self.pane(pane - 1) }
+    }
+    /// Pick the camera layer pane `pane` looks through in its Active Camera view (`None` = the
+    /// comp's active camera).
+    pub fn pick_camera(&mut self, pane: usize, camera: Option<LayerId>) {
+        match camera {
+            Some(id) => self.cameras.insert(pane, id),
+            None => self.cameras.remove(&pane),
+        };
+    }
+    /// The camera layer pane `pane` looks through while its view is Active Camera: the one picked
+    /// by name when it is still a camera layer of `comp`, else the comp's active camera at `t`.
+    /// `None` in the other views, and in a comp without a camera layer.
+    pub fn through_camera<'a>(&self, comp: &'a Comp, t: Tick, pane: usize) -> Option<&'a Layer> {
+        if self.pane_view(pane) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pane).or_else(|| comp.active_camera(t))
+    }
+    /// The camera layer picked by name for `pane`, if it is still a camera layer of `comp`.
+    fn picked_camera<'a>(&self, comp: &'a Comp, pane: usize) -> Option<&'a Layer> {
+        self.cameras.get(&pane).and_then(|id| comp.layer(*id)).filter(|l| l.is_camera())
+    }
+    /// Whether `choice` is the view pane `pane` shows now.
+    pub fn is_chosen(&self, comp: &Comp, pane: usize, choice: &ViewChoice) -> bool {
+        if self.pane_view(pane) != choice.view {
+            return false;
+        }
+        let picked = self.picked_camera(comp, pane).map(|l| l.id);
+        choice.view != View3D::ActiveCamera || picked == choice.camera.as_ref().map(|(id, _)| *id)
+    }
+    /// The name of the camera layer pane `pane` looks through when it was picked by name.
+    pub fn picked_camera_name<'a>(&self, comp: &'a Comp, pane: usize) -> Option<&'a str> {
+        if self.pane_view(pane) != View3D::ActiveCamera {
+            return None;
+        }
+        self.picked_camera(comp, pane).map(|l| l.name.as_str())
+    }
+    /// The name of pane `pane`'s view: the picked camera layer's name, else the view's English name.
+    pub fn pane_label(&self, comp: &Comp, pane: usize) -> String {
+        self.picked_camera_name(comp, pane).unwrap_or_else(|| self.pane_view(pane).label()).to_string()
     }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {

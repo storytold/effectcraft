@@ -48,7 +48,7 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
 
 /// Wireframes of cameras (frustum, point of interest) and lights (position, direction) as seen
 /// through the current 3D view.
-/// Camera and light wireframes seen through `cam` (`through_active`: `cam` is the active camera,
+/// Camera and light wireframes seen through `cam` (`through`: the camera layer `cam` belongs to,
 /// which is then not drawn). `pane` names the automation ids: `None` for the main view
 /// (`viewer.camera.<id>`), `Some(view)` for a view of a 2- or 4-view layout
 /// (`viewer.view.<view>.camera.<id>`).
@@ -60,13 +60,12 @@ pub(super) fn draw_rigs(
     ectx: &EvalCtx,
     selected: &[LayerId],
     cam: CameraState,
-    through_active: bool,
+    through: Option<LayerId>,
     pane: Option<&str>,
 ) {
     use effectcraft_engine::geom::Vec3;
     use effectcraft_engine::project::{LayerSource, LightKind};
     let (w, h) = (ectx.comp.width as f64, ectx.comp.height as f64);
-    let active = ectx.comp.active_camera(ectx.time).map(|c| c.id);
     let prefix = pane.map(|v| format!("viewer.view.{v}.")).unwrap_or_else(|| "viewer.".to_string());
     let proj = |p: Vec3| cam.project(w, h, p).map(|v| map.to_screen([v.x, v.y]));
     let seg = |a: Vec3, b: Vec3, stroke: Stroke| {
@@ -84,7 +83,7 @@ pub(super) fn draw_rigs(
             Some(three_d::camera::parent_world(ectx, l).apply(ectx.value(l, pr).as_vec3().into()))
         };
         if l.is_camera() {
-            if through_active && Some(l.id) == active {
+            if Some(l.id) == through {
                 continue;
             }
             let zoom = l.props.prop("cameraOptions/zoom").map(|p| ectx.value(l, p).as_f64()).unwrap_or(1000.0);

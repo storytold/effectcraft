@@ -39,6 +39,18 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
     crate::i18n::command_label(id, v.label())
 }
 
+/// A row of a 3D View menu in the interface's language: a camera layer by its name, a view by
+/// [`view3d_label`].
+pub(crate) fn choice_label(c: &three_d::ViewChoice) -> String {
+    c.camera.as_ref().map_or_else(|| view3d_label(c.view).to_string(), |(_, name)| name.clone())
+}
+
+/// The name of pane `pane`'s view (0 = the main view): the camera layer picked by name, else
+/// [`view3d_label`].
+pub(crate) fn pane_view_label(views: &three_d::Views3D, comp: &Comp, pane: usize) -> String {
+    views.picked_camera_name(comp, pane).map_or_else(|| view3d_label(views.pane_view(pane)).to_string(), str::to_string)
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {
@@ -833,12 +845,12 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
 
     // Cameras and lights (wireframes) and the 3D view name.
     if comp.has_3d() {
-        let through_active = VIEW_CAM.with(|c| c.get()).is_none();
-        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None);
-        let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
-        let label = match (view, comp.active_camera(time)) {
-            (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
-            (v, _) => view3d_label(v).to_string(),
+        let views = app.session.state.views3d.get(&cid).cloned().unwrap_or_default();
+        let through = views.through_camera(comp, time, 0);
+        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through.map(|l| l.id), None);
+        let label = match (views.current, through) {
+            (View3D::ActiveCamera, Some(c)) if views.picked_camera_name(comp, 0).is_none() => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
+            _ => pane_view_label(&views, comp, 0),
         };
         painter.text(area.left_top() + vec2(12.0, 10.0), Align2::LEFT_TOP, label, Tokens::ui(12.0), t.text_dim);
     }

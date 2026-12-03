@@ -86,7 +86,8 @@ fn holder_of(s: &Session, keys: &str) -> Option<String> {
 /// The entries of a `@dynamic:<name>` node, and the disabled placeholder shown when there are
 /// none: `recentProjects`, `recentFootage`, `recentPresets`, `recentScripts` (File ▸ Scripts ▸
 /// Recent Script Files), `history` (undo steps, newest
-/// first), `view3dShortcuts`, `workspaceShortcuts`, `savedWorkspaces` (Window ▸ Workspace) and
+/// first), `view3dCameras` (the comp's camera layers in View ▸ Switch 3D View),
+/// `view3dShortcuts`, `workspaceShortcuts`, `savedWorkspaces` (Window ▸ Workspace) and
 /// `openViewers` (open compositions other than the active one), `scripts` (File ▸ Scripts) and
 /// `scriptPanels` (ScriptUI panels; a script in a subfolder is labelled `Folder/File.jsx` here,
 /// and [`dynamic_nodes`] puts it in the folder's submenu).
@@ -116,6 +117,18 @@ pub fn dynamic(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuEntry>, Option<
         "history" => (
             s.history.undo.iter().rev().enumerate().map(|(i, (l, _))| dyn_entry(format!("Undo {l}"), "edit.history", json!({"steps": i + 1}))).collect(),
             Some("No History"),
+        ),
+        // View ▸ Switch 3D View: every camera layer of the active comp by name, below Active Camera.
+        "view3dCameras" => (
+            s.active_comp_id()
+                .and_then(|c| s.project.comp(c))
+                .map(effectcraft_render::three_d::view_choices)
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|c| c.camera)
+                .map(|(id, name)| dyn_entry(name, "view.set3DView", json!({"view": "activeCamera", "layer": id.0})))
+                .collect(),
+            None,
         ),
         "view3dShortcuts" => (
             ["F10", "F11", "F12"]
@@ -1213,6 +1226,7 @@ View
     Share View Options | view.shareViewOptions
   Switch 3D View
     Active Camera | view.3d.activeCamera
+    @dynamic:view3dCameras
     Default | view.3d.default
     ---
     Front | view.3d.front
