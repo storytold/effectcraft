@@ -641,7 +641,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     }
     let cam = match p.get("layer") {
         Some(v) => super::resolve_layer(&comp, v).filter(|id| comp.layer(*id).is_some_and(|l| l.is_camera())),
-        None => s.state.views3d.get(&cid).and_then(|v| v.through_camera(&comp, t, 0)).map(|l| l.id),
+        None => s.state.views3d.get(&cid).cloned().unwrap_or_default().through_camera(&comp, t, 0).map(|l| l.id),
     }
     .ok_or_else(|| bad(cmd, "the comp has no active camera layer (Layer ▸ New ▸ Camera), or switch to a custom 3D view"))?;
     // The point under the cursor as the camera layer shows it, in world space (returned, and
