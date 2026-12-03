@@ -151,6 +151,31 @@ fn an_animated_colour_cannot_be_linked_and_nothing_changes() {
 }
 
 #[test]
+fn a_colour_with_an_expression_cannot_be_linked_and_nothing_changes() {
+    let (mut s, _, l) = setup();
+    run(&mut s, "prop.setExpression", json!({"layer": l, "path": FILL, "expression": "[0, 1, 0, 1]"}));
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    let before = s.project.clone();
+    let e = s.execute_checked("swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"})).unwrap_err().to_string();
+    assert!(e.contains("has an expression: remove it to link it to a swatch"), "{e}");
+    assert!(s.project.same_content(&before), "the project is unchanged");
+    assert_eq!(fill(&s, l).swatch, None);
+    assert!(fill(&s, l).has_expression(), "the expression is kept");
+}
+
+#[test]
+fn an_expression_added_to_a_linked_colour_unlinks_it_and_keeps_its_value() {
+    let (mut s, comp, l) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    assert!(close(px(&s, comp), NAVY));
+    run(&mut s, "prop.setExpression", json!({"layer": l, "path": FILL, "expression": "[0, 1, 0, 1]"}));
+    assert_eq!(fill(&s, l).swatch, None, "linked colours are static");
+    assert!(fill(&s, l).has_expression(), "the expression is kept");
+    assert!(close(px(&s, comp), NAVY), "the value stays what the swatch showed");
+}
+
+#[test]
 fn a_linked_colour_exports_as_a_static_colour() {
     let (mut s, comp, l) = setup();
     let keyframes = |s: &mut Session| run(s, "file.exportAep", json!({"path": "unused.aep", "dryRun": true}))["report"]["exported"]["keyframes"].as_u64();

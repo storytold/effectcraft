@@ -502,6 +502,9 @@ fn link(s: &mut Session, p: &Value) -> Result<Value> {
         if pr.is_animated() {
             return Err(bad(c, format!("`{}` is animated: remove its keyframes to link it to a swatch", pr.name)));
         }
+        if pr.has_expression() {
+            return Err(bad(c, format!("`{}` has an expression: remove it to link it to a swatch", pr.name)));
+        }
         pr.swatch = Some(id);
         Ok(())
     })?;
@@ -703,7 +706,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Link to Swatch",
             [],
             None,
-            "{swatch: id|name, palette?, layer?, path|prop? (a colour property's path or uid), comp?, item? (a solid's id or name, instead of a property)} (an expression on the property still applies and reads the swatch colour as `value`; an animated colour can't be linked)",
+            "{swatch: id|name, palette?, layer?, path|prop? (a colour property's path or uid), comp?, item? (a solid's id or name, instead of a property)} (a colour with keyframes or an expression can't be linked)",
             always,
             link
         ),
