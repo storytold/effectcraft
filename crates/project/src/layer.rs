@@ -750,6 +750,16 @@ impl Layer {
 
     /// Labels for an explicit popup, Text Path Options ▸ Path, or an effect layer picker's source popup.
     pub fn popup_options<'a>(&'a self, p: &'a Property) -> Option<std::borrow::Cow<'a, [String]>> {
+        let effect_parent = if matches!(p.ui, ParamUi::Hidden) && matches!(p.value, Value::Enum(_)) {
+            self.effects().and_then(|effects| effects.groups().find_map(|effect| effect.parent_of(p.uid)))
+        } else {
+            None
+        };
+        self.popup_options_with_effect_parent(p, effect_parent)
+    }
+
+    /// Popup labels when the caller already knows the parent group. Pass `None` outside effect instances.
+    pub fn popup_options_with_effect_parent<'a>(&'a self, p: &'a Property, effect_parent: Option<&PropGroup>) -> Option<std::borrow::Cow<'a, [String]>> {
         if self.props.prop("text/pathOptions/path").is_some_and(|q| q.uid == p.uid) {
             let masks = self.masks().into_iter().flat_map(|m| m.groups().map(|g| g.name.clone()));
             return Some(std::iter::once("None".to_string()).chain(masks).collect::<Vec<_>>().into());
@@ -757,8 +767,7 @@ impl Layer {
         match &p.ui {
             ParamUi::Popup { options } => Some(options.as_slice().into()),
             ParamUi::Hidden if matches!(p.value, Value::Enum(_)) => {
-                let parent = self.effects()?.groups().find_map(|effect| effect.parent_of(p.uid))?;
-                parent
+                effect_parent?
                     .props()
                     .any(|sibling| matches!(sibling.ui, ParamUi::Layer) && layer_source_id(&sibling.match_id) == p.match_id)
                     .then(|| LAYER_SOURCE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>().into())

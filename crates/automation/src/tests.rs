@@ -107,15 +107,21 @@ fn layer_source_popups_list_options_in_both_mcp_queries() {
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "probe"}}));
     let solid = call_json(&mut s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": "S"}}));
     let layer = &solid["layer"];
-    for effect in ["3D Layer Instance", "Color Link", "Curves"] {
+    for effect in ["3D Layer Instance", "Color Link", "Curves", "3D Layer Instance", "Foam", "3D Layer Instance"] {
         call_json(&mut s, "execute_command", json!({"command": "effect.apply", "params": {"effect": effect, "layer": layer}}));
     }
     let options = json!([{"value": 0, "label": "Source"}, {"value": 1, "label": "Masks"}, {"value": 2, "label": "Effects & Masks"}]);
     let tree = call_json(&mut s, "get_layer", json!({"layer": layer, "flat": true}));
     let props = tree["properties"].as_array().unwrap();
-    for (path, value, expected) in
-        [("effects/#1/layerSource", 2, Some(&options)), ("effects/#2/sourceLayerSource", 0, Some(&options)), ("effects/#3/channel", 0, None)]
-    {
+    for (path, value, expected) in [
+        ("effects/#1/layerSource", 2, Some(&options)),
+        ("effects/#2/sourceLayerSource", 0, Some(&options)),
+        ("effects/#3/channel", 0, None),
+        ("effects/#4/layerSource", 2, Some(&options)),
+        ("effects/#5/flowMap/flowMapSource", 2, Some(&options)),
+        ("effects/#5/rendering/environmentMapSource", 2, Some(&options)),
+        ("effects/#6/layerSource", 2, Some(&options)),
+    ] {
         let property = call_json(&mut s, "get_property", json!({"layer": layer, "path": path}));
         let node = props.iter().find(|p| p["path"] == path).unwrap();
         for result in [&property, node] {
