@@ -452,6 +452,73 @@ fn type_tool_drag_makes_paragraph_text_with_box_handles() {
     assert!(h.state().session.state.text_edit.is_some(), "still editing after resizing");
 }
 
+/// #4323: with the Type tool active, right-clicking text opens the text menu, not the layer menu.
+/// Convert to Paragraph Text puts the text in a box without moving it, Convert to Point Text takes
+/// the box away, and the Horizontal / Vertical radios set the text direction.
+#[test]
+fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion() {
+    use egui::accesskit::Role;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let lid =
+        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0);
+    let right_click = |h: &mut Harness<'_, EffectcraftApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerMoved(at));
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+    };
+    let doc = |h: &Harness<'_, EffectcraftApp>| layer_doc(&h.state().session, LayerId(lid)).unwrap();
+    let layout = |h: &Harness<'_, EffectcraftApp>| effectcraft_engine::text::layout_doc(&doc(h));
+
+    right_click(&mut h);
+    for label in [
+        "Edit Text...",
+        "Paste Text Formatting Only",
+        "Create Shapes from Text",
+        "Create Masks from Text",
+        "Animate Text",
+        "Add Text Selector",
+        "Remove All Text Animators",
+        "Convert to Paragraph Text",
+        "Show Text Panels",
+        "Reveal Source Text In Timeline",
+    ] {
+        assert!(h.query_by_label(label).is_some(), "the text menu offers {label}");
+    }
+    assert!(h.query_by_label("Copy Frame to Clipboard").is_none(), "not the layer menu");
+    assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
+
+    // Point text becomes paragraph text with its lines where they were.
+    let before = layout(&h);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let after = layout(&h);
+    assert!(doc(&h).box_size.is_some(), "the text is paragraph text now");
+    assert_eq!(after.lines, before.lines, "the box is wide enough for the lines");
+    assert!((after.line_boxes[0][0] - before.line_boxes[0][0]).abs() < 2.0, "the first line keeps its x");
+    assert!((after.line_boxes[0][1] - before.line_boxes[0][1]).abs() < 2.0, "the first line keeps its baseline");
+
+    // ... and back.
+    right_click(&mut h);
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    assert!(doc(&h).box_size.is_none(), "the text is point text again");
+
+    right_click(&mut h);
+    h.get_by_role_and_label(Role::RadioButton, "Vertical").click();
+    h.run_steps(3);
+    assert!(doc(&h).vertical, "the Vertical radio sets vertical text");
+}
+
 /// #866: Layer ▸ New ▸ Text (menu or its shortcut) puts an insertion point in the comp, as After
 /// Effects does, so typed keys reach Source Text (and the layer name follows) instead of running
 /// shortcuts while the layer keeps the placeholder "Text".
