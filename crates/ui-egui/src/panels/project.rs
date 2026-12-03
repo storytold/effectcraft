@@ -739,8 +739,12 @@ fn column_drag(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, resp
     }
     // Dropped where it already is (on itself or the column after it): nothing moves.
     let next = opt.iter().position(|c| c.0 == key).and_then(|i| opt.get(i + 1)).map(|c| c.0);
-    if dropped && before != Some(key) && before != next {
-        move_column(&mut app.ui.project_columns, key, before);
+    if dropped
+        && before != Some(key)
+        && before != next
+        && let Err(e) = move_column(&mut app.ui.project_columns, key, before)
+    {
+        app.ui.status = e;
     }
 }
 
@@ -759,10 +763,19 @@ fn opt_edges(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: R
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
             hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, app.tokens.text_dim));
         }
-        if eresp.double_clicked() {
-            app.ui.project_col_widths.remove(*key);
+        // A right-click on the edge opens the header's Columns menu.
+        column_menu(app, &eresp);
+        let width = if eresp.double_clicked() {
+            Some(None)
         } else if eresp.dragged_by(egui::PointerButton::Primary) {
-            app.ui.project_col_widths.insert(key.to_string(), (w + eresp.drag_delta().x).max(MIN_OPT_W));
+            Some(Some(w + eresp.drag_delta().x))
+        } else {
+            None
+        };
+        if let Some(width) = width
+            && let Err(e) = set_column_width(&mut app.ui, key, width)
+        {
+            app.ui.status = e;
         }
         let column = crate::i18n::tr(label);
         eresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr_args("Resize the {} column", &[&column])));
@@ -1610,14 +1623,38 @@ pub fn set_column(cols: &mut Vec<String>, key: &str, on: bool) {
     cols.insert(at, key.to_string());
 }
 
-/// Moves shown column `key` to just before `before` (`None`: to the end).
-pub fn move_column(cols: &mut Vec<String>, key: &str, before: Option<&str>) {
-    if before == Some(key) || !cols.iter().any(|c| c == key) {
-        return;
+/// Moves shown optional column `key` to just before shown column `before` (`None`: to the end).
+pub fn move_column(cols: &mut Vec<String>, key: &str, before: Option<&str>) -> Result<(), String> {
+    for c in std::iter::once(key).chain(before) {
+        if !cols.iter().any(|s| s == c) {
+            return Err(format!("`{c}` is not a shown Project column (shown: {})", cols.join(", ")));
+        }
+    }
+    if before == Some(key) {
+        return Ok(());
     }
     cols.retain(|c| c != key);
     let at = before.and_then(|b| cols.iter().position(|c| c == b)).unwrap_or(cols.len());
     cols.insert(at, key.to_string());
+    Ok(())
+}
+
+/// Sets an optional column's width (at least [`MIN_OPT_W`]), or with `None` gives it its default
+/// width again. Returns the width it now has.
+pub fn set_column_width(ui: &mut crate::state::UiState, key: &str, width: Option<f32>) -> Result<f32, String> {
+    let Some((_, _, default)) = COLUMNS.iter().find(|c| c.0 == key) else {
+        return Err(format!("unknown Project column `{key}` (one of: {})", COLUMNS.map(|c| c.0).join(", ")));
+    };
+    match width {
+        Some(w) if !w.is_finite() => return Err("the width must be a finite number".into()),
+        Some(w) => {
+            ui.project_col_widths.insert(key.to_string(), w.max(MIN_OPT_W));
+        }
+        None => {
+            ui.project_col_widths.remove(key);
+        }
+    }
+    Ok(ui.project_col_widths.get(key).copied().unwrap_or(*default).max(MIN_OPT_W))
 }
 
 #[cfg(test)]

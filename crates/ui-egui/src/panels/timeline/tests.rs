@@ -279,11 +279,14 @@ fn columns_resize_and_move() {
     let moved = at(&app);
     assert!(moved.switches < moved.av && moved.av < moved.name);
     assert!(moved.value_x >= moved.name_end && moved.value_x > moved.comment, "{} vs {}", moved.value_x, moved.name_end);
+    // …and after the Parent & Link column beside them, clear of its pick whip (centred at +9).
+    assert!(moved.value_x > moved.parent + 9.0 + 7.5, "{} vs {}", moved.value_x, moved.parent);
     assert_eq!(column_at(&moved, moved.switches + 5.0), Some("switches"));
     // Back where it was: the default order again.
     crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "modes"})).unwrap();
     assert!(app.ui.timeline.column_order.is_empty());
     assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "bogus"})).is_err());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "in", "before": 3})).is_err());
 }
 
 #[test]

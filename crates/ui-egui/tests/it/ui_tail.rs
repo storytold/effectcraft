@@ -424,6 +424,11 @@ fn project_columns_resize_and_move_by_dragging_headers() {
     drag(&mut h, pos2(size.min.x + 8.0, size.center().y), pos2(ty.min.x + 5.0, ty.center().y));
     assert_eq!(h.state().ui.project_columns.first().map(String::as_str), Some("size"));
     assert!(rect(&h, "project.sort.size").max.x <= rect(&h, "project.sort.type").min.x + 1.0);
+    // The same through the command (keyboard and automation); a hidden column can't move.
+    let ctx = h.ctx.clone();
+    let r = effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "project.moveColumn", json!({"column": "fps", "before": "size"})).unwrap();
+    assert_eq!(r["order"][0], "fps");
+    assert!(effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "project.moveColumn", json!({"column": "path"})).is_err());
 }
 
 /// The Project panel's Name column edge drags to resize the column, and a double-click on the

@@ -652,10 +652,14 @@ fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
     let name_end = name + name_w;
     let value_x = if switches >= name_end {
         switches
-    } else if vis.comment && (comment - name_end).abs() < 0.5 {
-        comment + vis.comment_w
     } else {
-        name_end
+        // Past the Comment and Parent & Link columns right after the name, in either order: their
+        // cells (the Parent pick whip) stay clear of the values.
+        let mut v = name_end;
+        while let Some(id) = [("comment", comment), ("parent", parent)].into_iter().find(|&(id, x)| vis.shown(id) && (x - v).abs() < 0.5).map(|c| c.0) {
+            v += vis.width(id);
+        }
+        v
     };
     let trkmat = if vis.modes { mode + 92.0 } else { mode };
     Cols { vis, av, keys, label, num, name, name_end, comment, switches, mode, trkmat, parent, in_, out, duration, stretch, end: x, value_x }
@@ -2825,7 +2829,12 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
     // Column headers scroll with the outline and never spill into the time ruler.
     let hp = p.with_clip_rect(Rect::from_min_max(ch.min, pos2(graph_x0 - 1.0, ch.max.y)));
     let hic = |icon: Icon, x: f32| icons::paint(&hp, Rect::from_center_size(pos2(x, hy), vec2(12.0, 12.0)), icon, t.text_dim);
-    let htext = |x: f32, s: &str| hp.text(pos2(x, hy), Align2::LEFT_CENTER, crate::i18n::tr(s), Tokens::ui(11.0), t.text_dim);
+    // A title stays inside its column: a narrowed column cuts it.
+    let htext = |col: &str, x: f32, s: &str| {
+        let Some((a, w)) = cw.span(col) else { return };
+        let clip = Rect::from_min_max(pos2(a, ch.min.y), pos2(a + w, ch.max.y)).intersect(hp.clip_rect());
+        hp.with_clip_rect(clip).text(pos2(x, hy), Align2::LEFT_CENTER, crate::i18n::tr(s), Tokens::ui(11.0), t.text_dim);
+    };
     if vis.av {
         hic(Icon::Eye, cw.av + 10.0);
         hic(Icon::Speaker, cw.av + 28.0);
@@ -2833,18 +2842,18 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         hic(Icon::Lock, cw.av + 64.0);
     }
     if vis.keys {
-        htext(cw.keys + 6.0, "Keys");
+        htext("keys", cw.keys + 6.0, "Keys");
     }
     if vis.label {
         icons::paint(&hp, Rect::from_center_size(pos2(cw.label + 10.0, hy), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
     }
     if vis.num {
-        htext(cw.num + 6.0, "#");
+        htext("num", cw.num + 6.0, "#");
     }
     let name_hdr = if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" };
-    htext(cw.name + 22.0, name_hdr);
+    htext("name", cw.name + 22.0, name_hdr);
     if vis.comment {
-        htext(cw.comment + 6.0, "Comment");
+        htext("comment", cw.comment + 6.0, "Comment");
     }
     if vis.switches {
         for (i, icon) in
@@ -2854,18 +2863,16 @@ fn column_header_icons(app: &mut EffectcraftApp, g: &Tl) {
         }
     }
     if vis.modes {
-        htext(cw.mode + 4.0, "Mode");
-        htext(cw.mode + 74.0, "T");
-        htext(cw.trkmat + 4.0, "Track Matte");
+        htext("modes", cw.mode + 4.0, "Mode");
+        htext("modes", cw.mode + 74.0, "T");
+        htext("modes", cw.trkmat + 4.0, "Track Matte");
     }
     if vis.parent {
         icons::paint(&hp, Rect::from_center_size(pos2(cw.parent + 10.0, hy), vec2(12.0, 12.0)), Icon::PickWhip, t.text_dim);
-        htext(cw.parent + 20.0, "Parent & Link");
+        htext("parent", cw.parent + 20.0, "Parent & Link");
     }
-    for (on, x, s) in [(vis.in_, cw.in_, "In"), (vis.out, cw.out, "Out"), (vis.duration, cw.duration, "Duration"), (vis.stretch, cw.stretch, "Stretch")] {
-        if on {
-            htext(x + 6.0, s);
-        }
+    for (col, x, s) in [("in", cw.in_, "In"), ("out", cw.out, "Out"), ("duration", cw.duration, "Duration"), ("stretch", cw.stretch, "Stretch")] {
+        htext(col, x + 6.0, s);
     }
 }
 
@@ -2917,29 +2924,33 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         let under = hresp.interact_pointer_pos().and_then(|pt| column_at(cw, pt.x));
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), under.unwrap_or("")));
     }
-    crate::widgets::context_menu(&hresp, |ui| {
-        let under: &str = ctx.data(|d| d.get_temp(egui::Id::unique("tl-colhdr-under"))).unwrap_or("");
-        if !under.is_empty() && under != "name" && ui.button(crate::i18n::tr("Hide This")).clicked() {
-            actions.push(("timeline.column".into(), json!({"column": under, "visible": false})));
-            ui.close();
-        }
-        ui.menu_button(crate::i18n::tr("Columns"), |ui| {
-            for (id, label) in COLUMNS {
-                let label = if id == "name" { if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" } } else { label };
-                let on = column_visible(&app.ui.timeline, id);
-                if ui.add_enabled(id != "name", egui::Button::new(crate::i18n::tr(label)).selected(on)).clicked() {
-                    actions.push(("timeline.column".into(), json!({"column": id, "visible": !on})));
-                    ui.close();
-                }
-            }
-        });
-        if ui.button(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
-            actions.push(("timeline.sourceName".into(), json!({})));
-            ui.close();
-        }
-    });
+    crate::widgets::context_menu(&hresp, |ui| column_menu(app, ui, &mut *actions));
     column_header_move(ui, &hresp, g, hdr_rect);
     column_header_edges(app, ui, g, ch, hdr_rect);
+}
+
+/// The column header's context menu: Hide This (the column right-clicked), the Columns to show
+/// and Show Source Name / Layer Name.
+fn column_menu(app: &EffectcraftApp, ui: &mut egui::Ui, actions: &mut Vec<(String, serde_json::Value)>) {
+    let under: &str = ui.ctx().data(|d| d.get_temp(egui::Id::unique("tl-colhdr-under"))).unwrap_or("");
+    if !under.is_empty() && under != "name" && ui.button(crate::i18n::tr("Hide This")).clicked() {
+        actions.push(("timeline.column".into(), json!({"column": under, "visible": false})));
+        ui.close();
+    }
+    ui.menu_button(crate::i18n::tr("Columns"), |ui| {
+        for (id, label) in COLUMNS {
+            let label = if id == "name" { if app.ui.timeline.source_name { "Source Name" } else { "Layer Name" } } else { label };
+            let on = column_visible(&app.ui.timeline, id);
+            if ui.add_enabled(id != "name", egui::Button::new(crate::i18n::tr(label)).selected(on)).clicked() {
+                actions.push(("timeline.column".into(), json!({"column": id, "visible": !on})));
+                ui.close();
+            }
+        }
+    });
+    if ui.button(if app.ui.timeline.source_name { crate::i18n::tr("Show Layer Name") } else { crate::i18n::tr("Show Source Name") }).clicked() {
+        actions.push(("timeline.sourceName".into(), json!({})));
+        ui.close();
+    }
 }
 
 /// Dragging a column header sideways moves its column (`timeline.moveColumn`) to where the
@@ -3008,6 +3019,11 @@ fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: 
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
             hp.line_segment([pos2(x + w, ch.min.y + 3.0), pos2(x + w, ch.max.y - 3.0)], Stroke::new(1.0, g.t.text_dim));
         }
+        // A right-click on the edge opens the header's menu, for the column the edge ends.
+        if resp.secondary_clicked() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), id));
+        }
+        crate::widgets::context_menu(&resp, |ui| column_menu(app, ui, &mut *actions));
         if resp.double_clicked() {
             actions.push(("timeline.columnWidth".into(), json!({"column": id})));
         } else if resp.dragged_by(egui::PointerButton::Primary) && resp.drag_delta().x != 0.0 {
