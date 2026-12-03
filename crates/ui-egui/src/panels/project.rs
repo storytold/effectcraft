@@ -703,21 +703,7 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
     }
     let hresp = ui.interact(Rect::from_min_max(pos2(end_x, hdr.min.y), hdr.max), egui::Id::unique("proj-hdr-rest"), Sense::CLICK);
     column_menu(app, &hresp);
-    // The Name column's right edge: drag to resize it, double-click to fit the names again.
-    let edge = Rect::from_center_size(pos2(hdr.min.x + cl.name_w + 5.0, hdr.center().y), vec2(8.0, hdr.height()));
-    let eresp = ui.interact(edge, egui::Id::unique("proj-name-edge"), Sense::click_and_drag());
-    app.auto.add("project.nameColumn.edge", edge, "Drag to resize the Name column; double-click to fit the names");
-    if eresp.hovered() || eresp.dragged() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-        hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, t.text_dim));
-    }
-    if eresp.double_clicked() {
-        app.ui.project_name_w = None;
-    } else if eresp.dragged() {
-        let max_w = name_max_w(app, hdr.width());
-        app.ui.project_name_w = Some((app.ui.project_name_w.unwrap_or(cl.name_w).min(max_w) + eresp.drag_delta().x).clamp(MIN_NAME_W, max_w));
-    }
-    eresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Resize the Name column")));
+    name_edge(app, ui, &hp, hdr, cl);
     opt_edges(app, ui, &hp, hdr, cl);
     app.auto.add("project.columns", hdr, "Columns (right-click to show or hide)");
 }
@@ -748,27 +734,49 @@ fn column_drag(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, resp
     }
 }
 
+/// The Name column's right edge: drag to resize it, double-click to fit the names again; focused,
+/// Left / Right Arrow narrow or widen it.
+fn name_edge(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
+    let edge = Rect::from_center_size(pos2(hdr.min.x + cl.name_w + 5.0, hdr.center().y), vec2(8.0, hdr.height()));
+    let eresp = ui.interact(edge, egui::Id::unique("proj-name-edge"), Sense::click_and_drag());
+    app.auto.add("project.nameColumn.edge", edge, "Drag to resize the Name column; double-click to fit the names");
+    if eresp.hovered() || eresp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if eresp.hovered() || eresp.dragged() || eresp.has_focus() {
+        hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, app.tokens.text_dim));
+    }
+    let delta = crate::widgets::resize_edge_delta(ui, &eresp);
+    if eresp.double_clicked() {
+        app.ui.project_name_w = None;
+    } else if delta != 0.0 {
+        let max_w = name_max_w(app, hdr.width());
+        app.ui.project_name_w = Some((app.ui.project_name_w.unwrap_or(cl.name_w).min(max_w) + delta).clamp(MIN_NAME_W, max_w));
+    }
+    eresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::i18n::tr("Resize the Name column")));
+}
+
 /// The optional columns' right edges in the header: drag one to resize its column, double-click
-/// it for the column's default width.
+/// it for the column's default width; focused, Left / Right Arrow narrow or widen it.
 fn opt_edges(app: &mut EffectcraftApp, ui: &egui::Ui, hp: &egui::Painter, hdr: Rect, cl: &Columns) {
     for (key, label, x, w) in cl.cols.iter().skip(2) {
         // In the gap before the next column.
-        let edge = cl.opt_clip(Rect::from_center_size(pos2(x + w - 2.0, hdr.center().y), vec2(8.0, hdr.height()))).intersect(hdr);
-        if !edge.is_positive() {
-            continue;
-        }
-        let eresp = ui.interact(edge, egui::Id::unique(("proj-col-edge", *key)), Sense::click_and_drag());
+        let full = Rect::from_center_size(pos2(x + w - 2.0, hdr.center().y), vec2(8.0, hdr.height()));
+        let Some((eresp, edge)) = crate::widgets::resize_edge(ui, full, cl.opt_clip(hdr), egui::Id::unique(("proj-col-edge", *key))) else { continue };
         app.auto.add(&format!("project.column.{key}.edge"), edge, "Drag to resize the column; double-click for its default width");
         if eresp.hovered() || eresp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
-            hp.line_segment([pos2(edge.center().x, hdr.min.y + 3.0), pos2(edge.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, app.tokens.text_dim));
+        }
+        if eresp.hovered() || eresp.dragged() || eresp.has_focus() {
+            hp.line_segment([pos2(full.center().x, hdr.min.y + 3.0), pos2(full.center().x, hdr.max.y - 3.0)], Stroke::new(1.0, app.tokens.text_dim));
         }
         // A right-click on the edge opens the header's Columns menu.
         column_menu(app, &eresp);
+        let delta = crate::widgets::resize_edge_delta(ui, &eresp);
         let width = if eresp.double_clicked() {
             Some(None)
-        } else if eresp.dragged_by(egui::PointerButton::Primary) {
-            Some(Some(w + eresp.drag_delta().x))
+        } else if delta != 0.0 {
+            Some(Some(w + delta))
         } else {
             None
         };

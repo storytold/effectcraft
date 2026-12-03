@@ -420,6 +420,9 @@ const NAME_W: f32 = 190.0;
 const MIN_NAME_W: f32 = 120.0;
 /// The narrowest an edge drag leaves the other resizable columns.
 const MIN_COL_W: f32 = 40.0;
+/// The room property values get in After Effects' default columns: the Switches and Parent &
+/// Link columns they sit over.
+const VALUE_W: f32 = SW * 8.0 + 6.0 + PARENT_W;
 
 /// The columns whose header's right edge drags to resize them, with their default widths: the
 /// columns that show text. The others hold icons or fixed-size menus.
@@ -580,6 +583,27 @@ impl Vis {
     fn fixed(&self) -> f32 {
         COLUMNS.iter().filter(|c| c.0 != "name" && self.shown(c.0)).map(|c| self.width(c.0)).sum()
     }
+    /// The room the outline adds right of the last column for property values ([`VALUE_W`]):
+    /// none while the Switches column is right of the name column (the values sit over it, as in
+    /// After Effects), else what the shown columns right of where the values start (see
+    /// [`Cols::value_x`]) leave short of it.
+    fn value_reserve(&self) -> f32 {
+        let ids = self.order.map(|i| COLUMNS[i].0);
+        let at = |id: &str| ids.iter().position(|c| *c == id).unwrap_or(0);
+        let name = at("name");
+        if at("switches") > name {
+            return 0.0;
+        }
+        let right: Vec<&str> = ids[name + 1..].iter().copied().filter(|id| self.shown(id)).collect();
+        let skip = right.iter().take_while(|id| matches!(**id, "comment" | "parent")).count();
+        let room: f32 = right[skip..].iter().map(|id| self.width(id)).sum();
+        (VALUE_W - room).max(0.0)
+    }
+    /// The outline's width when the name column has its own width: the columns and the room
+    /// for property values after them.
+    fn natural(&self) -> f32 {
+        self.fixed() + self.name_w + self.value_reserve()
+    }
 }
 
 /// Where each column starts (a hidden one: where it would), left to right in the dragged order.
@@ -632,7 +656,8 @@ impl Cols {
 }
 
 fn cols(x0: f32, width: f32, vis: Vis) -> Cols {
-    let name_w = (width - vis.fixed()).max(MIN_NAME_W);
+    // The name column fills the width the other columns and the property values leave.
+    let name_w = (width - vis.fixed() - vis.value_reserve()).max(MIN_NAME_W);
     let mut at = [x0; 13];
     let mut x = x0;
     for i in vis.order {
@@ -1937,10 +1962,10 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     let colhdr_h = 22.0;
     let footer_h = 24.0;
     let vis = Vis::of(&app.ui.timeline);
-    let left_w = (vis.fixed() + vis.name_w).clamp(420.0, (rect.width() * 0.72).max(420.0));
+    let left_w = vis.natural().clamp(420.0, (rect.width() * 0.72).max(420.0));
     // Columns wider than the pane scroll horizontally (Shift+wheel / trackpad over the outline,
     // or the scroll bar above the footer); the name column keeps its minimum width.
-    let natural_w = vis.fixed() + vis.name_w;
+    let natural_w = vis.natural();
     let overflow = (natural_w - left_w).max(0.0);
     app.ui.timeline.outline_scroll = app.ui.timeline.outline_scroll.clamp(0.0, overflow);
     let oscroll = app.ui.timeline.outline_scroll;
@@ -2993,24 +3018,24 @@ fn column_drop(cw: &Cols, x: f32) -> (Option<&'static str>, f32) {
 }
 
 /// The right edges of the resizable column headers: drag one to resize its column
-/// (`timeline.columnWidth`), double-click it for the column's default width.
+/// (`timeline.columnWidth`), double-click it for the column's default width; focused, Left /
+/// Right Arrow narrow or widen it.
 fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: Rect, hdr_rect: Rect) {
     let cw = &g.cw;
     let actions = &mut g.actions;
     let hp = g.p.with_clip_rect(hdr_rect);
     for (id, _) in RESIZABLE {
         let Some((x, w)) = cw.span(id) else { continue };
-        let edge = Rect::from_center_size(pos2(x + w, ch.center().y), vec2(8.0, ch.height())).intersect(hdr_rect);
-        if !edge.is_positive() {
-            continue;
-        }
-        let resp = ui.interact(edge, egui::Id::unique(("tl-col-edge", id)), Sense::click_and_drag());
+        let full = Rect::from_center_size(pos2(x + w, ch.center().y), vec2(8.0, ch.height()));
+        let Some((resp, edge)) = crate::widgets::resize_edge(ui, full, hdr_rect, egui::Id::unique(("tl-col-edge", id))) else { continue };
         let label = COLUMNS.iter().find(|c| c.0 == id).map_or(id, |c| c.1);
         let label = if id == "name" && app.ui.timeline.source_name { "Source Name" } else { label };
         app.auto.add(&format!("timeline.header.{id}.edge"), edge, "Drag to resize the column; double-click for its default width");
         resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, tr_args("Resize the {} column", &[&tr(label)])));
         if resp.hovered() || resp.dragged() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+        }
+        if resp.hovered() || resp.dragged() || resp.has_focus() {
             hp.line_segment([pos2(x + w, ch.min.y + 3.0), pos2(x + w, ch.max.y - 3.0)], Stroke::new(1.0, g.t.text_dim));
         }
         // A right-click on the edge opens the header's menu, for the column the edge ends.
@@ -3018,11 +3043,12 @@ fn column_header_edges(app: &mut EffectcraftApp, ui: &egui::Ui, g: &mut Tl, ch: 
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("tl-colhdr-under"), id));
         }
         crate::widgets::context_menu(&resp, |ui| column_menu(app, ui, &mut *actions));
+        // From the width shown: a name column filling a wide pane narrows from there.
+        let delta = crate::widgets::resize_edge_delta(ui, &resp);
         if resp.double_clicked() {
             actions.push(("timeline.columnWidth".into(), json!({"column": id})));
-        } else if resp.dragged_by(egui::PointerButton::Primary) && resp.drag_delta().x != 0.0 {
-            // From the width shown: a name column filling a wide pane narrows from there.
-            actions.push(("timeline.columnWidth".into(), json!({"column": id, "width": w + resp.drag_delta().x})));
+        } else if delta != 0.0 {
+            actions.push(("timeline.columnWidth".into(), json!({"column": id, "width": w + delta})));
         }
     }
 }

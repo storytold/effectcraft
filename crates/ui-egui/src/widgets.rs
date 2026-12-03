@@ -1102,6 +1102,38 @@ pub fn menu_style(style: &mut egui::Style) {
     style.spacing.item_spacing.y = 0.0;
 }
 
+/// How far the Left / Right Arrow keys move a focused column edge (points per press).
+pub const EDGE_KEY_STEP: f32 = 10.0;
+
+/// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
+/// `None` while none of it shows, except while it is dragged or has the focus: an edge moved out
+/// of `clip` keeps its drag or its keyboard, so the pointer or the arrow keys can bring it back.
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> Option<(Response, Rect)> {
+    let edge = full.intersect(clip);
+    if edge.is_positive() {
+        Some((ui.interact(edge, id, Sense::click_and_drag()), edge))
+    } else if ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
+        Some((ui.interact(full, id, Sense::click_and_drag()), edge))
+    } else {
+        None
+    }
+}
+
+/// How far a [`resize_edge`] moved this pass: the primary button's drag, plus Left / Right Arrow
+/// while it has the focus ([`EDGE_KEY_STEP`] narrower or wider per press). A focused edge keeps
+/// the arrows (egui would move the focus with them); Tab and Escape still leave it.
+pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
+    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 };
+    if !resp.has_focus() {
+        return dragged;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    dragged + (right as f32 - left as f32) * EDGE_KEY_STEP
+}
+
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).
 pub fn context_menu(resp: &Response, add_contents: impl FnOnce(&mut Ui)) -> Option<egui::InnerResponse<()>> {
     egui::Popup::context_menu(resp).style(menu_style).show(add_contents)
