@@ -952,6 +952,84 @@ fn colour_of(p: &Project, cid: crate::ItemId, uid: crate::Uid) -> Option<(Value,
     Some((pr.value.clone(), pr.swatch))
 }
 
+/// Give swatch 9 the colour `c`.
+fn recolour(p: &mut Project, c: [f64; 4]) {
+    p.swatches.list[0].color = c;
+}
+
+fn set_colour(p: &mut Project, cid: crate::ItemId, uid: crate::Uid, c: [f64; 4]) {
+    if let Some(pr) = p.comp_mut(cid).and_then(|c| c.layers.first_mut()).and_then(|l| l.props.find_mut(uid)) {
+        pr.value = Value::Color(c);
+    }
+}
+
+#[test]
+fn a_value_written_equal_to_the_swatchs_new_colour_still_unlinks() {
+    let navy = [0.1, 0.2, 0.4, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let (before, cid, uid) = project_with_linked_colour(navy);
+    // The swatch turns blue and the linked value is written blue in the same edit.
+    let mut after = before.clone();
+    recolour(&mut after, blue);
+    set_colour(&mut after, cid, uid, blue);
+    crate::swatches::sync(&before, &mut after);
+    assert_eq!(colour_of(&after, cid, uid), Some((Value::Color(blue), None)), "the write unlinks");
+    // A value that didn't change follows the swatch and stays linked.
+    let mut after = before.clone();
+    recolour(&mut after, blue);
+    crate::swatches::sync(&before, &mut after);
+    assert_eq!(colour_of(&after, cid, uid), Some((Value::Color(blue), Some(9))));
+    // Nothing changed: a linked no-op.
+    let mut after = before.clone();
+    assert_eq!(crate::swatches::sync(&before, &mut after), 0);
+    assert_eq!(colour_of(&after, cid, uid), Some((Value::Color(navy), Some(9))));
+}
+
+#[test]
+fn a_linked_colour_that_gains_an_expression_unlinks_and_keeps_its_value() {
+    let navy = [0.1, 0.2, 0.4, 1.0];
+    let (before, cid, uid) = project_with_linked_colour(navy);
+    let mut after = before.clone();
+    if let Some(pr) = after.comp_mut(cid).and_then(|c| c.layers.first_mut()).and_then(|l| l.props.find_mut(uid)) {
+        pr.expr = Some(crate::Expression { text: "[0, 1, 0, 1]".into(), enabled: true });
+    }
+    crate::swatches::sync(&before, &mut after);
+    assert_eq!(colour_of(&after, cid, uid), Some((Value::Color(navy), None)));
+}
+
+#[test]
+fn a_solid_written_equal_to_the_swatchs_new_colour_still_unlinks() {
+    let (before, _, _) = project_with_linked_colour([0.1, 0.2, 0.4, 1.0]);
+    let mut before = before;
+    let solid = before.items.iter().find(|(_, i)| matches!(i.kind, ItemKind::Solid(_))).map(|(id, _)| *id).unwrap();
+    let item = before.items.get_mut(&solid).unwrap();
+    item.swatch = Some(9);
+    if let ItemKind::Solid(s) = &mut item.kind {
+        s.color = [0.1, 0.2, 0.4];
+    }
+    let state = |p: &Project| p.items.get(&solid).map(|i| (i.swatch, solid_rgb(i)));
+    // The swatch turns blue and the solid is written blue in the same edit.
+    let mut after = before.clone();
+    recolour(&mut after, [0.0, 0.0, 1.0, 1.0]);
+    if let Some(ItemKind::Solid(s)) = after.items.get_mut(&solid).map(|i| &mut i.kind) {
+        s.color = [0.0, 0.0, 1.0];
+    }
+    crate::swatches::sync(&before, &mut after);
+    assert_eq!(state(&after), Some((None, Some([0.0, 0.0, 1.0]))), "the write unlinks");
+    // An untouched solid follows the swatch and stays linked.
+    let mut after = before.clone();
+    recolour(&mut after, [0.0, 0.0, 1.0, 1.0]);
+    crate::swatches::sync(&before, &mut after);
+    assert_eq!(state(&after), Some((Some(9), Some([0.0, 0.0, 1.0]))));
+}
+
+fn solid_rgb(i: &crate::Item) -> Option<[f32; 3]> {
+    match &i.kind {
+        ItemKind::Solid(s) => Some(s.color),
+        _ => None,
+    }
+}
+
 #[test]
 fn opening_a_project_gives_linked_colours_their_swatchs_colour() {
     let (p, cid, uid) = project_with_linked_colour([1.0, 0.0, 0.0, 1.0]);
