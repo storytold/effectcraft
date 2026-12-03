@@ -486,9 +486,11 @@ Mocha and Cineware are third-party and not counted.
   hide it), an end bar when it stops there. **Space** shows one more level of every shown comp,
   and once all are shown folds them back. The link back the way the focus came (at first, the
   Composition Navigator's chain) is drawn in the accent. Long names end in an ellipsis and show
-  whole on hover. Branches stop at a comp already on them (cyclic nesting) and after 12 levels of
-  64 comps.
-- **Enter** opens the focused comp, **Escape** or **Tab** closes, and the keyboard focus goes back
+  whole on hover. Drawn branches stop at a comp already on them (cyclic nesting) and after 12
+  levels of 64 comps; the arrow keys are not capped: Left / Right and Up / Down step through every
+  comp linked to the focus, so a comp past the drawn cap is reached from its neighbour.
+- **Enter** opens the focused comp (the one drawn in the centre: if it was deleted meanwhile, that
+  is the active comp again), **Escape** or **Tab** closes, and the keyboard focus goes back
   to the widget that had it; a click on a comp opens it, a click outside closes. Only unmodified
   keys are the popup's: Ctrl, Alt or Shift with an arrow or Enter stay with the shortcuts.
 - Automation ids: `flowchart.mini.<comp>` (first appearance of a comp), every node

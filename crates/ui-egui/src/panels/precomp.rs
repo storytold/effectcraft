@@ -411,7 +411,8 @@ pub struct MiniLayout {
     /// The comps the focus nests (right), outward.
     pub downs: Vec<Vec<MiniEntry>>,
     /// The focus and its siblings (the other comps the previous focus is linked to on that side),
-    /// the focus at `centre`: Up / Down step along it. Only the focus is drawn in the centre.
+    /// the focus at `centre`: Up / Down step along it. Only the focus is drawn in the centre, so the
+    /// list is not capped at [`MINI_MAX_COLUMN`]: every sibling stays reachable by keyboard.
     pub column: Vec<ItemId>,
     pub centre: usize,
 }
@@ -421,8 +422,15 @@ pub fn mini_layout(project: &Project, cid: ItemId, state: &MiniFlowState) -> Min
     mini_layout_in(&NestGraph::new(project), project, cid, state)
 }
 
+/// The comp the Mini-Flowchart is on: the state's focus while that comp still exists, else the
+/// active comp `cid`. The popup draws it in the centre and Enter opens it, so a stale focus (its
+/// comp deleted) never opens something other than what is shown.
+pub fn mini_focus(project: &Project, cid: ItemId, state: &MiniFlowState) -> ItemId {
+    state.focus.map(ItemId).filter(|f| project.comp(*f).is_some()).unwrap_or(cid)
+}
+
 fn mini_layout_in(g: &NestGraph, project: &Project, cid: ItemId, state: &MiniFlowState) -> MiniLayout {
-    let focus = state.focus.map(ItemId).filter(|f| project.comp(*f).is_some()).unwrap_or(cid);
+    let focus = mini_focus(project, cid, state);
     let ups = g.columns(focus, true, &state.expanded);
     let downs = g.columns(focus, false, &state.expanded);
     let mut column: Vec<ItemId> = match state.from {
@@ -432,7 +440,6 @@ fn mini_layout_in(g: &NestGraph, project: &Project, cid: ItemId, state: &MiniFlo
         }
         _ => Vec::new(),
     };
-    column.truncate(MINI_MAX_COLUMN);
     if !column.contains(&focus) {
         column = vec![focus];
     }
@@ -460,25 +467,29 @@ impl MiniLayout {
 /// becomes the centre, showing all its branches at once (the comps that use it on the left, the
 /// comps it uses on the right). Left / Right step to a comp that uses / is used by the focus (back
 /// to the previous one first), Up / Down to its siblings (the previous comp's other comps on that
-/// side), each drawn alone in the centre when it is the focus.
+/// side), each drawn alone in the centre when it is the focus. The steps follow the whole nesting,
+/// not the columns drawn: a comp past a column's [`MINI_MAX_COLUMN`] nodes or past
+/// [`MINI_MAX_DEPTH`] levels is reached from its neighbour.
 pub fn mini_nav(state: &mut MiniFlowState, key: egui::Key, project: &Project, cid: ItemId) {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp};
     let g = NestGraph::new(project);
     let l = mini_layout_in(&g, project, cid, state);
-    let first = |cols: &[Vec<MiniEntry>], back: Option<u64>| -> Option<ItemId> {
-        let col = cols.first()?;
-        let i = back.and_then(|b| col.iter().position(|e| e.id.0 == b)).unwrap_or(0);
-        Some(col.get(i)?.id)
+    // The focus's first level on one side, uncapped: back to the comp the focus came from when it
+    // is there (even past the drawn column's cap), else the first.
+    let first = |up: bool, back: Option<u64>| -> Option<ItemId> {
+        let all = g.next(l.focus, &[], l.focus, up);
+        let i = back.and_then(|b| all.iter().position(|e| e.0 == b)).unwrap_or(0);
+        all.get(i).copied()
     };
     let (target, from) = match key {
         ArrowLeft => {
             let back = state.from.filter(|(_, up)| !*up).map(|(p, _)| p);
-            let Some(id) = first(&l.ups, back) else { return };
+            let Some(id) = first(true, back) else { return };
             (id, Some((l.focus.0, true)))
         }
         ArrowRight => {
             let back = state.from.filter(|(_, up)| *up).map(|(p, _)| p);
-            let Some(id) = first(&l.downs, back) else { return };
+            let Some(id) = first(false, back) else { return };
             (id, Some((l.focus.0, false)))
         }
         ArrowUp | ArrowDown => {
@@ -581,7 +592,7 @@ pub fn mini_expand_ring(state: &mut MiniFlowState, project: &Project, cid: ItemI
 /// `app.framework_dialogs`), or a modal ScriptUI window (which lives in `session.script_ui.windows`,
 /// not `app.dialog`). The Mini-Flowchart then takes no keys and requests no focus.
 pub fn modal_open(app: &EffectcraftApp) -> bool {
-    app.dialog.is_some() || app.framework_dialogs.shows_modal() || app.session.script_ui.windows.iter().any(|w| w.modal)
+    app.dialog.is_some() || app.framework_dialogs.shows_modal() || crate::panels::scriptui_view::modal_window_open(app)
 }
 
 /// The open Mini-Flowchart's keys, before the panels and the shortcuts see them: the arrows move
@@ -591,6 +602,12 @@ pub fn mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
     use egui::Key::{ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Enter, Escape, Space, Tab};
     let Some(cid) = mini_comp(app, ctx) else { return };
     if modal_open(app) {
+        // The dialog has the keyboard. The focused pill gives it up before the widgets read this
+        // pass's input: egui moves the focus on from it with Tab and the arrows, and a focused
+        // widget takes Enter and Space as a click (which would open a comp behind the dialog).
+        if let Some(pill) = mini_focus_widget(ctx) {
+            ctx.memory_mut(|m| m.surrender_focus(pill));
+        }
         return;
     }
     let keys = [Escape, Tab, Enter, Space, ArrowLeft, ArrowRight, ArrowUp, ArrowDown];
@@ -614,7 +631,9 @@ pub fn mini_flowchart_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
         mini_expand_ring(&mut app.ui.mini_flow, &project, cid);
     }
     if take_plain(ctx, Enter) {
-        let target = app.ui.mini_flow.focus.map(ItemId).filter(|f| *f != cid);
+        // The comp drawn in the centre: a stale focus (its comp deleted) falls back to the active
+        // comp there, so Enter opens nothing else.
+        let target = Some(mini_focus(&project, cid, &app.ui.mini_flow)).filter(|f| *f != cid);
         close_mini(app, ctx);
         if let Some(id) = target {
             app.session.open_comp(id);
@@ -910,7 +929,13 @@ pub fn mini_flowchart(app: &mut EffectcraftApp, ctx: &egui::Context) {
         (Align2::LEFT_TOP, pos2(at[0] - x, at[1] - y))
     };
     let mut result = (MiniClick::default(), Vec::new());
+    let modal = modal_open(app);
     let area = egui::Area::new(egui::Id::unique("mini-flowchart")).order(egui::Order::Foreground).constrain(true).pivot(pivot).fixed_pos(pos).show(ctx, |ui| {
+        // A modal dialog blocks the flowchart as it blocks the app: its pills take neither the
+        // keyboard focus nor clicks until the dialog closes.
+        if modal {
+            ui.disable();
+        }
         egui::Frame::popup(ui.style()).fill(t.panel_bg).inner_margin(egui::Margin::same(7)).show(ui, |ui| {
             // The popup grows with every expanded level (up to the screen): the scroll area
             // asks for the whole flowchart rather than the size it had when it opened.

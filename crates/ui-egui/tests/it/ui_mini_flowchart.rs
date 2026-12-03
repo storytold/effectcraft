@@ -7,7 +7,9 @@ use effectcraft_engine::Session;
 use effectcraft_engine::project::{ItemId, LayerId, LayerSource};
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
-use effectcraft_ui_egui::panels::precomp::{MINI_MAX_COLUMN, MINI_MAX_DEPTH, MiniNode, mini_columns, mini_focus_widget};
+use effectcraft_ui_egui::panels::precomp::{
+    MINI_MAX_COLUMN, MINI_MAX_DEPTH, MiniFlowState, MiniNode, mini_columns, mini_focus, mini_focus_widget, mini_layout, mini_nav,
+};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -544,6 +546,56 @@ fn a_modal_scriptui_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
     assert_eq!(h.state().session.active_comp_id(), Some(c.mid));
 }
 
+/// A modal ScriptUI dialog opened over the open Mini-Flowchart while its pill still has the
+/// keyboard focus (the script's dialog moves no focus): the pill gives the focus up, so the
+/// dialog's Enter is not a click on the pill (which opened that comp behind the dialog) and the
+/// arrows don't move the flowchart's selection.
+#[test]
+fn a_modal_scriptui_dialog_takes_the_keyboard_from_the_focused_pill() {
+    let (s, c) = nested_in(effectcraft_host::session());
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    key(&mut h, Key::ArrowLeft, Modifiers::NONE);
+    let pill = mini_focus_widget(&h.ctx);
+    assert!(pill.is_some());
+    assert_eq!(h.ctx.memory(|m| m.focused()), pill, "the pill has the keyboard");
+    let before = h.state().ui.mini_flow.focus;
+    assert_ne!(before, Some(c.mid.0), "the selection moved off the open comp");
+    let code = r#"var d = new Window("dialog", "Confirm"); d.add("button", undefined, "OK", { name: "ok" }); d.show();"#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "confirm.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "the modal dialog is up");
+    assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill gave the keyboard up to the dialog");
+    for k in [Key::Enter, Key::Space, Key::ArrowRight, Key::Tab] {
+        key(&mut h, k, Modifiers::NONE);
+        assert!(open(&h), "{k:?} did not close the flowchart behind the dialog");
+        assert_eq!(h.state().ui.mini_flow.focus, before, "{k:?} did not move the flowchart's selection");
+        assert_eq!(h.state().session.active_comp_id(), Some(c.mid), "{k:?} did not open a comp behind the dialog");
+        assert_ne!(h.ctx.memory(|m| m.focused()), pill, "{k:?} did not give the pill the keyboard back");
+    }
+}
+
+/// Space tapped while a script's modal dialog is over the open Mini-Flowchart (its pill had the
+/// focus when the dialog opened) is the dialog's: Play Current Preview doesn't run behind it.
+#[test]
+fn space_under_a_modal_scriptui_dialog_over_the_mini_flowchart_does_not_preview() {
+    let (s, _) = nested_in(effectcraft_host::session());
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    assert_eq!(h.ctx.memory(|m| m.focused()), mini_focus_widget(&h.ctx), "the pill has the keyboard");
+    let code = r#"var d = new Window("dialog", "Confirm"); d.add("button", undefined, "OK", { name: "ok" }); d.show();"#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "confirm.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    assert!(h.state().session.script_ui.windows.iter().any(|w| w.modal), "the modal dialog is up");
+    let playing = h.state().playback.playing;
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.state().playback.playing, playing, "Space did not start or stop the preview behind the dialog");
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.state().playback.playing, playing, "Space did not start or stop the preview behind the dialog");
+}
+
 /// A modal framework dialog (on `app.framework_dialogs`, not `app.dialog`) over the open
 /// Mini-Flowchart keeps the keyboard: the arrows and Enter are the dialog's, not the flowchart's.
 #[test]
@@ -576,4 +628,69 @@ fn a_dialog_over_the_mini_flowchart_keeps_the_keyboard() {
     h.ctx.memory_mut(|m| m.request_focus(field));
     h.run_steps(4);
     assert_ne!(h.ctx.memory(|m| m.focused()), pill, "the pill did not take the keyboard back from the dialog");
+}
+
+/// The arrow keys follow the whole nesting, not the drawn columns: a comp that uses more comps
+/// than a column draws ([`MINI_MAX_COLUMN`]) still reaches every one of them with Right, then Down,
+/// and Up walks back to the first.
+#[test]
+fn the_arrows_reach_comps_past_the_drawn_column_cap() {
+    let mut s = Session::default();
+    let n = MINI_MAX_COLUMN + 6;
+    let mut kids = Vec::new();
+    for i in 0..n {
+        s.execute("comp.new", json!({"name": format!("Kid {i}"), "width": 16, "height": 9, "frameRate": 25, "duration": 1})).unwrap();
+        kids.push(s.active_comp_id().unwrap());
+    }
+    s.execute("comp.new", json!({"name": "Parent", "width": 16, "height": 9, "frameRate": 25, "duration": 1})).unwrap();
+    let parent = s.active_comp_id().unwrap();
+    for k in &kids {
+        s.execute("layer.addItem", json!({"item": k.0})).unwrap();
+    }
+    let mut state = MiniFlowState::default();
+    let drawn = mini_layout(&s.project, parent, &state).downs;
+    assert_eq!(drawn.first().map(Vec::len), Some(MINI_MAX_COLUMN), "the drawn column stays capped");
+    mini_nav(&mut state, Key::ArrowRight, &s.project, parent);
+    let first = state.focus;
+    assert!(first.is_some_and(|f| kids.iter().any(|k| k.0 == f)), "Right steps to a nested comp");
+    let mut seen = std::collections::HashSet::new();
+    seen.extend(first);
+    for _ in 1..n {
+        mini_nav(&mut state, Key::ArrowDown, &s.project, parent);
+        seen.extend(state.focus);
+    }
+    assert_eq!(seen.len(), n, "Down reached every nested comp, past the drawn cap");
+    let last = state.focus;
+    mini_nav(&mut state, Key::ArrowDown, &s.project, parent);
+    assert_eq!(state.focus, last, "Down stops at the last comp");
+    for _ in 1..n {
+        mini_nav(&mut state, Key::ArrowUp, &s.project, parent);
+    }
+    assert_eq!(state.focus, first, "Up walks back to the first");
+    // From a comp past the cap, Left goes back to the parent.
+    for _ in 1..n {
+        mini_nav(&mut state, Key::ArrowDown, &s.project, parent);
+    }
+    mini_nav(&mut state, Key::ArrowLeft, &s.project, parent);
+    assert_eq!(state.focus, Some(parent.0), "Left goes back to the parent");
+}
+
+/// A focus whose comp is gone (deleted while the popup was open) falls back to the active comp,
+/// for the centre pill and for Enter alike: one validated focus for both.
+#[test]
+fn a_stale_focus_shows_and_opens_the_active_comp() {
+    let (s, c) = nested();
+    let mut h = harness(s, PanelKind::Timeline);
+    tab(&mut h);
+    h.state_mut().ui.mini_flow.focus = Some(999_999);
+    h.run_steps(3);
+    assert!(open(&h));
+    let state = h.state().ui.mini_flow.clone();
+    assert_eq!(mini_focus(&h.state().session.project, c.mid, &state), c.mid, "the stale focus falls back to the active comp");
+    assert_eq!(mini_layout(&h.state().session.project, c.mid, &state).focus, c.mid, "the layout is centred on that same comp");
+    let label = h.state().auto.find("flowchart.mini.focus").map(|e| e.label.clone());
+    assert_eq!(label.as_deref(), Some("Mid"), "the centre pill shows the active comp");
+    key(&mut h, Key::Enter, Modifiers::NONE);
+    assert!(!open(&h), "Enter closed the flowchart");
+    assert_eq!(h.state().session.active_comp_id(), Some(c.mid), "Enter opened the comp drawn in the centre");
 }

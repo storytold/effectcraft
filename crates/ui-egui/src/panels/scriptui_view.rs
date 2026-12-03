@@ -649,6 +649,13 @@ pub(crate) fn answer_file_dialog(app: &mut EffectcraftApp, params: &Value, paths
     }
 }
 
+/// Whether a script's modal dialog is up. It lives in `session.script_ui.windows`, not
+/// `app.dialog`, and blocks the app behind it as in After Effects: the panels, the workspace
+/// shortcuts and the Mini-Flowchart leave its keys to it.
+pub(crate) fn modal_window_open(app: &EffectcraftApp) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.modal)
+}
+
 /// The floating script windows (dialogs, palettes, windows), drawn over the app.
 pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let windows: Vec<ScriptWindow> = app.session.script_ui.windows.iter().filter(|w| w.kind != WindowKind::Panel).cloned().collect();
@@ -707,7 +714,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     w.root.fixed_bounds = Some([0.0, 0.0, pw.max(w.root.bounds[2]), ph.max(w.root.bounds[3])]);
     layout(&mut w);
     // A modal script dialog blocks the panels too.
-    let modal = app.session.script_ui.windows.iter().any(|w| w.modal);
+    let modal = modal_window_open(app);
     let mut acts = vec![];
     // The script learns its dock's size when it changes (#2585), as After Effects tells a
     // docked panel: its window takes the size and onResize runs.
