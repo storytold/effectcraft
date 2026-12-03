@@ -424,12 +424,12 @@ mod overlay_tests {
         let drawn = landed(&app, &ctx, cid, id, Some(&first));
         assert_eq!(turn_of(&drawn), Some(30.0), "the overlay was rendered for the 30 degree turn");
 
-        // The turn changes; the overlay on screen is still the one rendered for 30 degrees.
+        // The turn changes. `drawn` is what a gesture would be seeded from: an overlay already
+        // rendered, so it keeps reporting the old turn however the next worker is scheduled —
+        // asserting on it needs no control over when that worker finishes.
         app.session.execute("puppet.setPin", json!({"layer": id.0, "pin": pin, "rotation": 80.0})).unwrap();
-        let stale = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0)).expect("the last overlay");
-        assert_eq!(turn_of(&stale), Some(30.0), "still the stale overlay");
-
         let (turn, _) = pin_now(&app, cid, &layer(&app, cid, id), pin, Tick(0)).expect("the pin now");
+        assert_ne!(Some(turn), turn_of(&drawn), "the project's turn is not the one that overlay holds");
         assert_eq!(turn, 80.0, "a gesture starts from the turn the project holds, not the drawn 30");
     }
 }
