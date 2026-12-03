@@ -707,6 +707,29 @@ fn view3d_popup(
     })
 }
 
+/// The 3D View dropdown at `x` on the bar row `cy`: label of the pane's current view, popup of
+/// Active Camera, the comp's camera layers and the other views. Returns its rect.
+fn view3d_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32, comp: &Comp) -> Rect {
+    let t = app.tokens;
+    let cid = app.session.active_comp_id();
+    let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
+    let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
+    let response = widgets::dropdown(ui, r, &crate::panels::viewer::pane_view_label(&views, comp, 0), &t, egui::Id::unique("vw-cam"));
+    if response.clicked() {
+        toggle_popup(ui, "vw-cam-pop");
+    }
+    app.auto.add_response("viewer.view3d", &response, "3D View");
+    let choices = effectcraft_engine::render::three_d::view_choices(comp);
+    if let Some(c) = view3d_popup(app, ui, r, &choices, &views, comp).and_then(|i| choices.get(i)) {
+        let mut params = json!({"view": c.view.id()});
+        if let Some((id, _)) = &c.camera {
+            params["layer"] = json!(id.0);
+        }
+        let _ = app.session.execute("view.set3DView", params);
+    }
+    r
+}
+
 /// Flip the open flag of the popup with `id`; the caller that owns the popup reads the same flag.
 fn toggle_popup(ui: &egui::Ui, id: &str) {
     let pid = egui::Id::unique(id).with("open");
@@ -1012,23 +1035,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             app.ui.status = e.to_string();
         }
         x = r.max.x + 4.0;
-        let cid = app.session.active_comp_id();
-        let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
-        let response = widgets::dropdown(ui, r, &crate::panels::viewer::pane_view_label(&views, comp, 0), &t, egui::Id::unique("vw-cam"));
-        if response.clicked() {
-            toggle_popup(ui, "vw-cam-pop");
-        }
-        app.auto.add_response("viewer.view3d", &response, "3D View");
-        // Active Camera, every camera layer of the comp by name, then the other views.
-        let choices = effectcraft_engine::render::three_d::view_choices(comp);
-        if let Some(c) = view3d_popup(app, ui, r, &choices, &views, comp).and_then(|i| choices.get(i)) {
-            let mut params = json!({"view": c.view.id()});
-            if let Some((id, _)) = &c.camera {
-                params["layer"] = json!(id.0);
-            }
-            let _ = app.session.execute("view.set3DView", params);
-        }
+        let r = view3d_dropdown(app, ui, x, cy, comp);
         x = r.max.x + 4.0;
         x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.
