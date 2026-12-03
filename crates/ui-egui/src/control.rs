@@ -884,11 +884,9 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-frame-{}.png", std::process::id())).to_string_lossy().to_string());
+    // Written and inline: the reply carries the bytes the file holds.
     if inline {
-        out["png"] = match inline_png(&rgba, w, h) {
-            Ok(png) => json!(png),
-            Err(e) => return err(e),
-        };
+        out["png"] = json!(base64(&png));
     }
     match s.write_output_guarded(&guard, &path, &png) {
         Ok(()) => {

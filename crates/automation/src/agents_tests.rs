@@ -62,6 +62,12 @@ fn fake_window(token: String) -> (u16, Arc<Mutex<Vec<String>>>) {
 /// Publishes a window on `port` in `dir` as the app does, its token file holding `token`.
 fn publish(dir: &Path, port: u16, token: &str) {
     std::fs::write(dir.join(TOKEN_FILE), token).unwrap();
+    // Owner-only, as the app writes it: the client refuses a token others can read.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir.join(TOKEN_FILE), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     write_connection(dir, &Connection::new(port, dir.join(TOKEN_FILE), "EffectCraft test")).unwrap();
 }
 
