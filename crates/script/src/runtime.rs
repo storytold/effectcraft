@@ -410,7 +410,9 @@ fn check_access(s: &Session, host: u32, path: &str, write: bool) -> Result<std::
             return Ok(p);
         }
     }
-    if s.script_ui.picked_paths.iter().any(|(h, picked)| *h == host && p.starts_with(picked)) {
+    // A picked file grants that path only (not what a folder put there later holds); a picked
+    // folder grants what is inside it.
+    if s.script_ui.picked_paths.iter().any(|(h, picked, folder)| *h == host && (p == *picked || (*folder && p.starts_with(picked)))) {
         return Ok(p);
     }
     Err(format!("Unable to access {path}: scripts can only read files in the project's folder or ones picked in a file dialog unless {GATE} is on"))
