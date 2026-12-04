@@ -387,6 +387,12 @@ pub struct EffectcraftApp {
     last_viewer_scale: Option<f64>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
+    /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
+    /// in the order they came, with their retry deadline once they ran (#3328).
+    pub(crate) control_backlog: Vec<(ControlRequest, Option<f64>)>,
+    /// How long one tick runs control requests before it leaves the rest to the next tick (the
+    /// window paints in between). It always runs one.
+    pub(crate) control_budget: std::time::Duration,
     pub(crate) synthetic: Vec<egui::Event>,
     /// Input from floating panels' own OS windows for the main window's next frame.
     pub(crate) forwarded: ForwardedInput,
@@ -453,6 +459,10 @@ pub struct EffectcraftApp {
     footage_watcher: Option<effectcraft_engine::footage_reload::Watcher>,
     /// The project revision and preference the watched set was last computed for.
     footage_watch_key: Option<(u64, String, bool)>,
+    /// The worker that stamps the open project file ([`Self::tick_project_reload`]).
+    project_watcher: Option<effectcraft_engine::project_reload::Watcher>,
+    /// An external project change held until the session is clean and idle.
+    project_reload_pending: Option<(String, effectcraft_engine::project_reload::Stamp, Option<effectcraft_engine::project_reload::Stamp>)>,
     /// The worker that stamps the LUT files in use ([`Self::tick_lut_files`], #3493).
     lut_watcher: Option<effectcraft_engine::lut_reload::Watcher>,
     /// The LUT generation the frames kept were rendered at ([`effectcraft_engine::lut_reload::generation`]).
@@ -496,6 +506,12 @@ pub struct EffectcraftApp {
     /// Panels drawn last frame, docked and floating: (panel, body rect). `~` maximizes the one
     /// under the pointer; Effect Controls' arrow keys work only while it is on screen.
     pub(crate) dock_rects: Vec<(PanelKind, egui::Rect)>,
+    /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
+    /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
+    pub(crate) held_keys: Vec<egui::Event>,
+    /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
+    /// traversal, not the Mini-Flowchart.
+    pub(crate) tab_traversal: bool,
     /// The floating panels' OS windows that drew a panel last frame; one that is gone releases
     /// its IME state.
     pub(crate) native_viewports: Vec<egui::ViewportId>,

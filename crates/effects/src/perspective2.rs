@@ -60,6 +60,8 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
     };
     let mapping = ctx.params.e("mapping");
     let height = ctx.params.f("height") / 100.0 * 20.0;
+    // Horizontal Pan turns the environment around its vertical axis.
+    let (pan_s, pan_c) = ctx.params.f("horizontalPan").to_radians().sin_cos();
     // Relief: luminance inside, rounded off by the alpha edge.
     let relief = Plane::from_image(&b.img, |px| {
         let (c, a) = unpremul(px);
@@ -86,6 +88,7 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let d = -n[2];
             let r = [-2.0 * d * n[0], -2.0 * d * n[1], -1.0 - 2.0 * d * n[2]];
             let r = [r[0], r[1], -r[2]];
+            let r = [r[0] * pan_c - r[2] * pan_s, r[1], r[0] * pan_s + r[2] * pan_c];
             let (u, v) = env_uv(mapping, r);
             let ex = u.rem_euclid(1.0) * esz[0] * es + eo[0];
             let ey = v.clamp(0.0, 1.0) * esz[1] * es + eo[1];
@@ -198,6 +201,7 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("environment", "Environment", Value::Layer(None), ParamUi::Layer),
                 p("mapping", "Mapping", Value::Enum(0), popup(&["Spherical", "Probe", "Vertical Cross"])),
+                p("horizontalPan", "Horizontal Pan", num(0.0), ParamUi::Angle),
                 p("filterEnvironment", "Filter Environment", Value::Bool(true), ParamUi::Checkbox),
                 p("height", "Height", num(10.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],
