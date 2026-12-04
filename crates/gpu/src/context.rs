@@ -2063,6 +2063,12 @@ impl<'g> Enc<'g> {
         z.entry((w, h)).or_insert_with(|| self.g.image(w, h)).clone()
     }
 
+    /// Whether `img` is the shared transparent image [`Enc::zeros`] hands out: nothing ever
+    /// draws into that texture (every caller shares it), so its pixels are all 0.
+    pub(crate) fn is_zeros(&self, img: &GpuImage) -> bool {
+        self.g.zeros.lock().ok().and_then(|z| z.get(&(img.width, img.height)).map(|t| t.texture == img.texture)).unwrap_or(false)
+    }
+
     /// Set every pixel of `img` to `v`.
     fn fill(&mut self, img: &GpuImage, v: f32) {
         let mut p = Params::default();

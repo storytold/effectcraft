@@ -120,6 +120,8 @@ pub struct Prepared<'p, 'a> {
     pub scale: f64,
     /// The scene is in the working encoding already (linear projects): no sRGB encode.
     pub linear: bool,
+    /// The shadow maps of the last sub-sample built, for the next (#4301 S8).
+    shadows: raster::ShadowMemo,
 }
 
 impl<'p, 'a> Prepared<'p, 'a> {
@@ -134,6 +136,7 @@ impl<'p, 'a> Prepared<'p, 'a> {
             dof: cam.dof.filter(|_| !ctx.comp.draft_3d && !r.opts.draft),
             scale: r.opts.scale,
             linear: r.pipe.linear || r.pipe.linear_blend,
+            shadows: raster::ShadowMemo::default(),
         }
     }
 
@@ -149,7 +152,28 @@ impl<'p, 'a> Prepared<'p, 'a> {
         let (angle, phase) = (ctx.comp.shutter_angle / 360.0, ctx.comp.shutter_phase / 360.0);
         let f = phase + angle * i as f64 / (n - 1) as f64;
         let sub = ctx.at(ctx.time + effectcraft_time::Tick::from_seconds_f64(f * fd));
+        scene::build_with(self.r, ctx, Some(&sub), self.layers, self.out, Some(&self.shadows))
+    }
+
+    /// [`Prepared::scene`] built afresh, shadow maps included (tests).
+    #[cfg(test)]
+    pub(crate) fn scene_afresh(&self, i: usize) -> Scene {
+        let n = self.samples;
+        if n <= 1 {
+            return scene::build(self.r, self.ctx, self.layers, self.out);
+        }
+        let ctx = self.ctx;
+        let fd = ctx.comp.frame_duration().seconds();
+        let (angle, phase) = (ctx.comp.shutter_angle / 360.0, ctx.comp.shutter_phase / 360.0);
+        let f = phase + angle * i as f64 / (n - 1) as f64;
+        let sub = ctx.at(ctx.time + effectcraft_time::Tick::from_seconds_f64(f * fd));
         scene::build_at(self.r, ctx, Some(&sub), self.layers, self.out)
+    }
+
+    /// Sub-samples whose shadow maps were reused (tests).
+    #[cfg(test)]
+    pub(crate) fn shadows_reused(&self) -> usize {
+        self.shadows.reused.load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 

@@ -65,9 +65,14 @@ pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick
     Some(canvas)
 }
 
-/// Run a CPU drawing step on the canvas (read back, draw, upload).
+/// Run a CPU drawing step on the canvas (read back, draw, upload). A canvas nothing was drawn
+/// on yet (the shared transparent image) is not read back: the step starts from a transparent
+/// image, the pixels the readback would give.
+///
+/// #4301 S7: keep GPU frames on the GPU, no readback for a CPU step before the GPU segment.
+/// See Gregg & Hazelwood (ISPASS 2011) on transfer time; PTask (SOSP 2011).
 fn on_cpu(e: &mut Enc, canvas: &mut GpuImage, f: impl FnOnce(&mut Image)) -> Option<()> {
-    let mut img = e.download(canvas)?;
+    let mut img = if e.is_zeros(canvas) { Image::new(canvas.width, canvas.height) } else { e.download(canvas)? };
     f(&mut img);
     *canvas = e.g.upload_image(&img)?;
     Some(())
@@ -77,6 +82,13 @@ fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut 
     let visible = r.visible_layers(ctx);
     let levels = r.pipe().levels;
     let mut i = 0;
+    if COVERING.load(std::sync::atomic::Ordering::Relaxed)
+        && e.is_zeros(canvas)
+        && let Some(top) = covering(e, r, ctx, &visible, (canvas.width, canvas.height))
+    {
+        *canvas = top.1;
+        i = top.0 + 1;
+    }
     while i < visible.len() {
         // A device that ran out of memory (or was lost) on an earlier layer fails every later
         // one: give the frame back to the CPU now instead of drawing the rest of the comp.
@@ -101,6 +113,31 @@ fn draw_comp<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, canvas: &mut 
         }
     }
     Some(())
+}
+
+/// The layer that hides every layer below it, drawn alone on a transparent canvas, with its
+/// index in `visible`; `None` when no layer does, or trying is not worth it.
+///
+/// #4301 S7, the CPU compositor's hidden-layer skip (#4305) on the GPU: the same candidate
+/// ([`Renderer::covering_candidate`]), drawn here as the walk would draw it first (onto a
+/// transparent canvas, then quantised), kept only when every alpha of those GPU pixels is 1:
+/// then the layer over anything is the layer (Porter & Duff, SIGGRAPH 1984), so the frame is
+/// the one the walk draws without the skip. Checking reads the layer back once, so it is tried
+/// only when a layer below it has effects or adjusts (work that may run on the CPU, with a
+/// readback and an upload of its own).
+fn covering(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, visible: &[&Layer], (w, h): (u32, u32)) -> Option<(usize, GpuImage)> {
+    let j = r.covering_candidate(ctx, visible)?;
+    let costly = |l: &&Layer| l.switches.adjustment || (l.switches.effects && l.effects().is_some_and(|f| !f.children.is_empty()));
+    if !visible[..j].iter().any(costly) {
+        return None;
+    }
+    let mut trial = e.zeros(w, h);
+    draw_layer(e, r, ctx, visible[j], &mut trial)?;
+    if let Some(l) = r.pipe().levels {
+        trial = ops::quantize(e, &trial, l);
+    }
+    let pixels = e.download(&trial)?;
+    pixels.data.iter().all(|p| p[3] >= 1.0).then_some((j, trial))
 }
 
 /// A run of consecutive 3D layers: Classic 3D on the GPU (`classic3d`), with 3D adjustment
@@ -325,6 +362,9 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     Some(place_src(e, r, ctx, layer, &shape, img, canvas, layer.blend_mode, opacity, pipe.levels).map(|c| *canvas = c))
 }
 
+/// The hidden-layer skip ([`covering`]); tests turn it off to compare.
+pub(crate) static COVERING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
 /// Shared footage pictures ([`picture`]); tests turn it off to compare.
 pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
@@ -383,10 +423,22 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
         return None;
     }
     let (sub, item, lt, bs) = r.precomp_source(ctx, layer)?;
+    // #4301 S2: the GPU precomp path asks the same key and cache as the CPU one: a static nested
+    // tree kept there is uploaded, not rendered again. See Lumit fxops.rs L399-L414; Adapton
+    // (PLDI 2014).
+    let kept = r.kept_precomp(&sub, item, lt, bs).and_then(|b| e.g.upload_buf(&b));
+    let src = match kept {
+        Some(src) => Some(src),
+        None => {
+            // #4301 S0: nested comps rendered, on the GPU too.
+            effectcraft_render::memory::work::note(r.work, effectcraft_render::memory::work::Count::Nested);
+            render(e, &sub, item, lt)
+        }
+    };
     // A nested comp the GPU can't take (nested too deep, over the texture limit, content it
     // declines) goes back to the CPU path for this layer only; only a device failure fails the
     // frame.
-    let Some(mut src) = render(e, &sub, item, lt) else {
+    let Some(mut src) = src else {
         return if e.g.check_health().is_ok() { None } else { Some(None) };
     };
     let pipe = r.pipe();

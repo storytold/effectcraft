@@ -486,3 +486,16 @@ fn abi_v2_without_a_host_gets_zeroed_neighbours() {
     assert!(!effectcraft_effects::is_time_dependent("org.test.neighbours.v1"));
     assert!(gain.id.starts_with("org.test."));
 }
+
+/// #4301 S6: instances made for calls running at once are not all kept: the pool keeps at most
+/// a few idle ones, so their linear memory is freed after a burst of parallel frames.
+#[test]
+fn the_instance_pool_keeps_a_few_idle_instances() {
+    let p = crate::wasm::WasmPlugin::new(gain_module("org.test.pool", "").as_bytes(), "pool.wat").unwrap();
+    let busy: Vec<_> = (0..6).map(|_| p.take().unwrap()).collect();
+    for inst in busy {
+        p.give_back(inst);
+    }
+    let idle = p.idle();
+    assert!((1..6).contains(&idle), "{idle} idle instances kept of 6");
+}

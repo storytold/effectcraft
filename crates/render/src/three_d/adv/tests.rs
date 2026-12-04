@@ -321,6 +321,67 @@ fn shadows_darken_the_receiver() {
     assert!(img.data[75 * 200 + 100][0] > side[0] * 0.8);
 }
 
+/// #4301 S8: the shadow maps of a motion-blurred frame are built once when nothing they are made
+/// of moves within the shutter (a moving layer that casts no shadow), and again for every
+/// sub-sample when a shadow caster moves; each sub-sample's scene has the shadow maps a scene
+/// built afresh has, to the bit.
+#[test]
+fn motion_blur_samples_reuse_shadow_maps_only_while_casters_stay() {
+    for caster_moves in [false, true] {
+        let (mut p, cid) = project(120, 90);
+        add(&mut p, cid, LayerSource::Primitive { kind: PrimitiveKind::Plane }, |l| {
+            set(l, "geometryOptions/width", Value::Scalar(300.0));
+            set(l, "geometryOptions/height", Value::Scalar(300.0));
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, 200.0]));
+        });
+        add(&mut p, cid, LayerSource::Primitive { kind: PrimitiveKind::Sphere }, |l| {
+            set(l, "geometryOptions/radius", Value::Scalar(20.0));
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, 50.0]));
+            set(l, "materialOptions/castsShadows", Value::Enum(1));
+        });
+        add(&mut p, cid, LayerSource::Primitive { kind: PrimitiveKind::Cube }, |l| {
+            set(l, "geometryOptions/width", Value::Scalar(10.0));
+            set(l, "geometryOptions/height", Value::Scalar(10.0));
+            set(l, "geometryOptions/depth", Value::Scalar(10.0));
+            set(l, "materialOptions/castsShadows", Value::Enum(if caster_moves { 1 } else { 0 }));
+            l.switches.motion_blur = true;
+            l.props.prop_mut("transform/position").unwrap().keys = vec![
+                effectcraft_keyframe::Keyframe::new(Tick::ZERO, Value::Vec3([20.0, 20.0, 20.0])),
+                effectcraft_keyframe::Keyframe::new(Tick::from_seconds_f64(1.0), Value::Vec3([20.0 + 30.0 * 40.0, 20.0, 20.0])),
+            ];
+        });
+        add(&mut p, cid, LayerSource::Light { kind: LightKind::Point }, |l| {
+            set(l, "transform/position", Value::Vec3([60.0, 45.0, -300.0]));
+            set(l, "lightOptions/castsShadows", Value::Bool(true));
+        });
+        let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+        // (mid-comp: the shutter opens before the frame, and before 0 s no layer is active)
+        let ctx = r.eval_ctx(cid, Tick::from_seconds_f64(0.5)).unwrap();
+        let run: Vec<&effectcraft_project::Layer> = r.visible_layers(&ctx).into_iter().filter(|l| l.is_3d()).collect();
+        let prep = Prepared::new(&r, &ctx, &run, (120, 90));
+        assert!(prep.samples > 2, "motion blurred");
+        let mut maps = vec![];
+        for i in 0..prep.samples {
+            let (kept, fresh) = (prep.scene(i), prep.scene_afresh(i));
+            assert!(!fresh.shadows.is_empty(), "the light casts a shadow");
+            assert_eq!(kept.shadows, fresh.shadows, "sample {i}");
+            assert_eq!(
+                kept.shadow_texels.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                fresh.shadow_texels.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+                "sample {i}"
+            );
+            assert_eq!(kept.lights.iter().map(|l| l.shadow).collect::<Vec<_>>(), fresh.lights.iter().map(|l| l.shadow).collect::<Vec<_>>());
+            maps.push(fresh.shadow_texels);
+        }
+        if caster_moves {
+            assert_eq!(prep.shadows_reused(), 0, "a moving caster changes the maps every sample");
+            assert!(maps.windows(2).any(|w| w[0] != w[1]));
+        } else {
+            assert_eq!(prep.shadows_reused(), prep.samples - 1, "built once for the frame");
+        }
+    }
+}
+
 #[test]
 fn accepts_shadows_only_draws_just_the_shadow() {
     // #1691: a shadow catcher (card or plane primitive, "Accepts Shadows: Only") in front of a

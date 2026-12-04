@@ -63,6 +63,73 @@ const MAX_CACHED_FRAMES: usize = 256;
 /// the cap bounds 4K or alpha-heavy sources.
 const MAX_CACHED_BYTES: usize = 384 << 20;
 
+/// The decoded GOP windows of every open movie, under the memory accountant (#4301 S6: put
+/// every store under one governor). Their bytes count in the common budget, so the other
+/// caches give way for them; when the accountant asks this store to give way, every window
+/// halves the next time its movie decodes (a window is behind its decoder's lock, which a
+/// decode holds: it is never waited for). See Lumit's single ledger (PRs #748, #842, #929);
+/// powermove's weighted governor.
+pub(crate) mod gop_memory {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use effectcraft_render::memory::{Candidate, MemoryHolder};
+
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+    /// Raised each time the accountant asks the windows to give way.
+    static SHRINK: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn add(bytes: usize) {
+        BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(crate) fn sub(bytes: usize) {
+        let _ = BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
+    }
+
+    /// The shrink requests so far (a window that saw fewer halves on its next decode).
+    pub(crate) fn shrinks() -> u64 {
+        SHRINK.load(Ordering::Relaxed)
+    }
+
+    pub(crate) struct Windows;
+
+    impl MemoryHolder for Windows {
+        fn name(&self) -> &'static str {
+            "decoded GOP windows"
+        }
+        fn bytes(&self) -> usize {
+            BYTES.load(Ordering::Relaxed)
+        }
+        /// Half of what the windows hold, worth a decode of it, as if used just now: frames a
+        /// movie decodes again cost more than cached layers of the same size.
+        fn oldest(&self) -> Option<Candidate> {
+            let half = BYTES.load(Ordering::Relaxed) / 2;
+            (half > 0).then(|| {
+                Candidate::new(
+                    effectcraft_render::memory::tick(),
+                    half,
+                    effectcraft_render::memory::default_cost(half, effectcraft_render::memory::DEFAULT_FRAME_US_PER_MB),
+                )
+            })
+        }
+        /// Ask every window to halve on its next decode; nothing is freed now.
+        fn drop_oldest(&self) -> usize {
+            SHRINK.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
+
+    /// Register the windows with the global accountant, once.
+    pub(crate) fn register() {
+        static HOLDER: std::sync::OnceLock<std::sync::Arc<dyn MemoryHolder>> = std::sync::OnceLock::new();
+        HOLDER.get_or_init(|| {
+            let h: std::sync::Arc<dyn MemoryHolder> = std::sync::Arc::new(Windows);
+            effectcraft_render::memory::Accountant::global().register(&h);
+            h
+        });
+    }
+}
+
 /// Maximum audio lookahead packets inspected when initializing `craft_audio::TrackDecoder`.
 const AUDIO_LOOKAHEAD: usize = 8;
 const AUDIO_SEEK_BACKUP_PACKETS: usize = 2;
@@ -1739,6 +1806,7 @@ enum VideoState {
 
 impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
+        gop_memory::register();
         Mutex::new(Self::Packet(PacketVideoState {
             decoder,
             next_decode_idx: 0,
@@ -1748,6 +1816,7 @@ impl VideoState {
             flushed: false,
             decoded: Vec::new(),
             cached_bytes: 0,
+            shrinks_seen: gop_memory::shrinks(),
         }))
     }
 }
@@ -1768,6 +1837,14 @@ struct PacketVideoState {
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
     /// the total without re-measuring every cached frame.
     cached_bytes: usize,
+    /// The accountant's shrink requests this window has answered ([`gop_memory`]).
+    shrinks_seen: u64,
+}
+
+impl Drop for PacketVideoState {
+    fn drop(&mut self) {
+        gop_memory::sub(self.cached_bytes);
+    }
 }
 
 /// Run one ProRes packet's bands on the dedicated decode pool when it exists. That pool runs
@@ -2017,6 +2094,7 @@ impl MediaSource for CraftMediaSource {
             stats::evicted(state.decoded.len() as u64);
             state.decoder.reset().map_err(video_decode_error)?;
             state.decoded.clear();
+            gop_memory::sub(state.cached_bytes);
             state.cached_bytes = 0;
             state.next_decode_idx = sync_idx;
             state.gop_start_idx = sync_idx;
@@ -2518,9 +2596,20 @@ fn push_decoded(
             stats::draft(1);
         }
         state.cached_bytes = state.cached_bytes.saturating_add(frame.byte_size());
+        gop_memory::add(frame.byte_size());
         state.decoded.push(CachedFrame { pts, draft: picture_draft, frame });
     }
-    let evicted = trim_decoded(&mut state.decoded, &mut state.cached_bytes, MAX_CACHED_FRAMES, MAX_CACHED_BYTES, target_pts, want_draft);
+    // #4301 S6: the accountant asked the windows to give way since this one last decoded.
+    let shrinks = gop_memory::shrinks();
+    let max_bytes = if shrinks != state.shrinks_seen {
+        state.shrinks_seen = shrinks;
+        (state.cached_bytes / 2).min(MAX_CACHED_BYTES)
+    } else {
+        MAX_CACHED_BYTES
+    };
+    let before = state.cached_bytes;
+    let evicted = trim_decoded(&mut state.decoded, &mut state.cached_bytes, MAX_CACHED_FRAMES, max_bytes, target_pts, want_draft);
+    gop_memory::sub(before.saturating_sub(state.cached_bytes));
     stats::evicted(evicted);
     Ok(())
 }
