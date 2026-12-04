@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use effectcraft_engine::Session;
 use effectcraft_engine::config::MemoryConfig;
+use effectcraft_engine::render::three_d::camera::ViewCam;
 use effectcraft_engine::render::three_d::{View3D, Views3D};
 use effectcraft_ui_egui::{Dialog, EffectcraftApp};
 use egui::{Event, Key, Modifiers, PointerButton, pos2};
@@ -118,20 +119,41 @@ fn save_the_current_view_from_the_3d_view_menu_then_update_it() {
     assert!(menu_shows(&h, "Hero"));
 }
 
-/// A preset saved anywhere is listed in the 3D View menu; picking it shows its saved angle.
+/// The camera view `v` shows in the active comp.
+fn cam_of(h: &Harness<'_, EffectcraftApp>, v: View3D) -> ViewCam {
+    let s = &h.state().session;
+    let comp = s.project.comp(s.active_comp_id().unwrap()).unwrap();
+    views(h).cam(v, comp.width as f64, comp.height as f64)
+}
+
+fn same_cam(a: &ViewCam, b: &ViewCam) -> bool {
+    let near = |p: [f64; 3], q: [f64; 3]| p.iter().zip(q).all(|(x, y)| (x - y).abs() < 1e-6);
+    near(a.eye, b.eye) && near(a.poi, b.poi) && near(a.down, b.down) && (a.zoom - b.zoom).abs() < 1e-6 && a.ortho == b.ortho
+}
+
+/// A preset saved anywhere is listed in the 3D View menu. Picking it there shows the angle it was
+/// saved with, also when its view was moved since: the row puts the view back at the saved
+/// angle, it does not only switch to it.
 #[test]
 fn picking_a_preset_from_the_3d_view_menu_shows_it() {
     let mut h = harness();
     run(&mut h, "view.3d.default", json!({}));
     run(&mut h, "camera.orbit", json!({"yaw": 25.0}));
+    let saved = cam_of(&h, View3D::Default);
     let id = run(&mut h, "view.savePreset", json!({"name": "Hero"}))["id"].as_u64().unwrap() as u32;
+    let preset = View3D::Preset(id);
+    // Shown once and moved, then left for Front: the preset's view is away from its saved angle.
+    run(&mut h, "view.applyPreset", json!({"id": id}));
     run(&mut h, "camera.orbit", json!({"yaw": 5.0}));
+    assert!(views(&h).is_changed(preset) && !same_cam(&cam_of(&h, preset), &saved), "the preset's view was moved");
     run(&mut h, "view.3d.front", json!({}));
     click_id(&mut h, "viewer.view3d");
     assert_eq!(label_of(&h, &format!("viewer.view3dItem.preset{id}")), "Hero");
     click_id(&mut h, &format!("viewer.view3dItem.preset{id}"));
-    assert_eq!(views(&h).current, View3D::Preset(id));
-    assert!(!views(&h).is_changed(View3D::Preset(id)), "picked again, it is at its saved angle");
+    assert_eq!(views(&h).current, preset);
+    let picked = cam_of(&h, preset);
+    assert!(same_cam(&picked, &saved), "picked again, it is back at its saved angle: {picked:?}, saved {saved:?}");
+    assert!(!views(&h).is_changed(preset));
 }
 
 /// The name dialog offers a free "Preset n", reads Replace for a name in use (and replaces that

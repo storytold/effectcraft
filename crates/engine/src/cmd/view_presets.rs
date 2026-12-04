@@ -130,6 +130,25 @@ fn refresh_preset(s: &mut Session, id: u32) {
     }
 }
 
+/// The project changed: each comp's preset angles (`Views3D::bases`) are the presets' cameras at
+/// the size the comp has now. A base is built for one comp size, and a comp changes size in
+/// several ways (Composition Settings, Scale Composition, a crop, undo and redo), so this runs
+/// with every project change ([`Session::bump`]). A moved view (`Views3D::cams`) stays where it
+/// was put, like a moved built-in view.
+pub(crate) fn fit_bases_to_comps(s: &mut Session) {
+    for (cid, vs) in s.state.views3d.iter_mut().filter(|(_, vs)| !vs.bases.is_empty()) {
+        let Some(comp) = s.project.comp(*cid) else { continue };
+        let (w, h) = (comp.width as f64, comp.height as f64);
+        for (v, base) in &mut vs.bases {
+            if let View3D::Preset(id) = v
+                && let Some(preset) = s.prefs.view_presets.iter().find(|p| p.id == *id)
+            {
+                *base = preset_cam(preset, w, h);
+            }
+        }
+    }
+}
+
 /// What the Active Camera view of comp `cid` shows at its current time.
 fn active_view_cam(s: &Session, cid: ItemId) -> Result<ViewCam> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
@@ -147,19 +166,27 @@ fn active_view_cam(s: &Session, cid: ItemId) -> Result<ViewCam> {
     Ok(camera::view_cam_of(&camera::active_camera(&ctx)))
 }
 
-/// `view.applyPreset`: show the preset at its saved angle.
-fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
-    const CMD: &str = "view.applyPreset";
-    let cid = comp_id(s, p)?;
-    let id = id_p(p, CMD)?;
-    let i = find(s, id).ok_or_else(|| bad(CMD, format!("no view preset {id}")))?;
-    let (w, h) = comp_wh(s, cid)?;
+/// Give comp `cid` the saved angle of preset `id`, dropping a move of its view there: what picking
+/// the preset shows, from its menu row (`view.applyPreset`) or by `view.set3DView` and
+/// `view.setPaneView`. A comp keeps one camera per view, so every pane showing the preset follows.
+pub(super) fn restore(s: &mut Session, cid: ItemId, id: u32) -> std::result::Result<(), String> {
+    let Some(i) = find(s, id) else { return Err(format!("no view preset {id}")) };
+    let (w, h) = comp_wh(s, cid).map_err(|e| e.to_string())?;
     let cam = preset_cam(&s.prefs.view_presets[i], w, h);
     let v = View3D::Preset(id);
     let vs = views(s, cid);
     vs.bases.insert(v, cam);
     vs.cams.remove(&v);
-    Ok(switch_view(s, cid, v))
+    Ok(())
+}
+
+/// `view.applyPreset`: show the preset at its saved angle.
+fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
+    const CMD: &str = "view.applyPreset";
+    let cid = comp_id(s, p)?;
+    let id = id_p(p, CMD)?;
+    restore(s, cid, id).map_err(|e| bad(CMD, e))?;
+    Ok(switch_view(s, cid, View3D::Preset(id)))
 }
 
 /// The error for a view whose camera cannot be kept as a preset ([`ViewPreset::is_valid`]).

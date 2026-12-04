@@ -271,6 +271,85 @@ fn updating_a_preset_moves_it_in_every_comp() {
     assert!(!same_cam(&vb.cam(View3D::Preset(id), 1280.0, 720.0), &in_b), "comp B shows the new angle");
 }
 
+/// A preset whose view was not moved keeps its picture when its comp changes size, as a built-in
+/// view does: it shows what picking it again shows there, however the size changed (Composition
+/// Settings, Scale Composition, a crop, undoing one). A moved preset's view stays where it was put.
+#[test]
+fn a_preset_follows_its_comp_to_another_size_unless_it_was_moved() {
+    let mut s = session(640, 360);
+    let cid = s.active_comp_id().unwrap();
+    let layer = s.project.comp(cid).unwrap().layers.iter().next().unwrap().id.0;
+    let size = |s: &Session| s.project.comp(cid).map(|c| (c.width as f64, c.height as f64)).unwrap();
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0, "pitch": -15.0})).unwrap();
+    s.execute("camera.pan", json!({"dx": 40.0, "dy": -25.0})).unwrap();
+    let id = save(&mut s, "Hero");
+    let v = View3D::Preset(id);
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let resizes = [
+        ("comp.settings", json!({"width": 1280, "height": 720})),
+        ("comp.scale", json!({"factor": 0.5})),
+        ("comp.cropToLayerBounds", json!({"layers": [layer]})),
+        ("edit.undo", json!({})),
+    ];
+    let mut left_behind = vec![];
+    for (cmd, p) in resizes {
+        let before = size(&s);
+        s.execute(cmd, p).unwrap();
+        let (w, h) = size(&s);
+        assert_ne!((w, h), before, "{cmd} changes the comp's size");
+        let followed = vs(&s).cam(v, w, h);
+        assert!(!vs(&s).is_changed(v), "{cmd}: the preset was not moved");
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        let picked = vs(&s).cam(v, w, h);
+        if !same_cam(&followed, &picked) {
+            left_behind.push(format!("{cmd}, now {w}x{h}: looks at {:?}, picked again at {:?}", followed.poi, picked.poi));
+        }
+    }
+    assert!(left_behind.is_empty(), "the preset stays framed for the old size after {left_behind:#?}");
+    s.execute("camera.orbit", json!({"yaw": 10.0})).unwrap();
+    let (w, h) = size(&s);
+    let moved = vs(&s).cam(v, w, h);
+    s.execute("comp.settings", json!({"width": 1280, "height": 720})).unwrap();
+    assert!(vs(&s).is_changed(v), "a moved preset is still marked as moved");
+    assert!(same_cam(&vs(&s).cam(v, 1280.0, 720.0), &moved), "and its view stays where it was put");
+}
+
+/// Picking a preset by command shows its saved angle, as its menu row does, also after its view
+/// was moved: `view.set3DView` and `view.setPaneView` (the main view or a side pane) drop the
+/// move. Going back with Switch to Last 3D View is no pick: it shows the view as it was left.
+#[test]
+fn picking_a_moved_preset_by_command_shows_its_saved_angle() {
+    let mut s = session(1280, 720);
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0, "pitch": -15.0})).unwrap();
+    let id = save(&mut s, "Hero");
+    let v = View3D::Preset(id);
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let saved = vs(&s).cam(v, 1280.0, 720.0);
+    let picks = [
+        ("view.set3DView", json!({"view": v.id()})),
+        ("view.setPaneView", json!({"pane": 0, "view": v.id()})),
+        ("view.setPaneView", json!({"pane": 2, "view": v.id()})),
+    ];
+    let mut kept_the_move = vec![];
+    for (cmd, p) in picks {
+        s.execute("view.applyPreset", json!({"id": id})).unwrap();
+        s.execute("camera.orbit", json!({"yaw": 20.0})).unwrap();
+        let moved = vs(&s).cam(v, 1280.0, 720.0);
+        assert!(!same_cam(&moved, &saved), "the orbit moves the preset's view");
+        s.execute("view.3d.front", json!({})).unwrap();
+        s.execute("view.3d.last", json!({})).unwrap();
+        assert!(same_cam(&vs(&s).cam(v, 1280.0, 720.0), &moved), "Last 3D View shows it as it was left");
+        s.execute("view.3d.front", json!({})).unwrap();
+        s.execute(cmd, p.clone()).unwrap();
+        if vs(&s).is_changed(v) || !same_cam(&vs(&s).cam(v, 1280.0, 720.0), &saved) {
+            kept_the_move.push(format!("{cmd} {p}"));
+        }
+    }
+    assert!(kept_the_move.is_empty(), "a pick shows the saved angle; these kept the move: {kept_the_move:?}");
+}
+
 /// Deleting a preset sends every view showing it, in every comp, to Default.
 #[test]
 fn deleting_a_preset_moves_its_views_to_default() {
