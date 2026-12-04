@@ -383,10 +383,22 @@ fn draw_precomp(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
         return None;
     }
     let (sub, item, lt, bs) = r.precomp_source(ctx, layer)?;
+    // #4301 S2: the GPU precomp path asks the same key and cache as the CPU one: a static nested
+    // tree kept there is uploaded, not rendered again. See Lumit fxops.rs L399-L414; Adapton
+    // (PLDI 2014).
+    let kept = r.kept_precomp(&sub, item, lt, bs).and_then(|b| e.g.upload_buf(&b));
+    let src = match kept {
+        Some(src) => Some(src),
+        None => {
+            // #4301 S0: nested comps rendered, on the GPU too.
+            effectcraft_render::memory::work::note(r.work, effectcraft_render::memory::work::Count::Nested);
+            render(e, &sub, item, lt)
+        }
+    };
     // A nested comp the GPU can't take (nested too deep, over the texture limit, content it
     // declines) goes back to the CPU path for this layer only; only a device failure fails the
     // frame.
-    let Some(mut src) = render(e, &sub, item, lt) else {
+    let Some(mut src) = src else {
         return if e.g.check_health().is_ok() { None } else { Some(None) };
     };
     let pipe = r.pipe();

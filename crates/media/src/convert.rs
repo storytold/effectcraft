@@ -222,6 +222,16 @@ pub(crate) fn frame_to_rgba8<'a>(f: impl Into<FrameView<'a>>, op: AlphaOp) -> Op
     Some(Frame8 { width: f.width, height: f.height, rgba: px.into_flattened() })
 }
 
+/// The 8-bit levels of a float frame that [`frame_to_image_in`] made: [`frame_to_rgba8`] of the
+/// same decode to the bit, as both convert each pixel with the same code and only then store it
+/// (as is, or through [`quantize_px_u8`]). #4301 S10: one decoded entry serves the plain (8-bit)
+/// and the masked (float) use of a frame. See Lumit, which reuses the last decode when the plan is
+/// unchanged (headless.rs L12-L19).
+pub(crate) fn image_to_rgba8(img: &Image) -> Frame8 {
+    let rgba = img.data.par_iter().map(|&p| quantize_px_u8(p)).collect::<Vec<[u8; 4]>>().into_flattened();
+    Frame8 { width: img.width, height: img.height, rgba }
+}
+
 /// Straight or premultiplied 8-bit RGBA into `out` (one `O` per pixel, made by `store`).
 fn convert_rgba8<O: Send>(out: &mut [O], d: &[u8], w: usize, op: AlphaOp, store: impl Fn(Px) -> O + Sync) {
     out.par_chunks_mut(w).enumerate().for_each(|(y, row)| {
@@ -580,6 +590,21 @@ mod tests {
     }
 
     /// A smooth opaque 4:2:0 frame whose colours never clip.
+    /// #4301 S10: the 8-bit levels derived from a decoded float frame are those decoded as 8-bit
+    /// levels, to the bit, for every alpha interpretation.
+    #[test]
+    fn levels_from_the_float_frame_are_the_decoded_levels() {
+        let yuv = smooth_420(16, 8);
+        let rgba = VideoFrame { data: PixelData::Rgba8((0..16 * 8 * 4).map(|i| (i * 37 % 256) as u8).collect::<Vec<u8>>().into()), ..smooth_420(16, 8) };
+        for f in [&yuv, &rgba] {
+            for mode in [AlphaMode::Straight, AlphaMode::Premultiplied, AlphaMode::Ignore] {
+                let op = AlphaOp::new(mode, [0.2, 0.4, 0.6]);
+                let float = frame_to_image_in(f, op, vec![]);
+                assert_eq!(image_to_rgba8(&float).rgba, frame_to_rgba8(f, op).unwrap().rgba, "{mode:?}");
+            }
+        }
+    }
+
     fn smooth_420(w: usize, h: usize) -> VideoFrame {
         let plane = |w: usize, h: usize, base: f32, amp: f32, fx: f32, fy: f32| -> Arc<Vec<u8>> {
             Arc::new((0..w * h).map(|i| (base + amp * ((i % w) as f32 * fx + (i / w) as f32 * fy).sin()) as u8).collect())

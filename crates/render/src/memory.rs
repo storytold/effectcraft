@@ -24,8 +24,73 @@
 //! holder while it holds its own lock, and holders call [`Accountant::note_growth`] after
 //! releasing theirs.
 
+pub mod work;
+
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError, Weak};
+
+/// Stores of crates below this one, which can't be [`MemoryHolder`]s themselves, registered
+/// with the global accountant once ([`register_lower_stores`], #4301 S6: put every store under
+/// one governor). See Lumit's single ledger (PRs #748, #842, #929); powermove's weighted
+/// governor.
+mod lower_stores {
+    use super::{Candidate, MemoryHolder};
+
+    /// The WASM plug-in call results kept by `effectcraft_effects::plugin` (#4301 S3).
+    pub(super) struct PluginCalls;
+
+    impl MemoryHolder for PluginCalls {
+        fn name(&self) -> &'static str {
+            "plug-in call results"
+        }
+        fn bytes(&self) -> usize {
+            effectcraft_effects::plugin::kept_call_bytes()
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            let (bytes, took, unused) = effectcraft_effects::plugin::oldest_kept_call()?;
+            let unused = u64::try_from(unused.as_micros()).unwrap_or(u64::MAX);
+            Some(Candidate::new(super::tick().saturating_sub(unused), bytes, u64::try_from(took.as_micros()).unwrap_or(u64::MAX).max(1)))
+        }
+        fn drop_oldest(&self) -> usize {
+            effectcraft_effects::plugin::drop_oldest_kept_call()
+        }
+    }
+
+    /// The Roto Brush segmentations kept by `effectcraft_effects::roto`. Only those made again
+    /// to the same matte when gone are offered (a tracker's result of this session is not).
+    /// What making one took is not measured: it is valued like a whole comp frame, the costliest
+    /// typical cost, as a segmentation runs a model over the frame.
+    pub(super) struct RotoSegs;
+
+    impl MemoryHolder for RotoSegs {
+        fn name(&self) -> &'static str {
+            "Roto Brush segmentations"
+        }
+        fn bytes(&self) -> usize {
+            effectcraft_effects::roto::kept_seg_bytes()
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            let (bytes, unused) = effectcraft_effects::roto::oldest_kept_seg()?;
+            let unused = u64::try_from(unused.as_micros()).unwrap_or(u64::MAX);
+            Some(Candidate::new(super::tick().saturating_sub(unused), bytes, super::default_cost(bytes, super::DEFAULT_PREVIEW_US_PER_MB)))
+        }
+        fn drop_oldest(&self) -> usize {
+            effectcraft_effects::roto::drop_oldest_kept_seg()
+        }
+    }
+}
+
+/// Register the stores of lower crates with the global accountant, once (#4301 S6).
+pub(crate) fn register_lower_stores() {
+    static HOLDERS: std::sync::OnceLock<Vec<Arc<dyn MemoryHolder>>> = std::sync::OnceLock::new();
+    HOLDERS.get_or_init(|| {
+        let holders: Vec<Arc<dyn MemoryHolder>> = vec![Arc::new(lower_stores::PluginCalls), Arc::new(lower_stores::RotoSegs)];
+        for h in &holders {
+            Accountant::global().register(h);
+        }
+        holders
+    });
+}
 
 /// The share of the budget the accountant frees down to once it is over (hysteresis).
 pub const TRIM_TO: f64 = 0.9;

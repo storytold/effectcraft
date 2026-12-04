@@ -14,7 +14,7 @@ use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use image::metadata::Orientation;
 
-use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, turned};
+use crate::convert::{AlphaOp, dynamic_to_image, frame_to_image_in, frame_to_image_scaled, frame_to_rgba8, image_to_rgba8, turned};
 use crate::downmix::Order;
 use crate::gif_anim::{self, Anim};
 use crate::reads;
@@ -646,8 +646,62 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
     }
 }
 
-/// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load).
-type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
+/// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load), with
+/// what decoding it took in microseconds.
+type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile, u64)>>;
+
+/// A decoded animated GIF or WebP ([`Inner::gifs`]) and when it was last used
+/// ([`effectcraft_render::memory::tick`]).
+struct GifEntry {
+    slot: GifSlot,
+    used: u64,
+}
+
+impl GifEntry {
+    /// Its frames, when they are loaded and nothing but this entry holds them (dropping them
+    /// frees their bytes now), with what decoding them took.
+    fn idle(&self) -> Option<(&Arc<Anim>, u64)> {
+        let (Ok(anim), _, cost_us) = self.slot.get()? else { return None };
+        (Arc::strong_count(anim) == 1).then_some((anim, *cost_us))
+    }
+}
+
+/// The decoded animated GIFs and WebPs in the common memory budget (#4301 S6: put every store
+/// under one governor). Each is worth what decoding it took, per byte; one dropped is decoded
+/// again, to the same frames, when its footage is next shown. See Lumit's single ledger
+/// (PRs #748, #842, #929); powermove's weighted governor.
+struct GifHolder(std::sync::Weak<Inner>);
+
+impl GifHolder {
+    /// The path of the least recently used GIF that nothing but the pool holds.
+    fn oldest_path(gifs: &HashMap<Arc<str>, GifEntry>) -> Option<Arc<str>> {
+        gifs.iter().filter(|(_, e)| e.idle().is_some()).min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone())
+    }
+}
+
+impl effectcraft_render::memory::MemoryHolder for GifHolder {
+    fn name(&self) -> &'static str {
+        "animated GIF and WebP frames"
+    }
+    fn bytes(&self) -> usize {
+        let Some(inner) = self.0.upgrade() else { return 0 };
+        let gifs = lock(&inner.gifs);
+        gifs.values().filter_map(|e| e.slot.get()?.0.as_ref().ok().map(|a| a.bytes())).fold(0, usize::saturating_add)
+    }
+    fn oldest(&self) -> Option<effectcraft_render::memory::Candidate> {
+        let inner = self.0.upgrade()?;
+        let gifs = lock(&inner.gifs);
+        let e = gifs.get(&Self::oldest_path(&gifs)?)?;
+        let (anim, cost_us) = e.idle()?;
+        Some(effectcraft_render::memory::Candidate::new(e.used, anim.bytes(), cost_us.max(1)))
+    }
+    fn drop_oldest(&self) -> usize {
+        let Some(inner) = self.0.upgrade() else { return 0 };
+        let mut gifs = lock(&inner.gifs);
+        let Some(path) = Self::oldest_path(&gifs) else { return 0 };
+        gifs.remove(&path).and_then(|e| e.idle().map(|(a, _)| a.bytes())).unwrap_or(0)
+    }
+}
 
 struct Inner {
     /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`].
@@ -661,7 +715,10 @@ struct Inner {
     models: Mutex<HashMap<String, (Option<Arc<effectcraft_model::Model>>, Arc<ReadFiles>)>>,
     /// Decoded animated GIFs and WebPs by path, loaded by the first caller while the others wait (an
     /// `Err` is not retried until `forget`).
-    gifs: Mutex<HashMap<Arc<str>, GifSlot>>,
+    gifs: Mutex<HashMap<Arc<str>, GifEntry>>,
+    /// [`Inner::gifs`] as a holder of the common memory budget, once the pool is registered
+    /// ([`MediaPool::with_budget`]).
+    gif_holder: OnceLock<Arc<dyn effectcraft_render::memory::MemoryHolder>>,
     cache: Mutex<CacheState>,
     budget: AtomicU64,
     read_ahead: AtomicBool,
@@ -797,6 +854,11 @@ impl Drop for Owner<'_> {
                     c.wide.insert(key.path.clone());
                     key.q8 = false;
                 }
+                // #4301 S10: one entry per frame. The float frame serves its 8-bit levels too
+                // (see `frame_px`), so an 8-bit entry of the same frame goes.
+                if !key.q8 {
+                    c.lru.remove(&Key { q8: true, ..key.clone() });
+                }
                 c.lru.insert_took(key, img.clone(), files.clone(), budget, Some(took));
             } else if let Pixels::F32(whole) = img {
                 c.keep_recent(self.key.clone(), whole.clone(), files.clone(), budget);
@@ -825,6 +887,9 @@ impl MediaPool {
         let pool = Self::unregistered(bytes);
         let holder: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.clone();
         effectcraft_render::memory::Accountant::global().register(&holder);
+        let gifs: Arc<dyn effectcraft_render::memory::MemoryHolder> = Arc::new(GifHolder(Arc::downgrade(&pool.inner)));
+        effectcraft_render::memory::Accountant::global().register(&gifs);
+        let _ = pool.inner.gif_holder.set(gifs);
         pool
     }
 
@@ -835,6 +900,7 @@ impl MediaPool {
                 files: Mutex::default(),
                 models: Mutex::default(),
                 gifs: Mutex::default(),
+                gif_holder: OnceLock::new(),
                 cache: Mutex::default(),
                 budget: AtomicU64::new(bytes as u64),
                 read_ahead: AtomicBool::new(cfg!(not(target_arch = "wasm32"))),
@@ -858,6 +924,12 @@ impl MediaPool {
 
     pub fn budget(&self) -> usize {
         self.inner.budget()
+    }
+
+    /// The decoded animated GIFs and WebPs as a holder of the memory budget (tests).
+    #[cfg(test)]
+    pub(crate) fn gif_memory(&self) -> Arc<dyn effectcraft_render::memory::MemoryHolder> {
+        Arc::new(GifHolder(Arc::downgrade(&self.inner)))
     }
 
     /// Keep a frame of `width` by `height` as the frame of `path` (tests of the footage budget).
@@ -1315,15 +1387,26 @@ impl Inner {
     /// The decoded frames of the animated GIF or WebP at `path`. The first caller decodes it, outside the
     /// map's lock; callers asking for the same file meanwhile wait for that.
     fn gif(&self, path: &Arc<str>) -> Result<Arc<Anim>> {
-        let slot = lock(&self.gifs).entry(path.clone()).or_default().clone();
-        let (loaded, file) = slot.get_or_init(|| {
+        let slot = {
+            let mut gifs = lock(&self.gifs);
+            let e = gifs.entry(path.clone()).or_insert_with(|| GifEntry { slot: GifSlot::default(), used: 0 });
+            e.used = effectcraft_render::memory::tick();
+            e.slot.clone()
+        };
+        let mut grown = 0;
+        let (loaded, file, _) = slot.get_or_init(|| {
+            let started = effectcraft_render::memory::tick();
             let (bytes, file) = self.read_file(path);
             let loaded = bytes.and_then(|bytes| Anim::load(&bytes)).map(Arc::new).map_err(|e| {
                 log::warn!("media: cannot decode {path}: {e}");
                 e.to_string()
             });
-            (loaded, file)
+            grown = loaded.as_ref().map_or(0, |a| a.bytes());
+            (loaded, file, effectcraft_render::memory::tick().saturating_sub(started))
         });
+        if grown > 0 {
+            effectcraft_render::memory::Accountant::global().note_growth(grown);
+        }
         reads::note(file.clone());
         loaded.clone().map_err(|e| MediaError::Decode(format!("{path}: {e}")))
     }
@@ -1500,6 +1583,19 @@ impl Inner {
                 drop(c);
                 reads::note_all(&files);
                 return Ok(img);
+            }
+            // #4301 S10: a movie frame asked for as 8-bit levels while its float frame is kept
+            // (a masked layer showed it): its levels are made from that, to the bit
+            // ([`image_to_rgba8`]), not decoded a second time. See Lumit, which reuses the last
+            // decode when the plan is unchanged (headless.rs L12-L19).
+            if loc.key.q8
+                && movie
+                && let Some((Pixels::F32(img), files)) = c.lru.get(&Key { q8: false, ..loc.key.clone() })
+            {
+                self.hits.fetch_add(1, Ordering::Relaxed);
+                drop(c);
+                reads::note_all(&files);
+                return Ok(Pixels::Q8(Arc::new(image_to_rgba8(&img))));
             }
             // A still decoded already for another size: resampled from its whole picture.
             if !movie {
@@ -2408,6 +2504,34 @@ mod tests {
         }
         assert!(gone.upgrade().is_none(), "nobody else holds it: both of the cache's references went, and its memory with them");
         assert!(lock(&pool.inner.cache).recent.is_empty());
+    }
+
+    /// #4301 S10: a movie frame asked for as 8-bit levels while its float frame is kept is made
+    /// from that, without a decode, to the levels of the float frame.
+    #[test]
+    fn levels_are_made_from_a_kept_float_frame_without_a_decode() {
+        let pool = MediaPool::unregistered(usize::MAX);
+        let f = Footage {
+            path: "/levels.mp4".into(),
+            kind: FootageKind::Video,
+            width: 4,
+            height: 2,
+            has_video: true,
+            frame_rate: FrameRate::FPS_30,
+            duration: Tick::from_seconds_f64(1.0),
+            ..Default::default()
+        };
+        let mut img = Image::new(4, 2);
+        for (i, p) in img.data.iter_mut().enumerate() {
+            let v = i as f32 * 0.1234 % 1.0;
+            *p = [v, 1.0 - v, v * 0.5, 1.0];
+        }
+        let loc = Inner::locate(&f, Tick::ZERO, FloatCurve::Srgb);
+        assert!(loc.media_t.is_some() && !loc.key.q8);
+        lock(&pool.inner.cache).lru.insert(loc.key.clone(), Pixels::F32(Arc::new(img.clone())), Arc::default(), usize::MAX);
+        let levels = pool.frame8_of(&f, Tick::ZERO, FloatCurve::Srgb).expect("made from the float frame");
+        assert_eq!(levels.rgba, crate::convert::image_to_rgba8(&img).rgba);
+        assert_eq!(pool.inner.decodes.load(Ordering::Relaxed), 0, "not decoded");
     }
 
     /// A frame kept as 8-bit levels is its own entry beside the float one, counted at 4 bytes
