@@ -315,6 +315,29 @@ fn a_preset_follows_its_comp_to_another_size_unless_it_was_moved() {
     assert!(same_cam(&vs(&s).cam(v, 1280.0, 720.0), &moved), "and its view stays where it was put");
 }
 
+/// A camera written for a preset's view that equals the preset's angle is no move:
+/// `view.set3DViewCamera` naming only the view writes one. The view is not marked as moved, and it
+/// still follows its comp to another size. Breaks if the refit (`fit_bases_to_comps`) replaces
+/// the preset's angle and leaves in place a view camera equal to the old one.
+#[test]
+fn a_preset_whose_view_camera_was_set_without_a_move_still_follows_its_comp() {
+    let mut s = session(640, 360);
+    s.execute("view.3d.default", json!({})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 30.0, "pitch": -15.0})).unwrap();
+    s.execute("camera.pan", json!({"dx": 40.0, "dy": -25.0})).unwrap();
+    let id = save(&mut s, "Hero");
+    let v = View3D::Preset(id);
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    s.execute("view.set3DViewCamera", json!({"view": format!("preset{id}")})).unwrap();
+    assert!(!vs(&s).is_changed(v), "naming the view moves nothing");
+    s.execute("comp.settings", json!({"width": 1280, "height": 720})).unwrap();
+    let followed = vs(&s).cam(v, 1280.0, 720.0);
+    assert!(!vs(&s).is_changed(v), "the preset was not moved, so the resize does not mark it as moved");
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let picked = vs(&s).cam(v, 1280.0, 720.0);
+    assert!(same_cam(&followed, &picked), "it looks at {:?}, picked again at {:?}", followed.poi, picked.poi);
+}
+
 /// Picking a preset by command shows its saved angle, as its menu row does, also after its view
 /// was moved: `view.set3DView` and `view.setPaneView` (the main view or a side pane) drop the
 /// move. Going back with Switch to Last 3D View is no pick: it shows the view as it was left.

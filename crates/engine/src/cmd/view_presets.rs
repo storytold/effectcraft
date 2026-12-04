@@ -143,6 +143,11 @@ pub(crate) fn fit_bases_to_comps(s: &mut Session) {
             if let View3D::Preset(id) = v
                 && let Some(preset) = s.prefs.view_presets.iter().find(|p| p.id == *id)
             {
+                // A view camera equal to the preset's angle is no move (`Views3D::is_changed`), so
+                // it follows the comp too (`view.set3DViewCamera` naming only the view writes one).
+                if vs.cams.get(v) == Some(&*base) {
+                    vs.cams.remove(v);
+                }
                 *base = preset_cam(preset, w, h);
             }
         }
