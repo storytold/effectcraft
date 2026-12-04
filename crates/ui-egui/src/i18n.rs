@@ -9197,7 +9197,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("layer.setBlendMode", "Hard Light", "Tvrda svjetlina"),
     ("layer.setBlendMode", "Vivid Light", "Intenzivno svjetlo"),
     ("layer.setBlendMode", "Pin Light", "Tačko svjetlo"),
-    ("layer.setBlendMode", "Hard Mix", "Tvrdo mešanje"),
+    ("layer.setBlendMode", "Hard Mix", "Tvrdo miješanje"),
     ("layer.setBlendMode", "Difference", "Razlika"),
     ("layer.setBlendMode", "Classic Difference", "Klasična razlika"),
     ("layer.setBlendMode", "Exclusion", "Isključivanje"),
