@@ -5,7 +5,7 @@ use effectcraft_effects::camera_tracker::{TRACKS, TRACKS_KEY};
 use effectcraft_effects::roto::{FROZEN, INPUT_KEY};
 use effectcraft_effects::warp_stab::{ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, LayerId, ParamUi, Project};
+use effectcraft_project::{GroupKind, ItemId, LayerId, Node, ParamUi, Project, PropGroup};
 use serde_json::json;
 
 use crate::Session;
@@ -104,6 +104,116 @@ fn legacy_roto_keys_hash_the_0_24_blurriness_range() {
     let mut as_0_24 = blur.clone();
     as_0_24.get_mut("blurriness").unwrap().ui = ParamUi::Slider { min: 0.0, max: 3000.0, slider_min: 0.0, slider_max: 50.0, decimals: 1 };
     assert_eq!(crate::analysis::frames_key::legacy::effect_text(blur, [0.0; 2]), format!("{as_0_24:?}"));
+}
+
+/// Add Grain, Match Grain and Remove Grain as EffectCraft wrote them before #4368 gave them
+/// After Effects' missing controls (their shape is unchanged since 0.24.1).
+const GRAIN_0_24: &str = include_str!("fixtures/grain-0.24.json");
+
+/// [`ANALYSED_0_24`] with the three grain effects of [`GRAIN_0_24`] above its Roto Brush, and
+/// the Roto Brush Input Key 0.24 computed for that stack: its hash of the frames' signature, the
+/// masks and the `Debug` text of each effect above, as the grain effects were before they
+/// gained their controls.
+fn grain_above_the_brush_0_24() -> String {
+    use crate::analysis::frames_key::legacy;
+    let mut v: serde_json::Value = serde_json::from_str(ANALYSED_0_24).unwrap();
+    let grain: Vec<serde_json::Value> = serde_json::from_str(GRAIN_0_24).unwrap();
+    let max_uid = |g: &serde_json::Value| {
+        g.to_string().split("\"uid\":").skip(1).filter_map(|s| s.split(|c: char| !c.is_ascii_digit()).next()?.parse::<u64>().ok()).max()
+    };
+    let next = grain.iter().filter_map(max_uid).max().unwrap() + 1;
+    let layer = &mut v["items"]["2"]["kind"]["layers"][0];
+    let effects = layer["props"]["children"].as_array_mut().unwrap().iter_mut().find(|c| c["match"] == "effects").unwrap();
+    let list = effects["children"].as_array_mut().unwrap();
+    let at = list.iter().position(|g| g["uid"] == ROTO).unwrap();
+    for (i, g) in grain.into_iter().enumerate() {
+        list.insert(at + i, g);
+    }
+    v["next_id"] = next.into();
+    // The grain effects as saved, not yet brought up to date (that happens when it is opened).
+    let saved = Project::from_json(&v.to_string()).unwrap();
+    let saved_layer = saved.comp(COMP).unwrap().layer(CLIP).unwrap();
+    let is_grain = |g: &&PropGroup| matches!(&g.kind, GroupKind::Effect { effect } if effect.starts_with("ec.noise.") && effect.ends_with("grain"));
+    let grain: Vec<PropGroup> = saved_layer.effects().unwrap().groups().filter(is_grain).cloned().collect();
+    assert_eq!(grain.len(), 3);
+    // The rest of the stack as 0.24 hashed it: the opened fixture, whose key the legacy text
+    // reproduces (see `analyses_saved_by_0_24_survive_edits_that_keep_their_frames`), with the
+    // signature that gives that key. The fixture's 3D Camera Tracker holds a stand-in Solve that
+    // 0.24 didn't have when it made the key; the first edit clears it (the solve is checked
+    // with the tracks), so the key is reproduced from the project as an edit leaves it.
+    let mut s = open(ANALYSED_0_24);
+    add_to_render_queue(&mut s);
+    let c = s.project.comp(COMP).unwrap();
+    let layer = c.layer(CLIP).unwrap();
+    let size = crate::roto::layer_size(&s.project, c, layer);
+    let sigs = legacy::signatures(&s.project, COMP, layer);
+    let sig = sigs.into_iter().find(|sig| legacy::input_key_of(sig.clone(), layer, ROTO, size) == ROTO_INPUT_0_24).expect("0.24's key is reproduced");
+    // 0.24 hashed the grain effects' plain `Debug`: the legacy text of an instance as it was
+    // then has nothing to put back.
+    for g in &grain {
+        assert_eq!(legacy::effect_text(g, size), format!("{g:?}"), "{}", g.name);
+    }
+    let mut stack = layer.clone();
+    let effects = stack.props.sub_mut("effects").unwrap();
+    let at = effects.children.iter().position(|n| matches!(n, Node::Group(g) if g.uid == ROTO)).unwrap();
+    for (i, g) in grain.into_iter().enumerate() {
+        effects.children.insert(at + i, Node::Group(g));
+    }
+    let key = legacy::input_key_of(sig, &stack, ROTO, size);
+    assert_ne!(key, ROTO_INPUT_0_24);
+    let fx = &mut v["items"]["2"]["kind"]["layers"][0]["props"]["children"];
+    let roto = fx.as_array_mut().unwrap().iter_mut().find(|c| c["match"] == "effects").unwrap()["children"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["uid"] == ROTO)
+        .unwrap();
+    let input = roto["children"].as_array_mut().unwrap().iter_mut().find(|c| c["match"] == INPUT_KEY).unwrap();
+    input["value"]["v"] = key.into();
+    v.to_string()
+}
+
+/// #4368 gave the grain effects new controls. Opening an old project adds them (at values that
+/// render as before) and refreshes Sampling Process's options, so the instance's `Debug` text
+/// changes: the Roto Brush's analysis below them is kept all the same, through save and reopen,
+/// and a changed control above it still clears it.
+#[test]
+fn legacy_roto_keys_survive_the_grain_controls_added_above_them() {
+    let old = grain_above_the_brush_0_24();
+    let mut s = open(&old);
+    let before = saved(&s);
+    assert_eq!(before[2].0, "saved frozen");
+    // Opening it changed the grain effects' text: the plain 0.24 hash wouldn't match any more.
+    let unopened = Project::from_json(&old).unwrap();
+    let grain = |p: &Project| -> Vec<String> {
+        let fx = p.comp(COMP).unwrap().layer(CLIP).unwrap().effects().unwrap();
+        fx.groups().filter(|g| matches!(&g.kind, GroupKind::Effect { effect } if effect.contains("grain"))).map(|g| format!("{g:?}")).collect()
+    };
+    assert_eq!(grain(&unopened).len(), 3);
+    assert!(grain(&unopened).iter().zip(grain(&s.project)).all(|(a, b)| *a != b));
+
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before);
+    let mut s = open(&s.project.to_json());
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before, "saved and reopened");
+
+    // A changed control above the brush, old or new, clears its analysis; undo brings it back.
+    for (path, value) in [
+        ("effects/#4/tweaking/intensity", json!(2.0)),
+        ("effects/#4/application/channelBalance/redShadows", json!(2.0)),
+        ("effects/#5/sampling/sourceFrame", json!(0)),
+        ("effects/#5/blendWithOriginal/amount", json!(50)),
+        ("effects/#6/fineTuning/chromaSuppression", json!(1.0)),
+        ("effects/#6/sampling/samplingProcess", json!(1)),
+    ] {
+        s.execute_checked("prop.set", json!({"layer": CLIP.0, "path": path, "value": value})).unwrap();
+        let after = saved(&s);
+        assert_eq!(after[2].0, "", "{path}");
+        assert_ne!(after[2].1, before[2].1, "{path}");
+        s.execute_checked("edit.undo", json!({})).unwrap();
+        assert_eq!(saved(&s), before, "{path} undone");
+    }
 }
 
 /// The text keys are made from today, written field by field (#3536). It changes only when this
