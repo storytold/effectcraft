@@ -15,10 +15,26 @@ Queue are checked against the files they write (the open project's, the queued o
 `renderQueue.add`, `render.preRender` and `file.createProxy` without an output file need a saved
 project, since an unsaved one's default output would go to the home folder (#2479). In a headless
 session the footage a project names, and what an imported file pulls in, is read only inside the
-roots too: footage outside them shows as missing (#2131). Scripts
+roots too: footage outside them shows as missing (#2131), and the files the app writes for itself
+(the images of an imported vector or Lottie file and a template's media go beside the file they
+came from) are written only inside a write root: from a file in a read-only root such an import
+succeeds without that media and says so in its `warnings`, so copy the file into a write root
+first. A file is written only when the link target and the entry's own place both sit inside a
+write root, on the command path and in the app's own file writes: a write replaces a link instead
+of writing through it, so a link in a read root that leads into a write root is refused. A storage
+overflow folder set with `renderQueue.setOverflowFolders` must hold no symbolic link that leads out
+of the write roots, since an overflowing frame is written through whatever link sits at its name.
+The same check runs again before a Render Queue render or Save Current Preview that can overflow
+(a storage quota is active and, for the queue, a queued item has Use Storage Overflow on), for
+folders an opened project carries and links added later; there a blank or padded folder entry is
+refused, since it would be a path relative to the process's folder. Content-aware fill needs `outputDir` inside a write root. Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
 `ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.
+
+What the roots do not cover: a path is resolved when it is checked and opened as given a moment
+later, so a symbolic link inside a root that something else swaps for one leading out of it in
+between is followed. Give an agent only roots that no other process writes to.
 
 The server provides the same core conventions as FilmCraft #28:
 

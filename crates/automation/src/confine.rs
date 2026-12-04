@@ -9,7 +9,8 @@
 //! Render Queue) are checked against where they would write. Queueing a render without naming
 //! its output needs a saved project, because the default output of an unsaved one is the home
 //! folder. In a headless session the footage and other files a project or an imported file names
-//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]). Commands that run
+//! are read only inside the roots ([`ConfinedFootage`], [`ConfinedServices`]), and the files the
+//! app writes for itself are written only inside a write root. Commands that run
 //! code or open other applications (scripts, ScriptUI panels and the events that reach them,
 //! Execute File, effect helpers, Reveal in Finder…) are refused while confined, as is granting scripts the file
 //! and network access the user withheld.
@@ -124,6 +125,8 @@ const READS: &[(&str, &[&str])] = &[
     ("file.checkOutput", &["path"]),
     // Reads the template at `path`; what it writes is in `MIXED_WRITES`.
     ("templates.create", &["path"]),
+    // Reads the ICC profile at `icc` (`""` clears it).
+    ("view.customRgb", &["icc"]),
 ];
 
 /// Commands that read some parameters (listed in [`READS`]) and write others.
@@ -156,6 +159,12 @@ const WRITES: &[(&str, &[&str])] = &[
     ("help.exportRepro", &["path"]),
     // `path` / `output` may also be a file-name template, as for render.preRender.
     ("file.createProxy", &["path", "output"]),
+    // The fill's frames, and the spill beside them, are written to this folder (a relative one
+    // is the process's).
+    ("contentFill.generate", &["outputDir"]),
+    ("layer.newContentAwareFill", &["outputDir"]),
+    // Where a render goes on when its output volume is full: not a path the queue lists.
+    ("renderQueue.setOverflowFolders", &["folders"]),
 ];
 
 /// Commands that write where they are not told: the project's file, the Render Queue's outputs.
@@ -175,6 +184,10 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
+    /// The project's storage overflow folders and whether a storage quota is active
+    /// (`renderQueue.list`): Save Current Preview renders with Use Storage Overflow on, so with a
+    /// quota its frames can go on in those folders.
+    PreviewOverflow,
 }
 
 impl Confinement {
@@ -209,6 +222,22 @@ impl Confinement {
         }
         let real = resolve(p).ok_or_else(|| denied("it can't be resolved"))?;
         if self.roots(access).any(|r| real.starts_with(r)) { Ok(real) } else { Err(denied("it is outside the automation roots")) }
+    }
+
+    /// The entry at `path` itself (its folder resolved, its own name kept) is inside a write root.
+    /// A file write may replace that entry instead of writing through it (a temporary file renamed
+    /// over it), so a link in a read root that leads into a write root does not make its own place
+    /// writable. A folder is written into, not replaced.
+    fn check_own_place(&self, path: &str) -> Result<()> {
+        let p = Path::new(path);
+        if p.is_dir() {
+            return Ok(());
+        }
+        let entry = p.parent().and_then(resolve).zip(p.file_name()).map(|(dir, name)| dir.join(name));
+        if entry.is_some_and(|e| self.write.iter().any(|w| e.starts_with(w))) {
+            return Ok(());
+        }
+        Err(Error::BadArgs(format!("cannot write `{path}`: it is a link whose own place is outside the automation write roots, and writing replaces it there")))
     }
 
     /// A render output's folder holds no symbolic link that leads outside the write roots. An
@@ -260,6 +289,14 @@ impl Confinement {
         Ok(())
     }
 
+    /// A storage overflow folder is inside a write root and holds no symbolic link that leads
+    /// outside them: a frame that overflows is written to the output's file name directly in it
+    /// (`<folder>/f_00001.png`), through whatever link sits at that name.
+    fn check_overflow_folder(&self, folder: &str) -> Result<()> {
+        let real = self.check(folder, Access::Write)?;
+        self.check_no_outward_links(&real, folder)
+    }
+
     /// `dir` holds no symbolic link that leads outside the write roots.
     fn check_no_outward_links(&self, dir: &Path, output: &str) -> Result<()> {
         // A folder that does not exist yet holds no link; one that can't be listed might.
@@ -302,7 +339,11 @@ impl Confinement {
         }
         if id == "engine.batch" {
             for step in params.get("steps").and_then(Value::as_array).into_iter().flatten() {
-                let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else { continue };
+                // The engine reads the id the same way and refuses a step without one, but a
+                // step this check does not understand is not one it may wave through.
+                let Some(inner) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) else {
+                    return Err(Error::BadArgs("a step in a batch needs `command` (a command id) while file access is confined".into()));
+                };
                 let inner_params = step.get("params").cloned().unwrap_or(Value::Null);
                 // A whole `params` given as a `$N` reference becomes an earlier step's result
                 // only as the batch runs, so none of its file paths would have been checked
@@ -341,13 +382,26 @@ impl Confinement {
                 v => vec![v],
             };
             for p in paths {
-                // A Render Queue output may name a template instead of a file.
+                // A Render Queue output may name a template instead of a file, but not one that
+                // is a drive, home or `file:` form: the render would resolve it elsewhere.
                 match p.as_str() {
-                    Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) => {}
+                    // The engine trims each overflow folder and skips blank and non-string entries.
+                    Some(s) if id == "renderQueue.setOverflowFolders" => {
+                        if !s.trim().is_empty() {
+                            self.check_overflow_folder(s.trim())?;
+                        }
+                    }
+                    None if id == "renderQueue.setOverflowFolders" => {}
+                    // An empty `icc` takes the profile away.
+                    Some(s) if id == "view.customRgb" && s.trim().is_empty() => {}
+                    Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) && !looks_absolute(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
                         self.check(s, access)?;
-                        if QUEUES_AN_OUTPUT.contains(&id) || id.starts_with("renderQueue.") {
+                        if access == Access::Write {
+                            self.check_own_place(s)?;
+                        }
+                        if QUEUES_AN_OUTPUT.contains(&id) || (id.starts_with("renderQueue.") && id != "renderQueue.setOverflowFolders") {
                             self.check_render_folder(s)?;
                         }
                     }
@@ -361,6 +415,7 @@ impl Confinement {
             if let Some(p) = params.get(*key).filter(|v| !v.is_null()) {
                 let p = p.as_str().ok_or_else(|| Error::BadArgs(format!("`{id}`: `{key}` must be a path")))?;
                 self.check(p, Access::Write)?;
+                self.check_own_place(p)?;
             }
         }
         // Any other absolute path the command is given.
@@ -379,6 +434,11 @@ impl Confinement {
         if id == "help.exportRepro" && params.get("path").and_then(Value::as_str).is_none() {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
         }
+        // The default folder of a fill is the system's temporary folder or one beside the project,
+        // which only the engine knows: name it.
+        if matches!(id, "contentFill.generate" | "layer.newContentAwareFill") && params.get("outputDir").and_then(Value::as_str).is_none() {
+            return Err(Error::BadArgs(format!("`{id}`: give `outputDir` inside an automation write root while file access is confined")));
+        }
         let mut lookups = vec![];
         // An output the agent did not name is derived from where the project sits: the Default
         // Output Folder preference when that is set, beside the project file otherwise — and the
@@ -387,6 +447,9 @@ impl Confinement {
         // the engine's precedence, so an unsaved project is told to name its output instead.
         if QUEUES_AN_OUTPUT.contains(&id) && !gave_a_file {
             lookups.push(Lookup::QueueDefault);
+        }
+        if id == "render.saveCurrentPreview" {
+            lookups.push(Lookup::PreviewOverflow);
         }
         if IMPLICIT_WRITES.contains(&id) && !(given && id == "file.save") {
             lookups.push(if id == "file.save" || id == "file.incrementAndSave" { Lookup::ProjectFile } else { Lookup::RenderOutputs });
@@ -398,8 +461,9 @@ impl Confinement {
     pub fn check_lookup(&self, lookup: &Lookup, found: &Value) -> Result<()> {
         match lookup {
             Lookup::ProjectFile => match found.get("path").and_then(Value::as_str) {
-                // Increment and Save writes beside it.
-                Some(p) => self.check(p, Access::Write).map(drop),
+                // Save replaces it and Increment and Save writes beside it: both where the entry
+                // itself sits, not where a link there leads.
+                Some(p) => self.check(p, Access::Write).and_then(|_| self.check_own_place(p)),
                 None => Err(Error::BadArgs("the project has no file yet: give `path` (Save As) inside an automation write root".into())),
             },
             // A saved project's default output sits beside it, and rendering checks it then.
@@ -423,9 +487,33 @@ impl Confinement {
                         self.check(p, Access::Write)?;
                     }
                 }
+                // Where frames go when the output volume is full: set by the agent (checked then)
+                // or carried in an opened project, and a link may have appeared there since. Only
+                // a render that can overflow writes there: a storage quota is active and a queued
+                // item has Use Storage Overflow on (a finished item stays ticked but is not
+                // rendered again).
+                let queued = |it: &&Value| it.get("render").and_then(Value::as_bool) != Some(false) && it.get("status").and_then(Value::as_str) == Some("Queued");
+                if items.iter().filter(queued).any(|it| it.get("settings").and_then(|s| s.get("storage_overflow")).and_then(Value::as_bool) != Some(false)) {
+                    self.check_overflow_folders(found)?;
+                }
                 Ok(())
             }
+            // The preview's item always has Use Storage Overflow on.
+            Lookup::PreviewOverflow => self.check_overflow_folders(found),
         }
+    }
+
+    /// With a storage quota active (`storageQuota` in `renderQueue.list`), each of the project's
+    /// `overflowFolders` as the exporter joins it: unchanged, so a blank or padded entry (which an
+    /// opened project may carry) is a relative path and refused.
+    fn check_overflow_folders(&self, found: &Value) -> Result<()> {
+        if found.get("storageQuota").and_then(Value::as_bool) != Some(true) {
+            return Ok(());
+        }
+        for folder in found.get("overflowFolders").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+            self.check_overflow_folder(folder)?;
+        }
+        Ok(())
     }
 }
 
@@ -586,7 +674,9 @@ impl FootageSource for ConfinedFootage {
 
 /// The session's file reads, only inside the read roots: what a project or an imported file
 /// pulls in by itself (an SVG's or Lottie's images, a timeline's media) is checked like a path
-/// the agent gives. Writes are left to the command checks.
+/// the agent gives. So are the files the app writes for itself (the images of an imported vector
+/// or Lottie file and a template's media go beside the file they came from): only inside a write
+/// root.
 pub struct ConfinedServices {
     inner: Arc<dyn Services>,
     confinement: Confinement,
@@ -600,6 +690,16 @@ impl ConfinedServices {
     fn inside(&self, path: &str) -> bool {
         self.confinement.check(path, Access::Read).is_ok()
     }
+
+    /// `path` may be written: it is inside a write root, and so is the entry at `path` itself. A
+    /// writer may replace that entry instead of writing through it (`atomic_write` renames a
+    /// temporary file over it), so a link in a read root that leads into a write root does not
+    /// make its own place writable.
+    fn may_write(&self, path: &str) -> std::io::Result<()> {
+        let denied = |e: Error| std::io::Error::new(std::io::ErrorKind::PermissionDenied, e.to_string());
+        self.confinement.check(path, Access::Write).map_err(denied)?;
+        self.confinement.check_own_place(path).map_err(denied)
+    }
 }
 
 impl Services for ConfinedServices {
@@ -612,6 +712,7 @@ impl Services for ConfinedServices {
         self.inner.file_fingerprint(path)
     }
     fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.may_write(path)?;
         self.inner.write_file(path, data)
     }
     fn exists(&self, path: &str) -> bool {
@@ -621,6 +722,8 @@ impl Services for ConfinedServices {
         if self.inside(path) { self.inner.stamp(path) } else { None }
     }
     fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        // Before the inner one creates the file's folder.
+        self.may_write(path)?;
         self.inner.store_file(path, data)
     }
     fn list_dir(&self, dir: &str) -> Vec<String> {
@@ -636,9 +739,10 @@ impl Services for ConfinedServices {
 
 /// Whether a `prefs.set` key reaches the Scripting page. `Prefs::set` turns the key into a JSON
 /// pointer (`key.replace('.', "/")`), so `scripting/allowScriptsWriteFiles` resolves as well as
-/// the dotted spelling, and the page on its own replaces every setting on it.
+/// the dotted spelling, and the page on its own replaces every setting on it. Any segment counts,
+/// not only the first: a leading separator or space must not hide the page.
 fn is_scripting_pref(key: &str) -> bool {
-    key.split(['.', '/']).next().is_some_and(|page| page.eq_ignore_ascii_case("scripting"))
+    key.split(['.', '/']).any(|segment| segment.trim().eq_ignore_ascii_case("scripting"))
 }
 
 /// The settings `prefs.set` is given: `key`, and the keys of `values`.
@@ -667,6 +771,13 @@ fn looks_like_path(s: &str) -> bool {
     s.contains(['/', '\\']) || Path::new(s).extension().is_some()
 }
 
+/// Whether `s` is written as an absolute place: a root, `~`, a drive or a `file:` URL.
+fn looks_absolute(s: &str) -> bool {
+    let t = s.trim();
+    let drive = t.len() > 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') || drive || t.to_ascii_lowercase().starts_with("file:")
+}
+
 /// Strings in `v` (recursively, except under the top-level `skip` keys) that are absolute paths,
 /// `~` paths or `file:` URLs.
 fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
@@ -675,13 +786,7 @@ fn absolute_strings(v: &Value, skip: &[&str], out: &mut Vec<String>) {
             return;
         }
         match v {
-            Value::String(s) => {
-                let t = s.trim();
-                let drive = t.len() > 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
-                if t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') || drive || t.to_ascii_lowercase().starts_with("file:") {
-                    out.push(t.to_string());
-                }
-            }
+            Value::String(s) if looks_absolute(s) => out.push(s.trim().to_string()),
             Value::Array(a) => a.iter().for_each(|x| walk(x, out, depth + 1)),
             Value::Object(o) => o.values().for_each(|x| walk(x, out, depth + 1)),
             _ => {}
@@ -753,8 +858,24 @@ mod tests {
     /// (checked when the queue renders), or is listed in `NOT_FILES`.
     #[test]
     fn every_command_with_file_parameters_is_classified() {
-        const FILE_KEYS: &[&str] =
-            &["path", "paths", "folder", "file", "files", "dir", "directory", "output", "outputs", "source", "target", "projectPath", "footageDir"];
+        const FILE_KEYS: &[&str] = &[
+            "path",
+            "paths",
+            "folder",
+            "folders",
+            "file",
+            "files",
+            "dir",
+            "directory",
+            "output",
+            "outputs",
+            "outputDir",
+            "icc",
+            "source",
+            "target",
+            "projectPath",
+            "footageDir",
+        ];
         let mut missing = vec![];
         for spec in effectcraft_engine::command_specs() {
             let Some(params) = effectcraft_engine::commands::accepted_params(spec.params) else { continue };
@@ -1006,5 +1127,189 @@ mod tests {
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A frame that overflows is written to its file name directly in the overflow folder: a
+    /// link there that leads out of the write roots refuses the folder when it is set and, for
+    /// folders an opened project carries or links added later, when the queue renders with a
+    /// storage quota active (without one, nothing overflows).
+    #[cfg(unix)]
+    #[test]
+    fn overflow_folders_with_links_out_of_the_write_roots_are_refused() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (write, outside) = (tmp.path().join("out"), tmp.path().join("elsewhere"));
+        let spill = write.join("spill");
+        for d in [&spill, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(&[], std::slice::from_ref(&write)).unwrap();
+        let folder = spill.to_string_lossy().into_owned();
+        let set = json!({"folders": [folder.clone()]});
+        let queue = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
+        // Missing, empty, and holding a link inside the write root: fine.
+        let missing = json!({"folders": [write.join("later").to_string_lossy()]});
+        assert!(c.check_command("renderQueue.setOverflowFolders", &missing).is_ok());
+        assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_ok());
+        std::fs::write(write.join("kept.png"), b"x").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), spill.join("f_00002.png")).unwrap();
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_ok());
+        // Frame 1's overflow name leads outside: refused when set and when rendering.
+        std::os::unix::fs::symlink(outside.join("victim"), spill.join("f_00001.png")).unwrap();
+        assert!(c.check_command("renderQueue.setOverflowFolders", &set).is_err());
+        let e = c.check_lookup(&Lookup::RenderOutputs, &queue).unwrap_err().to_string();
+        assert!(e.contains("f_00001.png"), "{e}");
+        let no_quota =
+            json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": false, "overflowFolders": [folder.clone()]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &no_quota).is_ok());
+        // Only queued items render: a finished one that would overflow doesn't count.
+        let done = json!({"items": [{"status": "Done", "settings": {"storage_overflow": true}}, {"status": "Queued", "settings": {"storage_overflow": false}}], "storageQuota": true, "overflowFolders": [folder.clone()]});
+        assert!(c.check_lookup(&Lookup::RenderOutputs, &done).is_ok());
+        // Save Current Preview overflows like a queued item with a quota active, and not without.
+        let preview = json!({"path": write.join("preview.mov").to_string_lossy()});
+        assert_eq!(c.check_command("render.saveCurrentPreview", &preview).unwrap(), [Lookup::PreviewOverflow]);
+        assert!(c.check_lookup(&Lookup::PreviewOverflow, &queue).is_err());
+        assert!(c.check_lookup(&Lookup::PreviewOverflow, &no_quota).is_ok());
+        // An opened project's blank or padded entry is joined as it is, relative to the process's
+        // folder: refused, not trimmed or skipped.
+        std::fs::remove_file(spill.join("f_00001.png")).unwrap();
+        for entry in [String::new(), format!(" {folder} ")] {
+            let queue = json!({"items": [{"status": "Queued", "settings": {"storage_overflow": true}}], "storageQuota": true, "overflowFolders": [entry]});
+            assert!(c.check_lookup(&Lookup::RenderOutputs, &queue).is_err(), "{entry:?}");
+        }
+    }
+
+    /// The app's own writes replace the entry at the path (a temporary file renamed over it), so
+    /// a link in a read root that leads to a file in a write root is not written: the new file
+    /// would land in the read root. A link inside the write root still is.
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_read_root_into_a_write_root_is_not_written() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write) = (tmp.path().join("in"), tmp.path().join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(write.join("kept.png"), b"old").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), read.join("animation_img0.png")).unwrap();
+        std::os::unix::fs::symlink(write.join("kept.png"), write.join("alias.png")).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let services = ConfinedServices::new(Arc::new(effectcraft_engine::FsServices), c);
+        let link = read.join("animation_img0.png");
+        assert!(services.write_file(&link.to_string_lossy(), b"new").is_err());
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link in the read root is left as it was");
+        services.write_file(&write.join("alias.png").to_string_lossy(), b"new").unwrap();
+    }
+
+    /// Writes that don't go through the file services (Save As, a timeline export's staging
+    /// beside its file) are refused up front too when the path is a link in a read root that leads
+    /// into a write root; a link inside the write root is still accepted.
+    #[cfg(unix)]
+    #[test]
+    fn a_command_writing_to_a_link_in_a_read_root_is_refused() {
+        use serde_json::json;
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write) = (tmp.path().join("in"), tmp.path().join("out"));
+        for d in [&read, &write] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(write.join("kept.ecproj"), b"old").unwrap();
+        std::os::unix::fs::symlink(write.join("kept.ecproj"), read.join("link.ecproj")).unwrap();
+        std::os::unix::fs::symlink(write.join("kept.ecproj"), write.join("alias.ecproj")).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let e = c.check_command("file.saveAs", &json!({"path": read.join("link.ecproj").to_string_lossy()})).unwrap_err().to_string();
+        assert!(e.contains("own place"), "{e}");
+        assert!(c.check_command("file.saveAs", &json!({"path": write.join("alias.ecproj").to_string_lossy()})).is_ok());
+    }
+
+    /// Gaps in the file checks of a confined session (#4363), one case table each: the files the
+    /// app writes for itself (`write_file`, `store_file`), a folder parameter no table listed, a
+    /// Render Queue output that is a drive, home or `file:` form without a separator or extension,
+    /// a batch step without a command, and a `prefs.set` key that does not start with the page.
+    #[test]
+    fn file_checks_a_confined_session_was_missing_are_made() {
+        use serde_json::json;
+        use std::sync::Mutex;
+
+        /// Notes the writes it is let through, touching no disk.
+        #[derive(Default)]
+        struct Noting(Mutex<Vec<String>>);
+        impl Services for Noting {
+            fn read_file(&self, _: &str) -> std::io::Result<Vec<u8>> {
+                Ok(vec![])
+            }
+            fn write_file(&self, path: &str, _: &[u8]) -> std::io::Result<()> {
+                self.0.lock().unwrap().push(path.to_string());
+                Ok(())
+            }
+            fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+                self.write_file(path, data)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (read, write, outside) = (tmp.path().join("in"), tmp.path().join("out"), tmp.path().join("elsewhere"));
+        for d in [&read, &write, &outside] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let c = Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap();
+        let p = |d: &std::path::Path, f: &str| d.join(f).to_string_lossy().into_owned();
+
+        // 2: what an import writes beside its source goes only into a write root.
+        let noting = Arc::new(Noting::default());
+        let services = ConfinedServices::new(noting.clone(), c.clone());
+        let allowed = p(&write, "a.png");
+        for bad in ["a.png".to_string(), p(&read, "a.png"), p(&outside, "a.png")] {
+            assert!(services.write_file(&bad, b"x").is_err(), "write_file {bad}");
+            assert!(services.store_file(&bad, b"x").is_err(), "store_file {bad}");
+        }
+        services.write_file(&allowed, b"x").unwrap();
+        services.store_file(&allowed, b"x").unwrap();
+        assert_eq!(*noting.0.lock().unwrap(), [allowed.clone(), allowed], "only the write root's file reached the host");
+
+        // 3: folders the tables did not list, relative or outside a write root.
+        for id in ["contentFill.generate", "layer.newContentAwareFill"] {
+            for bad in ["fill".to_string(), p(&read, "fill"), p(&outside, "fill")] {
+                assert!(c.check_command(id, &json!({"outputDir": bad})).is_err(), "{id} outputDir={bad}");
+            }
+            assert!(c.check_command(id, &json!({"outputDir": p(&write, "fill")})).is_ok(), "{id} in a write root");
+            // Left out, the fill goes to a default folder only the engine knows.
+            assert!(c.check_command(id, &json!({})).is_err(), "{id} without outputDir");
+        }
+        let overflow = |folders: Vec<String>| c.check_command("renderQueue.setOverflowFolders", &json!({"folders": folders}));
+        for bad in [vec!["spill".to_string()], vec![p(&outside, "spill")], vec![p(&write, "spill"), p(&read, "spill")]] {
+            assert!(overflow(bad.clone()).is_err(), "overflow folders {bad:?}");
+        }
+        // As the engine reads the list: entries are trimmed, blank and non-string ones skipped.
+        assert!(overflow(vec![p(&write, "spill")]).is_ok());
+        assert!(overflow(vec![format!(" {} ", p(&write, "spill")), "  ".to_string()]).is_ok());
+        assert!(c.check_command("renderQueue.setOverflowFolders", &json!({"folders": [7, null, p(&write, "spill")]})).is_ok());
+        // `view.customRgb` reads the ICC profile it is given; an empty one clears it.
+        for bad in ["a.icc".to_string(), p(&outside, "a.icc")] {
+            assert!(c.check_command("view.customRgb", &json!({"icc": bad})).is_err(), "icc={bad}");
+        }
+        assert!(c.check_command("view.customRgb", &json!({"icc": p(&read, "a.icc")})).is_ok());
+        assert!(c.check_command("view.customRgb", &json!({"icc": ""})).is_ok());
+
+        // 4: a template name is let through, a drive, home or `file:` form is checked as a path.
+        for id in ["render.preRender", "file.createProxy"] {
+            for bad in ["C:evil", "~evil", "file:evil"] {
+                assert!(c.check_command(id, &json!({"output": bad})).is_err(), "{id} output={bad}");
+            }
+            assert!(c.check_command(id, &json!({"output": "[compName]_out"})).is_ok(), "{id} template name");
+        }
+
+        // 5: a batch step the check cannot read an id from.
+        for step in [json!({"params": {"path": p(&write, "x.ecproj")}}), json!("file.save"), json!({"command": 7})] {
+            assert!(c.check_command("engine.batch", &json!({"steps": [step.clone()]})).is_err(), "step {step}");
+        }
+
+        // 6: the Scripting page behind a leading separator or space.
+        for key in [".scripting.allowScriptsWriteFiles", "/scripting/allowScriptsWriteFiles", " scripting"] {
+            for params in [json!({"key": key, "value": true}), json!({"values": {key: true}})] {
+                assert!(c.check_command("prefs.set", &params).is_err(), "{params}");
+            }
+        }
+        assert!(c.check_command("prefs.set", &json!({"key": "general.showToolTips", "value": false})).is_ok());
     }
 }

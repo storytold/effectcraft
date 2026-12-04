@@ -923,14 +923,17 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
     let stem = pp.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Template".into());
     let media_dir = dir.join(format!("{stem} Media"));
     let mut written = std::collections::HashMap::new();
+    let mut unwritten: Vec<String> = vec![];
     for (k, v) in entries.iter().filter(|(k, _)| k.starts_with("media/")) {
         let Some(out) = template_media_path(&media_dir, k) else { continue };
-        if let Some(parent) = out.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
         let out_s = out.to_string_lossy().to_string();
-        if s.services.write_file(&out_s, v).is_ok() {
-            written.insert(k.clone(), out_s);
+        // `store_file` makes the folder itself, after the host has agreed to the write: a
+        // confined session's read root must not get an empty `<stem> Media` folder.
+        match s.services.store_file(&out_s, v) {
+            Ok(()) => {
+                written.insert(k.clone(), out_s);
+            }
+            Err(e) => unwritten.push(format!("{out_s}: {e}")),
         }
     }
     for it in sub.items.values_mut() {
@@ -972,7 +975,16 @@ fn import_template(s: &mut Session, p: &Value) -> Result<Value> {
         layer = r["layer"].clone();
     }
     s.toast(format!("Imported template “{name}”"));
-    Ok(json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name}))
+    let mut reply = json!({"comp": new_comp.0, "items": ids, "layer": layer, "name": name});
+    // The media goes beside the template: where that is read-only (outside a write root of a
+    // confined session), the footage stays missing, and the import says so.
+    if let Some(first) = unwritten.first() {
+        reply["warnings"] = json!([format!(
+            "{} media file(s) could not be written beside {path} and are missing; copy the template to a writable folder first (first: {first})",
+            unwritten.len()
+        )]);
+    }
+    Ok(reply)
 }
 
 /// Read a template's manifest without importing it (Essential Graphics / agents).

@@ -868,7 +868,9 @@ fn list(s: &mut Session, _: &Value) -> Result<Value> {
         s.poll_render();
     }
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
-    Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+    Ok(
+        json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress(), "overflowFolders": s.project.render_prefs.overflow_folders, "storageQuota": s.storage_quota.is_some()}),
+    )
 }
 
 fn formats(s: &mut Session, _: &Value) -> Result<Value> {
