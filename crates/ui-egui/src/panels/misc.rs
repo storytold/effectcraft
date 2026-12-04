@@ -415,8 +415,8 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
     // Proportional Scrubbing (Ctrl+Alt / Cmd+Opt): the change spreads over the selected layers by
     // selection order, as in the Timeline.
     let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-    // Linked channels move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
-    let linked = app.ui.timeline.is_linked(uid, false) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
+    // Linked channels (on by default, #4077) move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
+    let linked = app.ui.timeline.is_linked(uid, true) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
     let mut actions: Vec<serde_json::Value> = vec![];
     // A scrub ended this frame: the edits below still join its undo step, the next scrub starts
     // another (#3234 review).
@@ -446,9 +446,18 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
             // The fields show the value after the expression; `prop.set` writes (and a scrub takes
             // its change from) the keyframed value under it. So each channel is that value moved
             // by the change the edit makes to what is shown (every selected layer then moves by
-            // it), except a typed channel, which is set as typed.
-            let value: Vec<f64> =
-                value.iter().zip(values.iter().zip(raw)).enumerate().map(|(e, (n, (shown, r)))| if e == d && !scrub { *n } else { r + (n - shown) }).collect();
+            // it), except a typed channel, which is set as typed. A linked channel then follows by
+            // the typed channel's change to that value, as on the other selected layers.
+            let value: Vec<f64> = value
+                .iter()
+                .zip(values.iter().zip(raw))
+                .enumerate()
+                .map(|(e, (n, (shown, r)))| match (e == d, scrub) {
+                    (true, false) => *n,
+                    (false, false) if linked => r + (nv - raw[d]),
+                    _ => r + (n - shown),
+                })
+                .collect();
             params["value"] = json!(value);
             actions.push(params);
         }
