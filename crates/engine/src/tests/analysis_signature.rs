@@ -103,7 +103,7 @@ fn legacy_roto_keys_hash_the_0_24_blurriness_range() {
     let blur = layer.effects().and_then(|fx| fx.groups().find(|g| is_blur(&g.kind))).expect("the fixture has a Gaussian Blur above the Roto Brush");
     let mut as_0_24 = blur.clone();
     as_0_24.get_mut("blurriness").unwrap().ui = ParamUi::Slider { min: 0.0, max: 3000.0, slider_min: 0.0, slider_max: 50.0, decimals: 1 };
-    assert_eq!(crate::analysis::frames_key::legacy::effect_text(blur), format!("{as_0_24:?}"));
+    assert_eq!(crate::analysis::frames_key::legacy::effect_text(blur, [0.0; 2]), format!("{as_0_24:?}"));
 }
 
 /// The text keys are made from today, written field by field (#3536). It changes only when this
