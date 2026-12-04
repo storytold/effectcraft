@@ -14,11 +14,21 @@ use craft_control::auth::App;
 /// The port the docs use for `effectcraft --control`.
 pub const DEFAULT_PORT: u16 = 9877;
 
+/// The token folder of a settings folder that isn't the platform's own ([`app`]).
+static MOVED_FOLDER: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+
 /// EffectCraft's control-channel files: `<settings folder>/control/<port>.token`, moved by
 /// `EFFECTCRAFT_CONTROL_DIR`; `EFFECTCRAFT_CONTROL_TOKEN` sets the token itself, for both the app
 /// and its clients (test harnesses, sandboxes whose settings folder the client can't see).
-/// `settings` is the settings folder (`effectcraft_host::config_dir`).
-pub fn app(settings: fn() -> Option<PathBuf>) -> App {
+/// `settings` is the settings folder (`effectcraft_host::config_dir`); `platform_folder`: it is the
+/// platform's per-user folder, not one `EFFECTCRAFT_CONFIG_DIR`, portable mode or a Nightly
+/// profile chose. Only the platform's folder is known to be the user's own, so elsewhere the
+/// token goes in only once the file is restricted to the user (on Windows a timed-out `icacls`
+/// then counts as a failure, as in a folder `EFFECTCRAFT_CONTROL_DIR` names).
+pub fn app(settings: fn() -> Option<PathBuf>, platform_folder: bool) -> App {
+    if !platform_folder {
+        let _ = MOVED_FOLDER.set(settings().map(|dir| dir.join("control")));
+    }
     App { name: "EffectCraft", data_dir: settings, env, utc, default_port: DEFAULT_PORT }
 }
 
@@ -34,7 +44,12 @@ pub fn launch_token(app: &App) -> Result<String, String> {
 }
 
 fn env(name: &str) -> Option<OsString> {
-    std::env::var_os(format!("EFFECTCRAFT_{name}"))
+    let set = std::env::var_os(format!("EFFECTCRAFT_{name}")).filter(|v| !v.is_empty());
+    match name {
+        // A moved settings folder is as unknown as a folder the variable names.
+        "CONTROL_DIR" => set.or_else(|| MOVED_FOLDER.get().cloned().flatten().map(PathBuf::into_os_string)),
+        _ => set,
+    }
 }
 
 /// `secs` since the Unix epoch as a UTC time, for "the token file was written at …".

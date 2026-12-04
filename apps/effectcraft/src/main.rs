@@ -165,7 +165,10 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 /// `effectcraft-cli --bridge PORT` finds it. The file is removed when the app ends. Without a
 /// file and without the variable no client could connect, so the launch stops instead.
 fn control_auth(port: u16) -> Result<(String, Option<craft_control::auth::TokenFile>), String> {
-    let app = effectcraft_automation::control_token::app(effectcraft_host::config_dir);
+    let app = effectcraft_automation::control_token::app(
+        effectcraft_host::config_dir,
+        effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+    );
     let token = effectcraft_automation::control_token::launch_token(&app)?;
     let written = app
         .token_path(port)

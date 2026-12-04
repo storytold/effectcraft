@@ -107,9 +107,14 @@ impl SignInDeadline {
         Self { stream, until: Some(std::time::Instant::now() + deadline) }
     }
 
+    /// What is left of the deadline (`None` once signed in); zero once it has passed.
+    fn left(&self) -> Option<Duration> {
+        self.until.map(|until| until.saturating_duration_since(std::time::Instant::now()))
+    }
+
     /// Whether the deadline hasn't passed yet.
     fn in_time(&self) -> bool {
-        self.until.is_none_or(|until| std::time::Instant::now() < until)
+        self.left().is_none_or(|left| !left.is_zero())
     }
 
     fn signed_in(&mut self) -> std::io::Result<()> {
@@ -140,20 +145,29 @@ fn authenticate(reader: &mut BufReader<SignInDeadline>, out: &mut TcpStream, tok
     let mut handshake = ServerHandshake::new();
     let mut buf = Vec::new();
     loop {
+        // Not UTF-8: not a sign-in, and decoding it lossily would only make the reply longer.
         let line = match read_bounded_line(reader, &mut buf, AUTH_LINE) {
-            Ok(true) => String::from_utf8_lossy(&buf).into_owned(),
+            Ok(true) => match String::from_utf8(std::mem::take(&mut buf)) {
+                Ok(line) => line,
+                Err(_) => return false,
+            },
             Ok(false) | Err(_) => return false,
         };
         if line.trim().is_empty() {
             continue;
         }
         let (reply, step) = handshake.reply(&line, token);
-        if writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
+        // The reply is bounded by the deadline too: a client that doesn't read it can't hold the
+        // connection by filling the send buffer.
+        let left = reader.get_ref().left().unwrap_or_default();
+        if left.is_zero() || out.set_write_timeout(Some(left)).is_err() || writeln!(out, "{reply}").and_then(|()| out.flush()).is_err() {
             return false;
         }
         match step {
             // A sign-in that arrived after the deadline doesn't count.
-            AuthStep::Authenticated => return reader.get_ref().in_time() && reader.get_mut().signed_in().is_ok(),
+            AuthStep::Authenticated => {
+                return reader.get_ref().in_time() && reader.get_mut().signed_in().is_ok() && out.set_write_timeout(None).is_ok();
+            }
             AuthStep::Challenged => {}
             AuthStep::Rejected => return false,
         }

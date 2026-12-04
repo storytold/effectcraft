@@ -297,7 +297,7 @@ static CONTROL_SETTINGS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new
 fn the_bridge_reads_the_control_token_the_app_keeps_for_its_port() {
     let settings = CONTROL_SETTINGS.get_or_init(|| temp("control-token"));
     // No `EFFECTCRAFT_CONTROL_TOKEN` from the machine running the tests.
-    let app = craft_control::auth::App { env: |_| None, ..crate::control_token::app(|| CONTROL_SETTINGS.get().cloned()) };
+    let app = craft_control::auth::App { env: |_| None, ..crate::control_token::app(|| CONTROL_SETTINGS.get().cloned(), true) };
     let token = generate_token().unwrap();
     let (port, seen) = fake_window(token.clone());
     let mut b = Backend::bridge(&port.to_string(), crate::SignIn::Control(app)).unwrap();

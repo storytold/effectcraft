@@ -491,7 +491,10 @@ fn backend(args: &Args, default_demo: bool) -> Result<Backend, Failure> {
             return usage_err("--bridge drives the running app's project; use `exec file.open` to open another");
         }
         // The app keeps a per-launch token for its port (#2122); read again on every connection.
-        let sign_in = effectcraft_automation::SignIn::Control(effectcraft_automation::control_token::app(effectcraft_host::config_dir));
+        let sign_in = effectcraft_automation::SignIn::Control(effectcraft_automation::control_token::app(
+            effectcraft_host::config_dir,
+            effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+        ));
         return Ok(Backend::bridge(addr, sign_in)?);
     }
     let mut b = Backend::headless(session(args)?);
