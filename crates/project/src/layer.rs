@@ -766,12 +766,10 @@ impl Layer {
         }
         match &p.ui {
             ParamUi::Popup { options } => Some(options.as_slice().into()),
-            ParamUi::Hidden if matches!(p.value, Value::Enum(_)) => {
-                effect_parent?
-                    .props()
-                    .any(|sibling| matches!(sibling.ui, ParamUi::Layer) && layer_source_id(&sibling.match_id) == p.match_id)
-                    .then(|| LAYER_SOURCE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>().into())
-            }
+            ParamUi::Hidden if matches!(p.value, Value::Enum(_)) => effect_parent?
+                .props()
+                .any(|sibling| matches!(sibling.ui, ParamUi::Layer) && layer_source_id(&sibling.match_id) == p.match_id)
+                .then(|| LAYER_SOURCE_OPTIONS.iter().map(|label| (*label).to_owned()).collect::<Vec<_>>().into()),
             _ => None,
         }
     }
