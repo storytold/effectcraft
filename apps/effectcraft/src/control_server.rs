@@ -29,17 +29,24 @@ pub const MAX_CONNECTIONS: usize = 16;
 /// hundred bytes, so a client that hasn't shown the token can't make the app buffer megabytes.
 const AUTH_LINE: usize = 64 * 1024;
 
-/// Serves `127.0.0.1:port` to clients that prove they hold `token`.
-pub fn start(port: u16, ctx: egui::Context, token: String) -> Receiver<ControlRequest> {
-    let (tx, rx) = channel::<ControlRequest>();
-    let listener = match TcpListener::bind(("127.0.0.1", port)) {
-        Ok(l) => l,
+/// Binds `127.0.0.1:port`, before the launch's token is published: a launch that can't have the
+/// port must leave the token of the one that has it alone.
+pub fn bind(port: u16) -> Option<TcpListener> {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => Some(l),
         Err(e) => {
             log::error!("control server failed to bind 127.0.0.1:{port}: {e}");
-            return rx;
+            None
         }
-    };
-    log::info!("control server listening on 127.0.0.1:{port}");
+    }
+}
+
+/// Serves `listener` ([`bind`]) to clients that prove they hold `token`.
+pub fn start(listener: TcpListener, ctx: egui::Context, token: String) -> Receiver<ControlRequest> {
+    let (tx, rx) = channel::<ControlRequest>();
+    if let Ok(addr) = listener.local_addr() {
+        log::info!("control server listening on {addr}");
+    }
     std::thread::spawn(move || accept_loop(listener, tx, ctx, token));
     rx
 }
@@ -66,8 +73,8 @@ fn accept_loop(listener: TcpListener, tx: Sender<ControlRequest>, ctx: egui::Con
 
 fn serve(mut stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context, token: &str) {
     let Ok(read) = stream.try_clone() else { return };
-    let mut reader = BufReader::new(read);
-    if !authenticate(&mut reader, &mut stream, token, AUTH_DEADLINE) {
+    let mut reader = BufReader::new(SignInDeadline::new(read, AUTH_DEADLINE));
+    if !authenticate(&mut reader, &mut stream, token) {
         return;
     }
     serve_lines(reader, stream, |method, params| {
@@ -87,20 +94,52 @@ fn serve(mut stream: TcpStream, tx: &Sender<ControlRequest>, ctx: &egui::Context
     });
 }
 
+/// A connection's reads, which fail once its sign-in deadline has passed: checked before every
+/// read of the socket, so a client trickling a line without its end can't hold the connection
+/// past it either. Signed in, reads have no time limit, as before.
+struct SignInDeadline {
+    stream: TcpStream,
+    until: Option<std::time::Instant>,
+}
+
+impl SignInDeadline {
+    fn new(stream: TcpStream, deadline: Duration) -> Self {
+        Self { stream, until: Some(std::time::Instant::now() + deadline) }
+    }
+
+    /// Whether the deadline hasn't passed yet.
+    fn in_time(&self) -> bool {
+        self.until.is_none_or(|until| std::time::Instant::now() < until)
+    }
+
+    fn signed_in(&mut self) -> std::io::Result<()> {
+        self.until = None;
+        self.stream.set_read_timeout(None)
+    }
+}
+
+impl Read for SignInDeadline {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if let Some(until) = self.until {
+            let left = until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "not signed in in time"));
+            }
+            self.stream.set_read_timeout(Some(left))?;
+        }
+        self.stream.read(buf)
+    }
+}
+
 /// Runs the handshake (`craft_automation::security::ServerHandshake`: `auth {token}`, or
 /// `auth.challenge` then `auth {proof}`) until the client has proven it holds `token`; `false`
-/// when it didn't within `deadline` of connecting, however much it sent meanwhile, or sent
-/// anything else first. Nothing it sends before then reaches the app, and the connection then
-/// has no idle limit, as before (an agent's bridge may wait long between calls).
-fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &str, deadline: Duration) -> bool {
-    let until = std::time::Instant::now() + deadline;
+/// when it didn't before the reader's deadline ([`SignInDeadline`]), however much it sent
+/// meanwhile, or sent anything else first. Nothing it sends before then reaches the app, and the
+/// connection then has no idle limit, as before (an agent's bridge may wait long between calls).
+fn authenticate(reader: &mut BufReader<SignInDeadline>, out: &mut TcpStream, token: &str) -> bool {
     let mut handshake = ServerHandshake::new();
     let mut buf = Vec::new();
     loop {
-        let left = until.saturating_duration_since(std::time::Instant::now());
-        if left.is_zero() || reader.get_ref().set_read_timeout(Some(left)).is_err() {
-            return false;
-        }
         let line = match read_bounded_line(reader, &mut buf, AUTH_LINE) {
             Ok(true) => String::from_utf8_lossy(&buf).into_owned(),
             Ok(false) | Err(_) => return false,
@@ -113,7 +152,8 @@ fn authenticate(reader: &mut BufReader<TcpStream>, out: &mut TcpStream, token: &
             return false;
         }
         match step {
-            AuthStep::Authenticated => return reader.get_ref().set_read_timeout(None).is_ok(),
+            // A sign-in that arrived after the deadline doesn't count.
+            AuthStep::Authenticated => return reader.get_ref().in_time() && reader.get_mut().signed_in().is_ok(),
             AuthStep::Challenged => {}
             AuthStep::Rejected => return false,
         }
@@ -396,28 +436,27 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
     }
 
-    /// A client that never signs in loses its connection at the deadline, however it trickles.
+    /// A client that never signs in loses its connection at the deadline, however it trickles:
+    /// blank lines, or one line a byte at a time without its end.
     #[test]
     fn a_client_that_does_not_sign_in_in_time_is_dropped() {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = std::thread::spawn(move || {
-            let (mut s, _) = listener.accept().unwrap();
-            let mut reader = BufReader::new(s.try_clone().unwrap());
-            authenticate(&mut reader, &mut s, TOKEN, Duration::from_millis(300))
-        });
-        let mut c = TcpStream::connect(addr).unwrap();
-        let started = std::time::Instant::now();
-        // Blank lines keep arriving, but none signs in.
-        while !server.is_finished() && started.elapsed() < Duration::from_secs(5) {
-            let _ = c.write_all(
-                b"
-",
-            );
-            std::thread::sleep(Duration::from_millis(50));
+        for trickle in [&b"\n"[..], b"{"] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut s, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(SignInDeadline::new(s.try_clone().unwrap(), Duration::from_millis(300)));
+                authenticate(&mut reader, &mut s, TOKEN)
+            });
+            let mut c = TcpStream::connect(addr).unwrap();
+            let started = std::time::Instant::now();
+            while !server.is_finished() && started.elapsed() < Duration::from_secs(5) {
+                let _ = c.write_all(trickle);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(!server.join().unwrap(), "the client was let in without the token");
+            assert!(started.elapsed() < Duration::from_secs(5), "the deadline didn't hold for {trickle:?}");
         }
-        assert!(!server.join().unwrap(), "the client was let in without the token");
-        assert!(started.elapsed() < Duration::from_secs(5), "the deadline didn't hold");
     }
 
     #[test]

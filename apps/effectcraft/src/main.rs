@@ -436,8 +436,11 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
         }
     }
     let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
-    // `--control`: the launch's token, kept for its clients until the app ends (#2122).
-    let (control_token, _token_file) = match control_port.map(control_auth).transpose() {
+    // `--control`: the port first, then the launch's token, kept for its clients until the app
+    // ends (#2122). A launch that can't have the port runs without the channel, as before, and
+    // leaves the token of the launch that has it alone.
+    let control_listener = control_port.and_then(control_server::bind);
+    let (control_token, _token_file) = match control_port.filter(|_| control_listener.is_some()).map(control_auth).transpose() {
         Ok(Some((token, file))) => (Some(token), file),
         Ok(None) => (None, None),
         Err(e) => {
@@ -664,9 +667,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let (Some(port), Some(token)) = (control_port, control_token) {
+            if let (Some(listener), Some(token)) = (control_listener, control_token) {
                 disable_app_nap();
-                let rx = control_server::start(port, cc.egui_ctx.clone(), token);
+                let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
             }
             // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
