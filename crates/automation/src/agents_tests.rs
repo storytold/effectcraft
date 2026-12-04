@@ -193,6 +193,22 @@ fn the_commands_folders_bind_calls_to_the_window_too() {
 }
 
 #[test]
+fn a_command_that_gives_only_a_read_folder_gets_no_write_folder_when_headless() {
+    let dir = temp("partial");
+    let roots = temp("partial-read");
+    let mut cfg = config(&dir, allowed);
+    cfg.when_closed = Some(WhenAppClosed::Headless);
+    cfg.read_roots = vec![roots.clone()];
+    let mut b = live(cfg).unwrap();
+    let agent = dir.join("Agents").join("EffectCraft");
+    std::fs::create_dir_all(&agent).unwrap();
+    let target = agent.canonicalize().unwrap().join("out.ecproj");
+    let e = b.exec("file.saveAs", json!({"path": target.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("outside the automation roots"), "{e}");
+    assert!(!target.exists(), "the app's agent folder widened a command that gave no write folder");
+}
+
+#[test]
 fn a_handshake_reply_without_an_end_is_not_read_forever() {
     let dir = temp("endless");
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();

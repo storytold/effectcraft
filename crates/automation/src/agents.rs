@@ -164,6 +164,7 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
     // The live backend itself is confined to them too, so the tools that pass the command checks
     // (`control`, `ui_click`…) are refused here as in every other confined session.
     let outer_roots = own_roots.clone();
+    let headless_roots = own_roots.clone();
     let connect = move |w: &shared::Window| -> std::result::Result<Arc<Mutex<Backend>>, String> {
         let mut client = BridgeClient::agents(w.port, w.token.clone());
         // Signs in now, so a listener that can't prove it holds the token is never used.
@@ -178,7 +179,12 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
     let make_headless = move |folders: &HeadlessFolders| -> std::result::Result<Arc<Mutex<Backend>>, String> {
         let mut session = headless().map_err(|e| e.to_string())?;
         session.set_no_window();
-        if folders.read.is_empty() && folders.write.is_none() {
+        if let Some(roots) = &headless_roots {
+            // The command's folders bind a headless session as they bind the window: the shared
+            // lookup fills a direction the command left open with the app's agent folder, which
+            // would let a command that gave only a read folder write there.
+            session.confine(roots.clone());
+        } else if folders.read.is_empty() && folders.write.is_none() {
             // No folder at all. With agents let in, that is an agent folder that couldn't be made:
             // nothing may be opened or saved. Only with agents not let in does the session keep
             // `mcp`'s old unconfined behaviour without automation roots.

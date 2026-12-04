@@ -25,6 +25,7 @@
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
+use craft_automation::protocol::MAX_RESPONSE_BYTES;
 use serde_json::{Value, json};
 
 use crate::EffectcraftApp;
@@ -865,18 +866,22 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         Ok(r) => r,
         Err(e) => return err(e),
     };
-    let png = match encode_png(&rgba, w, h) {
-        Ok(p) => p,
-        Err(e) => return err(e),
-    };
     let mut out = json!({"comp": cid.0, "time": t.seconds(), "width": w, "height": h});
     // (the web has no file system: inline unless a path is given)
     let inline = p.get("base64").and_then(Value::as_bool).unwrap_or(cfg!(target_arch = "wasm32") && p.get("path").is_none());
-    if inline && !p.get("write").and_then(Value::as_bool).unwrap_or(false) {
-        out["png"] = match inline_png(&rgba, w, h) {
+    // Inline, the PNG is compressed to fit in a reply; written and inline, the file holds the
+    // same compressed bytes the reply carries.
+    let png = match if inline { compressed_png(&rgba, w, h) } else { encode_png(&rgba, w, h) } {
+        Ok(p) => p,
+        Err(e) => return err(e),
+    };
+    if inline {
+        out["png"] = match inline_base64(&png, FRAME_TOO_LARGE) {
             Ok(png) => json!(png),
             Err(e) => return err(e),
         };
+    }
+    if inline && !p.get("write").and_then(Value::as_bool).unwrap_or(false) {
         return ok(out);
     }
     let path = p
@@ -884,10 +889,6 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-frame-{}.png", std::process::id())).to_string_lossy().to_string());
-    // Written and inline: the reply carries the bytes the file holds.
-    if inline {
-        out["png"] = json!(base64(&png));
-    }
     match s.write_output_guarded(&guard, &path, &png) {
         Ok(()) => {
             out["path"] = json!(path);
@@ -987,7 +988,7 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
     }
     let Some(path) = path else {
         // Inline: the web has no file system, and an agent's screenshot stays out of other folders.
-        return match inline_png(&rgba, cw as u32, ch as u32) {
+        return match compressed_png(&rgba, cw as u32, ch as u32).and_then(|png| inline_base64(&png, SCREENSHOT_TOO_LARGE)) {
             Ok(png) => json!({"ok": true, "result": {"png": png, "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e}),
         };
@@ -1001,16 +1002,36 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
     }
 }
 
-/// A PNG for a reply, compressed and in base64: a reply line has a limit (8 MiB on the agents
+/// A compressed PNG, for a reply: a reply line has a limit ([`MAX_RESPONSE_BYTES`] on the agents
 /// channel), which an uncompressed window or frame passes.
-fn inline_png(rgba: &[u8], w: u32, h: u32) -> Result<String, String> {
+fn compressed_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
     use image::ImageEncoder;
     use image::codecs::png::{CompressionType, FilterType, PngEncoder};
     let mut png = Vec::new();
     PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
         .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
         .map_err(|e| format!("png: {e}"))?;
-    Ok(base64(&png))
+    Ok(png)
+}
+
+/// What a frame too large for a reply can do instead.
+const FRAME_TOO_LARGE: &str = "pass `path` to write it to a file, or `max_side` for a smaller frame";
+/// What a screenshot too large for a reply can do instead.
+const SCREENSHOT_TOO_LARGE: &str = "pass `path` to write it to a file, or `panel` or `id` to capture part of the window";
+
+/// `png` in base64 for a reply, or an error that says what to do (`instead`) when it wouldn't fit
+/// in one ([`MAX_RESPONSE_BYTES`], with room for the rest of the reply).
+fn inline_base64(png: &[u8], instead: &str) -> Result<String, String> {
+    const REST_OF_REPLY: usize = 4 << 10;
+    let encoded = base64(png);
+    if encoded.len().saturating_add(REST_OF_REPLY) > MAX_RESPONSE_BYTES {
+        return Err(format!(
+            "the image is too large to return inline ({} MiB in base64, a reply holds at most {} MiB): {instead}",
+            encoded.len().div_ceil(1 << 20),
+            MAX_RESPONSE_BYTES >> 20
+        ));
+    }
+    Ok(encoded)
 }
 
 /// Minimal PNG encoder (stored deflate blocks, no compression dependency).
