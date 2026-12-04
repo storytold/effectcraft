@@ -679,3 +679,55 @@ fn a_puppet_rig_saved_before_the_solver_version_keeps_its_look() {
     assert_eq!(version(&again), Some(SOLVER_ORIGINAL));
     assert_eq!(deformed(&mut again, 1.0), first);
 }
+
+/// A drag maps its release point through the rest mesh only for Starch and Overlap pins; the other
+/// kinds are decided from the stored kind, with no deformation evaluated.
+#[test]
+fn dragged_rest_maps_only_starch_and_overlap_pins() {
+    let (mut s, id) = setup();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 30]})).unwrap();
+    s.execute("puppet.addPin", json!({"layer": id, "position": [90, 30]})).unwrap();
+    let (cid, t) = (s.active_comp_id().unwrap(), Tick::from_seconds_f64(0.0));
+    let lid = effectcraft_project::LayerId(id);
+    for (kind, maps) in [("position", false), ("advanced", false), ("bend", false), ("starch", true), ("overlap", true)] {
+        let pin = s.execute("puppet.addPin", json!({"layer": id, "kind": kind, "position": [50, 30]})).unwrap()["pin"].as_u64().unwrap();
+        let rest = crate::commands::puppet::dragged_rest(&s, cid, lid, pin, t, [60.0, 30.0]);
+        assert_eq!(rest.is_some(), maps, "{kind}: {rest:?}");
+        if let Some(r) = rest {
+            assert!((r[0] - 60.0).abs() < 1.5 && (r[1] - 30.0).abs() < 1.5, "{kind}: undeformed mesh maps to itself: {r:?}");
+        }
+    }
+}
+
+/// A Starch or Overlap pin's drag maps the pointer through its own mesh only (it is asked on every
+/// pointer move), and the layer's other meshes do not change where the pin rests: the same point
+/// as building and deforming every mesh without the pin.
+#[test]
+fn dragged_rest_solves_only_the_pins_own_mesh() {
+    use effectcraft_effects::puppet;
+    let (mut s, id) = setup();
+    for x in [[0, 30], [60, 100]] {
+        s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 60], [x[0], 60]], "closed": true})).unwrap();
+    }
+    // Two meshes, each bent by its own pins.
+    for (at, to) in [([10, 30], None), ([25, 30], Some([35, 45])), ([80, 30], None), ([90, 50], Some([110, 40]))] {
+        let pin = s.execute("puppet.addPin", json!({"layer": id, "position": at})).unwrap()["pin"].as_u64().unwrap();
+        if let Some(to) = to {
+            s.execute("puppet.movePin", json!({"layer": id, "pin": pin, "position": to})).unwrap();
+        }
+    }
+    assert_eq!(mesh_count(&mut s, id), 2);
+    let pin = s.execute("puppet.addPin", json!({"layer": id, "kind": "starch", "position": [15, 30]})).unwrap();
+    let (starch, owner, fu) = (pin["pin"].as_u64().unwrap(), pin["mesh"].as_u64().unwrap(), pin["effect"].as_u64().unwrap());
+    let (cid, t, lid) = (s.active_comp_id().unwrap(), Tick::from_seconds_f64(0.0), effectcraft_project::LayerId(id));
+    let to = [22.0, 38.0];
+    let rest = crate::commands::puppet::dragged_rest(&s, cid, lid, starch, t, to).unwrap();
+    let (buf, params) = crate::commands::puppet::puppet_eval(&s, cid, lid, fu, t).unwrap();
+    let all = puppet::overlay_without(&buf, &params, Some(starch));
+    assert_eq!(all.len(), 2);
+    let (_, mesh, def, _) = all.iter().find(|(m, ..)| *m == owner).unwrap();
+    assert_eq!(rest, puppet::unmap(mesh, def, to), "the same rest as through every mesh");
+    assert!((rest[0] - to[0]).hypot(rest[1] - to[1]) > 0.5, "the bend moves the rest off the pointer: {rest:?}");
+    let one = puppet::overlay_of_pin(&buf, &params, starch).unwrap();
+    assert_eq!((one.0, &one.2), (owner, def), "only the pin's own mesh, deformed the same");
+}
