@@ -78,10 +78,16 @@ pub(crate) fn z_taps(app: &EffectcraftApp) -> bool {
     app.session.state.text_edit.is_none() && app.session.active_comp().is_some_and(|c| scheme_on(app, c))
 }
 
-/// Z was held as the button of the drag starting now went down, while [`z_taps`]: the drag is the
-/// Zoom tool's, held, and dollies the view.
-pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui) -> bool {
-    z_taps(app) && ui.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
+/// Z was held as the button of the drag starting now (or of the click ending now) went down,
+/// while [`z_taps`]: the drag or click is the Zoom tool's, held. The drag dollies the view.
+pub(super) fn z_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    z_taps(app) && ctx.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
+}
+
+/// The tool a click or double-click ending now acts with: the Zoom tool when Z was held as its
+/// button went down ([`z_held`]), else the selected tool.
+pub(super) fn tool_for_click(app: &EffectcraftApp, ctx: &egui::Context) -> Tool {
+    if z_held(app, ctx) { Tool::Zoom } else { app.ui.tool }
 }
 
 /// Z is down now ([`z_key_down`]) while [`z_taps`]: it is the Zoom tool held, so a press is the

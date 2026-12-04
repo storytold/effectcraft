@@ -348,6 +348,45 @@ fn z_held_with_the_type_or_pen_tool_dollies_and_creates_nothing() {
     }
 }
 
+/// Z held is the Zoom tool held for a click as for a drag: the click magnifies the picture and the
+/// selected tool's click does not run, as with the default setting (where Z picks the Zoom tool as
+/// it goes down). Breaks if the viewer's click runs the selected tool while Z is held from before
+/// the press.
+#[test]
+fn a_click_with_z_held_is_the_zoom_tool_s_click() {
+    for nav in [HELD, "effectcraft"] {
+        let (mut h, _) = on_custom1(nav);
+        h.state_mut().ui.viewer.zoom = Some(0.5);
+        h.run_steps(3);
+        let at = rect(&h, "viewer.comp").center();
+        // A press and its release in the next frame, with `keys` held from before the press.
+        let click = |h: &mut Harness<'_, EffectcraftApp>, keys: &[Key]| {
+            h.state_mut().session.execute("layer.select", json!({"layers": []})).unwrap();
+            h.state_mut().ui.tool = Tool::Selection;
+            h.run_steps(2);
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for k in keys {
+                key(h, *k, true, Modifiers::NONE);
+            }
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+            h.step();
+            h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+            h.step();
+            for k in keys {
+                key(h, *k, false, Modifiers::NONE);
+            }
+            h.run_steps(3);
+        };
+        click(&mut h, &[]);
+        assert!(!h.state().session.state.selected_layers.is_empty(), "{nav}: a plain click there is the Selection tool's and picks the layer");
+        assert_eq!(h.state().ui.viewer.zoom, Some(0.5), "{nav}: and magnifies nothing");
+        click(&mut h, &[Key::Z]);
+        assert!(h.state().session.state.selected_layers.is_empty(), "{nav}: with Z held the click is not the Selection tool's");
+        assert!(h.state().ui.viewer.zoom.is_some_and(|z| z > 0.5), "{nav}: it magnifies the picture: {:?}", h.state().ui.viewer.zoom);
+    }
+}
+
 /// Z held with Cmd (an Undo chord not yet let go) is no Zoom tool held: the press is the selected
 /// tool's and so is its drag, which must not turn into a dolly once it starts moving. Breaks if
 /// the press-time Z latch (`navigate::note_press`) stops excluding Cmd / Ctrl while

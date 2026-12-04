@@ -1239,7 +1239,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         // Held-key navigation: Z held since the press is the Zoom tool held, and Space, Z or Alt +
         // right-drag navigate the 3D view wherever the press lands.
-        let z = navigate::z_held(app, ui);
+        let z = navigate::z_held(app, ui.ctx());
         let tool = if space_pan {
             Tool::Hand
         } else if z {
@@ -1864,7 +1864,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
     let clicked = if resp.clicked() && !text_owns && !claimed { resp.interact_pointer_pos().map(|p| (p, mods)) } else { None };
     if let Some((pos, mods)) = clicked.or(forwarded) {
         let cpt = map.to_comp(pos);
-        match app.ui.tool {
+        // Held-key navigation: Z held since the press is the Zoom tool held, for a click as for a
+        // drag (`phase_dragstart`).
+        match navigate::tool_for_click(app, &ctx) {
             Tool::Zoom => {
                 let k = if mods.alt { 0.5 } else { 2.0 };
                 let nz = (zoom * k).clamp(0.01, 32.0);
@@ -1985,6 +1987,8 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         ctx.data_mut(|d| d.remove::<()>(egui::Id::unique(CLAIMED_PRIMARY)));
     }
     let text_owns = v.text_owns || claimed;
+    // Held-key navigation: Z held since the press is the Zoom tool held.
+    let tool = navigate::tool_for_click(app, &ctx);
     let handle_hits = std::mem::take(&mut v.handle_hits);
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let paths = std::mem::take(&mut v.paths);
@@ -1995,7 +1999,7 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
     };
     if resp.double_clicked()
         && !text_owns
-        && app.ui.tool == Tool::Selection
+        && tool == Tool::Selection
         && let Some(pos) = resp.interact_pointer_pos()
         && let Some((l, m)) = vertex_at(pos, false).map(|h| (h.layer, h.mask)).or_else(|| ov::segment_at(&paths, &map, pos, 6.0).map(|s| (s.0, s.1)))
     {
@@ -2009,11 +2013,11 @@ fn phase_dblclick(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Respons
         ov::begin_free_transform(&ctx, l, m);
     } else if resp.double_clicked()
         && !text_owns
-        && !app.ui.tool.is_pen()
+        && !tool.is_pen()
         && let Some(pos) = resp.interact_pointer_pos()
     {
         let cpt = map.to_comp(pos);
-        let roto = app.ui.tool.roto_kind(false).is_some();
+        let roto = tool.roto_kind(false).is_some();
         // The topmost layer, as the double-click's first click selected it (#1535).
         if let Some(l) = click_pick(app, ectx, cpt, false).and_then(|l| comp.layer(l)) {
             match &l.source {
