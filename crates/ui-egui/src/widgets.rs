@@ -665,22 +665,45 @@ pub fn checkbox(ui: &mut Ui, rect: Rect, on: bool, t: &Tokens, id: egui::Id) -> 
 /// (see [`scroll_percent`]), named by its orientation ("Vertical scroll bar" / "Horizontal scroll
 /// bar"). Where a screen holds several bars of one orientation, use [`scroll_bar_named`].
 pub fn scroll_bar(ui: &mut Ui, auto: &mut Registry, key: &str, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
-    bar(ui, auto, (key, None), track, scroll, max, t)
+    bar(ui, auto, Spec { key, name: None, vertical: None }, track, scroll, max, t)
 }
 
-/// [`scroll_bar`] with an accessible `name` the caller supplies, already translated, for a bar
-/// that its orientation alone does not tell from another. `label` is `(key, name)`: the key the
-/// bar is registered for automation under, and its name.
-pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: (&str, &str), track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
-    bar(ui, auto, (label.0, Some(label.1)), track, scroll, max, t)
+/// What a caller says about a [`scroll_bar_named`], beyond where it is.
+#[derive(Clone, Copy)]
+pub struct BarLabel<'a> {
+    /// The key the bar is registered for automation under.
+    pub key: &'a str,
+    /// Its accessible name, already translated.
+    pub name: &'a str,
+    /// Whether it scrolls vertically. [`scroll_bar`] reads this off the track's shape, which is
+    /// wrong for a track squeezed shorter than it is wide.
+    pub vertical: bool,
 }
 
-fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+/// [`scroll_bar`] with the accessible name and the axis said by the caller, for a bar that its
+/// orientation alone does not tell from another, or whose track may be squeezed.
+pub fn scroll_bar_named(ui: &mut Ui, auto: &mut Registry, label: BarLabel, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
+    bar(ui, auto, Spec { key: label.key, name: Some(label.name), vertical: Some(label.vertical) }, track, scroll, max, t)
+}
+
+/// A [`scroll_bar`]'s identity: what the caller said about it, if anything.
+struct Spec<'a> {
+    key: &'a str,
+    name: Option<&'a str>,
+    vertical: Option<bool>,
+}
+
+/// Whether a bar on `track` scrolls vertically: as said, or else as its shape suggests.
+fn bar_axis(track: Rect, vertical: Option<bool>) -> bool {
+    vertical.unwrap_or_else(|| track.height() >= track.width())
+}
+
+fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, track: Rect, scroll: f32, max: f32, t: &Tokens) -> f32 {
     if !track.is_positive() {
         // (A panel too short for its bar.)
         return scroll.clamp(0.0, max.max(0.0));
     }
-    let vertical = track.height() >= track.width();
+    let vertical = bar_axis(track, vertical);
     let a = usize::from(vertical);
     let len = track.size()[a];
     let thumb_len = (len * len / (len + max.max(0.0)).max(1.0)).max(16.0).min(len).max(0.0);
@@ -703,12 +726,31 @@ fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), trac
         ui.ctx().memory_mut(|m| m.set_focus_lock_filter(resp.id, bar_event_filter(vertical)));
         s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
     }
+    if max > 0.0 {
+        let (steps, set) = ui.input(|i| accesskit_scroll_requests(i, resp.id));
+        s = accessibility_scroll(s, max, steps, set);
+    }
     let s = s.clamp(0.0, max.max(0.0));
     crate::a11y::role(&resp, egui::accesskit::Role::ScrollBar);
     let name = name
         .map_or_else(|| if vertical { crate::i18n::tr("Vertical scroll bar") } else { crate::i18n::tr("Horizontal scroll bar") }.to_string(), str::to_string);
     crate::a11y::name(&resp, &name);
     crate::a11y::value(&resp, &format!("{}%", scroll_percent(s, max)));
+    // The numeric range (Windows' UI Automation reads a RangeValue from numbers, not from text)
+    // and the actions that move it, which `accessibility_scroll` answers.
+    ui.ctx().accesskit_node_builder(resp.id, |node| {
+        use egui::accesskit::Action;
+        node.set_numeric_value(f64::from(s));
+        node.set_min_numeric_value(0.0);
+        node.set_max_numeric_value(f64::from(max.max(0.0)));
+        node.set_numeric_value_step(f64::from(SCROLL_KEY_STEP));
+        node.set_numeric_value_jump(f64::from(len));
+        if max > 0.0 {
+            node.add_action(Action::Increment);
+            node.add_action(Action::Decrement);
+            node.add_action(Action::SetValue);
+        }
+    });
     let thumb = if vertical {
         Rect::from_min_size(pos2(track.min.x, thumb_at(s)), vec2(track.width(), thumb_len))
     } else {
@@ -724,10 +766,34 @@ fn bar(ui: &mut Ui, auto: &mut Registry, (key, name): (&str, Option<&str>), trac
     s
 }
 
+/// The assistive technology's requests for the bar `id` this frame: how many more Increment than
+/// Decrement, and the last value it set.
+fn accesskit_scroll_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
+    use egui::accesskit::{Action, ActionData};
+    let count = |action| input.accesskit_action_requests(id, action).count() as i32;
+    let set = input
+        .accesskit_action_requests(id, Action::SetValue)
+        .filter_map(|request| match request.data {
+            Some(ActionData::NumericValue(value)) => Some(value),
+            _ => None,
+        })
+        .fold(None, |_, value| Some(value));
+    (count(Action::Increment) - count(Action::Decrement), set)
+}
+
+/// Where the assistive technology's requests take a [`scroll_bar`] from `scroll` of `max`: to the
+/// value it set (if it gave a finite one), then one step per net Increment, within the range.
+fn accessibility_scroll(scroll: f32, max: f32, steps: i32, set: Option<f64>) -> f32 {
+    let from = set.filter(|value| value.is_finite()).map_or(scroll, |value| value as f32);
+    (from + steps as f32 * SCROLL_KEY_STEP).clamp(0.0, max.max(0.0))
+}
+
 /// What a [`scroll_bar`] senses: the mouse and the keyboard focus while there is something to
-/// scroll, and only hovering when there is not.
+/// scroll, and only hovering when there is not. `Sense::drag()` is a Tab stop that starts a drag
+/// on press; `Sense::click_and_drag()` would not start one until egui rules out a click, and the
+/// movement before that would be lost.
 fn bar_sense(max: f32) -> Sense {
-    if max > 0.0 { Sense::click_and_drag() } else { Sense::hover() }
+    if max > 0.0 { Sense::drag() } else { Sense::hover() }
 }
 
 /// The keys a focused [`scroll_bar`] keeps for itself: the arrows of its own axis. The other
@@ -1614,7 +1680,29 @@ mod tests {
     fn scroll_bar_without_range_is_not_interactive() {
         assert_eq!(bar_sense(0.0), Sense::hover());
         assert_eq!(bar_sense(-3.0), Sense::hover());
-        assert_eq!(bar_sense(1.0), Sense::click_and_drag());
+        assert_eq!(bar_sense(1.0), Sense::drag(), "a Tab stop that starts dragging on press");
+    }
+
+    /// A track squeezed shorter than it is wide is still horizontal when its caller says so.
+    #[test]
+    fn scroll_bar_axis_can_be_said() {
+        let squeezed = Rect::from_min_size(pos2(0.0, 0.0), vec2(5.0, 8.0));
+        assert!(bar_axis(squeezed, None), "left to its shape it reads as vertical");
+        assert!(!bar_axis(squeezed, Some(false)));
+        assert!(bar_axis(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 8.0)), Some(true)));
+        assert!(!bar_axis(Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 8.0)), None));
+    }
+
+    /// Assistive technology moves the bar by Increment, Decrement and a set value.
+    #[test]
+    fn scroll_bar_accessibility_requests_move_it_within_its_range() {
+        assert_eq!(accessibility_scroll(100.0, 900.0, 2, None), 180.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, -5, None), 0.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(500.0)), 500.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 1, Some(500.0)), 540.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(5000.0)), 900.0);
+        assert_eq!(accessibility_scroll(100.0, 900.0, 0, Some(f64::NAN)), 100.0, "a non-finite value is ignored");
+        assert_eq!(accessibility_scroll(100.0, 0.0, 3, None), 0.0, "nothing to scroll");
     }
 
     /// One frame of a vertical bar of `max` with a control right below it, which an arrow press
@@ -1627,10 +1715,38 @@ mod tests {
         let mut s = scroll;
         let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
             s = scroll_bar(ui, &mut auto, "test.bar", track, scroll, max, &t);
-            ui.interact(below, egui::Id::new("below"), Sense::click());
+            ui.interact(below, egui::Id::unique("below"), Sense::click());
         });
         output.textures_delta.clear();
         s
+    }
+
+    /// One frame of a bar whose axis the caller says, on a track squeezed to 5 by 8 points.
+    fn squeezed_frame(ctx: &egui::Context, events: Vec<egui::Event>, scroll: f32) -> f32 {
+        let t = Tokens::for_kind(Default::default());
+        let mut auto = Registry::default();
+        let track = Rect::from_min_size(pos2(20.0, 20.0), vec2(5.0, 8.0));
+        let label = BarLabel { key: "test.squeezed", name: "Squeezed", vertical: false };
+        let mut s = scroll;
+        let mut output = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            s = scroll_bar_named(ui, &mut auto, label, track, scroll, 900.0, &t);
+        });
+        output.textures_delta.clear();
+        s
+    }
+
+    /// A horizontal bar on a squeezed track answers Left and Right, not Up and Down.
+    #[test]
+    fn a_squeezed_horizontal_scroll_bar_keeps_its_axis() {
+        let ctx = egui::Context::default();
+        let id = egui::Id::unique("test.squeezed");
+        squeezed_frame(&ctx, vec![], 0.0);
+        ctx.memory_mut(|m| m.request_focus(id));
+        squeezed_frame(&ctx, vec![], 0.0);
+        squeezed_frame(&ctx, vec![], 0.0);
+        let none = egui::Modifiers::NONE;
+        assert_eq!(squeezed_frame(&ctx, vec![key(egui::Key::ArrowRight, none)], 0.0), 40.0, "Right pans");
+        assert_eq!(squeezed_frame(&ctx, vec![key(egui::Key::ArrowDown, none)], 40.0), 40.0, "Down does not");
     }
 
     /// Repeated Down presses keep scrolling the focused bar and never hand the focus to the control

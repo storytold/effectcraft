@@ -726,6 +726,9 @@ const GUTTER_W: f32 = 18.0;
 /// (right) sit in it, above the controls row.
 const NAV_STRIP_H: f32 = 14.0;
 
+/// The least width the time scroll bar is drawn at: narrower, its thumb has no room to travel.
+const MIN_TIME_BAR_W: f32 = 24.0;
+
 /// The most a time ruler zooms in (pixels per second).
 const MAX_PPS: f64 = 4000.0;
 
@@ -5038,24 +5041,31 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         // Outline scroll bar in the strip's left half, under the columns.
         let track = Rect::from_min_max(pos2(rect.min.x + 2.0, bar_y0), pos2(graph_x0 - 3.0, bar_y1));
         let name = crate::i18n::tr("Outline scroll bar").to_string();
-        app.ui.timeline.outline_scroll = widgets::scroll_bar_named(ui, &mut app.auto, ("timeline.outlineScroll", &name), track, oscroll, overflow, &t);
+        let label = widgets::BarLabel { key: "timeline.outlineScroll", name: &name, vertical: false };
+        app.ui.timeline.outline_scroll = widgets::scroll_bar_named(ui, &mut app.auto, label, track, oscroll, overflow, &t);
     }
     {
         // Time scroll bar in the strip's right half, exactly as wide as the ruler's visible span.
+        // In a panel too narrow for the thumb to travel it is left out; the ruler's navigator and
+        // the wheel still pan.
         let track = Rect::from_min_max(pos2(tm.x0, bar_y0), pos2(graph_x1, bar_y1));
-        let visible_secs = f64::from((graph_x1 - tm.x0).max(1.0)) / tm.pps.max(1e-6);
-        let (offset, max) = hscroll_range(tm.start, visible_secs, comp.duration.seconds(), tm.pps);
-        // With nothing to scroll the thumb fills the track, as in a browser.
-        let name = crate::i18n::tr("Time scroll bar").to_string();
-        let new = widgets::scroll_bar_named(ui, &mut app.auto, ("timeline.hScroll", &name), track, offset, max, &t);
-        if (new - offset).abs() > 0.01 {
-            app.ui.timeline.start = hscroll_start(new, visible_secs, comp.duration.seconds(), tm.pps);
+        if track.width() >= MIN_TIME_BAR_W {
+            let visible_secs = f64::from((graph_x1 - tm.x0).max(1.0)) / tm.pps.max(1e-6);
+            let (offset, max) = hscroll_range(tm.start, visible_secs, comp.duration.seconds(), tm.pps);
+            // With nothing to scroll the thumb fills the track, as in a browser.
+            let name = crate::i18n::tr("Time scroll bar").to_string();
+            let label = widgets::BarLabel { key: "timeline.hScroll", name: &name, vertical: false };
+            let new = widgets::scroll_bar_named(ui, &mut app.auto, label, track, offset, max, &t);
+            if (new - offset).abs() > 0.01 {
+                app.ui.timeline.start = hscroll_start(new, visible_secs, comp.duration.seconds(), tm.pps);
+            }
         }
     }
     // The layer rows' scroll bar, always shown, on the right edge in the rows' gutter.
     let vtrack = Rect::from_min_max(pos2(rect.max.x - widgets::SCROLL_GUTTER + 1.0, rows_rect.min.y + 1.0), pos2(rect.max.x - 1.0, rows_rect.max.y - 1.0));
     let name = crate::i18n::tr("Layers scroll bar").to_string();
-    app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, ("timeline.scroll", &name), vtrack, app.ui.timeline.scroll_y, max_scroll, &t);
+    let label = widgets::BarLabel { key: "timeline.scroll", name: &name, vertical: true };
+    app.ui.timeline.scroll_y = widgets::scroll_bar_named(ui, &mut app.auto, label, vtrack, app.ui.timeline.scroll_y, max_scroll, &t);
     let tgl = Rect::from_min_size(pos2(row.min.x + 10.0, row.center().y - 9.0), vec2(150.0, 18.0));
     let tresp = ui.interact(tgl, egui::Id::unique("tl-toggle-modes"), Sense::click());
     p.text(
@@ -5070,14 +5080,28 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
         app.ui.timeline.show_modes = !app.ui.timeline.show_modes;
     }
     let ms = app.frames.last_ms.lock().map(|v| *v).unwrap_or(0.0);
-    p.text(
-        pos2(graph_x1 - 6.0, row.center().y),
-        Align2::RIGHT_CENTER,
-        crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]),
-        Tokens::ui(11.0),
-        t.text_faint,
-    );
+    let text = crate::i18n::tr_args("Frame Render Time  {}ms", &[&format!("{ms:.0}")]);
+    let galley = p.layout_no_wrap(text.to_string(), Tokens::ui(11.0), t.text_faint);
+    // Only where it clears the zoom controls: the zoom-in button reaches 24 points past the slider.
+    let clear = zoom_track(rect, graph_x0, row).max.x + 24.0 + 8.0;
+    if let Some(x) = render_time_x(graph_x1 - 6.0, galley.size().x, clear) {
+        p.galley(pos2(x, row.center().y - galley.size().y / 2.0), galley, t.text_faint);
+    }
     row
+}
+
+/// The zoom slider's track in the controls `row`: after the toggle, with a button either side,
+/// and inside the layer controls column.
+fn zoom_track(rect: Rect, graph_x0: f32, row: Rect) -> Rect {
+    let x0 = rect.min.x + 196.0;
+    Rect::from_min_max(pos2(x0, row.center().y - 2.0), pos2((rect.min.x + 356.0).min(graph_x0 - 44.0).max(x0 + 40.0), row.center().y + 2.0))
+}
+
+/// Where the render-time label, `width` wide and ending at `right`, starts; `None` when that is
+/// left of `clear`, where it would sit on the zoom controls.
+fn render_time_x(right: f32, width: f32, clear: f32) -> Option<f32> {
+    let x = right - width;
+    (x >= clear).then_some(x)
 }
 
 /// The zoom buttons and slider, at the left of the controls `row`, under the layer controls.
@@ -5091,9 +5115,7 @@ fn footer_zoom(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw, row: Rect) {
     let tm = g.tl.tm;
     let comp = g.tl.comp.clone();
     let p = g.tl.p.clone();
-    // After the toggle, with a button either side, and inside the layer controls column.
-    let x0 = rect.min.x + 196.0;
-    let zs = Rect::from_min_max(pos2(x0, row.center().y - 2.0), pos2((rect.min.x + 356.0).min(graph_x0 - 44.0).max(x0 + 40.0), row.center().y + 2.0));
+    let zs = zoom_track(rect, graph_x0, row);
     // Zoom out / zoom in buttons either side of the slider: the `-` / `=` steps. Everything here
     // zooms around the CTI and sets the one time zoom the layer bars and the Graph Editor share.
     let cti = time.seconds();

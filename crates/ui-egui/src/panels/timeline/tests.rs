@@ -1039,3 +1039,11 @@ fn the_time_scroll_bar_maps_the_visible_span() {
     assert_eq!(hscroll_start(f32::NAN, 1.0, 10.0, 5.0), 0.0);
     assert_eq!(hscroll_start(10.0, 1.0, 10.0, 0.0), 0.0);
 }
+
+/// The render time is left out where it would sit on the zoom controls, never drawn over them.
+#[test]
+fn the_render_time_clears_the_zoom_controls() {
+    assert_eq!(render_time_x(432.0, 140.0, 412.0), None, "a narrow panel: no room");
+    assert_eq!(render_time_x(800.0, 140.0, 412.0), Some(660.0), "a wide one: right-aligned");
+    assert_eq!(render_time_x(552.0, 140.0, 412.0), Some(412.0), "exactly clear is enough");
+}
