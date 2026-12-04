@@ -3,7 +3,7 @@
 <!-- Generated from the effect registry (crates/effects/src/catalog.rs); do not edit by hand.
      Regenerate: UPDATE_DOCS=1 cargo test -p effectcraft-effects --lib effects_doc_is_current -->
 
-EffectCraft ships 308 effects with 2992 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
+EffectCraft ships 308 effects with 3062 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
 
 - **GPU**: 280 effects also run on the GPU compositor with identical results.
 - **32**: 308 effects process 32-bit float (HDR, overbright) pixels without clamping.
@@ -52,17 +52,17 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Camera-Shake Deblur | `ec.blur.camerashakedeblur` | 8 |  | 32 | Implemented |
 | Channel Blur | `ec.blur.channel` | 6 | GPU | 32 | Implemented |
 | Compound Blur | `ec.blur.compound` | 4 | GPU | 32 | Implemented |
-| Cross Blur | `ec.blur.cccross` | 3 | GPU | 32 | Implemented |
+| Cross Blur | `ec.blur.cccross` | 4 | GPU | 32 | Implemented |
 | Directional Blur | `ec.blur.directional` | 2 | GPU | 32 | Implemented |
 | Fast Box Blur | `ec.blur.fastbox` | 4 | GPU | 32 | Implemented |
 | Fast Radial Blur | `ec.blur.ccradialfast` | 3 | GPU | 32 | Implemented |
 | Gaussian Blur | `ec.blur.gaussian` | 3 | GPU | 32 | Implemented |
-| Radial Blur | `ec.blur.radial` | 4 | GPU | 32 | Implemented |
+| Radial Blur | `ec.blur.radial` | 5 | GPU | 32 | Implemented |
 | Sharpen | `ec.blur.sharpen` | 1 | GPU | 32 | Implemented |
 | Smart Blur | `ec.blur.smart` | 3 | GPU | 32 | Implemented |
 | Unsharp Mask | `ec.blur.unsharp` | 3 | GPU | 32 | Implemented |
 | Variable Radial Blur | `ec.blur.ccradial` | 4 | GPU | 32 | Implemented |
-| Vector Blur | `ec.blur.ccvector` | 4 | GPU | 32 | Implemented |
+| Vector Blur | `ec.blur.ccvector` | 7 | GPU | 32 | Implemented |
 
 ## Channel
 
@@ -80,7 +80,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Set Matte | `ec.channel.setmatte` | 6 | GPU | 32 | Implemented |
 | Shift Channels | `ec.channel.shiftchannels` | 4 | GPU | 32 | Implemented |
 | Solid Composite | `ec.channel.solidcomposite` | 4 | GPU | 32 | Implemented |
-| Source Composite | `ec.channel.cccomposite` | 3 | GPU | 32 | Implemented |
+| Source Composite | `ec.channel.cccomposite` | 4 | GPU | 32 | Implemented |
 
 ## Color Correction
 
@@ -100,10 +100,10 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Color Balance (HLS) | `ec.color.colorbalancehls` | 3 | GPU | 32 | Implemented |
 | Color Grading | `ec.color.lumetri` | 66 | GPU | 32 | Implemented |
 | Color Link | `ec.color.colorlink` | 6 | GPU | 32 | Implemented |
-| Color Neutralizer | `ec.color.cccolorneutralizer` | 11 | GPU | 32 | Implemented |
+| Color Neutralizer | `ec.color.cccolorneutralizer` | 12 | GPU | 32 | Implemented |
 | Color Stabilizer | `ec.color.colorstabilizer` | 6 | GPU | 32 | Implemented |
 | Colorama | `ec.color.colorama` | 20 | GPU | 32 | Implemented |
-| Convolution Kernel | `ec.color.cckernel` | 12 | GPU | 32 | Implemented |
+| Convolution Kernel | `ec.color.cckernel` | 13 | GPU | 32 | Implemented |
 | Curves | `ec.color.curves` | 0 | GPU | 32 | Implemented |
 | Equalize | `ec.color.equalize` | 2 | GPU | 32 | Implemented |
 | Exposure | `ec.color.exposure` | 14 | GPU | 32 | Implemented |
@@ -113,7 +113,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Levels | `ec.color.levels` | 36 | GPU | 32 | Implemented |
 | Levels (Individual Controls) | `ec.color.levelsic` | 27 | GPU | 32 | Implemented |
 | Multi-Tone Tint | `ec.color.cctoner` | 7 | GPU | 32 | Implemented |
-| OCIO CDL Transform | `ec.color.ociocdl` | 12 | GPU | 32 | Implemented |
+| OCIO CDL Transform | `ec.color.ociocdl` | 14 | GPU | 32 | Implemented |
 | OCIO Color Space Transform | `ec.color.ociocolorspace` | 7 | GPU | 32 | Implemented |
 | OCIO Display Transform | `ec.color.ociodisplay` | 9 | GPU | 32 | Implemented |
 | OCIO File Transform | `ec.color.ociofile` | 4 | GPU | 32 | Implemented |
@@ -132,12 +132,12 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Effect | Id | Params | GPU | 32 | Status |
 |---|---|---:|:-:|:-:|---|
 | Bezier Warp | `ec.distort.bezierwarp` | 13 | GPU | 32 | Implemented |
-| Bulge | `ec.distort.bulge` | 6 | GPU | 32 | Implemented |
+| Bulge | `ec.distort.bulge` | 7 | GPU | 32 | Implemented |
 | Corner Pin | `ec.distort.cornerpin` | 4 | GPU | 32 | Implemented |
 | Detail-preserving Upscale | `ec.distort.upscale` | 4 |  | 32 | Implemented |
-| Directional Smear | `ec.distort.ccsmear` | 4 | GPU | 32 | Implemented |
+| Directional Smear | `ec.distort.ccsmear` | 5 | GPU | 32 | Implemented |
 | Displacement Map | `ec.distort.displacementmap` | 8 | GPU | 32 | Implemented |
-| Dual Lens Warp | `ec.distort.ccflomotion` | 7 | GPU | 32 | Implemented |
+| Dual Lens Warp | `ec.distort.ccflomotion` | 8 | GPU | 32 | Implemented |
 | Dual Split Warp | `ec.distort.ccsplit2` | 4 | GPU | 32 | Implemented |
 | Flexible Bend | `ec.distort.ccbender` | 5 | GPU | 32 | Implemented |
 | Lens Distortion | `ec.distort.cclens` | 3 | GPU | 32 | Implemented |
@@ -147,8 +147,8 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Mirror | `ec.distort.mirror` | 2 | GPU | 32 | Implemented |
 | Offset | `ec.distort.offset` | 2 | GPU | 32 | Implemented |
 | Optics Compensation | `ec.distort.opticscompensation` | 6 | GPU | 32 | Implemented |
-| Organic Displacement | `ec.distort.ccblobbylize` | 15 | GPU | 32 | Implemented |
-| Page Curl | `ec.distort.ccpageturn` | 7 | GPU | 32 | Implemented |
+| Organic Displacement | `ec.distort.ccblobbylize` | 16 | GPU | 32 | Implemented |
+| Page Curl | `ec.distort.ccpageturn` | 9 | GPU | 32 | Implemented |
 | Perspective Pin | `ec.distort.ccpowerpin` | 10 | GPU | 32 | Implemented |
 | Polar Coordinates | `ec.distort.polar` | 2 | GPU | 32 | Implemented |
 | Pulsed Ripple | `ec.distort.ccripplepulse` | 5 | GPU | 32 | Implemented |
@@ -157,19 +157,19 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Ripple | `ec.distort.ripple` | 7 | GPU | 32 | Implemented |
 | Rolling Shutter Repair | `ec.distort.rollingshutterrepair` | 5 |  | 32 | Implemented |
 | Scaled Tiles | `ec.distort.cctiler` | 3 | GPU | 32 | Implemented |
-| Slant | `ec.distort.ccslant` | 4 | GPU | 32 | Implemented |
+| Slant | `ec.distort.ccslant` | 6 | GPU | 32 | Implemented |
 | Smear | `ec.distort.smear` | 8 | GPU | 32 | Implemented |
 | Spherize | `ec.distort.spherize` | 2 | GPU | 32 | Implemented |
 | Split Warp | `ec.distort.ccsplit` | 3 | GPU | 32 | Implemented |
 | Tile Grid | `ec.distort.ccgriddler` | 5 | GPU | 32 | Implemented |
 | Transform | `ec.distort.transform` | 12 | GPU | 32 | Implemented |
-| Turbulent Displace | `ec.distort.turbulentdisplace` | 11 | GPU | 32 | Implemented |
+| Turbulent Displace | `ec.distort.turbulentdisplace` | 12 | GPU | 32 | Implemented |
 | Twirl | `ec.distort.twirl` | 3 | GPU | 32 | Implemented |
 | Twirl (Legacy) | `ec.distort.twirllegacy` | 3 | GPU | 32 | Implemented |
-| Two-Point Bend | `ec.distort.ccbendit` | 4 | GPU | 32 | Implemented |
+| Two-Point Bend | `ec.distort.ccbendit` | 5 | GPU | 32 | Implemented |
 | Warp | `ec.distort.warp` | 5 | GPU | 32 | Implemented |
-| Warp Stabilizer | `ec.distort.warpstabilizer` | 20 |  | 32 | Implemented |
-| Wave Warp | `ec.distort.wavewarp` | 7 | GPU | 32 | Implemented |
+| Warp Stabilizer | `ec.distort.warpstabilizer` | 24 |  | 32 | Implemented |
+| Wave Warp | `ec.distort.wavewarp` | 8 | GPU | 32 | Implemented |
 
 ## Expression Controls
 
@@ -204,12 +204,12 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Gradient Ramp | `ec.generate.gradientramp` | 7 | GPU | 32 | Implemented |
 | Grid | `ec.generate.grid` | 12 | GPU | 32 | Implemented |
 | Lens Flare | `ec.generate.lensflare` | 4 | GPU | 32 | Implemented |
-| Light Rays | `ec.generate.cclightrays` | 8 | GPU | 32 | Implemented |
+| Light Rays | `ec.generate.cclightrays` | 10 | GPU | 32 | Implemented |
 | Light Sweep | `ec.generate.cclightsweep` | 9 | GPU | 32 | Implemented |
-| Paint Beads | `ec.generate.ccgluegun` | 7 | GPU | 32 | Implemented |
-| Paint Bucket | `ec.generate.paintbucket` | 11 | GPU | 32 | Implemented |
-| Radial Light Burst | `ec.generate.cclightburst` | 6 | GPU | 32 | Implemented |
-| Radio Waves | `ec.generate.radiowaves` | 31 | GPU | 32 | Implemented |
+| Paint Beads | `ec.generate.ccgluegun` | 22 | GPU | 32 | Implemented |
+| Paint Bucket | `ec.generate.paintbucket` | 12 | GPU | 32 | Implemented |
+| Radial Light Burst | `ec.generate.cclightburst` | 7 | GPU | 32 | Implemented |
+| Radio Waves | `ec.generate.radiowaves` | 33 | GPU | 32 | Implemented |
 | Scribble | `ec.generate.scribble` | 25 | GPU | 32 | Implemented |
 | Stroke | `ec.generate.stroke` | 11 | GPU | 32 | Implemented |
 | Vegas | `ec.generate.vegas` | 26 | GPU | 32 | Implemented |
@@ -257,7 +257,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Matte Choker | `ec.matte.mattechoker` | 7 | GPU | 32 | Implemented |
 | Object Matte | `ec.matte.objectmatte` | 13 |  | 32 | Implemented |
 | Refine Hard Matte | `ec.matte.refinehard` | 16 | GPU | 32 | Implemented |
-| Refine Soft Matte | `ec.matte.refinesoft` | 18 | GPU | 32 | Implemented |
+| Refine Soft Matte | `ec.matte.refinesoft` | 19 | GPU | 32 | Implemented |
 | Roto Brush & Refine Edge | `ec.matte.rotobrush` | 25 |  | 32 | Implemented |
 | Simple Choker | `ec.matte.simplechoker` | 2 | GPU | 32 | Implemented |
 | Tracked Shape Matte | `ec.obsolete.mochashape` | 6 |  | 32 | Implemented |
@@ -308,12 +308,12 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | 3D Glasses | `ec.perspective.3dglasses` | 8 | GPU | 32 | Implemented |
 | Bevel Alpha | `ec.perspective.bevelalpha` | 4 | GPU | 32 | Implemented |
 | Bevel Edges | `ec.perspective.beveledges` | 4 | GPU | 32 | Implemented |
-| Cylinder Wrap | `ec.perspective.cccylinder` | 15 | GPU | 32 | Implemented |
+| Cylinder Wrap | `ec.perspective.cccylinder` | 18 | GPU | 32 | Implemented |
 | Drop Shadow | `ec.perspective.dropshadow` | 6 | GPU | 32 | Implemented |
-| Environment Map | `ec.perspective.ccenvironment` | 4 | GPU | 32 | Implemented |
+| Environment Map | `ec.perspective.ccenvironment` | 5 | GPU | 32 | Implemented |
 | Radial Shadow | `ec.perspective.radialshadow` | 9 | GPU | 32 | Implemented |
-| Sphere Wrap | `ec.perspective.ccsphere` | 14 | GPU | 32 | Implemented |
-| Surface Spotlight | `ec.perspective.ccspotlight` | 8 | GPU | 32 | Implemented |
+| Sphere Wrap | `ec.perspective.ccsphere` | 20 | GPU | 32 | Implemented |
+| Surface Spotlight | `ec.perspective.ccspotlight` | 9 | GPU | 32 | Implemented |
 
 ## Simulation
 
@@ -342,28 +342,28 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 
 | Effect | Id | Params | GPU | 32 | Status |
 |---|---|---:|:-:|:-:|---|
-| Block Reveal | `ec.stylize.ccblockload` | 5 | GPU | 32 | Implemented |
+| Block Reveal | `ec.stylize.ccblockload` | 6 | GPU | 32 | Implemented |
 | Brush Strokes | `ec.stylize.brushstrokes` | 7 | GPU | 32 | Implemented |
 | Cartoon | `ec.stylize.cartoon` | 12 | GPU | 32 | Implemented |
 | Channel Threshold | `ec.stylize.ccthreshold` | 4 | GPU | 32 | Implemented |
 | Color Emboss | `ec.stylize.coloremboss` | 4 | GPU | 32 | Implemented |
-| Edge Tile Repeat | `ec.stylize.ccrepetile` | 5 | GPU | 32 | Implemented |
+| Edge Tile Repeat | `ec.stylize.ccrepetile` | 6 | GPU | 32 | Implemented |
 | Emboss | `ec.stylize.emboss` | 4 | GPU | 32 | Implemented |
 | Film Burn | `ec.stylize.ccburnfilm` | 3 | GPU | 32 | Implemented |
 | Find Edges | `ec.stylize.findedges` | 2 | GPU | 32 | Implemented |
 | Glass Relief | `ec.stylize.ccglass` | 17 | GPU | 32 | Implemented |
 | Glow | `ec.stylize.glow` | 14 | GPU | 32 | Implemented |
-| Hexagonal Tiles | `ec.stylize.cchextile` | 5 | GPU | 32 | Implemented |
-| Kaleidoscope | `ec.stylize.cckaleida` | 4 | GPU | 32 | Implemented |
+| Hexagonal Tiles | `ec.stylize.cchextile` | 6 | GPU | 32 | Implemented |
+| Kaleidoscope | `ec.stylize.cckaleida` | 5 | GPU | 32 | Implemented |
 | Mosaic | `ec.stylize.mosaic` | 3 | GPU | 32 | Implemented |
 | Motion Tile | `ec.stylize.motiontile` | 8 | GPU | 32 | Implemented |
 | Palette Map | `ec.stylize.ccmrsmoothie` | 7 | GPU | 32 | Implemented |
-| Plastic Shading | `ec.stylize.ccplastic` | 18 | GPU | 32 | Implemented |
+| Plastic Shading | `ec.stylize.ccplastic` | 20 | GPU | 32 | Implemented |
 | Posterize | `ec.stylize.posterize` | 1 | GPU | 32 | Implemented |
 | RGB Threshold | `ec.stylize.ccthresholdrgb` | 7 | GPU | 32 | Implemented |
 | Roughen Edges | `ec.stylize.roughenedges` | 13 | GPU | 32 | Implemented |
 | Scatter | `ec.stylize.scatter` | 3 | GPU | 32 | Implemented |
-| Strobe Light | `ec.stylize.strobe` | 7 | GPU | 32 | Implemented |
+| Strobe Light | `ec.stylize.strobe` | 8 | GPU | 32 | Implemented |
 | Texturize | `ec.stylize.texturize` | 4 | GPU | 32 | Implemented |
 | Threshold | `ec.stylize.threshold` | 1 | GPU | 32 | Implemented |
 | Vignette | `ec.stylize.ccvignette` | 4 | GPU | 32 | Implemented |
@@ -383,7 +383,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Pixel Motion Blur | `ec.time.pixelmotionblur` | 4 | GPU | 32 | Implemented |
 | Posterize Time | `ec.time.posterizetime` | 1 | GPU | 32 | Implemented |
 | Temporal Blend | `ec.time.ccwidetime` | 3 | GPU | 32 | Implemented |
-| Temporal Motion Blur | `ec.time.ccforcemotionblur` | 4 | GPU | 32 | Implemented |
+| Temporal Motion Blur | `ec.time.ccforcemotionblur` | 5 | GPU | 32 | Implemented |
 | Time Difference | `ec.time.timedifference` | 5 | GPU | 32 | Implemented |
 | Time Displacement | `ec.time.timedisplacement` | 4 | GPU | 32 | Implemented |
 | Timewarp | `ec.time.timewarp` | 28 | GPU | 32 | Implemented |
@@ -393,7 +393,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Effect | Id | Params | GPU | 32 | Status |
 |---|---|---:|:-:|:-:|---|
 | Block Dissolve | `ec.transition.blockdissolve` | 5 | GPU | 32 | Implemented |
-| Card Wipe | `ec.transition.cardwipe` | 44 | GPU | 32 | Implemented |
+| Card Wipe | `ec.transition.cardwipe` | 48 | GPU | 32 | Implemented |
 | Glass Wipe | `ec.transition.ccglasswipe` | 5 | GPU | 32 | Implemented |
 | Gradient Wipe | `ec.transition.gradientwipe` | 5 | GPU | 32 | Implemented |
 | Grid Wipe | `ec.transition.ccgridwipe` | 7 | GPU | 32 | Implemented |
