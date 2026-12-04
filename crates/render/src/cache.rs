@@ -30,6 +30,9 @@ use crate::eval::EvalCtx;
 use crate::reads::ReadFiles;
 
 mod dependencies;
+mod key;
+
+use key::{KeyHasher, hash_debug, hash_value};
 
 /// Thread-safe, memory-budgeted cache of processed layer buffers, optionally backed by the
 /// persistent [`DiskCache`](crate::disk_cache::DiskCache): a memory miss reads the disk, and
@@ -46,6 +49,61 @@ pub struct LayerCache {
     virtual_id: Mutex<Option<SharedVirtualFileId>>,
     /// While set, inserts are dropped (see [`LayerCache::set_gate`]).
     gate: Mutex<Option<Arc<std::sync::atomic::AtomicBool>>>,
+    /// Keys being rendered now, for [`LayerCache::claim`] (#4301 S2).
+    flights: Mutex<HashMap<u64, Arc<Flight>>>,
+}
+
+/// One render of a key in progress ([`LayerCache::claim`]).
+#[derive(Default)]
+struct Flight {
+    done: Mutex<bool>,
+    cv: std::sync::Condvar,
+}
+
+/// The longest a request waits for another render of the same key ([`LayerCache::claim`]);
+/// it then renders the key itself. A wait can never be needed for correctness, only to save
+/// the duplicate work, so it is bounded: a wait that a work-stealing pool happened to stack
+/// under the very render it waits for ends instead of hanging.
+const FLIGHT_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+thread_local! {
+    /// Keys this thread is rendering as their [`Claim::Owner`]: such a thread never waits for
+    /// another key (the render it owns may be what that key's owner waits for).
+    static OWNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// What [`LayerCache::claim`] found.
+pub(crate) enum Claim<'c> {
+    /// No other render of the key is running: this one renders it. Dropping the guard (after
+    /// the buffer is kept) wakes the requests waiting for it.
+    Owner(FlightGuard<'c>),
+    /// Another render of the key ran, and this request waited for it: look the key up again.
+    Waited,
+    /// Another render of the key is running, but this thread must not wait (it owns another
+    /// key's render, or the wait timed out): render it here too.
+    Alone,
+}
+
+/// Ends a [`Claim::Owner`] render when dropped.
+pub(crate) struct FlightGuard<'c> {
+    cache: &'c LayerCache,
+    key: u64,
+    flight: Arc<Flight>,
+}
+
+impl Drop for FlightGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut f) = self.cache.flights.lock()
+            && f.get(&self.key).is_some_and(|x| Arc::ptr_eq(x, &self.flight))
+        {
+            f.remove(&self.key);
+        }
+        if let Ok(mut d) = self.flight.done.lock() {
+            *d = true;
+        }
+        self.flight.cv.notify_all();
+        OWNED.with(|o| o.set(o.get().saturating_sub(1)));
+    }
 }
 
 struct Entry {
@@ -85,11 +143,6 @@ struct Inner {
 const EVICTED_KEPT: usize = 256;
 
 impl Inner {
-    /// The least recently used entry's key.
-    fn oldest_key(&self) -> Option<u64> {
-        self.order.first_key_value().map(|(_, k)| *k)
-    }
-
     /// The least recently used entry nobody else holds (a render using its buffer): what the
     /// memory accountant may drop to free memory now.
     fn oldest_free_key(&self) -> Option<u64> {
@@ -134,13 +187,29 @@ impl Inner {
         e.bytes
     }
 
-    /// Drop least recently used entries until at most `bytes` are held, remembering their keys.
+    /// Drop the least valuable entries until at most `bytes` are held, remembering their keys.
+    ///
+    /// #4301 S4: evict by cost, not recency. An entry is worth what making it again costs per
+    /// byte, decayed by the time since it was last used ([`crate::memory::value`], the rule the
+    /// memory accountant ranks every cache's items by), so a costly buffer outlives a cheap one
+    /// used a little later. See GreedyDual-Size, Cao & Irani (USITS 1997): locality, size and
+    /// refetch cost together; LHD, Beckmann et al. (NSDI 2018).
     fn evict_to(&mut self, bytes: usize) {
         if self.bytes <= bytes {
             return;
         }
-        while self.bytes > bytes {
-            let Some(k) = self.oldest_key() else { break };
+        let now = crate::memory::tick();
+        let mut ranked: Vec<(f64, u64, u64)> = self
+            .map
+            .iter()
+            .map(|(k, e)| (crate::memory::value(&crate::memory::Candidate::new(e.used, e.bytes, e.cost_us), now, false), e.last_use, *k))
+            .collect();
+        // (least valuable first; equal values go least recently used first, as before)
+        ranked.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+        for (_, _, k) in ranked {
+            if self.bytes <= bytes {
+                break;
+            }
             self.evict(k);
         }
     }
@@ -181,6 +250,7 @@ impl LayerCache {
             store: Mutex::new(None),
             virtual_id: Mutex::new(None),
             gate: Mutex::new(None),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -410,6 +480,43 @@ impl LayerCache {
         (buf, files)
     }
 
+    /// Claim the render of `key` (#4301 S2: a second request for a key already rendering waits
+    /// for the first, instead of rendering it again and throwing its work away, see
+    /// [`LayerCache::insert`]). See Adapton (PLDI 2014) and Build Systems à la Carte (ICFP 2018)
+    /// on sharing one computation between its demands. A thread that already owns a render
+    /// never waits, and no wait lasts longer than [`FLIGHT_WAIT`], so a wait stacked by the
+    /// thread pool under the render it waits for cannot hang the frame.
+    pub(crate) fn claim(&self, key: u64) -> Claim<'_> {
+        let flight = {
+            let Ok(mut f) = self.flights.lock() else { return Claim::Alone };
+            match f.get(&key) {
+                Some(x) => x.clone(),
+                None => {
+                    let flight = Arc::new(Flight::default());
+                    f.insert(key, flight.clone());
+                    OWNED.with(|o| o.set(o.get() + 1));
+                    return Claim::Owner(FlightGuard { cache: self, key, flight });
+                }
+            }
+        };
+        if OWNED.with(|o| o.get()) > 0 {
+            return Claim::Alone;
+        }
+        let Ok(mut done) = flight.done.lock() else { return Claim::Alone };
+        let until = web_time::Instant::now() + FLIGHT_WAIT;
+        while !*done {
+            let left = until.saturating_duration_since(web_time::Instant::now());
+            if left.is_zero() {
+                return Claim::Alone;
+            }
+            done = match flight.cv.wait_timeout(done, left) {
+                Ok((d, _)) => d,
+                Err(_) => return Claim::Alone,
+            };
+        }
+        Claim::Waited
+    }
+
     /// The memory budget in bytes.
     pub fn budget(&self) -> usize {
         self.inner.lock().map(|g| g.budget).unwrap_or(0)
@@ -635,34 +742,6 @@ impl LayerStore for PrefetchStore {
     }
 }
 
-/// FNV-1a style 64-bit hasher fed by `Debug` output (exact float formatting) and raw values.
-struct KeyHasher(u64);
-
-impl Hasher for KeyHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 ^= b as u64;
-            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
-        }
-    }
-}
-
-impl std::fmt::Write for KeyHasher {
-    fn write_str(&mut self, s: &str) -> std::fmt::Result {
-        Hasher::write(self, s.as_bytes());
-        Ok(())
-    }
-}
-
-fn hash_debug(h: &mut KeyHasher, v: &impl std::fmt::Debug) {
-    use std::fmt::Write;
-    let _ = write!(h, "{v:?}");
-    Hasher::write_u8(h, 0xff);
-}
-
 /// Time-based layer content: does any part of the source/effects read the clock directly
 /// (rather than through property values)?
 /// `effects: false` ignores the effects (a key of the source and masks only).
@@ -743,13 +822,35 @@ fn hash_overrides(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer) {
     }
 }
 
+/// [`hash_values`] of `g` with only its first `n` groups (a layer's first `n` effects).
+fn hash_values_first(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup, n: usize) {
+    let mut seen = 0;
+    for c in &g.children {
+        match c {
+            Node::Prop(p) => {
+                if !p.keys.is_empty() || p.has_expression() {
+                    p.uid.hash(h);
+                    hash_value(h, &ctx.value(layer, p));
+                }
+            }
+            Node::Group(sub) => {
+                seen += 1;
+                if seen <= n {
+                    hash_values(h, ctx, layer, sub);
+                }
+            }
+        }
+    }
+}
+
 fn hash_values(h: &mut KeyHasher, ctx: &EvalCtx, layer: &Layer, g: &PropGroup) {
     for c in &g.children {
         match c {
             Node::Prop(p) => {
                 if !p.keys.is_empty() || p.has_expression() {
                     p.uid.hash(h);
-                    hash_debug(h, &ctx.value(layer, p));
+                    // #4301 S1: evaluated values as raw bytes, not `Debug` text.
+                    hash_value(h, &ctx.value(layer, p));
                 }
             }
             Node::Group(sub) => hash_values(h, ctx, layer, sub),
@@ -779,7 +880,7 @@ pub fn input_key(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bo
         return None;
     }
     let base = key_any(ctx, layer, scale, draft, blur, true, EffectScope::First(effects))?;
-    let mut h = KeyHasher(base ^ 0x5bd1_e995_7a3c_11d3);
+    let mut h = KeyHasher::new(base ^ 0x5bd1_e995_7a3c_11d3);
     effects.hash(&mut h);
     Some(h.finish())
 }
@@ -885,7 +986,18 @@ fn key_with(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, f
 /// `blur`: the layer is motion blurred in this render (`Renderer::mb_on`). `effects`: how far
 /// the effect stack reaches into the key (see [`EffectScope`]).
 fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
-    let mut h = KeyHasher(0xcbf2_9ce4_8422_2325);
+    // #4301 S0: key-build time, process-wide (a key is built without a renderer at hand).
+    let t0 = web_time::Instant::now();
+    let key = key_any_untimed(ctx, layer, scale, draft, blur, footage, effects);
+    let ns = u64::try_from(t0.elapsed().as_nanos()).unwrap_or(u64::MAX);
+    crate::memory::work::note(None, crate::memory::work::Count::Key(ns));
+    key
+}
+
+fn key_any_untimed(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, footage: bool, effects: EffectScope) -> Option<u64> {
+    let mut h = KeyHasher::new(0xcbf2_9ce4_8422_2325);
+    // #4301 S1: the key algorithm's version is part of every key.
+    h.write(key::KEY_ALGORITHM);
     ctx.comp.frame_rate.as_f64().to_bits().hash(&mut h);
     ctx.comp.enable_frame_blending.hash(&mut h);
     dependencies::hash(&mut h, ctx, layer, effects)?;
@@ -938,7 +1050,6 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     // into the key: a Font override, effect parameter or any other source-affecting override
     // must not reuse another instance's processed buffer.
     hash_overrides(&mut h, ctx, layer);
-    hash_debug(&mut h, &layer.source);
     // (Audio, Lock and Shy don't change pixels.)
     hash_debug(&mut h, &layer.switches.pixels());
     // Mask motion blur and effects that read the shutter depend on whether the layer is motion
@@ -952,41 +1063,61 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
         ctx.comp.shutter_phase.to_bits().hash(&mut h);
         ctx.comp.motion_blur_samples.hash(&mut h);
     }
-    for c in &layer.props.children {
-        // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
-        if let Node::Group(g) = c
-            && (g.match_id == "transform" || g.match_id == effectcraft_project::styles::GROUP)
-        {
-            continue;
-        }
-        // A footprint is its source through its masks: the effect stack is not in it at all.
-        // A layer's input runs only its first effects: the later ones (a Puppet whose pins are
-        // dragged, #212) don't change it, so it stays cached.
-        if let Node::Group(g) = c
-            && g.match_id == "effects"
-        {
-            if effects == EffectScope::Footprint {
-                continue;
-            }
-            if let EffectScope::First(n) = effects {
-                let mut first = g.clone();
-                let mut seen = 0;
-                first.children.retain(|e| match e {
-                    Node::Prop(_) => true,
-                    Node::Group(_) => {
-                        seen += 1;
-                        seen <= n
+    // Transform is applied later; Layer Styles are keyed separately (see [`styles_key`]).
+    // A footprint is its source through its masks: the effect stack is not in it at all.
+    // A layer's input runs only its first effects: the later ones (a Puppet whose pins are
+    // dragged, #212) don't change it, so it stays cached.
+    let keyed = |c: &Node| match c {
+        Node::Group(g) if g.match_id == "transform" || g.match_id == effectcraft_project::styles::GROUP => None,
+        Node::Group(g) if g.match_id == "effects" => match effects {
+            EffectScope::Footprint => None,
+            EffectScope::First(n) => Some(Some(n)),
+            EffectScope::All => Some(None),
+        },
+        _ => Some(None),
+    };
+    // #4301 S1: the static structure (source, values, keyframes, expressions, enabled flags,
+    // effect ids, modes) is hashed once per layer and remembered while the layer is unchanged
+    // (cache/key.rs), instead of formatted with `Debug` on every frame. See Adapton (PLDI 2014)
+    // for reuse of unchanged inner results; Filliâtre & Conchon (2006) for hash-consing.
+    let tag = match effects {
+        EffectScope::All => 1,
+        EffectScope::Footprint => 2,
+        EffectScope::First(n) => 3 + 4 * n as u64,
+    };
+    let structure = key::layer_memo(&ctx.comp.layers, layer, tag, || {
+        let mut s = KeyHasher::new(0);
+        hash_debug(&mut s, &layer.source);
+        for c in &layer.props.children {
+            match keyed(c) {
+                None => {}
+                Some(Some(n)) => {
+                    if let Node::Group(g) = c {
+                        let mut first = g.clone();
+                        let mut seen = 0;
+                        first.children.retain(|e| match e {
+                            Node::Prop(_) => true,
+                            Node::Group(_) => {
+                                seen += 1;
+                                seen <= n
+                            }
+                        });
+                        hash_debug(&mut s, &first);
                     }
-                });
-                hash_debug(&mut h, &first);
-                hash_values(&mut h, ctx, layer, &first);
-                continue;
+                }
+                Some(None) => hash_debug(&mut s, c),
             }
         }
-        // Static structure: values, keyframes, expressions, enabled flags, effect ids, modes.
-        hash_debug(&mut h, c);
-        if let Node::Group(g) = c {
-            hash_values(&mut h, ctx, layer, g);
+        s.finish128()
+    });
+    h.write_u128_hash(structure);
+    // The values that change over time, at this time.
+    for c in &layer.props.children {
+        let Node::Group(g) = c else { continue };
+        match keyed(c) {
+            None => {}
+            Some(Some(n)) => hash_values_first(&mut h, ctx, layer, g, n),
+            Some(None) => hash_values(&mut h, ctx, layer, g),
         }
     }
     // Paint strokes appear and disappear with their Duration spans (not property values).
@@ -1016,6 +1147,91 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
         hash_debug(&mut h, &crate::comp_scene(ctx, layer));
     }
     Some(h.finish())
+}
+
+/// The keys of a nested comp's frame (#4301 S2: a precomp source gets a key of its own, where
+/// [`key_any`] declines comps). `look`: what the nested render's renderer passes down (render
+/// options, the switches it inherits, the buffer scale), `depth` its nesting depth.
+///
+/// - The frame key names the nested frame within one top-level frame (comp, local time, look,
+///   project): any precomp, expressions and all, since nothing changes during a frame.
+/// - The content key, kept across frames in the layer cache, exists only for a nested comp
+///   whose whole tree is static: no keyframes, expressions, time-dependent effects, paint,
+///   movies or sequences, and every layer on for the whole comp. Its pixels are then the same
+///   at every local time, so the key has no time in it and the frame renders once for the whole
+///   span. The key folds the stored hash of every comp in the tree (cache/key.rs) and the items
+///   their layers draw, so any edit inside it makes a new key. Animated precomps are not kept
+///   across frames: their frames would be used once and push useful entries out (the guard of
+///   the spec: cache only what stayed unchanged).
+///
+/// See Lumit fxops.rs L399-L414 (nested-comp cache); Adapton (PLDI 2014); Nominal Adapton
+/// (OOPSLA 2015, stable names); Build Systems à la Carte (ICFP 2018, early cutoff).
+pub(crate) fn precomp_keys(
+    project: &effectcraft_project::Project,
+    item: effectcraft_project::ItemId,
+    lt: effectcraft_time::Tick,
+    look: &impl std::fmt::Debug,
+    depth: usize,
+) -> (u64, Option<u64>) {
+    let mut f = KeyHasher::new(0x7072_6563_6f6d_7031);
+    f.write(key::KEY_ALGORITHM);
+    item.hash(&mut f);
+    lt.0.hash(&mut f);
+    hash_debug(&mut f, look);
+    depth.hash(&mut f);
+    (std::ptr::from_ref(project) as usize).hash(&mut f);
+    let frame = f.finish();
+    let mut c = KeyHasher::new(0x7072_6563_6f6d_7032);
+    c.write(key::KEY_ALGORITHM);
+    hash_debug(&mut c, &project.settings);
+    hash_debug(&mut c, look);
+    depth.hash(&mut c);
+    let content = static_tree(project, item, &mut c, 0).map(|()| c.finish());
+    (frame, content)
+}
+
+/// Fold the static tree of comp `item` into `h` (see [`precomp_keys`]); `None` when any part
+/// of it can change over time or can't be named.
+fn static_tree(project: &effectcraft_project::Project, item: effectcraft_project::ItemId, h: &mut KeyHasher, depth: usize) -> Option<()> {
+    if depth > 16 {
+        return None;
+    }
+    let it = project.item(item)?;
+    let ItemKind::Comp(comp) = &it.kind else { return None };
+    if it.proxy.is_some() || !key::static_comp(comp) {
+        return None;
+    }
+    item.hash(h);
+    let mut shallow = it.clone();
+    shallow.kind = ItemKind::Folder;
+    hash_debug(h, &shallow);
+    h.write_u128_hash(key::comp_whole(comp));
+    for l in comp.layers.iter() {
+        match &l.source {
+            LayerSource::Comp { item } => static_tree(project, *item, h, depth + 1)?,
+            LayerSource::Footage { item } => {
+                let f = project.item(*item)?;
+                let ItemKind::Footage(ft) = &f.kind else { return None };
+                // (audio only: no pixels; a still: the same at every time)
+                if ft.has_video && (ft.kind != FootageKind::Still || f.proxy.is_some()) {
+                    return None;
+                }
+                hash_debug(h, f);
+            }
+            LayerSource::Solid { item } => hash_debug(h, &project.item(*item)),
+            // (a model can play an animation clip at its layer time with no keyframe)
+            LayerSource::Model { .. } => return None,
+            _ => {}
+        }
+        // A LUT file edited on disk changes the pixels without an edit (#3493).
+        if let Some(fx) = l.effects() {
+            for g in fx.groups() {
+                let ctx = EvalCtx::new(project, item, comp, effectcraft_time::Tick::ZERO);
+                crate::reads::lut_files(&ctx, l, g).hash(h);
+            }
+        }
+    }
+    Some(())
 }
 
 /// Does the layer read another layer through an enabled effect's layer parameter (Gradient Wipe,
@@ -1049,7 +1265,7 @@ fn reads_comp_scene(layer: &Layer) -> bool {
 /// switches, values, keyframes, expressions and their values at the context time — Global Light
 /// included, as every layer mirrors it in its Blending Options).
 pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
-    let mut h = KeyHasher(content_key ^ 0x9e37_79b9_7f4a_7c15);
+    let mut h = KeyHasher::new(content_key ^ 0x9e37_79b9_7f4a_7c15);
     if let Some(g) = layer.layer_styles() {
         hash_debug(&mut h, g);
         hash_values(&mut h, ctx, layer, g);
@@ -1059,7 +1275,7 @@ pub fn styles_key(ctx: &EvalCtx, layer: &Layer, content_key: u64) -> u64 {
 
 /// A sub-key of `key` (styled layer passes, flattened buffer).
 pub fn derive(key: u64, i: u64) -> u64 {
-    let mut h = KeyHasher(key);
+    let mut h = KeyHasher::new(key);
     i.hash(&mut h);
     h.finish()
 }
@@ -1089,6 +1305,35 @@ impl crate::memory::MemoryHolder for LayerCache {
     }
     fn refills(&self) -> u64 {
         self.inner.lock().map(|g| g.refills).unwrap_or(0)
+    }
+}
+
+#[cfg(test)]
+mod eviction_tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::LayerCache;
+    use effectcraft_effects::Buf;
+    use effectcraft_raster::Image;
+
+    fn buf() -> Arc<Buf> {
+        Arc::new(Buf { img: Image::new(64, 64), offset: [0.0; 2], scale: 1.0 })
+    }
+
+    /// #4301 S4: over budget, the buffer that was cheap to make goes before a costly one used
+    /// earlier (plain recency would drop the costly one).
+    #[test]
+    fn a_cheap_buffer_goes_before_a_costly_older_one() {
+        let one = 64 * 64 * std::mem::size_of::<effectcraft_raster::Px>();
+        let cache = LayerCache::new(one * 5);
+        cache.insert_mem(1, buf(), Default::default(), Some(Duration::from_millis(500)));
+        cache.insert_mem(2, buf(), Default::default(), Some(Duration::from_micros(10)));
+        for k in 3..=6 {
+            cache.insert_mem(k, buf(), Default::default(), Some(Duration::from_millis(400)));
+        }
+        assert!(cache.holds(1), "the costly, oldest buffer is kept");
+        assert!(!cache.holds(2), "the cheap one went");
     }
 }
 
