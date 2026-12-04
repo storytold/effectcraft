@@ -137,6 +137,13 @@ impl Agents {
         }
     }
 
+    /// Whether a request with `scope` may still run: agents may use EffectCraft, and the folders
+    /// it was given are still the agent folders. A request queued before the switch turned off,
+    /// or before the folders changed, doesn't run.
+    pub fn still_allows(&self, scope: &Arc<AgentScope>) -> bool {
+        self.allowed() && self.scope.as_ref().is_some_and(|current| Arc::ptr_eq(current, scope))
+    }
+
     /// The next agent request to run, with what it may do. Requests whose client stopped waiting
     /// are answered and skipped.
     pub fn next_request(&mut self) -> Option<ControlRequest> {
@@ -169,6 +176,10 @@ mod tests {
     use super::*;
     use craft_control::agents::{AgentSwitch, CONNECTION_FILE};
 
+    fn scope_for_test(folders: &AgentFolders) -> Result<AgentScope, String> {
+        scope(folders)
+    }
+
     fn scope(_: &AgentFolders) -> Result<AgentScope, String> {
         let gate: effectcraft_engine::CommandGate = Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &Value| Ok(()));
         Ok(AgentScope { gate, check_write: Box::new(|_| Ok(())), folders: json!({}), footage: Arc::new(|f| f) })
@@ -195,6 +206,12 @@ mod tests {
         on.sync(&host);
         assert!(on.status().port.is_some(), "{:?}", on.status());
         assert!(dir.path().join(CONNECTION_FILE).exists(), "the CLI finds the window through the connection file");
+        // A request queued with the current folders may run; one from other folders, or any
+        // once the switch is off, may not.
+        let scope = on.scope.clone().expect("the link opened the agent folders");
+        assert!(on.still_allows(&scope));
+        assert!(!on.still_allows(&Arc::new(scope_for_test(&AgentFolders::default()).unwrap())));
+        assert!(!off.still_allows(&scope), "a request ran with the switch off");
         drop(on);
         assert!(!dir.path().join(CONNECTION_FILE).exists(), "a closed window leaves no connection file");
     }

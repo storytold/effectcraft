@@ -239,3 +239,51 @@ fn a_handshake_reply_without_an_end_is_not_read_forever() {
     let e = live(config(&dir, allowed)).unwrap().exec("project.summary", json!({})).unwrap_err().to_string();
     assert!(e.contains("longer than"), "{e}");
 }
+
+/// Plain `mcp` routed to a headless session runs a blocking render as a long job (progress,
+/// other requests answered meanwhile, cancellation), as `mcp` without a window always did.
+#[test]
+fn a_render_in_the_live_headless_session_is_a_long_job() {
+    let dir = temp("long");
+    let mut server = McpServer::new(live(config(&dir, not_allowed)).unwrap());
+    let msg = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "command_run", "arguments": {"id": "renderQueue.render"}}});
+    assert!(crate::long_job::long_call(&mut server, &msg).is_some());
+}
+
+/// The window's folders, narrowed to the command's: only what both allow is named.
+#[test]
+fn the_window_names_only_folders_the_commands_folders_allow() {
+    let (own, other) = (temp("narrow-own"), temp("narrow-other"));
+    let inside = own.join("sub");
+    std::fs::create_dir_all(&inside).unwrap();
+    let own = own.canonicalize().unwrap();
+    let confinement = crate::confine::Confinement::new(std::slice::from_ref(&own), std::slice::from_ref(&own)).unwrap();
+    let window = json!({"read_folder": other.to_string_lossy(), "write_folder": own.join("sub").to_string_lossy()});
+    let narrowed = crate::backend::narrow_folders(window, &confinement);
+    assert!(narrowed["read_folder"].is_null(), "{narrowed}");
+    assert_eq!(narrowed["write_folder"].as_str().map(PathBuf::from), Some(own.join("sub")), "{narrowed}");
+    // A command folder inside the window's takes its place.
+    let window = json!({"read_folder": own.parent().unwrap().to_string_lossy(), "write_folder": null});
+    let narrowed = crate::backend::narrow_folders(window, &confinement);
+    assert_eq!(narrowed["read_folder"].as_str().map(PathBuf::from), Some(own.clone()), "{narrowed}");
+    // A session with only a write folder reads there too, and says so.
+    let write_only = crate::confine::Confinement::new(&[], std::slice::from_ref(&own)).unwrap();
+    let answer = crate::agents::folders_answer(Some(&write_only));
+    assert_eq!(answer["read_folder"].as_str().map(PathBuf::from), Some(own), "{answer}");
+}
+
+/// `file.revert` reads the open project's file again, and `file.save` with an array path writes
+/// the open project's file: both are checked against the folders like a path the agent gives.
+#[test]
+fn revert_and_save_without_a_path_string_check_the_open_projects_file() {
+    use crate::confine::{Confinement, Lookup};
+    let (root, outside) = (temp("revert-root"), temp("revert-outside"));
+    let c = Confinement::new(std::slice::from_ref(&root), std::slice::from_ref(&root)).unwrap();
+    let away = json!({"path": outside.join("p.ecproj").to_string_lossy()});
+    let lookups = c.check_command("file.revert", &json!({})).unwrap();
+    assert!(matches!(lookups[..], [Lookup::ProjectRead]), "revert looked up nothing");
+    assert!(c.check_lookup(&Lookup::ProjectRead, &away).is_err(), "revert of a project outside the folders was allowed");
+    assert!(c.check_lookup(&Lookup::ProjectRead, &json!({"path": root.join("p.ecproj").to_string_lossy()})).is_ok());
+    let lookups = c.check_command("file.save", &json!({"path": []})).unwrap();
+    assert!(matches!(lookups[..], [Lookup::ProjectFile]), "save with an array path skipped the open project's file");
+}

@@ -14,8 +14,8 @@ without automation roots.
 
 ## Confining file access
 
-`--automation-read-root DIR` and `--automation-write-root DIR` (each repeatable, as in
-PhotoCraft) confine what the agent can reach: files are read only under a read or write root and
+`--automation-read-root DIR` and `--automation-write-root DIR` (as in PhotoCraft; read roots are
+repeatable, and several write roots need `--headless`, since plain `mcp` takes one) confine what the agent can reach: files are read only under a read or write root and
 written only under a write root; with no write root nothing is written. A session without a window
 is always confined, as in every Craft app: a direction without a root (or, on plain `mcp`, without
 an agent folder) grants nothing, so `mcp --headless` without roots opens and saves no file. Every engine command

@@ -1337,6 +1337,7 @@ fn live_mcp_call(args: &[&str], tool: &str) -> (Value, String) {
         writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})).unwrap();
     }
     let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
     let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().lines().next().unwrap_or("null")).unwrap();
     (reply["result"].clone(), String::from_utf8_lossy(&out.stderr).into_owned())
 }
@@ -1393,7 +1394,8 @@ fn mcp_opens_the_start_project_only_inside_its_roots() {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap();
+        // A refused start may have exited already: its stdin is then closed.
+        let _ = writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
         child.wait_with_output().unwrap()
     };
     let refused = start(&inside);

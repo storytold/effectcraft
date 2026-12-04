@@ -53,8 +53,23 @@ impl EffectcraftApp {
             if req.is_abandoned() {
                 continue;
             }
-            if ran > 0 && started.elapsed() >= self.control_budget {
+            // An agent's request queued before the switch turned off (or the agent folders changed)
+            // doesn't run.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = &req.agent
+                && self.agents.as_ref().is_some_and(|a| !a.still_allows(scope))
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": "agents may no longer use EffectCraft: the request was not run"}));
+                continue;
+            }
+            // Input another agent scope queued runs first, under its own gate: a request with other
+            // limits waits until a UI pass has applied it.
+            let other_scope_waits = matches!((&req.agent, &self.agent_input), (Some(scope), Some((gate, _))) if !std::sync::Arc::ptr_eq(&scope.gate, gate));
+            if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
                 self.control_backlog.push((req, deadline));
+                if other_scope_waits {
+                    ctx.request_repaint();
+                }
                 continue;
             }
             ran += 1;

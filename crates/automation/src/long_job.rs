@@ -38,7 +38,7 @@ pub struct LongCall {
 /// Whether `msg` is a blocking `renderQueue.render` call (valid arguments, headless backend).
 pub fn long_call(server: &mut McpServer, msg: &Value) -> Option<LongCall> {
     let id = msg.get("id").filter(|i| i.is_string() || i.is_number())?;
-    if msg.get("method").and_then(Value::as_str) != Some("tools/call") || server.backend().is_bridge() {
+    if msg.get("method").and_then(Value::as_str) != Some("tools/call") {
         return None;
     }
     let p = msg.get("params")?;
@@ -49,6 +49,9 @@ pub fn long_call(server: &mut McpServer, msg: &Value) -> Option<LongCall> {
     {
         return None;
     }
+    // A window renders on its own thread; only an in-process session (its own, or the headless one
+    // plain `mcp` routes to) runs the render as a long job here.
+    server.backend().with_session(|_| ())?;
     if tools::find(name).and_then(|t| t.unknown_arg(&args)).is_some() {
         return None; // the normal path reports it
     }
@@ -91,7 +94,7 @@ impl McpServer {
             }
         };
         let ids: Vec<u64> = items.iter().filter_map(|i| i["id"].as_u64()).collect();
-        let shared = self.backend().session().and_then(|s| s.render_job.as_ref().map(|job| job.shared.clone()));
+        let shared = self.backend().with_session(|s| s.render_job.as_ref().map(|job| job.shared.clone())).flatten();
         let mut last = -1.0f64;
         let mut last_report: Option<std::time::Instant> = None;
         let mut open = true;
@@ -155,9 +158,16 @@ impl McpServer {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        let Some(s) = self.backend().session() else { return Ok(open) };
-        s.poll_render();
-        s.drain_events();
+        if self
+            .backend()
+            .with_session(|s| {
+                s.poll_render();
+                s.drain_events();
+            })
+            .is_none()
+        {
+            return Ok(open);
+        }
         let list = self.guarded("command_run", &json!({"id": "renderQueue.list"}));
         let items: Vec<Value> = match &list {
             Ok(Reply::Json(v)) => {

@@ -756,6 +756,9 @@ fn a_project_an_agent_opens_reads_footage_through_its_folders_and_the_persons_ne
     assert_eq!(reply.try_recv().unwrap()["ok"], true);
     assert!(Arc::ptr_eq(&app.session.footage, &confined), "the agent's project reads footage outside its folders");
     assert!(app.session.agent_footage.is_none(), "the agent's footage wrapper outlived its request");
+    // Reverting it, as the reload after the file changed on disk does, keeps the agent's limits.
+    app.session.execute("file.revert", json!({})).unwrap();
+    assert!(Arc::ptr_eq(&app.session.footage, &confined), "reloading the agent's project dropped its footage limits");
     // The person opens a project: its footage is read as before.
     let reply = send(&mut app, "engine.execute", open);
     hidden_tick(&mut app, &ctx, &frame);
@@ -815,6 +818,33 @@ fn agent_folders_names_the_agents_folders_and_the_persons_channel_is_unrestricte
     let reply = send(&mut app, control::AGENT_FOLDERS_METHOD, json!({}));
     hidden_tick(&mut app, &ctx, &frame);
     assert_eq!(reply.try_recv().unwrap()["result"]["unrestricted"], true);
+}
+
+/// While one agent scope's input waits for a UI pass, a request with other limits waits too, so
+/// the input never runs under the other scope's gate.
+#[test]
+fn a_request_with_other_limits_waits_for_the_input_queued_before_it() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let (dir_a, dir_b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let (a, b) = (agent_scope(dir_a.path()), agent_scope(dir_b.path()));
+    let key = send_agent(&mut app, &a, "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    let folders = send_agent(&mut app, &b, control::AGENT_FOLDERS_METHOD, json!({}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(folders.try_recv().is_err(), "the other scope's request ran before the input was applied");
+    assert!(app.session.command_gate.as_ref().is_some_and(|g| Arc::ptr_eq(g, &a.gate)), "the waiting input lost its own gate");
+    let mut passes = 0;
+    while key.try_recv().is_err() {
+        passes += 1;
+        assert!(passes < 40, "the key must be applied within a few passes");
+        let mut raw = raw(egui::vec2(800.0, 480.0));
+        pass(&mut app, &ctx, &frame, &mut raw);
+    }
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(folders.try_recv().expect("the waiting request runs once the input was applied")["ok"], true);
 }
 
 #[test]

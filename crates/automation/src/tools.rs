@@ -118,7 +118,12 @@ pub fn run(b: &mut Backend, name: &str, args: &Value) -> Result<Reply> {
         return Err(Error::BadArgs(format!("`{name}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
     }
     let empty = json!({});
-    (t.run)(b, if args.is_null() { &empty } else { args })
+    let args = if args.is_null() { &empty } else { args };
+    // Plain `mcp`: every call of this tool goes where its first one goes.
+    if let Some(inner) = b.route()? {
+        return (t.run)(&mut crate::backend::lock(&inner), args);
+    }
+    (t.run)(b, args)
 }
 
 // ------------------------------------------------------------------ schema fragments

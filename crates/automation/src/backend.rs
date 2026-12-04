@@ -87,10 +87,28 @@ impl Backend {
         if let Some(inner) = self.routed()? {
             return lock(&inner).agent_folders();
         }
-        match &mut self.target {
-            Target::Bridge(b) => b.call(crate::agents::FOLDERS_METHOD, json!({})),
+        match (&mut self.target, &self.confinement) {
+            // The command's folders bind the window too: name only what both allow.
+            (Target::Bridge(b), Some(c)) => Ok(narrow_folders(b.call(crate::agents::FOLDERS_METHOD, json!({}))?, c)),
+            (Target::Bridge(b), None) => b.call(crate::agents::FOLDERS_METHOD, json!({})),
             _ => Ok(crate::agents::folders_answer(self.confinement.as_ref())),
         }
+    }
+
+    /// Where a tool's calls all go: plain `mcp`'s live backend picks the window or the headless
+    /// session once per tool, so a tool's later calls can't land in another session than its
+    /// first (a window that closed in between). `None`: this backend runs them itself.
+    pub(crate) fn route(&self) -> Result<Option<std::sync::Arc<std::sync::Mutex<Backend>>>> {
+        self.routed()
+    }
+
+    /// Runs `f` on the in-process session calls run in: this backend's own, or the headless
+    /// session plain `mcp` routes to. `None` when calls go to a window.
+    pub fn with_session<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> Option<R> {
+        if let Ok(Some(inner)) = self.routed() {
+            return lock(&inner).with_session(f);
+        }
+        self.session().map(f)
     }
 
     /// Confine the files the commands run here may read and write ([`Confinement`]). In-process,
@@ -130,7 +148,7 @@ impl Backend {
         if let Some(c) = self.confinement.clone() {
             for lookup in c.check_command(id, &params)? {
                 let found = match lookup {
-                    Lookup::ProjectFile | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
+                    Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
                     Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,
                 };
                 c.check_lookup(&lookup, &found)?;
@@ -329,7 +347,22 @@ fn no_comp(comp: Option<&Value>) -> Error {
 }
 
 /// A live session's backend, whichever thread used it last.
-fn lock(inner: &std::sync::Mutex<Backend>) -> std::sync::MutexGuard<'_, Backend> {
+/// The window's `agent_folders` answer, narrowed to `confinement` (the command's folders): a
+/// window folder inside one of them stays, a command folder inside the window's takes its place,
+/// and folders that don't nest leave that direction with none.
+pub(crate) fn narrow_folders(mut answer: Value, confinement: &Confinement) -> Value {
+    let reads: Vec<&std::path::PathBuf> = confinement.read_roots().iter().chain(confinement.write_roots()).collect();
+    let writes: Vec<&std::path::PathBuf> = confinement.write_roots().iter().collect();
+    for (key, roots) in [("read_folder", reads), ("write_folder", writes)] {
+        let window = answer.get(key).and_then(Value::as_str).map(std::path::PathBuf::from);
+        let both =
+            window.and_then(|w| if roots.iter().any(|r| w.starts_with(r)) { Some(w) } else { roots.iter().find(|r| r.starts_with(&w)).map(|r| (*r).clone()) });
+        answer[key] = both.map_or(Value::Null, |p| json!(p.to_string_lossy()));
+    }
+    answer
+}
+
+pub(crate) fn lock(inner: &std::sync::Mutex<Backend>) -> std::sync::MutexGuard<'_, Backend> {
     inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 

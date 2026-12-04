@@ -308,6 +308,9 @@ pub struct Session {
     pub agent_footage: Option<FootageWrap>,
     /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
     pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Set while `file.revert` reopens the open project from its own file (also the reload after
+    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    pub reverting: bool,
 }
 
 /// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
@@ -452,6 +455,7 @@ impl Default for Session {
             command_gate: None,
             agent_footage: None,
             unconfined_footage: None,
+            reverting: false,
         }
     }
 }

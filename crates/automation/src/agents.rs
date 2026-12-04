@@ -95,7 +95,8 @@ pub fn folders_answer(confinement: Option<&Confinement>) -> Value {
     match confinement {
         Some(c) => {
             let mut folders = AgentFolders::default();
-            folders.read = c.read_roots().first().cloned();
+            // A write root may be read too: with no read root of its own, it is the read folder.
+            folders.read = c.read_roots().first().or(c.write_roots().first()).cloned();
             folders.write = c.write_roots().first().cloned();
             shared::folders_answer(&folders)
         }
