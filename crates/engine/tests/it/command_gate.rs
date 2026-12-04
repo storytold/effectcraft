@@ -48,3 +48,18 @@ fn the_commands_a_command_runs_are_not_checked_again() {
     assert!(s.without_gate(|s| s.execute("layer.newSolid", json!({"name": "S"}))).is_ok());
     assert!(s.command_gate.is_some());
 }
+
+/// The app's own work (the reload of a changed project) runs as the person's: a project it opens
+/// doesn't take the footage wrapper of an agent whose input waits, which comes back afterwards.
+#[test]
+fn work_without_the_gate_opens_projects_without_the_agents_footage_wrapper() {
+    let seen = Arc::new(Mutex::new(vec![]));
+    let wrapped: Arc<dyn effectcraft_engine::render::FootageSource> = Arc::new(effectcraft_engine::render::NoFootage);
+    let wrapper = wrapped.clone();
+    let wrap: effectcraft_engine::FootageWrap = Arc::new(move |_| wrapper.clone());
+    let mut s = Session { command_gate: Some(gate(&seen)), agent_footage: Some(wrap), ..Default::default() };
+    let own = s.footage.clone();
+    s.without_gate(|s| s.execute("file.newProject", json!({}))).unwrap();
+    assert!(Arc::ptr_eq(&s.footage, &own), "the app's own open took the agent's footage wrapper");
+    assert!(s.agent_footage.is_some() && s.command_gate.is_some(), "the agent's scope didn't come back");
+}

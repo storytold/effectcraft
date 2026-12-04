@@ -86,6 +86,22 @@ impl EffectcraftApp {
         }
     }
 
+    /// Runs `f` as the person: without the gate and footage wrapper of an agent whose queued
+    /// input waits, both put back afterwards ([`effectcraft_engine::Session::without_gate`] for
+    /// what needs the whole app, such as a native-menu command).
+    pub(crate) fn as_person<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let gate = self.session.command_gate.take();
+        let footage = self.session.agent_footage.take();
+        let r = f(self);
+        if self.session.command_gate.is_none() {
+            self.session.command_gate = gate;
+        }
+        if self.session.agent_footage.is_none() {
+            self.session.agent_footage = footage;
+        }
+        r
+    }
+
     /// Take the pending synthetic input (from `ui.click`, `ui.key`, …). Hosts that don't call
     /// [`eframe::App::raw_input_hook`] (the headless test harness) feed these in themselves.
     pub fn take_synthetic_input(&mut self) -> Vec<egui::Event> {

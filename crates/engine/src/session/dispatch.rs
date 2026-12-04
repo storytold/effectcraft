@@ -77,13 +77,18 @@ impl Session {
         r
     }
 
-    /// Runs `f` without the [`Session::command_gate`]: work the app does on its own (a Watch
-    /// Folder's poll), not for the agent whose request or input is being handled.
+    /// Runs `f` without the [`Session::command_gate`] and the agent's footage wrapper
+    /// ([`Session::agent_footage`]): work the app does on its own (a Watch Folder's poll, the
+    /// reload of a changed project), not for the agent whose request or input is being handled.
     pub fn without_gate<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> R {
         let gate = self.command_gate.take();
+        let footage = self.agent_footage.take();
         let r = f(self);
         if self.command_gate.is_none() {
             self.command_gate = gate;
+        }
+        if self.agent_footage.is_none() {
+            self.agent_footage = footage;
         }
         r
     }
