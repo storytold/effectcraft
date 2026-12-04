@@ -104,6 +104,30 @@ pub fn takes_pin(app: &EffectcraftApp, ectx: &EvalCtx, layer: &Layer, cpt: [f64;
     effectcraft_engine::commands::puppet::places_pin(&app.session, ectx.comp_id, layer.id, [p.x, p.y], ectx.time)
 }
 
+/// Add a `kind` pin to `layer` at comp point `cpt` (`puppet.addPin`), selecting it and keeping
+/// its Position in view. `merge` folds the add into the gesture's undo step: a press-drag that
+/// places the pin and then moves it is one step. Returns the new pin's uid and, when the add made
+/// a mesh for it, that mesh's uid; `None` (with the error in the status bar) when no pin was placed.
+pub fn add_pin(app: &mut EffectcraftApp, ectx: &EvalCtx, layer: &Layer, kind: &str, cpt: [f64; 2], merge: Option<&str>) -> Option<(u64, Option<u64>)> {
+    let inv = fx2c(ectx, layer).inverse()?;
+    let lp = inv.apply(gv2(cpt[0], cpt[1]));
+    let mut q = serde_json::json!({"layer": layer.id.0, "kind": kind, "position": [lp.x, lp.y]});
+    if let Some(m) = merge {
+        q["merge"] = serde_json::json!(m);
+    }
+    match app.session.execute("puppet.addPin", q) {
+        Ok(r) => {
+            let pin = r["pin"].as_u64()?;
+            reveal_pin(app, layer.id, pin);
+            Some((pin, r["mesh"].as_u64().filter(|_| r["newMesh"].as_bool().unwrap_or(false))))
+        }
+        Err(e) => {
+            app.ui.status = e.to_string();
+            None
+        }
+    }
+}
+
 /// Keep a pin's keyframed Position in view in the Timeline after placing, moving or recording the
 /// pin in the viewer (#273).
 pub fn reveal_pin(app: &mut EffectcraftApp, layer: LayerId, pin: u64) {

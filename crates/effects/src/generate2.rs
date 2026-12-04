@@ -591,7 +591,10 @@ pub fn radio_plan(ctx: &EffectCtx, b: &Buf) -> Option<RadioPlan> {
                 let sides = pr.f("polygon/sides").round().clamp(3.0, 64.0);
                 let star = pr.b("polygon/star");
                 let depth = pr.f("polygon/starDepth").clamp(-1.0, 1.0);
-                if sides >= 64.0 && !star {
+                let curve = (pr.f("polygon/curveSize") / 100.0).clamp(0.0, 1.0);
+                let curvy = (pr.f("polygon/curvyness") / 100.0).clamp(-1.0, 1.0);
+                let curved = curve > 0.0 && curvy != 0.0;
+                if sides >= 64.0 && !star && !curved {
                     return None;
                 }
                 let n = sides as usize;
@@ -600,7 +603,35 @@ pub fn radio_plan(ctx: &EffectCtx, b: &Buf) -> Option<RadioPlan> {
                 } else {
                     (0..n).map(|i| (2.0 * PI * i as f64 / n as f64 - PI / 2.0, 1.0)).collect()
                 };
-                Some(unit.iter().map(|&(a, k)| ((a + rotation).cos() * radius * k, (a + rotation).sin() * radius * k)).collect())
+                let corners: Vec<(f64, f64)> = unit.iter().map(|&(a, k)| ((a + rotation).cos() * radius * k, (a + rotation).sin() * radius * k)).collect();
+                if !curved {
+                    return Some(corners);
+                }
+                // Curve Size is the part of each edge (centred) that bows; Curvyness is how far
+                // it bows outward (negative: inward), as a fraction of the edge length.
+                // The straight ends are single segments; the bowed interval [t0, t1] is
+                // subdivided, so every Curve Size draws its own curve.
+                const SUB: usize = 16;
+                let (t0, t1) = (0.5 - curve * 0.5, 0.5 + curve * 0.5);
+                let m = corners.len();
+                let mut pts = Vec::with_capacity(m * (SUB + 2));
+                for i in 0..m {
+                    let (a, z) = (corners[i], corners[(i + 1) % m]);
+                    let (ex, ey) = (z.0 - a.0, z.1 - a.1);
+                    let len = (ex * ex + ey * ey).sqrt();
+                    let (nx, ny) = if len > 1e-9 { (ey / len, -ex / len) } else { (0.0, 0.0) };
+                    pts.push(a);
+                    for j in 0..=SUB {
+                        let t = t0 + (t1 - t0) * j as f64 / SUB as f64;
+                        if t <= 0.0 || t >= 1.0 {
+                            continue;
+                        }
+                        let u = ((t - 0.5).abs() * 2.0 / curve).min(1.0);
+                        let bow = (1.0 - u * u) * curvy * len * 0.5;
+                        pts.push((a.0 + ex * t + nx * bow, a.1 + ey * t + ny * bow));
+                    }
+                }
+                Some(pts)
             });
             Some(Wave {
                 centre,
@@ -911,6 +942,9 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let from_src = ctx.params.b("colorFromSource");
     let color = ctx.params.color("color");
     let mode = ctx.params.e("transferMode");
+    // Direction: rays stream away from the centre (the default) or toward it.
+    let dir_sign = if ctx.params.e("direction") == 1 { -1.0 } else { 1.0 };
+    let brighten = ctx.params.get("allowBrightening").is_none_or(|v| v.as_bool());
     let src = b.img.clone();
     let mask = |x: f64, y: f64| {
         let (dx, dy) = ((x - c.0).abs(), (y - c.1).abs());
@@ -921,7 +955,7 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let (pxx, pyy) = (x as f64 + 0.5, y as f64 + 0.5);
         let mut acc = [0.0f32; 4];
         for i in 0..RAY_STEPS {
-            let s = 1.0 - k * i as f64 / RAY_STEPS as f64;
+            let s = 1.0 - dir_sign * k * i as f64 / RAY_STEPS as f64;
             let (qx, qy) = (c.0 + (pxx - c.0) * s, c.1 + (pyy - c.1) * s);
             let m = mask(qx, qy);
             if m <= 0.0 {
@@ -939,7 +973,7 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
             ray = [color[0] * l, color[1] * l, color[2] * l, ray[3]];
         }
         let la = ray[3].min(1.0);
-        match mode {
+        let out = match mode {
             1 => [px[0].max(ray[0]), px[1].max(ray[1]), px[2].max(ray[2]), px[3].max(la)],
             2 => {
                 let s = |a: f32, b: f32| a + b - a * b;
@@ -947,7 +981,9 @@ fn light_rays(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             3 => [ray[0], ray[1], ray[2], la],
             _ => add_light(px, [ray[0], ray[1], ray[2]], la),
-        }
+        };
+        // Allow Brightening off: the rays never make a pixel brighter than it was.
+        if brighten { out } else { [out[0].min(px[0]), out[1].min(px[1]), out[2].min(px[2]), out[3].min(px[3])] }
     });
     b
 }
@@ -959,11 +995,13 @@ fn light_burst(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("burst");
     let set_color = ctx.params.b("setColor");
     let color = ctx.params.color("color");
+    // Halo Alpha: the rays' own alpha forms a halo around the shape; off keeps the layer's alpha.
+    let halo = ctx.params.get("haloAlpha").is_none_or(|v| v.as_bool());
     if k <= 0.0 && (inten - 1.0).abs() < 1e-6 && !set_color {
         return b;
     }
     let src = b.img.clone();
-    map_xy(&mut b.img, |x, y, _| {
+    map_xy(&mut b.img, |x, y, orig| {
         let (pxx, pyy) = (x as f64 + 0.5, y as f64 + 0.5);
         let mut acc = [0.0f32; 4];
         let mut wsum = 0.0f32;
@@ -1002,7 +1040,12 @@ fn light_burst(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let l = luminance(sc[0], sc[1], sc[2]) * a;
             o = [color[0] * l, color[1] * l, color[2] * l, a];
         }
-        [o[0] * inten, o[1] * inten, o[2] * inten, (o[3] * inten).clamp(0.0, 1.0)]
+        let mut out = [o[0] * inten, o[1] * inten, o[2] * inten, (o[3] * inten).clamp(0.0, 1.0)];
+        if !halo && out[3] > orig[3] {
+            let k = if out[3] > 1e-6 { orig[3] / out[3] } else { 0.0 };
+            out = [out[0] * k, out[1] * k, out[2] * k, orig[3]];
+        }
+        out
     });
     b
 }
@@ -1130,6 +1173,8 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("renderQuality", "Render Quality", num(4.0), slider(1.0, 10.0, 1.0, 10.0, 0)),
                 p("waveType", "Wave Type", Value::Enum(0), popup(&RW_TYPES)),
                 p("polygon/sides", "Sides", num(64.0), slider(3.0, 64.0, 3.0, 64.0, 0)),
+                p("polygon/curveSize", "Curve Size", num(0.0), pct()),
+                p("polygon/curvyness", "Curvyness", num(50.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("polygon/star", "Star", Value::Bool(false), ParamUi::Checkbox),
                 p("polygon/starDepth", "Star Depth", num(-0.3), slider(-1.0, 1.0, -1.0, 1.0, 2)),
                 p("imageContour/sourceLayer", "Source Layer", Value::Layer(None), ParamUi::Layer),
@@ -1199,7 +1244,9 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("radius", "Radius", num(40.0), slider(0.0, 4000.0, 0.0, 400.0, 1)),
                 p("warpSoftness", "Warp Softness", num(50.0), slider(0.0, 400.0, 0.0, 100.0, 1)),
                 p("shape", "Shape", Value::Enum(0), popup(&["Round", "Square"])),
+                p("direction", "Direction", Value::Enum(0), popup(&["Away From Center", "Toward Center"])),
                 p("colorFromSource", "Color from Source", Value::Bool(true), ParamUi::Checkbox),
+                p("allowBrightening", "Allow Brightening", Value::Bool(true), ParamUi::Checkbox),
                 p("color", "Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("transferMode", "Transfer Mode", Value::Enum(0), popup(&["Add", "Lighten", "Screen", "None"])),
             ],
@@ -1213,6 +1260,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("intensity", "Intensity", num(100.0), slider(0.0, 600.0, 0.0, 200.0, 1)),
                 p("rayLength", "Ray Length", num(50.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("burst", "Burst", Value::Enum(0), popup(&["Straight", "Fade", "Center"])),
+                p("haloAlpha", "Halo Alpha", Value::Bool(true), ParamUi::Checkbox),
                 p("setColor", "Set Color", Value::Bool(false), ParamUi::Checkbox),
                 p("color", "Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],
