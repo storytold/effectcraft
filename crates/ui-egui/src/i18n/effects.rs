@@ -2263,7 +2263,7 @@ const BOSNIAN: &[Row] = &[
     ("ec.3d.identifier", "IDentifier", "IDentifier"),
     ("ec.3d.idmatte", "ID Matte", "ID matrica"),
     ("ec.3d.instance3d", "3D Layer Instance", "Instanca 3D sloja"),
-    ("ec.audio.backwards", "Backwards", "Nazad"),
+    ("ec.audio.backwards", "Backwards", "Obrnuto"),
     ("ec.audio.basstreble", "Bass & Treble", "Bas i visoki tonovi"),
     ("ec.audio.compressor", "Compressor", "Kompresor"),
     ("ec.audio.delay", "Delay", "Kašnjenje"),
