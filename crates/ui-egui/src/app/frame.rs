@@ -358,7 +358,8 @@ impl EffectcraftApp {
         }
         if let Some(rx) = self.command_inbox.take() {
             while let Ok(id) = rx.try_recv() {
-                if let Err(e) = menus::invoke(self, ctx, &id, json!({})) {
+                // The person's native menu: not confined by an agent whose input waits.
+                if let Err(e) = self.as_person(|app| menus::invoke(app, ctx, &id, json!({}))) {
                     self.ui.status = e;
                 }
             }
@@ -904,7 +905,9 @@ impl EffectcraftApp {
             self.ui.status = "Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.".into();
             return;
         }
-        match self.session.execute("file.revert", serde_json::json!({})) {
+        // The app's own reload, not an agent's request: its gate doesn't apply, and only the agent's
+        // own project keeps the agent's footage limits (`Session::reverting`).
+        match self.session.without_gate(|s| s.execute("file.revert", serde_json::json!({}))) {
             Ok(_) => {
                 self.ui.status = format!("Reloaded {path} changed on disk");
                 watcher.acknowledge(self.session.project_stamp);
