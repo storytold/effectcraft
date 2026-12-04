@@ -8977,7 +8977,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("edit.undo", "Undo", "Poništi"),
     ("edit.redo", "Redo", "Vrati"),
     ("", "History", "Istorija"),
-    ("app.commandPalette", "Quick Apply...", "Brzo primeni..."),
+    ("app.commandPalette", "Quick Apply...", "Brzo primjeni..."),
     ("edit.cut", "Cut", "Izreži"),
     ("edit.copy", "Copy", "Kopiraj"),
     ("edit.copyWithPropertyLinks", "Copy with Property Links", "Kopiraj sa vezama svojstava"),
