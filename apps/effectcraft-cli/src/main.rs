@@ -38,7 +38,9 @@
 //! Saving:   --save (back to --project) | --save-as F.ecproj
 //! GPU:      --gpu renders on the GPU compositor (GPU Acceleration) when an adapter exists;
 //!           the default is the CPU (Software Rendering)
-//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session
+//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session,
+//!           signed in with the token the app keeps for that port (`control/PORT.token` in the
+//!           settings folder, or EFFECTCRAFT_CONTROL_TOKEN)
 //!           (`mcp --bridge` is deprecated: plain `mcp` finds the open window by itself)
 //! Output:   --json for one compact JSON document on stdout (errors: {"error": …}, exit 1)
 //! ```
@@ -488,7 +490,9 @@ fn backend(args: &Args, default_demo: bool) -> Result<Backend, Failure> {
         if args.project.is_some() || args.flag("--demo") {
             return usage_err("--bridge drives the running app's project; use `exec file.open` to open another");
         }
-        return Ok(Backend::bridge(addr)?);
+        // The app keeps a per-launch token for its port (#2122); read again on every connection.
+        let sign_in = effectcraft_automation::SignIn::Control(effectcraft_automation::control_token::app(effectcraft_host::config_dir));
+        return Ok(Backend::bridge(addr, sign_in)?);
     }
     let mut b = Backend::headless(session(args)?);
     open_start_project(&mut b, args, default_demo)?;

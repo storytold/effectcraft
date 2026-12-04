@@ -46,9 +46,10 @@ impl Backend {
         Backend { target: Target::Headless(Box::new(session)), confinement: None, no_window: NEED_BRIDGE }
     }
 
-    /// Bridge to the app's control channel at `addr` (`9877` or `127.0.0.1:9877`).
-    pub fn bridge(addr: &str) -> Result<Self> {
-        Ok(Self::window(BridgeClient::new(addr)?))
+    /// Bridge to the app's control channel at `addr` (`9877` or `127.0.0.1:9877`), signed in as
+    /// `sign_in` says (the CLI: the port's control token).
+    pub fn bridge(addr: &str, sign_in: crate::SignIn) -> Result<Self> {
+        Ok(Self::window(BridgeClient::new(addr, sign_in)?))
     }
 
     /// The desktop app reached through `client`.

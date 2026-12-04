@@ -98,7 +98,9 @@ Desktop, Cursor and the like) take the same `command` and `args`.
   its own; if no adapter is usable the server says why and exits. `get_project`'s `renderer`
   (`render.backend`) reports `active` (`gpu` / `cpu`) and, on the CPU, `why`.
 - **Bridge** (`["mcp", "--bridge", "9877"]`, deprecated): drives a running `effectcraft --control 9877`,
-  so you see every change live. Bridge mode adds `screenshot` and the `ui_*` tools. Plain `mcp`
+  so you see every change live. Bridge mode adds `screenshot` and the `ui_*` tools. It signs in with
+  the token the app keeps for that port ([control-protocol.md](control-protocol.md#authentication)),
+  so run it as the same user as the app. Plain `mcp`
   reaches the open window by itself (see above); `mcp --bridge` prints a deprecation line and will be
   removed in a later release.
 

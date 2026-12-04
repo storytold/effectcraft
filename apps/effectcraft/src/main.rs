@@ -160,6 +160,29 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.passthrough_args)
 }
 
+/// The `--control PORT` channel's token (#2122): `EFFECTCRAFT_CONTROL_TOKEN`, or a new random one
+/// written to `control/PORT.token` in the settings folder, readable only by this user, where
+/// `effectcraft-cli --bridge PORT` finds it. The file is removed when the app ends. Without a
+/// file and without the variable no client could connect, so the launch stops instead.
+fn control_auth(port: u16) -> Result<(String, Option<craft_control::auth::TokenFile>), String> {
+    let app = effectcraft_automation::control_token::app(effectcraft_host::config_dir);
+    let token = effectcraft_automation::control_token::launch_token(&app)?;
+    let written = app
+        .token_path(port)
+        .ok_or_else(|| "there is no settings folder".to_string())
+        .and_then(|file| app.write_token_file(&file, &token).map(|()| file.clone()).map_err(|e| format!("{}: {e}", file.display())));
+    match written {
+        Ok(file) => {
+            log::info!("control token file: {}", file.display());
+            Ok((token.clone(), Some(craft_control::auth::TokenFile(file, token))))
+        }
+        Err(_) if app.env_token().is_some() => Ok((token, None)),
+        Err(e) => Err(format!(
+            "cannot keep the control token for --control {port} ({e}); clients need it to connect: set EFFECTCRAFT_CONFIG_DIR or EFFECTCRAFT_CONTROL_DIR to a folder you own, or EFFECTCRAFT_CONTROL_TOKEN"
+        )),
+    }
+}
+
 /// Whether a stable-only startup service may run: the updater, the control channel and the
 /// AppImage's desktop integration belong to a stable installation, never to a Nightly session.
 fn stable_services() -> bool {
@@ -413,6 +436,16 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
         }
     }
     let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
+    // `--control`: the launch's token, kept for its clients until the app ends (#2122).
+    let (control_token, _token_file) = match control_port.map(control_auth).transpose() {
+        Ok(Some((token, file))) => (Some(token), file),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("effectcraft: {e}");
+            std::process::exit(1);
+        }
+    };
+    let token_on_exit = _token_file.as_ref().map(|f| (f.0.clone(), f.1.clone()));
     match crash_report::start(&run_id, effectcraft_engine::logging::session_file().as_deref(), &logs.join("Crash Reports"), control_port.is_none()) {
         Ok(started) => {
             if let Err(error) = reporter.install(started) {
@@ -631,9 +664,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let Some(port) = control_port {
+            if let (Some(port), Some(token)) = (control_port, control_token) {
                 disable_app_nap();
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(port, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
             }
             // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
@@ -660,6 +693,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 launch,
                 drawn: false,
                 reporter: desktop_reporter,
+                control_token_file: token_on_exit,
             }))
         }),
     );
@@ -761,6 +795,9 @@ struct Desktop {
     /// The first frame was drawn (logged once).
     drawn: bool,
     reporter: crash_report::Shutdown,
+    /// `--control`'s token file and token, removed on the way out ([`control_auth`]); macOS ends
+    /// the process in `on_exit` without returning to `main`, which removes it everywhere else.
+    control_token_file: Option<(std::path::PathBuf, String)>,
 }
 
 impl eframe::App for Desktop {
@@ -814,6 +851,9 @@ impl eframe::App for Desktop {
             let shown = self.unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed);
             nightly_session::finish_once(&self.nightly_session, shown);
             effectcraft_host::stop_helpers();
+            if let Some((file, token)) = &self.control_token_file {
+                craft_control::auth::remove_token_file(file, token);
+            }
             // Scripts in Scripts/Shutdown run with the project closed.
             let _ = self.app.session.execute("file.runShutdownScripts", json!({}));
         }) {
