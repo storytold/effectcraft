@@ -1421,6 +1421,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-command"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=c6c1ab55f7b3a79d05dbdc5f7aa5be9f82d34d88#c6c1ab55f7b3a79d05dbdc5f7aa5be9f82d34d88"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "craft-doc"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
@@ -1583,6 +1592,21 @@ dependencies = [
  "unicode-bidi",
  "windows-registry",
  "writeable",
+]
+
+[[package]]
+name = "craft-ipc"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=a9ec5a414b23e6bc49c2e322ff6c5bf5e3e80b57#a9ec5a414b23e6bc49c2e322ff6c5bf5e3e80b57"
+dependencies = [
+ "chrono",
+ "getrandom 0.2.17",
+ "interprocess",
+ "libc",
+ "serde",
+ "serde_json",
+ "sha2",
+ "widestring",
 ]
 
 [[package]]
@@ -2341,6 +2365,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "doctest-file"
+version = "1.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c2db04e74f0a9a93103b50e90b96024c9b2bdca8bce6a632ec71b88736d3d359"
+
+[[package]]
 name = "document-features"
 version = "0.2.12"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2473,10 +2503,12 @@ version = "0.26.0"
 dependencies = [
  "chrono",
  "cpal",
+ "craft-ipc",
  "craft-nightly",
  "craft-update",
  "effectcraft-engine",
  "effectcraft-host",
+ "effectcraft-link",
  "effectcraft-ui-egui",
  "eframe",
  "egui",
@@ -2583,6 +2615,7 @@ name = "effectcraft-engine"
 version = "0.26.0"
 dependencies = [
  "chrono",
+ "craft-command",
  "craft-doc",
  "craft-docpath",
  "effectcraft-aep",
@@ -2765,6 +2798,26 @@ dependencies = [
  "effectcraft-geom",
  "effectcraft-time",
  "proptest",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "effectcraft-link"
+version = "0.26.0"
+dependencies = [
+ "craft-command",
+ "craft-ipc",
+ "effectcraft-engine",
+ "effectcraft-export",
+ "effectcraft-host",
+ "effectcraft-interchange",
+ "effectcraft-media",
+ "effectcraft-project",
+ "effectcraft-render",
+ "effectcraft-time",
+ "egui",
+ "log",
  "serde",
  "serde_json",
 ]
@@ -3044,6 +3097,7 @@ dependencies = [
  "chrono",
  "craft-behavior",
  "craft-host",
+ "craft-ipc",
  "craft-keymap",
  "craft-mime",
  "craft-theme",
@@ -3055,7 +3109,9 @@ dependencies = [
  "effectcraft-geom",
  "effectcraft-gpu",
  "effectcraft-host",
+ "effectcraft-interchange",
  "effectcraft-keyframe",
+ "effectcraft-link",
  "effectcraft-media",
  "effectcraft-path",
  "effectcraft-project",
@@ -4724,6 +4780,19 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "interprocess"
+version = "2.4.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6cb02ffbf25e8ef0f4a95bff054eef75f6d1bf16919474cf2caa63b21997478a"
+dependencies = [
+ "doctest-file",
+ "libc",
+ "recvmsg",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -6759,6 +6828,12 @@ name = "reborrow"
 version = "0.5.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "03251193000f4bd3b042892be858ee50e8b3719f2b08e5833ac4353724632430"
+
+[[package]]
+name = "recvmsg"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d3edd4d5d42c92f0a659926464d4cce56b562761267ecf0f469d85b7de384175"
 
 [[package]]
 name = "redox_syscall"

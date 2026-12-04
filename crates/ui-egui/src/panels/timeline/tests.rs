@@ -805,7 +805,7 @@ fn mask_reveal_ignores_undone_deleted_inactive_and_replaced_project_events() {
                 app.session.execute("comp.new", json!({"name": "Other"})).unwrap();
             }
             Stale::Replace => {
-                let project = (*app.session.project).clone();
+                let project = (**app.session.project).clone();
                 let comp = app.session.active_comp_id().unwrap();
                 app.session.replace_project(project, None);
                 app.session.execute("comp.open", json!({"comp": comp.0})).unwrap();
@@ -1038,7 +1038,7 @@ fn shape_item_drop_resolves_nested_outline_and_dispatches_move() {
     let transform = group.sub("transform").unwrap().uid;
     let trim = build::shape_trim(&mut ids, 0.0, 100.0, 0.0);
     let moving = trim.uid;
-    let project = Arc::make_mut(&mut session.project);
+    let project = session.project_mut();
     let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
     let root = contents.uid;
     contents.children = vec![group.into(), trim.into()];
@@ -1087,7 +1087,7 @@ fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
         let group = build::shape_group(&mut ids, "Path and Stroke", items);
         let group_uid = group.uid;
         let nested = group.sub("contents").unwrap().uid;
-        let project = Arc::make_mut(&mut session.project);
+        let project = session.project_mut();
         let contents = project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap();
         let root = contents.uid;
         contents.children = vec![group.into()];

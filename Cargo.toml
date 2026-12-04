@@ -33,6 +33,11 @@ craft-doc = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 craft-vectorcraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
 craft-update = { git = "https://github.com/storytold/craft-libs", version = "=0.1.0", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", features = ["ui"] }
+# Craft Link. These two crates are in craft-libs pull requests that are still open: craft-command
+# (#431) and craft-ipc (#433). They are independent crates, so each pins its own PR head. Move both
+# to the merged commit.
+craft-command = { git = "https://github.com/storytold/craft-libs", rev = "c6c1ab55f7b3a79d05dbdc5f7aa5be9f82d34d88", version = "=0.1.0" }
+craft-ipc = { git = "https://github.com/storytold/craft-libs", rev = "a9ec5a414b23e6bc49c2e322ff6c5bf5e3e80b57", version = "=0.1.0" }
 craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "1f6c3a21f85ed96f8fd4ddd5a959d4e1edbedb24" }
 # internal
 effectcraft-time = { path = "crates/time" }
@@ -51,6 +56,7 @@ effectcraft-model = { path = "crates/model" }
 effectcraft-render = { path = "crates/render" }
 effectcraft-gpu = { path = "crates/gpu" }
 effectcraft-media = { path = "crates/media" }
+effectcraft-link = { path = "crates/link" }
 effectcraft-export = { path = "crates/export" }
 effectcraft-expr = { path = "crates/expr" }
 effectcraft-lottie = { path = "crates/lottie" }

@@ -645,7 +645,7 @@ fn a_puppet_rig_saved_before_the_solver_version_keeps_its_look() {
     let current_frame = s.render(cid, Tick::from_seconds_f64(1.0), RenderOpts::default());
 
     // The project as an earlier version saved it: no solver version.
-    let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(id)).unwrap();
+    let l = s.project_mut().comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(id)).unwrap();
     let fx = l.props.sub_mut("effects").unwrap().children.iter_mut().find_map(|n| match n {
         effectcraft_project::Node::Group(g) => Some(g),
         _ => None,
