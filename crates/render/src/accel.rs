@@ -327,6 +327,17 @@ impl<'a> Renderer<'a> {
         three_d::compose::gpu_run(self, ctx, run, out)
     }
 
+    /// [`Self::prepare_3d_run`] with the layers of `shapes` already processed on the
+    /// accelerator: their planes take the shape's geometry (size, offset, scale) and carry no
+    /// pixels ([`three_d::Plane3d::buf`] is empty), so the accelerator draws them from the
+    /// result it holds. The caller keeps a layer out of `shapes` when it is another layer's track
+    /// matte, is collapsed, or draws as several planes (per-character 3D text): those planes
+    /// read the layer's pixels here.
+    pub fn prepare_3d_run_with(&self, ctx: &EvalCtx<'a>, run: &[&Layer], out: (u32, u32), shapes: &three_d::PlaneShapes) -> Option<three_d::Run3d> {
+        let r = Renderer { fx_planes: Some(shapes), ..*self };
+        three_d::compose::gpu_run(&r, ctx, run, out)
+    }
+
     /// A run of consecutive 3D layers of an Advanced 3D comp prepared for an accelerator's
     /// compositor ([`three_d::adv::Prepared`]): rendered as one scene and composited (Normal,
     /// premultiplied over) onto the canvas. `None` = not an Advanced 3D comp, or a layer needs the
@@ -392,6 +403,9 @@ impl<'a> Renderer<'a> {
     /// them in effect space (as [`Renderer::layer_input`] hands them out) and the result stays
     /// there. Returns the effect-space origin in layer coordinates (rebase by its negation).
     pub fn run_layer_effects_on(&self, ctx: &EvalCtx, layer: &Layer, target: &mut dyn FxTarget) -> [f64; 2] {
+        // (what the stack's expressions read, `sampleImage` files and fonts, goes to this render's
+        // log, as for the CPU's layer buffers)
+        let ctx = &self.with_reads(ctx);
         let origin = ctx.effect_bounds(layer).1;
         self.run_effect_stack(ctx, layer, crate::pipeline::EffectStack { adjustment: false, limit: usize::MAX, origin }, None, target);
         origin

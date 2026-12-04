@@ -10,8 +10,9 @@ use effectcraft_color::{BlendMode, Label};
 use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::build;
 use effectcraft_project::{BitDepth, Comp, ItemKind, Layer, LayerSource, LightKind, MatteKind, TrackMatte};
+use effectcraft_render::reads::{FileStamp, ReadFile, ReadLog};
 use effectcraft_render::three_d::PlaneDof;
-use effectcraft_render::{Backend, RenderOpts, Renderer};
+use effectcraft_render::{Backend, FootageSource, RenderOpts, Renderer};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::tests::{Pattern, Scene, check, compare_at, diff, gpu, n, opts, set, tolerance};
@@ -360,5 +361,159 @@ fn classic_3d_runs_render_on_the_cpu_without_the_kernel() {
         let mut d = diff(&cpu, &img, tolerance(depth));
         d.quantized = depth != BitDepth::Bpc32;
         check(&format!("classic 3D without its kernel {depth:?}"), Some(d), 0.0);
+    }
+}
+
+/// [`crossing`] with Gaussian Blur (large enough to run on the GPU) and Tint on its 3D planes.
+fn blurred_crossing(depth: BitDepth) -> Scene {
+    let mut s = crossing(depth, BlendMode::Normal);
+    let mut planes: Vec<Layer> = s.p.comp(s.cid).unwrap().layers.iter().filter(|l| l.switches.three_d).cloned().collect();
+    for (i, l) in planes.iter_mut().enumerate() {
+        s.effect(l, "ec.blur.gaussian", &[("blurriness", n(20.0 + 5.0 * i as f64))]);
+        s.effect(l, "ec.color.tint", &[]);
+    }
+    for l in planes {
+        if let Some(slot) = s.p.comp_mut(s.cid).unwrap().layers.find_mut(|x| x.id == l.id) {
+            *slot = l;
+        }
+    }
+    s
+}
+
+/// With a layer cache, the resident 3D results are kept: the same frame drawn again reuses them
+/// (the planes' inputs don't upload again), a changed effect parameter shows at once, and a
+/// cleared cache (File ▸ Reload Footage) makes them again; every frame matches the CPU.
+#[test]
+fn resident_three_d_results_follow_the_layer_cache() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    let mut s = blurred_crossing(BitDepth::Bpc32);
+    let cache = effectcraft_render::LayerCache::default();
+    // (results another test kept for the same scene would be hits here)
+    g.context().trim_uploads();
+    let frame = |s: &Scene, label: &str| {
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        r.cache = Some(&cache);
+        let before = g.ctx.transfer_stats().uploads;
+        let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+        let uploads = g.ctx.transfer_stats().uploads - before;
+        let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+        check(label, Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.005);
+        (img, uploads)
+    };
+    let (_, first) = frame(&s, "first frame");
+    let (shown, again) = frame(&s, "the same frame again");
+    assert!(again < first, "the kept results are reused ({again} uploads, {first} the first time)");
+
+    // A changed effect parameter: new pixels, not the kept ones.
+    let top = s.p.comp(s.cid).unwrap().layers.iter().find(|l| l.switches.three_d).map(|l| l.id).unwrap();
+    if let Some(l) = s.p.comp_mut(s.cid).unwrap().layers.find_mut(|l| l.id == top) {
+        set(l, "effects/#1/blurriness", n(60.0));
+    }
+    let (changed, _) = frame(&s, "a changed parameter");
+    assert!(diff(&shown, &changed, 1e-3).over > 0, "the changed blur shows");
+
+    // A cleared cache: nothing kept before it is reused.
+    let (_, _) = frame(&s, "kept again");
+    let hits = g.ctx.fx_result_hits();
+    let (_, _) = frame(&s, "kept once more");
+    assert!(g.ctx.fx_result_hits() > hits, "an unchanged frame reuses the kept results");
+    cache.clear();
+    let hits = g.ctx.fx_result_hits();
+    let (_, _) = frame(&s, "after a clear");
+    assert_eq!(g.ctx.fx_result_hits(), hits, "nothing kept before the clear is reused");
+}
+
+/// [`Pattern`] reading one source file, `pattern.png`, and calling its reads off when `off`.
+struct PatternFile {
+    off: bool,
+}
+
+impl FootageSource for PatternFile {
+    fn frame(&self, item: effectcraft_project::ItemId, f: &effectcraft_project::Footage, t: Tick) -> Option<Arc<effectcraft_raster::Image>> {
+        Pattern.frame(item, f, t)
+    }
+    fn recording(&self, reads: &ReadLog, f: &mut dyn FnMut()) {
+        reads.note(ReadFile::new("pattern.png", FileStamp::Native { len: 1, modified: Some(1) }));
+        f()
+    }
+    fn called_off(&self) -> bool {
+        self.off
+    }
+}
+
+/// A frame drawn from kept resident results lists the source files they were made of, as one
+/// drawn from the layer cache does; and nothing made while the footage reads were called off is
+/// kept.
+#[test]
+fn resident_three_d_results_keep_their_files() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    let s = blurred_crossing(BitDepth::Bpc32);
+    let cache = effectcraft_render::LayerCache::default();
+    // (results another test kept for the same scene would be hits here)
+    g.context().trim_uploads();
+    let frame = |src: &PatternFile| {
+        let log = ReadLog::new();
+        let mut r = Renderer::new(&s.p, src, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        r.cache = Some(&cache);
+        r.reads = Some(&log);
+        let hits = g.ctx.fx_result_hits();
+        g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+        (g.ctx.fx_result_hits() - hits, log.into_files())
+    };
+    // Called off: drawn, but not kept.
+    let (_, _) = frame(&PatternFile { off: true });
+    let (hits, _) = frame(&PatternFile { off: false });
+    assert_eq!(hits, 0, "nothing made while the reads were called off is reused");
+    let (hits, files) = frame(&PatternFile { off: false });
+    assert!(hits > 0, "the kept results are reused");
+    assert!(files.get("pattern.png").is_some(), "the frame lists the file its kept results were made of");
+}
+
+/// 3D planes with effect stacks: the stacks run resident on the GPU and their results go into
+/// the Classic 3D atlas without a readback (as many readbacks as without the effects), and the
+/// frame matches the CPU, also with an effect that grows the layer (Gaussian Blur), shadows,
+/// and a 3D track matte whose own effects keep the CPU path.
+#[test]
+fn three_d_effect_stacks_stay_on_the_gpu() {
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let mut s = blurred_crossing(depth);
+        let Some(g) = gpu() else { return };
+        // Readbacks of a frame: the same scene without the effects is the reference.
+        let readbacks = |s: &Scene| {
+            let before = g.ctx.transfer_stats().readbacks;
+            let d = compare_at(s, opts(), Tick::ZERO);
+            (d, g.ctx.transfer_stats().readbacks - before)
+        };
+        let (_, plain) = readbacks(&crossing(depth, BlendMode::Normal));
+        let (d, with_fx) = readbacks(&s);
+        check(&format!("3d effect stacks {depth:?}"), d, 0.005);
+        if g.context().has_kernel("classic3d") {
+            assert_eq!(with_fx, plain, "{depth:?}: the effect stacks add no readbacks");
+        }
+
+        // Shadows, and a 3D track matte (with an effect of its own) on the top plane.
+        for l in &mut s.p.comp_mut(s.cid).unwrap().layers {
+            if l.switches.three_d {
+                set(l, "materialOptions/castsShadows", Value::Enum(1));
+            }
+        }
+        light(&mut s, LightKind::Point, [60.0, 10.0, -120.0], &[("castsShadows", Value::Bool(true))]);
+        let top = s.p.comp(s.cid).unwrap().layers.iter().find(|l| l.switches.three_d).map(|l| l.id).unwrap();
+        let mut m = three_d(s.solid([0.8, 0.8, 0.8], 70, 50), [80.0, 50.0, -5.0], 10.0);
+        s.effect(&mut m, "ec.blur.gaussian", &[("blurriness", n(24.0))]);
+        m.switches.video = false;
+        let mid = s.push(m);
+        if let Some(l) = s.p.comp_mut(s.cid).unwrap().layers.find_mut(|l| l.id == top) {
+            l.track_matte = Some(TrackMatte { layer: mid, kind: MatteKind::Alpha });
+        }
+        check(&format!("3d effect stacks, shadows and a matte {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.005);
     }
 }
