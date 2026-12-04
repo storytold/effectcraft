@@ -8,6 +8,31 @@ use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
+/// Enter chooses Revert in the palette, but does not answer its newly opened question.
+#[test]
+fn palette_enter_opens_revert_without_discarding_changes() {
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(Session::default()));
+    h.run_steps(3);
+    h.state_mut().session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64})).unwrap();
+    let dir = std::env::temp_dir().join(format!("effect-palette-revert-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("project.ecproj");
+    h.state_mut().session.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    h.state_mut().session.execute("layer.newNull", json!({})).unwrap();
+    let ctx = h.ctx.clone();
+    menus::invoke(h.state_mut(), &ctx, "app.commandPalette", json!({"query": "file.revert"})).unwrap();
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(h.state().dialog, Some(Dialog::UnsavedChanges), "Revert must still ask");
+    assert!(h.state().session.is_dirty());
+    assert_eq!(h.state().session.active_comp().unwrap().layers.len(), 1, "the opening key must not discard the layer");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 #[test]
 fn closing_a_modified_project_asks_with_the_shared_buttons_in_the_platform_order() {
     let mut h = Harness::builder()

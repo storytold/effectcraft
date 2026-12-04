@@ -794,6 +794,14 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         close = true;
     }
     if let Some((id, params)) = run {
+        // The palette and the dialog host draw in the same pass. Enter chose this command;
+        // it must not also answer the Revert question that the command opens.
+        if enter && id == "file.revert" {
+            ctx.input_mut(|input| {
+                let modifiers = input.modifiers;
+                input.consume_key(modifiers, egui::Key::Enter);
+            });
+        }
         app.dialog = None;
         if let Err(e) = crate::menus::invoke(app, ctx, &id, params) {
             app.ui.status = e;
