@@ -11689,7 +11689,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Waveform", "Waveform"),
     ("steps", "koraci"),
     ("Export Scene to Blender...", "Izvezi scenu u Blender..."),
-    ("Preview", "Preview"),
+    ("Preview", "Pregled"),
     (
         "Hands-on tutorials that run inside EffectCraft. Do each step yourself, or press Show me.",
         "Praktični vodiči koji se pokreću unutar programa EffectCraft. Svaki korak uradi sam ili pritisni Pokaži mi."),
