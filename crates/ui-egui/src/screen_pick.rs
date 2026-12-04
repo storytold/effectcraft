@@ -184,12 +184,19 @@ fn finish(app: &mut EffectcraftApp, ctx: &Context, rgb: Option<[f32; 3]>) {
         }
         app.ui.fx_pick = None;
     } else if let Some(pick) = app.ui.text_color_pick.clone() {
-        if let Some(rgb) = rgb {
-            let mut params = json!({"layer": pick.layer});
-            params[&pick.field] = json!([rgb[0], rgb[1], rgb[2]]);
+        let target = {
+            let comp = app.session.active_comp();
+            let exists = |id: &u64| comp.is_some_and(|c| c.layer(effectcraft_engine::project::LayerId(*id)).is_some());
             if let Some(range) = pick.range {
-                params["range"] = json!(range);
+                exists(&pick.layer).then(|| json!({"layer": pick.layer, "range": range}))
+            } else {
+                let armed = if pick.layers.is_empty() { std::slice::from_ref(&pick.layer) } else { pick.layers.as_slice() };
+                let layers: Vec<u64> = armed.iter().copied().filter(exists).collect();
+                (!layers.is_empty()).then(|| json!({"layers": layers}))
             }
+        };
+        if let (Some(rgb), Some(mut params)) = (rgb, target) {
+            params[&pick.field] = json!([rgb[0], rgb[1], rgb[2]]);
             match crate::menus::invoke(app, ctx, "layer.setText", params) {
                 Ok(_) => app.ui.status.clear(),
                 Err(e) => app.ui.status = e,
