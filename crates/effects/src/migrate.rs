@@ -47,7 +47,47 @@ pub const PARAM_ID_ALIASES: &[(&str, &str, &str)] = &[
     // Simulation: CC Ball Action's Instability State is treated as the control After Effects
     // 24.2 calls Scatter Motion (#3197; an assumption: 24.2 shows no Instability State).
     ("ec.sim.ccballaction", "instabilityState", "scatterMotion"),
+    // Noise & Grain: Curl Noise's flat controls moved into After Effects' groups (#4368).
+    ("ec.noise.curlnoise", "view", "output/view"),
+    ("ec.noise.curlnoise", "displacementAmount", "output/displacementAmount"),
+    ("ec.noise.curlnoise", "scale", "curlNoise/transform/scale"),
+    ("ec.noise.curlnoise", "rotation", "curlNoise/transform/rotation"),
+    ("ec.noise.curlnoise", "offset", "curlNoise/transform/offset"),
+    ("ec.noise.curlnoise", "complexity", "inputNoise/complexity"),
+    ("ec.noise.curlnoise", "evolution", "curlNoise/curlGeneration/evolution"),
+    ("ec.noise.curlnoise", "steps", "curlNoise/flowOptions/steps"),
+    ("ec.noise.curlnoise", "edgeBehavior", "curlNoise/flowOptions/edgeBehavior"),
+    ("ec.noise.curlnoise", "randomSeed", "inputNoise/randomSeed"),
 ];
+
+/// The hidden switch that marks an instance saved with the flat layout of an effect in
+/// [`LEGACY_INDEX_ORDER`].
+pub const LEGACY_INDEX_FLAG: &str = "legacyIndexing";
+
+/// Effects whose controls were all top-level before they moved into twirl-down groups: the spec
+/// ids in the order the old layout numbered them (1-based). An instance saved then is marked by
+/// [`LEGACY_INDEX_FLAG`], and `effect("..")(n)` keeps reading the control that was number n.
+pub const LEGACY_INDEX_ORDER: &[(&str, &[&str])] = &[(
+    "ec.noise.curlnoise",
+    &[
+        "output/view",
+        "output/displacementAmount",
+        "curlNoise/transform/scale",
+        "curlNoise/transform/rotation",
+        "curlNoise/transform/offset",
+        "inputNoise/complexity",
+        "curlNoise/curlGeneration/evolution",
+        "curlNoise/flowOptions/steps",
+        "curlNoise/flowOptions/edgeBehavior",
+        "inputNoise/randomSeed",
+    ],
+)];
+
+/// The spec id of the control that was number `n` (1-based) in the flat layout of `effect`.
+pub fn legacy_index_target(effect: &str, n: i64) -> Option<&'static str> {
+    let order = LEGACY_INDEX_ORDER.iter().find(|(e, _)| *e == effect)?.1;
+    order.get(usize::try_from(n).ok()?.checked_sub(1)?).copied()
+}
 
 /// Popup option labels renamed since they were first saved:
 /// `(effect id, param id, old label, new label)`.
@@ -287,6 +327,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
+    // An instance saved with the flat layout has its controls at the top level (a grouped one has
+    // only groups there): it keeps the old numbers for expressions (`LEGACY_INDEX_ORDER`).
+    let flat_layout = LEGACY_INDEX_ORDER.iter().any(|(e, order)| {
+        *e == spec.id && g.children.iter().any(|c| matches!(c, Node::Prop(p) if order.iter().any(|id| id.rsplit('/').next() == Some(p.match_id.as_str()))))
+    });
     // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
     // single Jitter Speed, so the new speeds start from it, keyframes and expression included.
     let mut jitter_seed: Vec<(&str, Property)> = Vec::new();
@@ -329,7 +374,11 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                     pr
                 }
                 None => {
-                    let v = legacy_default(spec.id, ps.id).unwrap_or_else(|| default_value(ps, layer_size));
+                    let v = if ps.id == LEGACY_INDEX_FLAG {
+                        Value::Bool(flat_layout)
+                    } else {
+                        legacy_default(spec.id, ps.id).unwrap_or_else(|| default_value(ps, layer_size))
+                    };
                     let mut pr = Property::new(ids.alloc(), leaf, ps.name, v).with_ui(ps.ui.clone());
                     pr.spatial = matches!(ps.ui, ParamUi::Point);
                     pr.hold_only |= matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer);

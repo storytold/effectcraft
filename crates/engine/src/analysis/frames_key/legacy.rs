@@ -139,6 +139,51 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
     ("ec.transition.cardwipe", "positionJitter/zJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
     ("ec.transition.cardwipe", "rotationJitter/yRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
     ("ec.transition.cardwipe", "rotationJitter/zRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
+    // #4368: Curl Noise's and Color Grading's missing After Effects controls.
+    ("ec.noise.curlnoise", "inputNoise/source", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/otherLayer", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/sourceMapping", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/mirrorAtEdge", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/speed", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/direction", Added::Default),
+    ("ec.noise.curlnoise", "inputNoise/softness", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/transform/uniformScaling", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/transform/scaleWidth", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/transform/scaleHeight", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/curlGeneration/turbulenceSpeed", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/curlGeneration/swirl", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/curlGeneration/density", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/curlGeneration/smoothness", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/curlGeneration/verticalBias", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/flowOptions/sampleCount", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/flowOptions/sampleRadius", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/flowOptions/flowSoftness", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/flowOptions/edgeDefinition", Added::Default),
+    ("ec.noise.curlnoise", "curlNoise/flowOptions/flowFalloff", Added::Default),
+    ("ec.noise.curlnoise", "output/contrast", Added::Default),
+    ("ec.noise.curlnoise", "output/brightness", Added::Default),
+    ("ec.noise.curlnoise", "output/clipHdrResults", Added::Default),
+    ("ec.noise.curlnoise", "output/channel", Added::Default),
+    ("ec.color.lumetri", "basicCorrection/active", Added::Default),
+    ("ec.color.lumetri", "basicCorrection/whiteBalance/whiteBalance", Added::Default),
+    ("ec.color.lumetri", "creative/active", Added::Default),
+    ("ec.color.lumetri", "creative/colorSpace", Added::Default),
+    ("ec.color.lumetri", "curves/active", Added::Default),
+    ("ec.color.lumetri", "curves/rgbCurves/active", Added::Default),
+    ("ec.color.lumetri", "curves/rgbCurves/hdrRange", Added::Default),
+    ("ec.color.lumetri", "curves/hueSaturationCurves/hueVsSatActive", Added::Default),
+    ("ec.color.lumetri", "curves/hueSaturationCurves/hueVsHueActive", Added::Default),
+    ("ec.color.lumetri", "curves/hueSaturationCurves/hueVsLumaActive", Added::Default),
+    ("ec.color.lumetri", "curves/hueSaturationCurves/lumaVsSatActive", Added::Default),
+    ("ec.color.lumetri", "curves/hueSaturationCurves/satVsSatActive", Added::Default),
+    ("ec.color.lumetri", "colorWheels/active", Added::Default),
+    ("ec.color.lumetri", "colorWheels/hdrWhite", Added::Default),
+    ("ec.color.lumetri", "hslSecondary/active", Added::Default),
+    ("ec.color.lumetri", "hslSecondary/key/setColor", Added::Default),
+    ("ec.color.lumetri", "hslSecondary/key/addColor", Added::Default),
+    ("ec.color.lumetri", "hslSecondary/key/removeColor", Added::Default),
+    ("ec.color.lumetri", "vignette/active", Added::Default),
+    ("ec.color.lumetri", "customGrade/customLayer", Added::Default),
 ];
 
 /// The value an [`ADDED_SINCE_0_24`] parameter takes in a project saved before it existed.
@@ -151,15 +196,45 @@ enum Added {
     SameAs(&'static str),
 }
 
+/// A control of an effect that 0.24.1 laid out flat: its path now, its 0.24.1 name, and its
+/// 0.24.1 popup options where they have changed since (the old options come first in the new
+/// list, so a stored choice keeps its index).
+type Flat = (&'static str, &'static str, Option<&'static [&'static str]>);
+
+/// Effects whose flat controls moved into twirl-down groups after 0.24.1, with those controls in
+/// their 0.24.1 order. Opening an old project moves them (`effectcraft_effects::migrate`) and marks
+/// the instance with the hidden `migrate::LEGACY_INDEX_FLAG`; [`effect_text`] writes such an
+/// instance flat again, as 0.24.1 hashed it, once the [`ADDED_SINCE_0_24`] parameters are left out
+/// and nothing else is in its groups (a changed added control is a change: the key no longer
+/// matches).
+#[rustfmt::skip]
+const REGROUPED_SINCE_0_24: &[(&str, &[Flat])] = &[
+    // #4368: Curl Noise in After Effects' Input Noise / Curl Noise / Output groups.
+    ("ec.noise.curlnoise", &[
+        ("output/view", "View", Some(&["Final Output", "Flow Field"])),
+        ("output/displacementAmount", "Displacement Amount", None),
+        ("curlNoise/transform/scale", "Scale", None),
+        ("curlNoise/transform/rotation", "Rotation", None),
+        ("curlNoise/transform/offset", "Offset Turbulence", None),
+        ("inputNoise/complexity", "Complexity", None),
+        ("curlNoise/curlGeneration/evolution", "Evolution", None),
+        ("curlNoise/flowOptions/steps", "Flow Steps", None),
+        ("curlNoise/flowOptions/edgeBehavior", "Edge Behavior", None),
+        ("inputNoise/randomSeed", "Random Seed", None),
+    ]),
+];
+
 /// An effect instance as 0.22–0.24 wrote it into a Roto Brush Input Key: its derived `Debug`,
-/// with the [`SLIDERS_0_24`] ranges in place of today's and without the [`ADDED_SINCE_0_24`]
-/// parameters that still hold the value they take in such a project. `layer_size` (layer
-/// pixels) places point defaults.
+/// with the [`SLIDERS_0_24`] ranges in place of today's, without the [`ADDED_SINCE_0_24`]
+/// parameters that still hold the value they take in such a project, and with the controls of a
+/// [`REGROUPED_SINCE_0_24`] effect back in their flat layout. `layer_size` (layer pixels) places
+/// point defaults.
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
-    if rows.peek().is_none() && added.peek().is_none() {
+    let regrouped = REGROUPED_SINCE_0_24.iter().find(|r| r.0 == effect).map(|r| r.1);
+    if rows.peek().is_none() && added.peek().is_none() && regrouped.is_none() {
         return format!("{g:?}");
     }
     let mut g = g.clone();
@@ -197,6 +272,9 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     if left_out {
         drop_empty_groups(&mut g);
     }
+    if let Some(flat) = regrouped.and_then(|controls| flat_layout(&g, controls)) {
+        g = flat;
+    }
     format!("{g:?}")
 }
 
@@ -232,6 +310,41 @@ fn drop_empty_groups(g: &mut PropGroup) {
         }
     }
     g.children.retain(|c| !matches!(c, Node::Group(sub) if sub.children.is_empty()));
+}
+
+/// `g`, a [`REGROUPED_SINCE_0_24`] effect opened from a project with its flat layout, with
+/// `controls` back at its top level in their 0.24.1 order, names and popup options, and without
+/// the hidden flag that marks it. `None` for an instance made with the groups, or one whose groups
+/// still hold anything else (an added control that was changed): 0.24.1 never wrote it.
+fn flat_layout(g: &PropGroup, controls: &[Flat]) -> Option<PropGroup> {
+    let flag = effectcraft_effects::migrate::LEGACY_INDEX_FLAG;
+    if !g.get(flag).is_some_and(|p| unanimated(p) && p.value == Value::Bool(true)) {
+        return None;
+    }
+    let mut rest = g.clone();
+    take_at(&mut rest, flag);
+    let mut flat = Vec::with_capacity(controls.len());
+    for &(path, name, options) in controls {
+        let (groups, leaf) = path.rsplit_once('/')?;
+        let parent = groups.split('/').try_fold(&mut rest, |g, m| g.sub_mut(m))?;
+        let at = parent.children.iter().position(|c| matches!(c, Node::Prop(p) if p.match_id == leaf))?;
+        let Node::Prop(mut p) = parent.children.remove(at) else { return None };
+        p.name = name.to_string();
+        if let Some(options) = options {
+            let fits = |v: &Value| matches!(v, Value::Enum(i) if (*i as usize) < options.len());
+            if !fits(&p.value) || !p.keys.iter().all(|k| fits(&k.value)) {
+                return None;
+            }
+            p.ui = ParamUi::Popup { options: options.iter().map(|o| o.to_string()).collect() };
+        }
+        flat.push(Node::Prop(p));
+    }
+    drop_empty_groups(&mut rest);
+    if !rest.children.is_empty() {
+        return None;
+    }
+    rest.children = flat;
+    Some(rest)
 }
 
 /// A footage item as 0.23–0.24 wrote it into a signature (without `placed_page` before 0.23),
@@ -338,9 +451,50 @@ mod tests {
     use super::*;
     use effectcraft_project::build::Ids;
 
+    const SIZE: [f64; 2] = [320.0, 180.0];
+
     fn instance(effect: &str, size: [f64; 2]) -> PropGroup {
         let spec = effectcraft_effects::find(effect).unwrap();
         effectcraft_effects::instantiate(spec, &mut Ids(&mut 1), spec.name, size)
+    }
+
+    /// Curl Noise as 0.24.1 made and saved it: its ten flat controls, with their 0.24.1 names,
+    /// hints and flags, some of them changed and Evolution animated.
+    fn curl_noise_0_24(ids: &mut Ids) -> PropGroup {
+        let mut g = ids.group("ec.noise.curlnoise", "Curl Noise");
+        g.kind = GroupKind::Effect { effect: "ec.noise.curlnoise".into() };
+        let popup = |o: &[&str]| ParamUi::Popup { options: o.iter().map(|s| s.to_string()).collect() };
+        let slider = |min, max, slider_min, slider_max, decimals| ParamUi::Slider { min, max, slider_min, slider_max, decimals };
+        let controls = [
+            ("view", "View", Value::Enum(1), popup(&["Final Output", "Flow Field"])),
+            ("displacementAmount", "Displacement Amount", Value::Scalar(35.0), slider(-1000.0, 1000.0, -100.0, 100.0, 1)),
+            ("scale", "Scale", Value::Scalar(80.0), slider(1.0, 10000.0, 10.0, 600.0, 1)),
+            ("rotation", "Rotation", Value::Scalar(0.0), ParamUi::Angle),
+            ("offset", "Offset Turbulence", Value::Vec2([160.0, 90.0]), ParamUi::Point),
+            ("complexity", "Complexity", Value::Scalar(3.0), slider(1.0, 20.0, 1.0, 10.0, 1)),
+            ("evolution", "Evolution", Value::Scalar(45.0), ParamUi::Angle),
+            ("steps", "Flow Steps", Value::Scalar(4.0), slider(1.0, 16.0, 1.0, 16.0, 0)),
+            ("edgeBehavior", "Edge Behavior", Value::Enum(0), popup(&["Clamp", "Wrap"])),
+            ("randomSeed", "Random Seed", Value::Scalar(7.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
+        ];
+        for (id, name, v, ui) in controls {
+            let mut pr = Property::new(ids.alloc(), id, name, v).with_ui(ui.clone());
+            pr.spatial = matches!(ui, ParamUi::Point);
+            pr.hold_only = matches!(ui, ParamUi::Popup { .. } | ParamUi::Checkbox);
+            if id == "evolution" {
+                pr.keys = vec![effectcraft_project::Keyframe::new(Default::default(), Value::Scalar(0.0))];
+            }
+            g.children.push(pr.into());
+        }
+        g
+    }
+
+    /// Opened today: the flat controls move into the groups and the added ones join them.
+    fn opened(g: &PropGroup) -> PropGroup {
+        let spec = effectcraft_effects::find("ec.noise.curlnoise").unwrap();
+        let mut g = g.clone();
+        assert!(effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut Ids(&mut 1000), SIZE));
+        g
     }
 
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
@@ -353,6 +507,75 @@ mod tests {
                 assert!(spec.params.iter().any(|ps| ps.id == from), "{effect}: {from}");
             }
         }
+        for &(effect, controls) in REGROUPED_SINCE_0_24 {
+            let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
+            for &(path, ..) in controls {
+                assert!(spec.params.iter().any(|ps| ps.id == path), "{effect}: {path}");
+            }
+            // Every parameter is either a 0.24.1 control, an added one or the hidden flag.
+            for ps in &spec.params {
+                let known = controls.iter().any(|c| c.0 == ps.id)
+                    || ADDED_SINCE_0_24.iter().any(|r| r.0 == effect && r.1 == ps.id)
+                    || ps.id == effectcraft_effects::migrate::LEGACY_INDEX_FLAG;
+                assert!(known, "{effect}: {} has no row", ps.id);
+            }
+        }
+    }
+
+    /// #4368: a Curl Noise 0.24.1 saved, opened today (moved into the groups, the added controls
+    /// at their defaults), is written exactly as 0.24.1 wrote it, so its Roto Brush keeps its key.
+    #[test]
+    fn curl_noise_opened_from_0_24_is_written_as_0_24_wrote_it() {
+        let old = curl_noise_0_24(&mut Ids(&mut 1));
+        let now = opened(&old);
+        assert!(now.sub("output").is_some() && now.get("view").is_none(), "{now:?}");
+        assert_eq!(effect_text(&now, SIZE), format!("{old:?}"));
+    }
+
+    /// #4368: a render-affecting change to the Curl Noise, to an added control or an old one,
+    /// no longer reads as 0.24.1's text: the saved key stops matching.
+    #[test]
+    fn changed_curl_noise_is_not_written_as_0_24() {
+        let old = curl_noise_0_24(&mut Ids(&mut 1));
+        let as_0_24 = format!("{old:?}");
+        for (path, v) in [
+            ("curlNoise/curlGeneration/swirl", Value::Scalar(50.0)),
+            ("output/channel", Value::Enum(2)),
+            ("inputNoise/source", Value::Enum(1)),
+            ("curlNoise/transform/uniformScaling", Value::Bool(false)),
+            ("output/displacementAmount", Value::Scalar(10.0)),
+            // A View 0.24.1 didn't have.
+            ("output/view", Value::Enum(2)),
+        ] {
+            let mut now = opened(&old);
+            now.prop_mut(path).unwrap().value = v;
+            assert_ne!(effect_text(&now, SIZE), as_0_24, "{path}");
+        }
+        // An added control animated at its default value is still a change.
+        let mut now = opened(&old);
+        now.prop_mut("output/contrast").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        assert_ne!(effect_text(&now, SIZE), as_0_24);
+        // An instance made with the groups was never written flat.
+        let fresh = instance("ec.noise.curlnoise", SIZE);
+        assert!(effect_text(&fresh, SIZE).contains("inputNoise"));
+    }
+
+    /// #4368: Color Grading's added controls at their defaults are left out (and the Custom Grade
+    /// group they alone fill); a changed one is kept.
+    #[test]
+    fn color_grading_added_controls_at_defaults_are_left_out() {
+        let g = instance("ec.color.lumetri", SIZE);
+        let text = effect_text(&g, SIZE);
+        for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == "ec.color.lumetri") {
+            // (by the whole property: a group may share its match name, as White Balance does)
+            let p = g.prop(path).unwrap_or_else(|| panic!("{path}"));
+            assert!(!text.contains(&format!("{p:?}")), "{path} kept");
+        }
+        assert!(!text.contains("customGrade"), "{text}");
+        assert!(text.contains("match_id: \"vignetteAmount\""));
+        let mut off = g.clone();
+        off.prop_mut("vignette/active").unwrap().value = Value::Bool(false);
+        assert!(effect_text(&off, SIZE).contains("match_id: \"active\""));
     }
 
     /// A new instance holds every added parameter at the value an old project gets, so the legacy

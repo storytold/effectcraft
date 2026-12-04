@@ -253,22 +253,49 @@ fn playground(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &Buf) -> Option<GBuf> 
 /// noise2::curl_noise: the potential, its curl and the streamline trace.
 fn curl_noise(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
-    let amount = pr.f("displacementAmount") * b.scale;
-    let view = pr.e("view");
+    let amount = pr.f("output/displacementAmount") * b.scale;
+    let view = pr.e("output/view");
+    // The kernels cover the fractal source with the default flow and output controls; the
+    // rest (another layer's luminance, drift, swirl, density, flow options, the other views,
+    // output adjustments, channels) runs on the CPU.
+    let at = |id: &str, d: f64| pr.get(id).map_or(d, |v| v.as_f64());
+    let defaults: [(&str, f64); 17] = [
+        ("inputNoise/source", 0.0),
+        ("inputNoise/speed", 0.0),
+        ("inputNoise/softness", 0.0),
+        ("curlNoise/transform/uniformScaling", 1.0),
+        ("curlNoise/curlGeneration/turbulenceSpeed", 0.0),
+        ("curlNoise/curlGeneration/swirl", 100.0),
+        ("curlNoise/curlGeneration/density", 100.0),
+        ("curlNoise/curlGeneration/smoothness", 0.0),
+        ("curlNoise/curlGeneration/verticalBias", 0.0),
+        ("curlNoise/flowOptions/sampleCount", 1.0),
+        ("curlNoise/flowOptions/flowSoftness", 0.0),
+        ("curlNoise/flowOptions/edgeDefinition", 0.0),
+        ("curlNoise/flowOptions/flowFalloff", 0.0),
+        ("output/contrast", 100.0),
+        ("output/brightness", 0.0),
+        ("output/clipHdrResults", 0.0),
+        ("output/channel", 0.0),
+    ];
+    let radius = (at("curlNoise/flowOptions/sampleRadius", 1.0) * b.scale).round().max(1.0);
+    if view > 1 || radius != 1.0 || defaults.iter().any(|(id, d)| at(id, *d) != *d) {
+        return None;
+    }
     if amount.abs() < 1e-6 && view == 0 {
         return Some(b);
     }
-    let scale = (pr.f("scale").max(1.0) * b.scale) as f32;
-    let rot = pr.f("rotation").to_radians() as f32;
-    let off = pr.v2("offset");
+    let scale = (pr.f("curlNoise/transform/scale").max(1.0) * b.scale) as f32;
+    let rot = pr.f("curlNoise/transform/rotation").to_radians() as f32;
+    let off = pr.v2("curlNoise/transform/offset");
     let (ox, oy) = ((off[0] * b.scale + b.offset[0]) as f32, (off[1] * b.scale + b.offset[1]) as f32);
-    let evo = (pr.f("evolution") / 360.0) as f32;
-    let seed = pr.f("randomSeed") as i64 as u32 ^ 0x51_7cc1;
-    let steps = pr.f("steps").clamp(1.0, 16.0) as usize;
+    let evo = (pr.f("curlNoise/curlGeneration/evolution") / 360.0) as f32;
+    let seed = pr.f("inputNoise/randomSeed") as i64 as u32 ^ 0x51_7cc1;
+    let steps = pr.f("curlNoise/flowOptions/steps").clamp(1.0, 16.0) as usize;
     let (w, h) = (b.img.width, b.img.height);
     let mut p = Params::default();
-    p.u[0] = [seed, steps as u32, (pr.e("edgeBehavior") == 1) as u32, 0];
-    p.f[0] = [ox, oy, scale, pr.f("complexity") as f32];
+    p.u[0] = [seed, steps as u32, (pr.e("curlNoise/flowOptions/edgeBehavior") == 1) as u32, 0];
+    p.f[0] = [ox, oy, scale, pr.f("inputNoise/complexity") as f32];
     p.f[1] = [rot.cos(), rot.sin(), evo * 4.0, amount as f32 / steps as f32];
     let pot = e.scratch(w, h);
     e.pixels("fxp_curl_pot", &p, &b.img, None, &pot, None);

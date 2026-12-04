@@ -170,12 +170,40 @@ fn ball_action_pixel_polly_scatterize() {
 #[test]
 fn curl_noise() {
     case("ec.noise.curlnoise", &[], 0.0, 0.0);
-    case("ec.noise.curlnoise", &[("view", e(1))], 0.0, 0.0);
+    case("ec.noise.curlnoise", &[("output/view", e(1))], 0.0, 0.0);
     case(
         "ec.noise.curlnoise",
-        &[("edgeBehavior", e(1)), ("steps", n(8.0)), ("displacementAmount", n(60.0)), ("scale", n(20.0)), ("rotation", n(30.0)), ("evolution", n(90.0))],
+        &[
+            ("curlNoise/flowOptions/edgeBehavior", e(1)),
+            ("curlNoise/flowOptions/steps", n(8.0)),
+            ("output/displacementAmount", n(60.0)),
+            ("curlNoise/transform/scale", n(20.0)),
+            ("curlNoise/transform/rotation", n(30.0)),
+            ("curlNoise/curlGeneration/evolution", n(90.0)),
+        ],
         0.0,
         0.0,
     );
-    case("ec.noise.curlnoise", &[("displacementAmount", n(0.0))], 0.0, 0.0);
+    case("ec.noise.curlnoise", &[("output/displacementAmount", n(0.0))], 0.0, 0.0);
+}
+
+/// #4368: Curl Noise and Color Grading controls the kernels don't implement render on the CPU,
+/// matching it.
+#[test]
+fn curl_noise_and_color_grading_controls_left_to_the_cpu() {
+    let cases: [(&str, Vec<(&str, Value)>); 4] = [
+        ("ec.noise.curlnoise", vec![("curlNoise/curlGeneration/swirl", n(30.0)), ("output/channel", e(1))]),
+        ("ec.noise.curlnoise", vec![("output/view", e(2))]),
+        ("ec.color.lumetri", vec![("basicCorrection/tone/exposure", n(0.5)), ("basicCorrection/active", off())]),
+        ("ec.color.lumetri", vec![("basicCorrection/whiteBalance/whiteBalance", Value::Color([0.8, 0.6, 0.5, 1.0])), ("creative/colorSpace", e(1))]),
+    ];
+    for (id, vals) in cases {
+        let mut s = Scene::new(BitDepth::Bpc32);
+        let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
+        s.push(bg);
+        let mut l = s.footage(70, 44);
+        s.effect(&mut l, id, &vals);
+        s.push(l);
+        check(&format!("{id} {vals:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
 }
