@@ -847,6 +847,37 @@ fn a_request_with_other_limits_waits_for_the_input_queued_before_it() {
     assert_eq!(folders.try_recv().expect("the waiting request runs once the input was applied")["ok"], true);
 }
 
+/// Input an agent queued doesn't apply once the launcher's switch no longer lets agents in: it is
+/// dropped, its reply says why, and the gate comes off.
+#[test]
+fn queued_agent_input_is_dropped_when_agents_are_turned_off() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let key = send_agent(&mut app, &agent_scope(dir.path()), "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.agent_input.is_some(), "the agent's key is waiting for a pass");
+    // The switch is off now.
+    let mut settings = craft_automation::agents::AgentSettings::default();
+    settings.control_port = 0;
+    let off = crate::agents::Agents::new(
+        Some(dir.path().to_path_buf()),
+        "EffectCraft test".into(),
+        craft_automation::agents::AgentSwitch::fixed(true, false),
+        settings,
+        Box::new(|_| Ok(())),
+        Box::new(|_| Err("unused".into())),
+    );
+    app.agents = Some(off);
+    hidden_tick(&mut app, &ctx, &frame);
+    let reply = key.try_recv().expect("the waiting reply is answered");
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(app.session.command_gate.is_none() && app.agent_input.is_none(), "the agent's gate outlived its access");
+    assert!(!app.synthetic.iter().any(|e| matches!(e, egui::Event::Key { .. })), "the agent's key is still queued");
+}
+
 #[test]
 fn input_an_agent_queues_runs_behind_its_gate_until_a_pass_applied_it() {
     let ctx = headless();

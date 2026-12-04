@@ -392,7 +392,7 @@ pub struct EffectcraftApp {
     pub(crate) agents: Option<agents::Agents>,
     /// The gate and footage wrapper of the agent whose queued input is still being applied: the
     /// commands that input runs are the agent's, and stay inside its agent folders.
-    pub(crate) agent_input: Option<(effectcraft_engine::CommandGate, Option<effectcraft_engine::FootageWrap>)>,
+    pub(crate) agent_input: Option<std::sync::Arc<control::AgentScope>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).

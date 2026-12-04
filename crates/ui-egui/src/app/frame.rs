@@ -32,6 +32,8 @@ impl EffectcraftApp {
             }
             None => false,
         };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_revoked_agent_input();
         #[cfg(target_arch = "wasm32")]
         let agents = false;
         let rx = self.control_rx.take();
@@ -64,7 +66,8 @@ impl EffectcraftApp {
             }
             // Input another agent scope queued runs first, under its own gate: a request with other
             // limits waits until a UI pass has applied it.
-            let other_scope_waits = matches!((&req.agent, &self.agent_input), (Some(scope), Some((gate, _))) if !std::sync::Arc::ptr_eq(&scope.gate, gate));
+            let other_scope_waits =
+                matches!((&req.agent, &self.agent_input), (Some(scope), Some(pending)) if !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate));
             if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
                 self.control_backlog.push((req, deadline));
                 if other_scope_waits {
@@ -85,12 +88,12 @@ impl EffectcraftApp {
             let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
             let outcome = control::handle(self, ctx, &req, now);
             (self.session.command_gate, self.session.agent_footage) = outer;
-            if let Some(gate) = gate
+            if let Some(scope) = req.agent.clone()
                 && self.synthetic.len() > queued
             {
-                self.session.command_gate = Some(gate.clone());
-                self.session.agent_footage = footage.clone();
-                self.agent_input = Some((gate, footage));
+                self.session.command_gate = gate;
+                self.session.agent_footage = footage;
+                self.agent_input = Some(scope);
             }
             match outcome {
                 control::Outcome::Done(v) => {

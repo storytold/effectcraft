@@ -166,6 +166,11 @@ impl McpServer {
             })
             .is_none()
         {
+            // The session it rendered in is gone (agents turned off meanwhile): still answer.
+            if !cancelled {
+                let gone = Err(crate::Error::Other("the render's session ended before it could report: check the output files".into()));
+                send(out, &json!({"jsonrpc": "2.0", "id": call.id, "result": result_for(&call, gone)}))?;
+            }
             return Ok(open);
         }
         let list = self.guarded("command_run", &json!({"id": "renderQueue.list"}));

@@ -52,6 +52,26 @@ impl EffectcraftApp {
 }
 
 impl EffectcraftApp {
+    /// Input an agent queued that no UI pass has applied yet doesn't apply once agents may no
+    /// longer use EffectCraft, or the agent folders changed: it is dropped, the replies waiting on
+    /// it are answered with why, and the agent's gate comes off. A pointer it left pressed is let
+    /// go without a click (`PointerGone`). A batch already handed to egui can't be taken back.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn drop_revoked_agent_input(&mut self) {
+        let Some(scope) = &self.agent_input else { return };
+        if !self.agents.as_ref().is_some_and(|agents| !agents.still_allows(scope)) {
+            return;
+        }
+        self.synthetic.clear();
+        self.synthetic.push(egui::Event::PointerGone);
+        for waiter in self.input_waiters.drain(..) {
+            let _ = waiter.send(serde_json::json!({"ok": false, "error": "agents may no longer use EffectCraft: the queued input was not applied"}));
+        }
+        self.agent_input = None;
+        self.session.command_gate = None;
+        self.session.agent_footage = None;
+    }
+
     /// Take the pending synthetic input (from `ui.click`, `ui.key`, …). Hosts that don't call
     /// [`eframe::App::raw_input_hook`] (the headless test harness) feed these in themselves.
     pub fn take_synthetic_input(&mut self) -> Vec<egui::Event> {
