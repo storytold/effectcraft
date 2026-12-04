@@ -1007,3 +1007,35 @@ fn a_comp_made_after_undoing_another_starts_at_the_default_views() {
     assert_eq!(s2.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default(), "B reopens at the default views");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// A comp that leaves the project and comes back by undo or redo is the same comp, so it comes
+/// back with the 3D views it left with: after its deletion is undone (and redone and undone
+/// again), and after its creation is undone and redone.
+#[test]
+fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (mut s, cid, dir, _) = comp_with_3d_layer("back");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let views = s.state.views3d[&cid].clone();
+    assert_ne!(views.cam(View3D::Custom1, 640.0, 360.0), default_view_cam(View3D::Custom1, 640.0, 360.0), "the orbit moved Custom View 1");
+
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_some());
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "undoing the deletion brings the comp back with its views");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "and so does undoing it after a redo");
+
+    while s.project.comp(cid).is_some() {
+        assert!(s.undo(), "the comp's creation can be undone");
+    }
+    while s.project.comp(cid).is_none() {
+        assert!(s.redo(), "the comp's creation can be redone");
+    }
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
+    let _ = std::fs::remove_dir_all(dir);
+}

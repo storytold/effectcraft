@@ -63,12 +63,11 @@ impl Session {
     /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
     /// its selection could silently select a different property when the UID is reused. Group
     /// selections remain valid even though groups are not leaf properties. The 3D views of a comp
-    /// that is gone go too: undoing a comp's creation rewinds the allocator, so the next new comp
-    /// can get its id, and it must not show (or save) the old comp's views.
+    /// that is gone stay, for the undo or redo that brings it back; [`Session::edit`] drops them
+    /// when a new comp gets its id.
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
-        self.state.views3d.retain(|c, _| p.comp(*c).is_some());
         self.state.comp_selections.retain(|cid, sel| {
             let Some(c) = p.comp(*cid) else { return false };
             let ids: Vec<LayerId> = c.layers.iter().map(|l| l.id).collect();
