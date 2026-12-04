@@ -21,7 +21,7 @@ fn closing_a_modified_project_asks_with_the_shared_buttons_in_the_platform_order
     h.run_steps(6);
     assert_eq!(h.state().dialog, Some(Dialog::UnsavedChanges));
     // The dialog's buttons are the last drawn of each name (a menu item may share the word).
-    let button = |h: &Harness<'_, EffectcraftApp>, name: &str| h.query_all_by_label(name).filter(|n| n.role() == Role::Button).last().map(|n| n.rect().min.x);
+    let button = |h: &Harness<'_, EffectcraftApp>, name: &str| h.query_all_by_role_and_label(Role::Button, name).last().map(|n| n.rect().min.x);
     let x = |h: &Harness<'_, EffectcraftApp>, name: &str| button(h, name).unwrap_or_else(|| panic!("{name:?} is a button"));
     let (save, dont_save, cancel) = (x(&h, "Save"), x(&h, "Don't Save"), x(&h, "Cancel"));
     if cfg!(windows) {
