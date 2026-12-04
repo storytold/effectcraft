@@ -371,9 +371,15 @@ fn a_gizmo_arrow_wins_over_the_box_handle_under_it() {
     assert_eq!(&p1[1..], &p0[1..]);
 }
 
+/// In [`drag_with_keys`]' key list: in the input the button's press arrives in, before the press.
+const BEFORE_BUTTON: usize = usize::MAX - 1;
+/// In [`drag_with_keys`]' key list: in the input the button's press arrives in, after the press.
+const AFTER_BUTTON: usize = usize::MAX;
+
 /// Drags with the primary button from `from` to `to` in eight moves, one frame each. Each
-/// `(move, key, down)` presses or lets go of `key` in that move's frame (0: before the button goes
-/// down), in list order. Keys still down are let go after the release.
+/// `(move, key, down)` presses or lets go of `key` in that move's frame (0: a frame before the
+/// button goes down; [`BEFORE_BUTTON`] and [`AFTER_BUTTON`]: the input the button's press arrives
+/// in), in list order. Keys still down are let go after the release.
 fn drag_with_keys(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2, keys: &[(usize, egui::Key, bool)]) {
     drag_with_keys_and(h, from, to, keys, egui::Modifiers::NONE);
 }
@@ -381,23 +387,29 @@ fn drag_with_keys(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egu
 /// [`drag_with_keys`] with `mods` held from the first key press until all keys are let go.
 fn drag_with_keys_and(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2, keys: &[(usize, egui::Key, bool)], mods: egui::Modifiers) {
     let key = |key: egui::Key, pressed: bool| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
-    // One frame with `first` and the keys of `step`.
-    let frame = |h: &mut Harness<'_, EffectcraftApp>, first: egui::Event, step: usize| {
-        h.input_mut().events.push(first);
+    // The keys of `step`, added to the frame being put together.
+    let push_keys = |h: &mut Harness<'_, EffectcraftApp>, step: usize| {
         for &(_, k, down) in keys.iter().filter(|k| k.0 == step) {
             if down && mods != egui::Modifiers::NONE {
                 h.input_mut().events.push(egui::Event::ModifiersChanged(mods));
             }
             h.input_mut().events.push(key(k, down));
         }
+    };
+    // One frame with `first` and the keys of `step`.
+    let frame = |h: &mut Harness<'_, EffectcraftApp>, first: egui::Event, step: usize| {
+        h.input_mut().events.push(first);
+        push_keys(h, step);
         h.step();
     };
     frame(h, egui::Event::PointerMoved(from), 0);
-    frame(h, egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, usize::MAX);
+    push_keys(h, BEFORE_BUTTON);
+    frame(h, egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, AFTER_BUTTON);
     for k in 1..=8 {
         frame(h, egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)), k);
     }
-    frame(h, egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }, usize::MAX);
+    h.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
     let mut held: Vec<egui::Key> = Vec::new();
     for &(_, k, down) in keys {
         held.retain(|x| *x != k);
@@ -483,6 +495,28 @@ fn an_axis_key_held_before_the_press_leaves_the_drag_free_until_pressed_again() 
     let p2 = transform(&mut h, solid, "position");
     assert!((p2[0] - p1[0]).abs() > 1.0, "moved along X: {p1:?} -> {p2:?}");
     assert_eq!(&p2[1..], &p1[1..], "on X once pressed again");
+}
+
+/// When the button's press and a key's press arrive between two frames, their order decides. A
+/// key that went down before the button is held from before the press: the drag stays free. A key
+/// pressed after the button was pressed during the press: it keeps the drag on its axis. (The UI
+/// runtime gives a frame nothing after its first pointer press, so that key leads the next frame.)
+#[test]
+fn a_key_that_arrives_with_the_button_is_held_from_before_the_press_only_if_it_went_down_first() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    // How far a drag with `keys` moved the layer along each world axis.
+    let mut moved = |keys: &[(usize, egui::Key, bool)]| {
+        settle(&mut h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = transform(&mut h, solid, "position");
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), keys);
+        let p1 = transform(&mut h, solid, "position");
+        [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+    };
+    let d = moved(&[(BEFORE_BUTTON, egui::Key::X, true)]);
+    assert!(d[0].abs() > 1.0 && d[1].abs() > 1.0, "X down before the button: a free drag: {d:?}");
+    let d = moved(&[(AFTER_BUTTON, egui::Key::X, true)]);
+    assert!(d[0].abs() > 1.0 && d[1] == 0.0 && d[2] == 0.0, "X pressed after the button: on X only: {d:?}");
 }
 
 /// A drag started on a gizmo arrow stays on that arrow's axis: X, Y and Z pressed during it are no
