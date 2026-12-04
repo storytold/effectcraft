@@ -66,8 +66,14 @@ impl EffectcraftApp {
             }
             // Input another agent scope queued runs first, under its own gate: a request with other
             // limits waits until a UI pass has applied it.
-            let other_scope_waits =
-                matches!((&req.agent, &self.agent_input), (Some(scope), Some(pending)) if !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate));
+            // So does an agent's request while the person's queued input waits: the agent's input
+            // goes after it, and only the agent's input runs under its gate.
+            let persons_input_waits = self.synthetic.len() > self.agent_pending || (self.synthetic_in_flight && !self.agent_in_flight);
+            let other_scope_waits = match (&req.agent, &self.agent_input) {
+                (Some(scope), Some(pending)) => !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate) || persons_input_waits,
+                (Some(_), None) => persons_input_waits,
+                (None, _) => false,
+            };
             if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
                 self.control_backlog.push((req, deadline));
                 if other_scope_waits {
@@ -94,6 +100,8 @@ impl EffectcraftApp {
                 self.session.command_gate = gate;
                 self.session.agent_footage = footage;
                 self.agent_input = Some(scope);
+                // No person's input was waiting (`persons_input_waits`): the whole queue is the agent's.
+                self.agent_pending = self.synthetic.len();
             }
             match outcome {
                 control::Outcome::Done(v) => {
@@ -108,7 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
-                    self.input_waiters.push(reply);
+                    if req.agent.is_some() {
+                        self.agent_waiters.push(reply);
+                    } else {
+                        self.input_waiters.push(reply);
+                    }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
                 }
@@ -519,9 +531,17 @@ impl EffectcraftApp {
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
         // The agent's input has all been applied: what runs next is the person's again.
-        if self.synthetic.is_empty() && self.agent_input.take().is_some() {
+        if self.agent_pending == 0 && self.agent_input.take().is_some() {
             self.session.command_gate = None;
             self.session.agent_footage = None;
+        }
+        if !ctx.will_discard() && self.agent_pending == 0 {
+            for w in self.agent_waiters.drain(..) {
+                let _ = w.send(json!({"ok": true, "result": null}));
+            }
+        } else if !self.agent_waiters.is_empty() {
+            self.want_paint = true;
+            ctx.request_repaint();
         }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass

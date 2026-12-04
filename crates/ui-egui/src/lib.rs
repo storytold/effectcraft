@@ -393,6 +393,13 @@ pub struct EffectcraftApp {
     /// The gate and footage wrapper of the agent whose queued input is still being applied: the
     /// commands that input runs are the agent's, and stay inside its agent folders.
     pub(crate) agent_input: Option<std::sync::Arc<control::AgentScope>>,
+    /// How many events at the front of [`Self::synthetic`] the agent of [`Self::agent_input`]
+    /// queued; the person's queued input follows them and never runs under the agent's gate.
+    pub(crate) agent_pending: usize,
+    /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
+    pub(crate) agent_in_flight: bool,
+    /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
+    pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).

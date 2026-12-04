@@ -94,6 +94,8 @@ impl McpServer {
             }
         };
         let ids: Vec<u64> = items.iter().filter_map(|i| i["id"].as_u64()).collect();
+        // The session the render started in (plain `mcp`: the routed one), read again at the end.
+        let rendered_in = self.backend().route().ok().flatten();
         let shared = self.backend().with_session(|s| s.render_job.as_ref().map(|job| job.shared.clone())).flatten();
         let mut last = -1.0f64;
         let mut last_report: Option<std::time::Instant> = None;
@@ -158,13 +160,21 @@ impl McpServer {
                 Err(RecvTimeoutError::Timeout) => {}
             }
         }
-        if self
-            .backend()
-            .with_session(|s| {
-                s.poll_render();
-                s.drain_events();
-            })
-            .is_none()
+        // Plain `mcp` may route elsewhere by now (agents turned off meanwhile): the end is read
+        // only from the session the render started in.
+        let same_session = match (&rendered_in, self.backend().route().ok().flatten()) {
+            (Some(was), Some(now)) => std::sync::Arc::ptr_eq(was, &now),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_session
+            || self
+                .backend()
+                .with_session(|s| {
+                    s.poll_render();
+                    s.drain_events();
+                })
+                .is_none()
         {
             // The session it rendered in is gone (agents turned off meanwhile): still answer.
             if !cancelled {

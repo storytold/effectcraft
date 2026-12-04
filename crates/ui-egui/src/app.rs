@@ -73,6 +73,9 @@ impl EffectcraftApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input: None,
+            agent_pending: 0,
+            agent_in_flight: false,
+            agent_waiters: vec![],
             deferred: vec![],
             control_backlog: vec![],
             control_budget: CONTROL_BUDGET,

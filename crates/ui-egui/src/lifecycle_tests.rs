@@ -847,8 +847,23 @@ fn a_request_with_other_limits_waits_for_the_input_queued_before_it() {
     assert_eq!(folders.try_recv().expect("the waiting request runs once the input was applied")["ok"], true);
 }
 
-/// Input an agent queued doesn't apply once the launcher's switch no longer lets agents in: it is
-/// dropped, its reply says why, and the gate comes off.
+/// An agents link whose launcher switch no longer lets agents in.
+fn agents_turned_off(dir: &std::path::Path) -> crate::agents::Agents {
+    let mut settings = craft_automation::agents::AgentSettings::default();
+    settings.control_port = 0;
+    crate::agents::Agents::new(
+        Some(dir.to_path_buf()),
+        "EffectCraft test".into(),
+        craft_automation::agents::AgentSwitch::fixed(true, false),
+        settings,
+        Box::new(|_| Ok(())),
+        Box::new(|_| Err("unused".into())),
+    )
+}
+
+/// Input an agent queued doesn't apply once the launcher's switch no longer lets agents in: only
+/// the agent's events are dropped, its reply says why, and the gate comes off. The person's
+/// input queued after it stays, and runs without the agent's gate.
 #[test]
 fn queued_agent_input_is_dropped_when_agents_are_turned_off() {
     let ctx = headless();
@@ -859,23 +874,44 @@ fn queued_agent_input_is_dropped_when_agents_are_turned_off() {
     let key = send_agent(&mut app, &agent_scope(dir.path()), "ui.key", json!({"key": "Escape"}));
     hidden_tick(&mut app, &ctx, &frame);
     assert!(app.agent_input.is_some(), "the agent's key is waiting for a pass");
-    // The switch is off now.
-    let mut settings = craft_automation::agents::AgentSettings::default();
-    settings.control_port = 0;
-    let off = crate::agents::Agents::new(
-        Some(dir.path().to_path_buf()),
-        "EffectCraft test".into(),
-        craft_automation::agents::AgentSwitch::fixed(true, false),
-        settings,
-        Box::new(|_| Ok(())),
-        Box::new(|_| Err("unused".into())),
-    );
-    app.agents = Some(off);
+    let agents_events = app.synthetic.len();
+    // The person's key goes after the agent's, and the person's request isn't confined.
+    let persons = send(&mut app, "ui.key", json!({"key": "Escape"}));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(app.synthetic.len(), agents_events * 2, "the person's key is queued after the agent's");
+    app.agents = Some(agents_turned_off(dir.path()));
     hidden_tick(&mut app, &ctx, &frame);
     let reply = key.try_recv().expect("the waiting reply is answered");
     assert_eq!(reply["ok"], false, "{reply}");
     assert!(app.session.command_gate.is_none() && app.agent_input.is_none(), "the agent's gate outlived its access");
-    assert!(!app.synthetic.iter().any(|e| matches!(e, egui::Event::Key { .. })), "the agent's key is still queued");
+    assert_eq!(app.synthetic.len(), agents_events, "only the agent's input was dropped");
+    assert!(persons.try_recv().is_err(), "the person's key is still waiting for its pass");
+}
+
+/// A press an applied batch made keeps its release when agents are turned off, so no button
+/// stays down; the gate stays until that release has been applied.
+#[test]
+fn an_applied_press_keeps_its_release_when_agents_are_turned_off() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    ready(&mut app, &ctx, &frame);
+    let dir = tempfile::tempdir().unwrap();
+    let _click = send_agent(&mut app, &agent_scope(dir.path()), "ui.click", json!({"x": 40, "y": 40}));
+    hidden_tick(&mut app, &ctx, &frame);
+    // Hand egui the batches up to and including the press, as passes would.
+    let mut pressed = false;
+    while !pressed && app.agent_pending > 0 {
+        let mut raw = egui::RawInput::default();
+        app.feed_synthetic(&mut raw);
+        pressed = raw.events.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: true, .. }));
+        app.mark_synthetic_applied();
+    }
+    assert!(pressed, "the click queued a press");
+    app.agents = Some(agents_turned_off(dir.path()));
+    hidden_tick(&mut app, &ctx, &frame);
+    assert!(app.synthetic.iter().any(|e| matches!(e, egui::Event::PointerButton { pressed: false, .. })), "the release was dropped");
+    assert!(app.session.command_gate.is_some(), "the release must still run under the agent's gate");
 }
 
 #[test]
