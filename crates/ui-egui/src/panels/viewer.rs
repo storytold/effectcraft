@@ -1648,12 +1648,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 }
             }
             ring @ Gesture::RotateAxis { .. } => gizmo3d::turn(app, ui, gid, ring, cpt, mods.shift, &merge),
-            handle @ Gesture::ScaleAxis { .. } => {
-                // (no total drag on the release frame: the scale reached so far stays)
-                if let Some(d) = resp.total_drag_delta() {
-                    gizmo3d::scale(app, handle, d, mods.shift, &merge);
-                }
-            }
+            handle @ Gesture::ScaleAxis { .. } => gizmo3d::scale(app, handle, pos, mods.shift, &merge),
             Gesture::Anchor { layer, start_anchor, start_pos, start, inv, l2p, own, anchor_only } => {
                 // Pan Behind snaps the anchor point (to its own layer's box, other layers' features,
                 // guides and the grid); Shift keeps the move to one axis.

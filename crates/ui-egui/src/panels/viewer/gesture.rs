@@ -80,6 +80,9 @@ pub(super) enum Gesture {
         axis: usize,
         start_scale: [f64; 3],
         dir: [f32; 2],
+        /// Where the button went down (screen points): the travel is counted from here, so the
+        /// frame of the release, which has the pointer's place but no total drag, counts too.
+        press: Pos2,
     },
     Anchor {
         layer: LayerId,

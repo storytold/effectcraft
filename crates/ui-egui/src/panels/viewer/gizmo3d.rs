@@ -393,7 +393,9 @@ pub(super) fn begin(app: &mut EffectcraftApp, ui: &egui::Ui, ectx: &EvalCtx, map
                 free: (*free / map.zoom.max(1e-6)) as f64,
             }
         }
-        PartKind::Scale { dir, .. } => Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y] },
+        PartKind::Scale { dir, .. } => {
+            Gesture::ScaleAxis { layer, axis: part.axis, start_scale: ectx.v3(l, tr, "scale", [100.0; 3]), dir: [dir.x, dir.y], press }
+        }
     })
 }
 
@@ -420,11 +422,12 @@ pub(super) fn turn(app: &mut EffectcraftApp, ui: &egui::Ui, gid: egui::Id, g: Ge
     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": format!("transform/{rotation}"), "value": value, "merge": merge}));
 }
 
-/// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`), the pointer `d` points from where
-/// the button went down: the Scale [`scaled`] gives.
-pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, d: Vec2, all: bool, merge: &str) {
-    let Gesture::ScaleAxis { layer, axis, start_scale, dir } = g else { return };
-    let value = scaled(start_scale, axis, d, dir, all);
+/// One frame of a scale handle drag `g` (`Gesture::ScaleAxis`) with the pointer at `at` (screen
+/// points), the frame of the release included: the Scale [`scaled`] gives for the way from where
+/// the button went down.
+pub(super) fn scale(app: &mut EffectcraftApp, g: Gesture, at: Pos2, all: bool, merge: &str) {
+    let Gesture::ScaleAxis { layer, axis, start_scale, dir, press } = g else { return };
+    let value = scaled(start_scale, axis, at - press, dir, all);
     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/scale", "value": value, "merge": merge}));
 }
 

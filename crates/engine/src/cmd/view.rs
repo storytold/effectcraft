@@ -169,13 +169,14 @@ fn extended_viewer(s: &mut Session, p: &Value) -> Result<Value> {
 fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
     const ROUND: [&str; 3] = ["move", "rotate", "scale"];
     let cur = s.prefs.three_d.gizmo_mode.clone();
-    let v = match str_p(p, "value") {
-        Some(v) if ROUND.contains(&v) || v == "all" => v.to_string(),
-        Some(v) => return Err(bad("view.gizmoMode", format!("unknown gizmo mode `{v}`: use move, rotate, scale or all"))),
-        None => {
+    let v = match p.get("value") {
+        None | Some(Value::Null) => {
             let next = ROUND.iter().position(|m| *m == cur).map_or(0, |at| (at + 1) % ROUND.len());
             ROUND.get(next).copied().unwrap_or("move").to_string()
         }
+        Some(Value::String(v)) if ROUND.contains(&v.as_str()) || v == "all" => v.clone(),
+        // (also a value that is not text, a number say: it is not "no value")
+        Some(v) => return Err(bad("view.gizmoMode", format!("unknown gizmo mode {v}: use move, rotate, scale or all"))),
     };
     if v != cur {
         s.prefs.three_d.gizmo_mode = v.clone();

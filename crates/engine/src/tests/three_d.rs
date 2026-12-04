@@ -634,3 +634,19 @@ fn the_gizmo_mode_steps_round_move_rotate_scale_and_refuses_unknown_modes() {
     assert!(e.contains("move") && e.contains("rotate") && e.contains("scale"), "{e}");
     assert_eq!(s.prefs.three_d.gizmo_mode, "move", "a bad value changes nothing");
 }
+
+/// A `value` of `view.gizmoMode` that is not text (a number, a flag, a list, an object) is refused
+/// as an unknown mode is and leaves the saved mode alone; only a missing or `null` value steps on.
+#[test]
+fn a_gizmo_mode_value_that_is_not_text_is_refused_and_changes_nothing() {
+    let mut s = Session::default();
+    let before = s.prefs.three_d.gizmo_mode.clone();
+    for value in [json!(42), json!(true), json!(["rotate"]), json!({"mode": "rotate"})] {
+        let r = s.execute("view.gizmoMode", json!({"value": value}));
+        assert!(r.is_err(), "`{value}` was taken: {r:?}");
+        assert_eq!(s.prefs.three_d.gizmo_mode, before, "`{value}` changed the mode");
+    }
+    let stepped = s.execute("view.gizmoMode", json!({"value": null})).unwrap();
+    assert_eq!(stepped["gizmoMode"], json!(s.prefs.three_d.gizmo_mode), "null is no value");
+    assert_ne!(s.prefs.three_d.gizmo_mode, before, "null is no value: the next mode");
+}
