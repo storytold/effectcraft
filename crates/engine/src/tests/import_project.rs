@@ -52,7 +52,7 @@ fn source_project(dir: &std::path::Path) -> String {
     let rig = s.execute("layer.newNull", json!({"name": "Rig"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setParent", json!({"layers": [nest], "parent": rig})).unwrap();
     std::fs::write(dir.join("data.json"), b"{\"v\": 1}").unwrap();
-    let p = std::sync::Arc::make_mut(&mut s.project);
+    let p = s.project_mut();
     p.add_item("data.json", Default::default(), None, ItemKind::Footage(Footage { path: "data.json".into(), kind: FootageKind::Data, ..Default::default() }));
     p.add_item(
         "gone.mov",
@@ -98,7 +98,7 @@ fn check_imported_object_matte(case: &str, with_roto_brush: bool, replaced_media
     let comp = s.active_comp_id().unwrap();
     let footage = [1u8; 32];
     std::fs::write(dir.join("clip.mov"), footage).unwrap();
-    let item = std::sync::Arc::make_mut(&mut s.project).add_item(
+    let item = s.project_mut().add_item(
         "Source",
         Default::default(),
         None,
@@ -115,7 +115,7 @@ fn check_imported_object_matte(case: &str, with_roto_brush: bool, replaced_media
         let key = roto::frozen_key(&params, crate::roto::layer_size(&s.project, c, l), c.frame_rate.as_f64());
         let mut cache = FrozenCache { key, size: [width, height], ..Default::default() };
         cache.frames.insert(0, roto::freeze_frame(&vec![1.0; width * height], &[]));
-        let brush = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(uid).unwrap();
+        let brush = s.project_mut().comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(uid).unwrap();
         brush.get_mut(FROZEN).unwrap().value = Value::Str(cache.to_json());
     }
     let effect = s.execute("objectMatte.apply", json!({"layer": layer.0, "point": [7, 6]})).unwrap()["effect"].as_u64().unwrap();
@@ -136,7 +136,7 @@ fn check_imported_object_matte(case: &str, with_roto_brush: bool, replaced_media
         frozen.media_fingerprint = Some(format!("{:x}", media.finalize()));
     }
     frozen.frames.insert(0, roto::freeze_frame(&alpha, &[]));
-    let group = std::sync::Arc::make_mut(&mut s.project).comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
+    let group = s.project_mut().comp_mut(comp).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
     group.get_mut(FROZEN).unwrap().value = Value::Str(frozen.to_json());
     let source_params = crate::roto::params_static(group);
     assert_eq!(om::frozen_alpha(&source_params, layer_size, fps, 0, width, height, None), Some(alpha.clone()));
@@ -178,7 +178,7 @@ fn check_imported_object_matte(case: &str, with_roto_brush: bool, replaced_media
     let (layer, effect) = (l.id, effect.uid);
     assert!(crate::roto::imported_freeze_matches(&reopened.project, comp, layer, effect));
     // A payload can still be present when an earlier sync changes its input. It must stay queued.
-    let mut changed = (*reopened.project).clone();
+    let mut changed = (**reopened.project).clone();
     changed.comp_mut(comp).unwrap().layer_mut(layer).unwrap().stretch = 200.0;
     assert!(!crate::roto::imported_freeze_matches(&changed, comp, layer, effect));
 }
@@ -224,7 +224,7 @@ fn import_discards_a_frozen_object_matte_if_its_nested_input_changes() {
             let key = roto::frozen_key(&crate::roto::params_static(brush), [width as f64, height as f64], 25.0);
             let mut cache = FrozenCache { key, size: [width, height], ..Default::default() };
             cache.frames.insert(0, roto::freeze_frame(&alpha, &[]));
-            let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(inner).unwrap().layer_mut(solid).unwrap();
+            let layer = s.project_mut().comp_mut(inner).unwrap().layer_mut(solid).unwrap();
             layer.switches.effects = effects_on;
             layer.switches.guide = guide;
             let brush = layer.props.find_group_mut(uid).unwrap();
@@ -240,7 +240,7 @@ fn import_discards_a_frozen_object_matte_if_its_nested_input_changes() {
             } else {
                 (reader, "transform/opacity", "thisComp.layer('Solid').sampleImage([7, 6])[3] * 100")
             };
-            let reads = std::sync::Arc::make_mut(&mut s.project).comp_mut(inner).unwrap().layer_mut(reads).unwrap();
+            let reads = s.project_mut().comp_mut(inner).unwrap().layer_mut(reads).unwrap();
             reads.props.prop_mut(prop).unwrap().expr = Some(effectcraft_project::Expression { text: text.into(), enabled: true });
         }
         s.open_comp(middle);
@@ -250,7 +250,7 @@ fn import_discards_a_frozen_object_matte_if_its_nested_input_changes() {
         let layer = if through_effect {
             let target = LayerId(s.execute("layer.newSolid", json!({"name": "Receives new alpha"})).unwrap()["layer"].as_u64().unwrap());
             let set_channels = s.execute("effect.apply", json!({"layer": target.0, "effect": "Set Channels"})).unwrap()["effects"][0].as_u64().unwrap();
-            let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(target).unwrap();
+            let layer = s.project_mut().comp_mut(outer).unwrap().layer_mut(target).unwrap();
             let group = layer.props.find_group_mut(set_channels).unwrap();
             group.get_mut("sourceLayer4").unwrap().value = Value::Layer(Some(source_layer.0));
             group.get_mut("sourceLayer4Source").unwrap().value = Value::Enum(2);
@@ -263,7 +263,7 @@ fn import_discards_a_frozen_object_matte_if_its_nested_input_changes() {
         let key = om::frozen_key(&crate::roto::params_static(g), [width as f64, height as f64], 25.0, None);
         let mut cache = FrozenCache { key, size: [width, height], ..Default::default() };
         cache.frames.insert(0, roto::freeze_frame(&alpha, &[]));
-        let g = std::sync::Arc::make_mut(&mut s.project).comp_mut(outer).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
+        let g = s.project_mut().comp_mut(outer).unwrap().layer_mut(layer).unwrap().props.find_group_mut(effect).unwrap();
         g.get_mut(FROZEN).unwrap().value = Value::Str(cache.to_json());
         let path = dir.join("Source.ecproj");
         s.execute("file.saveAs", json!({"path": path})).unwrap();
