@@ -61,8 +61,8 @@ pub fn hit(hits: &[PinHit], p: Pos2) -> Option<(PinHit, PinPart)> {
     })
 }
 
-/// What an overlay is evaluated for: (project revision, comp, layer, comp time).
-type OverlayKey = (u64, u64, u64, i64);
+/// What an overlay is evaluated for: (project revision, project epoch, comp, layer, effect, comp time).
+type OverlayKey = (u64, u64, u64, u64, effectcraft_engine::project::Uid, i64);
 
 /// How long a frame waits for a layer's first overlay evaluated off the UI thread: about a frame
 /// at 60 Hz, so a light precomp's pins show as soon as the tool is chosen.
@@ -92,6 +92,13 @@ impl OverlaySlot {
         }
         self.job = None;
     }
+
+    /// The last overlay evaluated, if it is of `key`'s project, comp, layer and effect: an older
+    /// revision or time stands in, another project's pins never (comp, layer and effect ids
+    /// restart in each project).
+    fn last(&self, key: OverlayKey) -> Option<&Option<Overlay>> {
+        self.shown.as_ref().filter(|(k, _)| (k.1, k.2, k.3, k.4) == (key.1, key.2, key.3, key.4)).map(|(_, ov)| ov)
+    }
 }
 
 /// The deformed meshes of `layer`'s Puppet effect at comp time `t`, evaluated once per project
@@ -103,7 +110,7 @@ impl OverlaySlot {
 /// does; with none yet (the tool just chosen), it waits up to [`OVERLAY_GRACE`] for it first.
 pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &Layer, t: Tick) -> Option<Overlay> {
     let fx = layer.effects()?.groups().find(|g| puppet::is_puppet(g))?;
-    let key = (app.session.revision, cid.0, layer.id.0, t.0);
+    let key = (app.session.revision, app.session.script_ui.project_epoch, cid.0, layer.id.0, fx.uid, t.0);
     let id = egui::Id::unique(("puppet-overlay", layer.id.0));
     let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<OverlaySlot>>>(id).clone());
     let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -126,7 +133,7 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
         // Waited for only while there is no overlay to draw: with one, every edit elsewhere would
         // block the frame for up to the grace. An inline result (the web) is taken first, without
         // the clock `recv_timeout` reads, which the web doesn't have.
-        let waited = rx.try_recv().ok().or_else(|| if slot.shown.is_none() { rx.recv_timeout(OVERLAY_GRACE).ok() } else { None });
+        let waited = rx.try_recv().ok().or_else(|| if slot.last(key).is_none() { rx.recv_timeout(OVERLAY_GRACE).ok() } else { None });
         match waited {
             Some(ov) => {
                 slot.shown = Some((key, ov.clone()));
@@ -135,7 +142,7 @@ pub fn overlay(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, layer: &L
             None => slot.job = Some((key, rx)),
         }
     }
-    slot.shown.as_ref().and_then(|(_, ov)| ov.clone())
+    slot.last(key).cloned().flatten()
 }
 
 /// Pin `pin`'s rotation (°) and scale (1 = 100 %) as the project holds them at comp time `t`.
@@ -404,6 +411,20 @@ mod overlay_tests {
         assert!(!src.input_cacheable(cid, id, fx, Tick(0)), "a precomp's input is rendered every time");
         let direct = evaluate(src, cid, id, fx, Tick(0)).unwrap();
         assert_eq!(second[0].2, direct[0].2, "the same deformed mesh as evaluating on the spot");
+    }
+
+    /// A project replacing this one reuses its comp, layer and effect ids: the old project's
+    /// pins are not drawn (or hit) on its layer while its own overlay renders.
+    #[test]
+    fn a_closed_projects_overlay_is_not_drawn() {
+        let (next, next_cid, next_id) = pinned(true);
+        let (mut app, cid, id) = pinned(true);
+        assert_eq!((next_cid, next_id), (cid, id), "the ids are reused");
+        let ctx = egui::Context::default();
+        let old = landed(&app, &ctx, cid, id, None);
+        app.session.replace_project((*next.session.project).clone(), None);
+        let drawn = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0));
+        assert!(drawn.is_none_or(|ov| !Arc::ptr_eq(&ov, &old)), "the old project's overlay drawn");
     }
 
     /// A rotate or scale gesture reads the pin's turn from the project, not from the drawn
