@@ -134,7 +134,7 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -1060,6 +1060,8 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("ground", "Ground"),
     ("geometric", "Geometric Distortion"),
     ("target", "Target Point"),
+    ("noise", "Noise"),
+    ("rotateProjection", "Rotate Projection"),
     ("simulation", "Simulation"),
     ("producer1", "Producer 1"),
     ("producer2", "Producer 2"),

@@ -220,18 +220,18 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 
 | Effect | Id | Params | GPU | 32 | Status |
 |---|---|---:|:-:|:-:|---|
-| VR Blur | `ec.vr.blur` | 2 | GPU | 32 | Implemented |
-| VR Chromatic Aberrations | `ec.vr.chromaticaberrations` | 8 | GPU | 32 | Implemented |
-| VR Color Gradients | `ec.vr.colorgradients` | 19 | GPU | 32 | Implemented |
-| VR Converter | `ec.vr.converter` | 8 | GPU | 32 | Implemented |
-| VR De-Noise | `ec.vr.denoise` | 4 | GPU | 32 | Implemented |
-| VR Digital Glitch | `ec.vr.digitalglitch` | 21 | GPU | 32 | Implemented |
-| VR Fractal Noise | `ec.vr.fractalnoise` | 16 | GPU | 32 | Implemented |
-| VR Glow | `ec.vr.glow` | 7 | GPU | 32 | Implemented |
-| VR Plane to Sphere | `ec.vr.planetosphere` | 6 | GPU | 32 | Implemented |
-| VR Rotate Sphere | `ec.vr.rotatesphere` | 5 | GPU | 32 | Implemented |
-| VR Sharpen | `ec.vr.sharpen` | 2 | GPU | 32 | Implemented |
-| VR Sphere to Plane | `ec.vr.spheretoplane` | 5 | GPU | 32 | Implemented |
+| VR Blur | `ec.vr.blur` | 4 | GPU | 32 | Implemented |
+| VR Chromatic Aberrations | `ec.vr.chromaticaberrations` | 10 | GPU | 32 | Implemented |
+| VR Color Gradients | `ec.vr.colorgradients` | 31 | GPU | 32 | Implemented |
+| VR Converter | `ec.vr.converter` | 10 | GPU | 32 | Implemented |
+| VR De-Noise | `ec.vr.denoise` | 6 | GPU | 32 | Implemented |
+| VR Digital Glitch | `ec.vr.digitalglitch` | 42 | GPU | 32 | Implemented |
+| VR Fractal Noise | `ec.vr.fractalnoise` | 21 | GPU | 32 | Implemented |
+| VR Glow | `ec.vr.glow` | 9 | GPU | 32 | Implemented |
+| VR Plane to Sphere | `ec.vr.planetosphere` | 12 | GPU | 32 | Implemented |
+| VR Rotate Sphere | `ec.vr.rotatesphere` | 7 | GPU | 32 | Implemented |
+| VR Sharpen | `ec.vr.sharpen` | 4 | GPU | 32 | Implemented |
+| VR Sphere to Plane | `ec.vr.spheretoplane` | 9 | GPU | 32 | Implemented |
 
 ## Keying
 
