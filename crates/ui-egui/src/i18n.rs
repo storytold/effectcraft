@@ -9277,7 +9277,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("", "Material", "Materijali"),
     ("material.revealSource", "Reveal Material Source in Project", "Prikaži izvor materijala u projektu"),
     ("material.reset", "Reset Material", "Resetuj materijal"),
-    ("material.duplicateAssign", "Duplicate and Assign Material", "Dupliraj i dodeli materijal"),
+    ("material.duplicateAssign", "Duplicate and Assign Material", "Dupliraj i dodijeli materijal"),
     ("layer.autoTrace", "Auto-trace...", "Automatsko tracenje..."),
     ("layer.precompose", "Pre-compose...", "Pre-složeno..."),
     ("layer.sceneEditDetection", "Scene Edit Detection...", "Detekcija scenskih promjena..."),
