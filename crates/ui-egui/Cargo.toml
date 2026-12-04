@@ -58,6 +58,12 @@ sys-locale = { workspace = true }
 # workspace test builds of the apps (`cargo test --workspace`).
 test-support = []
 
+[target.'cfg(windows)'.dependencies]
+# Full Screen turns off the OS window animations without `unsafe` code here (`app/full_screen_window.rs`,
+# until craft-window has it).
+raw-window-handle = { workspace = true }
+winsafe = { workspace = true }
+
 [dev-dependencies]
 # This crate's own integration tests build it with `test-support` (see `[features]`).
 effectcraft-ui-egui = { workspace = true, features = ["test-support"] }

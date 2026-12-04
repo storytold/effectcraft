@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use craft_behavior::dock::{Action, Floating};
 use craft_ui::contract::{Bind, BodyCx, PlainData, Tracked};
-use craft_ui::docking::{DividerKind, DockConfig, DockEvent, DockPanels, DockSource, FloatSpace, PanelDocument, PanelSpec, PanelSpecs, SourceKind};
+use craft_ui::docking::{DividerKind, DockConfig, DockEvent, DockPanels, DockSource, FloatSpace, HidePanels, PanelDocument, PanelSpec, PanelSpecs, SourceKind};
 use craft_ui::patterns::dock::{DockArea, DockAreaOutput, WindowFiles};
 use craft_ui::runtime::windows::ResizeEdge;
 use egui::{Rect, Sense, Stroke, StrokeKind, Ui, vec2};
@@ -489,6 +489,30 @@ impl EffectcraftApp {
         drop_menu_of_closed_window(&ctx, &self.native_viewports);
         self.register_dock_hits(&sources);
         panels::panel_menu_popup(self, ui);
+    }
+
+    /// The passes that draw no workspace ([`EffectcraftApp::full_screen`]): the dock area runs
+    /// with every panel hidden, so the floating panels' OS windows close (egui keeps only the
+    /// viewports a pass shows; showing them would leave palettes above the video and able to take
+    /// Escape). The workspace keeps their places, so they reopen there.
+    pub(crate) fn hide_dock_area(&mut self, ui: &mut egui::Ui, rect: Rect) {
+        let ctx = ui.ctx().clone();
+        self.refresh_dock_specs();
+        let shown = self.live_dock.shown(&self.ui.dock);
+        let specs = std::mem::take(&mut self.live_dock.specs);
+        let ime = NativeIme::new(&shown.layout().floating, &self.live_dock.windows, &self.unpublished_viewports);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect).id_salt("effectcraft-dock-area"));
+        child.set_clip_rect(rect.intersect(ui.clip_rect()));
+        let tokens = self.tokens;
+        let mut panels = EffectPanels { app: &mut *self, tokens, locks: Vec::new(), menu: None, bodies: Vec::new(), ime, focused_windows: Vec::new() };
+        let output = DockArea::new("Panels", Bind::given(Arc::clone(&shown)), &specs, &mut panels, dock_config()).hide(HidePanels::All).show(&mut child);
+        self.live_dock.specs = specs;
+        self.live_dock.windows = output.windows;
+        self.unpublished_viewports.clear();
+        for viewport in std::mem::take(&mut self.native_viewports) {
+            panels::viewer_text::end_viewport(self, &ctx, viewport);
+        }
+        drop_menu_of_closed_window(&ctx, &self.native_viewports);
     }
 
     /// Keys, clipboard events and dropped files that reach a floating panel's own OS window go to
