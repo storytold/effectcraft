@@ -504,7 +504,13 @@ mod tests {
                     texts.push(text.galley.text().to_owned());
                     false
                 }
-                egui::Shape::Vec(shapes) => shapes.iter().fold(false, |found, shape| painted(shape, area, texts) || found),
+                egui::Shape::Vec(shapes) => {
+                    let mut found = false;
+                    for shape in shapes {
+                        found |= painted(shape, area, texts);
+                    }
+                    found
+                }
                 _ => false,
             }
         }
