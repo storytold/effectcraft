@@ -105,11 +105,18 @@ impl<'a> Renderer<'a> {
         if self.pipe.to_blend().is_none() {
             return st;
         }
-        let body = self.to_blend(st.body, st.key, &st.files);
-        let content = if st.plain { body.clone() } else { self.to_blend(st.content, st.ckey, &st.files) };
-        let passes =
-            st.passes.into_iter().enumerate().map(|(i, (b, m))| (self.to_blend(b, st.key.map(|k| cache::derive(k, i as u64 + 1)), &st.files), m)).collect();
-        StyledLayer { passes, body, content, ..st }
+        let StyledLayer { passes, body, content, key, ckey, plain, files } = st;
+        // #4301 S5: a plain layer's content is its body: let go of it first, so a body nothing
+        // else holds is converted in place, not copied (Renderer::owned).
+        let (body, content) = if plain {
+            drop(content);
+            let body = self.to_blend(body, key, &files);
+            (body.clone(), body)
+        } else {
+            (self.to_blend(body, key, &files), self.to_blend(content, ckey, &files))
+        };
+        let passes = passes.into_iter().enumerate().map(|(i, (b, m))| (self.to_blend(b, key.map(|k| cache::derive(k, i as u64 + 1)), &files), m)).collect();
+        StyledLayer { passes, body, content, key, ckey, plain, files }
     }
 
     pub(crate) fn sampling(&self, layer: &Layer) -> effectcraft_raster::Sampling {
@@ -427,6 +434,18 @@ impl<'a> Renderer<'a> {
 
     /// Draw a 2D layer into `canvas`; returns the region it may have changed.
     pub(crate) fn draw_layer(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool) -> Region {
+        self.draw_layer_from(ctx, layer, canvas, blank, None)
+    }
+
+    /// A non-adjustment layer's buffer ready to draw (styled, in the blending space), as
+    /// [`Self::draw_layer`] makes it; `None` when it draws nothing (#4301 hidden layers: the try
+    /// of a covering layer makes it once and hands it on).
+    pub(crate) fn drawable(&self, ctx: &EvalCtx, layer: &Layer) -> Option<StyledLayer> {
+        Some(self.styled_to_blend(self.styled(ctx, layer, None)?))
+    }
+
+    /// [`Self::draw_layer`]; `made`: the layer's buffer from [`Self::drawable`], made already.
+    pub(crate) fn draw_layer_from(&self, ctx: &EvalCtx, layer: &Layer, canvas: &mut Image, blank: bool, made: Option<StyledLayer>) -> Region {
         let opacity = ctx.opacity(layer) as f32 * self.opacity_mul;
         if self.quality(layer) == Quality::Wireframe && !layer.switches.adjustment {
             self.draw_wireframe(ctx, layer, canvas);
@@ -441,8 +460,13 @@ impl<'a> Renderer<'a> {
         }
         let mut timing = self.profile.map(|_| LayerTiming { depth: self.depth, layer: layer.name.clone(), ..Default::default() });
         let t0 = web_time::Instant::now();
-        let Some(st) = self.styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
-        let st = self.styled_to_blend(st);
+        let st = match made {
+            Some(st) => st,
+            None => {
+                let Some(st) = self.styled(ctx, layer, timing.as_mut()) else { return Region::Empty };
+                self.styled_to_blend(st)
+            }
+        };
         let t1 = web_time::Instant::now();
         let changed = if st.plain {
             // Pixels the warp tracks are quantised as it blends them (nothing left to do); the
@@ -621,6 +645,7 @@ impl<'a> Renderer<'a> {
 }
 
 /// A layer ready to composite (see [`Renderer::styled_layer`]).
+#[derive(Clone)]
 pub struct StyledLayer {
     /// Exterior style passes (Drop Shadow, Outer Glow) with their blend modes.
     pub passes: Vec<(Arc<Buf>, BlendMode)>,
