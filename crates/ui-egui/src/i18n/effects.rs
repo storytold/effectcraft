@@ -2270,7 +2270,7 @@ const BOSNIAN: &[Row] = &[
     ("ec.audio.distortion", "Distortion", "Distorzija"),
     ("ec.audio.flangechorus", "Flange & Chorus", "Flanger i chorus"),
     ("ec.audio.gate", "Gate", "Gate"),
-    ("ec.audio.highlowpass", "High-Low Pass", "Visoko-nizki prolaz"),
+    ("ec.audio.highlowpass", "High-Low Pass", "Visoko-niski prolaz"),
     ("ec.audio.modulator", "Modulator", "Modulator"),
     ("ec.audio.parametriceq", "Parametric EQ", "Parametrički ekvalajzer"),
     ("ec.audio.reverb", "Reverb", "Reverberacija"),
