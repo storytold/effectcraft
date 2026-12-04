@@ -487,6 +487,7 @@ impl EffectcraftApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.session.script_ui.render_host.is_some() {
+            self.held_keys.clear();
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {
                 ui.add_space(32.0);
@@ -515,6 +516,10 @@ impl EffectcraftApp {
             self.auto.add("colorPicker.eyedropper", rect, "Eyedropper");
         }
         crate::framework::return_window_keys(&ctx);
+        // The open Mini-Flowchart's keys, then Tab for it, before widgets and shortcuts see them.
+        menus::return_held_keys(self, &ctx);
+        panels::precomp::mini_flowchart_keys(self, &ctx);
+        menus::claim_mini_flowchart_tab(self, &ctx);
         let tab_had_widget_focus = ctx.egui_wants_keyboard_input();
         menus::handle_shortcuts(self, &ctx);
         if !ctx.input(|i| i.pointer.primary_down()) {

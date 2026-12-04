@@ -1514,6 +1514,39 @@ fn timed_source_reads_preserve_other_layer_masks() {
     assert_eq!(timed.buf.img.get(150, 50)[3], 0.0);
 }
 
+/// A layer parameter's Masks choice at another time (Match Grain's Source Frame): the layer
+/// with its masks as they are at that time, without its effects.
+#[test]
+fn layer_masks_at_reads_the_masks_of_that_time() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid, comp) = setup();
+    let mut owner = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut other = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+    add_effect_200(&mut p, &mut other, "ec.channel.invert", &[]);
+    let mut next = p.next_id;
+    let mut mask = build::mask(&mut Ids(&mut next), "Left", ShapePath::rect([50.0, 50.0], 80.0, 80.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    // Fully open at 0 s, closed at 1 s.
+    let key = |t: f64, v: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+    mask.get_mut("opacity").unwrap().keys = vec![key(0.0, 100.0), key(1.0, 0.0)];
+    other.props.sub_mut("masks").unwrap().children.push(mask.clone().into());
+    owner.props.sub_mut("masks").unwrap().children.push(mask.into());
+    p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
+    let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None };
+    for id in [other.id.0, owner.id.0] {
+        let open = host.layer_masks_at(id, 0.0).unwrap().buf.img;
+        assert_eq!(open.get(50, 50)[3], 1.0, "inside the mask at 0 s");
+        assert_eq!(open.get(150, 50)[3], 0.0, "outside the mask");
+        assert_eq!(host.layer_masks_at(id, 1.0).unwrap().buf.img.get(50, 50)[3], 0.0, "closed at 1 s");
+        assert!(host.layer_masks_at(id, f64::NAN).is_none());
+    }
+    // No effects: the other layer's Invert isn't applied.
+    assert_eq!(host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(50, 50), [0.0, 1.0, 0.0, 1.0]);
+    assert!(host.layer_masks_at(999, 0.0).is_none());
+}
+
 #[test]
 fn layer_dependencies_remain_cacheable_and_invalidate_only_related_edits() {
     let (mut p, cid, comp) = setup();

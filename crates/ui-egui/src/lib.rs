@@ -505,6 +505,12 @@ pub struct EffectcraftApp {
     /// Panels drawn last frame, docked and floating: (panel, body rect). `~` maximizes the one
     /// under the pointer; Effect Controls' arrow keys work only while it is on screen.
     pub(crate) dock_rects: Vec<(PanelKind, egui::Rect)>,
+    /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
+    /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
+    pub(crate) held_keys: Vec<egui::Event>,
+    /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
+    /// traversal, not the Mini-Flowchart.
+    pub(crate) tab_traversal: bool,
     /// The floating panels' OS windows that drew a panel last frame; one that is gone releases
     /// its IME state.
     pub(crate) native_viewports: Vec<egui::ViewportId>,
