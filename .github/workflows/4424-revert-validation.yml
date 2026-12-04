@@ -1,0 +1,16 @@
+name: Revert dialog keyboard validation
+on:
+  push:
+    branches: [fredapps/4424-revert-validation]
+permissions:
+  contents: read
+jobs:
+  revert-dialog:
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["ubuntu-24.04"]'
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libasound2-dev
+      command: cargo test --locked -p effectcraft-ui-egui --test it ui_unsaved_prompt
