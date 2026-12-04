@@ -581,8 +581,8 @@ impl Text {
 
     fn group(&mut self, g: &PropGroup, depth: usize) {
         // Expressions find effects and groups by name (`effect("Blur")`, `propertyGroup(1).name`).
-        // The uid and colour label never change pixels.
-        let PropGroup { uid: _, match_id, name, kind, enabled, label: _, children } = g;
+        // The uid, colour label and shape creation defaults never change pixels.
+        let PropGroup { uid: _, match_id, name, kind, enabled, label: _, polystar_created_as_star: _, merge_created_as_add: _, children } = g;
         if depth >= MAX_DEPTH {
             self.word("tooDeep");
             return;

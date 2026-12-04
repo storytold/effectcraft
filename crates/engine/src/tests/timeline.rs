@@ -1280,6 +1280,214 @@ fn modified_reveal_shows_changed_effect_parameters_only() {
     assert_eq!(modified(&mut s), ["/effects/ec.blur.gaussian/blurriness"]);
 }
 
+#[test]
+fn modified_shape_contents_reveal_changed_leaves_alongside_layer_position() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "rect", "size": [200, 200], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "group": "contents/group", "kind": "rect"})).unwrap();
+    let size = "contents/group/contents/rect#2/size";
+    let color = "contents/group/contents/fill/color";
+    let position = "transform/position";
+    let revealed = |s: &mut Session, kind: &str| -> Vec<String> {
+        let result = s.execute("anim.reveal", json!({"kind": kind})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut paths: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.match_path_of(p["prop"].as_u64().unwrap()).unwrap()).collect();
+        paths.sort();
+        paths
+    };
+
+    assert!(revealed(&mut s, "modified").is_empty());
+    for (path, value) in [(size, json!([500, 800])), (color, json!("#00ff00")), (position, json!([40, 60]))] {
+        s.execute("prop.set", json!({"layer": layer, "path": path, "value": value})).unwrap();
+    }
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert!(revealed(&mut s, "keyframes").is_empty());
+
+    s.execute("prop.set", json!({"layer": layer, "path": size, "value": [200, 200]})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, position]);
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": size})).unwrap();
+    assert_eq!(revealed(&mut s, "modified"), [color, size, position]);
+    assert_eq!(revealed(&mut s, "keyframes"), [size]);
+}
+
+#[test]
+fn modified_shape_contents_reveals_converted_polystar_type_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "star"})).unwrap();
+    let path = "contents/star/type";
+    let uid = prop(&s, layer, path).uid;
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([{"layer": layer, "prop": uid}]));
+
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    let restored = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(restored["props"], json!([]));
+}
+
+#[test]
+fn modified_shape_contents_leaves_untouched_polystar_polygon_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+    let revealed = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+    assert_eq!(revealed["props"], json!([]));
+}
+
+fn open_legacy_polygon(edit_type: impl FnOnce(&mut Session, u64, u64)) -> (Session, u64, u64) {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "polygon"})).unwrap();
+
+    let type_uid = prop(&s, layer, "contents/star/type").uid;
+    edit_type(&mut s, layer, type_uid);
+    // Save the same property tree an older project stored, without the original Type.
+    let comp = s.active_comp_id().unwrap();
+    let mut project = (*s.project).clone();
+    let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+    props.group_mut("contents/star").unwrap().polystar_created_as_star = None;
+    s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+
+    (s, layer, type_uid)
+}
+
+fn modified_shape_props(s: &mut Session) -> Value {
+    s.execute("anim.reveal", json!({"kind": "modified"})).unwrap()["props"].clone()
+}
+
+#[test]
+fn modified_shape_contents_uses_saved_type_for_legacy_polystars() {
+    let (mut s, layer, type_uid) = open_legacy_polygon(|_, _, _| {});
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    let path = "contents/star/type";
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 1})).unwrap();
+    assert!(!s.undo(), "reapplying the saved Type should leave the project untouched");
+    s.execute("prop.set", json!({"layer": layer, "path": path, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}]));
+    s.execute("prop.set", json!({"layer": layer, "path": "contents/star/innerRadius", "value": 37})).unwrap();
+    let radius_uid = prop(&s, layer, "contents/star/innerRadius").uid;
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": type_uid}, {"layer": layer, "prop": radius_uid}]));
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_deleting_its_last_type_key() {
+    for key_value in [1, 0] {
+        let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+            s.execute("prop.addKey", json!({"layer": layer, "prop": uid, "time": 0, "value": key_value})).unwrap();
+        });
+        let type_row = json!([{"layer": layer, "prop": uid}]);
+        assert_eq!(modified_shape_props(&mut s), type_row);
+        s.execute("keys.select", json!({"keys": [{"layer": layer, "prop": uid, "time": 0}]})).unwrap();
+        assert_eq!(s.execute("keys.delete", json!({})).unwrap(), json!(1));
+        // Deleting the last key keeps its value. Only a switch to Star is still a modification.
+        let expected = if key_value == 0 { type_row } else { json!([]) };
+        assert_eq!(modified_shape_props(&mut s), expected, "last Type key was {key_value}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_legacy_polygon_after_clearing_its_type_expression() {
+    let (mut s, layer, uid) = open_legacy_polygon(|s, layer, uid| {
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": "1"})).unwrap();
+    });
+    let type_row = json!([{"layer": layer, "prop": uid}]);
+    assert_eq!(modified_shape_props(&mut s), type_row);
+    s.execute("prop.setExpression", json!({"layer": layer, "prop": uid, "expression": ""})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+    assert!(s.undo());
+    assert_eq!(modified_shape_props(&mut s), type_row);
+}
+
+#[test]
+fn modified_shape_contents_merge_mode_tracks_its_creation_default_after_reopen() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in ["rect", "fill"] {
+        s.execute("layer.addShapeItem", json!({"layer": layer, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge", "paint": true})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let menu = prop(&s, layer, "contents/merge/mode");
+    let script = prop(&s, layer, "contents/merge#2/mode");
+    assert_eq!((menu.value, script.value), (KV::Enum(1), KV::Enum(0)));
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": menu.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 1})).unwrap();
+    let both = json!([{"layer": layer, "prop": menu.uid}, {"layer": layer, "prop": script.uid}]);
+    assert_eq!(modified_shape_props(&mut s), both);
+    let project = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
+    s.replace_project(project, None);
+    assert_eq!(modified_shape_props(&mut s), both);
+    s.execute("prop.set", json!({"layer": layer, "prop": menu.uid, "value": 1})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([{"layer": layer, "prop": script.uid}]));
+    s.execute("prop.set", json!({"layer": layer, "prop": script.uid, "value": 0})).unwrap();
+    assert_eq!(modified_shape_props(&mut s), json!([]));
+}
+
+#[test]
+fn modified_shape_contents_merge_keeps_legacy_paint_flag_hidden() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "merge"})).unwrap();
+    let mode = prop(&s, layer, "contents/merge/mode").uid;
+    s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let saved = s.project.clone();
+
+    // Pre-flag merges, including those already migrated to keep group paint, started in Merge.
+    // Later files could start in either mode, so their saved Add is the best available default.
+    for saved_flag in [None, Some(true), Some(false)] {
+        let mut project = (*saved).clone();
+        let props = &mut project.comp_mut(comp).unwrap().layer_mut(effectcraft_project::LayerId(layer)).unwrap().props;
+        let merge = props.group_mut("contents/merge").unwrap();
+        merge.merge_created_as_add = None;
+        if let Some(on) = saved_flag {
+            merge.get_mut("keepGroupPaint").unwrap().value = KV::Bool(on);
+        } else {
+            merge.children.retain(|child| child.match_id() != "keepGroupPaint");
+        }
+        s.replace_project(effectcraft_project::Project::from_json(&project.to_json()).unwrap(), None);
+        let flag = prop(&s, layer, "contents/merge/keepGroupPaint");
+        assert_eq!(flag.value, KV::Bool(saved_flag.unwrap_or(true)));
+
+        let row = json!([{"layer": layer, "prop": mode}]);
+        let (at_add, at_merge) = if saved_flag == Some(false) { (json!([]), row) } else { (row, json!([])) };
+        assert_eq!(modified_shape_props(&mut s), at_add, "saved paint flag {saved_flag:?}");
+        s.execute("prop.set", json!({"layer": layer, "prop": mode, "value": 0})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+        s.execute("prop.setExpression", json!({"layer": layer, "prop": flag.uid, "expression": "value"})).unwrap();
+        assert_eq!(modified_shape_props(&mut s), at_merge, "saved paint flag {saved_flag:?}");
+    }
+}
+
+#[test]
+fn modified_shape_contents_reveal_user_added_dash_pairs() {
+    let (mut s, _) = setup();
+    let layer = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": layer, "kind": "stroke"})).unwrap();
+    let modified = |s: &mut Session| {
+        let result = s.execute("anim.reveal", json!({"kind": "modified"})).unwrap();
+        let props = &s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props;
+        let mut names: Vec<_> = result["props"].as_array().unwrap().iter().map(|p| props.find(p["prop"].as_u64().unwrap()).unwrap().match_id.clone()).collect();
+        names.sort();
+        names
+    };
+    assert!(modified(&mut s).is_empty());
+    for _ in 0..3 {
+        s.execute("shape.dashes.add", json!({"layer": layer})).unwrap();
+    }
+    assert_eq!(modified(&mut s), ["dash", "dash2", "dash3", "gap2", "gap3"]);
+    s.execute("shape.dashes.remove", json!({"layer": layer})).unwrap();
+    s.execute("prop.toggleAnimation", json!({"layer": layer, "path": "contents/stroke/dashes/gap2"})).unwrap();
+    assert_eq!(modified(&mut s), ["dash", "dash2", "gap2"]);
+}
+
 /// Enable Time Remapping on a layer extended past its source's end (its last frame frozen) puts
 /// the end key at the source's end, not at the extended out point (#290).
 #[test]

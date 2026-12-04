@@ -615,6 +615,9 @@ fn remove_all_animators(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether a static property differs from the value a fresh layer would have. Transform
 /// defaults depend on the source size and comp size.
 fn modified(pr: &Property, group: &str, default_anchor: [f64; 2], comp_center: [f64; 2]) -> bool {
+    if group == "contents" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT {
+        return false;
+    }
     if pr.is_animated() || pr.expr.is_some() {
         return true;
     }
@@ -664,8 +667,10 @@ fn default_group(top: &PropGroup, l: &Layer, fresh: &Layer) -> Option<PropGroup>
 fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
     for c in &g.children {
         match c {
+            // This compatibility flag preserves older artwork and has no Timeline control.
+            Node::Prop(pr) if g.match_id == "merge" && pr.match_id == build::MERGE_KEEP_GROUP_PAINT => {}
             Node::Prop(pr) => {
-                if default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) && !out.contains(&pr.uid) {
+                if !pr.is_animated() && pr.expr.is_none() && default.get(&pr.match_id).is_some_and(|d| d.value != pr.value) {
                     out.push(pr.uid);
                 }
             }
@@ -674,6 +679,44 @@ fn changed_from(g: &PropGroup, default: &PropGroup, out: &mut Vec<Uid>) {
                     changed_from(sg, d, out);
                 }
             }
+        }
+    }
+}
+
+/// Static changes inside shape Contents, comparing each item with its own Add-menu defaults.
+/// A group can hold more than one item of the same kind, including nested groups.
+fn changed_shape_contents(contents: &PropGroup, out: &mut Vec<Uid>) {
+    let mut defaults = BTreeMap::new();
+    let mut items: Vec<_> = contents.children.iter().rev().filter_map(Node::as_group).collect();
+    while let Some(item) = items.pop() {
+        let kind = item.match_id.as_str();
+        let polygon_default = kind == "star" && !item.polystar_created_as_star.unwrap_or_else(|| item.get("innerRadius").is_some());
+        let merge_as_add = item.merge_created_as_add.unwrap_or(false);
+        let default = defaults.entry((kind, polygon_default, merge_as_add)).or_insert_with(|| {
+            let mut next = 0;
+            let mut ids = Ids(&mut next);
+            let mut group = super::layer::default_shape_item(&mut ids, kind, merge_as_add).or_else(|| {
+                // Surface properties are added separately to Front, Bevel, Side and Back.
+                Some(build::shape_surface(&mut ids, kind)?.with(build::shape_surface_prop(&mut ids, "color")?))
+            })?;
+            if polygon_default {
+                // Keep the Star template's inner controls: a Polygon can gain and edit them later.
+                group.get_mut("type")?.value = KV::Enum(1);
+            }
+            Some(group)
+        });
+        if let Some(default) = default {
+            changed_from(item, default, out);
+        }
+        // Extra dash/gap pairs exist only after the user adds them to a stroke.
+        if matches!(kind, "stroke" | "gstroke")
+            && let Some(dashes) = item.sub("dashes")
+        {
+            let extra = build::EXTRA_DASHES.into_iter().flat_map(|(dash, gap)| [dash, gap]).filter_map(|id| dashes.get(id));
+            out.extend(extra.filter(|p| !p.is_animated() && p.expr.is_none()).map(|p| p.uid));
+        }
+        if let Some(nested) = item.sub("contents") {
+            items.extend(nested.children.iter().rev().filter_map(Node::as_group));
         }
     }
 }
@@ -767,6 +810,9 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             if let Some(fresh) = &fresh {
+                if top.match_id == "contents" {
+                    changed_shape_contents(top, &mut found);
+                }
                 if let Some(default) = default_group(top, l, fresh) {
                     changed_from(top, &default, &mut found);
                 }
