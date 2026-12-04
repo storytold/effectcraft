@@ -582,6 +582,11 @@ impl Views3D {
     pub fn cam(&self, v: View3D, w: f64, h: f64) -> ViewCam {
         self.cams.get(&v).copied().unwrap_or_else(|| default_view_cam(v, w, h))
     }
+    /// The first of Custom Views 1 to 3 still at its default: it has no edited camera, because it
+    /// was never moved or has been reset (View ▸ Reset 3D View).
+    pub fn unchanged_custom(&self) -> Option<View3D> {
+        [View3D::Custom1, View3D::Custom2, View3D::Custom3].into_iter().find(|v| !self.cams.contains_key(v))
+    }
     /// Camera override for rendering: None for the active camera view.
     pub fn override_camera(&self, w: f64, h: f64) -> Option<CameraState> {
         (self.current != View3D::ActiveCamera).then(|| self.cam(self.current, w, h).state())

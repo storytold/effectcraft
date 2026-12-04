@@ -161,6 +161,39 @@ fn space_tap_id() -> egui::Id {
     egui::Id::unique("spacebar-tap")
 }
 
+/// The temp-data id of the flag set by a plain Z press with held-key navigation and taken on its
+/// release, so a tap picks the Zoom tool while Z held for a viewer drag dollies the 3D view.
+fn z_tap_id() -> egui::Id {
+    egui::Id::unique("z-tap")
+}
+
+/// Plain Z works like Spacebar with held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp
+/// with 3D layers, outside text editing (`navigate::z_taps`): held for a viewer drag it dollies
+/// the view, and a tap picks the Zoom tool on its release. True when the event is only the tap's
+/// press, or a release that is no tap; otherwise Z runs as it goes down, as before, and a release
+/// is no shortcut.
+fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mods: egui::Modifiers, pressed: bool) -> bool {
+    if key != egui::Key::Z {
+        return false;
+    }
+    if pressed && mods.any() {
+        // Cmd+Z and the like: no tap, so its release won't pick the Zoom tool, even when an
+        // earlier Z release never arrived (lost to a window-focus change or swallowed by a menu).
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+        return false;
+    }
+    if !pressed {
+        return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
+    }
+    if !crate::panels::viewer::navigate::z_taps(app) {
+        return false;
+    }
+    if app.dialog.is_none() {
+        ctx.data_mut(|d| d.insert_temp(z_tap_id(), true));
+    }
+    true
+}
+
 /// The modifiers held when this frame's input began: the state the last pass ended with, if it
 /// ran this (egui keeps only the state after the frame's events). Records this pass's state.
 pub(super) fn modifiers_at_start(ctx: &egui::Context) -> Option<egui::Modifiers> {
@@ -305,6 +338,11 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                     out.push((*key, *modifiers, true, *physical_key));
                 }
                 egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => out.push((egui::Key::Space, egui::Modifiers::NONE, false, None)),
+                // (With its physical key: a Z tap runs its shortcut on the release, also one bound to
+                // the key's position.)
+                egui::Event::Key { key: egui::Key::Z, physical_key, pressed: false, .. } => {
+                    out.push((egui::Key::Z, egui::Modifiers::NONE, false, *physical_key))
+                }
                 egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete
@@ -361,6 +399,11 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     if ctx.input(|i| i.pointer.any_down()) || crate::framework::widget_has_keyboard(ctx) {
         ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
     }
+    // A drag while Z is held navigates: its release won't pick the Zoom tool (a click doesn't
+    // count, a tap being a press and release with no drag between).
+    if ctx.input(|i| i.pointer.is_decidedly_dragging()) {
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    }
     // While a menu or popup list is open, keys go to it, not to the app (Space must not start a
     // preview behind the menu, #279).
     if crate::framework::widget_has_keyboard(ctx) || crate::widgets::any_menu_open(ctx) {
@@ -396,6 +439,9 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
                 continue;
             }
+        }
+        if z_tap_swallows(app, ctx, key, mods, pressed) {
+            continue;
         }
         // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {

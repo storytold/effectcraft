@@ -345,25 +345,28 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     }
     let space = super::space_hand(&ctx);
-    if space || matches!(app.ui.tool, Tool::Hand | Tool::Zoom) {
+    // With held-key navigation Z picks the Zoom tool on its release (held, it dollies 3D views):
+    // held, it is the Zoom tool held here, as when Z picked the tool going down.
+    let tool = super::viewer::navigate::tool_for_press(app, &ctx);
+    if space || matches!(tool, Tool::Hand | Tool::Zoom) {
         let resp = ui.interact(area, egui::Id::unique("layer-panel-nav"), Sense::click_and_drag());
         let alt = ui.input(|i| i.modifiers.alt);
         if resp.hovered() {
-            ctx.set_cursor_icon(match app.ui.tool {
+            ctx.set_cursor_icon(match tool {
                 Tool::Zoom if !space && alt => egui::CursorIcon::ZoomOut,
                 Tool::Zoom if !space => egui::CursorIcon::ZoomIn,
                 _ if resp.dragged() => egui::CursorIcon::Grabbing,
                 _ => egui::CursorIcon::Grab,
             });
         }
-        if resp.dragged_by(egui::PointerButton::Primary) && (space || app.ui.tool == Tool::Hand) {
+        if resp.dragged_by(egui::PointerButton::Primary) && (space || tool == Tool::Hand) {
             let d = resp.drag_delta();
             app.ui.layer_zoom.get_or_insert(zoom as f32);
             app.ui.layer_pan = [pan.x + d.x, pan.y + d.y];
         }
         if resp.clicked()
             && !space
-            && app.ui.tool == Tool::Zoom
+            && tool == Tool::Zoom
             && let Some(pos) = resp.interact_pointer_pos()
         {
             zoom_at(app, area, [lw, lh], pos, to_layer(pos), zoom as f32 * if alt { 0.5 } else { 2.0 });
