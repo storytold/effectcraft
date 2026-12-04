@@ -205,6 +205,9 @@ pub(crate) struct ViewerScroll {
     pub momentum: bool,
     /// Shift is held, or was with the gesture's last wheel event.
     pub shift: bool,
+    /// This frame has a pinch of its own (a zoom gesture or two fingers on a touch screen): part
+    /// of `zoom` that is never a swipe's momentum.
+    pub pinch: bool,
 }
 
 /// Splits the frame's scroll input into a viewer pan and a zoom: a mouse wheel zooms and a
@@ -277,7 +280,8 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
         ctx.data_mut(|d| d.insert_temp(latch, (momentum, shift)));
     }
     let shift = shift || ctx.input(|i| i.modifiers.shift);
-    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift }
+    let pinch = ctx.input(|i| i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
+    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch }
 }
 
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect) {

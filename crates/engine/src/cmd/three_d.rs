@@ -574,7 +574,8 @@ fn tool_pivot(s: &Session, cid: ItemId, p: &Value, mode: ToolMode, cam: &camera:
 /// The view that viewer navigation (`navigate: true`) moves when the Active Camera view is shown,
 /// so the camera layer stays put: the first custom view the user has not changed
 /// ([`Views3D::unchanged_custom`]), started where the Active Camera view looks from (the camera
-/// layer, or the default camera without one) and made the current view. It starts level, with the
+/// layer, or the default camera without one) and made the current view. Its point of interest is
+/// the camera's when it has one (two-node), else the point one Zoom ahead. It starts level, with the
 /// world's down on screen as every orbitable view has: a camera's roll is not carried over. A
 /// custom view the user changed is never overwritten: with all three changed this refuses and
 /// nothing moves.
@@ -598,7 +599,18 @@ fn leave_camera_view(s: &mut Session, cid: ItemId, t: Tick, cmd: &str) -> Result
             reads: None,
         };
         let cam = camera::active_camera(&ctx);
-        ViewCam { eye: camera::arr(cam.eye), poi: camera::arr(cam.eye + cam.forward() * cam.zoom), down: [0.0, 1.0, 0.0], zoom: cam.zoom, ortho: false }
+        // What the view turns about: a two-node camera's point of interest, at its depth on the
+        // view axis (Rotation can turn the camera away from it, and the view starts looking where
+        // the camera looks). A camera without one, or with it not in front, gets the point one
+        // Zoom ahead, the one its own orbit turns about.
+        let ahead = comp
+            .active_camera(t)
+            .filter(|l| camera::is_two_node(l))
+            .and_then(|l| Some((l, ctx.v3(l, l.transform()?, "poi", [comp.width as f64 / 2.0, comp.height as f64 / 2.0, 0.0]))))
+            .map(|(l, poi)| (camera::parent_world(&ctx, l).apply(Vec3::from(poi)) - cam.eye).dot(cam.forward()))
+            .filter(|d| d.is_finite() && *d > 1e-6)
+            .unwrap_or(cam.zoom);
+        ViewCam { eye: camera::arr(cam.eye), poi: camera::arr(cam.eye + cam.forward() * ahead), down: [0.0, 1.0, 0.0], zoom: cam.zoom, ortho: false }
     });
     let vs = views(s, cid);
     if let Some(c) = start {

@@ -660,7 +660,11 @@ pub fn viewer_hook(
         if !tools {
             st.sensed = Some(pass);
         }
-        viewer_pan_and_secondary(app, &ctx, &resp);
+        // (With held-key navigation the middle button pans the 3D view and Alt + right-drag
+        // dollies it, as on the bare viewer.)
+        if !super::viewer::navigate::overlay_drag(app, ui, &resp, ectx.comp_id, map) {
+            viewer_pan_and_secondary(app, &ctx, &resp);
+        }
         app.auto.add(if implicit { "viewer.cryptoSelect" } else { "viewer.fxPick" }, map.area, &pick.name);
         reading = hover_read(app, &ctx, map, &mut st, &resp, start, &at);
     } else {

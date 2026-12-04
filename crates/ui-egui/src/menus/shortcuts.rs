@@ -338,7 +338,11 @@ fn collect_key_events(ctx: &egui::Context, start: Option<egui::Modifiers>, clipb
                     out.push((*key, *modifiers, true, *physical_key));
                 }
                 egui::Event::Key { key: egui::Key::Space, pressed: false, .. } => out.push((egui::Key::Space, egui::Modifiers::NONE, false, None)),
-                egui::Event::Key { key: egui::Key::Z, pressed: false, .. } => out.push((egui::Key::Z, egui::Modifiers::NONE, false, None)),
+                // (With its physical key: a Z tap runs its shortcut on the release, also one bound to
+                // the key's position.)
+                egui::Event::Key { key: egui::Key::Z, physical_key, pressed: false, .. } => {
+                    out.push((egui::Key::Z, egui::Modifiers::NONE, false, *physical_key))
+                }
                 egui::Event::Copy if clipboard => out.push((egui::Key::C, held(at), true, None)),
                 // On Windows, Shift+Delete is the old Cut key and arrives as Cut too. The Project
                 // panel has no clipboard: there a Cut with only Shift held is Shift+Delete (Delete

@@ -18,7 +18,7 @@ use effectcraft_engine::render::three_d::View3D;
 use egui::{Pos2, Vec2, vec2};
 use serde_json::json;
 
-use super::{EffectcraftApp, Gesture, Tool, Vw, drag_merge_key};
+use super::{EffectcraftApp, Gesture, Tool, ViewerMap, Vw, drag_merge_key};
 
 /// The `threeD.navigation` value that turns held-key and mouse-button navigation on.
 pub(crate) const HELD_KEYS: &str = "heldKeys";
@@ -57,12 +57,17 @@ fn z_press_id() -> egui::Id {
     egui::Id::unique("viewer-nav-z-at-press")
 }
 
-/// On the frame a pointer button goes down, remember whether Z is held: only Z held before the
-/// press makes a drag dolly.
+/// Z is down as a key of its own: outside a text field and without Cmd or Ctrl (Cmd+Z is Undo,
+/// not the Zoom tool's key).
+fn z_key_down(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !ctx.egui_wants_keyboard_input()
+}
+
+/// On the frame a pointer button goes down, remember whether Z is held ([`z_key_down`]): only Z
+/// held before the press makes a drag dolly.
 pub(super) fn note_press(ui: &egui::Ui) {
-    let (pressed, z) = ui.input(|i| (i.pointer.any_pressed(), i.key_down(egui::Key::Z)));
-    if pressed {
-        let z = z && !ui.ctx().egui_wants_keyboard_input();
+    if ui.input(|i| i.pointer.any_pressed()) {
+        let z = z_key_down(ui.ctx());
         ui.data_mut(|d| d.insert_temp(z_press_id(), z));
     }
 }
@@ -79,10 +84,10 @@ pub(super) fn z_held(app: &EffectcraftApp, ui: &egui::Ui) -> bool {
     z_taps(app) && ui.data(|d| d.get_temp::<bool>(z_press_id())).unwrap_or(false)
 }
 
-/// Z is down now while [`z_taps`], outside a text field and without Cmd or Ctrl: it is the Zoom
-/// tool held, so a press is the Zoom tool's, as when Z picked the tool going down.
+/// Z is down now ([`z_key_down`]) while [`z_taps`]: it is the Zoom tool held, so a press is the
+/// Zoom tool's, as when Z picked the tool going down.
 fn zoom_key_held(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    z_taps(app) && ctx.input(|i| i.key_down(egui::Key::Z) && !i.modifiers.command && !i.modifiers.ctrl) && !ctx.egui_wants_keyboard_input()
+    z_taps(app) && z_key_down(ctx)
 }
 
 /// The tool a press acts with now: the Zoom tool while Z is held as it ([`zoom_key_held`]), else
@@ -148,7 +153,7 @@ pub(super) fn drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, g: Gestu
     let (d, shift_axis, total) = if navigate && group != Some(2) { one_direction(d, v.mods.shift, shift_axis, total) } else { (d, shift_axis, total) };
     let on_camera = navigate && current_view(app, v.cid) == View3D::ActiveCamera;
     let found = if on_camera && group != Some(0) {
-        picture(app, ui, v, tool, d);
+        picture(app, ui, &v.map, tool, d);
         None
     } else if on_camera && !custom_view_free(app, v.cid) {
         None
@@ -166,11 +171,11 @@ pub(super) fn drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, g: Gestu
     ui.data_mut(|m| m.insert_temp(v.gid, Gesture::Camera { tool, cursor, pivot, shift_axis, total, navigate }));
 }
 
-/// A middle-drag (with Alt or not) pans the view; `d` is this frame's movement. False when it is
-/// today's picture pan instead: the setting is off, the comp is 2D or it is the Active Camera
-/// view, whose picture slides.
-pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, d: Vec2) -> bool {
-    if nav_view(app, v.cid).is_none_or(|view| view == View3D::ActiveCamera) {
+/// A middle-drag (with Alt or not) pans the view of comp `cid`, shown through `map`; `d` is this
+/// frame's movement. False when it is today's picture pan instead: the setting is off, the comp
+/// is 2D or it is the Active Camera view, whose picture slides.
+pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, cid: ItemId, map: &ViewerMap, d: Vec2) -> bool {
+    if nav_view(app, cid).is_none_or(|view| view == View3D::ActiveCamera) {
         return false;
     }
     // Shift's direction and the drag's point, kept from the press on.
@@ -178,9 +183,9 @@ pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, d
     let pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Middle));
     let (axis, total, pivot) =
         if pressed { (None, Vec2::ZERO, None) } else { ui.data(|m| m.get_temp::<(Option<bool>, Vec2, Option<[f64; 3]>)>(id)).unwrap_or_default() };
-    let (d, axis, total) = one_direction(d, v.mods.shift, axis, total);
-    let cursor = ui.input(|i| i.pointer.press_origin()).map_or([v.cw as f64 / 2.0, v.ch as f64 / 2.0], |at| v.map.to_comp(at));
-    let found = match send(app, Step { tool: variant(app, Tool::PanCamera), navigate: true, cursor, pivot }, d, v.zoom, &drag_merge_key(ui)) {
+    let (d, axis, total) = one_direction(d, ui.input(|i| i.modifiers.shift), axis, total);
+    let cursor = ui.input(|i| i.pointer.press_origin()).map_or([map.comp[0] as f64 / 2.0, map.comp[1] as f64 / 2.0], |at| map.to_comp(at));
+    let found = match send(app, Step { tool: variant(app, Tool::PanCamera), navigate: true, cursor, pivot }, d, map.zoom, &drag_merge_key(ui)) {
         Ok(found) => found,
         Err(e) => {
             app.ui.status = e;
@@ -188,6 +193,45 @@ pub(super) fn middle_drag(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, d
         }
     };
     ui.data_mut(|m| m.insert_temp(id, (axis, total, pivot.or(found))));
+    true
+}
+
+/// The middle button, or the right one pressed with Alt, held on an overlay that lies over the
+/// viewer and so gets its presses (the track points, the Cryptomatte picker): it pans or dollies
+/// the 3D view as on the bare viewer ([`middle_drag`], [`held_drag`]). False leaves the drag to
+/// the overlay: its own picture pan for the middle button, or neither button is held on it.
+pub(crate) fn overlay_drag(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, cid: ItemId, map: &ViewerMap) -> bool {
+    use egui::PointerButton::{Middle, Secondary};
+    if !resp.is_pointer_button_down_on() {
+        return false;
+    }
+    let (middle, right, alt) = ui.input(|i| (i.pointer.middle_down(), i.pointer.secondary_down(), i.modifiers.alt));
+    let (pressed, right_pressed) = ui.input(|i| (i.pointer.button_pressed(Middle) || i.pointer.button_pressed(Secondary), i.pointer.button_pressed(Secondary)));
+    // Movement from before the press (in its frame) is not part of the drag.
+    let d = if pressed { Vec2::ZERO } else { ui.input(|i| i.pointer.delta()) };
+    if middle {
+        return middle_drag(app, ui, cid, map, d);
+    }
+    // Whether the right button went down with Alt in a 3D view, and the dolly's point, kept
+    // from the press on.
+    let id = egui::Id::unique("viewer-nav-overlay-dolly");
+    if right_pressed {
+        let dolly = alt && nav_view(app, cid).is_some();
+        ui.data_mut(|m| m.insert_temp(id, (dolly, None::<[f64; 3]>)));
+    }
+    let Some((true, pivot)) = ui.data(|m| m.get_temp::<(bool, Option<[f64; 3]>)>(id)).filter(|_| right) else { return false };
+    let tool = variant(app, Tool::Dolly);
+    if current_view(app, cid) == View3D::ActiveCamera {
+        picture(app, ui, map, tool, d);
+        return true;
+    }
+    let cursor = ui.input(|i| i.pointer.press_origin()).map_or([map.comp[0] as f64 / 2.0, map.comp[1] as f64 / 2.0], |at| map.to_comp(at));
+    match send(app, Step { tool, navigate: true, cursor, pivot }, d, map.zoom, &drag_merge_key(ui)) {
+        Ok(found) => {
+            ui.data_mut(|m| m.insert_temp(id, (true, pivot.or(found))));
+        }
+        Err(e) => app.ui.status = e,
+    }
     true
 }
 
@@ -235,7 +279,7 @@ fn send(app: &mut EffectcraftApp, step: Step, d: Vec2, zoom: f32, merge: &str) -
 /// Hand tool and the wheel do: the view stays through the camera and the camera layer stays put.
 /// A dolly magnifies about where the drag began, by the mouse wheel's factor (dragging up
 /// enlarges).
-fn picture(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, d: Vec2) {
+fn picture(app: &mut EffectcraftApp, ui: &egui::Ui, map: &ViewerMap, tool: Tool, d: Vec2) {
     if !d.x.is_finite() || !d.y.is_finite() {
         return;
     }
@@ -245,8 +289,8 @@ fn picture(app: &mut EffectcraftApp, ui: &egui::Ui, v: &Vw<'_>, tool: Tool, d: V
         return;
     }
     let Some(at) = ui.input(|i| i.pointer.press_origin()).filter(|_| d.y != 0.0) else { return };
-    let nz = (v.zoom * (-d.y / 300.0).exp()).clamp(0.01, 32.0);
-    zoom_about(viewer, at, v.map.to_comp(at), nz, vec2(v.cw, v.ch), v.area.center());
+    let nz = (map.zoom * (-d.y / 300.0).exp()).clamp(0.01, 32.0);
+    zoom_about(viewer, at, map.to_comp(at), nz, vec2(map.comp[0], map.comp[1]), map.area.center());
 }
 
 /// Magnify the picture to `nz` keeping the comp point `comp_at` under the screen point `at`:
@@ -264,8 +308,8 @@ fn zoom_about(viewer: &mut crate::state::ViewerState, at: Pos2, comp_at: [f64; 2
 /// (`mag` is the picture's magnification, as for a drag). A flat view, which doesn't orbit, pans
 /// with a swipe too. On the Active Camera view a swipe orbits into the first custom view the user
 /// has not changed while the wheel, a pinch and Shift + swipe are left to the picture. Momentum
-/// after the fingers lift moves nothing. True when the scroll is used; false leaves it to today's
-/// picture zoom and pan.
+/// after the fingers lift moves nothing, whether it would orbit, pan or (with Alt, Cmd or Ctrl
+/// held) dolly. True when the scroll is used; false leaves it to today's picture zoom and pan.
 pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::panels::ViewerScroll, mag: f32) -> bool {
     let Some(view) = nav_view(app, cid) else { return false };
     let on_camera = view == View3D::ActiveCamera;
@@ -294,7 +338,12 @@ pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::
             }
         }
     }
-    if zooming && !on_camera {
+    // A swipe's tail that zooms (Alt, Cmd or Ctrl still held) is no new gesture either: it is
+    // used up and dollies nothing. A pinch is never a tail.
+    let tail = scroll.momentum && !scroll.pinch;
+    if zooming && !on_camera && tail {
+        used = true;
+    } else if zooming && !on_camera {
         used = true;
         let comp = app.session.project.comp(cid);
         let (w, h) = comp.map_or((640.0, 360.0), |c| (c.width as f64, c.height as f64));

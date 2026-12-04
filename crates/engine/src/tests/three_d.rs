@@ -657,6 +657,55 @@ fn navigating_the_active_camera_view_moves_a_custom_view_from_the_camera() {
     assert!((v.eye - start.eye).length() < 1e-6 && (v.forward() - start.forward()).length() < 1e-9, "starts at the default camera");
 }
 
+/// The view navigation starts from the Active Camera view turns about what the camera looks at:
+/// for a two-node camera its point of interest, however far that is from the Zoom distance, so an
+/// orbit keeps the camera's distance to it. It still looks where the camera looks when Rotation
+/// turns the camera away from its point of interest, and a one-node camera, whose point of
+/// interest is not in use, gets the point one Zoom ahead, as its own orbit does. Breaks if
+/// `leave_camera_view` places the view's point of interest one Zoom ahead for every camera, takes
+/// one off the view axis as it is, or reads one the camera does not use.
+#[test]
+fn the_view_navigation_starts_from_a_camera_turns_about_its_point_of_interest() {
+    use effectcraft_geom::Vec3;
+    let two_node =
+        |s: &mut Session| s.execute("layer.newCamera", json!({"position": [200, 100, -700], "poi": [400, 220, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let mut s = session();
+    let cid = s.active_comp_id().unwrap();
+    let cam = two_node(&mut s);
+    let (pos, poi) = (Vec3::from(prop(&s, cam, "transform/position").as_vec3()), Vec3::from(prop(&s, cam, "transform/poi").as_vec3()));
+    s.execute("camera.orbit", json!({"yaw": 25, "pitch": -10, "navigate": true})).unwrap();
+    let eye = Vec3::from(s.state.views3d[&cid].cams[&View3D::Custom1].eye);
+    assert!((eye - pos).length() > 1.0, "the view turned");
+    let (was, now) = ((pos - poi).length(), (eye - poi).length());
+    assert!((now - was).abs() < 1e-6 * was, "about the camera's point of interest: its distance to it stays ({was} -> {now})");
+    // The point of interest off the view axis (two-node), and not in use (one-node).
+    for one_node in [false, true] {
+        let mut s = session();
+        let cid = s.active_comp_id().unwrap();
+        let cam = two_node(&mut s);
+        if one_node {
+            s.execute("layer.autoOrient", json!({"layer": cam, "mode": "off"})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": cam, "path": "transform/rotationY", "value": 25})).unwrap();
+        let layer = active_cam(&s);
+        s.execute("camera.orbit", json!({"yaw": 0, "pitch": 0, "navigate": true})).unwrap();
+        let v = view_cam(&s, View3D::Custom1);
+        assert!(
+            (v.forward() - layer.forward()).length() < 1e-9,
+            "one-node {one_node}: looking where the camera looks: {:?} / {:?}",
+            v.forward(),
+            layer.forward()
+        );
+        let ahead = (Vec3::from(s.state.views3d[&cid].cams[&View3D::Custom1].poi) - v.eye).length();
+        assert_eq!(
+            (ahead - layer.zoom).abs() < 1e-6 * layer.zoom,
+            one_node,
+            "one-node {one_node}: only a camera without a point of interest turns one Zoom ahead ({ahead} / {})",
+            layer.zoom
+        );
+    }
+}
+
 /// Navigation never overwrites a custom view the user has changed: an orbit of the Active Camera
 /// view takes the first one still at its default, and with all three changed it refuses and
 /// moves nothing, neither a view nor the camera layer.

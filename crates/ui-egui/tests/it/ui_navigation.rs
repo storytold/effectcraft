@@ -308,6 +308,27 @@ fn a_stale_z_tap_never_picks_the_zoom_tool_later() {
     assert_eq!(h.state().ui.tool, Tool::Selection);
 }
 
+/// A Z tap completed on its release still knows which key it was, so a shortcut bound to the
+/// key's position (`Physical+Z`, with none bound to its name) runs on the tap as it ran on the
+/// press before. Breaks if the release that completes the tap reaches the shortcuts without its
+/// physical key.
+#[test]
+fn a_z_tap_runs_a_shortcut_bound_to_the_key_s_position() {
+    let z = |pressed| Event::Key { key: Key::Z, physical_key: Some(Key::Z), pressed, repeat: false, modifiers: Modifiers::NONE };
+    for nav in ["effectcraft", HELD] {
+        let (mut h, _) = harness(nav);
+        h.state_mut().session.execute("shortcuts.set", json!({"command": "tool.zoom", "keys": "Physical+Z"})).unwrap();
+        h.run_steps(2);
+        h.event(z(true));
+        h.run_steps(2);
+        // The default setting runs it as the key goes down: the binding itself works.
+        assert_eq!(h.state().ui.tool == Tool::Zoom, nav != HELD, "{nav}: down");
+        h.event(z(false));
+        h.run_steps(2);
+        assert_eq!(h.state().ui.tool, Tool::Zoom, "{nav}: tapped");
+    }
+}
+
 /// Z held for a drag is the Zoom tool held from the press on, as Spacebar is the Hand tool: the
 /// Type tool's press starts no text, the Pen tool's places no vertex, and the drag dollies.
 #[test]
@@ -327,6 +348,31 @@ fn z_held_with_the_type_or_pen_tool_dollies_and_creates_nothing() {
     }
 }
 
+/// Z held with Cmd (an Undo chord not yet let go) is no Zoom tool held: the press is the selected
+/// tool's and so is its drag, which must not turn into a dolly once it starts moving. Breaks if
+/// the press-time Z latch (`navigate::note_press`) stops excluding Cmd / Ctrl while
+/// `zoom_key_held` still does.
+#[test]
+fn z_held_with_cmd_leaves_the_press_and_its_drag_to_the_tool() {
+    let (mut h, _) = on_custom1(HELD);
+    // With nothing selected the Pen's press starts a path on a new shape layer.
+    h.state_mut().session.execute("layer.select", json!({"layers": []})).unwrap();
+    h.state_mut().ui.tool = Tool::Pen;
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    key(&h, Key::Z, true, Modifiers::COMMAND);
+    h.run_steps(2);
+    // Whatever the chord itself did (Undo), the view is still a 3D comp's Custom View 1.
+    assert!(h.state().session.active_comp().unwrap().has_3d() && views(&h).current == View3D::Custom1, "still navigable");
+    let (n, e0) = (layer_count(&h), cam(&h, View3D::Custom1).eye);
+    let comp = rect(&h, "viewer.comp");
+    let c = comp.center() + egui::vec2(0.0, comp.height() * 0.3);
+    drag_with(&mut h, c, c + egui::vec2(0.0, 40.0), PointerButton::Primary, Modifiers::COMMAND, &[]);
+    key(&h, Key::Z, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(layer_count(&h) > n, "the press was the Pen's");
+    assert_eq!(cam(&h, View3D::Custom1).eye, e0, "the Pen's drag did not dolly the view");
+}
+
 /// With held-key navigation the wheel dollies the view (closer to its point of interest), a
 /// two-finger swipe orbits it at the same distance and a swipe's momentum after the fingers lift
 /// moves nothing.
@@ -344,6 +390,26 @@ fn the_wheel_dollies_and_a_swipe_orbits() {
     wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Momentum, Modifiers::NONE);
     assert_eq!(cam(&h, View3D::Custom1), c2, "momentum is ignored");
     assert_eq!((h.state().ui.viewer.zoom, h.state().ui.viewer.pan), (None, [0.0, 0.0]), "the flat picture stayed");
+}
+
+/// Alt turns a trackpad swipe into a dolly. Its momentum after the fingers lift is the swipe's
+/// tail, not a new gesture: it moves neither the view nor the picture. A pinch after it is a new
+/// gesture and still dollies. Breaks if `navigate::scroll_nav` checks momentum only for the pan
+/// part of a scroll, or drops every zoom once a swipe has ended in momentum.
+#[test]
+fn alt_swipe_momentum_moves_nothing_and_a_later_pinch_still_dollies() {
+    let (mut h, _) = on_custom1(HELD);
+    let over = centre(&h, "viewer.comp");
+    let c0 = cam(&h, View3D::Custom1);
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::ALT);
+    let c1 = cam(&h, View3D::Custom1);
+    assert_ne!(dist(&c1), dist(&c0), "Alt + swipe dollies");
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Momentum, Modifiers::ALT);
+    assert_eq!(cam(&h, View3D::Custom1), c1, "its momentum moves nothing");
+    assert_eq!((h.state().ui.viewer.zoom, h.state().ui.viewer.pan), (None, [0.0, 0.0]), "the flat picture stayed");
+    h.event(Event::Zoom(1.25));
+    h.run_steps(3);
+    assert!(dist(&cam(&h, View3D::Custom1)) < dist(&c1), "a pinch after the momentum dollies in");
 }
 
 /// On the Active Camera view the wheel still magnifies the picture, and a swipe orbits into a

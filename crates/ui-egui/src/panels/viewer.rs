@@ -1149,7 +1149,7 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
     // Movement from before the press (in its frame) is not part of the drag.
     let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
     // (With held-key navigation it pans the 3D view itself.)
-    if !navigate::middle_drag(app, ui, v, d) && d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
+    if !navigate::middle_drag(app, ui, v.cid, &v.map, d) && d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
         app.ui.viewer.pan = [app.ui.viewer.pan[0] + d.x, app.ui.viewer.pan[1] + d.y];
     }
     v.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
