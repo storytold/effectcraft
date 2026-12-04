@@ -410,7 +410,7 @@ pub fn lut_params(effect: &str) -> &'static [&'static str] {
     match effect {
         "ec.utility.applylut" => &["lut"],
         "ec.color.lumetri" => &["basicCorrection/inputLutFile", "creative/lookFile"],
-        "ec.color.ociofile" => &["file"],
+        "ec.color.ociofile" | "ec.color.ociocdl" => &["file"],
         "ec.color.ociocolorspace" | "ec.color.ociodisplay" => &["configFile"],
         _ => &[],
     }

@@ -94,7 +94,9 @@ pub fn preview(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let row = if i < 4 { i / 2 } else { i - 2 };
         let cx = x0 + col as f32 * 110.0 - 2.0;
         let cy = yy + row as f32 * 22.0;
-        if check_row(app, ui, &p, pos2(cx, cy), key, tr(text), on) {
+        // The first of two columns ends where the second begins; the last two rows have one.
+        let right = preview_check_right(i, cx);
+        if check_row(app, ui, &p, Rect::from_min_max(pos2(cx, cy), pos2(right, cy)), key, tr(text), on) {
             changes.push(json!({"shortcut": current.id(), key: !on}));
         }
     }
@@ -212,7 +214,7 @@ pub fn preview(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
     }
     yy += 24.0;
-    if check_row(app, ui, &p, pos2(x0 - 2.0, yy), "fullScreen", tr("Full Screen"), o.full_screen) {
+    if check_row(app, ui, &p, Rect::from_min_max(pos2(x0 - 2.0, yy), pos2(f32::INFINITY, yy)), "fullScreen", tr("Full Screen"), o.full_screen) {
         changes.push(json!({"shortcut": current.id(), "fullScreen": !o.full_screen}));
     }
     yy += 24.0;
@@ -220,11 +222,27 @@ pub fn preview(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // What stopping does.
     p.text(pos2(x0, yy), Align2::LEFT_CENTER, tr_args("On ({}) stop:", &[&(current.label())]), Tokens::ui(11.5), t.text_dim);
     yy += 20.0;
-    if check_row(app, ui, &p, pos2(x0 - 2.0, yy), "playCachedFrames", tr("If caching, play cached frames"), o.play_cached_frames) {
+    if check_row(
+        app,
+        ui,
+        &p,
+        Rect::from_min_max(pos2(x0 - 2.0, yy), pos2(f32::INFINITY, yy)),
+        "playCachedFrames",
+        tr("If caching, play cached frames"),
+        o.play_cached_frames,
+    ) {
         changes.push(json!({"shortcut": current.id(), "playCachedFrames": !o.play_cached_frames}));
     }
     yy += 22.0;
-    if check_row(app, ui, &p, pos2(x0 - 2.0, yy), "moveTimeToPreviewTime", "Move time to preview time", o.move_time_to_preview_time) {
+    if check_row(
+        app,
+        ui,
+        &p,
+        Rect::from_min_max(pos2(x0 - 2.0, yy), pos2(f32::INFINITY, yy)),
+        "moveTimeToPreviewTime",
+        "Move time to preview time",
+        o.move_time_to_preview_time,
+    ) {
         changes.push(json!({"shortcut": current.id(), "moveTimeToPreviewTime": !o.move_time_to_preview_time}));
     }
     yy += 24.0;
@@ -258,12 +276,21 @@ fn fmt_rate(r: f64) -> String {
     if (r - r.round()).abs() < 1e-6 { format!("{r:.0}") } else { format!("{r}") }
 }
 
-/// A checkbox with its label; returns true when clicked.
-fn check_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, at: egui::Pos2, key: &str, text: &str, on: bool) -> bool {
+/// Where the label of the `i`th Preview checkbox ends: the first of the two columns stops short of
+/// the second, and the last two rows (Loop, Cache Before Playback) have the whole width.
+fn preview_check_right(i: usize, cx: f32) -> f32 {
+    widgets::column_right(if i < 4 { i % 2 } else { 1 }, cx, 106.0)
+}
+
+/// A checkbox with its label; returns true when clicked. `cell` runs from the box's left edge
+/// and centre line to `max.x`, where the label and its click area end (the next checkbox in the
+/// row begins there).
+fn check_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, cell: Rect, key: &str, text: &str, on: bool) -> bool {
+    let (at, right) = (cell.min, cell.max.x);
     let t = app.tokens;
     let r = Rect::from_min_size(pos2(at.x, at.y - 8.0), vec2(16.0, 16.0));
-    let clicked = widgets::checkbox(ui, r, on, &t, egui::Id::unique(("pv-check", key))).changed();
-    p.text(pos2(r.max.x + 5.0, at.y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), t.text);
+    let label = widgets::label_painter(p, right).text(pos2(r.max.x + 5.0, at.y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), t.text);
+    let clicked = widgets::checkbox_labelled_within(ui, r, label, right, on, &t, egui::Id::unique(("pv-check", key))).changed();
     app.auto.add(&format!("preview.{key}"), r, text);
     clicked
 }
@@ -415,8 +442,8 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
     // Proportional Scrubbing (Ctrl+Alt / Cmd+Opt): the change spreads over the selected layers by
     // selection order, as in the Timeline.
     let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-    // Linked channels move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
-    let linked = app.ui.timeline.is_linked(uid, false) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
+    // Linked channels (on by default, #4077) move together; Alt edits one alone (Ctrl+Alt is a proportional scrub).
+    let linked = app.ui.timeline.is_linked(uid, true) && !ui.input(|i| i.modifiers.alt && !widgets::proportional_scrub(i.modifiers));
     let mut actions: Vec<serde_json::Value> = vec![];
     // A scrub ended this frame: the edits below still join its undo step, the next scrub starts
     // another (#3234 review).
@@ -446,9 +473,18 @@ fn audio_levels(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, 
             // The fields show the value after the expression; `prop.set` writes (and a scrub takes
             // its change from) the keyframed value under it. So each channel is that value moved
             // by the change the edit makes to what is shown (every selected layer then moves by
-            // it), except a typed channel, which is set as typed.
-            let value: Vec<f64> =
-                value.iter().zip(values.iter().zip(raw)).enumerate().map(|(e, (n, (shown, r)))| if e == d && !scrub { *n } else { r + (n - shown) }).collect();
+            // it), except a typed channel, which is set as typed. A linked channel then follows by
+            // the typed channel's change to that value, as on the other selected layers.
+            let value: Vec<f64> = value
+                .iter()
+                .zip(values.iter().zip(raw))
+                .enumerate()
+                .map(|(e, (n, (shown, r)))| match (e == d, scrub) {
+                    (true, false) => *n,
+                    (false, false) if linked => r + (nv - raw[d]),
+                    _ => r + (n - shown),
+                })
+                .collect();
             params["value"] = json!(value);
             actions.push(params);
         }

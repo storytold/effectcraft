@@ -93,6 +93,10 @@ pub(crate) fn gen_mode(i: u32) -> u32 {
 // ---------------------------------------------------------------- blurs
 
 fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a Random Seed; the CPU effect renders it.
+    if ctx.params.f("randomSeed").round() != 0.0 {
+        return None;
+    }
     let amt = ctx.params.f("amount");
     let zoom = ctx.params.e("type") == 1;
     let c = b.to_px(ctx.params.v2("center"));
