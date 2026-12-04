@@ -1718,6 +1718,54 @@ fn sample_image_notes_the_files_it_reads() {
     }
 }
 
+/// #4301 S6: the sampled buffers are in the memory budget; asked to give way, a thread empties
+/// them when it next samples, and the layer renders again to the same pixels.
+#[test]
+fn sampled_buffers_give_way_to_the_budget_and_render_again_the_same() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use effectcraft_render::memory::MemoryHolder;
+    /// A coloured picture of any footage, counting the frames asked for.
+    struct Clip(AtomicUsize);
+    impl effectcraft_render::FootageSource for Clip {
+        fn frame(&self, _: ItemId, f: &effectcraft_project::Footage, _: Tick) -> Option<std::sync::Arc<effectcraft_render::Image>> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            let mut img = effectcraft_render::Image::new(f.width, f.height);
+            img.data.fill([0.5, 0.25, 0.75, 1.0]);
+            Some(std::sync::Arc::new(img))
+        }
+    }
+    let mut p = Project::default();
+    let comp = Comp::new(20, 20, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let footage = effectcraft_project::Footage {
+        path: "/give-way.png".into(),
+        width: 8,
+        height: 8,
+        has_video: true,
+        frame_rate: FrameRate::FPS_30,
+        ..Default::default()
+    };
+    let item = p.add_item("Clip", Label::Aqua, None, ItemKind::Footage(footage));
+    let layer = build::layer(&mut p, &comp, "Clip", LayerSource::Footage { item }, (8, 8), None);
+    let cid = p.add_item("C", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+    let c = p.comp(cid).unwrap();
+    let clip = Clip(AtomicUsize::new(0));
+    let sample = || {
+        let ctx = EvalCtx { footage: Some(&clip), ..EvalCtx::new(&p, cid, c, Tick::ZERO) };
+        crate::sample::sample_image(ctx, cid, &layer, [4.0, 4.0], [0.5, 0.5], false, 0.0).unwrap()
+    };
+    let first = sample();
+    let renders = clip.0.load(Ordering::Relaxed);
+    assert!(renders > 0 && crate::sample::held_here() > 0, "the sampled buffer counts in the budget");
+    assert_eq!(sample(), first);
+    assert_eq!(clip.0.load(Ordering::Relaxed), renders, "kept: not rendered again");
+    let holder = crate::sample::memory_holder();
+    assert!(holder.oldest().is_some_and(|c| c.bytes >= crate::sample::held_here()));
+    holder.drop_oldest();
+    assert_eq!(sample(), first, "rendered again to the same pixels");
+    assert!(clip.0.load(Ordering::Relaxed) > renders, "emptied when asked: rendered again");
+}
+
 /// A huge sample point saturates the pixel coordinates; it must not overflow the loop bounds.
 #[test]
 fn sample_image_huge_point_is_transparent() {

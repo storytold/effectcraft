@@ -28,9 +28,102 @@ struct Sampled {
 
 type Key = (usize, u64, u64, u64, bool, u64);
 
+/// The sampled buffers of every thread under the memory accountant (#4301 S6: put every store
+/// under one governor). Their bytes count in the common budget; when the accountant asks this
+/// store to give way, each thread empties its buffers the next time it samples (a thread's
+/// buffers are its own: no other thread can drop them). An emptied buffer renders again, to the
+/// same pixels. See Lumit's single ledger (PRs #748, #842, #929); powermove's weighted governor.
+mod memory {
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+
+    use effectcraft_render::memory::{Candidate, MemoryHolder};
+
+    static BYTES: AtomicUsize = AtomicUsize::new(0);
+    /// Raised each time the accountant asks the buffers to give way.
+    static SHRINK: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn add(bytes: usize) {
+        BYTES.fetch_add(bytes, Ordering::Relaxed);
+    }
+
+    pub(super) fn sub(bytes: usize) {
+        let _ = BYTES.try_update(Ordering::Relaxed, Ordering::Relaxed, |b| Some(b.saturating_sub(bytes)));
+    }
+
+    /// The shrink requests so far (a thread that saw fewer empties its buffers).
+    pub(super) fn shrinks() -> u64 {
+        SHRINK.load(Ordering::Relaxed)
+    }
+
+    pub(crate) struct Samples;
+
+    impl MemoryHolder for Samples {
+        fn name(&self) -> &'static str {
+            "sampleImage buffers"
+        }
+        fn bytes(&self) -> usize {
+            BYTES.load(Ordering::Relaxed)
+        }
+        /// All of them, worth a render of them, as if used just now (they serve the frame being
+        /// rendered).
+        fn oldest(&self) -> Option<Candidate> {
+            let bytes = BYTES.load(Ordering::Relaxed);
+            (bytes > 0).then(|| {
+                Candidate::new(
+                    effectcraft_render::memory::tick(),
+                    bytes,
+                    effectcraft_render::memory::default_cost(bytes, effectcraft_render::memory::DEFAULT_LAYER_US_PER_MB),
+                )
+            })
+        }
+        /// Ask every thread to empty its buffers when it next samples; nothing is freed now.
+        fn drop_oldest(&self) -> usize {
+            SHRINK.fetch_add(1, Ordering::Relaxed);
+            0
+        }
+    }
+
+    /// Register the buffers with the global accountant, once.
+    pub(super) fn register() {
+        static HOLDER: std::sync::OnceLock<std::sync::Arc<dyn MemoryHolder>> = std::sync::OnceLock::new();
+        HOLDER.get_or_init(|| {
+            let h: std::sync::Arc<dyn MemoryHolder> = std::sync::Arc::new(Samples);
+            effectcraft_render::memory::Accountant::global().register(&h);
+            h
+        });
+    }
+}
+
+/// The bytes of a sampled buffer.
+fn bytes_of(s: &Option<Sampled>) -> usize {
+    s.as_ref().map_or(0, |s| std::mem::size_of_val(&s.img.data[..]))
+}
+
+/// One thread's sampled buffers and the source files each was made of, with their bytes (in
+/// [`memory`]'s count while they live) and the accountant's shrink requests it has answered.
+#[derive(Default)]
+struct Cache {
+    map: HashMap<Key, (Option<Sampled>, Arc<ReadFiles>)>,
+    bytes: usize,
+    shrinks: u64,
+}
+
+impl Cache {
+    fn clear(&mut self) {
+        self.map.clear();
+        memory::sub(std::mem::take(&mut self.bytes));
+    }
+}
+
+impl Drop for Cache {
+    fn drop(&mut self) {
+        memory::sub(self.bytes);
+    }
+}
+
 thread_local! {
     /// The sampled buffers and the source files each was made of.
-    static CACHE: RefCell<HashMap<Key, (Option<Sampled>, Arc<ReadFiles>)>> = RefCell::new(HashMap::new());
+    static CACHE: RefCell<Cache> = RefCell::new(Cache::default());
     /// Nested sampleImage renders (a sampled layer whose expressions sample again).
     static DEPTH: RefCell<usize> = const { RefCell::new(0) };
 }
@@ -59,7 +152,16 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
             log.note_all(files);
         }
     };
-    if let Some((hit, files)) = CACHE.with(|c| c.borrow().get(&key).cloned()) {
+    memory::register();
+    CACHE.with(|c| {
+        let mut c = c.borrow_mut();
+        let asked = memory::shrinks();
+        if c.shrinks != asked {
+            c.clear();
+            c.shrinks = asked;
+        }
+    });
+    if let Some((hit, files)) = CACHE.with(|c| c.borrow().map.get(&key).cloned()) {
         note(&files);
         return hit;
     }
@@ -84,14 +186,34 @@ fn render(ctx: EvalCtx, comp: ItemId, layer: &Layer, post: bool, t: f64) -> Opti
     };
     let files = Arc::new(log.into_files());
     note(&files);
+    let bytes = bytes_of(&out);
     CACHE.with(|c| {
         let mut c = c.borrow_mut();
-        if c.len() >= MAX_CACHE {
+        if c.map.len() >= MAX_CACHE {
             c.clear();
         }
-        c.insert(key, (out.clone(), files));
+        if let Some((old, _)) = c.map.insert(key, (out.clone(), files)) {
+            let old = bytes_of(&old);
+            c.bytes = c.bytes.saturating_sub(old);
+            memory::sub(old);
+        }
+        c.bytes = c.bytes.saturating_add(bytes);
+        memory::add(bytes);
     });
+    effectcraft_render::memory::Accountant::global().note_growth(bytes);
     out
+}
+
+/// The sampled buffers as a holder of the memory budget (tests).
+#[cfg(test)]
+pub(crate) fn memory_holder() -> memory::Samples {
+    memory::Samples
+}
+
+/// The bytes this thread's sampled buffers hold (tests).
+#[cfg(test)]
+pub(crate) fn held_here() -> usize {
+    CACHE.with(|c| c.borrow().bytes)
 }
 
 /// The average colour (straight RGBA, 0..1) of `layer`'s pixels in the box `point ± radius`

@@ -29,6 +29,7 @@ mod roi;
 mod stretch_limits;
 mod styles;
 mod time;
+mod work_cache;
 
 fn setup() -> (Project, ItemId, Comp) {
     let mut p = Project::default();

@@ -646,8 +646,62 @@ fn channel_order(src: &MediaSource, header: Option<&[u8]>, file: Option<&dyn cra
     }
 }
 
-/// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load).
-type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile)>>;
+/// An animated GIF by path, as [`SourceSlot`] (the error message when it failed to load), with
+/// what decoding it took in microseconds.
+type GifSlot = Arc<OnceLock<(std::result::Result<Arc<Anim>, String>, ReadFile, u64)>>;
+
+/// A decoded animated GIF or WebP ([`Inner::gifs`]) and when it was last used
+/// ([`effectcraft_render::memory::tick`]).
+struct GifEntry {
+    slot: GifSlot,
+    used: u64,
+}
+
+impl GifEntry {
+    /// Its frames, when they are loaded and nothing but this entry holds them (dropping them
+    /// frees their bytes now), with what decoding them took.
+    fn idle(&self) -> Option<(&Arc<Anim>, u64)> {
+        let (Ok(anim), _, cost_us) = self.slot.get()? else { return None };
+        (Arc::strong_count(anim) == 1).then_some((anim, *cost_us))
+    }
+}
+
+/// The decoded animated GIFs and WebPs in the common memory budget (#4301 S6: put every store
+/// under one governor). Each is worth what decoding it took, per byte; one dropped is decoded
+/// again, to the same frames, when its footage is next shown. See Lumit's single ledger
+/// (PRs #748, #842, #929); powermove's weighted governor.
+struct GifHolder(std::sync::Weak<Inner>);
+
+impl GifHolder {
+    /// The path of the least recently used GIF that nothing but the pool holds.
+    fn oldest_path(gifs: &HashMap<Arc<str>, GifEntry>) -> Option<Arc<str>> {
+        gifs.iter().filter(|(_, e)| e.idle().is_some()).min_by_key(|(_, e)| e.used).map(|(p, _)| p.clone())
+    }
+}
+
+impl effectcraft_render::memory::MemoryHolder for GifHolder {
+    fn name(&self) -> &'static str {
+        "animated GIF and WebP frames"
+    }
+    fn bytes(&self) -> usize {
+        let Some(inner) = self.0.upgrade() else { return 0 };
+        let gifs = lock(&inner.gifs);
+        gifs.values().filter_map(|e| e.slot.get()?.0.as_ref().ok().map(|a| a.bytes())).fold(0, usize::saturating_add)
+    }
+    fn oldest(&self) -> Option<effectcraft_render::memory::Candidate> {
+        let inner = self.0.upgrade()?;
+        let gifs = lock(&inner.gifs);
+        let e = gifs.get(&Self::oldest_path(&gifs)?)?;
+        let (anim, cost_us) = e.idle()?;
+        Some(effectcraft_render::memory::Candidate::new(e.used, anim.bytes(), cost_us.max(1)))
+    }
+    fn drop_oldest(&self) -> usize {
+        let Some(inner) = self.0.upgrade() else { return 0 };
+        let mut gifs = lock(&inner.gifs);
+        let Some(path) = Self::oldest_path(&gifs) else { return 0 };
+        gifs.remove(&path).and_then(|e| e.idle().map(|(a, _)| a.bytes())).unwrap_or(0)
+    }
+}
 
 struct Inner {
     /// Opened movie/audio sources by path, at most [`MAX_OPEN_SOURCES`].
@@ -661,7 +715,10 @@ struct Inner {
     models: Mutex<HashMap<String, (Option<Arc<effectcraft_model::Model>>, Arc<ReadFiles>)>>,
     /// Decoded animated GIFs and WebPs by path, loaded by the first caller while the others wait (an
     /// `Err` is not retried until `forget`).
-    gifs: Mutex<HashMap<Arc<str>, GifSlot>>,
+    gifs: Mutex<HashMap<Arc<str>, GifEntry>>,
+    /// [`Inner::gifs`] as a holder of the common memory budget, once the pool is registered
+    /// ([`MediaPool::with_budget`]).
+    gif_holder: OnceLock<Arc<dyn effectcraft_render::memory::MemoryHolder>>,
     cache: Mutex<CacheState>,
     budget: AtomicU64,
     read_ahead: AtomicBool,
@@ -825,6 +882,9 @@ impl MediaPool {
         let pool = Self::unregistered(bytes);
         let holder: Arc<dyn effectcraft_render::memory::MemoryHolder> = pool.inner.clone();
         effectcraft_render::memory::Accountant::global().register(&holder);
+        let gifs: Arc<dyn effectcraft_render::memory::MemoryHolder> = Arc::new(GifHolder(Arc::downgrade(&pool.inner)));
+        effectcraft_render::memory::Accountant::global().register(&gifs);
+        let _ = pool.inner.gif_holder.set(gifs);
         pool
     }
 
@@ -835,6 +895,7 @@ impl MediaPool {
                 files: Mutex::default(),
                 models: Mutex::default(),
                 gifs: Mutex::default(),
+                gif_holder: OnceLock::new(),
                 cache: Mutex::default(),
                 budget: AtomicU64::new(bytes as u64),
                 read_ahead: AtomicBool::new(cfg!(not(target_arch = "wasm32"))),
@@ -858,6 +919,12 @@ impl MediaPool {
 
     pub fn budget(&self) -> usize {
         self.inner.budget()
+    }
+
+    /// The decoded animated GIFs and WebPs as a holder of the memory budget (tests).
+    #[cfg(test)]
+    pub(crate) fn gif_memory(&self) -> Arc<dyn effectcraft_render::memory::MemoryHolder> {
+        Arc::new(GifHolder(Arc::downgrade(&self.inner)))
     }
 
     /// Keep a frame of `width` by `height` as the frame of `path` (tests of the footage budget).
@@ -1315,15 +1382,26 @@ impl Inner {
     /// The decoded frames of the animated GIF or WebP at `path`. The first caller decodes it, outside the
     /// map's lock; callers asking for the same file meanwhile wait for that.
     fn gif(&self, path: &Arc<str>) -> Result<Arc<Anim>> {
-        let slot = lock(&self.gifs).entry(path.clone()).or_default().clone();
-        let (loaded, file) = slot.get_or_init(|| {
+        let slot = {
+            let mut gifs = lock(&self.gifs);
+            let e = gifs.entry(path.clone()).or_insert_with(|| GifEntry { slot: GifSlot::default(), used: 0 });
+            e.used = effectcraft_render::memory::tick();
+            e.slot.clone()
+        };
+        let mut grown = 0;
+        let (loaded, file, _) = slot.get_or_init(|| {
+            let started = effectcraft_render::memory::tick();
             let (bytes, file) = self.read_file(path);
             let loaded = bytes.and_then(|bytes| Anim::load(&bytes)).map(Arc::new).map_err(|e| {
                 log::warn!("media: cannot decode {path}: {e}");
                 e.to_string()
             });
-            (loaded, file)
+            grown = loaded.as_ref().map_or(0, |a| a.bytes());
+            (loaded, file, effectcraft_render::memory::tick().saturating_sub(started))
         });
+        if grown > 0 {
+            effectcraft_render::memory::Accountant::global().note_growth(grown);
+        }
         reads::note(file.clone());
         loaded.clone().map_err(|e| MediaError::Decode(format!("{path}: {e}")))
     }

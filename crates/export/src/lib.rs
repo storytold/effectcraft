@@ -141,14 +141,16 @@ pub struct JobOptions<'a> {
     /// the device memory a frame measured, #3335). `EFFECTCRAFT_GPU_INFLIGHT` overrides it.
     pub gpu_frames: Option<usize>,
     /// Reads the bytes of memory the system can hand out now (`None`: unknown), for Auto's CPU
-    /// frames in flight (#1615): read at most once per job, when a job renders on the CPU after
-    /// a GPU frame measured a frame's working memory. `None`: CPU frames are capped only by
-    /// `EFFECTCRAFT_CPU_INFLIGHT`.
+    /// frames in flight (#1615) and, half of it, the budget of the CPU frames admitted by
+    /// estimated peak bytes (#4301 S6): read at most once per job, when a job first renders on
+    /// the CPU without `EFFECTCRAFT_CPU_INFLIGHT`. `None`: Auto doesn't cap CPU frames, and the
+    /// byte admission falls back to `cache_budget`.
     pub free_memory: Option<&'a (dyn Fn() -> Option<u64> + Sync)>,
     /// What each of the job's own two layer caches (one per compositor) may hold when it has no
     /// Render Queue run's caches (#3941): the session's budget for an export's caches. Both are
     /// in the memory accountant's common budget, so together with the other caches they stay
-    /// within it. `None`: [`CACHE_BUDGET`].
+    /// within it. `None`: [`CACHE_BUDGET`]. #4301 S6: also the budget of the CPU frames
+    /// admitted by estimated peak bytes when `free_memory` gives no reading.
     pub cache_budget: Option<usize>,
 }
 
