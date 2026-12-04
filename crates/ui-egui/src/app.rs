@@ -178,9 +178,9 @@ impl eframe::App for EffectcraftApp {
     }
 
     /// Hand the runtime this frame's root values (`before_input`), then feed pending synthetic input into `raw_input`
-    /// only once fonts are ready (so a non-drawing pass never consumes
-    /// a batch), then prepare pointer wrapping; ending a numeric scrub clears the history merge key so the next edit
-    /// starts a new undo step.
+    /// only once fonts are ready (so a non-drawing pass never consumes a batch), drop Enter while the Revert question is
+    /// open, then prepare pointer wrapping; ending a numeric scrub clears the history merge key so the next edit starts
+    /// a new undo step.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw_input: &mut egui::RawInput) {
         self.before_input(ctx);
         raw_input.events.append(&mut self.forwarded.events);
@@ -193,6 +193,7 @@ impl eframe::App for EffectcraftApp {
         if self.fonts_ready {
             self.feed_synthetic(raw_input);
         }
+        crate::panels::unsaved::hold_back_enter(self, raw_input);
         crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
             self.session.history.merge_key = None;

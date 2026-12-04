@@ -106,6 +106,16 @@ pub(crate) fn is_revert(app: &EffectcraftApp) -> bool {
     app.dialog_state.unsaved.command.as_ref().is_some_and(|(id, _)| id == "file.revert")
 }
 
+/// Revert discards work, so Enter must not answer it: while the Revert question is open, the frame's Enter presses are
+/// dropped from `raw` before the pass. The shared question takes Enter as its accepting answer (Revert), and the UI
+/// runtime's input hook routes the key to it before any of EffectCraft's code runs in the pass, so the key has to go
+/// here, in `App::raw_input_hook`, ahead of that hook.
+pub(crate) fn hold_back_enter(app: &EffectcraftApp, raw: &mut egui::RawInput) {
+    if app.dialog == Some(Dialog::UnsavedChanges) && is_revert(app) {
+        raw.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, .. }));
+    }
+}
+
 /// The shared question for the waiting command: Quit asks before quitting, Revert asks to discard, the rest before
 /// closing.
 fn question(app: &EffectcraftApp) -> UnsavedChangesDialog {
@@ -124,11 +134,6 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
         app.framework_dialogs.cancel::<UnsavedChangesDialog>(ctx);
         app.dialog = None;
         return;
-    }
-    // Revert discards work: Enter must not answer it. The shared question takes Enter as Revert at this craft-libs pin;
-    // this runs before the dialog host in the same pass, so the host never sees the key.
-    if is_revert(app) {
-        ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
     }
     match app.framework_dialogs.take::<UnsavedChangesDialog>() {
         Some(DialogResult::Ok(a)) => answer_with(app, ctx, a.answer),
@@ -217,6 +222,8 @@ mod tests {
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
                 raw.events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
             }
+            // `App::raw_input_hook`'s part, before the runtime's input hook.
+            hold_back_enter(app, &mut raw);
             let mut out = ctx.run_ui(raw, |ui| {
                 app.auto.begin_frame();
                 crate::panels::dialogs::show(app, ui.ctx());
