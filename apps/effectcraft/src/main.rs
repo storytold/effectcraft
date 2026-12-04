@@ -443,6 +443,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     // ends (#2122). A launch that can't have the port runs without the channel, as before, and
     // leaves the token of the launch that has it alone.
     let control_listener = control_port.and_then(control_server::bind);
+    // The port the control channel serves, once bound: only then do the launch options manage the
+    // agents' connection.
+    let control_serving = control_port.filter(|_| control_listener.is_some());
     let (control_token, _token_file) = match control_port.filter(|_| control_listener.is_some()).map(control_auth).transpose() {
         Ok(Some((token, file))) => (Some(token), file),
         Ok(None) => (None, None),
@@ -680,7 +683,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // Nightly session, which the launcher doesn't list. With `--control` the launch options
             // manage the connection for the whole run instead.
             if stable_services() {
-                app = app.with_agents(agents(&cc.egui_ctx, control_port));
+                app = app.with_agents(agents(&cc.egui_ctx, control_serving));
             }
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
