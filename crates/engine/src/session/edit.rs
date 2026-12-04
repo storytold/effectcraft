@@ -232,6 +232,15 @@ impl Session {
         }
         self.drop_crypto_probe();
         self.layer_cache.clear();
+        // A project an agent opens reads its footage only inside the agent folders; the next one
+        // the person opens reads it as before.
+        if let Some(own) = self.unconfined_footage.take() {
+            self.footage = own;
+        }
+        if let Some(wrap) = self.agent_footage.clone() {
+            self.unconfined_footage = Some(self.footage.clone());
+            self.footage = wrap(self.footage.clone());
+        }
         self.project = Arc::new(p);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;

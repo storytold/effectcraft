@@ -171,7 +171,7 @@ mod tests {
 
     fn scope(_: &AgentFolders) -> Result<AgentScope, String> {
         let gate: effectcraft_engine::CommandGate = Arc::new(|_: &mut effectcraft_engine::Session, _: &str, _: &Value| Ok(()));
-        Ok(AgentScope { gate, check_write: Box::new(|_| Ok(())), folders: json!({}) })
+        Ok(AgentScope { gate, check_write: Box::new(|_| Ok(())), folders: json!({}), footage: Arc::new(|f| f) })
     }
 
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {

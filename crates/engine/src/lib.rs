@@ -301,7 +301,17 @@ pub struct Session {
     /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
     /// while it runs an agent's request, so the agent stays inside its agent folders.
     pub command_gate: Option<CommandGate>,
+    /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
+    /// while the gate is taken for the command itself): a project opened then
+    /// reads its footage through this wrapper (the agent folders), as a headless agent session does
+    /// (#4387). The person's next project reads through [`Session::footage`] as before.
+    pub agent_footage: Option<FootageWrap>,
+    /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
+    pub unconfined_footage: Option<Arc<dyn FootageSource>>,
 }
+
+/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
+pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
 
 /// A check run before a command (id, params), with the session to look things up in: `Err` refuses
 /// the command with that reason. While it runs, the session has no gate, so the commands it runs
@@ -440,6 +450,8 @@ impl Default for Session {
             script_calls: ScriptCalls::default(),
             output_guards: Default::default(),
             command_gate: None,
+            agent_footage: None,
+            unconfined_footage: None,
         }
     }
 }

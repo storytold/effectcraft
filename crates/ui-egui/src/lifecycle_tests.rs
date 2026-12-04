@@ -718,7 +718,7 @@ fn agent_scope(root: &std::path::Path) -> Arc<control::AgentScope> {
     let gate_inside = inside.clone();
     let gate: effectcraft_engine::CommandGate =
         Arc::new(move |_: &mut Session, _: &str, params: &serde_json::Value| params.get("path").and_then(|p| p.as_str()).map_or(Ok(()), &gate_inside));
-    Arc::new(control::AgentScope { gate, check_write: Box::new(inside), folders: json!({"write_folder": root}) })
+    Arc::new(control::AgentScope { gate, check_write: Box::new(inside), folders: json!({"write_folder": root}), footage: Arc::new(|f| f) })
 }
 
 /// Queues an agent's request with `scope`; its reply.
@@ -733,6 +733,34 @@ fn send_agent(
     tx.send(ControlRequest::for_agent(method.into(), params, reply_tx, scope.clone(), None)).unwrap();
     app.control_rx = Some(rx);
     reply
+}
+
+#[test]
+fn a_project_an_agent_opens_reads_footage_through_its_folders_and_the_persons_next_does_not() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let mut app = app_with_comp();
+    let own = app.session.footage.clone();
+    let agent_dir = tempfile::tempdir().unwrap();
+    let project = agent_dir.path().canonicalize().unwrap().join("agent.ecproj");
+    app.session.execute("file.saveAs", json!({"path": project.to_string_lossy()})).unwrap();
+    // The agent's footage source stands in for the desktop app's `ConfinedFootage`.
+    let confined: Arc<dyn effectcraft_engine::render::FootageSource> = Arc::new(effectcraft_engine::render::NoFootage);
+    let wrapped = confined.clone();
+    let mut scope = Arc::into_inner(agent_scope(agent_dir.path())).unwrap();
+    scope.footage = Arc::new(move |_| wrapped.clone());
+    let scope = Arc::new(scope);
+    let open = json!({"command": "file.open", "params": {"path": project.to_string_lossy()}});
+    let reply = send_agent(&mut app, &scope, "engine.execute", open.clone());
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(Arc::ptr_eq(&app.session.footage, &confined), "the agent's project reads footage outside its folders");
+    assert!(app.session.agent_footage.is_none(), "the agent's footage wrapper outlived its request");
+    // The person opens a project: its footage is read as before.
+    let reply = send(&mut app, "engine.execute", open);
+    hidden_tick(&mut app, &ctx, &frame);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    assert!(Arc::ptr_eq(&app.session.footage, &own), "the person's project reads footage through the agent's folders");
 }
 
 #[test]

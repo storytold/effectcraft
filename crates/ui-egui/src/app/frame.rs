@@ -65,13 +65,17 @@ impl EffectcraftApp {
             // pass has applied it (`agent_input`).
             let queued = self.synthetic.len();
             let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
+            let footage = req.agent.as_ref().map(|scope| scope.footage.clone());
             // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
-            let outer = std::mem::replace(&mut self.session.command_gate, gate.clone());
+            let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
             let outcome = control::handle(self, ctx, &req, now);
-            self.session.command_gate = outer;
-            if gate.is_some() && self.synthetic.len() > queued {
-                self.agent_input = gate;
-                self.session.command_gate = self.agent_input.clone();
+            (self.session.command_gate, self.session.agent_footage) = outer;
+            if let Some(gate) = gate
+                && self.synthetic.len() > queued
+            {
+                self.session.command_gate = Some(gate.clone());
+                self.session.agent_footage = footage.clone();
+                self.agent_input = Some((gate, footage));
             }
             match outcome {
                 control::Outcome::Done(v) => {
@@ -499,6 +503,7 @@ impl EffectcraftApp {
         // The agent's input has all been applied: what runs next is the person's again.
         if self.synthetic.is_empty() && self.agent_input.take().is_some() {
             self.session.command_gate = None;
+            self.session.agent_footage = None;
         }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass

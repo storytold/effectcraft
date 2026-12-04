@@ -46,13 +46,14 @@ switch names EffectCraft (behind the suite's `AI-MCP` flag):
   never uses the window. So do `--autosave` and the project options (`--project`, `--demo`,
   `--empty`).
 - **Agent folders.** Agent requests open files only from the agent folders and save only into
-  them, in the window too (one exception: in the window, footage that a project opened from the agent
-  folder already names is read wherever it is; #4387): the Automation Read and Write Folders on the Agents page, or
+  them, in the window too: the Automation Read and Write Folders on the Agents page, or
   `Documents/ArtCraft/Agents/EffectCraft` (created when first used) when they are empty. The checks
   are the same as for `--automation-read-root` / `--automation-write-root` (see
   [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
   commands its queued keys and clicks run until they have been applied. A screenshot or frame
-  without a file comes back inline. A folder that can't be used means no file access, never
+  without a file comes back inline. A project an agent opens reads its footage only inside the
+  agent folders, as a headless session does: footage outside them shows as missing until the person
+  opens a project themselves. A folder that can't be used means no file access, never
   unrestricted access, and the Agents page says why. The `agent_folders` tool names the folders the
   session really uses. Agents can't change the agent settings; only the person can.
   `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:

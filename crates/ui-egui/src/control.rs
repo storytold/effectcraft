@@ -71,6 +71,8 @@ pub struct AgentScope {
     pub check_write: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
     /// The `agent_folders` answer: the folders the requests may use.
     pub folders: Value,
+    /// The footage a project they open reads: only inside the agent folders (#4387).
+    pub footage: effectcraft_engine::FootageWrap,
 }
 
 impl ControlRequest {

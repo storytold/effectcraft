@@ -199,10 +199,12 @@ fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcr
     let confinement = effectcraft_automation::agents::confinement_for(folders).map_err(|e| e.to_string())?;
     let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
     let check = confinement.clone();
+    let reads = confinement.clone();
     Ok(effectcraft_ui_egui::control::AgentScope {
         gate: confinement.gate(),
         check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
         folders: answer,
+        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
     })
 }
 
