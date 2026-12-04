@@ -571,6 +571,7 @@ impl EffectcraftApp {
         let lift = panels::media_panels::import_card(self, ui, full);
         self.draw_toast(ui, full, lift);
         self.framework_dialogs.run(ui);
+        panels::unsaved::drop_revert_focus(self, &ctx);
     }
 
     /// Workspace-layout auto-save: a background write that also runs while hidden, once the

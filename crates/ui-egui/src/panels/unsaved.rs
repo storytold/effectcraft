@@ -6,7 +6,7 @@
 //!
 //! The question is the suite's shared one (`craft_ui::dialog::UnsavedChangesDialog`): Save, Don't Save and Cancel in
 //! the platform's order; Enter answers Save, Escape Cancel and Cmd+D (Ctrl elsewhere) Don't Save. Revert asks Revert
-//! and Cancel; Revert discards work, so Enter does not answer it.
+//! and Cancel; Revert discards work, so Enter does not answer it and the question does not open with Revert focused.
 
 use craft_quit::{CloseAnswer, CloseScope};
 use craft_ui::dialog::{DialogResult, UnsavedChangesDialog};
@@ -113,6 +113,19 @@ pub(crate) fn is_revert(app: &EffectcraftApp) -> bool {
 pub(crate) fn hold_back_enter(app: &EffectcraftApp, raw: &mut egui::RawInput) {
     if app.dialog == Some(Dialog::UnsavedChanges) && is_revert(app) {
         raw.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, .. }));
+    }
+}
+
+/// Revert discards work, so the Revert question must not open with the focus on Revert, where Space would answer it.
+/// The shared question gives its accepting answer (Revert) the focus as it opens; this takes it back in the same pass,
+/// right after [`EffectcraftApp::framework_dialogs`] ran, so no button is focused until Tab or a click moves the focus.
+pub(crate) fn drop_revert_focus(app: &EffectcraftApp, ctx: &egui::Context) {
+    if app.dialog == Some(Dialog::UnsavedChanges)
+        && is_revert(app)
+        && craft_ui::runtime::focus::focus_came_with_open(ctx)
+        && let Some(focused) = ctx.memory(|m| m.focused())
+    {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
     }
 }
 
@@ -228,6 +241,7 @@ mod tests {
                 app.auto.begin_frame();
                 crate::panels::dialogs::show(app, ui.ctx());
                 app.framework_dialogs.run(ui);
+                drop_revert_focus(app, ui.ctx());
             });
             out.textures_delta.clear();
         }
@@ -350,6 +364,33 @@ mod tests {
         // Save: the change is written, then the project closes.
         crate::menus::invoke(&mut app, &ctx, "file.closeProject", json!({})).unwrap();
         enter(&mut app, &ctx);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.session.project.comps().count(), 0, "closed");
+        app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "the null was saved");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn space_answers_the_focused_save_but_revert_opens_unfocused() {
+        let space = |app: &mut EffectcraftApp, ctx: &egui::Context| press(app, ctx, egui::Key::Space, egui::Modifiers::NONE);
+        let (mut app, ctx) = app();
+        let dir = std::env::temp_dir().join(format!("ec-unsaved-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Kept.ecproj");
+        modified(&mut app);
+        app.session.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+        // The Revert prompt discards work: it does not open on Revert, so Space leaves it open.
+        app.session.execute("layer.newNull", json!({})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.revert", json!({})).unwrap();
+        space(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "not reverted");
+        press(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.dialog.is_none() && app.session.is_dirty());
+        // The close prompt opens on Save: Space saves, then the project closes.
+        crate::menus::invoke(&mut app, &ctx, "file.closeProject", json!({})).unwrap();
+        space(&mut app, &ctx);
         assert!(app.dialog.is_none());
         assert_eq!(app.session.project.comps().count(), 0, "closed");
         app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
