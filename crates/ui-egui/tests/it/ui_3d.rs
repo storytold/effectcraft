@@ -399,6 +399,41 @@ fn a_locked_view_keeps_the_camera_tools_from_moving_the_camera() {
     }
 }
 
+/// A view locked while a camera tool's drag is under way (`view.lock` from a script or the control
+/// channel, the button still held) stops that drag: the camera stays where the lock found it for
+/// the rest of the drag, and the status line says why.
+#[test]
+fn locking_a_view_stops_the_camera_drag_under_way() {
+    use effectcraft_ui_egui::state::Tool;
+    let (mut h, _) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("layer.newCamera", json!({})).unwrap();
+    let camera = |h: &mut Harness<'_, EffectcraftApp>| h.state_mut().session.execute("view.get3D", json!({})).unwrap()["camera"].clone();
+    settle(&mut h);
+    let at = centre(&h, "viewer.comp");
+    let step = egui::vec2(8.0, 3.0);
+    h.state_mut().ui.tool = Tool::Orbit;
+    let start = camera(&mut h);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    for k in 1..=4 {
+        h.event(egui::Event::PointerMoved(at + step * k as f32));
+        h.step();
+    }
+    let reached = camera(&mut h);
+    assert_ne!(reached, start, "unlocked, the drag moves the camera");
+
+    h.state_mut().session.execute("view.lock", json!({"value": true})).unwrap();
+    h.state_mut().ui.status.clear();
+    for k in 5..=8 {
+        h.event(egui::Event::PointerMoved(at + step * k as f32));
+        h.step();
+    }
+    assert_eq!(camera(&mut h), reached, "locked mid-drag, the camera stays where the lock found it");
+    assert!(h.state().ui.status.contains("locked"), "the status line says why: {:?}", h.state().ui.status);
+}
+
 /// The lock button's accessible name says which view it locks, and it is pressed while that
 /// view is locked.
 #[test]
