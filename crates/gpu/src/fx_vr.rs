@@ -39,6 +39,9 @@ pub(crate) const IDS: &[&str] = &[
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    if effectcraft_effects::vr_cpu_only(id, ctx.params) {
+        return None;
+    }
     if b.img.width == 0 || b.img.height == 0 {
         return Some(b);
     }

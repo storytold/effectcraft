@@ -247,8 +247,10 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
     };
     let (jx, jy, jz, js) =
         (f("positionJitter/xJitterAmount"), f("positionJitter/yJitterAmount"), f("positionJitter/zJitterAmount"), f("positionJitter/jitterSpeed"));
+    let (jys, jzs) = (f("positionJitter/yJitterSpeed"), f("positionJitter/zJitterSpeed"));
     let (rjx, rjy, rjz, rjs) =
         (f("rotationJitter/xRotJitterAmount"), f("rotationJitter/yRotJitterAmount"), f("rotationJitter/zRotJitterAmount"), f("rotationJitter/rotJitterSpeed"));
+    let (rjys, rjzs) = (f("rotationJitter/yRotJitterSpeed"), f("rotationJitter/zRotJitterSpeed"));
     let mut pieces: Vec<Piece> = (0..rows * cols)
         .into_par_iter()
         .filter_map(|k| {
@@ -287,12 +289,12 @@ pub(crate) fn card_wipe_plan(ctx: &EffectCtx, b: &Buf) -> Option<PiecePlan> {
             let flip = if around_x { rot_axis([1.0, 0.0, 0.0], a) } else { rot_axis([0.0, 1.0, 0.0], a) };
             let jr = crate::card3d::rot_ordered(
                 (rjx * jit(i, j, 11, rjs)).to_radians(),
-                (rjy * jit(i, j, 12, rjs)).to_radians(),
-                (rjz * jit(i, j, 13, rjs)).to_radians(),
+                (rjy * jit(i, j, 12, rjys)).to_radians(),
+                (rjz * jit(i, j, 13, rjzs)).to_radians(),
                 0,
             );
             let r = crate::card3d::mat_mul(&jr, &flip);
-            let pos = [ccx + jx * jit(i, j, 21, js) * cw, ccy + jy * jit(i, j, 22, js) * ch, jz * jit(i, j, 23, js) * cw.max(ch)];
+            let pos = [ccx + jx * jit(i, j, 21, js) * cw, ccy + jy * jit(i, j, 22, jys) * ch, jz * jit(i, j, 23, jzs) * cw.max(ch)];
             // Card Scale: each card is scaled about its centre (gaps below 1, cropped above 1).
             let (sw, sh) = ((cw * 0.5 * card_scale.min(1.0)) as f32, (ch * 0.5 * card_scale.min(1.0)) as f32);
             let (cx, cy) = (ccx as f32, ccy as f32);
@@ -584,11 +586,15 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("positionJitter/xJitterAmount", "X Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
                 p("positionJitter/jitterSpeed", "Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("positionJitter/yJitterAmount", "Y Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
+                p("positionJitter/yJitterSpeed", "Y Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("positionJitter/zJitterAmount", "Z Jitter Amount", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
+                p("positionJitter/zJitterSpeed", "Z Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/xRotJitterAmount", "X Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
                 p("rotationJitter/rotJitterSpeed", "Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/yRotJitterAmount", "Y Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
+                p("rotationJitter/yRotJitterSpeed", "Y Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("rotationJitter/zRotJitterAmount", "Z Rot Jitter Amount", num(0.0), slider(0.0, 360.0, 0.0, 90.0, 1)),
+                p("rotationJitter/zRotJitterSpeed", "Z Rot Jitter Speed", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
             ])
             .collect(),
             card_wipe,

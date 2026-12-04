@@ -366,8 +366,8 @@ impl Default for ViewerState {
 
 impl TimelineState {
     /// Whether property `uid`'s chain link (Constrain Proportions) is on. One that starts linked
-    /// (Scale, Mask Feather) records a click in `unlinked`; one that starts unlinked (shape Size,
-    /// Audio Levels) records it in `linked`.
+    /// (Scale, Mask Feather, Audio Levels) records a click in `unlinked`; one that starts unlinked
+    /// (shape Size) records it in `linked`. A uid in neither set has its default link.
     pub fn is_linked(&self, uid: u64, linked_by_default: bool) -> bool {
         if linked_by_default { !self.unlinked.contains(&uid) } else { self.linked.contains(&uid) }
     }
@@ -493,12 +493,12 @@ pub struct TimelineState {
     /// the others grow with their text, up to 8 lines.
     #[serde(default)]
     pub expr_lines: BTreeMap<u64, usize>,
-    /// Scale and Mask Feather properties whose chain link (Constrain Proportions, on by default)
-    /// was turned off.
+    /// Scale, Mask Feather and Audio Levels properties whose chain link (Constrain Proportions or
+    /// Link Channels, on by default) was turned off.
     #[serde(default)]
     pub unlinked: BTreeSet<u64>,
-    /// Shape Rectangle and Ellipse Path Size (#2489) and Audio Levels (#2485) properties whose
-    /// chain link (off by default) was turned on.
+    /// Shape Rectangle and Ellipse Path Size (#2489) properties whose chain link (off by default)
+    /// was turned on.
     #[serde(default)]
     pub linked: BTreeSet<u64>,
     /// The project (its epoch) `unlinked` and `linked` belong to.
@@ -515,6 +515,20 @@ pub struct TimelineState {
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
+    /// What a box being dragged in the Timeline would select (#2858). The rows show it as
+    /// selected while the box moves; the release commits it through the selection commands and
+    /// Escape drops it, so the engine's selection changes only through commands.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marquee_preview: Option<SelectionPreview>,
+}
+
+/// A selection shown in the Timeline but not yet made: layers, properties and keys, as the
+/// selection commands would leave them.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct SelectionPreview {
+    pub layers: Vec<effectcraft_engine::project::LayerId>,
+    pub props: Vec<(effectcraft_engine::project::LayerId, u64)>,
+    pub keys: Vec<effectcraft_engine::KeyRef>,
 }
 
 pub fn default_tl_columns() -> BTreeSet<String> {
@@ -561,6 +575,7 @@ impl Default for TimelineState {
             columns: default_tl_columns(),
             source_name: false,
             scroll_to: None,
+            marquee_preview: None,
         }
     }
 }
@@ -591,6 +606,10 @@ pub struct TextColorPick {
     pub field: String,
     /// Preserve the edited character range when focus moves from the panel to the viewer.
     pub range: Option<[usize; 2]>,
+    /// Without a range, the selected text layers when the pick was armed: the sample goes to
+    /// them even if the selection changes before the click (#2862). Empty: `layer` alone.
+    #[serde(default)]
+    pub layers: Vec<u64>,
 }
 
 /// Effects & Presets contents-menu options.
@@ -828,6 +847,9 @@ pub struct UiState {
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
+    /// The open Mini-Flowchart's keyboard selection and expanded branches.
+    #[serde(default)]
+    pub mini_flow: crate::panels::precomp::MiniFlowState,
     /// Flowchart panel options (layers, effects, solids, direction, root comp).
     #[serde(default)]
     pub flowchart: crate::panels::flowchart::FlowOptions,
@@ -891,6 +913,7 @@ impl Default for UiState {
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
             mini_flowchart: None,
+            mini_flow: Default::default(),
             flowchart: Default::default(),
             scopes: Default::default(),
         }
