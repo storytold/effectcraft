@@ -38,6 +38,8 @@ mod keying;
 mod keying2;
 pub mod keylight;
 mod matte;
+#[cfg(test)]
+mod tests_4368;
 
 mod file_cache;
 pub mod migrate;
@@ -97,7 +99,7 @@ pub use misc::{
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
-pub use stylize2::strobe_on;
+pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{four_color_jitter, four_color_softening, gen_mode};
@@ -113,7 +115,7 @@ pub use transition::{GridWipe, place_layer};
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, sub_scaling_ratio};
-pub use stylize3::{BumpLight, HexTile, bump_layer_id};
+pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
@@ -1470,13 +1472,23 @@ pub const GPU_EFFECTS: &[&str] = &[
 /// Effects that can read [`EffectHost::comp_scene`] (the comp camera or the first comp light):
 /// their output changes when the camera, the lights or the layer's own transform move, so the
 /// renderer's layer cache folds the comp scene into the key for these.
-pub const READS_COMP_SCENE: &[&str] = &["ec.sim.carddance", "ec.sim.shatter", "ec.transition.cardwipe", "ec.sim.caustics", "ec.sim.ccparticleworld"];
+pub const READS_COMP_SCENE: &[&str] = &[
+    "ec.sim.carddance",
+    "ec.sim.shatter",
+    "ec.transition.cardwipe",
+    "ec.sim.caustics",
+    "ec.sim.ccparticleworld",
+    "ec.distort.ccblobbylize",
+    "ec.generate.ccgluegun",
+];
 
 /// Effects whose output depends on [`EffectCtx::time`] directly (not only through animated
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
     "ec.distort.wavewarp",
+    // Paint Beads' beads wobble with time.
+    "ec.generate.ccgluegun",
     "ec.distort.ripple",
     "ec.generate.radiowaves",
     "ec.stylize.scatter",
