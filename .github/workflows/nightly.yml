@@ -1,8 +1,10 @@
 name: EffectCraft unsigned nightly
 
-# Enabled for supervised manual runs by the reviewed manual actors only; no schedule yet.
-# A later explicit opt-in may add a cadence (and turn on nightly-dispatch.yml with it).
+# Enabled for automated daily scheduled runs (02:00 UTC) and supervised manual runs by the
+# reviewed manual actors. Scheduled completions are forwarded by nightly-dispatch.yml.
 on:
+  schedule:
+    - cron: '0 2 * * *'
   workflow_dispatch:
 
 permissions:

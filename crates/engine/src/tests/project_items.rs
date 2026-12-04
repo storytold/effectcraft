@@ -171,6 +171,141 @@ fn property_group_edits() {
     assert!(s.execute("prop.removeGroup", json!({"layer": l, "prop": tr})).is_err());
 }
 
+struct NestedShapeMove {
+    session: Session,
+    layer: LayerId,
+    root_contents: u64,
+    group: u64,
+    nested_contents: u64,
+    trim: effectcraft_project::PropGroup,
+}
+
+fn nested_shape_move_fixture(trim_inside: bool) -> NestedShapeMove {
+    use effectcraft_keyframe::{Keyframe, Value};
+    use effectcraft_project::build::{self, Ids};
+    use effectcraft_time::Tick;
+    let mut session = Session::default();
+    session.execute("comp.new", json!({"name": "Nested Trim", "width": 64, "height": 64, "duration": 2, "frameRate": 30})).unwrap();
+    let layer = LayerId(session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let cid = session.active_comp_id().unwrap();
+    let root_contents = session.active_comp().unwrap().layer(layer).unwrap().props.sub("contents").unwrap().uid;
+    let mut next = session.project.next_id;
+    let mut ids = Ids(&mut next);
+    let path = build::shape_rect(&mut ids, [40.0, 40.0], [0.0; 2], 0.0);
+    let stroke = build::shape_stroke(&mut ids, [1.0, 0.0, 0.0, 1.0], 4.0);
+    let mut group = build::shape_group(&mut ids, "Path and Stroke", vec![path, stroke]);
+    let nested_contents = group.sub("contents").unwrap().uid;
+    let mut trim = build::shape_trim(&mut ids, 100.0, 100.0, 0.0);
+    trim.get_mut("start").unwrap().keys =
+        vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0)).eased(), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(0.0)).eased()];
+    if trim_inside {
+        group.sub_mut("contents").unwrap().children.push(trim.clone().into());
+    }
+    let group_uid = group.uid;
+    let mut items = vec![group.into()];
+    if !trim_inside {
+        items.push(trim.clone().into());
+    }
+    let project = std::sync::Arc::make_mut(&mut session.project);
+    project.comp_mut(cid).unwrap().layers[0].props.sub_mut("contents").unwrap().children = items;
+    project.next_id = next + 1;
+    session.state.selected_props = vec![(layer, trim.uid)];
+    NestedShapeMove { session, layer, root_contents, group: group_uid, nested_contents, trim }
+}
+
+fn nested_move_lottie_shapes(f: &NestedShapeMove) -> serde_json::Value {
+    effectcraft_lottie::export_comp(&f.session.project, f.session.active_comp_id().unwrap(), &Default::default(), &|_| None).unwrap().json["layers"][0]
+        ["shapes"]
+        .clone()
+}
+
+#[test]
+fn trim_group_move_preserves_keys_uid_undo_and_nested_lottie() {
+    let mut f = nested_shape_move_fixture(false);
+    let original = nested_move_lottie_shapes(&f)[1].clone();
+    assert_eq!(original["ty"], "tm");
+    assert_eq!(original["s"]["a"], 1);
+    let undo = f.session.history.undo.len();
+    f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": f.trim.uid, "parent": f.nested_contents, "index": 3})).unwrap();
+    assert_eq!(f.session.history.undo.len(), undo + 1, "one move is one undo step");
+    let props = &f.session.active_comp().unwrap().layer(f.layer).unwrap().props;
+    assert_eq!(props.parent_of(f.trim.uid).unwrap().uid, f.nested_contents);
+    assert!(props.find_group(f.trim.uid) == Some(&f.trim), "the whole animated group keeps its identity and properties");
+    assert_eq!(f.session.state.selected_props, [(f.layer, f.trim.uid)]);
+    let exported = nested_move_lottie_shapes(&f);
+    assert_eq!(exported.as_array().unwrap().len(), 1, "the trim no longer exports outside its group");
+    let items = exported[0]["it"].as_array().unwrap();
+    assert_eq!(items.iter().map(|item| item["ty"].as_str().unwrap()).collect::<Vec<_>>(), ["rc", "st", "tm", "tr"]);
+    assert!(items[2] == original, "moving the trim changes its nesting, not its animation JSON");
+    f.session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(f.session.active_comp().unwrap().layer(f.layer).unwrap().props.parent_of(f.trim.uid).unwrap().uid, f.root_contents);
+    f.session.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(f.session.active_comp().unwrap().layer(f.layer).unwrap().props.parent_of(f.trim.uid).unwrap().uid, f.nested_contents);
+}
+
+#[test]
+fn shape_group_moves_reject_cycles_and_non_shape_containers() {
+    let mut f = nested_shape_move_fixture(false);
+    let effect = f.session.execute("effect.apply", json!({"layer": f.layer.0, "effect": "Gaussian Blur"})).unwrap()["effects"][0].as_u64().unwrap();
+    let props = &f.session.active_comp().unwrap().layer(f.layer).unwrap().props;
+    let transform = props.find_group(f.group).unwrap().sub("transform").unwrap().uid;
+    let before = props.clone();
+    let undo = f.session.history.undo.len();
+    for (source, parent) in [(f.group, f.nested_contents), (f.trim.uid, transform), (effect, f.nested_contents)] {
+        assert!(f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": source, "parent": parent, "index": 1})).is_err());
+        assert!(f.session.active_comp().unwrap().layer(f.layer).unwrap().props == before, "a refused move is atomic");
+        assert_eq!(f.session.history.undo.len(), undo);
+    }
+}
+
+#[test]
+fn shape_group_moves_without_parent_keep_sibling_reorder() {
+    let mut f = nested_shape_move_fixture(false);
+    f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": f.trim.uid, "index": 1})).unwrap();
+    let contents = f.session.active_comp().unwrap().layer(f.layer).unwrap().props.sub("contents").unwrap();
+    assert_eq!(contents.groups().map(|group| group.uid).collect::<Vec<_>>(), [f.trim.uid, f.group]);
+    assert!(contents.find_group(f.trim.uid) == Some(&f.trim));
+}
+
+#[test]
+fn already_nested_trim_exports_animated_start_in_its_lottie_group() {
+    let f = nested_shape_move_fixture(true);
+    let exported = nested_move_lottie_shapes(&f);
+    let items = exported[0]["it"].as_array().unwrap();
+    assert_eq!(items.iter().map(|item| item["ty"].as_str().unwrap()).collect::<Vec<_>>(), ["rc", "st", "tm", "tr"]);
+    assert_eq!(items[2]["s"]["a"], 1);
+    let keys = items[2]["s"]["k"].as_array().unwrap();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys[0]["t"], 0.0);
+    assert_eq!(keys[1]["t"], 30.0);
+    assert_eq!(keys[0]["s"], json!([100.0]));
+    assert_eq!(keys[1]["s"], json!([0.0]));
+}
+
+#[test]
+fn shape_group_moves_outward_and_reject_bad_indices_layers_and_locks() {
+    let mut f = nested_shape_move_fixture(true);
+    let other = LayerId(f.session.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap());
+    let other_contents = f.session.active_comp().unwrap().layer(other).unwrap().props.sub("contents").unwrap().uid;
+    let before = f.session.active_comp().unwrap().layer(f.layer).unwrap().props.clone();
+    let undo = f.session.history.undo.len();
+    for (parent, index) in [(other_contents, 1), (u64::MAX, 1), (f.root_contents, 0), (f.root_contents, 3), (f.nested_contents, 4)] {
+        assert!(f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": f.trim.uid, "parent": parent, "index": index})).is_err());
+        assert!(f.session.active_comp().unwrap().layer(f.layer).unwrap().props == before);
+        assert_eq!(f.session.history.undo.len(), undo);
+    }
+    let cid = f.session.active_comp_id().unwrap();
+    std::sync::Arc::make_mut(&mut f.session.project).comp_mut(cid).unwrap().layer_mut(f.layer).unwrap().switches.locked = true;
+    assert!(f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": f.trim.uid, "parent": f.root_contents, "index": 2})).is_err());
+    assert_eq!(f.session.history.undo.len(), undo);
+    std::sync::Arc::make_mut(&mut f.session.project).comp_mut(cid).unwrap().layer_mut(f.layer).unwrap().switches.locked = false;
+    f.session.execute_checked("prop.moveGroup", json!({"layer": f.layer.0, "prop": f.trim.uid, "parent": f.root_contents, "index": 2})).unwrap();
+    let props = &f.session.active_comp().unwrap().layer(f.layer).unwrap().props;
+    assert_eq!(props.parent_of(f.trim.uid).unwrap().uid, f.root_contents);
+    assert!(props.find_group(f.trim.uid) == Some(&f.trim));
+    assert_eq!(f.session.history.undo.len(), undo + 1);
+}
+
 /// Delete with a text animator, mask or shape group selected removes just those groups, in one
 /// undo step, and keeps their layers (#151). A fixed group selected still deletes the layer.
 #[test]
