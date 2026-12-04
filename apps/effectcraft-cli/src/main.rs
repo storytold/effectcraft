@@ -491,12 +491,18 @@ fn backend(args: &Args, default_demo: bool) -> Result<Backend, Failure> {
         return Ok(Backend::bridge(addr)?);
     }
     let mut b = Backend::headless(session(args)?);
+    open_start_project(&mut b, args, default_demo)?;
+    Ok(b)
+}
+
+/// Opens `--project`, or the demo project with `--demo` (or by default), through `b`'s checks.
+fn open_start_project(b: &mut Backend, args: &Args, default_demo: bool) -> Result<(), Failure> {
     if let Some(p) = &args.project {
         b.exec("file.open", json!({"path": p}))?;
     } else if args.flag("--demo") || (default_demo && !args.flag("--empty")) {
         b.exec("file.openDemoProject", json!({}))?;
     }
-    Ok(b)
+    Ok(())
 }
 
 /// A wired session whose caches share the budget of the installed RAM (#3941); `--gpu` attaches
@@ -918,11 +924,20 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
         ));
     }
     let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
-        let mut b = backend(args, false)?;
+        if args.opt("--bridge").is_some() {
+            let mut b = backend(args, false)?;
+            // The deprecated bridge keeps its old rule (the app it drives decides), confined only
+            // when roots are given.
+            if !read.is_empty() || !write.is_empty() {
+                b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
+            }
+            return Ok(b);
+        }
         // A headless session reaches only the automation roots, as in every Craft app's `mcp`: a
-        // direction without a root grants nothing. The deprecated bridge keeps its old rule (the
-        // app it drives decides), confined only when roots are given.
-        if args.opt("--bridge").is_none() || !read.is_empty() || !write.is_empty() {
+        // direction without a root grants nothing. Confined before `--project` opens, so the
+        // start project must lie inside them too.
+        let mut b = Backend::headless(session(args)?);
+        {
             let mut read = read;
             // `--autosave` sessions recover from their checkpoints (open_project latestPath), so
             // they may read them.
@@ -933,6 +948,7 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
             }
             b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
         }
+        open_start_project(&mut b, args, false)?;
         return Ok(b);
     };
     if write.len() > 1 {

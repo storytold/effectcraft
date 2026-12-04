@@ -1374,3 +1374,32 @@ fn mcp_options_for_the_window_are_checked_and_the_old_flag_still_works() {
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("deprecated"), "{}", String::from_utf8_lossy(&out.stderr));
 }
+
+/// `mcp --project` opens the start project only inside the automation roots: the session is
+/// confined before it opens anything.
+#[test]
+fn mcp_opens_the_start_project_only_inside_its_roots() {
+    let (inside, outside) = (tmp("mcp-start-inside"), tmp("mcp-start-outside"));
+    for dir in [&inside, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let project = outside.join("start.ecproj");
+    ok_json(&["run", "comp.new", r#"{"name":"Start"}"#, "--empty", "--save-as", project.to_str().unwrap()]);
+    let start = |root: &std::path::Path| {
+        let mut child = bin()
+            .args(["mcp", "--headless", "--project", project.to_str().unwrap(), "--automation-read-root", root.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"})).unwrap();
+        child.wait_with_output().unwrap()
+    };
+    let refused = start(&inside);
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert_ne!(refused.status.code(), Some(0), "a start project outside the roots was opened");
+    assert!(err.contains("outside the automation roots"), "{err}");
+    let opened = start(&outside);
+    assert_eq!(opened.status.code(), Some(0), "{}", String::from_utf8_lossy(&opened.stderr));
+}
