@@ -141,7 +141,7 @@ fn turbulent_displace(ctx: &EffectCtx, mut b: Buf) -> Buf {
             None => fbm(u, v, evo, s, oct, falloff) as f64 - 0.5,
         }
     };
-    b.img = remap(&b.img, false, |x, y| {
+    b.img = crate::util::remap_q(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         let (u, v) = ((x - off.0) / size, (y - off.1) / size);
         let (dx, dy) = match kind {
             1 | 2 | 4 | 5 => {
@@ -578,6 +578,8 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = b.to_px(ctx.params.v2("start"));
     let e = b.to_px(ctx.params.v2("end"));
     let static_pre = ctx.params.e("renderPrestart") == 1;
+    // Distort: Preserve Length keeps each fibre's own length (the outer edge no longer stretches).
+    let keep_len = ctx.params.e("distort") == 1;
     let l = ((e.0 - s.0).powi(2) + (e.1 - s.1).powi(2)).sqrt();
     if l < 1e-6 {
         return b;
@@ -596,18 +598,22 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     map_xy(&mut b.img, |x, y, _| {
         let (vx, vy) = (x as f64 + 0.5 - s.0, y as f64 + 0.5 - s.1);
         let (lx, ly) = (vx * a.0 + vy * a.1, vx * n.0 + vy * n.1);
+        // The rigid end covers the arc where bends beyond half a turn overlap.
         let mut cands: [Option<(f64, f64)>; 3] = [None; 3];
         // Arc.
         let (dx, dy) = (lx, ly - rho);
         let th = dx.atan2(-dy);
         if (0.0..=beta).contains(&th) {
-            cands[0] = Some((rho * th, rho - (dx * dx + dy * dy).sqrt()));
+            let r = (dx * dx + dy * dy).sqrt();
+            cands[1] = Some((if keep_len { r * th } else { rho * th }, rho - r));
         }
         // Rigid continuation beyond the end.
         let (ex, ey) = (lx - pe.0, ly - pe.1);
         let u2 = ex * t.0 + ey * t.1;
         if u2 >= 0.0 {
-            cands[1] = Some((l + u2, ex * nn.0 + ey * nn.1));
+            let w2 = ex * nn.0 + ey * nn.1;
+            let base = if keep_len { (rho - w2).max(0.0) * beta } else { l };
+            cands[0] = Some((base + u2, w2));
         }
         if lx < 0.0 && static_pre {
             cands[2] = Some((lx, ly));
@@ -649,12 +655,68 @@ fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // ---------------------------------------------------------------- Page Curl
 
+/// Page Curl corner drag: where the fold line sits, measured from the dragged point toward the
+/// corner `len` pixels away, so that the corner lands on the dragged point once the page wraps
+/// around a curl of radius `r`. Page material `u` pixels past the fold lands at `PI r - u` on
+/// the flat back page, or at `r sin(u / r)` (above the fold) while it is still on the curl.
+pub(crate) fn corner_fold_offset(len: f64, r: f64) -> f64 {
+    if !(len.is_finite() && r.is_finite()) || r <= 0.0 {
+        return len * 0.5;
+    }
+    if len >= PI * r {
+        return (len - PI * r) * 0.5;
+    }
+    // The corner is still on the curl: solve s + r sin((len - s) / r) = 0 for s in
+    // [len - PI r, 0], where the left side goes from negative to non-negative.
+    let g = |s: f64| s + r * ((len - s) / r).sin();
+    let (mut lo, mut hi) = (len - PI * r, 0.0);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if g(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let f = b.to_px(ctx.params.v2("foldPosition"));
-    let phi = ctx.params.f("foldDirection").to_radians();
+    let mut f = b.to_px(ctx.params.v2("foldPosition"));
+    let mut phi = ctx.params.f("foldDirection").to_radians();
     let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
-    let lam = ctx.params.f("lightDirection").to_radians();
     let render = ctx.params.e("render");
+    // Controls: Classic UI takes Fold Position / Direction as set; a corner mode treats Fold
+    // Position as where that corner of the page has been dragged to: the fold line is placed so
+    // that, after the page wraps around the curl of radius `r`, the corner lands exactly on
+    // that point, and the corner side lifts.
+    let corner = match ctx.params.e("controls") {
+        1 => Some((0.0, 0.0)),
+        2 => Some((1.0, 0.0)),
+        3 => Some((0.0, 1.0)),
+        4 => Some((1.0, 1.0)),
+        _ => None,
+    };
+    if let Some((cx, cy)) = corner {
+        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+        let c = (lx + cx * lw, ly + cy * lh);
+        let (vx, vy) = (c.0 - f.0, c.1 - f.1);
+        let len = (vx * vx + vy * vy).sqrt();
+        if len > 1e-6 {
+            // n = (-sin phi, cos phi) must point from the dragged point to the corner.
+            let (nx, ny) = (vx / len, vy / len);
+            phi = (-nx).atan2(ny);
+            let s = corner_fold_offset(len, r);
+            f = (f.0 + s * nx, f.1 + s * ny);
+        } else {
+            // The corner has not moved: the page lies flat, so there is no back page to show.
+            if render == 1 {
+                b.img.data.iter_mut().for_each(|p| *p = [0.0; 4]);
+            }
+            return b;
+        }
+    }
+    let lam = ctx.params.f("lightDirection").to_radians();
     let bo = (ctx.params.f("backPageOpacity") / 100.0) as f32;
     let paper = ctx.params.color("paperColor");
     // The fold travels along `fd`; the lifted part lies on the other side (toward `n`).
@@ -662,6 +724,8 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ldot = (n.0 * lam.sin() - n.1 * lam.cos()) as f32;
     let (show_front, show_back) = (render != 1, render != 2);
     let src = b.img.clone();
+    // Back Page: a chosen layer is what shows on the underside of the lifted page.
+    let back_layer = ctx.layer_param("backPage", true).map(|o| fit_layer(ctx, &b, &o, true));
     map_xy(&mut b.img, |x, y, _| {
         let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
         let d = (px - f.0) * n.0 + (py - f.1) * n.1;
@@ -675,7 +739,8 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
             cands[3] = Some((d, false, 1.0));
         } else {
             let a = (d / r).clamp(-1.0, 1.0).asin();
-            cands[1] = Some((PI * r - r * a, true, 0.6 + 0.4 * a.cos() as f32));
+            // Meet the flat back's 0.9 shade at the seam, avoiding a brightness step.
+            cands[1] = Some((PI * r - r * a, true, 0.6 + 0.3 * a.cos() as f32));
             let psi = (a / FRAC_PI_2) as f32;
             cands[2] = Some((r * a, false, 1.0 - 0.4 * psi * (0.5 + 0.5 * ldot)));
         }
@@ -689,7 +754,15 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 continue;
             }
             let (c, a) = unpremul(v);
-            let c = if back { [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + c[i] * bo) } else { c };
+            let c = match (&back_layer, back) {
+                (Some(bl), true) => {
+                    let bv = bl.sample_bilinear(px + k * n.0, py + k * n.1);
+                    let (bc, ba) = unpremul(bv);
+                    [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + (bc[i] * ba + c[i] * (1.0 - ba)) * bo)
+                }
+                (None, true) => [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + c[i] * bo),
+                _ => c,
+            };
             return premul(c.map(|v| v * shade), a);
         }
         [0.0; 4]
@@ -764,6 +837,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("evolutionOptions/randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
                 p("pinning", "Pinning", Value::Enum(1), popup(&TURBULENT_PINNING)),
                 p("resizeLayer", "Resize Layer", Value::Bool(false), ParamUi::Checkbox),
+                p("antialiasing", "Antialiasing for Best Quality", Value::Enum(0), popup(&["Low", "High"])),
             ],
             turbulent_displace,
         ),
@@ -853,6 +927,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("start", "Start", pt(0.5, 0.2), ParamUi::Point),
                 p("end", "End", pt(0.5, 0.8), ParamUi::Point),
                 p("renderPrestart", "Render Prestart", Value::Enum(1), popup(&["None", "Static"])),
+                p("distort", "Distort", Value::Enum(0), popup(&["Normal", "Preserve Length"])),
             ],
             bend_it,
         ),
@@ -870,11 +945,18 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.distort.ccpageturn",
             "Page Curl",
             vec![
+                p(
+                    "controls",
+                    "Controls",
+                    Value::Enum(0),
+                    popup(&["Classic UI", "Top Left Corner", "Top Right Corner", "Bottom Left Corner", "Bottom Right Corner"]),
+                ),
                 p("foldPosition", "Fold Position", pt(0.7, 0.7), ParamUi::Point),
                 p("foldDirection", "Fold Direction", num(315.0), ParamUi::Angle),
                 p("foldRadius", "Fold Radius", num(20.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
                 p("lightDirection", "Light Direction", num(-45.0), ParamUi::Angle),
                 p("render", "Render", Value::Enum(0), popup(&["Front & Back Page", "Back Page", "Front Page"])),
+                p("backPage", "Back Page", Value::Layer(None), ParamUi::Layer),
                 p("backPageOpacity", "Back Opacity", num(75.0), pct(100.0)),
                 p("paperColor", "Paper Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],
@@ -997,6 +1079,54 @@ mod tests {
     }
 
     #[test]
+    fn bend_it_keeps_the_rigid_end_intact_when_it_overlaps_the_arc() {
+        let mut img = test_img(128, 128);
+        for y in 0..128 {
+            for x in 0..128 {
+                let a = if (x / 8 + y / 8) % 2 == 0 { 1.0 } else { 0.5 };
+                let p = img.get(x, y);
+                img.set(x as u32, y as u32, [p[0] * a, p[1] * a, p[2] * a, a]);
+            }
+        }
+        for bend in [120.0_f64, 180.0, 181.0, 225.0, 270.0, 359.0, 360.0, 450.0, -120.0, -180.0, -181.0, -225.0, -270.0, -359.0, -360.0, -450.0] {
+            let beta = bend.abs().to_radians();
+            let (sin, cos) = beta.sin_cos();
+            let sign = bend.signum();
+            let radius = 32.0 / beta;
+            for prestart in 0..2 {
+                let out = run(
+                    "ec.distort.ccbendit",
+                    &[("bend", num(bend)), ("start", pt(64.0, 48.0)), ("end", pt(64.0, 80.0)), ("renderPrestart", Value::Enum(prestart))],
+                    img.clone(),
+                );
+                let mut checked = 0;
+                for y in 0..128 {
+                    for x in 0..128 {
+                        // Undo only the rigid end's rotation and translation. A later
+                        // turn may overlap the arc, but must not acquire its distortion.
+                        let ex = y as f64 + 0.5 - 48.0 - radius * sin;
+                        let ey = sign * (64.0 - x as f64 - 0.5) - radius * (1.0 - cos);
+                        let u = 32.0 + ex * cos + ey * sin;
+                        let w = -ex * sin + ey * cos;
+                        let sx = 64.0 - sign * w;
+                        let sy = 48.0 + u;
+                        if u <= 34.0 || !(2.0..126.0).contains(&sx) || sy >= 126.0 {
+                            continue;
+                        }
+                        let expected = img.sample_bilinear(sx, sy);
+                        let actual = out.img.get(x, y);
+                        for i in 0..4 {
+                            assert!((actual[i] - expected[i]).abs() < 0.0001, "bend {bend}, prestart {prestart}, ({x}, {y}): {actual:?} != rigid {expected:?}");
+                        }
+                        checked += 1;
+                    }
+                }
+                assert!(checked > 50, "bend {bend}: the rigid segment is visible");
+            }
+        }
+    }
+
+    #[test]
     fn bend_it_zero_is_identity() {
         let img = test_img(32, 24);
         assert_eq!(run("ec.distort.ccbendit", &[], img.clone()).img, img);
@@ -1101,6 +1231,43 @@ mod tests {
     fn griddler_default_is_identity() {
         let img = test_img(32, 24);
         assert_eq!(run("ec.distort.ccgriddler", &[], img.clone()).img, img);
+    }
+
+    #[test]
+    fn page_turn_shading_is_continuous_at_the_fold() {
+        let mut img = Image::new(64, 64);
+        img.data.fill([0.3, 0.2, 0.1, 0.5]);
+        for direction in [0.0_f64, 90.0, 180.0, 315.0] {
+            let phi = direction.to_radians();
+            let n = [-phi.sin(), phi.cos()];
+            for radius in [4.0, 8.0] {
+                for render in 0..3 {
+                    let sample = |d: f64| {
+                        let out = run(
+                            "ec.distort.ccpageturn",
+                            &[
+                                ("foldPosition", Value::Vec2([32.5 - d * n[0], 32.5 - d * n[1]])),
+                                ("foldDirection", num(direction)),
+                                ("foldRadius", num(radius)),
+                                ("render", Value::Enum(render)),
+                                ("lightDirection", num(120.0)),
+                                ("backPageOpacity", num(40.0)),
+                            ],
+                            img.clone(),
+                        );
+                        out.img.get(32, 32)
+                    };
+                    // Both inverse maps meet at the fold. Their shading must meet too,
+                    // including translucent pages and the isolated front/back modes.
+                    let flat = sample(-0.001);
+                    let curled = sample(0.001);
+                    assert!((flat[3] - 0.5).abs() < 1e-6);
+                    for i in 0..4 {
+                        assert!((flat[i] - curled[i]).abs() < 0.0001, "direction {direction}, radius {radius}, render {render}: {flat:?} -> {curled:?}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
