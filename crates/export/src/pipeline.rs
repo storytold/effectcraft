@@ -151,6 +151,52 @@ pub(crate) fn auto_cpu_frames(frame: Option<u64>, free: Option<u64>, threads: us
     Some(usize::try_from(n).unwrap_or(usize::MAX).clamp(1, threads.max(1)))
 }
 
+// #4301 S6: admit frames by estimated peak bytes. See Blelloch, Gibbons & Matias (JACM 1999);
+// Narlikar & Blelloch (TOPLAS 1999).
+/// Frame-sized pixel buffers a CPU frame is estimated to hold at its peak before anything has
+/// measured it: the comp's canvas, a layer being processed, an effect's input and output, a
+/// nested comp's canvas and the finished image. An estimate meant to be high, not a count.
+pub(crate) const FRAME_BUFFERS: u64 = 6;
+
+/// #4301 S6: a CPU frame's estimated peak bytes before one is measured: [`FRAME_BUFFERS`]
+/// 16-byte RGBA float buffers of the `w`×`h` rendered frame, twice over for field rendering
+/// (each field renders a whole frame).
+pub(crate) fn frame_bytes_estimate(w: u32, h: u32, fields: bool) -> u64 {
+    let one = effectcraft_render::memory::work::image_bytes(w, h).saturating_mul(FRAME_BUFFERS);
+    if fields { one.saturating_mul(2) } else { one }
+}
+
+/// #4301 S6: the bytes the frames a job renders at once on the CPU may hold together. Half the
+/// `free` bytes the system can hand out when known, as Auto's cap ([`auto_cpu_frames`]), so the
+/// two agree; the other half is headroom for the layer caches, decoded footage and the encoder.
+/// Without a reading, the session's budget for an export's caches (`cache_budget`,
+/// `Session::export_cache_budget`, #3941, a share of the installed RAM): frames then take at
+/// most what the job's caches may, so the two together stay within twice it. Neither known:
+/// `None` (nothing to admit frames by; not capped, as before).
+pub(crate) fn frame_budget(free: Option<u64>, cache_budget: Option<usize>) -> Option<u64> {
+    free.map(|f| f / 2).or_else(|| cache_budget.map(|b| u64::try_from(b).unwrap_or(u64::MAX)))
+}
+
+/// #4301 S6: CPU frames in flight admitted by estimated peak bytes: as many `frame`-byte frames
+/// as `budget` holds, at least 1. `None` (not capped) when the budget holds one frame per
+/// thread or more, or `frame` is 0: the uncapped batch then keeps its render-and-encode
+/// overlap. Rayon has no bounded queue (rayon issue #1054), so the cap sits in front of the
+/// pool, as the other caps do.
+pub(crate) fn byte_cpu_frames(frame: u64, budget: u64, threads: usize) -> Option<usize> {
+    if frame == 0 {
+        return None;
+    }
+    let n = usize::try_from(budget / frame).unwrap_or(usize::MAX).max(1);
+    (n < threads.max(1)).then_some(n)
+}
+
+/// #4301 S6: a job's CPU frames in flight by precedence: the `EFFECTCRAFT_CPU_INFLIGHT` value
+/// (`env`), else Auto's cap (`auto`), else admission by estimated peak bytes (`bytes`). A later
+/// one is only worked out when no earlier one holds (each may read the system's memory).
+pub(crate) fn pick_cpu_frames(env: Option<&str>, auto: impl FnOnce() -> Option<usize>, bytes: impl FnOnce() -> Option<usize>) -> Option<usize> {
+    cpu_inflight(env).or_else(auto).or_else(bytes)
+}
+
 /// The frames-in-flight caps of a batch: `gpu` (#879) for the GPU's memory, `cpu` (#1615) for
 /// the process's.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -273,6 +319,10 @@ pub(crate) struct Cx<'a> {
     /// Auto's CPU frames in flight once settled ([`Cx::auto_cpu_frames`]; `Some(None)`: not
     /// capped).
     cpu_frames: Mutex<Option<Option<usize>>>,
+    /// #4301 S6: the system's free bytes, read once per job ([`Cx::free_memory`]).
+    free: std::sync::OnceLock<Option<u64>>,
+    /// #4301 S6: the byte admission's cap has been logged ([`Cx::byte_cpu_frames`]).
+    byte_frames_logged: std::sync::atomic::AtomicBool,
     /// (output frame, seconds) of every rendered frame (Plus Per Frame Info logs).
     pub frame_times: Option<Mutex<Vec<(u64, f64)>>>,
     /// Files written to an overflow folder.
@@ -280,6 +330,9 @@ pub(crate) struct Cx<'a> {
     written: Mutex<Vec<String>>,
     /// Busy time per stage, for the log's timing line (#3713).
     phases: Phases,
+    /// The process's work counters when the job started (#4301 S0): the job's work is the
+    /// difference at its end ([`Cx::work_line`]).
+    work0: effectcraft_render::memory::work::WorkCounts,
 }
 
 /// The stages of a job whose busy time is measured.
@@ -409,10 +462,13 @@ impl<'a> Cx<'a> {
             gpu_rendered: Default::default(),
             gpu_fallback_frames: Default::default(),
             cpu_frames: Mutex::new(None),
+            free: std::sync::OnceLock::new(),
+            byte_frames_logged: Default::default(),
             frame_times,
             overflowed: Mutex::new(vec![]),
             written: Mutex::new(vec![]),
             phases: Phases::default(),
+            work0: effectcraft_render::memory::work::totals().counts(),
         };
         if let Some(c) = cx.fixed_choice(std::env::var(RENDERER_ENV).ok().as_deref()) {
             cx.decide(c);
@@ -454,6 +510,8 @@ impl<'a> Cx<'a> {
             renderer: self.choice().map_or_else(|| "none was needed".to_string(), |c| self.describe(&c)),
             gpu_fallback_frames: self.gpu_fallback_frames.load(std::sync::atomic::Ordering::Relaxed),
             encoder: describe_encoder(self.job.output),
+            // #4301 S0: the job's work counters ride on the timing line (#3724).
+            work: self.work_line(frames),
         }
     }
 
@@ -688,7 +746,9 @@ impl<'a> Cx<'a> {
             // GPU frames just measured (#1615): uncapped, they could exhaust RAM here already.
             let caps = match on {
                 crate::JobRenderer::Gpu => Inflight { gpu: Some(self.gpu_inflight()), cpu: cpu_cap },
-                crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()) },
+                // #4301 S6: admit frames by estimated peak bytes when no other cap holds. See
+                // Blelloch, Gibbons & Matias (JACM 1999); Narlikar & Blelloch (TOPLAS 1999).
+                crate::JobRenderer::Cpu => Inflight { gpu: None, cpu: cpu_cap.or_else(|| self.auto_cpu_frames()).or_else(|| self.byte_cpu_frames()) },
             };
             let t0 = Instant::now();
             let gpu_live = || on == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| a.available());
@@ -797,12 +857,67 @@ impl<'a> Cx<'a> {
     /// CPU frames in flight (#1615): `EFFECTCRAFT_CPU_INFLIGHT`, else Auto's
     /// ([`Cx::auto_cpu_frames`]) while the job renders on the CPU (it chose the CPU's
     /// compositor, or the GPU stopped for good). `None`: not capped.
+    ///
+    /// #4301 S6: with neither, the byte admission ([`Cx::byte_cpu_frames`]) on the CPU.
+    // #4301 S6: admit frames by estimated peak bytes. See Blelloch, Gibbons & Matias (JACM 1999);
+    // Narlikar & Blelloch (TOPLAS 1999).
     fn cpu_cap(&self) -> Option<usize> {
-        if let Some(n) = cpu_inflight(std::env::var(CPU_INFLIGHT_ENV).ok().as_deref()) {
-            return Some(n);
-        }
+        let env = std::env::var(CPU_INFLIGHT_ENV).ok();
         let on_cpu = self.backend() == crate::JobRenderer::Cpu || self.job.accel.is_some_and(|a| !a.available());
-        if on_cpu { self.auto_cpu_frames() } else { None }
+        let auto = || if on_cpu { self.auto_cpu_frames() } else { None };
+        let bytes = || if on_cpu { self.byte_cpu_frames() } else { None };
+        pick_cpu_frames(env.as_deref(), auto, bytes)
+    }
+
+    /// #4301 S6: the bytes the system can hand out ([`crate::JobOptions::free_memory`]), read at
+    /// most once per job and shared by Auto's cap and the byte admission.
+    fn free_memory(&self) -> Option<u64> {
+        *self.free.get_or_init(|| self.job.options.free_memory.and_then(|read| read()))
+    }
+
+    // #4301 S6: admit frames by estimated peak bytes. See Blelloch, Gibbons & Matias (JACM 1999);
+    // Narlikar & Blelloch (TOPLAS 1999).
+    /// CPU frames in flight admitted by estimated peak bytes ([`byte_cpu_frames`]) when neither
+    /// `EFFECTCRAFT_CPU_INFLIGHT` nor Auto caps them (a Software Rendering job, or the CPU's
+    /// frames before a GPU frame measured one), so they fit [`frame_budget`]. A frame's bytes:
+    /// a GPU frame's measured working memory when there is one; otherwise
+    /// [`frame_bytes_estimate`] of the rendered size, raised to the pixel-buffer bytes the CPU
+    /// compositor allocated per frame since the job started once frames have rendered (the
+    /// process's work counters, #4301 S0: the bytes allocated over a frame are at least its
+    /// peak, so this errs towards fewer frames). Worked out again for every batch, so frames
+    /// already rendered refine it; logged once per job.
+    fn byte_cpu_frames(&self) -> Option<usize> {
+        let budget = frame_budget(self.free_memory(), self.job.options.cache_budget)?;
+        let measured = if self.gpu_rendered.load(std::sync::atomic::Ordering::Relaxed) {
+            self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame).filter(|&f| f > 0)
+        } else {
+            None
+        };
+        let frame = match measured {
+            Some(f) => f,
+            None => {
+                let comp = self.comp()?;
+                let (w, h) = self.job.settings.output_size(comp);
+                let fields = matches!(self.job.settings.sample(comp, 0), FrameSample::Fields { .. });
+                let d = effectcraft_render::memory::work::totals().counts().since(&self.work0);
+                frame_bytes_estimate(w, h, fields).max(d.bytes.checked_div(d.frames).unwrap_or(0))
+            }
+        };
+        let n = byte_cpu_frames(frame, budget, rayon::current_num_threads());
+        if !self.byte_frames_logged.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let label = &self.job.options.label;
+            let (frame, budget) = (frame >> 20, budget >> 20);
+            let from = if measured.is_some() { "measured on the GPU" } else { "estimated" };
+            match n {
+                Some(n) => {
+                    log::info!(target: "effectcraft_export", "{label}: {n} CPU frame(s) at once (by memory: {frame} MiB per frame {from}, {budget} MiB budget)")
+                }
+                None => {
+                    log::info!(target: "effectcraft_export", "{label}: CPU frames not capped (by memory: {frame} MiB per frame {from}, {budget} MiB budget)")
+                }
+            }
+        }
+        n
     }
 
     /// Auto's CPU frames in flight ([`auto_cpu_frames`]), settled once per job from the working
@@ -820,7 +935,7 @@ impl<'a> Cx<'a> {
         // Read outside the lock: the allocator report walks every allocation, and reading the
         // system's memory can take a second (PowerShell on Windows).
         let frame = self.job.accel.and_then(|a| a.frame_memory()).map(|m| m.frame);
-        let free = self.job.options.free_memory.and_then(|read| read());
+        let free = self.free_memory();
         let n = auto_cpu_frames(frame, free, rayon::current_num_threads());
         let mut slot = self.cpu_frames.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot.get_or_insert_with(|| {
@@ -1053,6 +1168,14 @@ impl<'a> Cx<'a> {
             }
         }
         path.to_string()
+    }
+
+    /// The job's work counters per output frame (#4301 S0, [`effectcraft_render::memory::work`]):
+    /// buffers and bytes allocated, layer-cache hits and misses, key-build time and nested comps
+    /// rendered since the job started. The counters are process-wide: another render running at
+    /// the same time adds to them.
+    pub fn work_line(&self, frames: u64) -> String {
+        effectcraft_render::memory::work::totals().counts().since(&self.work0).summary(frames)
     }
 
     /// Write the render log next to the output, as the Log setting asks. Returns its path.
@@ -1786,6 +1909,145 @@ mod tests {
         for bad in ["0", "", "  ", "-2", "three", "2.5", "99999999999999999999999"] {
             assert_eq!(cpu_inflight(Some(bad)), None, "{bad:?}");
         }
+    }
+
+    /// A project with one `w`×`h` comp, GPU Acceleration `gpu`, for the byte admission's tests
+    /// (#4301 S6).
+    fn software_job_project(w: u32, h: u32, gpu: bool) -> (Project, effectcraft_project::ItemId) {
+        let mut p = Project::default();
+        p.settings.gpu_acceleration = gpu;
+        let comp = Comp::new(w, h, effectcraft_time::FrameRate::FPS_25, Tick::from_seconds_f64(1.0));
+        let cid = p.add_item("Comp", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(comp.into()));
+        (p, cid)
+    }
+
+    #[test]
+    fn byte_admission_gives_fewer_frames_for_less_memory() {
+        // #4301 S6: the cap is at least 1, below the thread count (else not capped), and never
+        // grows as the budget shrinks or the frame grows.
+        let frame = frame_bytes_estimate(1080, 1920, false);
+        assert!(frame_bytes_estimate(1920, 2160, false) > frame, "a bigger frame is estimated bigger");
+        assert!(frame_bytes_estimate(1080, 1920, true) > frame, "fields render two frames");
+        let threads = 16;
+        let frames = |budget: u64| byte_cpu_frames(frame, budget, threads);
+        let mut last = 0;
+        for budget in [0, frame / 2, frame, 3 * frame, 7 * frame, 15 * frame, 16 * frame, 1 << 40] {
+            let n = frames(budget);
+            if let Some(n) = n {
+                assert!((1..threads).contains(&n), "{n} frames for {budget} bytes");
+            }
+            let n = n.unwrap_or(threads);
+            assert!(n >= last, "{budget} bytes admit {n} frames, fewer than a smaller budget's {last}");
+            last = n;
+        }
+        assert!(frames(frame / 2).is_some(), "a budget below one frame still admits one");
+        assert_eq!(frames(1 << 40), None, "room for a frame per thread: not capped");
+        assert!(byte_cpu_frames(4 * frame, 8 * frame, threads) < byte_cpu_frames(frame, 8 * frame, threads), "bigger frames, fewer at once");
+        // The free memory is the budget when known; the session's cache budget otherwise.
+        assert!(frame_budget(Some(4 << 30), Some(1 << 30)) > frame_budget(Some(1 << 30), Some(1 << 30)));
+        assert!(frame_budget(None, Some(1 << 30)) > frame_budget(None, Some(1 << 29)));
+        assert_eq!(frame_budget(None, None), None, "nothing known: not capped");
+    }
+
+    #[test]
+    fn explicit_cpu_caps_take_precedence_over_byte_admission() {
+        // #4301 S6: EFFECTCRAFT_CPU_INFLIGHT, then Auto, then the byte admission; a later one is
+        // not even worked out (it may read the system's memory) when an earlier one holds.
+        let unused = || -> Option<usize> { panic!("worked out although an earlier cap holds") };
+        assert_eq!(pick_cpu_frames(Some("2"), unused, unused), Some(2));
+        assert_eq!(pick_cpu_frames(None, || Some(5), unused), Some(5));
+        assert_eq!(pick_cpu_frames(Some("0"), || None, || Some(3)), Some(3), "an invalid env value is no cap");
+        assert_eq!(pick_cpu_frames(None, || None, || None), None);
+
+        // In a job: before a GPU frame measured one the bytes admit frames; after, Auto's cap holds.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if std::env::var_os(CPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let (p, cid) = software_job_project(1024, 1024, true);
+        let accel = MemAccel(effectcraft_render::FrameMemory { budget: 1 << 30, peak: 1 << 28, frame: 16 << 20, reserve: 0 });
+        let free = || Some(512u64 << 20);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: Some(&accel),
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(16).build().unwrap();
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            cx.decide(Choice { renderer: crate::JobRenderer::Cpu, gpu_ms: Some(2.0), cpu_ms: Some(1.0), why: "measured on the first frames" });
+            let by_size = byte_cpu_frames(frame_bytes_estimate(1024, 1024, false), 256 << 20, 16);
+            let before = cx.inflight().cpu;
+            assert!(before.is_some() && before <= by_size, "no GPU measurement: {before:?} frames, by size {by_size:?}");
+            cx.gpu_rendered.store(true, Ordering::Relaxed);
+            let auto = auto_cpu_frames(Some(16 << 20), Some(512 << 20), 16);
+            assert_eq!(cx.inflight().cpu, auto, "Auto's cap takes over once a GPU frame measured one");
+            assert!(auto > before, "Auto measured smaller frames than the estimate");
+        });
+    }
+
+    #[test]
+    fn byte_admission_bounds_a_software_jobs_frames_in_flight() {
+        // #4301 S6: a Software Rendering job (no GPU measurement, so no Auto cap) rendered every
+        // frame of a batch at once and could run out of memory; its frames are now admitted by
+        // estimated bytes, in the same order and with the same results.
+        use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
+        if std::env::var_os(CPU_INFLIGHT_ENV).is_some() {
+            return;
+        }
+        let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
+        let (p, cid) = software_job_project(256, 256, false);
+        let frame = frame_bytes_estimate(256, 256, false);
+        // Room for three estimated frames in half the free memory.
+        let free = move || Some(6 * frame);
+        let job = Job {
+            project: &p,
+            footage: &effectcraft_render::NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &output,
+            path: "/c/f_[#####].png",
+            sink: None,
+            nested_switches: true,
+            options: crate::JobOptions { free_memory: Some(&free), ..Default::default() },
+        };
+        let threads = 8;
+        let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+        let ks: Vec<u64> = (0..40).collect();
+        let uncapped = pool.install(|| map_frames_while(ks.clone(), Inflight::default(), || true, |k| k * 3, |k, v| (k, v)));
+        pool.install(|| {
+            let cx = Cx::new(&job);
+            let cap = cx.inflight().cpu.expect("the bytes admit fewer frames than threads");
+            assert!((1..threads).contains(&cap), "{cap} frames");
+            assert!(Some(cap) <= byte_cpu_frames(frame, 3 * frame, threads), "at most what the budget holds");
+            let (now, max, held, most_held) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0), AtomicUsize::new(0));
+            let out = cx.render_frames(
+                ks.clone(),
+                |k, _| {
+                    let c = held.fetch_add(1, Ordering::SeqCst) + 1;
+                    most_held.fetch_max(c, Ordering::SeqCst);
+                    track(&now, &max, k) * 3
+                },
+                |k, v| {
+                    held.fetch_sub(1, Ordering::SeqCst);
+                    (k, v)
+                },
+            );
+            assert_eq!(out, uncapped, "same frames in the same order");
+            assert!(max.load(Ordering::SeqCst) <= cap, "{max:?} frames in flight under a cap of {cap}");
+            assert!(most_held.load(Ordering::SeqCst) <= cap, "{most_held:?} images waiting to encode under a cap of {cap}");
+        });
     }
 
     #[test]
