@@ -504,8 +504,13 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             let (x, y) = b.to_px(c);
             [x, y]
         });
-        let pad = effectcraft_effects::power_pin_pad(q, domain, persp, [b.img.width, b.img.height]);
-        b.pad(e, pad)?;
+        let size = [b.img.width, b.img.height];
+        if let Some(sides) = effectcraft_effects::power_pin_partial_padding(q, domain, persp, size) {
+            b.pad_sides(e, sides)?;
+        } else {
+            let pad = effectcraft_effects::power_pin_pad(q, domain, persp, size);
+            b.pad(e, pad)?;
+        }
     }
     let q = corners.map(|c| {
         let p = b.to_px(c);

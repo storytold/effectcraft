@@ -17,7 +17,7 @@ use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, pick, point_i
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 mod power_pin;
-pub use power_pin::{power_pin_domain, power_pin_pad};
+pub use power_pin::{power_pin_domain, power_pin_pad, power_pin_partial_padding};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
@@ -242,7 +242,12 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let (x, y) = b.to_px(c);
             [x, y]
         });
-        b.pad(power_pin_pad(corners, domain, persp, [b.img.width, b.img.height]));
+        let size = [b.img.width, b.img.height];
+        if let Some(sides) = power_pin_partial_padding(corners, domain, persp, size) {
+            b.pad_sides(sides);
+        } else {
+            b.pad(power_pin_pad(corners, domain, persp, size));
+        }
     }
     let q = corners_layer.map(|c| {
         let p = b.to_px(c);

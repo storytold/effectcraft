@@ -437,3 +437,43 @@ fn layer_motion_tile_output_then_transform() {
         }
     }
 }
+
+#[test]
+fn power_pin_partial_pole_ordinary_buffer_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    for (pins, side) in [
+        (q, "expandTop"),
+        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop"),
+        (q.map(|[x, y]| [64.0 - x, y]), "expandTop"),
+        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop"),
+        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop"),
+        ([q[0], q[3], q[2], q[1]], "expandLeft"),
+        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom"),
+    ] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(pins) {
+            params.values.insert(id.to_string(), pt(point[0], point[1]));
+        }
+        params.values.insert(side.to_string(), n(-60.0));
+        params.values.insert("perspective".to_string(), n(40.0));
+        for scale in [1.0, 0.5] {
+            let input = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+            assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
+            let cpu = (spec.render)(&ctx(), input);
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            assert_eq!((out.img.width, out.img.height), (cpu.img.width, cpu.img.height));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "pins {pins:?}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
+        }
+    }
+}

@@ -320,6 +320,26 @@ fn power_pin_padding_is_bounded_at_a_perspective_pole() {
 }
 
 #[test]
+fn power_pin_partial_perspective_does_not_request_the_pole_padding_limit() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    let uv = power_pin_domain([0.0, 24.0, 64.0, 40.0], [64.0, 40.0]);
+    assert!(power_pin_pad(q, uv, 0.4, [64, 40]) < 64, "the blended inverse has a finite visible extent");
+}
+
+#[test]
+fn power_pin_partial_bounds_retain_the_other_paths() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    let uv = [0.0, -1.5, 1.0, 1.0];
+    for perspective in [0.0, 1.0] {
+        assert!(power_pin_partial_padding(q, uv, perspective, [64, 40]).is_none());
+    }
+    assert!(power_pin_partial_padding(q, [0.0, 0.0, 1.0, 1.0], 0.4, [64, 40]).is_none());
+    let irregular = [q[0], q[1], q[2], [17.0, 7.5]];
+    assert!(power_pin_partial_padding(irregular, uv, 0.4, [64, 40]).is_none());
+    assert_eq!(power_pin_pad(irregular, uv, 0.4, [64, 40]), 4097);
+}
+
+#[test]
 fn power_pin_partial_perspective_rejects_the_back_projective_branch() {
     let out = pin_across_pole(90.0);
     assert!(pin_pixel(&out, 32, 4)[3] > 0.99);
@@ -503,4 +523,63 @@ fn half_resolution_matches_scaled_geometry() {
     let a = full.img.sample_bilinear(20.0, 4.0)[3];
     let b = half.img.sample_bilinear(10.0, 2.0)[3];
     assert!((a - b).abs() < 0.3);
+}
+
+fn partial_pin(q: [[f64; 2]; 4], scale: f64, adjustment: bool, padding: u32, expansion: &str) -> Buf {
+    let size = [64.0, 40.0];
+    let spec = crate::find("ec.distort.ccpowerpin").unwrap();
+    let mut params = Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), crate::default_value(ps, size))).collect() };
+    for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(q) {
+        params.values.insert(id.to_string(), Value::Vec2(point));
+    }
+    params.values.insert(expansion.to_string(), num(-60.0));
+    params.values.insert("perspective".to_string(), num(40.0));
+    let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment, env: Default::default() };
+    let mut b = Buf { img: Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale };
+    b.pad(padding);
+    cc_power_pin(&ctx, b)
+}
+
+#[test]
+fn power_pin_partial_pole_keeps_visible_pixels_in_a_compact_ordinary_buffer() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    let uv = power_pin_domain([0.0, 24.0, 64.0, 40.0], [64.0, 40.0]);
+    // Fail before rendering on the old path: this ordinary layer must not request the cap.
+    assert!(power_pin_pad(q, uv, 0.4, [64, 40]) < 64);
+    for (pins, side) in [
+        (q, "expandTop"),
+        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop"),
+        (q.map(|[x, y]| [64.0 - x, y]), "expandTop"),
+        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop"),
+        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop"),
+        ([q[0], q[3], q[2], q[1]], "expandLeft"),
+        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom"),
+    ] {
+        for scale in [1.0, 0.5] {
+            let out = partial_pin(pins, scale, false, 0, side);
+            assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
+            // Adjustment buffers bypass extent calculation: compare every reference pixel,
+            // including transparency beyond the new bounds, rather than only sharing a bound.
+            let reference = partial_pin(pins, scale, true, 64, side);
+            for y in 0..reference.img.height {
+                for x in 0..reference.img.width {
+                    let point = (i64::from(x) - reference.offset[0] as i64, i64::from(y) - reference.offset[1] as i64);
+                    let actual = pin_pixel(&out, point.0, point.1);
+                    let expected = reference.img.get(i64::from(x), i64::from(y));
+                    for channel in 0..4 {
+                        assert!(
+                            (actual[channel] - expected[channel]).abs() < 1e-5,
+                            "pins {pins:?}, scale {scale}, point {point:?}: {actual:?} vs {expected:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+    let out = partial_pin(q, 1.0, false, 0, "expandTop");
+    assert_eq!(out.img.height - out.offset[1] as u32, 40, "the existing bottom already covers the visible result");
+    assert_eq!(pin_pixel(&out, 32, -5), [0.0; 4]);
+    assert!(pin_pixel(&out, 32, -1)[3] > 0.99, "front-facing expansion remains visible");
+    assert!(pin_pixel(&out, 32, 4)[3] > 0.99, "front-facing quad remains visible");
+    assert_eq!(pin_pixel(&out, 32, 35), [0.0; 4], "the back projective sheet remains transparent");
 }
