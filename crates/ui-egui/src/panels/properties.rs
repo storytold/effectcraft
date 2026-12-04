@@ -252,7 +252,7 @@ fn key_navigator(
             _ => {
                 let kr = Rect::from_center_size(cr.center(), vec2(t.glyph, t.glyph));
                 if on_key {
-                    icons::paint(p, kr, Icon::Keyframe, t.keyframe);
+                    icons::paint(p, kr, Icon::Keyframe, if resp.hovered() { t.text } else { t.keyframe });
                 } else {
                     let c = kr.center();
                     let d = t.glyph / 2.0 - 0.5;

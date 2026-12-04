@@ -218,3 +218,58 @@ fn a_narrow_timeline_with_keys_shown_scrolls_its_last_columns_into_the_panel() {
     }
     assert!(out_ends[1] <= out_ends[0] + 0.5, "showing Keys does not push the last column further out: {out_ends:?}");
 }
+
+/// Everything painted wholly inside `cell`.
+fn painted_in(h: &Harness<'_, EffectcraftApp>, cell: Rect) -> Vec<String> {
+    fn walk(s: &egui::Shape, cell: Rect, out: &mut Vec<String>) {
+        match s {
+            egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, cell, out)),
+            egui::Shape::Noop => {}
+            s if cell.expand(0.5).contains_rect(s.visual_bounding_rect()) => out.push(format!("{s:?}")),
+            _ => {}
+        }
+    }
+    let mut out = vec![];
+    h.output().shapes.iter().for_each(|c| walk(&c.shape, cell, &mut out));
+    out
+}
+
+/// What is painted in the control `id` with the pointer away from it, then on it.
+fn away_and_over(h: &mut Harness<'_, EffectcraftApp>, id: &str) -> (Vec<String>, Vec<String>) {
+    let cell = rect(h, id).unwrap_or_else(|| panic!("no {id}"));
+    h.input_mut().events.push(Event::PointerMoved(pos2(2.0, 2.0)));
+    h.run_steps(3);
+    let away = painted_in(h, cell);
+    h.input_mut().events.push(Event::PointerMoved(cell.center()));
+    h.run_steps(3);
+    let over = painted_in(h, cell);
+    assert!(!away.is_empty() && !over.is_empty(), "{id}: the mark is painted inside its cell");
+    (away, over)
+}
+
+/// The diamond shows the pointer is on it in both panels, empty (off a key) and filled (on one).
+/// Breaks if a diamond is painted in a colour that does not follow `hovered()`, as the Properties
+/// panel's filled diamond was.
+#[test]
+fn the_key_diamond_changes_under_the_pointer_on_and_off_a_key() {
+    let (s, lid) = session();
+    let mut h = harness(s, vec2(1600.0, 1000.0));
+    reveal(&mut h, lid);
+    let uid = uids(&h).into_iter().find(|(_, n)| n == "Position").expect("Position shows").0;
+    let mut still = vec![];
+    let mut looks = vec![];
+    for (time, state) in [(0.0, "off a key"), (1.0, "on a key")] {
+        h.state_mut().session.execute("time.set", json!({"time": time})).unwrap();
+        h.run_steps(4);
+        for id in [format!("properties.prop.{uid}.keyKey"), format!("timeline.prop.{uid}.addKey")] {
+            let (away, over) = away_and_over(&mut h, &id);
+            if away == over {
+                still.push(format!("{state}: {id}"));
+            }
+            looks.push(away);
+        }
+    }
+    assert!(still.is_empty(), "the diamond changes under the pointer; these did not: {still:?}");
+    // The two times really show the two states: each panel's diamond looks different on a key.
+    assert!(looks[0] != looks[2] && looks[1] != looks[3], "the diamond on a key differs from the one off a key");
+}
