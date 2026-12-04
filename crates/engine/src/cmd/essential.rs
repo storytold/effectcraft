@@ -868,7 +868,7 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
     }
     entries.insert(0, ("project.ecproj".into(), sub.to_json().into_bytes()));
     entries.insert(0, ("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()));
-    let bytes = effectcraft_lottie::zip::store(&entries);
+    let bytes = effectcraft_lottie::zip::try_store(&entries).map_err(|e| bad(C, format!("the template archive cannot be written: {e}")))?;
     s.write_output(&path, &bytes)?;
     s.toast(format!("Exported template “{name}” to {path}"));
     Ok(json!({"path": path, "name": name, "bytes": bytes.len(), "controls": eg.flat().len(), "items": deps.len()}))

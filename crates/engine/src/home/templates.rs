@@ -905,7 +905,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
         }
         entries.push(("thumb.txt".into(), encode_thumb(w, h, &rgba).into_bytes()));
     }
-    let bytes = effectcraft_lottie::zip::store(&entries);
+    let bytes = effectcraft_lottie::zip::try_store(&entries).map_err(|e| bad(C, format!("the template archive cannot be written: {e}")))?;
     let at = write_user(s, &file, &bytes)?;
     match &warning {
         Some(w) => s.events.push(crate::Event::Toast { message: format!("Saved template “{name}”: {w}"), error: false }),
