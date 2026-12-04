@@ -34,6 +34,7 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
@@ -550,6 +551,11 @@ pub trait EffectHost: Sync {
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {
         None
     }
+    /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
+    /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
+    fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
+        None
+    }
     /// Auxiliary 3D channels (depth, object / material IDs, normals, Cryptomatte, any named
     /// EXR channel) of the effect's own layer source at the current time, in layer space (see
     /// [`AuxChannels`]). `None` when the source has none (the 3D Channel effects then pass the
@@ -1025,6 +1031,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("previewRegion", "Preview Region"),
     ("sampling", "Sampling"),
     ("temporalFiltering", "Temporal Filtering"),
+    // Add / Match / Remove Grain (`grain_shared`).
+    ("channelBalance", "Channel Balance"),
+    ("noiseSamplePoints", "Noise Sample Points"),
+    ("intensity", "Intensity"),
+    ("channelNoiseReduction", "Channel Noise Reduction"),
+    ("blendWithOriginal", "Blend with Original"),
+    ("colorMatching", "Color Matching"),
+    ("maskingLayer", "Masking Layer"),
     // Time: Timewarp.
     ("tuning", "Tuning"),
     ("motionBlur", "Motion Blur"),

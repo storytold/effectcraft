@@ -1325,11 +1325,16 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
                 let angle = (press - h.pos).angle();
+                // The drawn overlay may be one a worker rendered for an earlier revision or time,
+                // so the pin's turn and scale are read from the project, not from the hit: both
+                // gestures write an absolute value and would otherwise undo the current one.
+                let now = comp.layer(h.layer).and_then(|l| super::puppet_tool::pin_now(app, ectx.comp_id, l, h.pin, ectx.time));
+                let (rotation, scale) = now.unwrap_or((h.rotation, h.scale));
                 match part {
-                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation: h.rotation }),
+                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation }),
                     PinPart::Scale => {
                         let start = h.pos.distance(press).max(1.0);
-                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale: h.scale });
+                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale });
                     }
                     // A Bend pin has no position: it turns and scales by its ring only.
                     PinPart::Center if h.kind == PinKind::Bend => return None,

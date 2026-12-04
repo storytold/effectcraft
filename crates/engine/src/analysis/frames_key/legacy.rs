@@ -60,6 +60,16 @@ const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
 ];
 
+/// Popup options as 0.22–0.24 gave them, for popups that have gained options since, as (effect,
+/// parameter path, options). Like [`SLIDERS_0_24`]: opening a project replaces an instance's
+/// options with the current ones, so [`effect_text`] puts these back.
+#[rustfmt::skip]
+const POPUPS_0_24: &[(&str, &str, &[&str])] = &[
+    // #4368: Sampling Process gained Manual.
+    ("ec.noise.matchgrain", "sampling/samplingProcess", &["Automatic"]),
+    ("ec.noise.removegrain", "sampling/samplingProcess", &["Automatic"]),
+];
+
 /// Parameters effects gained after 0.24.1, as (effect, parameter path, the value the parameter
 /// takes in a project those releases saved). Those releases hashed each effect without them, and
 /// opening such a project adds them, so [`effect_text`] leaves one out while it still holds that
@@ -139,6 +149,97 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
     ("ec.transition.cardwipe", "positionJitter/zJitterSpeed", Added::SameAs("positionJitter/jitterSpeed")),
     ("ec.transition.cardwipe", "rotationJitter/yRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
     ("ec.transition.cardwipe", "rotationJitter/zRotJitterSpeed", Added::SameAs("rotationJitter/rotJitterSpeed")),
+    // #4368: Add / Match / Remove Grain's missing controls. Source Frame was the frame being
+    // rendered (−1).
+    ("ec.noise.addgrain", "application/channelBalance/redShadows", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/redMidtones", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/redHighlights", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/greenShadows", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/greenMidtones", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/greenHighlights", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/blueShadows", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/blueMidtones", Added::Default),
+    ("ec.noise.addgrain", "application/channelBalance/blueHighlights", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/amount", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/combineMatchAndMaskUsing", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/blurMatte", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/colorMatching/matchColorUsing", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/colorMatching/matchingColor", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/colorMatching/matchingTolerance", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/colorMatching/matchingSoftness", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/colorMatching/invertMatch", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/maskingLayer/maskLayer", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/maskingLayer/maskingMode", Added::Default),
+    ("ec.noise.addgrain", "blendWithOriginal/maskingLayer/ifMaskSizeDiffers", Added::Default),
+    ("ec.noise.matchgrain", "sampling/sourceFrame", Added::Legacy),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point1", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point2", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point3", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point4", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point5", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point6", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point7", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point8", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point9", Added::Default),
+    ("ec.noise.matchgrain", "sampling/noiseSamplePoints/point10", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity1", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity2", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity3", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity4", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity5", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity6", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity7", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity8", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity9", Added::Default),
+    ("ec.noise.matchgrain", "sampling/intensity/intensity10", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/redShadows", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/redMidtones", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/redHighlights", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/greenShadows", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/greenMidtones", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/greenHighlights", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/blueShadows", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/blueMidtones", Added::Default),
+    ("ec.noise.matchgrain", "application/channelBalance/blueHighlights", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/amount", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/combineMatchAndMaskUsing", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/blurMatte", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/colorMatching/matchColorUsing", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/colorMatching/matchingColor", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/colorMatching/matchingTolerance", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/colorMatching/matchingSoftness", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/colorMatching/invertMatch", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/maskingLayer/maskLayer", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/maskingLayer/maskingMode", Added::Default),
+    ("ec.noise.matchgrain", "blendWithOriginal/maskingLayer/ifMaskSizeDiffers", Added::Default),
+    ("ec.noise.removegrain", "sampling/sourceFrame", Added::Legacy),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point1", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point2", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point3", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point4", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point5", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point6", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point7", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point8", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point9", Added::Default),
+    ("ec.noise.removegrain", "sampling/noiseSamplePoints/point10", Added::Default),
+    ("ec.noise.removegrain", "noiseReductionSettings/channelNoiseReduction/redNoiseReduction", Added::Default),
+    ("ec.noise.removegrain", "noiseReductionSettings/channelNoiseReduction/greenNoiseReduction", Added::Default),
+    ("ec.noise.removegrain", "noiseReductionSettings/channelNoiseReduction/blueNoiseReduction", Added::Default),
+    ("ec.noise.removegrain", "fineTuning/chromaSuppression", Added::Default),
+    ("ec.noise.removegrain", "fineTuning/noiseSizeBias", Added::Default),
+    ("ec.noise.removegrain", "fineTuning/cleanSolidAreas", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/amount", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/combineMatchAndMaskUsing", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/blurMatte", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/colorMatching/matchColorUsing", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/colorMatching/matchingColor", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/colorMatching/matchingTolerance", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/colorMatching/matchingSoftness", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/colorMatching/invertMatch", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/maskLayer", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/maskingMode", Added::Default),
+    ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/ifMaskSizeDiffers", Added::Default),
 ];
 
 /// The value an [`ADDED_SINCE_0_24`] parameter takes in a project saved before it existed.
@@ -146,6 +247,9 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
 enum Added {
     /// The parameter's default.
     Default,
+    /// The value opening an old project gives it in place of the default
+    /// ([`effectcraft_effects::migrate::legacy_default`]).
+    Legacy,
     /// A copy of the parameter at this path (the one it was split from): its value, keyframes
     /// and expression.
     SameAs(&'static str),
@@ -159,13 +263,19 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
     let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
-    if rows.peek().is_none() && added.peek().is_none() {
+    let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
+    if rows.peek().is_none() && added.peek().is_none() && popups.peek().is_none() {
         return format!("{g:?}");
     }
     let mut g = g.clone();
     for &(_, path, [min, max, slider_min, slider_max], decimals) in rows {
         if let Some(p) = g.prop_mut(path).filter(|p| matches!(p.ui, ParamUi::Slider { .. })) {
             p.ui = ParamUi::Slider { min, max, slider_min, slider_max, decimals };
+        }
+    }
+    for &(_, path, options) in popups {
+        if let Some(p) = g.prop_mut(path).filter(|p| matches!(p.ui, ParamUi::Popup { .. })) {
+            p.ui = ParamUi::Popup { options: options.iter().map(|o| o.to_string()).collect() };
         }
     }
     let spec = effectcraft_effects::find(effect);
@@ -176,6 +286,10 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
                 let Some(old) = spec.and_then(|s| s.params.iter().find(|ps| ps.id == path)).map(|ps| effectcraft_effects::default_value(ps, layer_size)) else {
                     continue;
                 };
+                g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old))
+            }
+            Added::Legacy => {
+                let Some(old) = effectcraft_effects::migrate::legacy_default(effect, path) else { continue };
                 g.prop(path).is_some_and(|p| unanimated(p) && same_value(&p.value, &old))
             }
             // Copied from the parameter it was split from, keyframes and expression included.
@@ -355,6 +469,45 @@ mod tests {
         }
     }
 
+    /// Every popup row names a popup its effect has.
+    #[test]
+    fn popups_0_24_rows_name_real_popups() {
+        for &(effect, path, _) in POPUPS_0_24 {
+            let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
+            assert!(spec.params.iter().any(|ps| ps.id == path && matches!(ps.ui, ParamUi::Popup { .. })), "{effect}: {path}");
+        }
+    }
+
+    /// The grain effects with every added parameter at the value an old project gets (Source
+    /// Frame −1): the legacy text leaves them all out, the twirl-downs of only new parameters
+    /// and the Mask Layer's source choice included, and gives Sampling Process its 0.24 options.
+    #[test]
+    fn grain_added_parameters_at_their_old_value_are_left_out() {
+        let size = [320.0, 180.0];
+        for effect in ["ec.noise.addgrain", "ec.noise.matchgrain", "ec.noise.removegrain"] {
+            let mut g = instance(effect, size);
+            if let Some(p) = g.prop_mut("sampling/sourceFrame") {
+                p.value = Value::Scalar(-1.0);
+            }
+            let text = effect_text(&g, size);
+            let spec = effectcraft_effects::find(effect).unwrap();
+            let leaf = |path: &'static str| path.rsplit('/').next().unwrap_or(path);
+            for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect) {
+                // Not a leaf an older parameter shares (Remove Grain's Unsharp Mask ▸ Amount).
+                if spec.params.iter().any(|ps| ps.id != path && leaf(ps.id) == leaf(path)) {
+                    continue;
+                }
+                assert!(!text.contains(&format!("match_id: {:?}", leaf(path))), "{effect}: {path} kept");
+            }
+            // (Sampling ▸ Intensity shares its match id with Add Grain's Tweaking ▸ Intensity.)
+            for group in ["blendWithOriginal", "channelBalance", "noiseSamplePoints", "channelNoiseReduction"] {
+                assert!(!text.contains(&format!("match_id: {group:?}")), "{effect}: {group} kept");
+            }
+            assert!(!text.contains("maskLayerSource"), "{effect}: the Mask Layer's source choice is left out too");
+            assert!(!text.contains("\"Manual\""), "{effect}: Sampling Process has its 0.24 options");
+        }
+    }
+
     /// A new instance holds every added parameter at the value an old project gets, so the legacy
     /// text leaves them all out, groups of only new parameters (Paint Beads' Light) included.
     #[test]
@@ -401,5 +554,25 @@ mod tests {
         assert!(!effect_text(&wipe, size).contains("yJitterSpeed"));
         wipe.prop_mut("positionJitter/yJitterSpeed").unwrap().keys.clear();
         assert!(effect_text(&wipe, size).contains("yJitterSpeed"), "a different animation is kept");
+        let old = |effect: &str| {
+            let mut g = instance(effect, size);
+            if let Some(p) = g.prop_mut("sampling/sourceFrame") {
+                p.value = Value::Scalar(-1.0);
+            }
+            g
+        };
+        // Source Frame 0 (a new instance's default) samples another frame than −1 did.
+        let mut g = old("ec.noise.matchgrain");
+        g.prop_mut("sampling/sourceFrame").unwrap().value = Value::Scalar(0.0);
+        assert!(effect_text(&g, size).contains("sourceFrame"));
+        let mut g = old("ec.noise.addgrain");
+        g.prop_mut("application/channelBalance/redShadows").unwrap().value = Value::Scalar(2.0);
+        let text = effect_text(&g, size);
+        assert!(text.contains("redShadows") && !text.contains("greenShadows"), "{text}");
+        let mut g = old("ec.noise.removegrain");
+        g.prop_mut("sampling/noiseSamplePoints/point3").unwrap().value = Value::Vec2([1.0, 2.0]);
+        g.prop_mut("blendWithOriginal/amount").unwrap().keys = vec![effectcraft_project::Keyframe::new(Default::default(), Value::Scalar(0.0))];
+        let text = effect_text(&g, size);
+        assert!(text.contains("point3") && text.contains("blendWithOriginal") && !text.contains("point4"), "{text}");
     }
 }

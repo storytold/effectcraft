@@ -160,6 +160,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.noise.turbulent", "evolutionOptions/turbulenceFactor") => Value::Scalar(0.0),
         ("ec.noise.addgrain", "application/blendingMode") => Value::Enum(2),
         ("ec.noise.removegrain", "noiseReductionSettings/mode") => Value::Enum(1),
+        // Match / Remove Grain sampled the frame being rendered (Source Frame −1).
+        ("ec.noise.matchgrain" | "ec.noise.removegrain", "sampling/sourceFrame") => Value::Scalar(-1.0),
         // Audio: the Compressor's release was always manual.
         ("ec.audio.compressor", "autoRelease") => Value::Bool(false),
         // Keying: Advanced Spill Suppressor's Ultra mode had no hue tolerance.
