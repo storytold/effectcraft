@@ -2477,8 +2477,8 @@ const BOSNIAN: &[Row] = &[
     ("ec.paint.paint", "Paint", "Bojanje"),
     // Perspective
     ("ec.perspective.3dglasses", "3D Glasses", "3D naočale"),
-    ("ec.perspective.bevelalpha", "Bevel Alpha", "Alfa skošenje"),
-    ("ec.perspective.beveledges", "Bevel Edges", "Skošenje ivica"),
+    ("ec.perspective.bevelalpha", "Bevel Alpha", "Alfa zakošenje"),
+    ("ec.perspective.beveledges", "Bevel Edges", "Zakošenje ivica"),
     ("ec.perspective.cameratracker", "3D Camera Tracker", "Praćenje 3D kamere"),
     ("ec.perspective.cccylinder", "Cylinder Wrap", "Omotavanje oko cilindra"),
     ("ec.perspective.ccenvironment", "Environment Map", "Mapa okoline"),
