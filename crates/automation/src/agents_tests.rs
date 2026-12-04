@@ -87,13 +87,17 @@ fn not_allowed() -> bool {
 }
 
 #[test]
-fn without_the_switch_the_session_runs_headless_with_the_commands_folders() {
+fn without_the_switch_the_session_runs_headless_with_only_the_commands_folders() {
     let dir = temp("off");
     let mut b = live(config(&dir, not_allowed)).unwrap();
     b.exec("comp.new", json!({"name": "Here"})).unwrap();
     assert_eq!(b.exec("comp.info", json!({})).unwrap()["name"], "Here", "the comp is in this process's session");
-    // Not confined without roots, and it says so instead of naming no folder.
-    assert_eq!(b.agent_folders().unwrap()["unrestricted"], true);
+    // Without roots it reaches no file, as every Craft app's `mcp`: nothing is saved.
+    assert_ne!(b.agent_folders().unwrap()["unrestricted"], true);
+    let nowhere = dir.join("nowhere.ecproj");
+    let e = b.exec("file.saveAs", json!({"path": nowhere.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("outside the automation roots"), "{e}");
+    assert!(!nowhere.exists());
     // The command's folders confine it; the app's agent folder isn't used without the switch.
     let roots = temp("off-roots");
     let mut cfg = config(&dir, not_allowed);
@@ -188,6 +192,10 @@ fn the_commands_folders_bind_calls_to_the_window_too() {
         let e = crate::tools::run(&mut b, tool, &args).err().map(|e| e.to_string()).unwrap_or_default();
         assert!(e.contains("not available while file access is confined"), "{tool}: {e}");
     }
+    // A screenshot file outside the command's write folder is refused before the window sees it.
+    let shot = outside.with_extension("png");
+    let e = crate::tools::run(&mut b, "screenshot", &json!({"path": shot.to_string_lossy()})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("outside the automation roots"), "{e}");
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 1, "only the save inside reached the window: {seen:?}");
 }

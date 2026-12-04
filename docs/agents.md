@@ -183,7 +183,7 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `command_run {id, params?}` | Run a command. |
 | `command_batch {steps, stop_on_error?}` | Run commands in order with per-step results; each edit has its own undo step. |
 | `doc_inspect` | Project overview and active composition. |
-| `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for a session started without automation roots. In the open window, the window answers from the agent folders it uses. |
+| `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for the deprecated `--bridge` started without automation roots. In the open window, the window answers from the agent folders it uses. |
 | `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`), or a contact sheet of several times (`times`, `columns`, `labels`, as `render_frame`). |
 
 Layers are referenced by id (from `get_comp`), `"#n"` (1-based index from the top) or name. Comps are

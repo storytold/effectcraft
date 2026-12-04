@@ -28,6 +28,7 @@ pub mod server;
 pub mod sheet;
 pub mod tools;
 
+pub use autosave::base_folder as autosave_folder;
 pub use backend::{Backend, Frame};
 pub use bridge::BridgeClient;
 pub use effectcraft_engine::Session;

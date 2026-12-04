@@ -175,7 +175,6 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
         }
         Ok(Arc::new(Mutex::new(window)))
     };
-    let settings_dir = config_dir.clone();
     let make_headless = move |folders: &HeadlessFolders| -> std::result::Result<Arc<Mutex<Backend>>, String> {
         let mut session = headless().map_err(|e| e.to_string())?;
         session.set_no_window();
@@ -184,14 +183,10 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
             // lookup fills a direction the command left open with the app's agent folder, which
             // would let a command that gave only a read folder write there.
             session.confine(roots.clone());
-        } else if folders.read.is_empty() && folders.write.is_none() {
-            // No folder at all. With agents let in, that is an agent folder that couldn't be made:
-            // nothing may be opened or saved. Only with agents not let in does the session keep
-            // `mcp`'s old unconfined behaviour without automation roots.
-            if allowed() && read_settings(&settings_dir).allow_agent_control {
-                session.confine(confinement_for(&AgentFolders::default()).map_err(|e| e.to_string())?);
-            }
         } else {
+            // The agent folders, as in every Craft app's `mcp`: a direction without a folder
+            // grants nothing, and no folder at all (agents not let in and no automation roots, or
+            // an agent folder that couldn't be made) means nothing may be opened or saved.
             session.confine(Confinement::new(&folders.read, &folders.write.iter().cloned().collect::<Vec<_>>()).map_err(|e| e.to_string())?);
         }
         Ok(Arc::new(Mutex::new(session)))

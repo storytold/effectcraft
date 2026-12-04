@@ -724,7 +724,16 @@ struct McpChild {
 impl McpChild {
     fn start(config: &std::path::Path, autosave: bool) -> Self {
         let mut command = bin();
-        command.arg("mcp").env("EFFECTCRAFT_CONFIG_DIR", config).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The test saves its project in the settings folder: a session without a window saves
+        // only into a write root.
+        command
+            .arg("mcp")
+            .arg("--automation-write-root")
+            .arg(config)
+            .env("EFFECTCRAFT_CONFIG_DIR", config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if autosave {
             command.arg("--autosave");
         }
@@ -1342,10 +1351,11 @@ fn plain_mcp_follows_the_closed_app_choice_while_the_launcher_lets_agents_in() {
     assert_eq!(result["isError"], false, "{result} {err}");
     let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("agents")), "{folders}");
-    // --headless never looks for the window, and says it isn't confined without roots.
+    // --headless never looks for the window or the agent folders: without roots it reaches no file.
     let (result, err) = live_mcp_call(&["--headless"], "agent_folders");
     let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("null")).unwrap();
-    assert_eq!(folders["unrestricted"], true, "{result} {err}");
+    assert!(folders.is_object() && folders["unrestricted"] != true, "{result} {err}");
+    assert!(folders["read_folder"].is_null() && folders["write_folder"].is_null(), "{folders}");
 }
 
 #[test]

@@ -150,9 +150,10 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            Settings > AI Agents (or --when-closed); --headless never uses the window
       [--autosave]                         headless only: preserves unsaved headless work
       [--automation-read-root DIR] [--automation-write-root DIR]
-                                           confine the agent's file access: reads under a read or write root,
+                                           the agent's file access: reads under a read or write root,
                                            writes under a write root (repeatable; one write root unless
-                                           --headless); scripts are refused
+                                           --headless); without a root, that direction is denied in a
+                                           session without a window; scripts are refused
       [--bridge PORT]                      deprecated: drives `effectcraft --control PORT`
 options: --project F.ecproj | --demo | --empty   --save | --save-as F   --bridge PORT   --json   --gpu
 <comp>: id or name, '-' = active comp; <layer>: id, '#n' or name; <value>: JSON or bare string";
@@ -918,7 +919,18 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
     }
     let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
         let mut b = backend(args, false)?;
-        if !read.is_empty() || !write.is_empty() {
+        // A headless session reaches only the automation roots, as in every Craft app's `mcp`: a
+        // direction without a root grants nothing. The deprecated bridge keeps its old rule (the
+        // app it drives decides), confined only when roots are given.
+        if args.opt("--bridge").is_none() || !read.is_empty() || !write.is_empty() {
+            let mut read = read;
+            // `--autosave` sessions recover from their checkpoints (open_project latestPath), so
+            // they may read them.
+            if let (true, Some(root), Some(s)) = (args.flag("--autosave"), effectcraft_host::config_dir(), b.session()) {
+                let folder = effectcraft_automation::autosave_folder(&root, &s.prefs);
+                std::fs::create_dir_all(&folder).map_err(|e| Failure::Error(format!("MCP auto-save in {}: {e}", folder.display())))?;
+                read.push(folder);
+            }
             b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
         }
         return Ok(b);
