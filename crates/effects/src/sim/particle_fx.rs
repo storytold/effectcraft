@@ -108,7 +108,8 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         for k in 0..n {
             let t = ctx.time + (phase + angle * k as f64 / (n - 1) as f64) / 360.0 * fd;
             // The sample's own comp time, so births pick their texture frame across the shutter.
-            let env = crate::EffectEnv { comp_time: ctx.env.comp_time + (t - ctx.time), ..ctx.env };
+            let sample_comp_time = ctx.env.host.and_then(|host| host.comp_time_at_layer(t)).unwrap_or(ctx.env.comp_time + (t - ctx.time));
+            let env = crate::EffectEnv { comp_time: sample_comp_time, ..ctx.env };
             let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
             if let Some(plan) = particle_world_build(&sub, &b) {
                 let fx = draw(&sub, &plan);
@@ -146,7 +147,9 @@ fn birth_frame(ctx: &EffectCtx, age: f32) -> i64 {
     let fps = ctx.fps();
     // The simulation advances in whole steps: time past the last one has not aged anything.
     let unsimulated = (ctx.time - steps_at(ctx.time) as f64 / SPS).max(0.0);
-    let t = (ctx.env.comp_time - unsimulated - age as f64) * fps;
+    let birth_layer_time = ctx.time - unsimulated - age as f64;
+    let birth_comp_time = ctx.env.host.and_then(|host| host.comp_time_at_layer(birth_layer_time)).unwrap_or(ctx.env.comp_time + birth_layer_time - ctx.time);
+    let t = birth_comp_time * fps;
     if t.is_finite() { t.round().clamp(-1.0e12, 1.0e12) as i64 } else { 0 }
 }
 
@@ -154,18 +157,26 @@ fn birth_frame(ctx: &EffectCtx, age: f32) -> i64 {
 /// frames, newest first; older ones show the nearest fetched frame).
 fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra]) -> Vec<(i64, crate::LayerPixels)> {
     let (Some(host), Some(id)) = (ctx.env.host, ctx.params.get(PW_TEXTURE_LAYER).and_then(Value::as_layer)) else { return Vec::new() };
-    let with_effects = ctx.params.get(&crate::layer_source_id(PW_TEXTURE_LAYER)).map(Value::as_enum) != Some(0);
-    let mut frames: Vec<i64> = extra.iter().map(|e| birth_frame(ctx, e.age)).collect();
-    frames.sort_unstable_by(|a, b| b.cmp(a));
-    frames.dedup();
-    frames.truncate(120);
+    let source = ctx.params.get(&crate::layer_source_id(PW_TEXTURE_LAYER)).map(Value::as_enum).unwrap_or(2);
+    // The youngest particles are the most recent simulation births. Composition frame order can
+    // run the other way on a negatively stretched emitter, so rank by age before mapping frames.
+    let mut ages: Vec<f32> = extra.iter().map(|e| e.age).collect();
+    ages.sort_unstable_by(f32::total_cmp);
+    let mut seen = std::collections::HashSet::new();
+    let frames: Vec<i64> = ages.into_iter().map(|age| birth_frame(ctx, age)).filter(|frame| seen.insert(*frame)).take(120).collect();
     let fps = ctx.fps();
     // The fetched frames stay in memory while the squares draw: past BIRTH_TEXTURE_BYTES the
     // older births show the nearest frame already fetched.
     let mut out = Vec::new();
     let mut bytes = 0usize;
     for f in frames {
-        let Some(mut t) = host.layer_at(id, f as f64 / fps, with_effects) else { continue };
+        let time = f as f64 / fps;
+        let texture = match source {
+            0 => host.layer_source_at(id, time),
+            1 => host.layer_masks_at(id, time),
+            _ => host.layer_at(id, time, true),
+        };
+        let Some(mut t) = texture else { continue };
         t.buf.cover(t.size);
         let size = std::mem::size_of_val(t.buf.img.data.as_slice());
         if !fits_birth_budget(bytes, size) {
@@ -725,6 +736,81 @@ mod tests {
         assert_eq!(at(1.0), 60);
         // A whole step later the particle is a step older in comp time too.
         assert_eq!(at(1.0 + 1.0 / 60.0), 62);
+    }
+
+    #[test]
+    fn birth_texture_uses_source_choice_and_stretched_comp_time() {
+        use std::sync::Mutex;
+        struct Host(Mutex<Vec<(u8, f64)>>);
+        impl crate::EffectHost for Host {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn comp_time_at_layer(&self, t: f64) -> Option<f64> {
+                Some(t * 2.0)
+            }
+            fn layer_source_at(&self, _: u64, t: f64) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push((0, t));
+                Some(crate::LayerPixels::default())
+            }
+            fn layer_masks_at(&self, _: u64, t: f64) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push((1, t));
+                Some(crate::LayerPixels::default())
+            }
+            fn layer_at(&self, _: u64, t: f64, effects: bool) -> Option<crate::LayerPixels> {
+                assert!(effects);
+                self.0.lock().unwrap().push((2, t));
+                Some(crate::LayerPixels::default())
+            }
+        }
+        let host = Host(Mutex::new(Vec::new()));
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&host), frame_rate: 30.0, comp_time: 4.0, ..Default::default() };
+        for choice in 0..=2 {
+            params.values.insert(crate::layer_source_id(PW_TEXTURE_LAYER), Value::Enum(choice));
+            let effect = ctx(&params, 2.0, env);
+            let extra = PwExtra { age: 1.0, ..Default::default() };
+            assert_eq!(birth_frame(&effect, extra.age), 60);
+            assert_eq!(birth_textures(&effect, &[extra]).len(), 1);
+        }
+        assert_eq!(*host.0.lock().unwrap(), [(0, 2.0), (1, 2.0), (2, 2.0)]);
+    }
+
+    #[test]
+    fn birth_texture_limit_keeps_newest_particles_with_negative_stretch() {
+        use std::sync::Mutex;
+        struct Reverse(Mutex<Vec<f64>>);
+        impl crate::EffectHost for Reverse {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn comp_time_at_layer(&self, t: f64) -> Option<f64> {
+                Some(-t)
+            }
+            fn layer_at(&self, _: u64, t: f64, _: bool) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push(t);
+                Some(crate::LayerPixels::default())
+            }
+        }
+        let host = Reverse(Mutex::new(Vec::new()));
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&host), frame_rate: 30.0, comp_time: -200.0, ..Default::default() };
+        let effect = ctx(&params, 200.0, env);
+        let extra: Vec<_> = (0..121).rev().map(|n| PwExtra { age: n as f32, ..Default::default() }).collect();
+        let fetched = birth_textures(&effect, &extra);
+        assert_eq!(fetched.len(), 120);
+        let times = host.0.lock().unwrap();
+        assert_eq!(times.first(), Some(&-200.0));
+        assert_eq!(times.last(), Some(&-81.0));
+        assert!(!times.contains(&-80.0), "the oldest simulation birth is dropped");
     }
 
     #[test]
