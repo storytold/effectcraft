@@ -222,7 +222,8 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let base = format!("properties.prop.{uid}");
     if pr.is_animated() {
         // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
-        let now = ectx.time;
+        // Key navigation edits the live playhead even when value readouts are held.
+        let now = app.session.time();
         let half = ectx.comp.frame_duration().0 / 2;
         let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
         let cells = [("prev", r.min.x + 4.0), ("key", r.min.x + 16.0), ("next", r.min.x + 28.0)];

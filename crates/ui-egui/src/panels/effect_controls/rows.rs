@@ -193,8 +193,10 @@ fn prop_row(
         }
     }
     if prop.is_animated() {
+        // Key navigation edits the live playhead even when value readouts are held.
+        let now = app.session.time();
         let half = ectx.comp.frame_duration().0 / 2;
-        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - ectx.time.0).abs() <= half);
+        let on_key = prop.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
         key_navigator(app, ui, p, KeyNav { layer_id: layer.id.0, on_key }, prop, r, actions);
     }
     let value = ectx.value(layer, prop);

@@ -496,6 +496,100 @@ mod tests {
     }
 
     #[test]
+    fn preview_ui_key_navigators_follow_the_playhead_while_values_are_held() {
+        fn painted(shape: &egui::Shape, area: egui::Rect, texts: &mut Vec<String>) -> bool {
+            match shape {
+                egui::Shape::Path(path) => path.fill != egui::Color32::TRANSPARENT && path.points.iter().all(|p| area.contains(*p)),
+                egui::Shape::Text(text) if area.expand(1.0).contains_rect(text.visual_bounding_rect()) => {
+                    texts.push(text.galley.text().to_owned());
+                    false
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().fold(false, |found, shape| painted(shape, area, texts) || found),
+                _ => false,
+            }
+        }
+        let mut failures = Vec::new();
+        for panel in [crate::dock::PanelKind::Properties, crate::dock::PanelKind::EffectControls] {
+            for freeze in [true, false] {
+                let (mut app, _) = fixture();
+                app.session.prefs.previews.freeze_property_values_during_playback = freeze;
+                let layer = app.session.state.selected_layers[0].0;
+                let prop = if panel == crate::dock::PanelKind::Properties {
+                    app.session.active_comp().unwrap().layers[0].props.prop("transform/rotation").unwrap().uid
+                } else {
+                    let fx = app.session.execute("effect.apply", serde_json::json!({"layer":layer,"effect":"Two-Point Bend"})).unwrap()["effects"][0]
+                        .as_u64()
+                        .unwrap();
+                    let prop = app.session.active_comp().unwrap().layers[0].props.find_group(fx).unwrap().get("bend").unwrap().uid;
+                    app.session.execute("prop.setExpression", serde_json::json!({"layer":layer,"prop":prop,"expression":"time","enabled":true})).unwrap();
+                    prop
+                };
+                app.session.execute("prop.toggleAnimation", serde_json::json!({"layer":layer,"prop":prop})).unwrap();
+                app.session.set_time(Tick::from_seconds_f64(2.0));
+                app.session.execute("prop.set", serde_json::json!({"layer":layer,"prop":prop,"value":45.0})).unwrap();
+                app.session.set_time(Tick::ZERO);
+                let prefix = if panel == crate::dock::PanelKind::Properties { "properties" } else { "effectControls" };
+                let ctx = egui::Context::default();
+                crate::framework::install_headless(&ctx);
+                let draw = |app: &mut EffectcraftApp, input| {
+                    let mut frame = ctx.run_ui(input, |ui| {
+                        app.auto.begin_frame();
+                        let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1200.0, 800.0));
+                        match panel {
+                            crate::dock::PanelKind::Properties => crate::panels::properties::show(app, ui, rect),
+                            _ => crate::panels::effect_controls::show(app, ui, rect),
+                        }
+                    });
+                    frame.textures_delta.clear();
+                    let area = |suffix| {
+                        let r = app.auto.find(&format!("{prefix}.prop.{prop}.{suffix}")).unwrap().rect;
+                        egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+                    };
+                    let (key, value) = (area("keyKey"), area("value"));
+                    let mut texts = Vec::new();
+                    let mut filled = false;
+                    for shape in &frame.shapes {
+                        filled |= painted(&shape.shape, key, &mut Vec::new());
+                        painted(&shape.shape, value, &mut texts);
+                    }
+                    (filled, texts, key.center())
+                };
+                draw(&mut app, Default::default());
+                let (filled, held, _) = draw(&mut app, Default::default());
+                assert!(filled && !held.is_empty(), "{panel:?}: key and value are visible");
+                app.session.set_time(Tick::from_seconds_f64(1.0));
+                let (filled, shown, _) = draw(&mut app, Default::default());
+                if filled {
+                    failures.push(format!("{panel:?}, freeze={freeze}: no key at the live playhead"));
+                }
+                assert_eq!(shown == held, freeze, "{panel:?}: only the opted-in readout stays held");
+                app.session.set_time(Tick::from_seconds_f64(2.0));
+                assert!(draw(&mut app, Default::default()).0, "{panel:?}: the next live key is filled");
+                app.session.set_time(Tick::from_seconds_f64(1.0));
+                let (_, _, at) = draw(&mut app, Default::default());
+                for pressed in [true, false] {
+                    draw(
+                        &mut app,
+                        egui::RawInput {
+                            events: vec![
+                                egui::Event::PointerMoved(at),
+                                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() },
+                            ],
+                            ..Default::default()
+                        },
+                    );
+                }
+                let comp = app.session.active_comp().unwrap();
+                let layer = &comp.layers[0];
+                let keys = &layer.props.find(prop).unwrap().keys;
+                assert_eq!(keys.len(), 3, "{panel:?}: the hollow diamond adds at the live playhead");
+                assert!(keys.iter().any(|key| layer.comp_time(key.time) == Tick::from_seconds_f64(1.0)));
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    #[test]
     fn preview_ui_property_panels_do_not_repeat_expression_work() {
         for panel in [crate::dock::PanelKind::Properties, crate::dock::PanelKind::Timeline, crate::dock::PanelKind::EffectControls] {
             let (mut app, calls) = fixture();
