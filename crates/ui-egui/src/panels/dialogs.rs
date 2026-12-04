@@ -82,10 +82,9 @@ pub struct DialogState {
 }
 
 pub fn open_new_comp(app: &mut EffectcraftApp) {
-    let n = app.session.project.comps().count() + 1;
+    let name = app.session.project.unique_item_name(&format!("{} 1", crate::i18n::names::noun("Comp")), |_| false);
     let last = app.dialog_state.last_new_comp.clone().unwrap_or_default();
-    app.dialog_state.comp =
-        CompDraft { name: format!("Comp {n}"), tab: super::comp_settings::Tab::Basic, start_tc: None, dur_tc: None, preset_name: None, ..last };
+    app.dialog_state.comp = CompDraft { name, tab: super::comp_settings::Tab::Basic, start_tc: None, dur_tc: None, preset_name: None, ..last };
     app.dialog_state.editing_existing = false;
     app.dialog_state.live = Default::default();
     app.dialog = Some(Dialog::NewComp);
@@ -127,9 +126,18 @@ pub fn open_comp_settings_for(app: &mut EffectcraftApp, cid: ItemId) -> Result<(
 
 pub fn open_new_solid(app: &mut EffectcraftApp) -> Result<(), String> {
     let c = app.session.active_comp().ok_or("no composition is open")?;
-    let n = app.session.project.items.values().filter(|i| matches!(i.kind, effectcraft_engine::project::ItemKind::Solid(_))).count() + 1;
+    // The solid item and its layer share this name, so it must be free in both the project and
+    // the active comp. Start at 1 rather than counting objects: deleted or renamed items leave
+    // holes, and a count can propose a name that already belongs to another comp's solid.
+    let base = crate::i18n::names::noun("Solid");
+    let mut n = 1;
+    let mut name = format!("{base} {n}");
+    while app.session.project.items.values().any(|i| i.name == name) || c.layers.iter().any(|l| l.name == name) {
+        n += 1;
+        name = format!("{base} {n}");
+    }
     let d = &mut app.dialog_state;
-    d.solid_name = format!("Solid {n}");
+    d.solid_name = name;
     d.solid_size = [c.width, c.height];
     d.solid_pixel_aspect = c.pixel_aspect;
     d.solid_layer = None;
@@ -1043,6 +1051,31 @@ mod tests {
     }
 
     #[test]
+    fn new_solid_prefill_is_free_in_the_project_and_the_active_comp() {
+        let (mut app, _ctx) = app();
+        app.session.execute("layer.newSolid", json!({"name": "Solid 1"})).unwrap();
+        app.session.execute("layer.newSolid", json!({"name": "Solid 3"})).unwrap();
+        app.session.execute("comp.new", json!({"name": "Other", "width": 64, "height": 64})).unwrap();
+
+        open_new_solid(&mut app).unwrap();
+        assert_eq!(app.dialog_state.solid_name, "Solid 2", "the count-based Solid 3 already belongs to another comp");
+
+        app.session.execute("layer.newNull", json!({"name": "Solid 2"})).unwrap();
+        open_new_solid(&mut app).unwrap();
+        assert_eq!(app.dialog_state.solid_name, "Solid 4", "the active comp's layer name also reserves Solid 2");
+    }
+
+    #[test]
+    fn new_comp_prefill_uses_the_lowest_free_project_name() {
+        let (mut app, _ctx) = app();
+        app.session.execute("comp.new", json!({"name": "Comp 1"})).unwrap();
+        app.session.execute("comp.new", json!({"name": "Comp 3"})).unwrap();
+
+        open_new_comp(&mut app);
+        assert_eq!(app.dialog_state.comp.name, "Comp 2");
+    }
+
+    #[test]
     fn composition_settings_register_every_control_and_new_comp_remembers() {
         let (mut app, ctx) = app();
         open_new_comp(&mut app);
@@ -1091,6 +1124,6 @@ mod tests {
         assert_eq!((c.width, c.height, c.frame_rate.as_f64()), (1000, 500, 18.0));
         open_new_comp(&mut app);
         let n = &app.dialog_state.comp;
-        assert_eq!((n.width, n.height, n.fps, n.name.as_str()), (1000, 500, 18.0, "Comp 3"));
+        assert_eq!((n.width, n.height, n.fps, n.name.as_str()), (1000, 500, 18.0, "Comp 2"));
     }
 }

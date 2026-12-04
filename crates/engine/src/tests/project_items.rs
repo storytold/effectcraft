@@ -440,3 +440,95 @@ fn duplicated_comp_keeps_its_layer_property_targets() {
         assert_eq!(s.project, before);
     }
 }
+
+#[test]
+fn a_new_layer_takes_the_interfaces_word_for_its_type() {
+    let mut s = Session::default();
+    s.execute_checked("comp.new", json!({"name": "A", "width": 64, "height": 64, "frameRate": 24, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap();
+    let top = |s: &Session| s.project.comp(comp).unwrap().layers[0].name.clone();
+
+    // The public checked API and MCP schema must know the optional noun too.
+    for id in [
+        "layer.newSolid",
+        "layer.newNull",
+        "layer.newShape",
+        "layer.newAdjustment",
+        "layer.newCamera",
+        "layer.newLight",
+        "shape.newShape",
+        "shape.newPath",
+        "edit.pasteSvg",
+        "camera.fromView",
+        "comp.new",
+    ] {
+        let spec = crate::find_command(id).unwrap_or_else(|| panic!("missing command {id}"));
+        let schema = crate::commands::params_schema(spec);
+        assert!(schema["properties"].get("base").is_some(), "{id} has no base in its public schema");
+    }
+
+    // The interface passes the noun it shows; the engine numbers it, as the reference app does.
+    s.execute_checked("layer.newSolid", json!({"base": "平面"})).unwrap();
+    assert_eq!(top(&s), "平面 1");
+    s.execute_checked("layer.newSolid", json!({"base": "平面"})).unwrap();
+    assert_eq!(top(&s), "平面 2");
+    s.execute_checked("layer.newNull", json!({"base": "ヌル"})).unwrap();
+    assert_eq!(top(&s), "ヌル 1");
+    s.execute_checked("layer.newAdjustment", json!({"base": "調整レイヤー"})).unwrap();
+    assert_eq!(top(&s), "調整レイヤー 1");
+    s.execute_checked("layer.newCamera", json!({"base": "カメラ"})).unwrap();
+    assert_eq!(top(&s), "カメラ 1");
+    s.execute_checked("layer.newLight", json!({"base": "ライト", "kind": "Spot"})).unwrap();
+    assert_eq!(top(&s), "ライト 1");
+
+    // Headless callers keep the English default, and an explicit name still wins.
+    s.execute_checked("layer.newSolid", json!({})).unwrap();
+    assert_eq!(top(&s), "Solid 1");
+    s.execute_checked("layer.newSolid", json!({"name": "Plate", "base": "平面"})).unwrap();
+    assert_eq!(top(&s), "Plate");
+
+    // The same noun reaches a new composition.
+    s.execute_checked("comp.new", json!({"base": "コンポ", "open": false})).unwrap();
+    let names: Vec<&str> = s.project.items.values().map(|i| i.name.as_str()).collect();
+    assert!(names.contains(&"コンポ 1"), "{names:?}");
+
+    // Unnamed English creations number, and an empty `base` falls back to English.
+    s.execute_checked("comp.new", json!({"name": "B", "width": 64, "height": 64, "frameRate": 24, "duration": 1})).unwrap();
+    let b = s.active_comp_id().unwrap();
+    let top_b = |s: &Session| s.project.comp(b).unwrap().layers[0].name.clone();
+    s.execute_checked("layer.newNull", json!({})).unwrap();
+    s.execute_checked("layer.newNull", json!({})).unwrap();
+    s.execute_checked("layer.newNull", json!({"base": ""})).unwrap();
+    let names: Vec<String> = s.project.comp(b).unwrap().layers.iter().map(|l| l.name.clone()).collect();
+    assert_eq!(names, ["Null 3", "Null 2", "Null 1"], "{names:?}");
+
+    // A localized solid name is unique across Project items as well as this comp's layers.
+    s.execute_checked("layer.newSolid", json!({"base": "平面"})).unwrap();
+    assert_eq!(top_b(&s), "平面 3");
+    assert!(s.project.items.values().any(|i| i.name == "平面 3" && matches!(i.kind, effectcraft_project::ItemKind::Solid(_))));
+
+    // Shape tools, the Pen and SVG paste use the same localized lowest-free-name rule.
+    s.execute_checked("shape.newShape", json!({"base": "シェイプ", "kind": "rect"})).unwrap();
+    assert_eq!(top_b(&s), "シェイプ 1");
+    s.execute_checked("edit.deselectAll", json!({})).unwrap();
+    s.execute_checked("shape.newPath", json!({"base": "シェイプ", "vertices": [[0.0, 0.0], [10.0, 10.0]]})).unwrap();
+    assert_eq!(top_b(&s), "シェイプ 2");
+    s.execute_checked(
+        "edit.pasteSvg",
+        json!({"base": "シェイプ", "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>"}),
+    )
+    .unwrap();
+    assert_eq!(top_b(&s), "シェイプ 3");
+
+    // Headless callers keep the count-based English defaults these paths had before localization.
+    s.execute_checked("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    let top_c = |s: &Session| s.project.comp(c).unwrap().layers[0].name.clone();
+    s.execute_checked("shape.newShape", json!({"kind": "rect"})).unwrap();
+    assert_eq!(top_c(&s), "Shape Layer 1");
+    s.execute_checked("edit.deselectAll", json!({})).unwrap();
+    s.execute_checked("shape.newPath", json!({"vertices": [[0.0, 0.0], [10.0, 10.0]]})).unwrap();
+    assert_eq!(top_c(&s), "Shape Layer 2");
+    s.execute_checked("edit.pasteSvg", json!({"svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"><rect width=\"10\" height=\"10\"/></svg>"})).unwrap();
+    assert_eq!(top_c(&s), "Shape Layer 3");
+}
