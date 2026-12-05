@@ -239,13 +239,15 @@ fn layout_views_draw_the_camera_and_follow_its_position() {
     assert!((after.1 - before.1).abs() < 1.0, "{before:?} -> {after:?}");
 }
 
-/// A 4-view layout over a comp with a 3D solid and a camera.
+/// A 4-view layout over a comp with a 3D solid and two cameras: "Wide" (lower, behind) and "Tele"
+/// (on top, so the active one).
 fn four_views() -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
-    s.execute("layer.newCamera", json!({"position": [320, 180, -300], "poi": [320, 180, 0]})).unwrap();
+    s.execute("layer.newCamera", json!({"name": "Wide", "position": [320, 180, -800], "poi": [320, 180, 0]})).unwrap();
+    s.execute("layer.newCamera", json!({"name": "Tele", "position": [320, 180, -300], "poi": [320, 180, 0]})).unwrap();
     s.execute("view.layout", json!({"views": 4})).unwrap();
     let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
@@ -261,26 +263,49 @@ fn four_views() -> Harness<'static, EffectcraftApp> {
 fn each_layout_pane_chooses_its_own_view() {
     let mut h = four_views();
     let present = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.find(&format!("viewer.view.{view}")).is_some();
-    let has_camera = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.query(&format!("viewer.view.{view}.camera.")).len() == 1;
+    // Whether the wireframe of camera layer `name` is drawn in `view` (`viewer.camera.<id>` for the main view).
+    let drawn = |h: &Harness<'_, EffectcraftApp>, view: &str, name: &str| {
+        let id = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == name).unwrap().id.0;
+        let prefix = if view.is_empty() { "viewer.".to_string() } else { format!("viewer.view.{view}.") };
+        h.state().auto.find(&format!("{prefix}camera.{id}")).is_some()
+    };
     for p in 1..=3 {
         assert!(h.state().auto.find(&format!("viewer.view.{p}.type")).is_some(), "pane {p} has a selector");
     }
-    assert!(present(&h, "front") && has_camera(&h, "front"));
+    assert!(present(&h, "front") && drawn(&h, "front", "Wide") && drawn(&h, "front", "Tele"));
     // Pane 2 (the Front view) becomes the Left view.
-    let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
+    // The list is Active Camera, the comp's camera layers by name, then the other views.
+    let rows = effectcraft_engine::render::three_d::view_choices(h.state().session.active_comp().unwrap());
+    let left = rows.iter().position(|c| c.view == View3D::Left).unwrap();
+    let wide_row = rows.iter().position(|c| c.camera.as_ref().is_some_and(|(_, n)| n == "Wide")).unwrap();
     click_id(&mut h, "viewer.view.2.type");
     click_id(&mut h, &format!("viewer.view.2.typeItem.{left}"));
     settle(&mut h);
     assert_eq!(h.state().auto.find("viewer.view.2.type").unwrap().label, "View of pane");
-    assert!(present(&h, "left") && has_camera(&h, "left"), "pane 2 shows the Left view with its wireframe");
+    assert!(present(&h, "left") && drawn(&h, "left", "Wide") && drawn(&h, "left", "Tele"), "pane 2 shows the Left view with its wireframes");
     assert!(!present(&h, "front"), "pane 2 no longer shows Front");
     assert!(present(&h, "top") && present(&h, "right"), "the other panes keep their views");
     let cid = h.state().session.active_comp_id().unwrap();
     assert_eq!(h.state().session.state.views3d[&cid].pane(1), View3D::Left);
+    // The first pane picks the lower, non-active camera by name from the same list: it looks
+    // through Wide, so it draws Tele's wireframe and not Wide's.
+    click_id(&mut h, "viewer.view.1.type");
+    click_id(&mut h, &format!("viewer.view.1.typeItem.{wide_row}"));
+    settle(&mut h);
+    assert_eq!(h.state().auto.find("viewer.view.activeCamera").unwrap().label, "Wide");
+    assert!(drawn(&h, "activeCamera", "Tele") && !drawn(&h, "activeCamera", "Wide"));
+    // The bottom bar's 3D View popup picks it for the main view and sends the layer.
+    click_id(&mut h, "viewer.view3d");
+    click_id(&mut h, &format!("viewer.view3dItem.{wide_row}"));
+    settle(&mut h);
+    let wide = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Wide").unwrap().id;
+    assert_eq!(h.state().session.state.views3d[&cid].cameras.get(&0), Some(&wide));
+    assert!(drawn(&h, "", "Tele") && !drawn(&h, "", "Wide"), "the main view looks through Wide");
     // The Active Camera view of a pane does not draw the camera it looks through.
     h.state_mut().session.execute("view.setPaneView", json!({"pane": 1, "view": "activeCamera"})).unwrap();
     settle(&mut h);
-    assert!(present(&h, "activeCamera") && !has_camera(&h, "activeCamera"));
+    assert!(present(&h, "activeCamera") && !drawn(&h, "activeCamera", "Tele"));
+    assert!(!h.state().session.state.views3d[&cid].cameras.contains_key(&1));
 }
 
 fn drag(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2) {
