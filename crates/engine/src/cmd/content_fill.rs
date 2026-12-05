@@ -15,7 +15,7 @@ use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, LayerId, Layer
 use effectcraft_raster::Image;
 #[cfg(not(target_arch = "wasm32"))]
 use effectcraft_raster::inpaint::SpillHandle;
-use effectcraft_raster::inpaint::{FillInput, FillMethod, FillOpts, Frames, HoleMask, dilate};
+use effectcraft_raster::inpaint::{FillBackend, FillInput, FillMethod, FillOpts, Frames, HoleMask, dilate};
 use effectcraft_render::{Accelerator, EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
@@ -25,6 +25,11 @@ use super::scene_detect::LayerFrames;
 use super::{CommandSpec, always, b_p, bad, f_p, has_layers, layer_p, str_p};
 use crate::jobs::Apply;
 use crate::{EngineError, Result, Session, cmd};
+
+#[cfg(not(target_arch = "wasm32"))]
+mod edge_blend;
+
+const NO_HOLE: &str = "the layer has no transparent area to fill: draw a mask (Subtract) around what to remove";
 
 /// Content-Aware Fill panel settings (serde, in [`crate::EditorState`]).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -242,6 +247,10 @@ fn memory_shortfall_with(frames: usize, w: u32, h: u32, available: u64, workers:
     let scratch_frames = SYNTH_FRAMES.saturating_add(per_worker_frames(lighting).saturating_mul(workers));
     let scratch = px.saturating_mul(16).saturating_mul(scratch_frames);
     let need = masks.saturating_add(flows).saturating_add(resident).saturating_add(scratch);
+    memory_shortfall_for_need(frames, w, h, available, need)
+}
+
+fn memory_shortfall_for_need(frames: usize, w: u32, h: u32, available: u64, need: u64) -> Option<String> {
     (need > available).then(|| {
         let gb = |b: u64| b as f64 / 1e9;
         format!(
@@ -299,7 +308,7 @@ fn filling_status(on_device: bool, method: FillMethod) -> &'static str {
 /// file that was already there (an `outputDir` holding an earlier sequence) is never deleted.
 struct OutputFiles {
     dir: std::path::PathBuf,
-    /// The folder was missing before the fill (the spill creates it).
+    /// The folder was missing before the fill.
     made_dir: bool,
     paths: Vec<String>,
     /// Paths among `paths` that existed before the fill wrote them: not the fill's to delete.
@@ -308,11 +317,29 @@ struct OutputFiles {
 }
 
 impl OutputFiles {
+    fn new(dir: &std::path::Path, count: usize) -> Self {
+        Self { dir: dir.to_path_buf(), made_dir: !dir.exists(), paths: Vec::with_capacity(count), spare: Vec::new(), kept: false }
+    }
+
+    fn store(&mut self, services: &dyn crate::Services, path: &str, png: &[u8]) -> std::result::Result<(), String> {
+        let existed = services.exists(path);
+        services.store_file(path, png).map_err(|e| format!("{path}: {e}"))?;
+        self.paths.push(path.to_owned());
+        if existed {
+            self.spare.push(path.to_owned());
+        }
+        Ok(())
+    }
+
     /// The fill finished: keep its files.
     fn keep(mut self) -> Vec<String> {
         self.kept = true;
         std::mem::take(&mut self.paths)
     }
+}
+
+fn frame_path(dir: &std::path::Path, index: usize) -> String {
+    dir.join(format!("fill_{index:05}.png")).to_string_lossy().into_owned()
 }
 
 impl Drop for OutputFiles {
@@ -347,7 +374,7 @@ pub(crate) async fn run_plan(
     cache: &LayerCache,
     services: &dyn crate::Services,
     accel: Option<&dyn Accelerator>,
-    fill: Option<&dyn effectcraft_raster::inpaint::FillBackend>,
+    fill: Option<&dyn FillBackend>,
     progress: &mut dyn FnMut(u64, u64) -> bool,
     message: &mut dyn FnMut(&str),
 ) -> std::result::Result<Vec<String>, String> {
@@ -361,6 +388,21 @@ pub(crate) async fn run_plan(
     let r = &r;
     let ctx0 = EvalCtx { expr, ..EvalCtx::new(project, cid, comp, Tick::ZERO) };
     let times = &plan.times;
+    let opts = FillOpts { method: FillMethod::from_name(&plan.method).unwrap_or_default(), lighting: plan.lighting, ..Default::default() };
+    let cpu = effectcraft_raster::inpaint::CpuFill;
+    let backend = fill.unwrap_or(&cpu);
+    #[cfg(not(target_arch = "wasm32"))]
+    if opts.method == FillMethod::EdgeBlend {
+        return edge_blend::run(
+            plan,
+            async |t| crate::offload::in_passes(accel, |a| masked_frame(&r.with_accel(a), &ctx0.at(t), layer, w, h)).await,
+            backend,
+            services,
+            progress,
+            message,
+        )
+        .await;
+    }
     let n = times.len() as u64;
     let mut holes = Vec::with_capacity(times.len());
     #[cfg(target_arch = "wasm32")]
@@ -368,7 +410,7 @@ pub(crate) async fn run_plan(
     // Declared before the spill, so on an early return the spill is closed first and the folder
     // it was made in can be removed.
     let dir = std::path::Path::new(&plan.dir);
-    let mut written = OutputFiles { dir: dir.to_path_buf(), made_dir: !dir.exists(), paths: Vec::with_capacity(times.len()), spare: Vec::new(), kept: false };
+    let mut written = OutputFiles::new(dir, times.len());
     // Spill 32-bit floats whatever the project depth: the old in-memory path kept f32 all the
     // way through, so quantising here would change the fill (#2570, "no quality loss"). Scratch
     // lives beside the output when one is set; the default temp folder may be RAM-backed, which
@@ -390,7 +432,7 @@ pub(crate) async fn run_plan(
         }
     }
     if !holes.iter().any(|h| h.any()) {
-        return Err("the layer has no transparent area to fill: draw a mask (Subtract) around what to remove".into());
+        return Err(NO_HOLE.into());
     }
     let mut references = vec![];
     if let Some((rl, rt)) = plan.reference
@@ -402,15 +444,12 @@ pub(crate) async fn run_plan(
             references.push((k, img));
         }
     }
-    let opts = FillOpts { method: FillMethod::from_name(&plan.method).unwrap_or_default(), lighting: plan.lighting, ..Default::default() };
     message(filling_status(fill.is_some(), opts.method));
     #[cfg(target_arch = "wasm32")]
     let input_frames = Frames::Memory(frames);
     #[cfg(not(target_arch = "wasm32"))]
     let input_frames = Frames::Spilled(spill);
     let input = FillInput { frames: input_frames, holes, references };
-    let cpu = effectcraft_raster::inpaint::CpuFill;
-    let backend: &dyn effectcraft_raster::inpaint::FillBackend = fill.unwrap_or(&cpu);
     let progress = std::rc::Rc::new(std::cell::RefCell::new(progress));
     // The fill and the sink both advance the bar: a streamed frame reports ahead of the fill's own
     // progress, so both report a shared high-water mark and the bar never moves backwards.
@@ -420,7 +459,7 @@ pub(crate) async fn run_plan(
         high.set(done);
         (progress.borrow_mut())(done, n * 3)
     };
-    let paths: Vec<String> = (0..n as usize).map(|k| dir.join(format!("fill_{k:05}.png")).to_string_lossy().to_string()).collect();
+    let paths: Vec<String> = (0..n as usize).map(|k| frame_path(dir, k)).collect();
     let mut sink_error: Option<String> = None;
     let mut sink = |idx: usize, img: &Image| -> std::result::Result<(), String> {
         let r = (|| -> std::result::Result<(), String> {
@@ -430,12 +469,7 @@ pub(crate) async fn run_plan(
             if spill_probe.has_error() {
                 return Err(spill_probe.take_error().unwrap_or_else(|| "spill: read failed".to_string()));
             }
-            let existed = services.exists(&paths[idx]);
-            services.store_file(&paths[idx], &png(img)?).map_err(|e| format!("{}: {e}", paths[idx]))?;
-            written.paths.push(paths[idx].clone());
-            if existed {
-                written.spare.push(paths[idx].clone());
-            }
+            written.store(services, &paths[idx], &png(img)?)?;
             if !report(2 * n + idx as u64 + 1) {
                 return Err(crate::render_queue::CANCELLED.to_string());
             }
@@ -535,23 +569,32 @@ fn generate(s: &mut Session, p: &Value) -> Result<Value> {
     // default temp dir may live) its files use the same memory as the working set, so the
     // memory preflight counts them; disk-backed volumes get the space check below instead.
     #[cfg(not(target_arch = "wasm32"))]
-    let ram_spill = if crate::sysinfo::is_memory_backed(std::path::Path::new(&dir)) { scratch_need(times.len(), w, h) } else { 0 };
-    #[cfg(target_arch = "wasm32")]
-    let ram_spill = 0;
+    let ram_backed = crate::sysinfo::is_memory_backed(std::path::Path::new(&dir));
     let wait = b_p(p, "wait").unwrap_or(false);
     // `spawn_task` runs a fill inline on wasm, and `runs_inline` selects the pool it will use.
     let runs_inline = wait || cfg!(target_arch = "wasm32");
-    if let Some(e) = crate::sysinfo::memory()
-        .and_then(|m| memory_shortfall_with(times.len(), w, h, m.available, fill_workers(times.len(), runs_inline), opts.lighting > 0.0, ram_spill))
-    {
+    if let Some(e) = crate::sysinfo::memory().and_then(|m| {
+        #[cfg(not(target_arch = "wasm32"))]
+        if opts.method == FillMethod::EdgeBlend {
+            let need = edge_blend::memory_need(times.len(), w, h, ram_backed);
+            return memory_shortfall_for_need(times.len(), w, h, m.available, need);
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        let ram_spill = if ram_backed { scratch_need(times.len(), w, h) } else { 0 };
+        #[cfg(target_arch = "wasm32")]
+        let ram_spill = 0;
+        memory_shortfall_with(times.len(), w, h, m.available, fill_workers(times.len(), runs_inline), opts.lighting > 0.0, ram_spill)
+    }) {
         return Err(bad(c, e));
     }
     let expand = st.alpha_expansion.round().max(0.0) as usize;
     let reference = st.reference_layer.filter(|r| comp.layer(*r).is_some()).map(|r| (r, Tick::from_seconds_f64(st.reference_time.unwrap_or(0.0))));
-    // Native fills keep up to two f32 copies of the range in scratch beside the output; a volume
-    // that cannot hold them is refused before any frame is rendered (#2570 review).
+    // The temporal methods keep up to two f32 copies of the range in scratch beside the output.
+    // A volume that cannot hold them is refused before any frame is rendered (#2570 review).
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(e) = scratch_shortfall(times.len(), w, h, std::path::Path::new(&dir)) {
+    if opts.method != FillMethod::EdgeBlend
+        && let Some(e) = scratch_shortfall(times.len(), w, h, std::path::Path::new(&dir))
+    {
         return Err(bad(c, e));
     }
     let plan = FillPlan {
