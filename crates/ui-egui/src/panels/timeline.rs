@@ -2006,13 +2006,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     g.rows = rows;
     reveal_scroll(app, g);
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, g.rows_rect, g.time);
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
         comp: &comp,
-        time: g.time,
-        expr: snap_expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
