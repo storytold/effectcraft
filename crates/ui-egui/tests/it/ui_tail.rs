@@ -314,18 +314,18 @@ fn layer_style_dialog_moves_by_its_title() {
 #[test]
 fn project_panel_columns_scroll_horizontally() {
     let mut h = harness(1400.0);
-    for c in ["type", "size", "duration", "fps", "path", "comment"] {
-        effectcraft_ui_egui::panels::project::set_column(&mut h.state_mut().ui.project_columns, c, true);
-    }
+    let ui = &mut h.state_mut().ui;
+    ui.project_columns = vec!["type".into(), "comment".into()];
+    effectcraft_ui_egui::panels::project::set_column_width(ui, "type", Some(1400.0)).unwrap();
     h.run_steps(3);
     let bar = rect(&h, "project.hscroll");
-    let x0 = rect(&h, "project.sort.comment").min.x;
+    assert!(h.state().auto.find("project.sort.comment").is_none(), "Comment starts outside the visible panel");
     let name0 = rect(&h, "project.sort.name").min.x;
     drag(&mut h, pos2(bar.min.x + 4.0, bar.center().y), pos2(bar.max.x + 40.0, bar.center().y));
     h.run_steps(2);
     let s = h.state().ui.project_hscroll;
     assert!(s > 20.0, "{s}");
-    assert!(rect(&h, "project.sort.comment").min.x < x0 - 20.0);
+    assert!(rect(&h, "project.sort.comment").intersect(rect(&h, "project.columns")).is_positive(), "scrolling brings Comment into view");
     assert_eq!(rect(&h, "project.sort.name").min.x, name0, "Name stays frozen");
 }
 
