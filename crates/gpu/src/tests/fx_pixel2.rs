@@ -275,6 +275,73 @@ fn stylize() {
     env_case("ec.stylize.ccmrsmoothie", &[("flowLayer", Value::Layer(Some(9))), ("property", e(1))]);
 }
 
+/// CC Glass / CC Plastic on sparse input (a few opaque bars on a mostly transparent buffer, like
+/// a title): `fp2_bump` skips transparent pixels unless Glass displacement can move content into
+/// them, so the GPU must still match the CPU with displacement on, off and with zero height.
+#[test]
+fn bump_on_sparse_transparent_input() {
+    let Some(g) = gpu() else { return };
+    let size = [70.0, 44.0];
+    let sparse = |w: u32, h: u32| {
+        let mut img = pattern(7, w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let (x, y) = ((i % w as usize) as f64 / w as f64, (i / w as usize) as f64 / h as f64);
+            let inside = (0.2..0.35).contains(&x) && (0.25..0.75).contains(&y) || (0.55..0.8).contains(&x) && (0.4..0.6).contains(&y);
+            if !inside {
+                *px = [0.0; 4];
+            }
+        }
+        img
+    };
+    let cases: [(&str, &[(&str, Value)]); 5] = [
+        ("ec.stylize.ccglass", &[("displacement", n(0.0))]),
+        ("ec.stylize.ccglass", &[("height", n(0.0)), ("displacement", n(60.0))]),
+        ("ec.stylize.ccglass", &[("displacement", n(60.0)), ("lightType", e(1))]),
+        ("ec.stylize.ccglass", &[("displacement", n(-60.0)), ("softness", n(4.0))]),
+        ("ec.stylize.ccplastic", &[("lightType", e(1))]),
+    ];
+    for (id, vals) in cases {
+        let spec = effectcraft_effects::find(id).unwrap();
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (k, v) in vals {
+            assert!(params.values.contains_key(*k), "{id}: no {k}");
+            params.values.insert(k.to_string(), v.clone());
+        }
+        let still =
+            id == "ec.stylize.ccplastic" || vals.iter().any(|(k, v)| matches!(v, Value::Scalar(x) if *x == 0.0 && (*k == "displacement" || *k == "height")));
+        for adjustment in [false, true] {
+            for scale in [1.0, 0.5] {
+                let img = sparse((size[0] * scale) as u32, (size[1] * scale) as u32);
+                let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
+                let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
+                let cpu = (spec.render)(&ctx(), buf.clone());
+                let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None)
+                    .expect("the GPU runs the effect");
+                assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale), "{id}: geometry");
+                if still {
+                    // Nothing moves: transparent input stays transparent.
+                    for (o, i) in out.img.data.iter().zip(&buf.img.data) {
+                        if i[3] <= 0.0 {
+                            assert_eq!(*o, [0.0; 4], "{id} {vals:?} adj {adjustment} scale {scale}: transparent pixel changed");
+                        }
+                    }
+                }
+                let d = diff(&cpu.img, &out.img, 1e-3);
+                let allow = if super::boundary_flips_allowed() { (d.total as f64 * super::GL_BOUNDARY_FLIPS) as usize } else { 0 };
+                assert!(
+                    d.over <= allow,
+                    "{id} {vals:?} adj {adjustment} scale {scale}: {} of {} pixels over 1e-3 (max {}); worst {:?}",
+                    d.over,
+                    d.total,
+                    d.max,
+                    d.worst
+                );
+            }
+        }
+    }
+}
+
 #[test]
 fn keys_and_3d() {
     env_case("ec.key.innerouter", &[]);
