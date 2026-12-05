@@ -333,6 +333,25 @@ fn autosave_status(s: &mut McpServer) -> Value {
     rpc(s, 1, "initialize", json!({}))["_meta"]["effectcraftAutoSave"].clone()
 }
 
+/// Checkpoints are unsaved projects: on Unix the folders MCP auto-save makes are owner-only, and a
+/// settings folder that already exists keeps its mode.
+#[cfg(unix)]
+#[test]
+fn autosave_folders_are_owner_only() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+    let dir = autosave_test_dir("modes");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let before = mode(&dir);
+    let mut s = server().with_autosave(&dir).unwrap();
+    let base = dir.join(effectcraft_engine::autosave::AUTOSAVE_FOLDER).join("MCP");
+    assert_eq!(mode(&base) & 0o077, 0, "the MCP folder has group or other bits");
+    let folder = autosave_status(&mut s)["folder"].as_str().unwrap().to_owned();
+    assert_eq!(mode(std::path::Path::new(&folder)) & 0o077, 0, "the session folder has group or other bits");
+    assert_eq!(mode(&dir), before, "an existing settings folder keeps its mode");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
 #[test]
 fn autosave_is_durable_before_reply_and_queries_do_not_rotate() {
     let dir = autosave_test_dir("durable");
