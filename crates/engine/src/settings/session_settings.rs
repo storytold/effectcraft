@@ -122,17 +122,24 @@ impl Session {
         let accountant = effectcraft_render::memory::Accountant::global();
         let layers: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = self.layer_cache.clone();
         accountant.register(&layers);
-        accountant.set_budget(b.bytes);
-        // (what one file's decoded planes may take follows it once the RAM is read, at least the
-        // fixed limit; until then the host's reader asks when a request is over that, #3749)
-        if b.installed.is_some() {
-            effectcraft_render::memory::set_decode_limit(Some(b.bytes));
-        }
         // The process's measured memory as well (#3301: memory nobody accounts for, such as GPU
         // staging, effect buffers and the allocator's fragmentation): over the purge limit the
         // caches give way by what it is over, over the hard limit also the frames a playing
-        // preview shows next.
-        if let Some((purge_at, hard_at)) = self.prefs.process_limits(self.sys_memory) {
+        // preview shows next. On Windows both stay under what the process can still commit
+        // (#4406), and so does the caches' budget: a page file smaller than the RAM would
+        // otherwise let a render fill the caches until an allocation aborts it.
+        let limits = self.prefs.process_limits(self.sys_memory).map(|l| crate::sysinfo::fit_commit(l, crate::sysinfo::commit_ceiling()));
+        let budget = match limits {
+            Some((purge_at, _)) => b.bytes.min(usize::try_from(purge_at).unwrap_or(usize::MAX)),
+            None => b.bytes,
+        };
+        accountant.set_budget(budget);
+        // (what one file's decoded planes may take follows it once the RAM is read, at least the
+        // fixed limit; until then the host's reader asks when a request is over that, #3749)
+        if b.installed.is_some() {
+            effectcraft_render::memory::set_decode_limit(Some(budget));
+        }
+        if let Some((purge_at, hard_at)) = limits {
             accountant.set_process_memory(crate::sysinfo::process_memory, purge_at, hard_at);
         }
     }

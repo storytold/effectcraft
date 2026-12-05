@@ -919,3 +919,20 @@ fn replace_with_precomp_swaps_every_use_of_the_item_for_one_new_comp() {
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": other.0})).is_err());
     assert!(s.execute("file.replaceWithPrecomp", json!({"item": 999_999})).is_err());
 }
+
+/// #4406: on Windows the process limits stay under what the process can still commit, so a
+/// page file smaller than the RAM can't let a render fill the caches until an allocation aborts.
+#[test]
+fn the_process_limits_fit_the_commit_ceiling() {
+    use crate::sysinfo::fit_commit;
+    const GB: u64 = 1 << 30;
+    let limits = (54 * GB, 57 * GB);
+    assert_eq!(fit_commit(limits, None), limits, "unknown ceiling: unchanged");
+    assert_eq!(fit_commit(limits, Some(200 * GB)), limits, "a ceiling above the limits changes nothing");
+    let (purge, hard) = fit_commit(limits, Some(40 * GB));
+    assert_eq!(hard, 36 * GB, "a tenth under the ceiling");
+    assert_eq!(purge, hard * crate::prefs::PROCESS_PURGE_PERCENT / 100);
+    let (purge, hard) = fit_commit(limits, Some(5 * GB));
+    assert_eq!(hard, 4 * GB, "at least 1 GB under it");
+    assert!(purge < hard);
+}
