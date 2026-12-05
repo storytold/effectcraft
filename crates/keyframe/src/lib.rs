@@ -267,6 +267,29 @@ struct SpatialSeg {
 
 const ARC_N: usize = 96;
 
+thread_local! {
+    /// The last curved segment evaluated on this thread. Sampling a path (the Graph Editor's curves,
+    /// the speed read from two nearby times, consecutive frames) stays in one segment for many
+    /// evaluations in a row, and its table depends on the control points alone.
+    static LAST_SEGMENT: std::cell::RefCell<Option<SpatialSeg>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Run `f` on the segment with control points `p`, building its arc-length table unless the last
+/// segment evaluated on this thread had exactly these points (bit for bit, so the result is the
+/// same as with a fresh table).
+fn with_segment<R>(p: [[f64; 3]; 4], f: impl FnOnce(&SpatialSeg) -> R) -> R {
+    LAST_SEGMENT.with(|cell| {
+        let Ok(mut slot) = cell.try_borrow_mut() else { return f(&SpatialSeg::new(p)) };
+        let seg = match slot.take() {
+            Some(s) if s.p.iter().flatten().zip(p.iter().flatten()).all(|(a, b)| a.to_bits() == b.to_bits()) => s,
+            _ => SpatialSeg::new(p),
+        };
+        let r = f(&seg);
+        *slot = Some(seg);
+        r
+    })
+}
+
 #[cfg(test)]
 thread_local! {
     /// Arc-length tables built on this thread, so tests can tell a chord shortcut from a table walk.
@@ -572,12 +595,44 @@ pub fn flip_ease_speeds(k: &mut Keyframe, arc_speed: bool) {
 /// Muted keys are skipped, so the active neighbours interpolate as if they were not there; `None`
 /// means every key is muted (the property's static value applies).
 pub fn evaluate(keys: &[Keyframe], t: Tick, spatial: bool) -> Option<Value> {
-    if !keys.iter().any(|k| k.muted) {
+    if unmuted_around(keys, t) {
         return evaluate_active(keys, t, spatial);
     }
     // Muting is rare: skip the muted keys by reference rather than copying every key and value.
+    #[cfg(test)]
+    FILTERED.with(|n| n.set(n.get() + 1));
     let active: Vec<&Keyframe> = keys.iter().filter(|k| !k.muted).collect();
     evaluate_active(&active, t, spatial)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Evaluations on this thread that had to filter the muted keys out, so tests can tell the
+    /// direct lookup from the filtered one.
+    static FILTERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether the keys that decide the value at `t` are all unmuted, so evaluating the full list
+/// gives what evaluating only the unmuted keys would. That is the end key when `t` is at or past
+/// an end, else the two keys around `t` and their neighbours (auto tangents and auto eases read
+/// one key to each side). A muted key anywhere else changes nothing, so the keys need no
+/// filtering for it and the lookup stays a binary search.
+fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
+    let (Some(first), Some(last)) = (keys.first(), keys.last()) else { return false };
+    if t <= first.time {
+        return !first.muted;
+    }
+    // Keys sharing a time are not expected; with them the first key at `t` among the unmuted ones
+    // can differ from the first in the list, so they take the filtered path.
+    let twin = |a: usize, b: usize| keys.get(a).zip(keys.get(b)).is_some_and(|(x, y)| x.time == y.time);
+    if t >= last.time {
+        return !last.muted && !twin(keys.len().saturating_sub(2), keys.len() - 1);
+    }
+    let i = keys.partition_point(|k| k.time <= t).saturating_sub(1);
+    if i > 0 && twin(i - 1, i) {
+        return false;
+    }
+    keys.get(i.saturating_sub(1)..=(i + 2).min(keys.len() - 1)).is_some_and(|w| w.iter().all(|k| !k.muted))
 }
 
 fn evaluate_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick, spatial: bool) -> Option<Value> {
@@ -598,9 +653,11 @@ fn evaluate_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick, spatial: bool) -> O
 /// keys ([`effectcraft_geom::orientation_slerp`]) instead of blending each angle. Speeds are
 /// degrees per second along that arc. Values other than 3D vectors evaluate as [`evaluate`].
 pub fn evaluate_orientation(keys: &[Keyframe], t: Tick) -> Option<Value> {
-    if !keys.iter().any(|k| k.muted) {
+    if unmuted_around(keys, t) {
         return evaluate_orientation_active(keys, t);
     }
+    #[cfg(test)]
+    FILTERED.with(|n| n.set(n.get() + 1));
     let active: Vec<_> = keys.iter().filter(|k| !k.muted).collect();
     evaluate_orientation_active(&active, t)
 }
@@ -693,16 +750,17 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
         if straight && lin_out && lin_in {
             return a.value.with_components(&chord_at(p0, p3, x));
         }
-        let seg = SpatialSeg::new(ctrl);
-        let len = seg.length();
-        let f = if lin_out && lin_in || len <= 1e-12 {
-            x
-        } else {
-            let eo = if lin_out { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i, 0, true, true) };
-            let ei = if lin_in { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i + 1, 0, true, false) };
-            ease_progress(eo.speed * dur / len, eo.influence, ei.speed * dur / len, ei.influence, x)
-        };
-        let p = if straight { chord_at(p0, p3, f) } else { seg.at_length(f * len) };
+        let p = with_segment(ctrl, |seg| {
+            let len = seg.length();
+            let f = if lin_out && lin_in || len <= 1e-12 {
+                x
+            } else {
+                let eo = if lin_out { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i, 0, true, true) };
+                let ei = if lin_in { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i + 1, 0, true, false) };
+                ease_progress(eo.speed * dur / len, eo.influence, ei.speed * dur / len, ei.influence, x)
+            };
+            if straight { chord_at(p0, p3, f) } else { seg.at_length(f * len) }
+        });
         return a.value.with_components(&p);
     }
     if lin_out && lin_in {

@@ -754,12 +754,118 @@ fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
     a.spatial_out = [50.0, -300.0, 0.0];
     b.spatial_in = [80.0, 250.0, 0.0];
     let keys = vec![a, b];
-    for t in [0.2, 0.5, 1.0, 1.7] {
+    for (n, t) in [0.2, 0.5, 1.0, 1.7].into_iter().enumerate() {
         let mut p = [0.0; 3];
+        // The first sample builds the segment's table, the next ones in the same segment reuse it.
         let built = tables_built_by(|| p = evaluate(&keys, s(t), true).unwrap().as_vec3());
-        assert_eq!(built, 1, "t={t}");
+        assert_eq!(built, usize::from(n == 0), "t={t}");
         let want = table_position(&keys, t / 2.0);
         assert!((p[0] - want[0]).abs() < 1e-9 && (p[1] - want[1]).abs() < 1e-9, "t={t} {p:?} vs {want:?}");
     }
     assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
+}
+
+/// The numeric components of an evaluated value as bit patterns, so equal means the same floats.
+fn bits(v: Option<Value>) -> Option<Vec<u64>> {
+    v.map(|v| v.components().iter().map(|c| c.to_bits()).collect())
+}
+
+/// Evaluations on this thread that filtered out muted keys while `f` ran.
+fn filtered_by(f: impl FnOnce()) -> usize {
+    let before = FILTERED.with(std::cell::Cell::get);
+    f();
+    FILTERED.with(std::cell::Cell::get) - before
+}
+
+#[test]
+fn muted_keys_away_from_the_sample_are_not_filtered_and_change_nothing() {
+    // 40 keys a second apart; every third one an auto-Bezier key (its ease reads both neighbours), the rest
+    // with auto spatial tangents. The values wander so the path is curved.
+    let base: Vec<Keyframe> = (0..40)
+        .map(|i| {
+            let f = i as f64;
+            let mut k = Keyframe::new(s(f), Value::Vec3([f * 13.0 % 50.0, (f * 7.0).sin() * 40.0, f * 3.0 % 17.0]));
+            if i % 3 == 0 {
+                k.in_interp = Interp::Bezier;
+                k.out_interp = Interp::Bezier;
+                k.auto_bezier = true;
+            }
+            k
+        })
+        .collect();
+    let patterns: Vec<(&str, Vec<usize>)> = vec![
+        ("none", vec![]),
+        ("one", vec![30]),
+        ("long run", (10..25).collect()),
+        ("first", vec![0]),
+        ("last", vec![39]),
+        ("both ends", vec![0, 39]),
+        ("around segment 5", vec![4, 7]),
+        ("inside segment 5", vec![5]),
+        ("every third", (0..40).step_by(3).collect()),
+        ("all", (0..40).collect()),
+    ];
+    // Before the first key, on keys, between them, past the last.
+    let times: Vec<f64> = (-4..=170).map(|i| i as f64 * 0.25).collect();
+    for orientation in [false, true] {
+        let eval = |keys: &[Keyframe], t: f64| if orientation { evaluate_orientation(keys, s(t)) } else { evaluate(keys, s(t), true) };
+        for (name, muted) in &patterns {
+            let mut keys = base.clone();
+            for &i in muted {
+                keys[i].muted = true;
+            }
+            // What evaluating only the unmuted keys gives, which is what muting means.
+            let active: Vec<Keyframe> = keys.iter().filter(|k| !k.muted).cloned().collect();
+            for &t in &times {
+                assert_eq!(bits(eval(&keys, t)), bits(eval(&active, t)), "{name}, orientation {orientation}, t={t}");
+            }
+            assert_eq!(eval(&keys, 5.5).is_none(), muted.len() == 40, "{name}");
+        }
+        // Keys sharing a time: the first unmuted one at that time decides, as with the filtered list.
+        let mut twins = vec![
+            Keyframe::new(s(0.0), Value::Vec3([0.0; 3])),
+            Keyframe::new(s(1.0), Value::Vec3([10.0; 3])),
+            Keyframe::new(s(1.0), Value::Vec3([20.0; 3])),
+            Keyframe::new(s(2.0), Value::Vec3([30.0; 3])),
+        ];
+        twins[0].muted = true;
+        assert_eq!(bits(eval(&twins, 1.0)), bits(Some(Value::Vec3([10.0; 3]))), "orientation {orientation}");
+        let mut end =
+            vec![Keyframe::new(s(0.0), Value::Vec3([0.0; 3])), Keyframe::new(s(5.0), Value::Vec3([1.0; 3])), Keyframe::new(s(5.0), Value::Vec3([2.0; 3]))];
+        end[0].muted = true;
+        assert_eq!(bits(eval(&end, 5.0)), bits(Some(Value::Vec3([1.0; 3]))), "orientation {orientation}");
+        // A muted run elsewhere costs no filtering; the segments it touches still do.
+        let mut keys = base.clone();
+        keys[10..25].iter_mut().for_each(|k| k.muted = true);
+        assert_eq!(filtered_by(|| _ = eval(&keys, 5.5)), 0, "orientation {orientation}");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 30.5)), 0, "orientation {orientation}");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 8.5)), 1, "orientation {orientation}: a neighbour of the segment is muted");
+        assert_eq!(filtered_by(|| _ = eval(&keys, 12.5)), 1, "orientation {orientation}");
+    }
+}
+
+#[test]
+fn samples_in_one_curved_segment_share_an_arc_table_with_identical_results() {
+    let mut keys: Vec<Keyframe> =
+        [[0.0, 0.0], [200.0, 120.0], [330.0, -60.0], [420.0, 80.0]].iter().enumerate().map(|(i, p)| Keyframe::new(s(i as f64), Value::Vec2(*p))).collect();
+    keys[1].in_interp = Interp::Bezier;
+    keys[1].out_interp = Interp::Bezier;
+    keys[1].in_ease = vec![Ease { speed: 40.0, influence: 0.4 }];
+    keys[1].out_ease = vec![Ease { speed: 90.0, influence: 0.6 }];
+    // Along the first segment, into the second, back into the first.
+    let times: Vec<f64> = (0..30).map(|i| i as f64 * 0.03).chain((0..10).map(|i| 1.1 + i as f64 * 0.05)).chain((0..5).map(|i| 0.2 + i as f64 * 0.1)).collect();
+    // A new thread starts without a remembered table.
+    let fresh = |t: f64| {
+        let keys = keys.clone();
+        std::thread::spawn(move || bits(evaluate(&keys, s(t), true))).join().unwrap()
+    };
+    let want: Vec<_> = times.iter().map(|&t| fresh(t)).collect();
+    let mut got = vec![];
+    let built = tables_built_by(|| got = times.iter().map(|&t| bits(evaluate(&keys, s(t), true))).collect());
+    assert_eq!(got, want);
+    assert_eq!(built, 3, "first segment, second segment, first segment again");
+    // A speed reads the path just before and just after `t`: one segment, one table.
+    let k = keys.clone();
+    let built = std::thread::spawn(move || tables_built_by(|| _ = speed(&k, s(0.5), true))).join().unwrap();
+    assert_eq!(built, 1);
 }
