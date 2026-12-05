@@ -17,7 +17,7 @@ use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, pick, point_i
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 mod power_pin;
-pub use power_pin::{power_pin_domain, power_pin_pad, power_pin_partial_padding};
+pub use power_pin::{POWER_PIN_SHEET_EPSILON, power_pin_domain, power_pin_pad, power_pin_partial_padding};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
@@ -236,6 +236,8 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let unstretch = ctx.params.b("unstretch");
     let domain = power_pin_domain([x0, y0, x1, y1], [lw, lh]);
     let persp = (ctx.params.f("perspective") / 100.0).clamp(0.0, 1.0);
+    // Sheet rejection protects newly revealed content; a unit domain keeps its legacy inverse blend.
+    let guard_sheets = persp > 0.0 && domain != [0.0, 0.0, 1.0, 1.0];
     // Negative expansion reveals source content beyond the pins. Unstretch retains its layer rectangle.
     if !ctx.adjustment && !unstretch {
         let corners = corners_layer.map(|c| {
@@ -255,6 +257,8 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     let fwd = Mat3::square_to_quad(q);
     let Some(inv) = fwd.inverse() else { return b };
+    // Use the same representable source-plane coefficients that the GPU receives.
+    let sheet_row = fwd.0[2].map(|v| f64::from(v as f32));
     let src = b.img.clone();
     let (sc, off) = (b.scale, b.offset);
     let bil = move |u: f64, v: f64| -> (f64, f64) {
@@ -277,7 +281,7 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
         // The inverse's far side is another projective sheet, not an extension of the layer.
         // Reject it before blending, which could otherwise turn its UVs back into in-range samples.
-        if persp > 0.0 {
+        if guard_sheets {
             let w = inv.0[2][0] * px + inv.0[2][1] * py + inv.0[2][2];
             if w <= 0.0 {
                 return [0.0; 4];
@@ -313,8 +317,14 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
         }
         // A partial-perspective inverse can also blend a front-side output into a
         // back-facing source point. Pure bilinear pinning has no projective pole.
-        if persp > 0.0 && fwd.0[2][0] * u + fwd.0[2][1] * v + fwd.0[2][2] <= 0.0 {
-            return [0.0; 4];
+        if guard_sheets {
+            let (a, b, c) = (sheet_row[0] * u, sheet_row[1] * v, sheet_row[2]);
+            // A f32-ambiguous source plane is transparent on both backends; do not let
+            // rounding choose opposite sheets for otherwise identical GPU uniforms.
+            let tolerance = f64::from(POWER_PIN_SHEET_EPSILON) * (a.abs() + b.abs() + c.abs());
+            if a + b + c <= tolerance {
+                return [0.0; 4];
+            }
         }
         let lx = x0 + u * (x1 - x0);
         let ly = y0 + v * (y1 - y0);

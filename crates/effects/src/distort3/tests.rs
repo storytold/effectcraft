@@ -525,15 +525,17 @@ fn half_resolution_matches_scaled_geometry() {
     assert!((a - b).abs() < 0.3);
 }
 
-fn partial_pin(q: [[f64; 2]; 4], scale: f64, adjustment: bool, padding: u32, expansion: &str) -> Buf {
+fn partial_pin(q: [[f64; 2]; 4], scale: f64, adjustment: bool, padding: u32, expansions: &[(&str, f64)], perspective: f64) -> Buf {
     let size = [64.0, 40.0];
     let spec = crate::find("ec.distort.ccpowerpin").unwrap();
     let mut params = Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), crate::default_value(ps, size))).collect() };
     for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(q) {
         params.values.insert(id.to_string(), Value::Vec2(point));
     }
-    params.values.insert(expansion.to_string(), num(-60.0));
-    params.values.insert("perspective".to_string(), num(40.0));
+    for &(side, value) in expansions {
+        params.values.insert(side.to_string(), num(value));
+    }
+    params.values.insert("perspective".to_string(), num(perspective));
     let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment, env: Default::default() };
     let mut b = Buf { img: Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale };
     b.pad(padding);
@@ -556,11 +558,11 @@ fn power_pin_partial_pole_keeps_visible_pixels_in_a_compact_ordinary_buffer() {
         ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom"),
     ] {
         for scale in [1.0, 0.5] {
-            let out = partial_pin(pins, scale, false, 0, side);
+            let out = partial_pin(pins, scale, false, 0, &[(side, -60.0)], 40.0);
             assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
             // Adjustment buffers bypass extent calculation: compare every reference pixel,
             // including transparency beyond the new bounds, rather than only sharing a bound.
-            let reference = partial_pin(pins, scale, true, 64, side);
+            let reference = partial_pin(pins, scale, true, 64, &[(side, -60.0)], 40.0);
             for y in 0..reference.img.height {
                 for x in 0..reference.img.width {
                     let point = (i64::from(x) - reference.offset[0] as i64, i64::from(y) - reference.offset[1] as i64);
@@ -576,10 +578,47 @@ fn power_pin_partial_pole_keeps_visible_pixels_in_a_compact_ordinary_buffer() {
             }
         }
     }
-    let out = partial_pin(q, 1.0, false, 0, "expandTop");
+    let out = partial_pin(q, 1.0, false, 0, &[("expandTop", -60.0)], 40.0);
     assert_eq!(out.img.height - out.offset[1] as u32, 40, "the existing bottom already covers the visible result");
     assert_eq!(pin_pixel(&out, 32, -5), [0.0; 4]);
     assert!(pin_pixel(&out, 32, -1)[3] > 0.99, "front-facing expansion remains visible");
     assert!(pin_pixel(&out, 32, 4)[3] > 0.99, "front-facing quad remains visible");
     assert_eq!(pin_pixel(&out, 32, 35), [0.0; 4], "the back projective sheet remains transparent");
+}
+
+#[test]
+fn power_pin_partial_bounds_stay_compact_on_approach_to_the_pole() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    for expansion in [-49.9, -50.0, -50.1] {
+        let uv = power_pin_domain([0.0, -expansion / 100.0 * 40.0, 64.0, 40.0], [64.0, 40.0]);
+        assert!(power_pin_pad(q, uv, 0.4, [64, 40]) < 64, "expansion {expansion}");
+        let out = partial_pin(q, 1.0, false, 0, &[("expandTop", expansion)], 40.0);
+        assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
+        assert!(pin_pixel(&out, 32, -1)[3] > 0.99, "front expansion at {expansion}");
+    }
+}
+
+#[test]
+fn power_pin_unextended_domains_keep_the_legacy_partial_mapping() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    let cases: &[&[(&str, f64)]] = &[&[("expandTop", 0.0)], &[("expandTop", 10.0)], &[("expandTop", -100.0), ("expandBottom", -100.0)]];
+    for &expansions in cases {
+        let out = partial_pin(q, 1.0, false, 0, expansions, 60.0);
+        assert!(pin_pixel(&out, 32, 18)[3] > 0.99, "the legacy blended source lies inside the layer: {expansions:?}");
+    }
+}
+
+#[test]
+fn power_pin_source_sheet_boundary_uses_a_shared_precision_band() {
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    for (delta, opaque) in [(-1e-9, false), (1e-9, false), (-1e-7, false), (1e-7, false), (-1e-4, false), (1e-4, true)] {
+        let fraction = 2.0 / 3.0 + delta;
+        let out = partial_pin(q, 1.0, true, 16, &[("expandTop", -60.0)], fraction * 100.0);
+        let alpha = pin_pixel(&out, 32, -6)[3];
+        if opaque {
+            assert!(alpha > 0.99, "unambiguous front side: delta {delta}, alpha {alpha}");
+        } else {
+            assert_eq!(alpha, 0.0, "back-facing and f32-ambiguous samples remain transparent: delta {delta}");
+        }
+    }
 }

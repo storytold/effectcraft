@@ -2,6 +2,11 @@
 
 use effectcraft_geom::{Mat3, vec2};
 
+/// Relative source-plane rounding allowance, shared with the GPU uniform. Four f32
+/// epsilons cover storage and the two products/additions of the three-term plane dot.
+/// Only ambiguous samples in an extended source domain use this transparent boundary band.
+pub const POWER_PIN_SHEET_EPSILON: f32 = 4.0 * f32::EPSILON;
+
 /// `(min u, min v, max u, max v)` retaining the quad and layer content a negative expansion reveals.
 /// Crossed and zero-size source axes keep their existing unit-domain behavior.
 pub fn power_pin_domain(rect: [f64; 4], size: [f64; 2]) -> [f64; 4] {
@@ -86,14 +91,14 @@ pub fn power_pin_partial_padding(q: [[f64; 2]; 4], uv: [f64; 4], perspective: f6
     }
     let (mut low, mut high) = (uv[axis] - 1e-9, uv[axis + 2] + 1e-9);
     let pole = -1.0 / h;
-    if !(low <= pole && pole <= high) {
-        return None;
-    }
     // The sampling guard retains only the source's front projective sheet.
     if h > 0.0 {
         low = low.max(pole);
     } else {
         high = high.min(pole);
+    }
+    if low > high {
+        return None;
     }
     // In bilinear coordinates b, the projective coordinate is k*b/(1+(k-1)*b).
     // On the front output sheet its partial inverse blend is strictly increasing:

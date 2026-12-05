@@ -454,7 +454,7 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             var u = r0.x * x + r0.y * y + r0.z;
             var v = r1.x * x + r1.y * y + r1.z;
             let w = r2.x * x + r2.y * y + r2.z;
-            // As on the CPU, blending must not bring the inverse's back sheet into the source domain.
+            // In an extended domain, blending must not bring the inverse's back sheet into the source.
             if (P.f[11].w > 0.0 && w <= 0.0) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
@@ -504,8 +504,12 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             u = clamp(u, bounds.x, bounds.z);
             v = clamp(v, bounds.y, bounds.w);
             // The blended source must remain front-facing too; bilinear pinning has no pole.
-            let forward_w = P.f[11].x * u + P.f[11].y * v + P.f[11].z;
-            if (P.f[11].w > 0.0 && forward_w <= 0.0) {
+            let terms = vec3<f32>(P.f[11].x * u, P.f[11].y * v, P.f[11].z);
+            let forward_w = terms.x + terms.y + terms.z;
+            // The shared rounding allowance makes an ambiguous source plane transparent,
+            // using the same absolute-term scale as the CPU's representable plane dot.
+            let tolerance = P.f[9].z * (abs(terms.x) + abs(terms.y) + abs(terms.z));
+            if (P.f[11].w > 0.0 && forward_w <= tolerance) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
             }

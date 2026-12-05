@@ -444,21 +444,24 @@ fn power_pin_partial_pole_ordinary_buffer_matches_cpu() {
     let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
     let size = [64.0, 40.0];
     let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
-    for (pins, side) in [
-        (q, "expandTop"),
-        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop"),
-        (q.map(|[x, y]| [64.0 - x, y]), "expandTop"),
-        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop"),
-        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop"),
-        ([q[0], q[3], q[2], q[1]], "expandLeft"),
-        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom"),
+    for (pins, side, expansion) in [
+        (q, "expandTop", -60.0),
+        (q, "expandTop", -49.9),
+        (q, "expandTop", -50.0),
+        (q, "expandTop", -50.1),
+        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [64.0 - x, y]), "expandTop", -60.0),
+        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop", -60.0),
+        ([q[0], q[3], q[2], q[1]], "expandLeft", -60.0),
+        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom", -60.0),
     ] {
         let mut params =
             effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
         for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(pins) {
             params.values.insert(id.to_string(), pt(point[0], point[1]));
         }
-        params.values.insert(side.to_string(), n(-60.0));
+        params.values.insert(side.to_string(), n(expansion));
         params.values.insert("perspective".to_string(), n(40.0));
         for scale in [1.0, 0.5] {
             let input = effectcraft_effects::Buf {
@@ -475,5 +478,55 @@ fn power_pin_partial_pole_ordinary_buffer_matches_cpu() {
             let difference = diff(&cpu.img, &out.img, 1e-3);
             assert_eq!(difference.over, 0, "pins {pins:?}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
         }
+    }
+}
+
+#[test]
+fn power_pin_unextended_and_source_boundary_cases_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let pivot = 2.0_f64 / 3.0;
+    let cases = [
+        (0.0, 0.0, 60.0, false, 18_i64, true),
+        (10.0, 0.0, 60.0, false, 18, true),
+        (-100.0, -100.0, 60.0, false, 18, true),
+        (-60.0, 0.0, (pivot - 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-4) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-4) * 100.0, true, -6, true),
+    ];
+    for (top, bottom, perspective, adjustment, y, opaque) in cases {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(top)),
+            ("expandBottom", n(bottom)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        let mut input = effectcraft_effects::Buf { img: effectcraft_raster::Image::filled(64, 40, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale: 1.0 };
+        if adjustment {
+            input.pad(16);
+        }
+        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment, env: Default::default() };
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+        let cpu = (spec.render)(&ctx(), input);
+        assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+        let alpha = out.img.get(32 + out.offset[0] as i64, y + out.offset[1] as i64)[3];
+        if opaque {
+            assert!(alpha > 0.99, "top {top}, bottom {bottom}, perspective {perspective}: {alpha}");
+        } else {
+            assert_eq!(alpha, 0.0, "top {top}, perspective {perspective}");
+        }
+        let difference = diff(&cpu.img, &out.img, 1e-3);
+        assert_eq!(difference.over, 0, "top {top}, bottom {bottom}, perspective {perspective}: max {} at {:?}", difference.max, difference.worst);
     }
 }
