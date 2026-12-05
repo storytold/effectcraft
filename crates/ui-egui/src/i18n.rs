@@ -37,8 +37,114 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
+/// Indian language codes gated on runtime catalog loading.
+const INDIAN_CODES: [&str; 6] = ["bn", "gu", "mr", "pa", "ta", "te"];
+
+include!(concat!(env!("OUT_DIR"), "/indian_catalogs.rs"));
+
+/// Optional Indian language menu catalogs loaded dynamically on native or registered by a consumer.
+static INDIAN_CATALOGS: [std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]>; 6] = [const { std::sync::OnceLock::new() }; 6];
+
+/// Bundled or runtime-loaded TSV catalogs for Indian languages, keyed by English source text.
+static INDIAN_TSV_CATALOGS: [std::sync::OnceLock<std::collections::HashMap<String, String>>; 6] = [const { std::sync::OnceLock::new() }; 6];
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_INDIAN_CATALOGS: std::cell::Cell<[Option<&'static [(&'static str, &'static str, &'static str)]>; 6]> = const { std::cell::Cell::new([None; 6]) };
+}
+
+fn indian_index(code: &str) -> Option<usize> {
+    INDIAN_CODES.iter().position(|c| *c == code)
+}
+
+/// Whether `code` is one of the optional Indian language catalogs.
+pub(crate) fn is_indian_language(code: &str) -> bool {
+    indian_index(code).is_some()
+}
+
+/// Registers an Indian language menu catalog. Returns whether registration succeeded.
+#[allow(dead_code)]
+pub(crate) fn set_indian_catalog(code: &str, catalog: &'static [(&'static str, &'static str, &'static str)]) -> bool {
+    indian_index(code).is_some_and(|i| INDIAN_CATALOGS[i].set(catalog).is_ok())
+}
+
+fn unescape_tsv(col: &str) -> String {
+    let mut out = String::with_capacity(col.len());
+    let mut chars = col.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn parse_tsv_into(map: &mut std::collections::HashMap<String, String>, tsv: &str) {
+    for line in tsv.trim_start_matches('\u{feff}').lines() {
+        let line = line.strip_suffix('\r').unwrap_or(line);
+        if line.trim().is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(ctx), Some(src), Some(tr), None) = (cols.next(), cols.next(), cols.next(), cols.next()) else {
+            continue;
+        };
+        if ctx.is_empty() && !tr.is_empty() {
+            map.insert(unescape_tsv(src), unescape_tsv(tr));
+        }
+    }
+}
+
+/// Registers an Indian language catalog from TSV content (`common.tsv` + `effectcraft.tsv`).
+pub(crate) fn register_indian_tsv(code: &str, common_tsv: &str, app_tsv: &str) -> bool {
+    let Some(i) = indian_index(code) else { return false };
+    let mut map = std::collections::HashMap::new();
+    parse_tsv_into(&mut map, common_tsv);
+    parse_tsv_into(&mut map, app_tsv);
+    if map.is_empty() {
+        return false;
+    }
+    INDIAN_TSV_CATALOGS[i].set(map).is_ok()
+}
+
+/// Connects any Indian language TSV catalogs bundled at build time (`CRAFT_I18N_DIR`) on native startup.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn init_bundled_indian_catalogs() {
+    for &(code, common, app) in BUNDLED_INDIAN_CATALOGS {
+        let _ = register_indian_tsv(code, common, app);
+    }
+}
+
+/// Looks up `source` in a registered Indian language TSV catalog.
+pub(crate) fn indian_tsv_tr(language: &str, source: &str) -> Option<&'static str> {
+    let i = indian_index(language)?;
+    INDIAN_TSV_CATALOGS[i].get().and_then(|m| m.get(source).map(String::as_str))
+}
+
+/// Whether an Indian language catalog has been loaded into the runtime.
+pub(crate) fn has_indian_catalog(code: &str) -> bool {
+    let Some(i) = indian_index(code) else { return false };
+    #[cfg(test)]
+    if TEST_INDIAN_CATALOGS.with(|c| c.get()[i].is_some()) {
+        return true;
+    }
+    INDIAN_CATALOGS[i].get().is_some() || INDIAN_TSV_CATALOGS[i].get().is_some()
+}
+
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 20] =
+    ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "bn", "gu", "mr", "pa", "ta", "te", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
@@ -52,6 +158,9 @@ pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
 /// Resolve the interface language for `stored` preference on a specific platform (`is_web`).
 pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
     if stored == "ar" && (is_web || !has_arabic_catalog()) {
+        return "en";
+    }
+    if is_indian_language(stored) && (is_web || !has_indian_catalog(stored)) {
         return "en";
     }
     if stored == "system" {
@@ -184,7 +293,7 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
 /// rather than draw boxes; `?lang=` and a language chosen in Settings still select them.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn web_draws(language: &str) -> bool {
-    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar")
+    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar" | "bn" | "gu" | "mr" | "pa" | "ta" | "te")
 }
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
@@ -206,6 +315,12 @@ fn supported(locale: Option<&str>) -> &'static str {
         "de" => "de",
         "fr" => "fr",
         "sv" => "sv",
+        "bn" if has_indian_catalog("bn") => "bn",
+        "gu" if has_indian_catalog("gu") => "gu",
+        "mr" if has_indian_catalog("mr") => "mr",
+        "pa" if has_indian_catalog("pa") => "pa",
+        "ta" if has_indian_catalog("ta") => "ta",
+        "te" if has_indian_catalog("te") => "te",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
         "zh" => {
@@ -258,7 +373,10 @@ pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) ->
             _ => {}
         }
     }
-    menu_catalog(language).map_or(source, |catalog| lookup(catalog, command, source))
+    if let Some(catalog) = menu_catalog(language) {
+        return lookup(catalog, command, source);
+    }
+    indian_tsv_tr(language, source).unwrap_or(source)
 }
 
 /// The menu catalog for `language`; `None` for English.
@@ -269,6 +387,13 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
             return Some(cat);
         }
         return ARABIC_CATALOG.get().copied();
+    }
+    if let Some(i) = indian_index(language) {
+        #[cfg(test)]
+        if let Some(cat) = TEST_INDIAN_CATALOGS.with(|c| c.get()[i]) {
+            return Some(cat);
+        }
+        return INDIAN_CATALOGS[i].get().copied();
     }
     Some(match language {
         "ja" => JAPANESE,
@@ -9077,7 +9202,7 @@ mod tests {
             keys(&parse(TREE, mac).unwrap(), &mut actual);
         }
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || is_indian_language(code)) && menu_catalog(code).is_none() {
                 continue;
             }
             let catalog = menu_catalog(code).unwrap_or_else(|| panic!("{code}: missing shipped menu catalog"));
@@ -9386,7 +9511,7 @@ mod tests {
         let closed_path = menu_entry("path.toggleClosed", "Closed");
         let undo = menu_entry("edit.undo", "Undo");
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || is_indian_language(code)) && menu_catalog(code).is_none() {
                 continue;
             }
             assert!(menu_catalog(code).is_some(), "{code}: missing shipped menu catalog");
@@ -9465,5 +9590,96 @@ mod tests {
 
         set_current("en");
         assert!(!is_rtl());
+    }
+
+    #[test]
+    fn web_indian_preferences_fall_back_to_english() {
+        for code in INDIAN_CODES {
+            assert_eq!(resolve_language(code, true), "en", "{code}");
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            app.session.execute("prefs.set", json!({"key": "general.language", "value": code})).unwrap();
+            assert_eq!(resolve_language(&app.session.prefs.general.language, true), "en", "{code}");
+        }
+    }
+
+    #[test]
+    fn native_indian_languages_are_gated_on_catalog_and_verify_real_translations() {
+        static TEST_NEW_COMP: &[(&str, &str)] = &[
+            ("bn", "নতুন কম্পোজিশন..."),
+            ("gu", "નવું કમ્પોઝિશન..."),
+            ("mr", "नवीन कम्पोझिशन..."),
+            ("pa", "ਨਵਾਂ ਕੰਪੋਜ਼ੀਸ਼ਨ..."),
+            ("ta", "புதிய கலவை..."),
+            ("te", "కొత్త కంపోజిషన్..."),
+        ];
+        for (i, &(code, translated)) in TEST_NEW_COMP.iter().enumerate() {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            assert!(!is_rtl_language(code));
+            if !has_indian_catalog(code) {
+                assert_eq!(resolve_language(code, false), "en", "{code} without catalog");
+            }
+
+            let cat: &'static [(&'static str, &'static str, &'static str)] = match i {
+                0 => &[("comp.new", "New Composition...", "নতুন কম্পোজিশন...")],
+                1 => &[("comp.new", "New Composition...", "નવું કમ્પોઝિશન...")],
+                2 => &[("comp.new", "New Composition...", "नवीन कम्पोझिशन...")],
+                3 => &[("comp.new", "New Composition...", "ਨਵਾਂ ਕੰਪੋਜ਼ੀਸ਼ਨ...")],
+                4 => &[("comp.new", "New Composition...", "புதிய கலவை...")],
+                _ => &[("comp.new", "New Composition...", "కొత్త కంపోజిషన్...")],
+            };
+            struct Reset([Option<&'static [(&'static str, &'static str, &'static str)]>; 6]);
+            impl Drop for Reset {
+                fn drop(&mut self) {
+                    TEST_INDIAN_CATALOGS.with(|c| c.set(self.0));
+                }
+            }
+            let prev = TEST_INDIAN_CATALOGS.with(|c| {
+                let old = c.get();
+                let mut next = old;
+                next[i] = Some(cat);
+                c.set(next);
+                old
+            });
+            let _reset = Reset(prev);
+            assert!(has_indian_catalog(code), "{code}");
+            assert_eq!(resolve_language(code, false), code);
+
+            set_current(code);
+            app.session.execute("prefs.set", json!({"key": "general.language", "value": code})).unwrap();
+            assert!(!is_rtl());
+            assert_eq!(language(&app), code);
+            assert_eq!(label(&app, "comp.new", "New Composition..."), translated);
+            set_current("en");
+        }
+    }
+
+    #[test]
+    fn native_startup_registers_indian_tsv_catalog_and_shows_in_preferences() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        if !has_indian_catalog("ta") {
+            let ta_app = "# தமிழ் (ta) interface catalog for EffectCraft.\n\n\tNew Composition...\tபுதிய கலவை...\n\tSettings\tஅமைப்புகள்\n";
+            assert!(register_indian_tsv("ta", "", ta_app));
+        }
+        assert!(has_indian_catalog("ta"));
+        assert_eq!(resolve_language("ta", false), "ta");
+        assert_eq!(resolve_language("ta", true), "en");
+
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "ta"})).unwrap();
+        set_current("ta");
+        assert_eq!(language(&app), "ta");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), "புதிய கலவை...");
+        assert_eq!(tr("Settings"), "அமைப்புகள்");
+
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let tokens = crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark);
+        crate::theme::install(&ctx, &tokens, language(&app));
+        crate::panels::settings::open(&mut app, "general");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {
+            crate::panels::settings::show(&mut app, &ctx, &tokens);
+        });
+        out.textures_delta.clear();
+        assert!(app.auto.find("settings.general.language").is_some());
+        set_current("en");
     }
 }

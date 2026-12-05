@@ -106,7 +106,12 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
 
 /// The effect's name to draw: the catalog row for `id`, else the registry's `english`.
 pub(crate) fn name(id: &str, english: &str) -> String {
-    catalog(current()).and_then(|c| c.row(id)).map_or_else(|| english.to_string(), |(_, translated)| translated.to_string())
+    catalog(current())
+        .and_then(|c| c.row(id))
+        .map(|(_, translated)| translated)
+        .or_else(|| super::indian_tsv_tr(super::ui::current(), english))
+        .unwrap_or(english)
+        .to_string()
 }
 
 /// The characters of `language`'s effect names and category labels, so the interface's font probe
@@ -148,7 +153,7 @@ pub(crate) fn group(id: &str, stored: &str) -> String {
 /// The label to draw for the effect category `source` (the generated Effect menu's submenus and
 /// Effects & Presets' folder rows), else `source`.
 pub(crate) fn category(source: &str) -> String {
-    catalog(current()).and_then(|c| c.category(source)).map_or_else(|| source.to_string(), str::to_string)
+    catalog(current()).and_then(|c| c.category(source)).or_else(|| super::indian_tsv_tr(super::ui::current(), source)).unwrap_or(source).to_string()
 }
 
 /// Does effect `id` (`english` when the language has no row) match the Effects & Presets search
