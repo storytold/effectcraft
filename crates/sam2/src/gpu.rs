@@ -394,14 +394,46 @@ impl Gpu {
                 &dummy_res
             }
         };
-        self.run(
-            if b.f16 { "matmul_w16" } else { "matmul" },
-            &[(0, a), (1, b), (2, bias), (3, c), (4, res)],
-            &params,
-            (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?, u32_of(op.batch, "batch")?),
-        );
+        let entry = if b.f16 { "matmul_w16" } else { "matmul" };
+        let groups = (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?);
+        let splits = split_k(op.m, op.n, op.k, op.batch);
+        // the raw partial sums of the splits, [batch * splits, m, n]; without the room for them, one pass
+        let partial = if splits > 1 {
+            op.batch.checked_mul(splits).and_then(|v| v.checked_mul(op.m)?.checked_mul(op.n)).and_then(|len| self.zeros(len).ok())
+        } else {
+            None
+        };
+        let Some(partial) = partial else {
+            self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch, "batch")?));
+            return Ok(());
+        };
+        let mut params = params.to_vec();
+        params.extend([u32_of(splits, "splits")?, u32_of(op.k.div_ceil(splits).next_multiple_of(16), "split")?]);
+        self.run(entry, &[(0, a), (1, b), (2, bias), (3, &partial), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch * splits, "batch")?));
+        let elements = op.batch * op.m * op.n;
+        let gx = elements.div_ceil(256).clamp(1, 65535);
+        let grid = (u32_of(gx, "groups")?, u32_of(elements.div_ceil(256).div_ceil(gx).max(1), "groups")?, 1);
+        self.run("matmul_reduce", &[(0, &partial), (2, bias), (3, c), (4, res)], &params, grid);
         Ok(())
     }
+}
+
+/// Workgroups (64 x 64 tiles of C) a matrix product should have to keep a large GPU busy.
+const BUSY_GROUPS: usize = 1024;
+/// The least k one split of a matrix product covers.
+const MIN_SPLIT_K: usize = 256;
+
+/// Into how many parts a matrix product splits its k (1: none). A product with few output tiles and a long k, like
+/// attention's `scores . v` (4096 x 256 outputs, 28736 long), would leave most of a large GPU idle: each split of k
+/// runs as its own workgroups, and a second pass sums them.
+fn split_k(m: usize, n: usize, k: usize, batch: usize) -> usize {
+    let tiles = m.div_ceil(64) * n.div_ceil(64) * batch;
+    let splits = BUSY_GROUPS.div_ceil(tiles.max(1)).min(k / MIN_SPLIT_K);
+    if splits < 2 || batch * splits > 65535 {
+        return 1;
+    }
+    // the splits actually needed once each covers a multiple of 16
+    k.div_ceil(k.div_ceil(splits).next_multiple_of(16))
 }
 
 pub mod encoder;

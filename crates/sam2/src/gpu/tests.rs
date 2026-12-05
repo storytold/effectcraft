@@ -212,6 +212,36 @@ fn matmul_with_transposed_operands_bias_activation_and_residual() {
 }
 
 #[test]
+fn matmul_split_over_k_matches_the_definition() {
+    // attention's `scores . v` against a full memory bank splits its k; so does this small product with a long k
+    assert!(split_k(4096, 256, 28736, 1) > 1 && split_k(65536, 288, 96, 1) == 1);
+    let Some(g) = gpu() else { return };
+    // k not a multiple of the 16-deep step nor of the split, two batches, B a weight stored [n, k], the epilogue, and
+    // C inside a wider buffer (an offset and a row stride wider than n, as the encoder's per-head attention output)
+    let (m, n, k, batch) = (70, 90, 3001, 2);
+    let (c_off, c_row) = (3, n + 7);
+    let splits = split_k(m, n, k, batch);
+    assert!(splits > 1 && k % k.div_ceil(splits).next_multiple_of(16) != 0, "{splits} splits");
+    let len = c_off + batch * m * c_row;
+    let (av, wv, bias, res) = (noise(batch * m * k, 7), noise(batch * n * k, 8), noise(n, 9), noise(len, 10));
+    let (a, w, bi, r) = (g.upload(&av), g.upload(&wv), g.upload(&bias), g.upload(&res));
+    let before = vec![7.0f32; len];
+    let c = g.upload(&before);
+    let sa = Strides { offset: 0, batch: m * k, row: k, col: 1 };
+    let sb = Strides { offset: 0, batch: n * k, row: 1, col: k };
+    let sc = Strides { offset: c_off, batch: m * c_row, row: c_row, col: 1 };
+    g.matmul(&Matmul { m, n, k, batch, a: (&a, sa), b: (&w, sb), bias: Some(&bi), c: (&c, sc), residual: Some(&r), alpha: 0.5, act: Act::Gelu }).unwrap();
+    g.flush().unwrap();
+    // the product where C's strides put it, the gaps between its rows untouched
+    let mut want = before;
+    for (i, v) in naive(&av, sa, &wv, sb, m, n, k, batch).iter().enumerate() {
+        let at = c_off + (i / n) * c_row + i % n;
+        want[at] = gelu(v * 0.5 + bias[i % n]) + res[at];
+    }
+    assert_close(&g.download(&c).unwrap(), &want, 2e-4 * (k as f32).sqrt(), "split k");
+}
+
+#[test]
 fn matmul_refuses_operands_that_overrun_their_buffers() {
     let Some(g) = gpu() else { return };
     let (a, b, c) = (g.upload(&[1.0; 6]), g.upload(&[1.0; 6]), g.zeros(4).unwrap());
@@ -423,8 +453,14 @@ fn convolutions_and_the_layernorm_gelu_epilogue_match_candle() {
 #[test]
 fn half_precision_weights_give_the_same_product_to_half_precision() {
     let Some(g) = gpu() else { return };
-    // odd sizes: the last word holds one value; the weight is a linear layer's [n, k]
-    let (m, n, k) = (70, 91, 41);
+    // odd sizes: the last word holds one value; the weight is a linear layer's [n, k]; the long k splits
+    assert!(split_k(70, 91, 41, 1) == 1 && split_k(70, 91, 1041, 1) > 1);
+    for k in [41, 1041] {
+        half_precision_case(&g, 70, 91, k);
+    }
+}
+
+fn half_precision_case(g: &Gpu, m: usize, n: usize, k: usize) {
     let (av, wv) = (noise(m * k, 3), noise(n * k, 4));
     let (a, w16, w32) = (g.upload(&av), g.upload_f16(&wv), g.upload(&wv));
     assert!(w16.f16 && w16.len == n * k);
@@ -449,6 +485,7 @@ fn half_precision_weights_give_the_same_product_to_half_precision() {
     g.flush().unwrap();
     let (got, want) = (g.download(&c16).unwrap(), g.download(&c32).unwrap());
     // f16 keeps 11 bits: each weight is off by at most 2^-11 relative
+    assert_close(&want, &naive(&av, Strides::row_major(k), &wv, sb, m, n, k, 1), 2e-4 * (k as f32).sqrt(), "f32 weights");
     assert_close(&got, &want, 2e-3 * (k as f32).sqrt(), "f16 vs f32 weights");
     assert!(got != want, "the weights really were rounded to half precision");
 }
