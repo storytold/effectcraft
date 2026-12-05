@@ -69,6 +69,7 @@ impl EffectcraftApp {
             synthetic_in_flight: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
+            last_active_comp: None,
             control_rx: None,
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,

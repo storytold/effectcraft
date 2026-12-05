@@ -386,6 +386,8 @@ pub struct EffectcraftApp {
     synthetic_in_flight_events: Vec<egui::Event>,
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
+    /// The active composition the frame cache was last focused on (`Frames::focus_comp`).
+    last_active_comp: Option<ItemId>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
     /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
     #[cfg(not(target_arch = "wasm32"))]
