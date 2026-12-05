@@ -532,10 +532,7 @@ fn power_pin_unextended_and_source_boundary_cases_match_cpu() {
         // The regression is this source-sheet decision; ordinary pin fixtures above
         // retain the full-frame comparison without adding unrelated f32 edge cases here.
         for channel in 0..4 {
-            assert!(
-                (pixel[channel] - reference[channel]).abs() <= 1e-3,
-                "top {top}, bottom {bottom}, perspective {perspective}: {pixel:?} vs {reference:?}"
-            );
+            assert!((pixel[channel] - reference[channel]).abs() <= 1e-3, "top {top}, bottom {bottom}, perspective {perspective}: {pixel:?} vs {reference:?}");
         }
     }
 }
