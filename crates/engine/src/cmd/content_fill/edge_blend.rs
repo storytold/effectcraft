@@ -74,7 +74,8 @@ pub(super) async fn run(
     let mut staged: Option<StagedPngs> = None;
     // The existing sequence can itself be an input, including through a precomp. Preserve the
     // read-before-overwrite order for a reused destination.
-    let dir_exists = !written.made_dir || services.exists(&plan.dir);
+    // An empty output directory produces bare paths in the current directory.
+    let dir_exists = dir.as_os_str().is_empty() || !written.made_dir || services.exists(&plan.dir);
     let overwrites = dir_exists && (0..plan.times.len()).any(|index| services.exists(&frame_path(dir, index)));
     let mut found_hole = false;
     let mut done = 0;
