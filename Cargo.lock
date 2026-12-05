@@ -2987,6 +2987,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "ndarray",
  "rayon",
+ "sha2",
 ]
 
 [[package]]
