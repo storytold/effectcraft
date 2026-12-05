@@ -230,6 +230,35 @@ fn solids_and_items() {
     assert_eq!(rs.solid_rgb(), Some([1.0, 0.5, 0.25]));
 }
 
+/// #4130: After Effects crashes when it saves a project whose solid `opti` has version 0 and
+/// length 0. Every solid written (a solid layer's and the hidden solid of a null layer) carries
+/// the header After Effects writes: "Soli", version 9, its own size.
+#[test]
+fn solid_options_carry_the_version_and_size_after_effects_writes() {
+    fn solid_optis(cs: &[effectcraft_aep::Chunk<'_>], out: &mut Vec<Vec<u8>>) {
+        for c in cs {
+            if c.is_list(b"Pin ")
+                && let Some(opti) = c.child(b"opti").and_then(|o| o.bytes())
+                && opti.starts_with(b"Soli")
+            {
+                out.push(opti.to_vec());
+            }
+            solid_optis(c.children(), out);
+        }
+    }
+    let (mut p, c, _) = simple();
+    add_layer(&mut p, c, "N", LayerSource::Null, (100, 100));
+    let exported = export_all(&p);
+    let file = parse(&exported.bytes).expect("parse");
+    let mut optis = Vec::new();
+    solid_optis(&file.chunks, &mut optis);
+    assert_eq!(optis.len(), 2, "the solid and the null's hidden solid");
+    for opti in optis {
+        assert_eq!(opti.len(), 282);
+        assert_eq!(opti[..10], [0x53, 0x6f, 0x6c, 0x69, 0x00, 0x09, 0x00, 0x00, 0x01, 0x1a]);
+    }
+}
+
 fn transform_of(bytes: &[u8]) -> (effectcraft_aep::Transform, Vec<(String, Vec<(i32, Option<Interpolation>, Option<Interpolation>, Vec<f64>)>)>) {
     let file = parse(bytes).expect("parse");
     let view = effectcraft_aep::Project::new(&file).expect("project");

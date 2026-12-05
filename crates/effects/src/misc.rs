@@ -94,11 +94,56 @@ fn directional(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Radial Blur with its samples jittered per pixel (Random Seed): each pixel shifts its whole
+/// sample ladder by up to half a step (either way), a different shift for each seed, which
+/// trades the ladder's banding for fine noise. A zoom sample never crosses the centre (its
+/// scale stays at or above 0, as in the evenly spaced blur).
+fn radial_jittered(img: &Image, center: (f64, f64), amount: f64, zoom: bool, seed: u32) -> Image {
+    use effectcraft_raster::{RADIAL_BLUR_SAMPLES as N, radial_blur_spin_degrees, radial_blur_zoom_scale};
+    if amount.abs() < 1e-6 {
+        return img.clone();
+    }
+    // One step of the ladder (the samples are evenly spaced).
+    let step = if zoom {
+        radial_blur_zoom_scale(1, amount) - radial_blur_zoom_scale(0, amount)
+    } else {
+        radial_blur_spin_degrees(1, amount) - radial_blur_spin_degrees(0, amount)
+    };
+    let mut out = Image::new(img.width, img.height);
+    let (maxx, maxy) = ((img.width as f64 - 0.5).max(0.5), (img.height as f64 - 0.5).max(0.5));
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let (vx, vy) = (x as f64 + 0.5 - center.0, y as f64 + 0.5 - center.1);
+            let j = crate::util::hash1(x as u32, y as u32, seed) as f64 - 0.5;
+            let mut acc = [0.0f32; 4];
+            for i in 0..N {
+                let (sx, sy) = if zoom {
+                    let k = (radial_blur_zoom_scale(i, amount) + j * step).max(0.0);
+                    (center.0 + vx * k, center.1 + vy * k)
+                } else {
+                    let deg = radial_blur_spin_degrees(i, amount) + j * step;
+                    let (s, c) = deg.to_radians().sin_cos();
+                    (center.0 + vx * c - vy * s, center.1 + vx * s + vy * c)
+                };
+                let p = img.sample_bilinear(sx.clamp(0.5, maxx), sy.clamp(0.5, maxy));
+                for ch in 0..4 {
+                    acc[ch] += p[ch];
+                }
+            }
+            *px = acc.map(|v| v / N as f32);
+        }
+    });
+    out
+}
+
 fn radial(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("amount");
     let zoom = ctx.params.e("type") == 1;
     let c = b.to_px(ctx.params.v2("center"));
-    b.img = effectcraft_raster::radial_blur(&b.img, c, if zoom { amt / 100.0 } else { amt }, zoom);
+    let amount = if zoom { amt / 100.0 } else { amt };
+    // Random Seed 0 (the default) is the plain evenly spaced blur.
+    let seed = ctx.params.f("randomSeed").round() as i64;
+    b.img = if seed == 0 { effectcraft_raster::radial_blur(&b.img, c, amount, zoom) } else { radial_jittered(&b.img, c, amount, zoom, seed as u32) };
     b
 }
 
@@ -817,6 +862,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("type", "Type", Value::Enum(0), popup(&["Spin", "Zoom"])),
                 // Our blur is always fully anti-aliased; the choice is kept for compatibility.
                 p("antialiasing", "Antialiasing (Best Quality)", Value::Enum(0), popup(&["Low", "High"])),
+                p("randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
             ],
             radial,
         ),

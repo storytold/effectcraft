@@ -1168,6 +1168,22 @@ fn autosave_tick_waits_for_the_interval_and_changes() {
 }
 
 #[test]
+fn autosave_paths_alias_only_the_same_file() {
+    let d = tmp("alias");
+    let project = d.join("Live.ecproj");
+    std::fs::write(&project, b"{}").unwrap();
+    assert!(autosave::paths_alias(&project, &project));
+    assert!(autosave::paths_alias(&project, &d.join(".").join("Live.ecproj")), "a dotted path names the same file");
+    if cfg!(windows) {
+        let shouty = std::path::PathBuf::from(project.to_string_lossy().to_uppercase().replace('\\', "/"));
+        assert!(autosave::paths_alias(&project, &shouty), "case and slash style do not matter on Windows");
+    }
+    let recovery = d.join(autosave::AUTOSAVE_FOLDER).join(autosave::file_name("Live", 1));
+    assert!(!autosave::paths_alias(&project, &recovery), "a recovery copy is a different file");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+#[test]
 fn crash_recovery_detects_an_unclean_exit() {
     let d = tmp("recovery");
     let store: Arc<dyn ConfigStore> = Arc::new(DirConfig::new(d.join("config")));
@@ -1345,6 +1361,23 @@ fn swedish_interface_language_is_validated_and_persisted() {
     sv.load_settings();
     assert_eq!(sv.prefs.general.language, "sv");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"sv"}}"#).general.language, "sv");
+}
+
+/// Arabic is stored as `ar` rather than a locale tag, and persists like every other catalog.
+#[test]
+fn arabic_interface_language_is_validated_and_persisted() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    assert!(crate::prefs::LANGUAGES.contains(&("العربية", "ar")));
+    for value in ["ar-SA", "ar_EG", "AR"] {
+        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+    }
+    s.execute("prefs.set", json!({"key": "general.language", "value": "ar"})).unwrap();
+    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("ar"));
+    let mut ar = Session { config: Some(store), ..Default::default() };
+    ar.load_settings();
+    assert_eq!(ar.prefs.general.language, "ar");
+    assert_eq!(Prefs::from_json(r#"{"general":{"language":"ar"}}"#).general.language, "ar");
 }
 
 #[test]
