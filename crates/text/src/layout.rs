@@ -260,6 +260,9 @@ pub struct Line {
     pub para: usize,
     /// The line ends its paragraph.
     pub para_end: bool,
+    /// Where a soft-wrapped line's content ends: before the one whitespace character it wraps at,
+    /// or `range.end` when it wraps without one (Thai between words).
+    pub wrap_end: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -313,12 +316,12 @@ impl Layout {
         let end = self.line_end(l);
         l.carets.iter().filter(|c| c.0 <= end).min_by(|a, b| (a.1 - x).abs().total_cmp(&(b.1 - x).abs())).map_or(l.range.start, |c| c.0)
     }
-    /// The last caret stop of a line (before a wrapped line's trailing space).
+    /// The last caret stop of a line (before a wrapped line's trailing space, if it has one).
     pub fn line_end(&self, l: &Line) -> usize {
         if l.para_end {
             return l.range.end;
         }
-        l.carets.iter().rev().nth(1).map(|c| c.0).filter(|b| *b >= l.range.start).unwrap_or(l.range.end)
+        l.wrap_end
     }
     /// Selection highlight rectangles `[x0, y0, x1, y1]` for the byte range `a..b`.
     pub fn selection_rects(&self, a: usize, b: usize) -> Vec<[f32; 4]> {
@@ -826,7 +829,7 @@ impl<'a> Para<'a> {
         if self.width.is_none() {
             return std::iter::once(0..self.text.len()).collect();
         }
-        let opps: Vec<usize> = unicode_linebreak::linebreaks(self.text).map(|(p, _)| p).collect();
+        let opps = break_offsets(self.text);
         let mut ranges = if self.para.every_line && opps.len() > 1 && opps.len() <= 1500 { self.optimal_breaks(&opps) } else { self.greedy_breaks(opps) };
         ranges.retain(|r| !r.is_empty());
         if ranges.is_empty() {
@@ -1247,6 +1250,10 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
             let pm = fonts::face(primaries[si].face).metrics(runs[si].1.size);
             lay.underlines.push([u0 + shift, baseline + pm.underline_pos, u1 + shift, baseline + pm.underline_pos + pm.underline_thickness]);
         }
+        let wrap_end = match text[pl.range.clone()].chars().next_back() {
+            Some(c) if c.is_whitespace() => pl.range.end - c.len_utf8(),
+            _ => pl.range.end,
+        };
         lay.lines.push(Line {
             range: pl.range,
             baseline,
@@ -1258,6 +1265,7 @@ pub fn layout_rich_uncached(text: &str, runs: &[(Range<usize>, TextStyle)], para
             carets: pl.carets.into_iter().map(|(b, cx)| (b, cx + shift)).collect(),
             para: pi,
             para_end: false,
+            wrap_end,
         });
     }
     for i in 0..lay.lines.len() {
@@ -1341,6 +1349,13 @@ pub fn layout_rich(text: &str, runs: &[(Range<usize>, TextStyle)], paras: &[Para
 pub fn measure(text: &str, style: &TextStyle) -> f32 {
     let l = layout(text, style, &ParagraphStyle::default());
     l.lines.iter().map(|l| l.width).fold(0.0, f32::max)
+}
+
+/// Where a line may break in `text`: byte offsets where the next line would start, the end
+/// included. The Unicode line-breaking rules (UAX #14), with the words of Thai, which is written
+/// without spaces between them, found by ICU4X's dictionary (craft-text's `thai` feature).
+fn break_offsets(text: &str) -> Vec<usize> {
+    craft_text::segment::line_breaks(text, &craft_text::segment::Options::default()).into_iter().map(|b| b.offset).collect()
 }
 
 #[cfg(test)]
