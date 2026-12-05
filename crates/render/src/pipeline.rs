@@ -2,6 +2,7 @@ use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::footage::{FootageSource, is_vector_footage};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
 use super::fx_host::{FxHost, essential_overrides};
+use super::memory::work::{self, Count};
 use super::opts::{Collapse3d, LayerTiming, MAX_THROUGH, RenderOpts, Through};
 use super::reads::{ReadFiles, ReadLog};
 use super::{
@@ -171,6 +172,16 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
     Some((property, media))
 }
 
+/// What [`Renderer::covering_layer`] found (#4301 hidden layers).
+enum Cover {
+    /// No layer may cover the canvas.
+    Untried,
+    /// The layer at this index covers it and is drawn.
+    Covers(usize),
+    /// The layer at this index was tried and does not cover; its buffer, to draw.
+    Not(usize, crate::layers::StyledLayer),
+}
+
 impl<'a> Renderer<'a> {
     /// A renderer over `project` and `footage` with the given options.
     pub fn new(project: &'a Project, footage: &'a dyn FootageSource, opts: RenderOpts) -> Renderer<'a> {
@@ -182,6 +193,7 @@ impl<'a> Renderer<'a> {
             cache: None,
             reads: None,
             profile: None,
+            work: None,
             accel: None,
             depth: 0,
             pipe: color::Pipe::of(&project.settings),
@@ -194,6 +206,7 @@ impl<'a> Renderer<'a> {
             through: [None; MAX_THROUGH],
             through_lost: false,
             whole_raster: false,
+            precomps: None,
         }
     }
 
@@ -222,7 +235,11 @@ impl<'a> Renderer<'a> {
     /// The buffer the layer cache keeps under `key`, with the files it was made of noted in
     /// [`Renderer::reads`].
     pub(crate) fn cached(&self, key: Option<u64>) -> Option<(Arc<Buf>, Arc<ReadFiles>)> {
-        let (buf, files) = self.cache?.get(key?)?;
+        let (cache, key) = (self.cache?, key?);
+        let found = cache.get(key);
+        // #4301 S0: count layer-cache hits and misses per render (memory::work).
+        work::note(self.work, if found.is_some() { Count::Hit } else { Count::Miss });
+        let (buf, files) = found?;
         if let Some(log) = self.reads {
             log.note_all(&files);
         }
@@ -720,11 +737,27 @@ impl<'a> Renderer<'a> {
             None => (w, h),
         };
         let mut canvas = Image::new(w, h);
+        // #4301 S0: every canvas this compositor allocates, and every top-level frame.
+        work::note(self.work, Count::Buffer(work::image_bytes(w, h)));
+        if self.depth == 0 {
+            work::note(self.work, Count::Frame);
+        }
         if self.depth > 16 {
             return canvas;
         }
-        let ctx = self.ctx(comp_id, comp, t);
-        self.draw_comp(&ctx, &mut canvas, true);
+        // #4301 S2: a top-level frame keeps the nested frames it renders for the precomps more
+        // than one layer draws (`nested_frame`), for this frame only. Builds on open PR #3339's
+        // per-frame memo.
+        let memo = crate::PrecompMemo::default();
+        let armed;
+        let r: &Renderer<'_> = if self.depth == 0 && self.precomps.is_none() {
+            armed = Renderer { precomps: Some(&memo), ..*self };
+            &armed
+        } else {
+            self
+        };
+        let ctx = r.ctx(comp_id, comp, t);
+        r.draw_comp(&ctx, &mut canvas, true);
         // The canvas is already quantised after every layer; only re-encoding changes it.
         if let Some(c) = self.pipe.from_blend() {
             color::convert(&mut canvas, &c);
@@ -753,6 +786,21 @@ impl<'a> Renderer<'a> {
         // Bottom-to-top, with runs of consecutive 3D layers depth-sorted (farthest first).
         let visible = self.visible_layers(ctx);
         let mut i = 0;
+        // #4301 hidden layers: a layer that covers the whole frame with full opacity hides every
+        // layer below it, so drawing starts at it. See Porter & Duff, "Compositing Digital
+        // Images" (SIGGRAPH 1984): A over B is A wherever A's alpha is 1.
+        let mut made = None;
+        if blank {
+            match self.covering_layer(ctx, &visible, canvas) {
+                Cover::Covers(top) => {
+                    work::note(self.work, Count::Hidden(top as u64));
+                    i = top + 1;
+                    blank = false;
+                }
+                Cover::Not(j, st) => made = Some((j, st)),
+                Cover::Untried => {}
+            }
+        }
         while i < visible.len() {
             if visible[i].is_3d() {
                 let mut j = i;
@@ -766,7 +814,11 @@ impl<'a> Renderer<'a> {
             } else {
                 let changed = match self.collapsed(ctx, visible[i]) {
                     Some(collapsed) => self.draw_collapsed(ctx, visible[i], &collapsed, canvas, blank),
-                    None => self.draw_layer(ctx, visible[i], canvas, blank),
+                    // (a covering try's buffer is drawn, not made again)
+                    None => {
+                        let st = made.take_if(|(j, _)| *j == i).map(|(_, st)| st);
+                        self.draw_layer_from(ctx, visible[i], canvas, blank, st)
+                    }
                 };
                 i += 1;
                 // 8/16 bpc: the comp is an integer buffer after every layer (only the pixels the
@@ -775,6 +827,53 @@ impl<'a> Renderer<'a> {
                 blank = false;
             }
         }
+    }
+
+    /// Whether the topmost layer of `visible` (bottom to top) that may cover the whole canvas
+    /// does: [`Cover::Covers`] with its index, drawn alone into `canvas` (blank on entry);
+    /// [`Cover::Not`] with its index and its buffer (`canvas` untouched), for the bottom-to-top
+    /// pass to draw without making it again; [`Cover::Untried`] when no layer may.
+    ///
+    /// #4301 hidden layers. A layer may cover when it is 2D, Normal blend, at full opacity, not
+    /// an adjustment layer, without Preserve Transparency, not collapsed, not wireframe and with
+    /// a source at least as large as the comp; only the topmost such layer is tried. The try
+    /// draws its buffer exactly as the bottom-to-top pass would draw it first (onto a blank
+    /// canvas, then quantised), and keeps the result only if every pixel's alpha is 1: then
+    /// `layer over below` is `layer` at every pixel whatever is below (Porter & Duff,
+    /// "Compositing Digital Images", SIGGRAPH 1984), and the layers above draw onto the same
+    /// pixels either way. The buffer is made once whatever the outcome, so a try that fails
+    /// costs one composite.
+    fn covering_layer(&self, ctx: &EvalCtx<'a>, visible: &[&'a Layer], canvas: &mut Image) -> Cover {
+        let (cw, ch) = (ctx.comp.width, ctx.comp.height);
+        let big = |item: ItemId| match self.project.item(item).map(|it| &it.kind) {
+            Some(ItemKind::Comp(c)) => c.width >= cw && c.height >= ch,
+            Some(ItemKind::Solid(s)) => s.width >= cw && s.height >= ch,
+            Some(ItemKind::Footage(f)) => f.has_video && f.width >= cw && f.height >= ch,
+            _ => false,
+        };
+        let Some((j, layer)) = visible.iter().enumerate().rev().find(|(_, l)| {
+            !l.is_3d()
+                && !l.switches.adjustment
+                && l.blend_mode == effectcraft_color::BlendMode::Normal
+                && !l.preserve_transparency
+                && self.quality(l) != Quality::Wireframe
+                && matches!(l.source, LayerSource::Comp { .. } | LayerSource::Solid { .. } | LayerSource::Footage { .. })
+                && l.source.item().is_some_and(big)
+        }) else {
+            return Cover::Untried;
+        };
+        if j == 0 || self.collapsed(ctx, layer).is_some() || ctx.opacity(layer) * f64::from(self.opacity_mul) < 1.0 {
+            return Cover::Untried;
+        }
+        let Some(st) = self.drawable(ctx, layer) else { return Cover::Untried };
+        let mut trial = Image::new(canvas.width, canvas.height);
+        let changed = self.draw_layer_from(ctx, layer, &mut trial, true, Some(st.clone()));
+        self.pipe.quantize_region(&mut trial, changed);
+        if !trial.data.iter().all(|p| p[3] >= 1.0) {
+            return Cover::Not(j, st);
+        }
+        *canvas = trial;
+        Cover::Covers(j)
     }
 
     /// Evaluate an effect instance's parameters.
@@ -1019,12 +1118,13 @@ impl<'a> Renderer<'a> {
                 {
                     let (i, w) = frame_position(lt, nc.frame_rate);
                     if w > 1e-6 {
-                        let a = sub.comp_frame(*item, nc.frame_rate.tick_of(i));
-                        let b = sub.comp_frame(*item, nc.frame_rate.tick_of(i + 1));
+                        // #4301 S2: frame blending asks for two nested frames, each by its key.
+                        let a = self.nested_frame(&sub, *item, nc.frame_rate.tick_of(i), bs, tmp.is_none());
+                        let b = self.nested_frame(&sub, *item, nc.frame_rate.tick_of(i + 1), bs, tmp.is_none());
                         return Some(Buf { img: blend_frames(mode, &a, &b, w as f32), offset: [0.0; 2], scale: bs });
                     }
                 }
-                Some(Buf { img: sub.comp_frame(*item, lt), offset: [0.0; 2], scale: bs })
+                Some(Buf { img: self.nested_frame(&sub, *item, lt, bs, tmp.is_none()), offset: [0.0; 2], scale: bs })
             }
             LayerSource::Footage { item } => {
                 let item = ctx.media_item(layer, *item);
@@ -1071,6 +1171,92 @@ impl<'a> Renderer<'a> {
                 .map(|c| self.authored(shapes::render_in(ctx, layer, c, self.raster_scale(ctx, layer), self.raster_clip(ctx, layer)))),
             _ => None,
         }
+    }
+
+    /// The nested comp `item`'s frame at its time `t`, rendered by `sub` (a precomp source, at
+    /// buffer scale `bs`). Every precomp source goes through here (#4301 S2: one function for
+    /// every use, so a precomp used N times, a frame-blended one and a motion-blurred 3D card's
+    /// samples all ask the same cache). `keyable`: `sub` renders the project itself (no
+    /// Essential Properties overrides, which make a project of their own).
+    ///
+    /// A static nested tree is kept in the layer cache across frames under its content key, and
+    /// a second request for it while it renders waits for that render
+    /// ([`LayerCache::claim`]); any other precomp more than one layer draws is kept for the
+    /// frame ([`crate::PrecompMemo`]). See Lumit realise.rs L731-L777 and fxops.rs L399-L414;
+    /// Adapton (PLDI 2014); Build Systems à la Carte (ICFP 2018).
+    fn nested_frame(&self, sub: &Renderer<'_>, item: ItemId, t: Tick, bs: f64, keyable: bool) -> Image {
+        let render = |r: &Renderer<'_>| {
+            // #4301 S0: nested comps rendered.
+            work::note(self.work, Count::Nested);
+            r.comp_frame(item, t)
+        };
+        if !keyable {
+            return render(sub);
+        }
+        let (frame, content) = cache::precomp_keys(sub.project, item, t, &Self::precomp_look(sub, bs), sub.depth);
+        if let (Some(c), Some(k)) = (self.cache_to_keep(), content) {
+            // (the nested render's reads go to the entry's files: Reload Footage drops it)
+            return self.cached_precomp(c, k, bs, |r| render(&Renderer { reads: r.reads, ..*sub })).img.clone();
+        }
+        if let Some(m) = self.precomps
+            && m.shared(sub.project, item)
+        {
+            if let Some(b) = m.get(frame) {
+                work::note(self.work, Count::NestedHit);
+                return b.img.clone();
+            }
+            let img = render(sub);
+            m.put(frame, Arc::new(Buf { img: img.clone(), offset: [0.0; 2], scale: bs }));
+            return img;
+        }
+        render(sub)
+    }
+
+    /// What a nested render's renderer passes down that changes its pixels (the key's `look`).
+    fn precomp_look(sub: &Renderer<'_>, bs: f64) -> impl std::fmt::Debug {
+        (sub.opts, sub.inherited, bs.to_bits(), sub.whole_raster)
+    }
+
+    /// The buffer kept under precomp content key `k` in `c`, else `make`'s, kept: one render per
+    /// key, a request arriving while it renders waiting for it (#4301 S2).
+    fn cached_precomp(&self, c: &LayerCache, k: u64, bs: f64, make: impl Fn(&Renderer<'_>) -> Image) -> Arc<Buf> {
+        if let Some((b, _)) = self.cached(Some(k)) {
+            work::note(self.work, Count::NestedHit);
+            return b;
+        }
+        let made = || {
+            let (img, files) = self.recorded(Some(k), |r| make(r));
+            self.keep(Some(k), Arc::new(Buf { img, offset: [0.0; 2], scale: bs }), &files).0
+        };
+        match c.claim(k) {
+            cache::Claim::Owner(guard) => {
+                let b = made();
+                drop(guard);
+                b
+            }
+            cache::Claim::Waited => {
+                work::note(self.work, Count::Wait);
+                match self.cached(Some(k)) {
+                    Some((b, _)) => {
+                        work::note(self.work, Count::NestedHit);
+                        b
+                    }
+                    None => made(),
+                }
+            }
+            cache::Claim::Alone => made(),
+        }
+    }
+
+    /// The nested frame of precomp layer `layer` kept in the layer cache, for an accelerator's
+    /// own precomp path (#4301 S2: the GPU uses the same key and cache; see
+    /// [`Self::precomp_source`] for `sub`, `item`, `lt` and `bs`). `None`: not kept (yet), or
+    /// the nested tree is not static.
+    pub fn kept_precomp(&self, sub: &Renderer<'_>, item: ItemId, lt: Tick, bs: f64) -> Option<Arc<Buf>> {
+        let (_, k) = cache::precomp_keys(sub.project, item, lt, &Self::precomp_look(sub, bs), sub.depth);
+        let b = self.cached(Some(k?))?.0;
+        work::note(self.work, Count::NestedHit);
+        Some(b)
     }
 
     /// The proxy footage used for `item` under this render's Proxy Use, if any.
@@ -1561,7 +1747,10 @@ impl<'a> Renderer<'a> {
             let buf = r.masked_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
-        let (buf, files) = self.keep(key, Arc::new(buf?), &files);
+        let buf = buf?;
+        // #4301 S0: a processed layer buffer made on a miss.
+        work::note(self.work, Count::Buffer(work::image_bytes(buf.img.width, buf.img.height)));
+        let (buf, files) = self.keep(key, Arc::new(buf), &files);
         Some((buf, key, files))
     }
 
