@@ -240,9 +240,16 @@ fn offset(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// Polar Coordinates' Type of Conversion value for Rect to Polar, the popup's first item (#3708).
 const POLAR_RECT_TO_POLAR: u32 = 0;
 
+/// Whether Polar Coordinates with `params` converts Rect to Polar. Version 1 (an instance saved
+/// before #3708, given Version 1 when it opens) ran each item's conversion the other way round;
+/// it keeps doing so, so its stored choice, and what an expression reads from it, stay as saved.
+pub fn polar_rect_to_polar(params: &crate::Params) -> bool {
+    (params.e("conversion") == POLAR_RECT_TO_POLAR) == (params.f("version") >= 2.0)
+}
+
 fn polar(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("interpolation") / 100.0;
-    let to_polar = ctx.params.e("conversion") == POLAR_RECT_TO_POLAR;
+    let to_polar = polar_rect_to_polar(ctx.params);
     let (w, h) = (b.img.width as f64, b.img.height as f64);
     let (cx, cy) = (w / 2.0, h / 2.0);
     let rmax = cx.min(cy);
@@ -499,8 +506,8 @@ pub fn specs() -> Vec<EffectSpec> {
             vec![
                 p("interpolation", "Interpolation", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
                 p("conversion", "Type of Conversion", Value::Enum(POLAR_RECT_TO_POLAR), popup(&["Rect to Polar", "Polar to Rect"])),
-                // Version 1 ran the other item's conversion; `migrate::upgrade_instance` switches
-                // the choice of an instance saved without a Version, so it keeps its picture (#3708).
+                // Version 1 ran the other item's conversion. An instance saved without a Version
+                // opens as Version 1 (`migrate::legacy_default`) and keeps its picture (#3708).
                 p("version", "Version", num(2.0), ParamUi::Hidden),
             ],
             polar,
@@ -672,6 +679,21 @@ mod tests {
             let px = lit(&back);
             assert!(px.len() > 150, "{} lit pixels", px.len());
             assert!(px.iter().all(|(_, y)| (12.0..20.0).contains(y)), "rows {:?}", px.iter().map(|p| p.1 as i64).collect::<std::collections::BTreeSet<_>>());
+        }
+    }
+
+    /// #3708: Version 1, which an instance saved before the fix opens as, keeps the old mapping:
+    /// each item renders what the other item renders at the current Version.
+    #[test]
+    fn polar_version_1_runs_each_item_as_the_other_item_now() {
+        let line = crate::util::gen_image(64, 64, |_, y| if (14..18).contains(&y) { [1.0; 4] } else { [0.0, 0.0, 0.0, 1.0] });
+        let render = |version: f64, item: u32| {
+            run("ec.distort.polar", &[("interpolation", num(100.0)), ("conversion", Value::Enum(item)), ("version", num(version))], line.clone()).img
+        };
+        for item in [0, 1] {
+            let old = render(1.0, item);
+            assert_eq!(old.data, render(2.0, 1 - item).data, "version 1 item {item}");
+            assert_ne!(old.data, render(2.0, item).data, "version 1 item {item} matches the current mapping");
         }
     }
 
