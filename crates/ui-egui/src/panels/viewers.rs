@@ -164,7 +164,8 @@ pub(crate) fn set_texture(
     let smooth = app.session.prefs.viewer_zoom_smooth();
     let opts = super::viewer::zoom_texture_options(smooth);
     let pass = |encoding| passive_pass(encoding, dc.as_ref());
-    let gpu = app.display_gpu();
+    // (only half-float frames use the GPU pass: the browser makes its pipelines only for them)
+    let gpu = if matches!(img, FrameImage::CpuF16(_)) { app.display_gpu() } else { None };
     let img = match img {
         // Frames past the display texture limit take the CPU pass (display conversion first, then
         // the averaging down), which the GPU bake leaves out.
