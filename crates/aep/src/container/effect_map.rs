@@ -1135,6 +1135,19 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::Identifier,
     },
+    // Color Key (definitions read from an After Effects 26.1 file, #4155): 1 Key Color, 2 Color
+    // Tolerance (integer, valid 255), 3 Edge Thin (integer, valid 5), 4 Edge Feather (fixed, valid
+    // 100); EffectCraft's sliders have the same ranges.
+    fx(
+        "ADBE Color Key",
+        "ec.key.colorkey",
+        &[
+            pm(1, K::Color, "keyColor", Conv::Color),
+            pm(2, K::IntSlider, "colorTolerance", Conv::Plain { valid_max: 255.0 }),
+            pm(3, K::IntSlider, "edgeThin", Conv::Plain { valid_max: 5.0 }),
+            pm(4, K::FixedSlider, "edgeFeather", Conv::Plain { valid_max: 100.0 }),
+        ],
+    ),
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
