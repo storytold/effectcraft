@@ -1638,3 +1638,31 @@ fn older_text_layers_without_the_name_state_follow_as_before() {
     retype(&mut s, t, "Typed");
     assert_eq!(layer_name(&s, t), "Title", "another name stays");
 }
+
+/// The caret and Delete step over a Thai letter with its vowel and tone mark as one character;
+/// Backspace removes only the last mark, so a mistyped one can be fixed without its letter.
+#[test]
+fn thai_letters_with_their_marks_are_one_caret_step() {
+    let (mut s, t) = editing("กี่ปี น้ำ", 0);
+    s.execute("text.moveCaret", json!({"to": "right"})).unwrap();
+    assert_eq!(sel(&s).1, 3, "after ก ี ่");
+    s.execute("text.moveCaret", json!({"to": "right"})).unwrap();
+    assert_eq!(sel(&s).1, 5);
+    s.execute("text.moveCaret", json!({"to": "left"})).unwrap();
+    assert_eq!(sel(&s).1, 3);
+    s.execute("text.moveCaret", json!({"to": "start"})).unwrap();
+    s.execute("text.delete", json!({"direction": "forward"})).unwrap();
+    assert_eq!(doc(&s, t).text, "ปี น้ำ");
+    s.execute("text.moveCaret", json!({"to": "end"})).unwrap();
+    s.execute("text.delete", json!({})).unwrap();
+    assert_eq!(doc(&s, t).text, "ปี น้");
+}
+
+/// A caret clicked between a letter and its tone mark still deletes the whole cluster forward.
+#[test]
+fn delete_forward_from_inside_a_thai_cluster_removes_all_of_it() {
+    let (mut s, t) = editing("กี่ปี", 1);
+    s.execute("text.delete", json!({"direction": "forward"})).unwrap();
+    assert_eq!(doc(&s, t).text, "ปี");
+    assert_eq!(sel(&s).1, 0);
+}
