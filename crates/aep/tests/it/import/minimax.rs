@@ -54,11 +54,12 @@ fn minimax_channel_maps_by_name() {
     }
 }
 
-/// A Radius beyond EffectCraft's slider (500) is kept as stored: the effect renders any value, so
-/// nothing is clamped or reported.
+/// A Radius beyond EffectCraft's 0 to 500 is imported as stored and reported.
 #[test]
-fn minimax_radius_beyond_the_slider_is_kept() {
+fn minimax_radius_beyond_the_slider_is_reported() {
     let (g, r) = run(&minimax(vec![(2, 2000.0)]), "ec.channel.minimax");
-    assert_eq!(losses(&r, LossCategory::Effects, "ADBE Minimax"), Vec::<String>::new());
-    near(&g.expect("imported"), "radius", 2000.0);
+    let found = losses(&r, LossCategory::Effects, "ADBE Minimax");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("Radius") && found[0].contains("0 to 500"), "{found:?}");
+    near(&g.expect("still imported"), "radius", 2000.0);
 }

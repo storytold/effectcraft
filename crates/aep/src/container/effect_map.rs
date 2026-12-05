@@ -1144,14 +1144,14 @@ pub const EFFECTS: &[EffectMap] = &[
     },
     // Minimax (definitions read from an After Effects 26.1 file, #4155): 1 Operation, 2 Radius
     // (integer, valid 32 000), 3 Channel, 4 Direction, 5 Don't Shrink Edges. The popups map by
-    // item name (Channel's order differs here). EffectCraft's Radius slider stops at 500, but the
-    // effect renders any value, so a larger one is imported as stored.
+    // item name (Channel's order differs here). EffectCraft's Minimax renders Radius within its
+    // slider's 0 to 500, so a larger value is imported as stored and reported.
     fx(
         "ADBE Minimax",
         "ec.channel.minimax",
         &[
             pm(1, K::Popup, "operation", Conv::Popup { default: 2, items: MINIMAX_OPERATION }),
-            pm(2, K::IntSlider, "radius", Conv::Plain { valid_max: 32000.0 }),
+            pm_limited(2, K::IntSlider, "radius", Conv::Plain { valid_max: 32000.0 }, 0.0, 500.0),
             pm(3, K::Popup, "channel", Conv::Popup { default: 1, items: MINIMAX_CHANNEL }),
             pm(4, K::Popup, "direction", Conv::Popup { default: 1, items: MINIMAX_DIRECTION }),
             pm(5, K::Checkbox, "dontShrinkEdges", Conv::Checkbox),
