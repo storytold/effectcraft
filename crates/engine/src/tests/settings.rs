@@ -1380,6 +1380,32 @@ fn arabic_interface_language_is_validated_and_persisted() {
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"ar"}}"#).general.language, "ar");
 }
 
+/// Indian languages are stored by their lowercase BCP 47 code and persist like every other catalog.
+#[test]
+fn indian_interface_languages_are_validated_and_persisted() {
+    for (label, code, bad_tags) in [
+        ("বাংলা", "bn", ["bn-BD", "bn_IN", "BN"]),
+        ("ગુજરાતી", "gu", ["gu-IN", "gu_IN", "GU"]),
+        ("मराठी", "mr", ["mr-IN", "mr_IN", "MR"]),
+        ("ਪੰਜਾਬੀ", "pa", ["pa-IN", "pa_IN", "PA"]),
+        ("தமிழ்", "ta", ["ta-IN", "ta_IN", "TA"]),
+        ("తెలుగు", "te", ["te-IN", "te_IN", "TE"]),
+    ] {
+        let store = Arc::new(MemoryConfig::default());
+        let mut s = Session { config: Some(store.clone()), ..Default::default() };
+        assert!(crate::prefs::LANGUAGES.contains(&(label, code)), "{code}");
+        for value in bad_tags {
+            assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+        }
+        s.execute("prefs.set", json!({"key": "general.language", "value": code})).unwrap();
+        assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!(code));
+        let mut loaded = Session { config: Some(store), ..Default::default() };
+        loaded.load_settings();
+        assert_eq!(loaded.prefs.general.language, code);
+        assert_eq!(Prefs::from_json(&json!({"general": {"language": code}}).to_string()).general.language, code);
+    }
+}
+
 #[test]
 fn unicode_label_colors_fall_back_without_panicking() {
     use effectcraft_color::Label;
