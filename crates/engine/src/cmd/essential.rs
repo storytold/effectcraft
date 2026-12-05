@@ -779,10 +779,6 @@ fn push_to_comp(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ------------------------------------------------------------------------------ templates
 
-fn file_name(path: &str) -> String {
-    std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.to_string())
-}
-
 /// The manifest's control list (flattened, with the group each belongs to).
 fn manifest_controls(project: &Project, cid: ItemId, eg: &EssentialGraphics) -> Vec<Value> {
     fn go(project: &Project, cid: ItemId, v: &[EgControl], group: Option<u64>, out: &mut Vec<Value>) {
@@ -826,9 +822,9 @@ fn export_template(s: &mut Session, p: &Value) -> Result<Value> {
         {
             let files: Vec<String> = if f.sequence.is_empty() { vec![f.path.clone()] } else { f.sequence.clone() };
             let mut stored = vec![];
-            for (k, file) in files.iter().enumerate() {
+            let names = crate::home::templates::media_entry_names(id.0, &files);
+            for (k, (file, entry)) in files.iter().zip(names).enumerate() {
                 if let Ok(bytes) = s.services.read_file(file) {
-                    let entry = format!("media/{}/{}", id.0, file_name(file));
                     entries.push((entry.clone(), bytes));
                     if k == 0 {
                         f.path = entry.clone();
