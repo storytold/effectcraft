@@ -162,7 +162,8 @@ fn prop_ref(id: &str, params: &Value) -> PropRef {
     if !matches!(id, "prop.set" | "prop.addKey") {
         return PropRef::Other;
     }
-    if params.get("prop").and_then(Value::as_u64).is_some() {
+    // A uid, or a batch reference (`$0.uid`) that resolves to one.
+    if params.get("prop").is_some_and(|p| !p.is_null()) {
         return PropRef::Uid;
     }
     let Some(path) = params.get("path").and_then(Value::as_str) else { return PropRef::Other };
@@ -452,8 +453,10 @@ impl Confinement {
             absolute_strings(&json!({ "value": params.get("value") }), &[], &mut paths);
             if !paths.is_empty() {
                 // The property reference as given, for `prop.get`.
-                let query: serde_json::Map<String, Value> =
-                    ["layer", "path", "prop"].into_iter().filter_map(|k| Some((k.to_string(), params.get(k).filter(|v| !v.is_null())?.clone()))).collect();
+                let query: serde_json::Map<String, Value> = ["comp", "layer", "path", "prop"]
+                    .into_iter()
+                    .filter_map(|k| Some((k.to_string(), params.get(k).filter(|v| !v.is_null())?.clone())))
+                    .collect();
                 lookups.push(Lookup::SourceText { query: Value::Object(query), paths });
             }
         }
@@ -1118,6 +1121,13 @@ mod tests {
             assert!(c.check_lookup(lookup, &serde_json::json!({"match": "opacity"})).is_err(), "{params}");
         }
         assert_eq!(c.check_command("prop.set", &serde_json::json!({"prop": 7, "value": 50})).ok(), Some(vec![]), "no path to check, no lookup");
+        // The lookup asks about the composition the call names, not the active one.
+        let found = c.check_command("prop.set", &serde_json::json!({"comp": "A", "layer": 1, "path": "@7", "value": "/etc/hosts"})).unwrap();
+        let [Lookup::SourceText { query, .. }] = found.as_slice() else { panic!("one lookup: {found:?}") };
+        assert_eq!(query, &serde_json::json!({"comp": "A", "layer": 1, "path": "@7"}));
+        // A batch reference to a uid is a uid too, whatever `path` says: refused, as it needs a lookup.
+        let by_ref = serde_json::json!({"command": "prop.set", "params": {"prop": "$0.uid", "path": "text/sourceText", "value": "/etc/hosts"}});
+        assert!(c.check_command("engine.batch", &serde_json::json!({"steps": [by_ref]})).is_err(), "a `$0.uid` reference in a batch");
         let steps = serde_json::json!({"steps": text.iter().map(|(id, params)| serde_json::json!({"command": id, "params": params})).collect::<Vec<_>>()});
         assert!(c.check_command("engine.batch", &steps).is_ok(), "the same steps in a batch");
         assert!(c.check_command("layer.setText", &serde_json::json!({"text": "/ 500 g", "font": "/etc/hosts"})).is_err(), "another parameter");

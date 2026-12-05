@@ -2164,11 +2164,16 @@ fn confined_source_text_by_any_reference_takes_copy_that_starts_with_a_slash() {
     }
     let got = call_json(&mut s, "execute_command", json!({"command": "prop.get", "params": {"layer": l, "path": "text/sourceText", "time": 0}}));
     assert!(got.to_string().contains("/ 500 g"), "{got}");
-    // A uid of another property: its value is still a path to check.
-    let (c, err) = call(&mut s, "execute_command", json!({"command": "prop.set", "params": {"layer": l, "prop": opacity, "value": "/etc/hosts"}}));
-    assert!(err, "{c:?}");
+    // A uid of another property: its value is still a path to check, and outside the roots it is
+    // refused by confinement (before Opacity would reject the text itself).
+    let outside = base.with_extension("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let elsewhere = outside.join("hosts").to_string_lossy().into_owned();
+    let (c, err) = call(&mut s, "execute_command", json!({"command": "prop.set", "params": {"layer": l, "prop": opacity, "value": elsewhere}}));
+    assert!(err && c[0]["text"].as_str().unwrap_or_default().contains("outside the automation roots"), "{c:?}");
     // In a batch a uid can't be resolved before the steps run, so it is refused there.
     let (c, err) = call(&mut s, "batch", json!({"steps": [{"command": "prop.set", "params": {"layer": l, "prop": text, "value": "/ 500 g"}}]}));
     assert!(err && c[0]["text"].as_str().unwrap_or_default().contains("text/sourceText"), "{c:?}");
     let _ = std::fs::remove_dir_all(&base);
+    let _ = std::fs::remove_dir_all(&outside);
 }
