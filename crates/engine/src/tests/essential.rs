@@ -303,7 +303,7 @@ fn template_import_writes_media_only_into_its_media_folder() {
         entries.push((name.to_string(), b"data".to_vec()));
     }
     let path = dir.join("T.ectemplate");
-    std::fs::write(&path, effectcraft_lottie::zip::store(&entries)).unwrap();
+    std::fs::write(&path, forged_zip(&entries)).unwrap();
     s.execute("essential.importTemplate", json!({"path": path.to_string_lossy()})).unwrap();
 
     let media = dir.join("T Media");
@@ -563,4 +563,51 @@ fn protected_regions_keep_speed_under_time_stretch() {
     p.comp_mut(inner).unwrap().markers.clear();
     s.project = std::sync::Arc::new(p);
     assert!(near(st(&s, 1.5), 2.0));
+}
+
+/// A stored ZIP whose entry names may be hostile (`../x`, `C:\\x`, absolute paths). The shared writer
+/// refuses such names, so each one is written under a same-length stand-in and the bytes are patched,
+/// in the local header and the central directory alike. The importer's own checks are what is tested.
+fn forged_zip(entries: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut stand_ins = Vec::new();
+    let safe: Vec<(String, Vec<u8>)> = entries
+        .iter()
+        .enumerate()
+        .map(|(i, (name, data))| {
+            let kept = effectcraft_lottie::zip::try_store(&[(name.clone(), data.clone())]).is_ok();
+            if kept {
+                return (name.clone(), data.clone());
+            }
+            // Letters only, the same length, and unique: `q` plus the index in base 26.
+            let mut stand_in = String::new();
+            let mut n = i;
+            loop {
+                stand_in.push((b'a' + (n % 26) as u8) as char);
+                n /= 26;
+                if n == 0 {
+                    break;
+                }
+            }
+            while stand_in.len() < name.len() {
+                stand_in.push('q');
+            }
+            stand_in.truncate(name.len());
+            stand_ins.push((stand_in.clone(), name.clone()));
+            (stand_in, data.clone())
+        })
+        .collect();
+    let mut bytes = effectcraft_lottie::zip::try_store(&safe).unwrap();
+    for (stand_in, name) in stand_ins {
+        let (from, to) = (stand_in.as_bytes(), name.as_bytes());
+        let mut at = 0;
+        while at + from.len() <= bytes.len() {
+            if &bytes[at..at + from.len()] == from {
+                bytes[at..at + from.len()].copy_from_slice(to);
+                at += from.len();
+            } else {
+                at += 1;
+            }
+        }
+    }
+    bytes
 }
