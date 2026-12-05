@@ -184,7 +184,7 @@ fn strobe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         ctx.params.f("strobeDuration"),
         ctx.params.f("strobePeriod"),
         ctx.params.f("randomStrobeProbability") / 100.0,
-        ctx.seed,
+        effectcraft_effects::strobe_seed(ctx),
     );
     if !on {
         return Some(b);
@@ -273,6 +273,10 @@ fn polar(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn cc_slant(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Set Color; the CPU effect renders it.
+    if ctx.params.b("setColor") {
+        return None;
+    }
     let k = ctx.params.f("slant") / 100.0;
     let height = ctx.params.f("height") / 100.0;
     if k == 0.0 && (height - 1.0).abs() < 1e-12 {
@@ -300,6 +304,10 @@ fn cc_slant(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn cc_smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Flat Tip Type; the CPU effect renders it.
+    if ctx.params.e("tipType") == 1 {
+        return None;
+    }
     let reach = ctx.params.f("reach") / 100.0;
     if !ctx.adjustment {
         b.pad(e, effectcraft_effects::cc_smear_pad(ctx, [b.img.width, b.img.height], b.offset, b.scale))?;
@@ -401,6 +409,10 @@ fn optics_compensation(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf
 }
 
 fn kaleida(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Floating Center; the CPU effect renders it.
+    if ctx.params.b("floatingCenter") {
+        return None;
+    }
     let c = b.to_px(ctx.params.v2("center"));
     let size = ctx.params.f("size").max(1.0) / 100.0;
     let mode = ctx.params.e("mirroring");
@@ -538,6 +550,10 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn flo_motion(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Finer Controls; the CPU effect renders it.
+    if ctx.params.b("finerControls") {
+        return None;
+    }
     let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0)];
     if knots.iter().all(|k| k.1 == 0.0) {
         return Some(b);
@@ -654,6 +670,10 @@ fn motion_tile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 }
 
 fn repetile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: Blend Borders; the CPU effect renders it.
+    if ctx.params.f("blendBorders") > 0.0 {
+        return None;
+    }
     let s = b.scale;
     let (r, l, d, u) = (
         ctx.params.f("expandRight").max(0.0) * s,

@@ -34,28 +34,82 @@ fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
 /// The Puppet effect's input pixels and evaluated parameters at comp time `t`. The input comes
 /// from the layer cache, shared: moving pins doesn't change it (#212).
 pub fn puppet_eval(s: &Session, cid: ItemId, lid: LayerId, fx_uid: Uid, t: Tick) -> Option<(std::sync::Arc<Buf>, Params)> {
-    let comp = s.project.comp(cid)?;
-    let layer = comp.layer(lid)?;
-    let fx = layer.effects()?;
-    let index = fx.groups().position(|g| g.uid == fx_uid)?;
-    let g = fx.groups().nth(index)?;
-    let ctx = EvalCtx {
-        project: &s.project,
-        comp_id: cid,
-        comp,
-        time: t,
-        expr: s.expr.as_deref(),
-        footage: None,
-        property_overrides: &[],
-        media_overrides: &[],
-        reads: None,
-    };
-    let mut r = Renderer::new(&s.project, &*s.footage, RenderOpts::default());
-    r.expr = s.expr.as_deref();
-    r.cache = Some(&s.layer_cache);
-    let buf = r.layer_input(&ctx, layer, index)?;
-    let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
-    Some((buf, params))
+    PuppetSource { project: &s.project, footage: &*s.footage, expr: s.expr.as_deref(), cache: &s.layer_cache }.eval(cid, lid, fx_uid, t)
+}
+
+/// What a Puppet evaluation reads, borrowed: a project and the footage, expressions and layer
+/// cache it renders with. A worker thread borrows it from shared snapshots (`Arc`s) it owns, so it
+/// evaluates off the UI thread too: the Puppet tools' overlay renders the layer's input at full
+/// size, a whole nested composition for a precomp layer (#2516).
+#[derive(Clone, Copy)]
+pub struct PuppetSource<'a> {
+    /// The project whose layer is evaluated.
+    pub project: &'a effectcraft_project::Project,
+    /// Where the layer's source pixels come from.
+    pub footage: &'a dyn effectcraft_render::FootageSource,
+    /// Evaluates expressions on the layer's properties; `None` without an expression engine.
+    pub expr: Option<&'a dyn effectcraft_render::ExprHost>,
+    /// The layer cache the input is looked up in and stored to.
+    pub cache: &'a effectcraft_render::LayerCache,
+}
+
+impl PuppetSource<'_> {
+    /// [`puppet_eval`] of the Puppet effect `fx_uid` of layer `lid` of comp `cid` at comp time `t`.
+    pub fn eval(self, cid: ItemId, lid: LayerId, fx_uid: Uid, t: Tick) -> Option<(std::sync::Arc<Buf>, Params)> {
+        self.with_input(cid, lid, fx_uid, t, |r, ctx, layer, index| {
+            let buf = r.layer_input(ctx, layer, index)?;
+            let g = layer.effects()?.groups().nth(index)?;
+            let params = effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p));
+            Some((buf, params))
+        })
+    }
+
+    /// The flattened parameters of the Puppet effect `fx_uid` alone, without rendering the layer's
+    /// input: the meshes and pins ([`puppet::parse`]) come from these, so a caller that needs a
+    /// pin's current rotation or scale can have it without the cost [`Self::eval`] pays for pixels.
+    pub fn params(self, cid: ItemId, lid: LayerId, fx_uid: Uid, t: Tick) -> Option<Params> {
+        self.with_input(cid, lid, fx_uid, t, |_, ctx, layer, index| {
+            let g = layer.effects()?.groups().nth(index)?;
+            Some(effectcraft_effects::flatten_params(g, &mut |p| ctx.value(layer, p)))
+        })
+    }
+
+    /// Whether [`Self::eval`]'s input pixels come from the layer cache once rendered
+    /// ([`Renderer::layer_input_cacheable`]), so evaluating again after an edit elsewhere is cheap;
+    /// `false` when they are rendered again every time (a precomp layer's nested composition).
+    pub fn input_cacheable(self, cid: ItemId, lid: LayerId, fx_uid: Uid, t: Tick) -> bool {
+        self.with_input(cid, lid, fx_uid, t, |r, ctx, layer, index| Some(r.layer_input_cacheable(ctx, layer, index))).unwrap_or(false)
+    }
+
+    /// `f` with a renderer of this source, the evaluation context at comp time `t`, layer `lid`
+    /// of comp `cid`, and the index of its effect `fx_uid` among its effects.
+    fn with_input<T>(
+        self,
+        cid: ItemId,
+        lid: LayerId,
+        fx_uid: Uid,
+        t: Tick,
+        f: impl FnOnce(&Renderer<'_>, &EvalCtx<'_>, &Layer, usize) -> Option<T>,
+    ) -> Option<T> {
+        let comp = self.project.comp(cid)?;
+        let layer = comp.layer(lid)?;
+        let index = layer.effects()?.groups().position(|g| g.uid == fx_uid)?;
+        let ctx = EvalCtx {
+            project: self.project,
+            comp_id: cid,
+            comp,
+            time: t,
+            expr: self.expr,
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        let mut r = Renderer::new(self.project, self.footage, RenderOpts::default());
+        r.expr = self.expr;
+        r.cache = Some(self.cache);
+        f(&r, &ctx, layer, index)
+    }
 }
 
 fn find_puppet(s: &Session, cid: ItemId, lid: LayerId) -> Option<Uid> {
@@ -180,7 +234,9 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         PinKind::Overlap => "Add Overlap Pin",
         _ => "Add Puppet Pin",
     };
-    let (fx, mesh, pin) = s.edit(label, None, |proj, st| {
+    // `merge`: a press-drag that places the pin and then moves it (`puppet.movePin` with the same
+    // key) is one undo step, as in After Effects.
+    let (fx, mesh, pin) = s.edit(label, merge_p(p), |proj, st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
         let fxg = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;
@@ -224,7 +280,10 @@ fn add_pin(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = vec![(lid, pin_uid)];
         Ok((fx_uid, mesh_uid, pin_uid))
     })?;
-    Ok(json!({"effect": fx, "mesh": mesh, "pin": pin, "rest": [target.map(|x| x.1).unwrap_or(at)[0], target.map(|x| x.1).unwrap_or(at)[1]]}))
+    // `newMesh`: this add made the mesh (a press-drag hands it to `puppet.movePin` as `madeMesh`).
+    Ok(
+        json!({"effect": fx, "mesh": mesh, "pin": pin, "newMesh": target.is_none(), "rest": [target.map(|x| x.1).unwrap_or(at)[0], target.map(|x| x.1).unwrap_or(at)[1]]}),
+    )
 }
 
 /// The pin groups of a layer's Puppet effects, in stack order.
@@ -340,22 +399,131 @@ fn with_pin<T>(s: &mut Session, p: &Value, cmd: &str, label: &str, f: impl FnOnc
     })
 }
 
+/// The Puppet effect that holds pin `pin` when it is a Starch or Overlap pin (decided from the
+/// stored kind, before any deformation is evaluated).
+fn resting_pin_effect(s: &Session, cid: ItemId, lid: LayerId, pin: Uid) -> Option<Uid> {
+    let fx = s.project.comp(cid)?.layer(lid)?.effects()?;
+    let owner = fx.groups().filter(|g| puppet::is_puppet(g)).find(|g| g.find_group(pin).is_some())?;
+    let g = owner.find_group(pin)?;
+    matches!(PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0)), PinKind::Starch | PinKind::Overlap).then_some(owner.uid)
+}
+
+/// Where a Starch or Overlap pin dragged to `to` (effect space) rests: the point of its mesh's
+/// rest shape that is under `to` as the mesh is deformed without the pin (a Starch pin stiffens
+/// the solve), as `puppet.addPin` maps a click before the pin exists, so a drag and a click at
+/// one point store the same rest. Only the pin's own mesh is built and solved: a drag asks this on
+/// every pointer move, and a layer can have many meshes. None for any other pin (Position,
+/// Advanced, Bend), or when there is no mesh to map through.
+pub fn dragged_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<[f64; 2]> {
+    let fu = resting_pin_effect(s, cid, lid, pin)?;
+    let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
+    let (_, mesh, def, _) = puppet::overlay_of_pin(&buf, &params, pin)?;
+    (!mesh.tris.is_empty()).then(|| puppet::unmap(&mesh, &def, to))
+}
+
+/// Where `puppet.movePin` with `place` puts a new Starch or Overlap pin.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Placement {
+    /// On this existing mesh, resting at this point.
+    Mesh(Uid, [f64; 2]),
+    /// On a new mesh of this Puppet effect for the art under the release point, resting there.
+    NewMesh(Uid),
+}
+
+/// Where a new Starch or Overlap pin that a drag placed goes when the drag ends at `to` (effect
+/// space), as a click at `to` would place it: on the first of its Puppet effect's meshes that `to`
+/// is on or beside (deformed without the pin), at the rest point under `to`; else, on art no mesh
+/// covers, on a new mesh there. None for any other pin, or where a click would place nothing (the
+/// art there is a mesh's own): the pin then keeps its mesh.
+pub fn placed_rest(s: &Session, cid: ItemId, lid: LayerId, pin: Uid, t: Tick, to: [f64; 2]) -> Option<Placement> {
+    let fu = resting_pin_effect(s, cid, lid, pin)?;
+    let (buf, params) = puppet_eval(s, cid, lid, fu, t)?;
+    match puppet::overlay_without(&buf, &params, Some(pin)).into_iter().find(|(_, mesh, def, _)| on_mesh(mesh, def, to)) {
+        Some((uid, mesh, def, _)) => Some(Placement::Mesh(uid, puppet::unmap(&mesh, &def, to))),
+        None => (!repeats_mesh(&buf, &params, to)).then_some(Placement::NewMesh(fu)),
+    }
+}
+
 fn move_pin(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "puppet.movePin";
     let to = pt(p.get("position")).ok_or_else(|| bad(cmd, "missing `position` [x, y] (effect space)"))?;
-    with_pin(s, p, cmd, "Move Puppet Pin", |g, lt| {
+    let (cid, lid) = layer_p(s, p, cmd)?;
+    let key = p.get("pin").cloned().ok_or_else(|| bad(cmd, "missing `pin` (uid or name)"))?;
+    let uid = pin_uid(s, cid, lid, &key, cmd)?;
+    let t = snapped(s, cid, p)?;
+    let lt = layer_time(s, cid, lid, t)?;
+    // `place`: the end of the drag that placed this pin. A Starch or Overlap pin goes where a click
+    // at `to` would put it (the mesh there, or a new one on unmeshed art), not on the pressed mesh.
+    let placed = if super::b_p(p, "place").unwrap_or(false) { placed_rest(s, cid, lid, uid, t, to) } else { None };
+    let rest = match placed {
+        Some(Placement::Mesh(_, r)) => r,
+        Some(Placement::NewMesh(_)) => to,
+        None => dragged_rest(s, cid, lid, uid, t, to).unwrap_or(to),
+    };
+    // `madeMesh`: the mesh the press that placed this pin made for it. When the placement takes the
+    // pin off it, that mesh is left with no pins and is removed in the same edit (a click at the
+    // release point would never have made it). A mesh that was there before the gesture stays.
+    let made = if placed.is_some() { p.get("madeMesh").and_then(Value::as_u64) } else { None };
+    let opts = MeshOpts { density: s.state.puppet.density, expansion: s.state.puppet.expansion, triangles: s.state.puppet.triangles };
+    s.edit("Move Puppet Pin", merge_p(p), |proj, st| {
+        let mut next = proj.next_id;
+        let l = layer_mut(proj, cid, lid)?;
+        // The made mesh goes when this pin is its only one and the placement is on another mesh.
+        let drop = made.filter(|m| {
+            !matches!(placed, Some(Placement::Mesh(to, _)) if to == *m)
+                && l.props.find_group(*m).is_some_and(|g| g.match_id == "mesh" && puppet::pins(g).map(|g| g.uid).eq([uid]))
+        });
+        let mesh = match placed {
+            Some(Placement::Mesh(m, _)) => Some(m),
+            Some(Placement::NewMesh(fu)) => {
+                let pg = l.props.sub_mut("effects").and_then(|fx| fx.find_group_mut(fu)).ok_or_else(|| bad(cmd, "Puppet effect gone"))?;
+                // Named as if the dropped mesh were already gone, as a click would name it.
+                let n = puppet::meshes(pg).filter(|g| Some(g.uid) != drop).count();
+                let g = puppet::mesh_group(&mut Ids(&mut next), &format!("Mesh {}", n + 1), to, &opts);
+                let u = g.uid;
+                pg.children.push(g.into());
+                Some(u)
+            }
+            None => None,
+        };
+        if let Some(m) = mesh {
+            rehome_pin(&mut l.props, uid, m).ok_or_else(|| bad(cmd, "pin or mesh gone"))?;
+        }
+        if let Some(m) = drop
+            && let Some(parent) = l.props.parent_of_mut(m)
+        {
+            parent.children.retain(|c| c.uid() != m);
+        }
+        let g = l.props.find_group_mut(uid).ok_or_else(|| bad(cmd, "pin gone"))?;
         let kind = PinKind::from_index(g.get("kind").map(|k| k.value.as_enum()).unwrap_or(0));
         let pos = g.get_mut("position").ok_or_else(|| bad(cmd, "Bend pins have no position (use puppet.setPin rotation/scale)"))?;
-        pos.set_value_at(lt, KV::Vec2(to));
-        // Starch and Overlap pins sit on the rest mesh: moving them moves their region.
-        if !kind.moves()
-            && let Some(r) = g.get_mut("rest")
-        {
-            r.value = KV::Vec2(to);
+        if kind.moves() {
+            pos.set_value_at(lt, KV::Vec2(to));
+        } else {
+            // Starch and Overlap pins sit on the rest mesh: moving them moves their region, to the
+            // rest point under `to` (where `puppet.addPin` would place one).
+            pos.set_value_at(lt, KV::Vec2(rest));
+            if let Some(r) = g.get_mut("rest") {
+                r.value = KV::Vec2(rest);
+            }
         }
+        proj.next_id = next;
+        st.selected_props = vec![(lid, uid)];
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Move pin group `pin` into the Deform group of mesh group `mesh` (a no-op when it is there).
+fn rehome_pin(props: &mut PropGroup, pin: Uid, mesh: Uid) -> Option<()> {
+    if props.find_group(mesh)?.sub("deform")?.groups().any(|g| g.uid == pin) {
+        return Some(());
+    }
+    let from = props.parent_of_mut(pin)?;
+    let i = from.children.iter().position(|n| n.uid() == pin)?;
+    let node = from.children.remove(i);
+    props.find_group_mut(mesh)?.sub_mut("deform")?.children.push(node);
+    Some(())
 }
 
 fn set_pin(s: &mut Session, p: &Value) -> Result<Value> {
@@ -696,11 +864,19 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Puppet Pin",
             [],
             None,
-            "{layer?, kind?: position|advanced|bend|starch|overlap, position: [x,y] (effect space), time? (s) | frame?, mesh?: uid, newMesh?, density?, expansion?, triangles?}",
+            "{layer?, kind?: position|advanced|bend|starch|overlap, position: [x,y] (effect space), time? (s) | frame?, mesh?: uid, newMesh?, density?, expansion?, triangles?, merge?}",
             has_comp,
             add_pin
         ),
-        cmd!("puppet.movePin", "Move Puppet Pin", [], None, "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?}", has_comp, move_pin),
+        cmd!(
+            "puppet.movePin",
+            "Move Puppet Pin",
+            [],
+            None,
+            "{layer?, pin: uid | name, position: [x,y], time? | frame?, merge?, place?, madeMesh?: uid (the mesh the press that placed the pin made; removed when the placement leaves it empty)}",
+            has_comp,
+            move_pin
+        ),
         cmd!(
             "puppet.setPin",
             "Edit Puppet Pin",

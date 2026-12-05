@@ -6,8 +6,12 @@ use std::process::{Command, Stdio};
 
 use serde_json::{Value, json};
 
+/// The CLI with the suite's `AI-MCP` flag off, so plain `mcp` runs headless whatever this
+/// machine's ArtCraft Launcher allows; a test that wants it on sets the flag itself.
 fn bin() -> Command {
-    Command::new(crate::binary())
+    let mut command = Command::new(crate::binary());
+    command.env("CRAFT_FLAGS", "-AI-MCP");
+    command
 }
 
 /// Run with `--json`; returns (exit code, parsed stdout).
@@ -720,7 +724,16 @@ struct McpChild {
 impl McpChild {
     fn start(config: &std::path::Path, autosave: bool) -> Self {
         let mut command = bin();
-        command.arg("mcp").env("EFFECTCRAFT_CONFIG_DIR", config).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        // The test saves its project in the settings folder: a session without a window saves
+        // only into a write root.
+        command
+            .arg("mcp")
+            .arg("--automation-write-root")
+            .arg(config)
+            .env("EFFECTCRAFT_CONFIG_DIR", config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
         if autosave {
             command.arg("--autosave");
         }
@@ -1291,4 +1304,104 @@ fn replay_accepts_a_utf8_bom() {
     let (code, report) = run_json(&["replay", path.to_str().unwrap()]);
     assert_eq!(code, 0, "{report}");
     assert_eq!(report["ok"], true);
+}
+
+// ---------------------------------------------------------------- mcp in the open window
+
+/// One `tools/call` to `mcp` with `args`, the launcher's switch on and naming EffectCraft, in a
+/// settings folder with no window whose agent folder is `<root>/agents` (so the system's
+/// Documents folder isn't touched): the tool's result.
+fn live_mcp_call(args: &[&str], tool: &str) -> (Value, String) {
+    let root = tmp(&format!("live-{}", args.join("-").replace(['-', ' '], "")));
+    let (config, launcher, agents) = (root.join("config"), root.join("mcp"), root.join("agents"));
+    for dir in [&config, &launcher, &agents] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    std::fs::write(config.join("agents.json"), json!({"readRoot": agents, "writeRoot": agents}).to_string()).unwrap();
+    let cli = std::path::absolute(crate::binary()).unwrap();
+    let apps = json!({"version": 1, "apps": [{"id": "effectcraft", "name": "EffectCraft", "command": cli, "args": ["mcp"]}]});
+    std::fs::write(launcher.join("apps.json"), apps.to_string()).unwrap();
+    let mut child = bin()
+        .arg("mcp")
+        .args(args)
+        .env("CRAFT_FLAGS", "AI-MCP")
+        .env("CRAFT_MCP_DIR", &launcher)
+        .env("EFFECTCRAFT_CONFIG_DIR", &config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    {
+        let mut stdin = child.stdin.take().unwrap();
+        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})).unwrap();
+    }
+    let out = child.wait_with_output().unwrap();
+    let _ = std::fs::remove_dir_all(&root);
+    let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().lines().next().unwrap_or("null")).unwrap();
+    (reply["result"].clone(), String::from_utf8_lossy(&out.stderr).into_owned())
+}
+
+#[test]
+fn plain_mcp_follows_the_closed_app_choice_while_the_launcher_lets_agents_in() {
+    let (result, err) = live_mcp_call(&["--when-closed", "error"], "doc_inspect");
+    assert_eq!(result["isError"], true, "{result} {err}");
+    assert!(result["content"][0]["text"].as_str().is_some_and(|t| t.contains("EffectCraft isn't running")), "{result}");
+    // Headless: the agent folders from the settings confine the session.
+    let (result, err) = live_mcp_call(&["--when-closed", "headless"], "agent_folders");
+    assert_eq!(result["isError"], false, "{result} {err}");
+    let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("agents")), "{folders}");
+    // --headless never looks for the window or the agent folders: without roots it reaches no file.
+    let (result, err) = live_mcp_call(&["--headless"], "agent_folders");
+    let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("null")).unwrap();
+    assert!(folders.is_object() && folders["unrestricted"] != true, "{result} {err}");
+    assert!(folders["read_folder"].is_null() && folders["write_folder"].is_null(), "{folders}");
+}
+
+#[test]
+fn mcp_options_for_the_window_are_checked_and_the_old_flag_still_works() {
+    for (args, want) in [
+        (&["mcp", "--when-closed", "later"][..], "--when-closed takes launch, headless or error"),
+        (&["mcp", "--headless", "--when-closed", "launch"], "--when-closed is for a session that may use the open window"),
+        (&["mcp", "--bridge", "9", "--headless"], "can't be combined"),
+    ] {
+        let out = bin().args(args).stdin(Stdio::null()).output().unwrap();
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(String::from_utf8_lossy(&out.stderr).contains(want), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    // `mcp --bridge` stays for one release and says what replaces it.
+    let out = bin().args(["mcp", "--bridge", "9"]).stdin(Stdio::null()).output().unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("deprecated"), "{}", String::from_utf8_lossy(&out.stderr));
+}
+
+/// `mcp --project` opens the start project only inside the automation roots: the session is
+/// confined before it opens anything.
+#[test]
+fn mcp_opens_the_start_project_only_inside_its_roots() {
+    let (inside, outside) = (tmp("mcp-start-inside"), tmp("mcp-start-outside"));
+    for dir in [&inside, &outside] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let project = outside.join("start.ecproj");
+    ok_json(&["run", "comp.new", r#"{"name":"Start"}"#, "--empty", "--save-as", project.to_str().unwrap()]);
+    let start = |root: &std::path::Path| {
+        let mut child = bin()
+            .args(["mcp", "--headless", "--project", project.to_str().unwrap(), "--automation-read-root", root.to_str().unwrap()])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        // A refused start may have exited already: its stdin is then closed.
+        let _ = writeln!(child.stdin.take().unwrap(), "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "ping"}));
+        child.wait_with_output().unwrap()
+    };
+    let refused = start(&inside);
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert_ne!(refused.status.code(), Some(0), "a start project outside the roots was opened");
+    assert!(err.contains("outside the automation roots"), "{err}");
+    let opened = start(&outside);
+    assert_eq!(opened.status.code(), Some(0), "{}", String::from_utf8_lossy(&opened.stderr));
 }

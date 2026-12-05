@@ -134,6 +134,8 @@ pub const EFFECT_NAME_ALIASES: &[(&str, &str)] = &[
 pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
     Some(match (effect, param) {
         ("ec.color.brightnesscontrast", "useLegacy") => Value::Bool(true),
+        // Immersive Video: VR Plane to Sphere used to render a stereo frame as one sphere.
+        ("ec.vr.planetosphere", "splitEyes") => Value::Bool(false),
         // Distort: earlier Ripples were symmetric, Displacement Map kept the layer bounds and
         // Magnify sampled smoothly.
         ("ec.distort.ripple", "conversion") => Value::Enum(1),
@@ -158,6 +160,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.noise.turbulent", "evolutionOptions/turbulenceFactor") => Value::Scalar(0.0),
         ("ec.noise.addgrain", "application/blendingMode") => Value::Enum(2),
         ("ec.noise.removegrain", "noiseReductionSettings/mode") => Value::Enum(1),
+        // Match / Remove Grain sampled the frame being rendered (Source Frame −1).
+        ("ec.noise.matchgrain" | "ec.noise.removegrain", "sampling/sourceFrame") => Value::Scalar(-1.0),
         // Audio: the Compressor's release was always manual.
         ("ec.audio.compressor", "autoRelease") => Value::Bool(false),
         // Keying: Advanced Spill Suppressor's Ultra mode had no hue tolerance.
@@ -287,6 +291,23 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         pr.keys.clear();
         pr.ui = ParamUi::Layer;
     }
+    // Card Wipe's Y and Z jitter speeds are new: earlier projects moved every axis at the
+    // single Jitter Speed, so the new speeds start from it, keyframes and expression included.
+    let mut jitter_seed: Vec<(&str, Property)> = Vec::new();
+    if spec.id == "ec.transition.cardwipe" {
+        for (new, old) in [
+            ("positionJitter/yJitterSpeed", "positionJitter/jitterSpeed"),
+            ("positionJitter/zJitterSpeed", "positionJitter/jitterSpeed"),
+            ("rotationJitter/yRotJitterSpeed", "rotationJitter/rotJitterSpeed"),
+            ("rotationJitter/zRotJitterSpeed", "rotationJitter/rotJitterSpeed"),
+        ] {
+            if prop_at(g, new).is_none()
+                && let Some(pr) = prop_at(g, old)
+            {
+                jitter_seed.push((new, pr.clone()));
+            }
+        }
+    }
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
@@ -349,6 +370,13 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
+        }
+    }
+    for (id, from) in jitter_seed {
+        if let Some(pr) = prop_at(g, id) {
+            pr.value = from.value;
+            pr.keys = from.keys;
+            pr.expr = from.expr;
         }
     }
     if let Some(on) = back_self
@@ -566,6 +594,107 @@ mod tests {
         }
     }
 
+    /// VR Plane to Sphere as rendered before it placed the picture on each eye (origin/main
+    /// 9dcb8871): the 32 x 16 test picture of `legacy_stereo_plane_to_sphere_renders_as_before`
+    /// with a stereo Frame Layout, every channel quantised to 8 bits, as hex. Both stereo layouts
+    /// rendered the same (the frame as one sphere).
+    const LEGACY_STEREO_GOLDEN: &str = concat!(
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000004007239b711b1dff78241dff7d2827ff832833ff8a243eff921c47ff5b062c930000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000f0023325f2133ff6a321bff713b25ff",
+        "774035ff7c4348ff82435aff87426aff8e3e7aff98358bffa7239fff0200020300000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000004f2c4dff603f1aff6a4926ff714f3bff775251ff7c5465ff815577ff865489ff",
+        "8c529bff954eafffa245c6ffbc31e1ff0000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000000000003130aeff",
+        "524922ff615422ff6a5a3aff715d52ff765f68ff7b617bff80618eff85619fff8b61b1ff935fc5ff9e5cd9ffb454e3ff",
+        "521424570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000038554eff545f1cff626434ff6b674fff716967ff",
+        "766a7cff7b6b8eff7f6c9fff846cb0ff8a6dc1ff916dd3ff9b6de1ffae6ddbffd5694ff7000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000003e721fff56722aff63724aff6b7265ff71737bff76738dff7a749eff7f75aeff8476bdff",
+        "8977cdff9079dcff997ce4ffa982cfffce8f42ff00000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000000000000000000000000000000000000012f1e49438a22ff",
+        "588245ff647f64ff6b7d7bff717c8eff767c9eff7a7dadff7e7ebcff837fcaff8881d7ff8e85e1ff978ae3ffa594c1ff",
+        "c3ab38ff0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "00000000000000000000000000000000000000000000000015ae17de47a144ff5a9368ff648c80ff6b8992ff7187a1ff",
+        "7686afff7a86bbff7e87c8ff8289d3ff878cdeff8d90e4ff9598ddffa1a5b1ffb9c32fff000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000015782f854bb77dff5ba490ff659b9eff6c95aaff7192b6ff7591c0ff7991caff7d92d4ff8194dcff",
+        "8697e2ff8b9de3ff92a7d4ff9db89dffa1c725e900000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000050d0baff",
+        "5db9bbff66acbfff6ca5c4ff71a0cbff759ed2ff799ed8ff7c9fdeff80a1e3ff84a6e3ff89adddff8fb9c4ff98cc86ff",
+        "1d2a062c0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000001c4e4a5460d3dfff67c3ddff6cbadcff71b4deff",
+        "75b1e1ff78b1e4ff7bb2e4ff7fb5e3ff82badcff86c3ccff8bd0a9ff4f7d398b00000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000034736e7f5cbabcd771d5dfff74d1deff77d0dcff7ad1d6ff7cd4ccff",
+        "71c3a8e34c855e95101d101f000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+        "0000000000000000000000000000000000000000000000000000000000000000",
+    );
+
+    /// A project saved before VR Plane to Sphere placed the picture on each eye (and before its
+    /// field of view, Stereo Disparity and Rotate Projection controls) renders a stereo frame as
+    /// it did then, on the GPU path; a new instance splits the eyes.
+    #[test]
+    fn legacy_stereo_plane_to_sphere_renders_as_before() {
+        use crate::{Buf, EffectCtx, EffectEnv, apply, flatten_params};
+        let spec = find("ec.vr.planetosphere").unwrap();
+        let (w, h) = (32u32, 16u32);
+        let size = [w as f64, h as f64];
+        let mut pic = effectcraft_raster::Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                let (u, v) = (x as f32 / w as f32, y as f32 / h as f32);
+                pic.set(x, y, [u, v, 0.5 + 0.4 * (u * 9.0 + v * 5.0).sin(), 1.0]);
+            }
+        }
+        let golden: Vec<u8> = (0..LEGACY_STEREO_GOLDEN.len() / 2).map(|i| u8::from_str_radix(&LEGACY_STEREO_GOLDEN[2 * i..2 * i + 2], 16).unwrap()).collect();
+        assert_eq!(golden.len(), (w * h * 4) as usize);
+        let render = |g: &PropGroup| {
+            let params = flatten_params(g, &mut |p| p.value.clone());
+            let ctx = EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: EffectEnv::default() };
+            (crate::vr::cpu_only(spec.id, &params), apply(spec, &ctx, Buf { img: pic.clone(), offset: [0.0; 2], scale: 1.0 }).img)
+        };
+        let matches = |img: &effectcraft_raster::Image| {
+            img.data.iter().flat_map(|p| p.iter()).zip(&golden).all(|(c, g)| ((c.clamp(0.0, 1.0) * 255.0).round() - f32::from(*g)).abs() <= 1.0)
+        };
+        for lay in [1u32, 2] {
+            let mut next = 1;
+            let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, size);
+            for (id, v) in [("frameLayout", Value::Enum(lay)), ("scale", Value::Scalar(160.0)), ("feather", Value::Scalar(25.0))]
+                .into_iter()
+                .chain([("tilt", 10.0), ("pan", 20.0), ("roll", 5.0)].map(|(id, a)| (id, Value::Scalar(a))))
+            {
+                prop_at(&mut g, id).unwrap().value = v;
+            }
+            let fresh = g.clone();
+            // As saved then: none of the controls added since.
+            let added = ["horizontalFieldOfView", "verticalFieldOfView", "stereoDisparity", "splitEyes"];
+            g.children.retain(|c| match c {
+                Node::Prop(p) => !added.contains(&p.match_id.as_str()),
+                Node::Group(sub) => sub.match_id != "rotateProjection",
+            });
+            assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), size), "layout {lay}: the upgrade adds the new controls");
+            let (cpu, img) = render(&g);
+            assert!(!cpu, "layout {lay}: an old instance stays on the GPU path");
+            assert!(matches(&img), "layout {lay}: the saved project renders differently from before");
+            let (cpu, img) = render(&fresh);
+            assert!(cpu && !matches(&img), "layout {lay}: a new instance places the picture on each eye");
+        }
+    }
+
     #[test]
     fn upgrade_adds_missing_params_refreshes_names_and_remaps_popups() {
         let spec = find("ec.blur.gaussian").unwrap();
@@ -730,6 +859,47 @@ mod tests {
             assert_eq!(g.get("backLayer").unwrap().value, Value::Layer(None));
             assert_eq!(g.get("backLayer").unwrap().ui, ParamUi::Layer);
             assert_eq!(g.get("backSelf").unwrap().value, Value::Bool(self_));
+        }
+    }
+
+    #[test]
+    fn old_card_wipe_projects_seed_the_new_jitter_speeds_from_the_single_speed() {
+        let spec = find("ec.transition.cardwipe").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Card Wipe", [100.0, 50.0]);
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed", "rotationJitter/yRotJitterSpeed", "rotationJitter/zRotJitterSpeed"] {
+            let (grp, leaf) = id.split_once('/').unwrap();
+            take_prop(g.sub_mut(grp).unwrap(), leaf);
+        }
+        prop_at(&mut g, "positionJitter/jitterSpeed").unwrap().value = Value::Scalar(3.0);
+        prop_at(&mut g, "rotationJitter/rotJitterSpeed").unwrap().value = Value::Scalar(2.0);
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(prop_at(&mut g, "positionJitter/yJitterSpeed").unwrap().value, Value::Scalar(3.0));
+        assert_eq!(prop_at(&mut g, "positionJitter/zJitterSpeed").unwrap().value, Value::Scalar(3.0));
+        assert_eq!(prop_at(&mut g, "rotationJitter/zRotJitterSpeed").unwrap().value, Value::Scalar(2.0));
+    }
+
+    #[test]
+    fn old_card_wipe_projects_keep_an_animated_jitter_speed_on_every_axis() {
+        let spec = find("ec.transition.cardwipe").unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), "Card Wipe", [100.0, 50.0]);
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let (grp, leaf) = id.split_once('/').unwrap();
+            take_prop(g.sub_mut(grp).unwrap(), leaf);
+        }
+        let shared = prop_at(&mut g, "positionJitter/jitterSpeed").unwrap();
+        let key = |v: f64| effectcraft_keyframe::Keyframe::new(Default::default(), Value::Scalar(v));
+        let mut later = key(3.0);
+        later.time = serde_json::from_value(serde_json::json!(254_016_000_000i64)).unwrap();
+        shared.keys = vec![key(1.0), later];
+        shared.expr = Some(effectcraft_project::Expression { text: "value * 2".into(), enabled: true });
+        let shared = shared.clone();
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        for id in ["positionJitter/yJitterSpeed", "positionJitter/zJitterSpeed"] {
+            let pr = prop_at(&mut g, id).unwrap();
+            assert_eq!((&pr.value, &pr.keys, &pr.expr), (&shared.value, &shared.keys, &shared.expr), "{id}");
+            assert_ne!(pr.uid, shared.uid, "{id} keeps its own id");
         }
     }
 

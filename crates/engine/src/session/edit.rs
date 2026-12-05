@@ -232,6 +232,21 @@ impl Session {
         }
         self.drop_crypto_probe();
         self.layer_cache.clear();
+        // A project an agent opens reads its footage only inside the agent folders; the next one
+        // the person opens reads it as before. Reverting the agent's project to its own file (also
+        // the reload after it changed on disk) keeps the agent's limits.
+        let agents_project_again = self.unconfined_footage.is_some() && self.reverting;
+        let own = self.unconfined_footage.take();
+        match (self.agent_footage.clone(), own) {
+            (Some(wrap), own) => {
+                let own = own.unwrap_or_else(|| self.footage.clone());
+                self.footage = wrap(own.clone());
+                self.unconfined_footage = Some(own);
+            }
+            (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
+            (None, Some(own)) => self.footage = own,
+            (None, None) => {}
+        }
         self.project = Arc::new(p);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
@@ -239,6 +254,10 @@ impl Session {
         self.history = History::default();
         self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
         self.path = path;
+        // The stamp is installed by the caller that actually read the file (file.open), from
+        // the stamp observed with those bytes. New/demo projects have no file stamp.
+        self.project_stamp = None;
+        self.project_stamp_unverified = false;
         self.bump();
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it
