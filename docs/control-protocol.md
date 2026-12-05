@@ -231,7 +231,10 @@ frames and can be assigned through `shortcuts.set`.
 Element ids are stable, for example `tools.Selection`, `panel.Timeline`, `panel.tab.EffectControls`,
 `panel.tab.Viewer(<n>)` and `viewers.<n>` (View ▸ New Viewer's other Composition viewers;
 `viewers.0` is the Composition panel while another viewer is active), `header.workspace.Animation`, `project.item.<id>` (a double-click opens the item, Enter
-renames it), `viewer.comp`, `viewer.handle.<layer>.<i>`,
+renames it), `viewer.comp`, `viewer.handle.<layer>.<i>`, a selected 3D layer's gizmo
+`viewer.gizmo.<layer>.<x|y|z>` (axis arrows), `viewer.gizmo.<layer>.ring.<x|y|z>` (rotation
+rings, on a point a press takes the ring at) and `viewer.gizmo.<layer>.scale.<x|y|z>` (scale
+handles), the Selection tool's `viewer.gizmoMode.<move|rotate|scale>`,
 `timeline.layer.<id>.bar`, `timeline.layer.<id>.nestedMarker.<i>` (a precomp's comp markers), `timeline.layer.<id>.twirl`, `timeline.layer.<id>.row` (click selects,
 Enter or a double-click renames, drag reorders), `timeline.prop.<uid>.stopwatch`,
 `timeline.key.<uid>.<frame>` (and `timeline.keyAt.<uid>.<ticks>`, exact in layer-time ticks, for

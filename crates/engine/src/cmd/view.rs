@@ -163,6 +163,29 @@ fn extended_viewer(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(v))
 }
 
+/// The Move | Rotate | Scale switch in the Selection tool's options (Settings ▸ 3D ▸ 3D Gizmo):
+/// what the gizmo of a selected 3D layer offers. Without a value it takes the next of the three,
+/// after `all` (the setting's fourth choice, everything together) Move again.
+fn gizmo_mode(s: &mut Session, p: &Value) -> Result<Value> {
+    const ROUND: [&str; 3] = ["move", "rotate", "scale"];
+    let cur = s.prefs.three_d.gizmo_mode.clone();
+    let v = match p.get("value") {
+        None | Some(Value::Null) => {
+            let next = ROUND.iter().position(|m| *m == cur).map_or(0, |at| (at + 1) % ROUND.len());
+            ROUND.get(next).copied().unwrap_or("move").to_string()
+        }
+        Some(Value::String(v)) if ROUND.contains(&v.as_str()) || v == "all" => v.clone(),
+        // (also a value that is not text, a number say: it is not "no value")
+        Some(v) => return Err(bad("view.gizmoMode", format!("unknown gizmo mode {v}: use move, rotate, scale or all"))),
+    };
+    if v != cur {
+        s.prefs.three_d.gizmo_mode = v.clone();
+        s.prefs_changed();
+        s.save_prefs();
+    }
+    Ok(json!({"gizmoMode": v}))
+}
+
 /// A `view.res.*` command setting one [`Resolution`].
 macro_rules! res {
     ($id:literal, $label:literal, [$($m:literal),*], $sc:expr, $r:ident) => {
@@ -212,6 +235,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("view.layout", "Switch View Layout", [], None, "{views: 1|2|4}", has_comp, view_layout),
         cmd!("view.shareViewOptions", "Share View Options", ["View", "Switch View Layout"], None, "{value?}", has_comp, share_view_options),
         cmd!("view.extendedViewer", "Extended Viewer", [], None, "{value?}", always, extended_viewer),
+        cmd!(
+            "view.gizmoMode",
+            "3D Gizmo: Move / Rotate / Scale",
+            [],
+            None,
+            "{value?: move|rotate|scale|all (the next of the first three without it)}",
+            always,
+            gizmo_mode
+        ),
         cmd!("view.setRegionOfInterest", "Region of Interest", [], None, "{rect?: [x, y, w, h] | null}", always, region_of_interest),
     ]
 }

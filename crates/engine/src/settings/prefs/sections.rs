@@ -246,6 +246,10 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
+    /// What the 3D gizmo of a selected layer offers with the Selection tool: `move` (the axis
+    /// arrows), `rotate` (the rotation rings), `scale` (the scale handles) or `all` (the three
+    /// together). The Rotation tool offers the rings whatever it says.
+    gizmo_mode: String = "move".into(),
 });
 
 page!(

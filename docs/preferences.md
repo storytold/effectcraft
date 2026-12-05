@@ -251,6 +251,10 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
+- `threeD.gizmoMode` (3D Gizmo): what a selected 3D layer's gizmo offers with the Selection
+  tool, `move` (axis arrows), `rotate` (rotation rings), `scale` (scale handles) or `all`; the
+  Selection tool's options switch it (`view.gizmoMode`), and the Rotation tool always offers the
+  rings
 - `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
 - `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
 - `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
