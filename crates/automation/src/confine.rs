@@ -23,7 +23,7 @@ use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
 use effectcraft_engine::render::{FloatCurve, FootageSource};
 use effectcraft_engine::time::Tick;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{Error, Result};
 
@@ -129,6 +129,65 @@ const READS: &[(&str, &[&str])] = &[
 /// Commands that read some parameters (listed in [`READS`]) and write others.
 const MIXED_WRITES: &[(&str, &[&str])] = &[("templates.create", &["projectPath", "footageDir"])];
 
+/// Parameters that are typed text, not files: copy, names, comments and expressions are never
+/// opened as files and may well start with `/` ("/ 500 g", "// a note"), so the scan for other
+/// absolute paths in a command's parameters skips them.
+const TEXT: &[(&str, &[&str])] = &[
+    ("layer.newText", &["text", "name"]),
+    ("layer.setText", &["text"]),
+    ("text.insert", &["text"]),
+    ("layer.rename", &["name"]),
+    ("layer.setComment", &["comment"]),
+    ("layer.addMarker", &["comment"]),
+    ("comp.addMarker", &["comment"]),
+    ("markers.set", &["comment", "chapter"]),
+    ("project.setComment", &["comment"]),
+    ("project.setProjectComment", &["comment"]),
+    ("essential.addComment", &["text"]),
+    ("prop.setExpression", &["expression"]),
+];
+
+/// How `prop.set` / `prop.addKey` name the property whose `value` they set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropRef {
+    /// A text layer's Source Text by path: `text/sourceText` or `text.sourceText`.
+    SourceText,
+    /// A property uid (`prop`, or `@N` in the path): what it names is known only from the project.
+    Uid,
+    /// Any other property, or another command.
+    Other,
+}
+
+/// What property `prop.set` / `prop.addKey` with `params` name, read the way the engine reads it
+/// (`prop_ref`: `prop` first, then `path`, split on `/` and `.` like `parse_path`).
+fn prop_ref(id: &str, params: &Value) -> PropRef {
+    if !matches!(id, "prop.set" | "prop.addKey") {
+        return PropRef::Other;
+    }
+    // A uid, or a batch reference (`$0.uid`) that resolves to one.
+    if params.get("prop").is_some_and(|p| !p.is_null()) {
+        return PropRef::Uid;
+    }
+    let Some(path) = params.get("path").and_then(Value::as_str) else { return PropRef::Other };
+    let segs: Vec<&str> = path.split(['/', '.']).filter(|s| !s.is_empty()).collect();
+    if segs.iter().any(|s| s.starts_with('@')) {
+        PropRef::Uid
+    } else if segs == ["text", "sourceText"] {
+        PropRef::SourceText
+    } else {
+        PropRef::Other
+    }
+}
+
+/// The parameters of `id` that hold typed text ([`TEXT`]), and the value given to a property
+/// that is Source Text or may be (a uid, resolved by [`Lookup::SourceText`]).
+fn text_keys(id: &str, params: &Value) -> &'static [&'static str] {
+    if prop_ref(id, params) != PropRef::Other {
+        return &["value"];
+    }
+    keys_of(TEXT, id).unwrap_or(&[])
+}
+
 /// Commands that write files named by these parameters.
 const WRITES: &[(&str, &[&str])] = &[
     ("camera.exportBlender", &["path"]),
@@ -177,6 +236,9 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
+    /// Whether the property a uid names is Source Text (`prop.get` with `query` → `match`): if it
+    /// is not, the absolute `paths` in its value are checked like any other.
+    SourceText { query: Value, paths: Vec<String> },
 }
 
 impl Confinement {
@@ -347,7 +409,14 @@ impl Confinement {
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
-                if !self.check_command(inner, &inner_params)?.is_empty() {
+                let lookups = self.check_command(inner, &inner_params)?;
+                // The project a step's uid names exists only as the batch runs.
+                if lookups.iter().any(|l| matches!(l, Lookup::SourceText { .. })) {
+                    return Err(Error::BadArgs(format!(
+                        "`{inner}` in a batch: a value that starts like a path can't be checked for a property given by uid; name Source Text by path (`text/sourceText`), or run it on its own"
+                    )));
+                }
+                if !lookups.is_empty() {
                     return Err(Error::BadArgs(format!("`{inner}` writes to its project's or queue's files: run it on its own while file access is confined")));
                 }
             }
@@ -395,7 +464,7 @@ impl Confinement {
             }
         }
         // Any other absolute path the command is given.
-        let named: Vec<&str> = named.iter().chain(mixed).copied().collect();
+        let named: Vec<&str> = named.iter().chain(mixed).chain(text_keys(id, params)).copied().collect();
         let mut other = vec![];
         absolute_strings(params, &named, &mut other);
         for s in other {
@@ -411,6 +480,19 @@ impl Confinement {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
         }
         let mut lookups = vec![];
+        // A value given by property uid is typed text only if the uid names Source Text.
+        if prop_ref(id, params) == PropRef::Uid {
+            let mut paths = vec![];
+            absolute_strings(&json!({ "value": params.get("value") }), &[], &mut paths);
+            if !paths.is_empty() {
+                // The property reference as given, for `prop.get`.
+                let query: serde_json::Map<String, Value> = ["comp", "layer", "path", "prop"]
+                    .into_iter()
+                    .filter_map(|k| Some((k.to_string(), params.get(k).filter(|v| !v.is_null())?.clone())))
+                    .collect();
+                lookups.push(Lookup::SourceText { query: Value::Object(query), paths });
+            }
+        }
         // An output the agent did not name is derived from where the project sits: the Default
         // Output Folder preference when that is set, beside the project file otherwise — and the
         // home folder when the project has never been saved, outside every root (#2479). Only
@@ -460,6 +542,14 @@ impl Confinement {
                     }
                     if let Some(p) = it.get("logPath").and_then(Value::as_str) {
                         self.check(p, Access::Write)?;
+                    }
+                }
+                Ok(())
+            }
+            Lookup::SourceText { paths, .. } => {
+                if found.get("match").and_then(Value::as_str) != Some("sourceText") {
+                    for p in paths {
+                        self.check(p, Access::Read)?;
                     }
                 }
                 Ok(())
@@ -812,7 +902,7 @@ mod tests {
         }
         assert!(missing.is_empty(), "add these to READS / WRITES / REFUSED or NOT_FILES:\n{}", missing.join("\n"));
         // And every listed command exists.
-        for id in READS.iter().chain(WRITES).chain(MIXED_WRITES).map(|(c, _)| *c).chain(NOT_FILES.iter().copied()) {
+        for id in READS.iter().chain(WRITES).chain(MIXED_WRITES).chain(TEXT).map(|(c, _)| *c).chain(NOT_FILES.iter().copied()) {
             assert!(effectcraft_engine::command_specs().iter().any(|s| s.id == id), "{id} is not a command");
         }
     }
@@ -1044,6 +1134,50 @@ mod tests {
         std::fs::remove_file(write.join("shot_002")).unwrap();
         std::os::unix::fs::symlink(&outside, write.join("shot_notes")).unwrap();
         assert!(c.check_command("renderQueue.add", &add).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Typed text is not a file even when it starts like one (`/ 500 g`, `// a note`), while an
+    /// absolute path in any other parameter of the same command is still checked.
+    #[test]
+    fn text_that_starts_with_a_slash_is_not_a_path() {
+        let base = std::env::temp_dir().join(format!("ec-confine-text-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let c = Confinement::new(std::slice::from_ref(&base), std::slice::from_ref(&base)).unwrap();
+        let text = [
+            ("layer.setText", serde_json::json!({"text": "/ 500 g"})),
+            ("layer.newText", serde_json::json!({"text": "/ 500 g", "name": "/ price"})),
+            ("text.insert", serde_json::json!({"text": "/"})),
+            ("prop.setExpression", serde_json::json!({"path": "transform/opacity", "expression": "// fade in\nlinear(time, 0, 1, 0, 100)"})),
+            ("markers.set", serde_json::json!({"comment": "/cut here"})),
+            ("prop.set", serde_json::json!({"path": "text/sourceText", "value": "/ 500 g"})),
+            ("prop.addKey", serde_json::json!({"path": "text/sourceText", "time": 1, "value": "/ 500 g"})),
+            ("prop.set", serde_json::json!({"path": "text.sourceText", "value": "/ 500 g"})),
+        ];
+        for (id, params) in &text {
+            assert_eq!(c.check_command(id, params).ok(), Some(vec![]), "{id} {params}");
+        }
+        // A uid: Source Text only if the project says so; else its value is a path to check.
+        for params in [serde_json::json!({"prop": 7, "value": "/etc/hosts"}), serde_json::json!({"path": "@7", "value": "/etc/hosts"})] {
+            let found = c.check_command("prop.set", &params).unwrap();
+            let [lookup] = found.as_slice() else { panic!("one lookup: {found:?}") };
+            assert!(c.check_lookup(lookup, &serde_json::json!({"match": "sourceText"})).is_ok(), "{params}");
+            assert!(c.check_lookup(lookup, &serde_json::json!({"match": "opacity"})).is_err(), "{params}");
+        }
+        assert_eq!(c.check_command("prop.set", &serde_json::json!({"prop": 7, "value": 50})).ok(), Some(vec![]), "no path to check, no lookup");
+        // The lookup asks about the composition the call names, not the active one.
+        let found = c.check_command("prop.set", &serde_json::json!({"comp": "A", "layer": 1, "path": "@7", "value": "/etc/hosts"})).unwrap();
+        let [Lookup::SourceText { query, .. }] = found.as_slice() else { panic!("one lookup: {found:?}") };
+        assert_eq!(query, &serde_json::json!({"comp": "A", "layer": 1, "path": "@7"}));
+        // A batch reference to a uid is a uid too, whatever `path` says: refused, as it needs a lookup.
+        let by_ref = serde_json::json!({"command": "prop.set", "params": {"prop": "$0.uid", "path": "text/sourceText", "value": "/etc/hosts"}});
+        assert!(c.check_command("engine.batch", &serde_json::json!({"steps": [by_ref]})).is_err(), "a `$0.uid` reference in a batch");
+        let steps = serde_json::json!({"steps": text.iter().map(|(id, params)| serde_json::json!({"command": id, "params": params})).collect::<Vec<_>>()});
+        assert!(c.check_command("engine.batch", &steps).is_ok(), "the same steps in a batch");
+        assert!(c.check_command("layer.setText", &serde_json::json!({"text": "/ 500 g", "font": "/etc/hosts"})).is_err(), "another parameter");
+        assert!(c.check_command("prop.set", &serde_json::json!({"path": "transform/opacity", "value": "/etc/hosts"})).is_err(), "not source text");
+        assert!(c.check_command("layer.setComment", &serde_json::json!({"comment": "/ note", "layers": ["/etc/hosts"]})).is_err(), "nested elsewhere");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
