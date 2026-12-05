@@ -20,7 +20,7 @@ impl FxHost<'_, '_, '_> {
     /// Another layer's pixels for a layer parameter, in its effect space; `layer_space`: `buf`
     /// is still in layer space (its source or its content).
     fn pixels(&self, other: &Layer, mut buf: Buf, layer_space: bool) -> LayerPixels {
-        let (size, origin) = self.ctx.effect_bounds(other);
+        let (size, origin) = if layer_space { self.ctx.source_effect_bounds(other) } else { self.ctx.effect_bounds(other) };
         if layer_space {
             buf.rebase(origin);
         }
@@ -33,10 +33,10 @@ impl FxHost<'_, '_, '_> {
 /// brought back into the layer's own pixel grid through the inverse of how the layer itself
 /// composites.
 pub(crate) fn comp_scene(ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_effects::CompScene> {
-    let world = ctx.world_matrix(layer);
+    let world = if ctx.effects_in_comp(layer) { effectcraft_geom::Mat4::IDENTITY } else { ctx.world_matrix(layer) };
     let (cam, _, _) = ctx.camera();
     let p = (cam * world).0;
-    let back = ctx.layer_to_comp(layer).0.inverse()?.0;
+    let back = if ctx.effects_in_comp(layer) { effectcraft_geom::Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0.inverse()? }.0;
     let rows = [p[0], p[1], p[3]];
     let camera: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| back[i][k] * rows[k][j]).sum()));
     let inv = world.inverse();
@@ -83,7 +83,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         // The cached layer buffer is shared; effects get their own copy.
         let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
-        Some(self.pixels(other, buf, true))
+        Some(self.pixels(other, buf, !masks_and_effects || !self.ctx.effects_in_comp(other)))
     }
 
     fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
@@ -160,7 +160,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         Some(if masks_and_effects {
-            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), true)
+            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other))
         } else if other.id == self.layer.id {
             self.pixels(other, sub.source(&ctx, other)?, true)
         } else {

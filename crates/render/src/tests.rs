@@ -26,6 +26,7 @@ mod proxy_cache;
 mod raster_clip;
 mod remap;
 mod roi;
+mod shape_effects;
 mod stretch_limits;
 mod styles;
 mod time;
