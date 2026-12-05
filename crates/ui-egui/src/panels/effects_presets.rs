@@ -759,7 +759,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         alphabetical: view.alphabetical,
         favorites: app.session.prefs.effects_favorites.clone(),
         recent: app.ui.effects_recent.clone(),
-        language: crate::i18n::language(app).to_string(),
+        language: crate::i18n::ui::current().to_string(),
         user_ptr: user.as_ref().map_or(0, |u| Arc::as_ptr(u) as usize),
         reg_len: reg.len(),
     };

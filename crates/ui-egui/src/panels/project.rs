@@ -232,12 +232,13 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
     } else {
         let s = slot.clone();
         let wake = ctx.clone();
+        let viewport = ctx.viewport_id();
         let spawned = std::thread::Builder::new().name("proj-thumb".into()).spawn(move || {
             let r = job();
             if let Ok(mut s) = s.lock() {
                 *s = Some(r);
             }
-            wake.request_repaint();
+            wake.request_repaint_of(viewport);
         });
         if spawned.is_err() {
             return tex;
