@@ -731,8 +731,15 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
     a.value.with_components(&out)
 }
 
-/// Numeric velocity (units/s per dimension) at `t` by central difference.
+/// Numeric velocity (units/s per dimension) at `t` by central difference, or zero inside a Hold segment.
 pub fn velocity(keys: &[Keyframe], t: Tick, spatial: bool) -> Vec<f64> {
+    let split = keys.partition_point(|k| k.time <= t);
+    if let Some(a) = keys[..split].iter().rfind(|k| !k.muted) {
+        if a.time < t && a.out_interp == Interp::Hold && keys[split..].iter().any(|k| !k.muted) {
+            // The ending jump is not motion within the held segment.
+            return vec![0.0; a.value.components().len()];
+        }
+    }
     let h = Tick(TICKS_PER_SECOND / 1000);
     let (Some(a), Some(b)) = (evaluate(keys, t - h, spatial), evaluate(keys, t + h, spatial)) else { return vec![] };
     let dt = 2.0 * secs(h);
