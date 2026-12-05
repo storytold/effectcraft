@@ -2249,3 +2249,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(g.render(&r, s.cid, Tick::ZERO).is_some(), "readback waits for poll_lock and succeeds without retiring the context");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;
