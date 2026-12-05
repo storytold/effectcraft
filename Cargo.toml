@@ -246,7 +246,8 @@ opt-level = 3
 
 [profile.release]
 lto = "thin"
-codegen-units = 1
+# Give LLVM room to compile in parallel without dropping ThinLTO.
+codegen-units = 4
 
 [patch.crates-io]
 hayro-syntax = { git = "https://github.com/storytold/craft-libs", rev = "8fa4db64a9bb943520259ea95331a303ba788f21", version = "=0.7.2" }
