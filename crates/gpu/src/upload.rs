@@ -116,10 +116,10 @@ pub(crate) struct Staging {
 }
 
 /// `bytes_per_row` of a staging copy: rows padded to `COPY_BYTES_PER_ROW_ALIGNMENT`.
-fn padded_row(width: u32) -> Option<u64> {
-    let row = u64::from(width).checked_mul(16)?;
+fn padded_row(bytes_per_row: u32) -> u64 {
+    let row = u64::from(bytes_per_row);
     let a = u64::from(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-    row.div_ceil(a).checked_mul(a)
+    row.div_ceil(a) * a
 }
 
 impl Staging {
@@ -168,17 +168,17 @@ impl Staging {
         }
     }
 
-    /// Copy `img` into `texture` (its size) through a ready staging buffer, recorded and
+    /// Copy tightly packed rows into `texture` through a ready staging buffer, recorded and
     /// submitted at once: before anything an open encoder records later, as
     /// `Queue::write_texture` would. `false`: not done (small, no ready buffer fits, or the
     /// mapping failed); the caller writes it through the queue. Starts mapping a new buffer for
     /// later uploads when none fits and the budget allows.
-    pub(crate) fn write(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &Image, texture: &wgpu::Texture) -> bool {
-        let (w, h) = (img.width, img.height);
-        let row = w as usize * 16;
-        let Some(stride) = padded_row(w) else { return false };
+    pub(crate) fn write(&self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, src: &[u8], bytes_per_row: u32) -> bool {
+        let h = texture.height();
+        let row = bytes_per_row as usize;
+        let stride = padded_row(bytes_per_row);
         let (Some(need), Ok(stride32)) = (stride.checked_mul(u64::from(h)), u32::try_from(stride)) else { return false };
-        if need < STAGING_MIN || img.data.len() != w as usize * h as usize {
+        if need < STAGING_MIN || row.checked_mul(h as usize) != Some(src.len()) {
             return false;
         }
         let (buffer, generation) = {
@@ -222,7 +222,6 @@ impl Staging {
                 }
                 return false;
             };
-            let src: &[u8] = bytemuck::cast_slice(&img.data);
             let stride = stride as usize;
             if stride == row {
                 view.slice(..src.len()).copy_from_slice(src);
@@ -241,7 +240,7 @@ impl Staging {
                 layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(stride32), rows_per_image: Some(h) },
             },
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            texture.size(),
         );
         let done = self.on_mapped(&buffer, generation);
         enc.map_buffer_on_submit(&buffer, wgpu::MapMode::Write, .., done);
@@ -256,9 +255,9 @@ mod tests {
 
     #[test]
     fn staging_rows_are_padded_to_the_copy_alignment() {
-        assert_eq!(padded_row(1920), Some(30720));
-        assert_eq!(padded_row(97), Some(1792));
-        assert_eq!(padded_row(16), Some(256));
-        assert_eq!(padded_row(1), Some(256));
+        assert_eq!(padded_row(1920 * 16), 30720);
+        assert_eq!(padded_row(97 * 16), 1792);
+        assert_eq!(padded_row(16 * 16), 256);
+        assert_eq!(padded_row(16), 256);
     }
 }

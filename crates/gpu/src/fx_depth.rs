@@ -3,9 +3,9 @@
 //! Fog 3D, ID Matte and IDentifier.
 //!
 //! The layer's auxiliary channels ([`effectcraft_raster::AuxChannels`]) go to the GPU as an
-//! extra texture at the aux resolution: the planes an effect reads are packed into its four
-//! channels (alpha = 1 marks "inside the aux image"). `fxd_lookup` resamples it nearest-neighbour
-//! onto the buffer grid with the CPU's exact index arithmetic (layer position × aux scale,
+//! extra texture at the aux resolution. The depth effects share a single-channel Z texture.
+//! Other planes are packed into RGBA (alpha = 1 marks "inside the aux image"). `fxd_lookup`
+//! resamples onto the buffer grid with the CPU's nearest-neighbour index arithmetic (layer position × aux scale,
 //! floored), and the effect kernels work on that buffer-sized plane. Cryptomatte uploads its
 //! finished output instead of the raw ranks (#3334): the matte as one R32F plane (the Colors
 //! display: its RGBA pixels), made on the CPU from the unscaled channels at source resolution,
@@ -148,13 +148,22 @@ fn channel_extract(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Op
 
 // ---------------------------------------------------------------- Depth Matte / Fog 3D
 
-fn depth_plane(e: &mut Enc, b: &GBuf, a: &AuxChannels) -> Option<GpuImage> {
-    let z = a.depth()?;
-    let tex = aux_texture(e, a, [Some(z), None, None, None])?;
+fn depth_plane(e: &mut Enc, b: &GBuf, a: &Arc<AuxChannels>) -> Option<GpuImage> {
+    let tex = match &e.depth_source {
+        Some((source, tex)) if std::ptr::eq(source.as_ptr(), Arc::as_ptr(a)) => tex.clone(),
+        _ => {
+            let n = (a.width as usize).checked_mul(a.height as usize)?;
+            let z = a.depth()?.get(..n)?;
+            let tex = upload_texture(e, a.width, a.height, wgpu::TextureFormat::R32Float, z, "Z plane")?;
+            e.g.transfers.count(true, std::mem::size_of_val(z));
+            e.depth_source = Some((Arc::downgrade(a), tex.clone()));
+            tex
+        }
+    };
     Some(lookup(e, b, a.scale, &tex, [0.5, 0.5], [BACKGROUND_DEPTH, 0.0, 0.0, 0.0]))
 }
 
-fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let Some(plane) = depth_plane(e, &b, a) else { return if a.depth().is_none() { Some(b) } else { None } };
     let mut p = op(1);
     p.u[0][1] = ctx.params.b("invert") as u32;
@@ -162,7 +171,7 @@ fn depth_matte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option
     point(e, &p, b, &plane)
 }
 
-fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
     let Some(plane) = depth_plane(e, &b, a) else { return if a.depth().is_none() { Some(b) } else { None } };
     let contrib = (pr.f("layerContribution") / 100.0) as f32;
@@ -195,7 +204,7 @@ fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
 
 // ---------------------------------------------------------------- Depth of Field
 
-fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
+fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
     if a.depth().is_none() {
         return Some(b);
@@ -294,21 +303,30 @@ fn cryptomatte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> O
 /// the sixteen of a working image), the Colors display's pixels as RGBA. `None` when it does not
 /// fit the device (the effect then runs on the CPU).
 fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
-    let g = e.g;
-    if !g.fits(p.width, p.height) {
-        return None;
-    }
-    let (format, bpp) = match p.output {
-        CryptoOutput::Matte => (wgpu::TextureFormat::R32Float, 4),
-        CryptoOutput::Colors => (wgpu::TextureFormat::Rgba32Float, 16),
+    let format = match p.output {
+        CryptoOutput::Matte => wgpu::TextureFormat::R32Float,
+        CryptoOutput::Colors => wgpu::TextureFormat::Rgba32Float,
     };
     let n = (p.width as usize).checked_mul(p.height as usize)?.checked_mul(p.output.channels())?;
     if p.data.len() != n {
         return None;
     }
-    let size = wgpu::Extent3d { width: p.width, height: p.height, depth_or_array_layers: 1 };
+    let tex = upload_texture(e, p.width, p.height, format, &p.data, "Cryptomatte plane")?;
+    #[cfg(test)]
+    PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
+    Some(tex)
+}
+
+/// A sampled float texture at the source resolution, written directly from the decoded plane.
+fn upload_texture(e: &Enc, width: u32, height: u32, format: wgpu::TextureFormat, data: &[f32], label: &str) -> Option<GpuImage> {
+    let g = e.g;
+    if !g.fits(width, height) {
+        return None;
+    }
+    let bytes_per_row = width.checked_mul(format.block_copy_size(None)?)?;
+    let size = wgpu::Extent3d { width, height, depth_or_array_layers: 1 };
     let texture = g.device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("Cryptomatte plane"),
+        label: Some(label),
         size,
         mip_level_count: 1,
         sample_count: 1,
@@ -317,15 +335,8 @@ fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    g.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        bytemuck::cast_slice(&p.data),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(p.width.checked_mul(bpp)?), rows_per_image: Some(p.height) },
-        size,
-    );
-    #[cfg(test)]
-    PLANE_UPLOADS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push((p.output, p.width, p.height, p.bytes()));
-    Some(GpuImage::new(texture, p.width, p.height))
+    g.write_texture(&texture, bytemuck::cast_slice(data), bytes_per_row);
+    Some(GpuImage::new(texture, width, height))
 }
 
 /// The Cryptomatte planes uploaded so far (output, width, height, bytes; tests).
