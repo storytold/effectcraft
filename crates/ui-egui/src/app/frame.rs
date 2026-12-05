@@ -24,10 +24,29 @@ impl EffectcraftApp {
     /// in their order, ahead of the retries and new requests (#3328: a backlog of slow requests
     /// kept the window from painting until all had run).
     fn drain_control(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(rx) = self.control_rx.take() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        let agents = match self.agents.as_mut() {
+            Some(agents) => {
+                agents.sync(&craft_ui::runtime::windows::WindowHost::of(ctx));
+                true
+            }
+            None => false,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_revoked_agent_input();
+        #[cfg(target_arch = "wasm32")]
+        let agents = false;
+        let rx = self.control_rx.take();
+        if rx.is_none() && !agents {
+            return;
+        }
         let mut reqs: Vec<(ControlRequest, Option<f64>)> = std::mem::take(&mut self.control_backlog);
         reqs.extend(std::mem::take(&mut self.deferred).into_iter().map(|(req, deadline)| (req, Some(deadline))));
-        while let Ok(req) = rx.try_recv() {
+        while let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            reqs.push((req, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Some(req) = self.agents.as_mut().and_then(crate::agents::Agents::next_request) {
             reqs.push((req, None));
         }
         let started = web_time::Instant::now();
@@ -36,15 +55,55 @@ impl EffectcraftApp {
             if req.is_abandoned() {
                 continue;
             }
-            if ran > 0 && started.elapsed() >= self.control_budget {
+            // An agent's request queued before the switch turned off (or the agent folders changed)
+            // doesn't run.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = &req.agent
+                && self.agents.as_ref().is_some_and(|a| !a.still_allows(scope))
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": "agents may no longer use EffectCraft: the request was not run"}));
+                continue;
+            }
+            // Input another agent scope queued runs first, under its own gate: a request with other
+            // limits waits until a UI pass has applied it.
+            // So does an agent's request while the person's queued input waits: the agent's input
+            // goes after it, and only the agent's input runs under its gate.
+            let persons_input_waits = self.synthetic.len() > self.agent_pending || (self.synthetic_in_flight && !self.agent_in_flight);
+            let other_scope_waits = match (&req.agent, &self.agent_input) {
+                (Some(scope), Some(pending)) => !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate) || persons_input_waits,
+                (Some(_), None) => persons_input_waits,
+                (None, _) => false,
+            };
+            if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
                 self.control_backlog.push((req, deadline));
+                if other_scope_waits {
+                    ctx.request_repaint();
+                }
                 continue;
             }
             ran += 1;
             // (a request's three seconds of retries count from when it first ran)
             let deadline = deadline.unwrap_or(now + 3.0);
             let reply = req.reply.clone();
-            match control::handle(self, ctx, &req, now) {
+            // An agent's request runs behind its gate; input it queues keeps the gate until a UI
+            // pass has applied it (`agent_input`).
+            let queued = self.synthetic.len();
+            let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
+            let footage = req.agent.as_ref().map(|scope| scope.footage.clone());
+            // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
+            let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
+            let outcome = control::handle(self, ctx, &req, now);
+            (self.session.command_gate, self.session.agent_footage) = outer;
+            if let Some(scope) = req.agent.clone()
+                && self.synthetic.len() > queued
+            {
+                self.session.command_gate = gate;
+                self.session.agent_footage = footage;
+                self.agent_input = Some(scope);
+                // No person's input was waiting (`persons_input_waits`): the whole queue is the agent's.
+                self.agent_pending = self.synthetic.len();
+            }
+            match outcome {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
@@ -57,7 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
-                    self.input_waiters.push(reply);
+                    if req.agent.is_some() {
+                        self.agent_waiters.push(reply);
+                    } else {
+                        self.input_waiters.push(reply);
+                    }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
                 }
@@ -86,7 +149,7 @@ impl EffectcraftApp {
         if !self.control_backlog.is_empty() {
             ctx.request_repaint();
         }
-        self.control_rx = Some(rx);
+        self.control_rx = rx;
         self.finish_job_waiters(ctx);
     }
 
@@ -295,7 +358,8 @@ impl EffectcraftApp {
         }
         if let Some(rx) = self.command_inbox.take() {
             while let Ok(id) = rx.try_recv() {
-                if let Err(e) = menus::invoke(self, ctx, &id, json!({})) {
+                // The person's native menu: not confined by an agent whose input waits.
+                if let Err(e) = self.as_person(|app| menus::invoke(app, ctx, &id, json!({}))) {
                     self.ui.status = e;
                 }
             }
@@ -467,6 +531,19 @@ impl EffectcraftApp {
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
+        // The agent's input has all been applied: what runs next is the person's again.
+        if self.agent_pending == 0 && self.agent_input.take().is_some() {
+            self.session.command_gate = None;
+            self.session.agent_footage = None;
+        }
+        if !ctx.will_discard() && self.agent_pending == 0 {
+            for w in self.agent_waiters.drain(..) {
+                let _ = w.send(json!({"ok": true, "result": null}));
+            }
+        } else if !self.agent_waiters.is_empty() {
+            self.want_paint = true;
+            ctx.request_repaint();
+        }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass
         // egui throws away cannot produce an early success reply.
@@ -487,6 +564,7 @@ impl EffectcraftApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.session.script_ui.render_host.is_some() {
+            self.held_keys.clear();
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {
                 ui.add_space(32.0);
@@ -515,6 +593,10 @@ impl EffectcraftApp {
             self.auto.add("colorPicker.eyedropper", rect, "Eyedropper");
         }
         crate::framework::return_window_keys(&ctx);
+        // The open Mini-Flowchart's keys, then Tab for it, before widgets and shortcuts see them.
+        menus::return_held_keys(self, &ctx);
+        panels::precomp::mini_flowchart_keys(self, &ctx);
+        menus::claim_mini_flowchart_tab(self, &ctx);
         let tab_had_widget_focus = ctx.egui_wants_keyboard_input();
         menus::handle_shortcuts(self, &ctx);
         if !ctx.input(|i| i.pointer.primary_down()) {
@@ -716,7 +798,7 @@ impl EffectcraftApp {
             let last: f64 = ctx.data(|d| d.get_temp(key)).unwrap_or(0.0);
             if now - last >= 10.0 {
                 ctx.data_mut(|d| d.insert_temp(key, now));
-                match self.session.execute("file.watchFolder.poll", serde_json::json!({})) {
+                match self.session.without_gate(|s| s.execute("file.watchFolder.poll", serde_json::json!({}))) {
                     Ok(r) => {
                         if let Some(n) = r["rendered"].as_array().map(Vec::len).filter(|n| *n > 0) {
                             self.ui.status = format!("Watch Folder: rendered {n} project(s)");
@@ -828,7 +910,9 @@ impl EffectcraftApp {
             self.ui.status = "Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.".into();
             return;
         }
-        match self.session.execute("file.revert", serde_json::json!({})) {
+        // The app's own reload, not an agent's request: its gate doesn't apply, and only the agent's
+        // own project keeps the agent's footage limits (`Session::reverting`).
+        match self.session.without_gate(|s| s.execute("file.revert", serde_json::json!({}))) {
             Ok(_) => {
                 self.ui.status = format!("Reloaded {path} changed on disk");
                 watcher.acknowledge(self.session.project_stamp);

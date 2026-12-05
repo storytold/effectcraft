@@ -35,13 +35,81 @@ someone closes that box.
   the server closes the connection, so nothing sent after it runs. An HTTP request (for example a web
   page's cross-origin `fetch` to `127.0.0.1:<port>`) therefore can't smuggle a command in its body: its
   request line is rejected first. At most 16 connections are served at once; further ones get an error
-  line and are closed. The port has no authentication, so only enable it while you use it.
+  line and are closed.
 
-Quick test:
+## Authentication
+
+Loopback alone doesn't keep other local programs out: other users of the machine, containers and
+WSL sharing its network, and sandboxed apps can all reach `127.0.0.1`. The channel can run scripts,
+so every connection must prove it holds the launch's token before anything it sends runs.
+
+- **The token.** Each launch with a control port makes a random 256-bit token (64 hexadecimal
+  characters) and keeps it in `control/<port>.token` in the settings folder: `%APPDATA%\EffectCraft`
+  on Windows, `~/Library/Application Support/EffectCraft` on macOS and `~/.config/effectcraft` on
+  Linux. `EFFECTCRAFT_CONFIG_DIR` or portable mode moves the settings folder, and
+  `EFFECTCRAFT_CONTROL_DIR` moves just the `control` folder.
+  - The file is readable only by you. On macOS and Linux the folder is `0700` and the file `0600`.
+    On Windows the file's inherited permissions are replaced by one entry for you before the token
+    goes in.
+  - It replaces an earlier launch's file, and it is removed when the app ends.
+  - `<port>.pid` beside it names the process that wrote it.
+  - The token is never printed. These are the token files FigCraft's control channel uses
+    (`craft_control::auth`).
+- **Setting the token.** `EFFECTCRAFT_CONTROL_TOKEN` sets the token for both the app and its
+  clients, for test harnesses and for sandboxes whose settings folder the client can't see. It must
+  be 64 hexadecimal characters. The app still writes the file when it can.
+- **When there's no file.** If the app can't write the file and the variable isn't set, no client
+  could connect, so the launch stops with an error (status 1).
+
+Signing in is the handshake of the agents channel below, so a connection's first requests are one of:
+
+- `auth.challenge {"clientNonce": <64 hex>}`, answered with `{serverNonce, serverProof}`. The client
+  checks the proof before it sends `auth {"proof": ...}`. Both proofs are HMACs of the token, so the
+  token never crosses the wire, and a program that took a stale port learns nothing from it.
+  `effectcraft-cli` signs in this way.
+- `auth {"token": <64 hex>}`, the token itself, which is simplest for a script.
+
+The server answers sign-in like this:
+
+- A good sign-in gets `{"id": ..., "ok": true, "result": {"authenticated": true}}`.
+- Anything else first, or a wrong token or proof, gets `{"ok": false, "error": "authentication
+  required"}`, and the connection closes, so nothing sent with it runs.
+- A connection that hasn't signed in within 10 seconds of connecting is closed, however slowly it
+  sends. After signing in there is no time limit, as before.
+- Signing in again on a connection that has signed in gets `already authenticated` and changes
+  nothing.
+
+`effectcraft-cli --bridge PORT` (with `exec`, `info`, `script`, `mcp`…) reads `control/PORT.token`
+itself, again on every connection, so it keeps working across app restarts. When the file is
+missing it says to start the app with `--control PORT` as the same user. When a leftover file holds
+an old token, it names the file and whether the app that wrote it has exited.
+
+Quick test (macOS / Linux, default settings folder):
 
 ```sh
-printf '{"id":1,"method":"engine.execute","params":{"command":"comp.new","params":{"name":"A"}}}\n' | nc 127.0.0.1 9877
+TOKEN=$(cat ~/.config/effectcraft/control/9877.token)   # macOS: ~/Library/Application\ Support/EffectCraft/control/
+printf '{"id":"a","method":"auth","params":{"token":"%s"}}\n{"id":1,"method":"engine.execute","params":{"command":"comp.new","params":{"name":"A"}}}\n' "$TOKEN" | nc 127.0.0.1 9877
 ```
+
+## Agents channel
+
+While the ArtCraft Launcher's switch names EffectCraft, the window serves a second channel for
+agents ([agents.md](agents.md#agents-in-the-open-window)), on a port of its own or the Control Port
+of Settings › AI Agents. It speaks the same methods with these differences:
+
+- **Authentication.** Each connection signs in first with the challenge handshake of the Craft apps'
+  shared control server (`craft_automation::server`): `auth.challenge {clientNonce}` is answered with
+  `{serverNonce, serverProof}`, and the client checks the proof before it sends
+  `auth {proof}`. Both proofs are HMACs of the token in `agent-control.token`, named by
+  `agent-connection.json` in the settings folder. Nothing else is answered before then.
+- **Limits.** The shared server's: requests up to 1 MiB, at most 16 connections, 10 s to sign in.
+- **Agent folders.** Each request runs inside the agent folders: engine and menu commands are
+  checked before they run, and so are the commands the input it queues runs until that input has
+  been applied. `ui.screenshot` and `render.frame` write a file only inside the write folder, and
+  without `path` they come back inline (`png`, base64). `agent.folders` names the folders.
+  `agents.settings` with changes is refused.
+
+`ui.screenshot {base64: true}` without a `path` returns the PNG inline on this channel too.
 
 ## Engine
 

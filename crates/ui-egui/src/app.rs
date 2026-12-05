@@ -70,6 +70,12 @@ impl EffectcraftApp {
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input: None,
+            agent_pending: 0,
+            agent_in_flight: false,
+            agent_waiters: vec![],
             deferred: vec![],
             control_backlog: vec![],
             control_budget: CONTROL_BUDGET,
@@ -128,6 +134,8 @@ impl EffectcraftApp {
             applied_prefs: None,
             recovery: None,
             dock_rects: vec![],
+            held_keys: vec![],
+            tab_traversal: false,
             native_viewports: vec![],
             unpublished_viewports: vec![],
             pending_panel_raise: None,
@@ -157,6 +165,19 @@ impl EffectcraftApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
+    }
+
+    /// Lets agents into this window while the ArtCraft Launcher's switch names EffectCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the Agents page of Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
     }
 }
 
@@ -191,6 +212,7 @@ impl eframe::App for EffectcraftApp {
         if self.fonts_ready {
             self.feed_synthetic(raw_input);
         }
+        crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
             self.session.history.merge_key = None;
         }
