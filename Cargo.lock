@@ -2534,6 +2534,7 @@ version = "0.26.0"
 dependencies = [
  "chrono",
  "cpal",
+ "craft-automation",
  "craft-control",
  "craft-nightly",
  "craft-update",
@@ -2583,6 +2584,7 @@ dependencies = [
 name = "effectcraft-automation"
 version = "0.26.0"
 dependencies = [
+ "chrono",
  "craft-automation",
  "craft-control",
  "craft-jsonrpc",

@@ -1,10 +1,11 @@
 //! Blocking client for the desktop app's JSON-lines control channel (`docs/control-protocol.md`).
 //! One persistent loopback connection. Only explicitly read-only queries can be resent.
 //!
-//! The channel the app opens for agents ([`BridgeClient::agents`]) authenticates each connection
-//! with the challenge handshake: the app proves it holds the agent token before the client sends
-//! its own proof, so the token never crosses the wire and a program that took a stale port learns
-//! nothing derived from it.
+//! Both of the app's channels authenticate each connection with the challenge handshake: the app
+//! proves it holds the token before the client sends its own proof, so the token never crosses the
+//! wire and a program that took a stale port learns nothing derived from it. The channel the app
+//! opens for agents ([`BridgeClient::agents`]) uses the connection file's token; `--control`
+//! ([`BridgeClient::new`]) the per-launch token the app writes for its port ([`crate::control_token`]).
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -27,27 +28,45 @@ pub struct BridgeClient {
     addr: String,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
     next_id: u64,
-    /// The agent token of the window's agents channel; `None` for `--control`, which has none.
-    token: Option<String>,
+    /// How each connection signs in.
+    sign_in: SignIn,
     /// The longest request line the app accepts.
     max_request: usize,
 }
 
+/// How a [`BridgeClient`] signs in on each connection.
+pub enum SignIn {
+    /// It doesn't (a test's stand-in for the app).
+    None,
+    /// With this token: the agents channel's, from its connection file.
+    Token(String),
+    /// With the `--control` channel's per-launch token for the address's port, read again on every
+    /// connection, so the client keeps working across app restarts ([`crate::control_token`]).
+    Control(craft_control::auth::App),
+}
+
 impl BridgeClient {
-    /// `addr`: a port (`9877`) or `host:port` on loopback (`127.0.0.1`, `localhost`, `[::1]`).
-    pub fn new(addr: &str) -> Result<Self> {
+    /// The app's `--control` channel at `addr`, a port (`9877`) or `host:port` on loopback
+    /// (`127.0.0.1`, `localhost`, `[::1]`), signed in as `sign_in` says.
+    pub fn new(addr: &str, sign_in: SignIn) -> Result<Self> {
         let addr = if addr.parse::<u16>().is_ok() { format!("127.0.0.1:{addr}") } else { addr.to_string() };
         let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(&addr);
         if !matches!(host, "127.0.0.1" | "localhost" | "[::1]" | "::1") {
             return Err(Error::BadArgs(format!("bridge address must be loopback (PORT or 127.0.0.1:PORT), got `{addr}`")));
         }
-        Ok(Self { addr, conn: None, next_id: 1, token: None, max_request: MAX_REQUEST_BYTES })
+        Ok(Self { addr, conn: None, next_id: 1, sign_in, max_request: MAX_REQUEST_BYTES })
     }
 
     /// The open window's agents channel on `127.0.0.1:port`, signed in with `token` (the
     /// connection file's token) through the challenge handshake on every connection.
     pub fn agents(port: u16, token: String) -> Self {
-        Self { addr: format!("127.0.0.1:{port}"), conn: None, next_id: 1, token: Some(token), max_request: craft_automation::security::MAX_REQUEST_BYTES }
+        Self {
+            addr: format!("127.0.0.1:{port}"),
+            conn: None,
+            next_id: 1,
+            sign_in: SignIn::Token(token),
+            max_request: craft_automation::security::MAX_REQUEST_BYTES,
+        }
     }
 
     pub fn addr(&self) -> &str {
@@ -75,29 +94,43 @@ impl BridgeClient {
         s.set_nodelay(true).ok();
         let r = s.try_clone().map_err(|e| Error::Bridge(e.to_string()))?;
         let mut conn = (BufReader::new(r), s);
-        if let Some(token) = &self.token {
-            self.sign_in(&mut conn, token)?;
+        match &self.sign_in {
+            SignIn::None => {}
+            SignIn::Token(token) => self.sign_in(&mut conn, token, "agent token")?,
+            SignIn::Control(app) => {
+                let port = self.addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).unwrap_or(0);
+                let Some(found) = app.client_token(port, None) else {
+                    return Err(Error::Bridge(format!(
+                        "no control token for port {port}: EffectCraft writes one when started with `effectcraft --control {port}` by this user (or set EFFECTCRAFT_CONTROL_TOKEN for both)"
+                    )));
+                };
+                self.sign_in(&mut conn, &found.token, "control token").map_err(|e| match e {
+                    Error::Bridge(m) => Error::Bridge(found.explain_error(&m)),
+                    e => e,
+                })?;
+            }
         }
         Ok(conn)
     }
 
     /// The challenge handshake: `auth.challenge` with our nonce, check the app's proof, then send
     /// ours. Nothing derived from the token goes to a listener that can't prove it holds it.
-    fn sign_in(&self, conn: &mut (BufReader<TcpStream>, TcpStream), token: &str) -> Result<()> {
+    fn sign_in(&self, conn: &mut (BufReader<TcpStream>, TcpStream), token: &str, what: &str) -> Result<()> {
         use craft_automation::security::{self, ProofRole};
         let failed = |e: craft_automation::security::AutomationError| Error::Bridge(e.to_string());
         let client_nonce = security::generate_nonce().map_err(failed)?;
         let challenge = round_trip(conn, security::CHALLENGE_METHOD, json!({"clientNonce": client_nonce}))?
-            .map_err(|e| Error::Bridge(format!("{} refused challenge authentication ({e}); the agent token was not used", self.addr)))?;
+            .map_err(|e| Error::Bridge(format!("{} refused challenge authentication ({e}); the {what} was not used", self.addr)))?;
         let field = |key: &str| challenge.get(key).and_then(Value::as_str).filter(|v| security::is_hex256(v)).map(str::to_owned);
         let (Some(server_nonce), Some(server_proof)) = (field("serverNonce"), field("serverProof")) else {
-            return Err(Error::Bridge(format!("{} answered the challenge without a proof; the agent token was not used", self.addr)));
+            return Err(Error::Bridge(format!("{} answered the challenge without a proof; the {what} was not used", self.addr)));
         };
         if !security::proof_matches(token, ProofRole::Server, &client_nonce, &server_nonce, &server_proof) {
-            return Err(Error::Bridge(format!("{} could not prove it holds EffectCraft's agent token; nothing was sent to it", self.addr)));
+            return Err(Error::Bridge(format!("{} could not prove it holds EffectCraft's {what}; nothing was sent to it", self.addr)));
         }
         let proof = security::handshake_proof(token, ProofRole::Client, &client_nonce, &server_nonce).map_err(failed)?;
-        round_trip(conn, security::AUTH_METHOD, json!({"proof": proof}))?.map_err(|e| Error::Bridge(format!("EffectCraft refused the agent token: {e}")))?;
+        round_trip(conn, security::AUTH_METHOD, json!({"proof": proof}))?
+            .map_err(|e| Error::Bridge(format!("unauthorized: EffectCraft refused the {what}: {e}")))?;
         Ok(())
     }
 
@@ -189,7 +222,7 @@ fn round_trip(conn: &mut (BufReader<TcpStream>, TcpStream), method: &str, params
         Err(e) => return Err(Error::Bridge(e.to_string())),
     }
     if !buf.ends_with('\n') {
-        return Err(Error::Bridge(format!("the handshake reply is longer than {HANDSHAKE_REPLY_LIMIT} bytes; the agent token was not used")));
+        return Err(Error::Bridge(format!("the handshake reply is longer than {HANDSHAKE_REPLY_LIMIT} bytes; the token was not used")));
     }
     let v: Value = serde_json::from_str(&buf).map_err(|e| Error::Bridge(format!("bad reply: {e}")))?;
     Ok(if v.get("ok").and_then(Value::as_bool) == Some(true) {
@@ -207,7 +240,7 @@ mod tests {
     fn oversized_serialized_script_is_refused_before_connecting() {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
-        let mut client = BridgeClient::new(&listener.local_addr().unwrap().to_string()).unwrap();
+        let mut client = BridgeClient::new(&listener.local_addr().unwrap().to_string(), SignIn::None).unwrap();
         // Escaping doubles the bytes: checking the source length alone is insufficient.
         let code = "\"".repeat(MAX_REQUEST_BYTES / 2);
         let error = client.call("engine.execute", json!({"command": "script.run", "params": {"code": code}})).unwrap_err();

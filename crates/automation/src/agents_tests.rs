@@ -287,3 +287,34 @@ fn revert_and_save_without_a_path_string_check_the_open_projects_file() {
     let lookups = c.check_command("file.save", &json!({"path": []})).unwrap();
     assert!(matches!(lookups[..], [Lookup::ProjectFile]), "save with an array path skipped the open project's file");
 }
+
+/// The settings folder of [`the_bridge_reads_the_control_token_the_app_keeps_for_its_port`].
+static CONTROL_SETTINGS: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// `--bridge PORT` (#2122): the client reads the token the app keeps for that port, again on
+/// every connection, and without one it says what to do instead of sending anything.
+#[test]
+fn the_bridge_reads_the_control_token_the_app_keeps_for_its_port() {
+    let settings = CONTROL_SETTINGS.get_or_init(|| temp("control-token"));
+    // No `EFFECTCRAFT_CONTROL_TOKEN` from the machine running the tests.
+    let app = craft_control::auth::App { env: |_| None, ..crate::control_token::app(|| CONTROL_SETTINGS.get().cloned(), true) };
+    let token = generate_token().unwrap();
+    let (port, seen) = fake_window(token.clone());
+    let mut b = Backend::bridge(&port.to_string(), crate::SignIn::Control(app)).unwrap();
+    let e = b.control("ui.inspect", json!({})).unwrap_err().to_string();
+    assert!(e.contains("no control token for port"), "{e}");
+    let file = app.token_path(port).unwrap();
+    assert!(file.starts_with(settings), "{}", file.display());
+    app.write_token_file(&file, &token).unwrap();
+    assert_eq!(b.control("ui.inspect", json!({})).unwrap()["from"], "window");
+    // A file a later launch replaced holds another token: the app proves nothing, and the
+    // reply names the file.
+    let (port, seen_stale) = fake_window(generate_token().unwrap());
+    let stale = app.token_path(port).unwrap();
+    app.write_token_file(&stale, &token).unwrap();
+    let mut b = Backend::bridge(&port.to_string(), crate::SignIn::Control(app)).unwrap();
+    let e = b.control("ui.inspect", json!({})).unwrap_err().to_string();
+    assert!(e.contains("could not prove it holds"), "{e}");
+    assert!(seen_stale.lock().unwrap().is_empty());
+    assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
+}

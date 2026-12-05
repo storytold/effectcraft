@@ -21,6 +21,8 @@ effectcraft-model = { workspace = true }
 # (`craft-control`), and the challenge handshake of the window's control server (`craft-automation`).
 craft-automation = { workspace = true, features = ["agents"] }
 craft-control = { workspace = true, features = ["agents"] }
+# The `--control` token file's "written at" time in messages.
+chrono = { workspace = true }
 
 [dev-dependencies]
 effectcraft-script = { workspace = true }
