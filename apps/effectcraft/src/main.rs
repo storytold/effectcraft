@@ -160,10 +160,78 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
     Some(early.passthrough_args)
 }
 
+/// The `--control PORT` channel's token (#2122): `EFFECTCRAFT_CONTROL_TOKEN`, or a new random one
+/// written to `control/PORT.token` in the settings folder, readable only by this user, where
+/// `effectcraft-cli --bridge PORT` finds it. The file is removed when the app ends. Without a
+/// file and without the variable no client could connect, so the launch stops instead.
+fn control_auth(port: u16) -> Result<(String, Option<craft_control::auth::TokenFile>), String> {
+    let app = effectcraft_automation::control_token::app(
+        effectcraft_host::config_dir,
+        effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+    );
+    let token = effectcraft_automation::control_token::launch_token(&app)?;
+    let written = app
+        .token_path(port)
+        .ok_or_else(|| "there is no settings folder".to_string())
+        .and_then(|file| app.write_token_file(&file, &token).map(|()| file.clone()).map_err(|e| format!("{}: {e}", file.display())));
+    match written {
+        Ok(file) => {
+            log::info!("control token file: {}", file.display());
+            Ok((token.clone(), Some(craft_control::auth::TokenFile(file, token))))
+        }
+        Err(_) if app.env_token().is_some() => Ok((token, None)),
+        Err(e) => Err(format!(
+            "cannot keep the control token for --control {port} ({e}); clients need it to connect: set EFFECTCRAFT_CONFIG_DIR or EFFECTCRAFT_CONTROL_DIR to a folder you own, or EFFECTCRAFT_CONTROL_TOKEN"
+        )),
+    }
+}
+
 /// Whether a stable-only startup service may run: the updater, the control channel and the
 /// AppImage's desktop integration belong to a stable installation, never to a Nightly session.
 fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
+}
+
+/// The window's agents link: the launcher's switch, the agent settings saved in the settings
+/// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
+fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
+    use effectcraft_automation::agents::{self as cli, LAUNCHER_APP_ID};
+    let dir = effectcraft_host::config_dir();
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("EffectCraft has no settings folder (no home folder), so the agent settings can't be saved".into()),
+    });
+    let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope));
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`effectcraft-cli mcp --automation-read-root/--automation-write-root`).
+fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcraft_ui_egui::control::AgentScope, String> {
+    use effectcraft_automation::confine::Access;
+    let confinement = effectcraft_automation::agents::confinement_for(folders).map_err(|e| e.to_string())?;
+    let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
+    let check = confinement.clone();
+    let reads = confinement.clone();
+    Ok(effectcraft_ui_egui::control::AgentScope {
+        gate: confinement.gate(),
+        check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
+        folders: answer,
+        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+    })
 }
 
 /// Both native JSON projects and Save a Copy As XML projects are openable on launch.
@@ -371,6 +439,22 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
         }
     }
     let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
+    // `--control`: the port first, then the launch's token, kept for its clients until the app
+    // ends (#2122). A launch that can't have the port runs without the channel, as before, and
+    // leaves the token of the launch that has it alone.
+    let control_listener = control_port.and_then(control_server::bind);
+    // The port the control channel serves, once bound: only then do the launch options manage the
+    // agents' connection.
+    let control_serving = control_port.filter(|_| control_listener.is_some());
+    let (control_token, _token_file) = match control_port.filter(|_| control_listener.is_some()).map(control_auth).transpose() {
+        Ok(Some((token, file))) => (Some(token), file),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("effectcraft: {e}");
+            std::process::exit(1);
+        }
+    };
+    let token_on_exit = _token_file.as_ref().map(|f| (f.0.clone(), f.1.clone()));
     match crash_report::start(&run_id, effectcraft_engine::logging::session_file().as_deref(), &logs.join("Crash Reports"), control_port.is_none()) {
         Ok(started) => {
             if let Err(error) = reporter.install(started) {
@@ -589,10 +673,17 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let Some(port) = control_port {
+            if let (Some(listener), Some(token)) = (control_listener, control_token) {
                 disable_app_nap();
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
+            }
+            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
+            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
+            // Nightly session, which the launcher doesn't list. With `--control` the launch options
+            // manage the connection for the whole run instead.
+            if stable_services() {
+                app = app.with_agents(agents(&cc.egui_ctx, control_serving));
             }
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
@@ -611,6 +702,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 launch,
                 drawn: false,
                 reporter: desktop_reporter,
+                control_token_file: token_on_exit,
             }))
         }),
     );
@@ -712,6 +804,9 @@ struct Desktop {
     /// The first frame was drawn (logged once).
     drawn: bool,
     reporter: crash_report::Shutdown,
+    /// `--control`'s token file and token, removed on the way out ([`control_auth`]); macOS ends
+    /// the process in `on_exit` without returning to `main`, which removes it everywhere else.
+    control_token_file: Option<(std::path::PathBuf, String)>,
 }
 
 impl eframe::App for Desktop {
@@ -765,6 +860,9 @@ impl eframe::App for Desktop {
             let shown = self.unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed);
             nightly_session::finish_once(&self.nightly_session, shown);
             effectcraft_host::stop_helpers();
+            if let Some((file, token)) = &self.control_token_file {
+                craft_control::auth::remove_token_file(file, token);
+            }
             // Scripts in Scripts/Shutdown run with the project closed.
             let _ = self.app.session.execute("file.runShutdownScripts", json!({}));
         }) {

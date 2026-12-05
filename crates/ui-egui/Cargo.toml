@@ -49,6 +49,10 @@ craft-update = { workspace = true }
 # Waits for the display pass's error scopes (immediately ready on native wgpu).
 pollster = { workspace = true }
 sys-locale = { workspace = true }
+# Agents in the open window: the ArtCraft Launcher's switch, the link host (control server, token,
+# connection file) and the Agents page of Settings.
+craft-automation = { workspace = true, features = ["agents", "ui"] }
+craft-control = { workspace = true, features = ["agents"] }
 
 [features]
 # Tests only, never enable in a product: Settings ▸ General ▸ Language ▸ Match System resolves to

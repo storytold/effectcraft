@@ -11,10 +11,13 @@
 //! overlay, the segmentation span bar and the view / Freeze buttons; the Roto Brush and Refine
 //! Edge tools paint their strokes here (see [`super::roto_tool`]).
 
+use std::sync::Arc;
+
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::effects::paint;
-use effectcraft_engine::project::{Layer, LayerId};
-use effectcraft_engine::render::{EvalCtx, RenderOpts, Renderer};
+use effectcraft_engine::project::{Comp, ItemId, Layer, LayerId, Project};
+use effectcraft_engine::render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
+use effectcraft_engine::time::Tick;
 use egui::{Align2, Color32, Pos2, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
 use serde_json::json;
 
@@ -30,18 +33,67 @@ struct Drag {
     started: f64,
 }
 
-/// Cached texture of the rendered layer: (revision, layer, time, view, scale) → texture and the
-/// layer-space rectangle it covers.
+/// The texture of a rendered layer and the layer-space rectangle it covers.
 #[derive(Clone)]
 struct Tex {
-    key: (u64, u64, i64, usize, u32),
     tex: egui::TextureHandle,
     /// Layer-space rect of the image `[x0, y0, x1, y1]`.
     rect: [f64; 4],
 }
 
-/// The `egui::Id` of the cached render of the layer shown in this panel ([`Tex`]), with the key
-/// the image was made from.
+/// What a render is for: (revision, project epoch, comp, layer, time, view, scale).
+type TexKey = (u64, u64, u64, u64, i64, usize, u32);
+
+/// A finished render, `None` when the layer has no pixels: the image and the layer-space rect it
+/// covers. The texture is uploaded on the UI thread, where the [`Tex`] is made.
+type Render = Option<(egui::ColorImage, [f64; 4])>;
+
+/// How long a frame waits for the panel's first render: about a frame at 60 Hz, so a light layer
+/// shows as soon as it is opened instead of flashing empty first.
+#[cfg(not(test))]
+const RENDER_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
+/// Tests see the render in flight, however fast it is.
+#[cfg(test)]
+const RENDER_GRACE: std::time::Duration = std::time::Duration::ZERO;
+
+/// The panel's last finished render and what it was for, and the render in flight.
+#[derive(Default)]
+struct Slot {
+    shown: Option<(TexKey, Option<Tex>)>,
+    job: Option<(TexKey, std::sync::mpsc::Receiver<Render>)>,
+}
+
+impl Slot {
+    /// Takes the render done off the UI thread, if it is done; forgets one whose worker died, so
+    /// the next frame starts another.
+    fn land(&mut self, ctx: &egui::Context) {
+        let Some((key, rx)) = &self.job else { return };
+        let (key, got) = (*key, rx.try_recv());
+        match got {
+            Ok(r) => {
+                self.job = None;
+                self.keep(ctx, key, r);
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.job = None,
+        }
+    }
+
+    /// Uploads a finished render and keeps it as the panel's last one. An empty render is kept
+    /// too, under its key, so a layer with no pixels is not rendered again every frame.
+    fn keep(&mut self, ctx: &egui::Context, key: TexKey, r: Render) {
+        let tex = r.map(|(img, rect)| Tex { tex: crate::frames::load_fitted(ctx, "layer-panel", img, egui::TextureOptions::LINEAR), rect });
+        self.shown = Some((key, tex));
+    }
+
+    /// The last finished render, if it is of `key`'s project, comp and layer: an older revision, time,
+    /// view or scale may stand in while the new one renders, another layer's picture may not.
+    fn last(&self, key: TexKey) -> Option<&Option<Tex>> {
+        self.shown.as_ref().filter(|(k, _)| (k.1, k.2, k.3) == (key.1, key.2, key.3)).map(|(_, t)| t)
+    }
+}
+
+/// The `egui::Id` of the panel's render [`Slot`].
 fn tex_id() -> egui::Id {
     egui::Id::unique("layer-panel-tex")
 }
@@ -87,49 +139,103 @@ fn default_view(layer: &Layer, tool: Tool) -> usize {
     }
 }
 
-/// The layer's rendered view `view` at `scale`, cached in egui's temp data per revision, layer,
-/// time, view and scale (the layer cache makes repeats cheap).
-fn render_tex(
+/// What one render reads, borrowed from the shared snapshots a worker thread owns.
+struct Source<'a> {
+    project: &'a Project,
+    footage: &'a dyn FootageSource,
+    expr: Option<&'a dyn ExprHost>,
+    cache: &'a LayerCache,
+    comp_id: ItemId,
+    comp: &'a Comp,
+    layer: &'a Layer,
+}
+
+/// The layer's rendered view `view` at `scale`, kept in egui's temp data per revision, comp,
+/// layer, time, view and scale.
+///
+/// The render used to run in the frame: a source decode, the masks and the effects up to `view`,
+/// on the UI thread, whenever the key changed. The key holds the time and the revision, so that
+/// was every step of a scrub and every edit anywhere in the project — the panel's preview stalled
+/// the whole window (#2516 is the same cost under the Puppet tools). Now a frame starts the
+/// render on a worker and draws the layer's last texture until it lands, repainting when it does.
+/// One render at a time: while one is in flight a newer key waits for it, so a fast scrub drops
+/// the frames it passed over instead of queueing a render for each. Only with nothing to draw yet
+/// — the panel just opened — does the frame wait up to [`RENDER_GRACE`] for it.
+fn render_tex(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, comp: &Arc<Comp>, layer: &Layer, view: usize, scale: f64) -> Option<Tex> {
+    // (comp and layer ids restart in every project: the epoch tells the projects apart)
+    let key = (app.session.revision, app.session.script_ui.project_epoch, cid.0, layer.id.0, app.session.time().0, view, (scale * 1000.0) as u32);
+    let slot = ctx.data_mut(|d| d.get_temp_mut_or_default::<Arc<std::sync::Mutex<Slot>>>(tex_id()).clone());
+    let mut slot = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.land(ctx);
+    if let Some((k, tex)) = &slot.shown
+        && *k == key
+    {
+        return tex.clone();
+    }
+    if slot.job.is_none() {
+        let rx = render_off_thread(app, ctx, cid, comp, layer, view, scale);
+        // An inline render (the web, or a failed spawn) is taken first, without the clock
+        // `recv_timeout` reads, which the web doesn't have. Waited for only while there is
+        // nothing to draw: with a texture up, every edit would block the frame for the grace.
+        let waited = rx.try_recv().ok().or_else(|| if slot.last(key).is_none() { rx.recv_timeout(RENDER_GRACE).ok() } else { None });
+        match waited {
+            Some(r) => slot.keep(ctx, key, r),
+            None => slot.job = Some((key, rx)),
+        }
+    }
+    slot.last(key).cloned().flatten()
+}
+
+/// The layer's view `view` at `scale` and `time`, in layer space (the layer cache makes a repeat
+/// cheap). Pure CPU work: the texture is uploaded by the caller, on the UI thread.
+fn render_image(src: Source<'_>, view: usize, scale: f64, time: Tick) -> Render {
+    let Source { project, footage, expr, cache, comp_id, comp, layer } = src;
+    let ectx = EvalCtx { project, comp_id, comp, time, expr, footage: None, property_overrides: &[], media_overrides: &[], reads: None };
+    let mut r = Renderer::new(project, footage, RenderOpts { scale, ..Default::default() });
+    r.expr = expr;
+    r.cache = Some(cache);
+    let buf = r.layer_input(&ectx, layer, view)?;
+    let img = crate::frames::to_color_image(&buf.img);
+    let x0 = -buf.offset[0] / buf.scale;
+    let y0 = -buf.offset[1] / buf.scale;
+    Some((img, [x0, y0, x0 + buf.img.width as f64 / buf.scale, y0 + buf.img.height as f64 / buf.scale]))
+}
+
+/// [`render_image`] on a worker thread, from the session's shared project, footage, expressions
+/// and layer cache (inline on the web, where there are no threads, or when a spawn fails); `ctx`
+/// repaints when it is done.
+fn render_off_thread(
     app: &EffectcraftApp,
     ctx: &egui::Context,
-    cid: effectcraft_engine::project::ItemId,
-    comp: &effectcraft_engine::project::Comp,
+    cid: ItemId,
+    comp: &Arc<Comp>,
     layer: &Layer,
     view: usize,
     scale: f64,
-) -> Option<Tex> {
-    let time = app.session.time();
-    let key = (app.session.revision, layer.id.0, time.0, view, (scale * 1000.0) as u32);
-    let cached: Option<Tex> = ctx.data(|d| d.get_temp(tex_id()));
-    match cached {
-        Some(c) if c.key == key => Some(c),
-        _ => {
-            let ectx = EvalCtx {
-                project: &app.session.project,
-                comp_id: cid,
-                comp,
-                time,
-                expr: app.session.expr.as_deref(),
-                footage: None,
-                property_overrides: &[],
-                media_overrides: &[],
-                reads: None,
-            };
-            let mut r = Renderer::new(&app.session.project, &*app.session.footage, RenderOpts { scale, ..Default::default() });
-            r.expr = app.session.expr.as_deref();
-            r.cache = Some(&app.session.layer_cache);
-            r.layer_input(&ectx, layer, view).map(|buf| {
-                let img = crate::frames::to_color_image(&buf.img);
-                let x0 = -buf.offset[0] / buf.scale;
-                let y0 = -buf.offset[1] / buf.scale;
-                let rect = [x0, y0, x0 + buf.img.width as f64 / buf.scale, y0 + buf.img.height as f64 / buf.scale];
-                let tex = crate::frames::load_fitted(ctx, "layer-panel", img, egui::TextureOptions::LINEAR);
-                let c = Tex { key, tex, rect };
-                ctx.data_mut(|d| d.insert_temp(tex_id(), c.clone()));
-                c
-            })
-        }
+) -> std::sync::mpsc::Receiver<Render> {
+    let s = &app.session;
+    let (project, footage, expr, cache) = (s.project.clone(), s.footage.clone(), s.expr.clone(), s.layer_cache.clone());
+    let (comp, layer, time) = (comp.clone(), layer.clone(), s.time());
+    let work = move || {
+        let src = Source { project: &project, footage: &*footage, expr: expr.as_deref(), cache: &cache, comp_id: cid, comp: &comp, layer: &layer };
+        render_image(src, view, scale, time)
+    };
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (worker_tx, repaint) = (tx.clone(), ctx.clone());
+    let worker = work.clone();
+    let spawned = std::thread::Builder::new()
+        .name("ec-layer-panel".into())
+        .spawn(move || {
+            // The panel may have moved on meanwhile: nothing to deliver to.
+            let _ = worker_tx.send(worker());
+            repaint.request_repaint();
+        })
+        .is_ok();
+    if !spawned {
+        // Received at once by the caller.
+        let _ = tx.send(work());
     }
+    rx
 }
 
 /// What [`paint_stroke`] needs about the brush and the layer <-> screen mapping.
@@ -233,7 +339,7 @@ fn bottom_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, ba
 }
 
 /// The Layer panel: one layer in its own space with its masks and effects up to the View menu's
-/// choice, rendered synchronously at a zoom/pan the panel keeps (the last Fit magnification is
+/// choice, rendered off the UI thread, at a zoom/pan the panel keeps (the last Fit magnification is
 /// published for the View menu). Wheel or pinch zooms about the pointer, the Hand tool or
 /// Space-drag pans, and the Zoom tool clicks zoom. The paint tools record a stroke's layer-space
 /// points while dragging and run `paint.stroke` on release (or on a click); Alt-click with the
@@ -298,7 +404,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let painter = p.with_clip_rect(area);
     super::viewer::checker(&painter, frame);
 
-    // Render (synchronously; the layer cache makes repeats cheap).
+    // Render off the UI thread (see [`render_tex`]).
     let ppp = ctx.pixels_per_point() as f64;
     let scale = (zoom * ppp).clamp(0.05, 1.0);
     let scale = if scale > 0.75 {
@@ -431,5 +537,83 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         let stroke = StrokeCtx { layer: layer.id.0, kind, zoom, did, diameter: o.diameter, color: o.color, to_layer: &to_layer, to_screen: &to_screen };
         paint_stroke(app, ui, &painter, &resp, &stroke);
+    }
+}
+
+#[cfg(test)]
+mod render_tests {
+    use effectcraft_engine::Session;
+    use serde_json::json;
+
+    use super::*;
+
+    /// A comp holding one solid, and the app around it. Large enough that rendering it takes
+    /// longer than looking for the result.
+    fn opened() -> (EffectcraftApp, ItemId, LayerId) {
+        let mut s = Session::default();
+        s.execute("comp.new", json!({"name": "Outer", "width": 2400, "height": 1600, "duration": 4})).unwrap();
+        s.execute("layer.newSolid", json!({"name": "Art", "width": 2000, "height": 1400, "color": "#e04020"})).unwrap();
+        let id = s.active_comp().unwrap().layers[0].id;
+        let cid = s.active_comp_id().unwrap();
+        (EffectcraftApp::new(s), cid, id)
+    }
+
+    /// One frame of the panel: what it would draw now.
+    fn frame(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, id: LayerId) -> Option<Tex> {
+        let comp = app.session.project.comp_arc(cid).unwrap();
+        let layer = comp.layer(id).unwrap().clone();
+        render_tex(app, ctx, cid, &comp, &layer, 0, 1.0)
+    }
+
+    /// The panel's texture once a render has landed, and not `not` (at most 30 s).
+    fn landed(app: &EffectcraftApp, ctx: &egui::Context, cid: ItemId, id: LayerId, not: Option<&Tex>) -> Tex {
+        let t0 = std::time::Instant::now();
+        loop {
+            if let Some(t) = frame(app, ctx, cid, id).filter(|t| not.is_none_or(|n| n.tex.id() != t.tex.id())) {
+                return t;
+            }
+            assert!(t0.elapsed() < std::time::Duration::from_secs(30), "the render never landed");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    /// The panel's preview is rendered off the UI thread: the frame that asks for a key draws
+    /// nothing when it has nothing yet, and the last texture once it has one, rather than
+    /// rendering the layer's source, masks and effects on the UI thread before it returns (which
+    /// stalled the whole window at every scrub step and every edit, as #2516 did for Puppet).
+    #[test]
+    fn the_preview_is_rendered_off_the_ui_thread_and_the_last_texture_drawn_meanwhile() {
+        let (mut app, cid, id) = opened();
+        let ctx = egui::Context::default();
+        assert!(frame(&app, &ctx, cid, id).is_none(), "rendered on the UI thread");
+        let first = landed(&app, &ctx, cid, id, None);
+        assert!(first.rect[2] > first.rect[0] && first.rect[3] > first.rect[1], "a layer-space rect with area");
+
+        // A scrub step: a new time, so a new key, and a render the frame must not wait for.
+        app.session.execute("time.set", json!({"time": 1.0})).unwrap();
+        let meanwhile = frame(&app, &ctx, cid, id).expect("the last texture");
+        assert_eq!(meanwhile.tex.id(), first.tex.id(), "the last texture is drawn while the new one renders");
+        assert!(landed(&app, &ctx, cid, id, Some(&first)).rect == first.rect, "the same layer, so the same rect");
+
+        // An edit elsewhere is a new revision, and likewise must not be waited for.
+        let before = frame(&app, &ctx, cid, id).expect("a texture");
+        app.session.execute("layer.newSolid", json!({"name": "Other", "width": 10, "height": 10})).unwrap();
+        let after = frame(&app, &ctx, cid, id).expect("the last texture");
+        assert_eq!(after.tex.id(), before.tex.id(), "an edit elsewhere does not render in the frame");
+
+        // Another layer in the panel: never the first layer's picture under the second's name.
+        let other = app.session.active_comp().unwrap().layers.iter().find(|l| l.name == "Other").unwrap().id;
+        let width = |t: &Tex| t.rect[2] - t.rect[0];
+        assert!(frame(&app, &ctx, cid, other).is_none_or(|t| width(&t) < width(&first)), "the first layer's texture drawn for the second");
+
+        // Another project, reusing the same comp and layer ids: never the old project's picture.
+        let mut next = Session::default();
+        next.execute("comp.new", json!({"name": "Next", "width": 100, "height": 100, "duration": 4})).unwrap();
+        next.execute("layer.newSolid", json!({"name": "Small", "width": 10, "height": 10})).unwrap();
+        assert_eq!((next.active_comp_id().unwrap(), next.active_comp().unwrap().layers[0].id), (cid, id), "the ids are reused");
+        let (mut app, cid, id) = opened();
+        let old = landed(&app, &ctx, cid, id, None);
+        app.session.replace_project((*next.project).clone(), None);
+        assert!(frame(&app, &ctx, cid, id).is_none_or(|t| width(&t) < width(&old)), "the old project's texture drawn");
     }
 }

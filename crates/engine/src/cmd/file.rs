@@ -150,7 +150,10 @@ fn increment_save(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| bad("file.revert", "not saved"))?;
-    open(s, &json!({"path": path}))
+    s.reverting = true;
+    let r = open(s, &json!({"path": path}));
+    s.reverting = false;
+    r
 }
 
 /// File ▸ Import; with `addToComp` (files dropped on the Timeline or the Composition viewer) they

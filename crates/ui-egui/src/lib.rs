@@ -18,6 +18,8 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::EFFECTCRAFT
 };
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod audio;
 pub mod automation;
 pub mod bench;
@@ -385,6 +387,19 @@ pub struct EffectcraftApp {
     /// The viewer scale the last UI pass drew at: playback prefetches without a viewer pass.
     last_viewer_scale: Option<f64>,
     pub(crate) control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the ArtCraft Launcher's switch ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) agents: Option<agents::Agents>,
+    /// The gate and footage wrapper of the agent whose queued input is still being applied: the
+    /// commands that input runs are the agent's, and stay inside its agent folders.
+    pub(crate) agent_input: Option<std::sync::Arc<control::AgentScope>>,
+    /// How many events at the front of [`Self::synthetic`] the agent of [`Self::agent_input`]
+    /// queued; the person's queued input follows them and never runs under the agent's gate.
+    pub(crate) agent_pending: usize,
+    /// The batch handed to egui ([`Self::synthetic_in_flight`]) is the agent's.
+    pub(crate) agent_in_flight: bool,
+    /// The agent's `AfterInput` replies, answered once its own input was applied (or dropped).
+    pub(crate) agent_waiters: Vec<Sender<serde_json::Value>>,
     pub(crate) deferred: Vec<(ControlRequest, f64)>,
     /// Requests a tick left to the next one when it ran out of [`EffectcraftApp::control_budget`],
     /// in the order they came, with their retry deadline once they ran (#3328).
@@ -505,6 +520,12 @@ pub struct EffectcraftApp {
     /// Panels drawn last frame, docked and floating: (panel, body rect). `~` maximizes the one
     /// under the pointer; Effect Controls' arrow keys work only while it is on screen.
     pub(crate) dock_rects: Vec<(PanelKind, egui::Rect)>,
+    /// Key presses the Composition Mini-Flowchart held back from the window runtime and egui in
+    /// `raw_input_hook`; the next pass gets them first (`menus::return_held_keys`).
+    pub(crate) held_keys: Vec<egui::Event>,
+    /// Tab or Shift+Tab has been moving the keyboard focus since the last pointer press: Tab stays
+    /// traversal, not the Mini-Flowchart.
+    pub(crate) tab_traversal: bool,
     /// The floating panels' OS windows that drew a panel last frame; one that is gone releases
     /// its IME state.
     pub(crate) native_viewports: Vec<egui::ViewportId>,

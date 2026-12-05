@@ -157,7 +157,11 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         "app.settings" => {
             let page = p.get("page").and_then(Value::as_str).unwrap_or("general");
-            crate::panels::settings::open(app, effectcraft_engine::prefs::page_id(page).unwrap_or("general"));
+            let agents = [crate::panels::settings::AGENTS_PAGE, "AI Agents"].iter().any(|p| p.eq_ignore_ascii_case(page));
+            crate::panels::settings::open(
+                app,
+                if agents { crate::panels::settings::AGENTS_PAGE } else { effectcraft_engine::prefs::page_id(page).unwrap_or("general") },
+            );
             Value::Null
         }
         "app.gpuInfo" => {
@@ -453,8 +457,20 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             Value::Null
         }
         "comp.miniFlowchart" => {
-            let at = ctx.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ctx.content_rect().center());
-            app.ui.mini_flowchart = Some([at.x, at.y]);
+            // Tab toggles it (After Effects), centred on the pointer over the active panel, else
+            // on that panel.
+            if app.ui.mini_flowchart.is_some() {
+                crate::panels::precomp::close_mini(app, ctx);
+            } else {
+                let panel = app.dock_rects.iter().rev().find(|(k, _)| *k == app.ui.focused).map(|(_, r)| *r);
+                let at = match (ctx.input(|i| i.pointer.hover_pos()), panel) {
+                    (Some(p), Some(r)) if r.contains(p) => p,
+                    (_, Some(r)) => r.center(),
+                    (Some(p), None) => p,
+                    (None, None) => ctx.content_rect().center(),
+                };
+                crate::panels::precomp::open_mini(app, [at.x, at.y], false);
+            }
             Value::Null
         }
         "track.editTargetDialog" => {
