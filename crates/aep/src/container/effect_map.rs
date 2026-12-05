@@ -383,6 +383,13 @@ pub const ECHO_OPERATOR: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Com
 pub const STABILIZE: &[&str] = &["Brightness", "Levels", "Curves"];
 /// IDentifier's Display (`identifier-04` ... `identifier-06`, `1300-thirdparty.aep`).
 pub const IDENTIFIER_DISPLAY: &[&str] = &["Colors", "Luma Matte", "Alpha Matte", "Raw"];
+/// Minimax's Operation (#4155; the fresh default is Maximum).
+pub const MINIMAX_OPERATION: &[&str] = &["Minimum", "Maximum", "Minimum Then Maximum", "Maximum Then Minimum"];
+/// Minimax's Channel (#4155): After Effects' order, not EffectCraft's (Color, Alpha, Alpha and
+/// Color, ...); the items map by name.
+pub const MINIMAX_CHANNEL: &[&str] = &["Color", "Alpha and Color", "Red", "Green", "Blue", "Alpha"];
+/// Minimax's Direction (#4155).
+pub const MINIMAX_DIRECTION: &[&str] = &["Horizontal & Vertical", "Just Horizontal", "Just Vertical"];
 
 /// The effects the importer converts.
 pub const EFFECTS: &[EffectMap] = &[
@@ -1135,6 +1142,21 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::Identifier,
     },
+    // Minimax (definitions read from an After Effects 26.1 file, #4155): 1 Operation, 2 Radius
+    // (integer, valid 32 000), 3 Channel, 4 Direction, 5 Don't Shrink Edges. The popups map by
+    // item name (Channel's order differs here). EffectCraft's Minimax renders Radius within its
+    // slider's 0 to 500, so a larger value is imported as stored and reported.
+    fx(
+        "ADBE Minimax",
+        "ec.channel.minimax",
+        &[
+            pm(1, K::Popup, "operation", Conv::Popup { default: 2, items: MINIMAX_OPERATION }),
+            pm_limited(2, K::IntSlider, "radius", Conv::Plain { valid_max: 32000.0 }, 0.0, 500.0),
+            pm(3, K::Popup, "channel", Conv::Popup { default: 1, items: MINIMAX_CHANNEL }),
+            pm(4, K::Popup, "direction", Conv::Popup { default: 1, items: MINIMAX_DIRECTION }),
+            pm(5, K::Checkbox, "dontShrinkEdges", Conv::Checkbox),
+        ],
+    ),
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
