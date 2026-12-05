@@ -1492,3 +1492,23 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
+
+/// A slider's other selected keys move by the change the edited key actually made: with Slider
+/// Control keys at 999 990 and 0 and the CTI on the first, a request past the 1 000 000 limit
+/// stops that key at the limit (+10) and moves the other by +10 too, not by the requested +30.
+/// (Capped percentages, unlike sliders, pass the requested change on; see
+/// `selected_capped_percentage_keys_move_by_the_requested_delta`.)
+#[test]
+fn selected_slider_keys_move_by_the_clamped_delta() {
+    let (mut s, a, _) = comp_with_two_solids();
+    let fx = apply(&mut s, a, "Slider Control");
+    animate_effect(&mut s, a, fx, "slider", &[(1.0, 999_990.0), (2.0, 0.0)]);
+    let prop = effect_group(&s, a, fx).prop("slider").unwrap().uid;
+    s.execute("prop.select", json!({"layer": a, "prop": prop})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let shown = s.execute("prop.set", json!({"layer": a, "prop": prop, "value": 1_000_020.0})).unwrap();
+    assert_eq!(shown.as_f64(), Some(1_000_000.0), "the edited key stops at the slider's limit");
+    let keys = s.execute("prop.get", json!({"layer": a, "prop": prop})).unwrap()["keys"].clone();
+    let stored: Vec<f64> = keys.as_array().unwrap().iter().filter_map(|k| k["value"].as_f64()).collect();
+    assert_eq!(stored, vec![1_000_000.0, 10.0], "the other key moves by the clamped +10, not the requested +30");
+}

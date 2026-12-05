@@ -807,3 +807,29 @@ fn properties_the_renderer_reads_elsewhen_keep_the_whole_span() {
     );
     assert_eq!(b.keyframe_spans(&a, true, false), None);
 }
+
+/// The percentages After Effects caps, and the ones it doesn't.
+#[test]
+fn capped_percentages_say_their_range() {
+    use crate::build::{self, Ids};
+    let mut next = 1;
+    let mut ids = Ids(&mut next);
+    let sel = build::range_selector(&mut ids, "Range Selector 1");
+    let range = |g: &crate::PropGroup, m: &str| g.get(m).and_then(|p| p.percent_range());
+    assert_eq!(range(&sel, "start"), Some((0.0, 100.0)));
+    assert_eq!(range(&sel, "end"), Some((0.0, 100.0)));
+    assert_eq!(range(&sel, "offset"), Some((-100.0, 100.0)));
+    let rep = build::shape_repeater(&mut ids, 3.0, [100.0, 0.0]);
+    let tr = rep.sub("transform").unwrap();
+    assert_eq!(range(tr, "startOpacity"), Some((0.0, 100.0)));
+    assert_eq!(range(tr, "endOpacity"), Some((0.0, 100.0)));
+    assert_eq!(range(tr, "scale"), None, "Scale is not capped");
+    let grad = build::shape_gradient_fill(&mut ids, true, [0.0; 2], [100.0, 0.0], Default::default());
+    assert_eq!(range(&grad, "highlightLength"), Some((-100.0, 100.0)));
+    let mat = build::material_options(&mut ids);
+    for m in ["lightTransmission", "ambient", "diffuse", "specularIntensity", "specularShininess", "metal"] {
+        assert_eq!(range(&mat, m), Some((0.0, 100.0)), "{m}");
+    }
+    let star = build::shape_star(&mut ids, true, 5.0, [0.0; 2], 50.0, 100.0);
+    assert_eq!(range(&star, "outerRoundness"), None, "Roundness is not capped");
+}
