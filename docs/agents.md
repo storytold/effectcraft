@@ -200,8 +200,10 @@ Use MCP `execute_command` for engine commands `prop.set`, `prop.addKey`, `keys.s
 `keys.select` with `timeBase: "layer" | "comp"`; omitted means `layer`. The convenience tools
 `set_property` and `add_keyframe` take the same `timeBase` (layer time when omitted). The input base applies to
 both `keys.set.time` and `newTime`, and to every `keys.select.keys[].time`.
-Omitted `prop.set` or `prop.addKey` times use the target comp's CTI. Supplied write times snap
-to its nearest comp frame before conversion to stored layer time, including stretched or
+In `prop.get`, `prop.set`, `prop.addKey`, `layer.tree` (`get_layer`), `edit.splitLayer`, the
+playhead ops of `layer.timing`, `comp.saveFrameAs`, `comp.saveFrameAsPsd`, `comp.saveFrameAsExr`,
+`comp.copyFrame` and `track.setPoint`, an omitted `time` means the playhead of the comp the command
+acts in: the one `comp` names, else the active comp. Supplied write times snap to the comp's nearest frame before conversion to stored layer time, including stretched or
 reversed layers; existing `keys.set` neighbor constraints and roving adjustment still apply.
 
 Explicit bases add timing metadata to mutation replies; `keys.select` reports timing in
