@@ -54,6 +54,7 @@ mod ui_group_rename;
 mod ui_guide_layers;
 mod ui_info_tracker_a11y;
 mod ui_inline_edit;
+mod ui_key_navigator;
 mod ui_keyframes;
 mod ui_large_project;
 mod ui_layer_panel_zoom;

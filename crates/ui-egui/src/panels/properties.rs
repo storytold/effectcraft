@@ -24,6 +24,10 @@ type Actions = Vec<(String, serde_json::Value)>;
 
 const ROW_H: f32 = 22.0;
 const PAD: f32 = 12.0;
+/// How far in from the panel's left edge the keyframe navigator starts, inside [`PAD`].
+const NAV_INSET: f32 = 2.0;
+/// A keyframe navigator arrow's width for each point of its height.
+const ARROW_ASPECT: f32 = 7.0 / 8.0;
 
 /// Text Animation › Add Animator entries: (menu label, `layer.addTextAnimator` property; `""`
 /// for separators). The engine's list (`build::TEXT_ANIMATOR_KINDS`) after Enable Per-character 3D.
@@ -206,9 +210,69 @@ fn divider(p: &egui::Painter, x0: f32, w: f32, y: f32, t: &Tokens) {
     p.line_segment([pos2(x0 - 4.0, y), pos2(x0 + w + 4.0, y)], Stroke::new(1.0, t.separator));
 }
 
-fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
-    let (dx, h) = (if left { -3.5 } else { 3.5 }, 4.0);
-    p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
+/// A keyframe navigator arrow `size` tall and [`ARROW_ASPECT`] as wide, centred on `c` (pointing
+/// left for the previous key).
+fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32, size: f32) {
+    let r = Rect::from_center_size(c, vec2(size * ARROW_ASPECT, size));
+    let points = if left { vec![r.left_center(), r.right_top(), r.right_bottom()] } else { vec![r.right_center(), r.left_top(), r.left_bottom()] };
+    p.add(egui::Shape::convex_polygon(points, col, Stroke::NONE));
+}
+
+/// ◀ ◆ ▶ in the cells `nav`: previous key, add or remove a key at the CTI, next key. Returns the
+/// command a click asks for.
+fn key_navigator(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    p: &egui::Painter,
+    layer: &Layer,
+    pr: &Property,
+    ectx: &EvalCtx,
+    nav: [Rect; 3],
+) -> Option<(String, serde_json::Value)> {
+    let t = app.tokens;
+    let uid = pr.uid;
+    let now = ectx.time;
+    let half = ectx.comp.frame_duration().0 / 2;
+    let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
+    let mut command = None;
+    let cells = [("prev", "Previous keyframe"), ("key", "Add or remove keyframe"), ("next", "Next keyframe")];
+    for ((what, action), cr) in cells.into_iter().zip(nav) {
+        let resp = ui.interact(cr, egui::Id::unique(("props-nav", uid, what)), Sense::click());
+        let name = format!("{}: {}", tr(action), pr.name);
+        if what == "key" {
+            crate::a11y::toggle_button(&resp, &name, on_key);
+        } else {
+            crate::a11y::button(&resp, &name, true);
+        }
+        widgets::focus_outline(ui, &resp, &t);
+        let col = if resp.hovered() { t.text } else { t.text_dim };
+        match what {
+            "prev" => triangle(p, cr.center(), true, col, t.glyph),
+            "next" => triangle(p, cr.center(), false, col, t.glyph),
+            _ => {
+                let kr = Rect::from_center_size(cr.center(), vec2(t.glyph, t.glyph));
+                if on_key {
+                    icons::paint(p, kr, Icon::Keyframe, if resp.hovered() { t.text } else { t.keyframe });
+                } else {
+                    let c = kr.center();
+                    let d = t.glyph / 2.0 - 0.5;
+                    p.add(egui::Shape::closed_line(
+                        vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
+                        Stroke::new(1.0, col),
+                    ));
+                }
+            }
+        }
+        app.auto.add(&format!("properties.prop.{uid}.{what}Key"), cr, &pr.name);
+        if resp.clicked() {
+            command = Some(match what {
+                "prev" => ("time.go".into(), json!({"to": "prevKey", "prop": uid})),
+                "next" => ("time.go".into(), json!({"to": "nextKey", "prop": uid})),
+                _ => ("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid, "selected": true})),
+            });
+        }
+    }
+    command
 }
 
 /// One transform row: keyframe navigator or stopwatch, name, value fields.
@@ -221,44 +285,13 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     let uid = pr.uid;
     let lid = layer.id.0;
     let base = format!("properties.prop.{uid}");
+    // ◀ ◆ ▶ are three full pointer targets, starting in the row's left padding; a property that
+    // is not animated shows its stopwatch where the diamond goes.
+    let nav = widgets::key_nav_cells(r.min.x - PAD + NAV_INSET, cy, r.height(), &t);
     if pr.is_animated() {
-        // ◀ ◆ ▶: previous key, add/remove key at the CTI, next key.
-        let now = ectx.time;
-        let half = ectx.comp.frame_duration().0 / 2;
-        let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
-        let cells = [("prev", r.min.x + 4.0), ("key", r.min.x + 16.0), ("next", r.min.x + 28.0)];
-        for (what, cx) in cells {
-            let cr = Rect::from_center_size(pos2(cx, cy), vec2(12.0, 16.0));
-            let resp = ui.interact(cr, egui::Id::unique(("props-nav", uid, what)), Sense::click());
-            let col = if resp.hovered() { t.text } else { t.text_dim };
-            match what {
-                "prev" => triangle(p, cr.center(), true, col),
-                "next" => triangle(p, cr.center(), false, col),
-                _ => {
-                    let kr = Rect::from_center_size(cr.center(), vec2(10.0, 10.0));
-                    if on_key {
-                        icons::paint(p, kr, Icon::Keyframe, t.keyframe);
-                    } else {
-                        let c = kr.center();
-                        let d = 4.5;
-                        p.add(egui::Shape::closed_line(
-                            vec![pos2(c.x, c.y - d), pos2(c.x + d, c.y), pos2(c.x, c.y + d), pos2(c.x - d, c.y)],
-                            Stroke::new(1.0, col),
-                        ));
-                    }
-                }
-            }
-            app.auto.add(&format!("{base}.{what}Key"), cr, &pr.name);
-            if resp.clicked() {
-                match what {
-                    "prev" => actions.push(("time.go".into(), json!({"to": "prevKey", "prop": uid}))),
-                    "next" => actions.push(("time.go".into(), json!({"to": "nextKey", "prop": uid}))),
-                    _ => actions.push(("prop.toggleKey".into(), json!({"layer": lid, "prop": uid, "selected": true}))),
-                }
-            }
-        }
+        actions.extend(key_navigator(app, ui, p, layer, pr, ectx, nav));
     } else {
-        let swr = Rect::from_center_size(pos2(r.min.x + 16.0, cy), vec2(14.0, 14.0));
+        let swr = Rect::from_center_size(nav[1].center(), vec2(14.0, 14.0));
         let resp = ui.interact(swr, egui::Id::unique(("props-sw", uid)), Sense::click());
         icons::paint(p, swr, Icon::Stopwatch, if resp.hovered() { t.text } else { t.text_dim });
         app.auto.add(&format!("{base}.stopwatch"), swr, &pr.name);
@@ -266,10 +299,19 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             actions.push(("prop.toggleAnimation".into(), json!({"layer": lid, "prop": uid, "selected": true})));
         }
     }
-    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
+    let name_x = nav[2].max.x + t.gap;
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
-    let label = Rect::from_min_max(pos2(r.min.x + 42.0, r.min.y), pos2(vx - 20.0, r.max.y));
+    let label = Rect::from_min_max(pos2(name_x, r.min.y), pos2(vx - 20.0, r.max.y));
+    // The name may run past its label up to the values (on the Scale row the chain link sits in
+    // between, so there it stops at the label's end); a longer one is cut short with "…".
+    let name_end = if pr.match_id == "scale" { label.max.x } else { vx - 2.0 * t.gap };
+    let name_g = widgets::fit_galley(p, &pr.name, Tokens::ui(12.0), name_end - name_x, t.text);
+    let cut = name_g.elided;
+    let name_r = Align2::LEFT_CENTER.anchor_size(pos2(name_x, cy), name_g.size());
+    p.galley(name_r.min, name_g, t.text);
+    app.auto.add(&format!("{base}.name"), name_r, &pr.name);
     let resp = ui.interact(label, egui::Id::unique(("props-label", uid)), Sense::click());
+    let resp = if cut { resp.on_hover_text(&pr.name) } else { resp };
     crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
     app.auto.add(&format!("{base}.label"), label, &pr.name);
     // A double click, or the keyboard's activation (a primary single click is not one).
