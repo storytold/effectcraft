@@ -30,9 +30,9 @@ loading).
 
 - **Requests** (EffectCraft → helper): one JSON object per line on stdin.
 - **Replies** (helper → EffectCraft): one JSON object per line on stdout, prefixed with
-  `@ec-helper ` (with the space). Lines without the prefix, or text before it, are logged and
-  otherwise ignored, so plug-ins that print to stdout don't break the protocol. stderr is
-  logged (whatever bytes it holds).
+  `@ec-helper ` (with the space). Lines without the prefix, or text before it, are logged at info and
+  otherwise ignored, so plug-ins that print to stdout don't break the protocol. Stderr is logged
+  at warn (whatever bytes it holds), so helper diagnostics are visible in default CLI logs.
 - Every object has an `"op"`. Lines are at most 256 MB.
 - The helper exits when stdin closes or on `shutdown`.
 
