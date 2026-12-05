@@ -418,6 +418,18 @@ fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"view": v.id()}))
 }
 
+/// Lock or unlock a 3D view (`view`, default the current one) of a comp: `value`, or the other
+/// state without it. A lock is checked by the viewer's camera tools only, so commands such as
+/// `camera.orbit` and View ▸ Reset 3D View still move a locked view.
+fn lock_view(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    let v = if str_p(p, "view").is_some() { view_p(p, "view.lock")? } else { views(s, cid).current };
+    let vs = views(s, cid);
+    let on = b_p(p, "value").unwrap_or(!vs.is_locked(v));
+    vs.set_locked(v, on);
+    Ok(json!({"view": v.id(), "locked": on}))
+}
+
 /// Returns the active comp's 3D view state, with the comp size, for the 3D view commands.
 fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -450,6 +462,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({
         "view": vs.current.id(),
         "label": vs.current.label(),
+        "locked": vs.is_locked(vs.current),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
         "camera": {"eye": [cam.eye.x, cam.eye.y, cam.eye.z], "forward": [f.x, f.y, f.z], "zoom": cam.zoom, "ortho": cam.ortho},
         "activeCameraLayer": active,
@@ -938,6 +951,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("camera.fromView", "Create Camera from 3D View", ["Layer", "Camera"], None, "{comp?}", has_comp, camera_from_view),
         cmd!("view.reset3DView", "Reset 3D View", ["View"], None, "{comp?}", has_comp, reset_view),
         cmd!("view.set3DViewCamera", "Set 3D View Camera", [], None, "{view, eye? [x,y,z], poi? [x,y,z], zoom?}", has_comp, set_view_camera),
+        cmd!(
+            "view.lock",
+            "Lock 3D View",
+            [],
+            None,
+            "{view?: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3 (default: the current view), value?: bool (toggles without it), comp?} → {view, locked}; the viewer's camera tools leave a locked view alone, commands still move it",
+            has_comp,
+            lock_view
+        ),
         cmd!(
             "camera.orbit",
             "Orbit Camera",
