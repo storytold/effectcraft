@@ -10578,7 +10578,7 @@ mod tests {
         for literal in ["Shortcut", "Range", "Play From", "Frame Rate", "Resolution", "Full Screen", "If caching, play cached frames"] {
             assert!(source.contains(&format!("tr(\"{literal}\")")), "{literal} is drawn without asking the catalog");
         }
-        for call in ["check_row(app, ui, &p, pos2(cx, cy), key, tr(text), on)", "Align2::LEFT_CENTER, tr(text),"] {
+        for call in ["key, tr(text), on)", "Align2::LEFT_CENTER, tr(text),"] {
             assert!(source.contains(call), "{call} no longer asks the catalog");
         }
         for table in ["\"Overlays\"", "\"Layer Controls\"", "\"Loop\"", "\"Cache Before Playback\"", "\"Pre-roll\"", "\"Post-roll\""] {

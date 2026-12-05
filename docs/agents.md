@@ -10,15 +10,62 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | Claude Code and other MCP clients | no (headless), or yes with `--bridge` |
+| **MCP** (`effectcraft-cli mcp`) | Claude Code and other MCP clients | the open window while the ArtCraft Launcher lets agents use EffectCraft, otherwise headless |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
 
 While the desktop app is open, a `.ecproj` saved by another process (CLI, headless MCP, an editor)
 is detected by the project watcher (1 s while the window is in front, 5 s otherwise) and reloaded
 into the running session once it is clean and idle. Unsaved GUI work is never discarded: the change
-is held and the status line asks for File ▸ Revert. Prefer `--bridge` for agent edits so they apply
-directly to the live session instead of going through a file round-trip.
+is held and the status line asks for File ▸ Revert. Prefer the open window (below) for agent edits
+so they apply directly to the live session instead of going through a file round-trip.
+
+## Agents in the open window
+
+The ArtCraft Launcher has one switch for every Craft app: **Settings › AI agents › Let AI agents
+use Craft apps**. Turning it on registers the suite once in your MCP clients (Claude Desktop,
+Claude Code, Cursor, LM Studio). EffectCraft writes no client configuration of its own. While the
+switch names EffectCraft (behind the suite's `AI-MCP` flag):
+
+- **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token and
+  publishes where in its settings folder (`agent-connection.json`, which holds the port, the
+  process id and the token file, but no secret). When the switch turns off, it stops at once and
+  removes the file. A file left behind by a crash is removed at the next start. This is the shared
+  `craft_automation::agents::AgentLink`; see [control-protocol.md](control-protocol.md#agents-channel).
+- **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
+  port and no token, and EffectCraft may start, quit or change port while the client stays
+  connected. The CLI checks that the window holds the token before it sends anything (challenge
+  handshake). While agents aren't let in, the session runs headless. While they are and EffectCraft
+  is closed, the closed-app choice below decides. A session that went headless stays headless.
+- **When EffectCraft is closed**, Settings › AI Agents decides:
+  - start EffectCraft and wait (the default);
+  - use a session without a window, with the agent folders;
+  - report "EffectCraft isn't running: open it, then try again."
+
+  `--when-closed launch|headless|error` overrides the setting for one session, and `--headless`
+  never uses the window. So do `--autosave` and the project options (`--project`, `--demo`,
+  `--empty`).
+- **Agent folders.** Agent requests open files only from the agent folders and save only into
+  them, in the window too: the Automation Read and Write Folders on the Agents page, or
+  `Documents/ArtCraft/Agents/EffectCraft` (created when first used) when they are empty. The checks
+  are the same as for `--automation-read-root` / `--automation-write-root` (see
+  [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
+  commands its queued keys and clicks run until they have been applied. A screenshot or frame
+  without a file comes back inline. A project an agent opens reads its footage only inside the
+  agent folders, as a headless session does: footage outside them shows as missing until the person
+  opens a project themselves. A folder that can't be used means no file access, never
+  unrestricted access, and the Agents page says why. The `agent_folders` tool names the folders the
+  session really uses. Agents can't change the agent settings; only the person can.
+  `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
+  they must pass both those and the window's agent folders.
+- **Settings › AI Agents** (shown with the `AI-MCP` flag) has the launcher's state, the port agents
+  connect on, Control Port, the two folders and the closed-app choice. These settings are saved as
+  you change them, in `agents.json` in the settings folder, where `effectcraft-cli mcp` reads them.
+  Browse… doesn't open a folder picker on this page yet: type the path.
+
+What the person does in the window is never confined. `--control` (below) is separate: it keeps
+its own channel for the whole run, and the Agents page then says the launch options manage the
+connection.
 
 ## MCP setup
 
@@ -50,8 +97,12 @@ Desktop, Cursor and the like) take the same `command` and `args`.
   unless you add `"--gpu"` (`["mcp", "--gpu"]`), which attaches the GPU compositor on a device of
   its own; if no adapter is usable the server says why and exits. `get_project`'s `renderer`
   (`render.backend`) reports `active` (`gpu` / `cpu`) and, on the CPU, `why`.
-- **Bridge** (`["mcp", "--bridge", "9877"]`): drives a running `effectcraft --control 9877`, so you
-  see every change live. Bridge mode adds `screenshot` and the `ui_*` tools.
+- **Bridge** (`["mcp", "--bridge", "9877"]`, deprecated): drives a running `effectcraft --control 9877`,
+  so you see every change live. Bridge mode adds `screenshot` and the `ui_*` tools. It signs in with
+  the token the app keeps for that port ([control-protocol.md](control-protocol.md#authentication)),
+  so run it as the same user as the app. Plain `mcp`
+  reaches the open window by itself (see above); `mcp --bridge` prints a deprecation line and will be
+  removed in a later release.
 
 After a broken connection, the bridge retries explicitly read-only control queries once.
 Engine commands, UI edits and unknown methods whose transmission or reply fails report an
@@ -66,7 +117,7 @@ The release packages ship `effectcraft-cli` alongside the desktop app, so no bui
 |---|---|
 | Windows (MSI) | `%LOCALAPPDATA%\Programs\ArtCraft\EffectCraft\effectcraft-cli.exe` by default (`C:\Program Files\ArtCraft\EffectCraft\effectcraft-cli.exe` for an all-users install, under `Program Files (x86)` instead for the 32-bit build, or wherever you installed it otherwise), not on `PATH` |
 | Linux (deb, rpm) | `/usr/bin/effectcraft-cli` |
-| macOS | the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset (the `.app` holds only the desktop app) |
+| macOS | `EffectCraft.app/Contents/MacOS/effectcraft-cli` inside the app, or the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 ```sh
 # Windows (PowerShell), default install folder
@@ -130,11 +181,12 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `history {goto?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others. |
 | `script_ui {action?, window?, widget?, value?, result?}` | Drive ScriptUI windows that scripts opened: `list` (default) the open windows, `get` a window's control tree, `click` a button / checkbox / radio button, `set` text, a slider or a list item, `close` a window (`result`: what a dialog's `show()` returns, default 2 = Cancel). |
 | `batch {steps: [{command, params}], label?, atomic?}` | Several commands in one call and one undo step (`engine.batch`); `"$N.key"` in a param is step N's result (`"$1.layer"`). A failing step rolls the batch back and names the step. |
-| *(bridge)* `screenshot {panel?, id?, max_side?, path?}`, `ui_inspect`, `ui_elements {prefix?}`, `ui_click`, `ui_drag`, `ui_key`, `ui_type`, `ui_set`, `control {method, params}` | Look at and operate the live window. |
+| *(window)* `screenshot {panel?, id?, max_side?, path?}`, `ui_inspect`, `ui_elements {prefix?}`, `ui_click`, `ui_drag`, `ui_key`, `ui_type`, `ui_set`, `control {method, params}` | Look at and operate the live window. |
 | `command_list` | List commands (same arguments as `list_commands`). |
 | `command_run {id, params?}` | Run a command. |
 | `command_batch {steps, stop_on_error?}` | Run commands in order with per-step results; each edit has its own undo step. |
 | `doc_inspect` | Project overview and active composition. |
+| `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for the deprecated `--bridge` started without automation roots. In the open window, the window answers from the agent folders it uses. |
 | `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`), or a contact sheet of several times (`times`, `columns`, `labels`, as `render_frame`). |
 
 Layers are referenced by id (from `get_comp`), `"#n"` (1-based index from the top) or name. Comps are
