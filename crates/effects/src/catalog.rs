@@ -113,6 +113,13 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
     ("ec.distort.ccbendit", &["distort"]),
     ("ec.matte.refinesoft", &["reduceChatter", "useMotionBlur", "invert"]),
     ("ec.matte.refinehard", &["reduceChatter", "useMotionBlur", "invert"]),
+    // Simulation: controls that read the layer behind the particles, the composition's lights or
+    // shade per pixel beyond the GPU kernels (#4368).
+    ("ec.sim.ccrainfall", &["backgroundReflection/influence"]),
+    ("ec.sim.ccsnowfall", &["backgroundIllumination/influence"]),
+    ("ec.sim.ccdrizzle", &["light/using", "light/lightType", "shading/metal"]),
+    ("ec.sim.ccmrmercury", &["light/using", "light/lightType", "shading/materialOpacity"]),
+    ("ec.sim.ccparticlesystems2", &["particle/sourceAlphaInheritance", "particle/colorMap"]),
 ];
 
 /// Whether the GPU kernel of effect `id` covers the instance's current settings (see

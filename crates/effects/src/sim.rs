@@ -20,6 +20,8 @@ use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 mod common;
 mod engine;
+mod light;
+mod look;
 mod particle_fx;
 mod registry;
 mod sprites;
@@ -43,3 +45,5 @@ pub use weather::{Bubble, bubble_list, bubble_sample_bounds, drizzle_drops};
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_props;

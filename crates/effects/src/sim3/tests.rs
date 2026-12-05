@@ -273,6 +273,7 @@ fn bare(seed: u32) -> Pg {
         repel: 0.0,
         repel_radius: 0.0,
         repel_affects: Affects::default(),
+        repeller: Affects::default(),
         wall: None,
         wall_affects: Affects::default(),
         persistent: None,
@@ -487,4 +488,16 @@ fn cc_hair_grows_from_opaque_pixels() {
     assert_eq!(out.img.data, again.img.data);
     let none = run_fx("ec.sim.cchair", &[("length", num(0.0))], img.clone(), 0.0, EffectEnv::default());
     assert_eq!(none.img.data, img.data);
+}
+
+/// A change to any one pixel of a selection map changes its cache key.
+#[test]
+fn image_key_sees_every_pixel() {
+    let base = Image::filled(16, 16, [0.5; 4]);
+    let key = image_key(&base);
+    for i in 0..base.data.len() {
+        let mut edited = base.clone();
+        edited.data[i][0] = 0.25;
+        assert_ne!(image_key(&edited), key, "pixel {i} is part of the key");
+    }
 }

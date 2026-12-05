@@ -248,9 +248,15 @@ struct Affects {
 }
 
 impl Affects {
+    /// The Affects twirl-down of `group`.
     fn from(ctx: &EffectCtx, group: &str) -> Affects {
+        Affects::at(ctx, &format!("{group}/affects"))
+    }
+
+    /// A particle filter group at `prefix` (an Affects twirl-down, or Repel's Repeller).
+    fn at(ctx: &EffectCtx, prefix: &str) -> Affects {
         let pr = ctx.params;
-        let g = |id: &str| format!("{group}/affects/{id}");
+        let g = |id: &str| format!("{prefix}/{id}");
         Affects {
             from: pr.e(&g("particlesFrom")),
             selection: ctx.layer_param(&g("selectionMap"), true).map(|lp| MapImg::from(ctx, lp)),
@@ -370,6 +376,8 @@ struct Pg {
     repel: f32,
     repel_radius: f32,
     repel_affects: Affects,
+    /// Repel ▸ Repeller: which particles push the others away.
+    repeller: Affects,
     // Wall
     wall: Option<Vec<[f64; 2]>>,
     wall_affects: Affects,
@@ -433,6 +441,8 @@ impl Pg {
         // Repel: spatial hash, symmetric pairwise push within the radius.
         let mut push = vec![[0.0f32; 2]; st.parts.len()];
         if self.repel != 0.0 && self.repel_radius > 0.0 && eph.len() > 1 {
+            // How strongly each particle repels (all fully, by default).
+            let repels: Option<Vec<f32>> = (!self.repeller.is_all()).then(|| eph.par_iter().map(|q| self.repeller.weight(q)).collect());
             let cell = self.repel_radius;
             let mut grid: std::collections::HashMap<(i32, i32), Vec<usize>> = std::collections::HashMap::new();
             for (i, q) in eph.iter().enumerate() {
@@ -454,10 +464,14 @@ impl Pg {
                                 continue;
                             }
                             let o = parts[j];
+                            let by = repels.as_ref().map_or(1.0, |r| r.get(j).copied().unwrap_or(0.0));
+                            if by <= 0.0 {
+                                continue;
+                            }
                             let (dx, dy) = (q.p[0] - o.p[0], q.p[1] - o.p[1]);
                             let d = (dx * dx + dy * dy).sqrt();
                             if d < self.repel_radius && d > 1e-4 {
-                                let k = w * self.repel * (1.0 - d / self.repel_radius) / d;
+                                let k = w * by * self.repel * (1.0 - d / self.repel_radius) / d;
                                 f[0] += dx * k;
                                 f[1] += dy * k;
                             }
@@ -578,7 +592,7 @@ fn image_key(img: &Image) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     img.width.hash(&mut h);
     img.height.hash(&mut h);
-    for p in img.data.iter().step_by(7) {
+    for p in img.data.iter() {
         for c in p {
             c.to_bits().hash(&mut h);
         }
@@ -660,6 +674,7 @@ fn pg_of(ctx: &EffectCtx) -> Pg {
         repel: pr.f("repel/repelForce") as f32 * 100.0,
         repel_radius: pr.f("repel/repelForceRadius").max(0.0) as f32,
         repel_affects: Affects::from(ctx, "repel"),
+        repeller: Affects::at(ctx, "repel/repeller"),
         wall,
         wall_affects: Affects::from(ctx, "wall"),
         persistent,
@@ -794,9 +809,10 @@ pub fn playground_plan(ctx: &EffectCtx, b: &Buf) -> PgPlan {
     for m in [&pg.persistent, &pg.ephemeral].into_iter().flatten() {
         key ^= image_key(&m.map.img).rotate_left(7);
     }
-    for a in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.wall_affects] {
+    // Each slot rotates by its own amount: one map in two slots must not cancel out.
+    for (slot, a) in [&pg.pex_affects, &pg.grav_affects, &pg.repel_affects, &pg.repeller, &pg.wall_affects].into_iter().enumerate() {
         if let Some(s) = &a.selection {
-            key ^= image_key(&s.img).rotate_left(11);
+            key ^= image_key(&s.img).rotate_left(11 + 5 * slot as u32);
         }
     }
     if let Some(e) = &exploder {
@@ -995,6 +1011,9 @@ fn cc_hair(ctx: &EffectCtx, b: Buf) -> Buf {
     plan.finish(b)
 }
 
+/// Surface Fibers' Hairfall Map ▸ Map Property: what the map's brightness scales.
+pub const HAIR_MAP_PROPERTIES: [&str; 3] = ["Length", "Thickness", "Density"];
+
 /// Surface Fibers's strands as line sprites (each coloured from its root, see [`Tint::Root`]);
 /// `None` = no hair (the layer passes through).
 pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
@@ -1011,6 +1030,8 @@ pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
     let map_strength = (pr.f("hairfallMap/mapStrength") / 100.0) as f32;
     let map_soft = pr.f("hairfallMap/mapSoftness").max(0.0) as f32;
     let noise = (pr.f("hairfallMap/addNoise") / 100.0) as f32;
+    // Map Property: what the map's brightness scales (its gradient always leans the hair).
+    let map_property = pr.e("hairfallMap/mapProperty");
     let hc = pr.color("hairColor/hairColor");
     let bright = (pr.f("hairColor/brightness") / 100.0) as f32;
     let opacity = (pr.f("hairColor/opacity") / 100.0) as f32;
@@ -1032,6 +1053,7 @@ pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
             let ry = hash1(i, 2, seed) * lh;
             let (bx, by) = b.to_px([rx as f64, ry as f64]);
             let mut l = len * (0.75 + 0.5 * hash1(i, 3, seed));
+            let mut thick_k = 1.0f32;
             // Lean: random, plus the map's local gradient (hairfall map).
             let mut lean = [(hash1(i, 4, seed) * 2.0 - 1.0) * 0.6, -1.0 + hash1(i, 5, seed) * 0.4];
             if let Some(m) = &map {
@@ -1041,7 +1063,15 @@ pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
                 };
                 let d = map_soft.max(1.0);
                 let (gx, gy) = (lum(rx + d, ry) - lum(rx - d, ry), lum(rx, ry + d) - lum(rx, ry - d));
-                l *= 1.0 - map_strength + map_strength * lum(rx, ry);
+                let k = 1.0 - map_strength + map_strength * lum(rx, ry);
+                match map_property {
+                    1 => thick_k = k.max(0.0),
+                    // Density: a root grows where the map is at least as bright as its own random
+                    // threshold.
+                    2 if hash1(i, 7, seed) > k => return Vec::new(),
+                    2 => {}
+                    _ => l *= k,
+                }
                 lean = [lean[0] + gx * map_strength * 4.0, lean[1] + gy * map_strength * 4.0];
                 if noise > 0.0 {
                     lean[0] += (hash1(i, 6, seed) * 2.0 - 1.0) * noise;
@@ -1071,7 +1101,7 @@ pub(crate) fn hair_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
                 let sp = Sprite {
                     x: pa.0 as f32,
                     y: pa.1 as f32,
-                    r: thick * 0.5 * b.scale as f32 * tip,
+                    r: thick * thick_k * 0.5 * b.scale as f32 * tip,
                     c: [0.0, 0.0, 0.0, opacity],
                     shape: Shape::Line { dx: (pc.0 - pa.0) as f32, dy: (pc.1 - pa.1) as f32 },
                     rot: 0.0,
@@ -1091,9 +1121,9 @@ pub fn specs() -> Vec<EffectSpec> {
     let px = |d: f64, max: f64| (num(d), slider(0.0, max * 10.0, 0.0, max, 1));
     let sp = |id: &'static str, name: &'static str, v: (Value, ParamUi)| p(id, name, v.0, v.1);
     let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
-    // An Affects twirl-down inside `group`.
-    let affects = |group: &str| -> Vec<crate::ParamSpec> {
-        let id = |s: &str| leak(format!("{group}/affects/{s}"));
+    // A particle filter twirl-down at `prefix`: Affects, or Repel's Repeller.
+    let filter = |prefix: &str| -> Vec<crate::ParamSpec> {
+        let id = |s: &str| leak(format!("{prefix}/{s}"));
         vec![
             p(id("particlesFrom"), "Particles From", Value::Enum(0), popup(&PARTICLES_FROM)),
             p(id("selectionMap"), "Selection Map", Value::Layer(None), ParamUi::Layer),
@@ -1102,6 +1132,8 @@ pub fn specs() -> Vec<EffectSpec> {
             p(id("ageFeather"), "Age Feather", num(0.0), slider(0.0, 1000.0, 0.0, 10.0, 2)),
         ]
     };
+    // An Affects twirl-down inside `group`.
+    let affects = |group: &str| filter(&format!("{group}/affects"));
     let mut pg = vec![
         // Options (the Options dialog): text fired by the cannon / placed on the grid.
         p("options/cannonText", "Cannon Text", Value::Str(String::new()), ParamUi::Text),
@@ -1160,6 +1192,8 @@ pub fn specs() -> Vec<EffectSpec> {
         p("repel/repelForce", "Force", num(0.0), slider(-100.0, 100.0, -10.0, 10.0, 2)),
         sp("repel/repelForceRadius", "Force Radius", px(0.0, 100.0)),
     ]);
+    // Repeller: which particles push (Affects: which are pushed).
+    pg.extend(filter("repel/repeller"));
     pg.extend(affects("repel"));
     pg.extend([
         // Wall
@@ -1207,6 +1241,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 // Hairfall Map
                 sp("hairfallMap/mapStrength", "Map Strength", pc(0.0)),
                 p("hairfallMap/mapLayer", "Map Layer", Value::Layer(None), ParamUi::Layer),
+                p("hairfallMap/mapProperty", "Map Property", Value::Enum(0), popup(&HAIR_MAP_PROPERTIES)),
                 sp("hairfallMap/mapSoftness", "Map Softness", px(0.0, 100.0)),
                 sp("hairfallMap/addNoise", "Add Noise", pc(0.0)),
                 // Hair Color

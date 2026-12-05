@@ -1,6 +1,21 @@
-use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Phys, norm3, particle_look, pw_state, type_sprite};
+use super::common::{bd, fd};
+use super::engine::{Floor, Look, MERCURY, PS2, PState, PW_EFFECT_CAMERA, Particle, Phys, SPS, norm3, pw_state, steps_at, type_sprite};
+use super::light::SimLight;
+use super::look::{Spin, custom_color_at, custom_stops};
 use super::sprites::{Acc, Post, Sprite, SpritePlan, aa, raster, splat, sprite_bbox};
-use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, ParallelIterator, SimCache, Value, unpremul};
+use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, IntoParallelRefMutIterator, ParallelIterator, SimCache, Value, unpremul};
+
+/// Physics ▸ Floor ▸ Particle Visibility: which particles are drawn.
+pub(crate) const FLOOR_VISIBILITY: [&str; 3] = ["All", "Above Floor", "Below Floor"];
+/// Physics ▸ Floor ▸ Floor Action: what a particle reaching the floor does.
+pub(crate) const FLOOR_ACTIONS: [&str; 3] = ["None", "Bounce", "Stick"];
+/// Extras ▸ Depth Cue ▸ Type: distant particles fade out, or into the fog colour.
+pub(crate) const DEPTH_CUES: [&str; 3] = ["None", "Fade", "Fog"];
+/// Liquid Particles' Influence Map: how a blob's influence changes over its life.
+pub(crate) const INFLUENCE_MAPS: [&str; 4] = ["Constant Blobs", "Blob In", "Blob Out", "Blob In & Out"];
+/// Particle Emitter 3D's Rotation Speed default (degrees per second): the 2 radians per second
+/// the particles always spun at.
+pub(crate) const PW_ROTATION_SPEED: f64 = 360.0 / std::f64::consts::PI;
 
 // ------------------------------------------------------------------ CC Particle World
 
@@ -31,7 +46,25 @@ pub(super) fn pw_phys(ctx: &EffectCtx) -> Phys {
         seed: (pr.f("extras/randomSeed") as u32).wrapping_mul(0x9e3779b9) ^ ctx.seed,
         max: 40_000,
         flat: false,
+        floor: pw_floor(pr).filter(|_| pr.e("physics/floor/floorAction") != 0).map(|(f, _)| f),
+        hold: bd(pr, "extras/holdParticleRelease", false),
     }
+}
+
+/// Particle Emitter 3D's floor (when Render Animation is on) and its Particle Visibility.
+fn pw_floor(pr: &crate::Params) -> Option<(Floor, u32)> {
+    if !bd(pr, "physics/floor/renderAnimation", true) {
+        return None;
+    }
+    let pc = |id: &str, d: f64, hi: f64| (fd(pr, &format!("physics/floor/{id}"), d) / 100.0).clamp(0.0, hi) as f32;
+    let floor = Floor {
+        y: fd(pr, "physics/floor/floorPosition", 0.5).clamp(-1.0e6, 1.0e6) as f32,
+        stick: pr.e("physics/floor/floorAction") == 2,
+        bounce: pc("bounciness", 50.0, 2.0),
+        random: pc("randomBounciness", 0.0, 1.0),
+        spread: pc("bounceSpread", 0.0, 1.0),
+    };
+    Some((floor, pr.e("physics/floor/particleVisibility")))
 }
 
 /// CC Particle World's Particle Type ▸ Textured Square.
@@ -54,10 +87,15 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         t.buf.cover(t.size);
         t
     });
+    let scatter = (fd(ctx.params, "particle/texture/scatter", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
+    let at_birth = ctx.params.e("particle/texture/textureTime") == 1;
     let (w, h) = (b.img.width, b.img.height);
-    let draw = |plan: &SpritePlan| match &tex {
-        Some(t) => splat_textured(w, h, &plan.sprites, plan.acc, t),
-        None => splat(w, h, &plan.sprites, plan.acc),
+    let draw = |at: &EffectCtx, plan: &PwPlan| match &tex {
+        Some(t) => {
+            let frames = if at_birth { birth_textures(at, &plan.extra) } else { Vec::new() };
+            splat_textured(w, h, &plan.plan.sprites, &plan.extra, plan.plan.acc, &TexSet { current: t, frames, scatter })
+        }
+        None => splat(w, h, &plan.plan.sprites, plan.plan.acc),
     };
     // #1195: with the comp's motion-blur shutter open, particles draw as motion trails: the
     // sprite fields of samples across the shutter are averaged, as Transform averages its
@@ -69,11 +107,14 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
         let mut post: Option<Post> = None;
         for k in 0..n {
             let t = ctx.time + (phase + angle * k as f64 / (n - 1) as f64) / 360.0 * fd;
-            let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env: ctx.env };
-            if let Some(plan) = particle_world_plan(&sub, &b) {
-                let fx = draw(&plan);
+            // The sample's own comp time, so births pick their texture frame across the shutter.
+            let sample_comp_time = ctx.env.host.and_then(|host| host.comp_time_at_layer(t)).unwrap_or(ctx.env.comp_time + (t - ctx.time));
+            let env = crate::EffectEnv { comp_time: sample_comp_time, ..ctx.env };
+            let sub = EffectCtx { params: ctx.params, time: t, layer_size: ctx.layer_size, seed: ctx.seed, adjustment: ctx.adjustment, env };
+            if let Some(plan) = particle_world_build(&sub, &b) {
+                let fx = draw(&sub, &plan);
                 acc.data.iter_mut().zip(&fx.data).for_each(|(a, o)| (0..4).for_each(|c| a[c] += o[c]));
-                post.get_or_insert(plan.post);
+                post.get_or_insert(plan.plan.post);
             }
         }
         acc.data.iter_mut().for_each(|p| p.iter_mut().for_each(|v| *v /= n as f32));
@@ -82,21 +123,102 @@ pub(super) fn particle_world(ctx: &EffectCtx, b: Buf) -> Buf {
             None => b,
         };
     }
-    match particle_world_plan(ctx, &b) {
+    match particle_world_build(ctx, &b) {
         Some(plan) => {
-            let fx = draw(&plan);
-            plan.finish_with(b, fx)
+            let fx = draw(ctx, &plan);
+            plan.plan.finish_with(b, fx)
         }
         None => b,
     }
 }
 
-/// Draw square sprites into a new transparent image of `w`×`h`, each showing the layer `tex`
+/// What a textured square shows: the Texture Layer now (`current`) or, with Texture Time ▸
+/// Birth, at the frame each particle was born (`frames`, by comp frame number), a random part
+/// of it with Scatter.
+struct TexSet<'a> {
+    current: &'a crate::LayerPixels,
+    frames: Vec<(i64, crate::LayerPixels)>,
+    /// The share of the texture a square does not show (0 = all of it).
+    scatter: f32,
+}
+
+/// The comp frame (at the comp's frame rate) a particle `age` seconds old was born at.
+fn birth_frame(ctx: &EffectCtx, age: f32) -> i64 {
+    let fps = ctx.fps();
+    // The simulation advances in whole steps: time past the last one has not aged anything.
+    let unsimulated = (ctx.time - steps_at(ctx.time) as f64 / SPS).max(0.0);
+    let birth_layer_time = ctx.time - unsimulated - age as f64;
+    let birth_comp_time = ctx.env.host.and_then(|host| host.comp_time_at_layer(birth_layer_time)).unwrap_or(ctx.env.comp_time + birth_layer_time - ctx.time);
+    let t = birth_comp_time * fps;
+    if t.is_finite() { t.round().clamp(-1.0e12, 1.0e12) as i64 } else { 0 }
+}
+
+/// The Texture Layer at the birth frames of the particles in `extra` (at most 120 distinct
+/// frames, newest first; older ones show the nearest fetched frame).
+fn birth_textures(ctx: &EffectCtx, extra: &[PwExtra]) -> Vec<(i64, crate::LayerPixels)> {
+    let (Some(host), Some(id)) = (ctx.env.host, ctx.params.get(PW_TEXTURE_LAYER).and_then(Value::as_layer)) else { return Vec::new() };
+    let source = ctx.params.get(&crate::layer_source_id(PW_TEXTURE_LAYER)).map(Value::as_enum).unwrap_or(2);
+    // The youngest particles are the most recent simulation births. Composition frame order can
+    // run the other way on a negatively stretched emitter, so rank by age before mapping frames.
+    let mut ages: Vec<f32> = extra.iter().map(|e| e.age).collect();
+    ages.sort_unstable_by(f32::total_cmp);
+    let mut seen = std::collections::HashSet::new();
+    let frames: Vec<i64> = ages.into_iter().map(|age| birth_frame(ctx, age)).filter(|frame| seen.insert(*frame)).take(120).collect();
+    let fps = ctx.fps();
+    // The fetched frames stay in memory while the squares draw: past BIRTH_TEXTURE_BYTES the
+    // older births show the nearest frame already fetched.
+    let mut out = Vec::new();
+    let mut bytes = 0usize;
+    for f in frames {
+        let time = f as f64 / fps;
+        let texture = match source {
+            0 => host.layer_source_at(id, time),
+            1 => host.layer_masks_at(id, time),
+            _ => host.layer_at(id, time, true),
+        };
+        let Some(mut t) = texture else { continue };
+        t.buf.cover(t.size);
+        let size = std::mem::size_of_val(t.buf.img.data.as_slice());
+        if !fits_birth_budget(bytes, size) {
+            break;
+        }
+        bytes = bytes.saturating_add(size);
+        out.push((f, t));
+    }
+    out
+}
+
+/// Whether a frame of `size` bytes fits with `used` bytes already held (the first one too).
+fn fits_birth_budget(used: usize, size: usize) -> bool {
+    used.saturating_add(size) <= BIRTH_TEXTURE_BYTES
+}
+
+/// The memory Texture Time ▸ Birth may hold in fetched texture frames.
+const BIRTH_TEXTURE_BYTES: usize = 512 << 20;
+
+/// Draw square sprites into a new transparent image of `w`×`h`, each showing the texture (`tex`)
 /// stretched over the square (turned with it) at the sprite's opacity.
-fn splat_textured(w: u32, hgt: u32, sprites: &[Sprite], acc: Acc, tex: &crate::LayerPixels) -> Image {
+fn splat_textured(w: u32, hgt: u32, sprites: &[Sprite], extra: &[PwExtra], acc: Acc, tex: &TexSet) -> Image {
     let mut img = Image::new(w, hgt);
-    let (tw, th) = (tex.size[0], tex.size[1]);
-    let shade = |s: &Sprite, x: f32, y: f32| {
+    let items: Vec<(Sprite, &crate::LayerPixels, [f64; 4], PwExtra)> = sprites
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            let e = extra.get(i).copied().unwrap_or_default();
+            let t = if tex.frames.is_empty() {
+                tex.current
+            } else {
+                let f = birth_frame_of(&tex.frames, e.birth_frame);
+                f.unwrap_or(tex.current)
+            };
+            // Scatter: a random window of the texture, (1 - 0.9 scatter) of its size.
+            let span = (1.0 - 0.9 * tex.scatter) as f64;
+            let (u0, v0) = ((1.0 - span) * e.rnd[0] as f64, (1.0 - span) * e.rnd[1] as f64);
+            (*s, t, [u0 * t.size[0], v0 * t.size[1], span * t.size[0], span * t.size[1]], e)
+        })
+        .collect();
+    let shade = |it: &(Sprite, &crate::LayerPixels, [f64; 4], PwExtra), x: f32, y: f32| {
+        let (s, tex, win, ex) = (&it.0, it.1, it.2, &it.3);
         // As [`sprite_shade`]'s Square, sub-pixel sprites included.
         let (r, fade) = if s.r < 0.5 { (0.5, s.r / 0.5) } else { (s.r, 1.0) };
         let (sn, cs) = s.rot.sin_cos();
@@ -108,11 +230,21 @@ fn splat_textured(w: u32, hgt: u32, sprites: &[Sprite], acc: Acc, tex: &crate::L
             return None;
         }
         let (u, v) = (((ux / e + 1.0) * 0.5).clamp(0.0, 1.0) as f64, ((uy / e + 1.0) * 0.5).clamp(0.0, 1.0) as f64);
-        let (px, py) = tex.buf.to_px([u * tw, v * th]);
-        Some(tex.buf.img.sample_bilinear_clamped(px, py).map(|c| c * a))
+        let (px, py) = tex.buf.to_px([win[0] + u * win[2], win[1] + v * win[3]]);
+        let t = tex.buf.img.sample_bilinear_clamped(px, py);
+        // Volume Shade dims and Fog Depth Cue blends the texture's colour (premultiplied by its
+        // own alpha), as they do a plain particle's.
+        let (keep, mix) = (1.0 - ex.dim, ex.fog_mix);
+        let rgb = |i: usize| t[i] * keep * (1.0 - mix) + ex.fog[i] * t[3] * mix;
+        Some([rgb(0) * a, rgb(1) * a, rgb(2) * a, t[3] * a])
     };
-    raster(&mut img, sprites, sprite_bbox, shade, acc);
+    raster(&mut img, &items, |it| sprite_bbox(&it.0), shade, acc);
     img
+}
+
+/// The fetched texture frame nearest to `frame` (frames newest first).
+fn birth_frame_of(frames: &[(i64, crate::LayerPixels)], frame: i64) -> Option<&crate::LayerPixels> {
+    frames.iter().min_by_key(|(f, _)| f.abs_diff(frame)).map(|(_, t)| t)
 }
 
 /// Effect Camera ▸ FOV's default (degrees).
@@ -134,6 +266,8 @@ enum PwCamera {
 /// on screen (× the same factor for buffer pixels).
 struct PwSeen {
     depth: f32,
+    /// Distance in front of the camera in world units (layer widths), for Depth Cue.
+    world_depth: f32,
     x: f32,
     y: f32,
     k: f32,
@@ -177,7 +311,7 @@ impl PwCamera {
                 }
                 let k = focal / zc;
                 let (x, y) = b.to_px([(lw * 0.5 + p[0] * lw * k) as f64, (lh * 0.5 + p[1] * lw * k) as f64]);
-                Some(PwSeen { depth: zc, x: x as f32, y: y as f32, k, v: [v[0], v[1]] })
+                Some(PwSeen { depth: zc, world_depth: zc, x: x as f32, y: y as f32, k, v: [v[0], v[1]] })
             }
             PwCamera::Comp(proj) => {
                 let (s, lw, lh) = (b.scale, lw as f64, lh as f64);
@@ -187,6 +321,7 @@ impl PwCamera {
                 let k = seen.scale;
                 Some(PwSeen {
                     depth: seen.depth as f32,
+                    world_depth: (seen.depth / u.max(1e-9)) as f32,
                     x: seen.at[0] as f32,
                     y: seen.at[1] as f32,
                     k: k as f32,
@@ -197,8 +332,41 @@ impl PwCamera {
     }
 }
 
+/// What a textured square needs of its particle besides the sprite.
+#[derive(Clone, Copy, Debug, Default)]
+struct PwExtra {
+    /// Random texture window origin (Texture ▸ Scatter), each in [0, 1).
+    rnd: [f32; 2],
+    /// Age in seconds (Texture Time ▸ Birth).
+    age: f32,
+    /// The comp frame it was born at (Texture Time ▸ Birth).
+    birth_frame: i64,
+    /// Volume Shade's darkening (0 = none), applied to a textured square's colour.
+    dim: f32,
+    /// Fog Depth Cue's blend toward `fog` (0 = none), applied to a textured square's colour.
+    fog_mix: f32,
+    fog: [f32; 3],
+}
+
+/// Particle Emitter 3D's sprites with what textured squares need of each.
+struct PwPlan {
+    plan: SpritePlan,
+    extra: Vec<PwExtra>,
+}
+
 /// CC Particle World's sprites (far to near), `None` before anything is born.
 pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
+    particle_world_build(ctx, b).map(|p| p.plan)
+}
+
+/// Extras ▸ Depth Cue: how much of a particle `world_depth` units from the camera remains
+/// (1 nearer than Distance, then falling off as Distance / depth).
+fn depth_cue(distance: f32, world_depth: f32) -> f32 {
+    if world_depth <= distance { 1.0 } else { (distance / world_depth).clamp(0.0, 1.0) }
+}
+
+/// [`particle_world_plan`] with the textured squares' extras.
+fn particle_world_build(ctx: &EffectCtx, b: &Buf) -> Option<PwPlan> {
     let pr = ctx.params;
     let (lw, lh) = (ctx.layer_size[0] as f32, ctx.layer_size[1] as f32);
     let phys = pw_phys(ctx);
@@ -207,27 +375,90 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
     }
     let st = pw_state(ctx, &phys);
     let kind = pr.e("particle/particleType");
-    let birth = pr.color("particle/birthColor");
-    let death = pr.color("particle/deathColor");
-    let (bs, ds) = (pr.f("particle/birthSize") as f32, pr.f("particle/deathSize") as f32);
-    let svar = pr.f("particle/sizeVariation") as f32 / 100.0;
-    let max_op = pr.f("particle/maxOpacity") as f32 / 100.0;
+    let look = Look::from(pr);
+    let custom = (pr.e("particle/colorMap") == 1).then(|| custom_stops(pr));
+    let spin = Spin::from(pr, PW_ROTATION_SPEED);
+    let visible = pw_floor(pr).map(|(f, v)| (f.y, v)).filter(|(_, v)| *v != 0);
+    let cue = pr.e("extras/depthCue/type");
+    let cue_distance = fd(pr, "extras/depthCue/distance", 4.0).max(1e-3) as f32;
+    let fog = pr.color("extras/depthCue/fogColor");
+    // Volume Shade: particles on the side of the cloud away from the light are darker.
+    let volume = (fd(pr, "particle/volumeShade", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
+    let light = norm3([
+        fd(pr, "extras/lightDirection/lightX", -0.5) as f32,
+        fd(pr, "extras/lightDirection/lightY", -0.5) as f32,
+        fd(pr, "extras/lightDirection/lightZ", -1.0) as f32,
+    ]);
+    let centre = if volume > 0.0 && !st.parts.is_empty() {
+        let n = st.parts.len() as f32;
+        let sum = st.parts.iter().fold([0.0f32; 3], |a, q| [a[0] + q.p[0], a[1] + q.p[1], a[2] + q.p[2]]);
+        Some(sum.map(|v| v / n))
+    } else {
+        None
+    };
     let s = b.scale as f32;
     let cam = PwCamera::new(ctx, b);
-    let mut list: Vec<(f32, Sprite)> = st
+    let shade = |q: &Particle, c: &mut [f32; 4], world_depth: f32| -> (f32, f32) {
+        let (mut dim, mut mix) = (0.0f32, 0.0f32);
+        if let Some(stops) = &custom {
+            let u = (q.age / q.life.max(1e-4)).clamp(0.0, 1.0);
+            let cc = custom_color_at(stops, u);
+            c[..3].copy_from_slice(&cc);
+        }
+        if let Some(m) = centre {
+            let d = [q.p[0] - m[0], q.p[1] - m[1], q.p[2] - m[2]];
+            let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+            let lit = if len > 1e-6 { 0.5 + 0.5 * (d[0] * light[0] + d[1] * light[1] + d[2] * light[2]) / len } else { 1.0 };
+            let k = 1.0 - volume * (1.0 - lit);
+            (0..3).for_each(|i| c[i] *= k);
+            dim = 1.0 - k;
+        }
+        match cue {
+            1 => c[3] *= depth_cue(cue_distance, world_depth),
+            2 => {
+                let a = depth_cue(cue_distance, world_depth);
+                (0..3).for_each(|i| c[i] = fog[i] + (c[i] - fog[i]) * a);
+                mix = 1.0 - a;
+            }
+            _ => {}
+        }
+        (dim, mix)
+    };
+    let mut list: Vec<(f32, Sprite, PwExtra)> = st
         .parts
         .par_iter()
         .filter_map(|q| {
-            let PwSeen { depth, x, y, k, v } = cam.see(q.p, q.v, lw, lh, b)?;
-            let (c, size) = particle_look(q, birth, death, bs, ds, svar, max_op);
-            let r = size * 0.5 * lw * k * s * 0.25;
-            let sp = type_sprite(kind, x, y, r, c, [v[0] * lw * k * s, v[1] * lw * k * s], (q.id % 628) as f32 * 0.01 + q.age * 2.0);
-            Some((depth, sp))
+            if let Some((fy, vis)) = visible
+                && ((vis == 1 && q.p[1] > fy) || (vis == 2 && q.p[1] < fy))
+            {
+                return None;
+            }
+            let PwSeen { depth, world_depth, x, y, k, v } = cam.see(q.p, q.v, lw, lh, b)?;
+            let (mut c, size) = look.at(q);
+            let (dim, fog_mix) = shade(q, &mut c, world_depth);
+            let vel = [v[0] * lw * k * s, v[1] * lw * k * s];
+            let (rot, narrow) = spin.at(q.id, q.age, vel);
+            let r = size * 0.5 * lw * k * s * 0.25 * narrow;
+            let sp = type_sprite(kind, x, y, r, c, vel, rot);
+            let extra = PwExtra {
+                rnd: [q.rnd, super::common::h(q.id, 22, 0x7e57)],
+                age: q.age,
+                birth_frame: birth_frame(ctx, q.age),
+                dim,
+                fog_mix,
+                fog: [fog[0], fog[1], fog[2]],
+            };
+            Some((depth, sp, extra))
         })
         .collect();
     list.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let sprites: Vec<Sprite> = list.into_iter().map(|(_, s)| s).collect();
-    Some(particle_sprites(sprites, pr.e("particle/transferMode")))
+    let (sprites, extra): (Vec<Sprite>, Vec<PwExtra>) = list.into_iter().map(|(_, s, e)| (s, e)).unzip();
+    let mut plan = particle_sprites(sprites, pr.e("particle/transferMode"));
+    // Composite With Original: the particles over the layer instead of replacing it.
+    if bd(pr, "extras/compositeWithOriginal", false) {
+        plan.post = Post::Combine(0);
+    }
+    Some(PwPlan { plan, extra })
 }
 
 /// The CC particle systems' sprites with their Transfer Mode (Composite, Screen, Add, Black
@@ -266,34 +497,65 @@ pub(super) fn ps2_phys(ctx: &EffectCtx) -> Phys {
         seed: (pr.f("randomSeed") as u32).wrapping_mul(0x85ebca6b) ^ ctx.seed,
         max: 40_000,
         flat: true,
+        floor: None,
+        hold: false,
     }
 }
 
 pub(super) fn particle_systems2(ctx: &EffectCtx, b: Buf) -> Buf {
-    particle_systems2_plan(ctx, &b).finish(b)
+    let pr = ctx.params;
+    // Color Map ▸ Origin…: the layer's colour under the producer replaces Birth Color (and
+    // Death Color with Origin Constant). The layer is read on the CPU only
+    // (`catalog::CPU_ONLY_CONTROLS`), as for Source Alpha Inheritance.
+    let origin = match pr.e("particle/colorMap") {
+        m @ (1 | 2) => {
+            let at = pr.get("producer/position").map(Value::as_vec2).unwrap_or([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]);
+            let (x, y) = b.to_px(at);
+            let (c, a) = unpremul(b.img.sample_bilinear_clamped(x, y));
+            (a > 0.0).then_some((c, m == 2))
+        }
+        _ => None,
+    };
+    let mut plan = ps2_build(ctx, &b, origin);
+    if bd(pr, "particle/sourceAlphaInheritance", false) {
+        // Each particle is as opaque as the layer under it.
+        let src = &b.img;
+        plan.sprites.par_iter_mut().for_each(|sp| sp.c[3] *= src.sample_bilinear(sp.x as f64, sp.y as f64)[3].clamp(0.0, 1.0));
+    }
+    plan.finish(b)
 }
 
 /// CC Particle Systems II's sprites.
 pub(super) fn particle_systems2_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
+    ps2_build(ctx, b, None)
+}
+
+/// CC Particle Systems II's sprites; `origin`: the colour that replaces Birth Color (and Death
+/// Color when the flag is set).
+fn ps2_build(ctx: &EffectCtx, b: &Buf, origin: Option<([f32; 3], bool)>) -> SpritePlan {
     let pr = ctx.params;
     let lh = ctx.layer_size[1] as f32;
     let unit = lh.max(1.0);
     let st = PS2.state(ctx, &ps2_phys(ctx));
     let kind = pr.e("particle/particleType");
-    let birth = pr.color("particle/birthColor");
-    let death = pr.color("particle/deathColor");
-    let (bs, ds) = (pr.f("particle/birthSize") as f32, pr.f("particle/deathSize") as f32);
-    let svar = pr.f("particle/sizeVariation") as f32 / 100.0;
-    let max_op = pr.f("particle/maxOpacity") as f32 / 100.0;
+    let mut look = Look::from(pr);
+    if let Some((c, constant)) = origin {
+        look.birth = [c[0], c[1], c[2], look.birth[3]];
+        if constant {
+            look.death = [c[0], c[1], c[2], look.death[3]];
+        }
+    }
     let s = b.scale as f32;
     let sprites: Vec<Sprite> = st
         .parts
         .iter()
         .map(|q| {
             let (bx, by) = b.to_px([(q.p[0] * unit) as f64, (q.p[1] * unit) as f64]);
-            let (c, size) = particle_look(q, birth, death, bs, ds, svar, max_op);
+            let (c, size) = look.at(q);
             let r = size * unit * 0.02 * s;
-            type_sprite(kind, bx as f32, by as f32, r, c, [q.v[0] * unit * s, q.v[1] * unit * s], (q.id % 628) as f32 * 0.01 + q.age * 2.0)
+            let vel = [q.v[0] * unit * s, q.v[1] * unit * s];
+            let (rot, _) = Spin::DEFAULT.at(q.id, q.age, vel);
+            type_sprite(kind, bx as f32, by as f32, r, c, vel, rot)
         })
         .collect();
     particle_sprites(sprites, pr.e("particle/transferMode"))
@@ -333,6 +595,8 @@ pub(super) fn mercury_phys(ctx: &EffectCtx) -> Phys {
         seed: ctx.seed.wrapping_mul(0xc2b2ae35),
         max: 4_000,
         flat: true,
+        floor: None,
+        hold: false,
     }
 }
 
@@ -344,13 +608,26 @@ pub fn mercury_blobs(ctx: &EffectCtx, b: &Buf) -> Vec<Blob> {
     let st = MERCURY.state(ctx, &phys);
     let (bs, ds) = (pr.f("blobBirthSize") as f32, pr.f("blobDeathSize") as f32);
     let s = b.scale as f32;
+    // Influence Map: a blob's reach is Blob Influence scaled over its life (folded into its
+    // radius, so the field's reach stays radius × 2 × (1 + Blob Influence)).
+    let influence = (pr.f("blobInfluence") as f32 / 100.0).max(0.0);
+    let map = pr.e("influenceMap");
     st.parts
         .iter()
         .map(|q| {
             let u = (q.age / q.life.max(1e-4)).clamp(0.0, 1.0);
             let size = bs + (ds - bs) * u;
             let (bx, by) = b.to_px([(q.p[0] * unit) as f64, (q.p[1] * unit) as f64]);
-            Blob { x: bx as f32, y: by as f32, r: (size * unit * 0.08 * s).max(0.0) }
+            let mut r = (size * unit * 0.08 * s).max(0.0);
+            if map != 0 {
+                let m = match map {
+                    1 => u,
+                    2 => 1.0 - u,
+                    _ => (4.0 * u * (1.0 - u)).min(1.0),
+                };
+                r *= (1.0 + influence * m) / (1.0 + influence);
+            }
+            Blob { x: bx as f32, y: by as f32, r }
         })
         .filter(|q| q.r > 0.1)
         .collect()
@@ -397,6 +674,11 @@ pub(super) fn mr_mercury(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ldir = (pr.f("light/lightDirection") as f32).to_radians();
     let lheight = pr.f("light/lightHeight") as f32 / 100.0;
     let l = norm3([ldir.sin(), -ldir.cos(), lheight.max(0.05)]);
+    // Light: Using / Light Type / Light Position and Material Opacity (the CPU only:
+    // `catalog::CPU_ONLY_CONTROLS`).
+    let (light, used) = SimLight::from(ctx, &b, l);
+    let lc = if pr.e("light/using") == 1 { [used[0], used[1], used[2], 1.0] } else { lc };
+    let opacity = (fd(pr, "shading/materialOpacity", 100.0) / 100.0).clamp(0.0, 1.0) as f32;
     let src = b.img.clone();
     let mut out = Image::new(w, hh);
     out.rows_mut().for_each(|(y, row)| {
@@ -412,14 +694,129 @@ pub(super) fn mr_mercury(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let sp = src.sample_bilinear_clamped(x as f64 + 0.5 - n[0] as f64 * 12.0 * s as f64, y as f64 + 0.5 - n[1] as f64 * 12.0 * s as f64);
             let (c, sa) = unpremul(sp);
             let base = if sa > 0.0 { c } else { [0.7, 0.7, 0.75] };
-            let nl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
-            let hv = norm3([l[0], l[1], l[2] + 1.0]);
-            let spec = (n[0] * hv[0] + n[1] * hv[1] + n[2] * hv[2]).max(0.0).powf(1.0 / rough) * specular * li;
+            let (nl, spec) = match light.towards(x as f32 + 0.5, y as f32 + 0.5) {
+                Some(l) => {
+                    let nl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
+                    let hv = norm3([l[0], l[1], l[2] + 1.0]);
+                    (nl, (n[0] * hv[0] + n[1] * hv[1] + n[2] * hv[2]).max(0.0).powf(1.0 / rough) * specular * li)
+                }
+                None => (0.0, 0.0),
+            };
             let shade = ambient + diffuse * nl * li;
             let cc: [f32; 3] = std::array::from_fn(|k| base[k] * shade + spec * (lc[k] * (1.0 - metal) + base[k] * metal));
+            let cov = if opacity < 1.0 { cov * opacity } else { cov };
             *px = [cc[0] * cov, cc[1] * cov, cc[2] * cov, cov];
         }
     });
     b.img = out;
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{EffectEnv, Params};
+
+    fn ctx<'a>(params: &'a Params, time: f64, env: EffectEnv<'a>) -> EffectCtx<'a> {
+        EffectCtx { params, time, layer_size: [100.0, 100.0], seed: 1, adjustment: false, env }
+    }
+
+    /// At 120 fps two renders a comp frame apart can run the same number of simulation steps:
+    /// the particles are the same age, so their birth frame must not move.
+    #[test]
+    fn birth_frame_follows_simulation_time() {
+        let params = Params::default();
+        let at = |t: f64| {
+            let env = EffectEnv { frame_rate: 120.0, comp_time: t, ..Default::default() };
+            birth_frame(&ctx(&params, t, env), 0.5)
+        };
+        assert_eq!(steps_at(1.0), steps_at(1.0 + 1.0 / 120.0));
+        assert_eq!(at(1.0), at(1.0 + 1.0 / 120.0));
+        // On a step boundary the birth frame is the plain comp frame the particle's age gives.
+        assert_eq!(at(1.0), 60);
+        // A whole step later the particle is a step older in comp time too.
+        assert_eq!(at(1.0 + 1.0 / 60.0), 62);
+    }
+
+    #[test]
+    fn birth_texture_uses_source_choice_and_stretched_comp_time() {
+        use std::sync::Mutex;
+        struct Host(Mutex<Vec<(u8, f64)>>);
+        impl crate::EffectHost for Host {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn comp_time_at_layer(&self, t: f64) -> Option<f64> {
+                Some(t * 2.0)
+            }
+            fn layer_source_at(&self, _: u64, t: f64) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push((0, t));
+                Some(crate::LayerPixels::default())
+            }
+            fn layer_masks_at(&self, _: u64, t: f64) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push((1, t));
+                Some(crate::LayerPixels::default())
+            }
+            fn layer_at(&self, _: u64, t: f64, effects: bool) -> Option<crate::LayerPixels> {
+                assert!(effects);
+                self.0.lock().unwrap().push((2, t));
+                Some(crate::LayerPixels::default())
+            }
+        }
+        let host = Host(Mutex::new(Vec::new()));
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&host), frame_rate: 30.0, comp_time: 4.0, ..Default::default() };
+        for choice in 0..=2 {
+            params.values.insert(crate::layer_source_id(PW_TEXTURE_LAYER), Value::Enum(choice));
+            let effect = ctx(&params, 2.0, env);
+            let extra = PwExtra { age: 1.0, ..Default::default() };
+            assert_eq!(birth_frame(&effect, extra.age), 60);
+            assert_eq!(birth_textures(&effect, &[extra]).len(), 1);
+        }
+        assert_eq!(*host.0.lock().unwrap(), [(0, 2.0), (1, 2.0), (2, 2.0)]);
+    }
+
+    #[test]
+    fn birth_texture_limit_keeps_newest_particles_with_negative_stretch() {
+        use std::sync::Mutex;
+        struct Reverse(Mutex<Vec<f64>>);
+        impl crate::EffectHost for Reverse {
+            fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+                None
+            }
+            fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+                None
+            }
+            fn comp_time_at_layer(&self, t: f64) -> Option<f64> {
+                Some(-t)
+            }
+            fn layer_at(&self, _: u64, t: f64, _: bool) -> Option<crate::LayerPixels> {
+                self.0.lock().unwrap().push(t);
+                Some(crate::LayerPixels::default())
+            }
+        }
+        let host = Reverse(Mutex::new(Vec::new()));
+        let mut params = Params::default();
+        params.values.insert(PW_TEXTURE_LAYER.into(), Value::Layer(Some(7)));
+        let env = EffectEnv { host: Some(&host), frame_rate: 30.0, comp_time: -200.0, ..Default::default() };
+        let effect = ctx(&params, 200.0, env);
+        let extra: Vec<_> = (0..121).rev().map(|n| PwExtra { age: n as f32, ..Default::default() }).collect();
+        let fetched = birth_textures(&effect, &extra);
+        assert_eq!(fetched.len(), 120);
+        let times = host.0.lock().unwrap();
+        assert_eq!(times.first(), Some(&-200.0));
+        assert_eq!(times.last(), Some(&-81.0));
+        assert!(!times.contains(&-80.0), "the oldest simulation birth is dropped");
+    }
+
+    #[test]
+    fn birth_budget_applies_to_the_first_frame() {
+        assert!(!fits_birth_budget(0, BIRTH_TEXTURE_BYTES + 1));
+        assert!(fits_birth_budget(0, 1 << 20));
+        assert!(!fits_birth_budget(BIRTH_TEXTURE_BYTES, 1));
+    }
 }

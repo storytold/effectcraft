@@ -1,10 +1,26 @@
-use super::pieces::{M3, Piece, PiecePlan, PieceTex, inv3, rot_axis, rot_xyz, sort_far_first};
+use super::pieces::{M3, Piece, PiecePlan, PieceTex, inv3, rot_axis, rot_in_order, sort_far_first};
 use super::{
     Acc, Buf, EffectCtx, Image, IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator, Lighting, ParallelIterator, Post, Shape, Sprite,
     SpritePlan, Value, h, hs, layer_or_self, unpremul,
 };
 
 // ------------------------------------------------------------------ Card Dance
+
+/// Card Dance's Rotation Order: the order the X, Y and Z Rotations turn a card.
+pub(super) const CD_ROTATION_ORDERS: [&str; 6] = ["XYZ", "XZY", "YXZ", "YZX", "ZXY", "ZYX"];
+/// Card Dance's Transformation Order: the order a card is scaled, rotated (about its centre) and
+/// moved. Moving before rotating swings the card around its home position.
+pub(super) const CD_TRANSFORMATION_ORDERS: [&str; 6] = [
+    "Scale, Rotate, Position",
+    "Scale, Position, Rotate",
+    "Rotate, Position, Scale",
+    "Rotate, Scale, Position",
+    "Position, Scale, Rotate",
+    "Position, Rotate, Scale",
+];
+
+/// The steps of each Transformation Order (0 scale, 1 rotate, 2 position).
+const CD_STEPS: [[u8; 3]; 6] = [[0, 1, 2], [0, 2, 1], [1, 2, 0], [1, 0, 2], [2, 0, 1], [2, 1, 0]];
 
 pub(super) const CD_SOURCES: &[&str] =
     &["None", "Intensity 1", "Red 1", "Green 1", "Blue 1", "Alpha 1", "Intensity 2", "Red 2", "Green 2", "Blue 2", "Alpha 2"];
@@ -57,6 +73,8 @@ pub(super) fn card_dance_plan(ctx: &EffectCtx, b: &Buf) -> PiecePlan {
     let cam = crate::card3d::projection(ctx, b);
     let eye = cam.eye();
     let light = Lighting::from(ctx, b);
+    let rot_order = pr.e("rotationOrder").min(5);
+    let steps = CD_STEPS.get(pr.e("transformationOrder") as usize).copied().unwrap_or([0, 1, 2]);
     let props: Vec<(u32, f64, f64)> =
         CD_PROPS.iter().map(|(id, g)| (pr.e(&format!("{g}/{id}Source")), pr.f(&format!("{g}/{id}Multiplier")), pr.f(&format!("{g}/{id}Offset")))).collect();
     let mut pieces: Vec<Piece> = (0..rows * cols)
@@ -71,14 +89,43 @@ pub(super) fn card_dance_plan(ctx: &EffectCtx, b: &Buf) -> PiecePlan {
                 o + m * card_source(sr, gp1, gp2) as f64
             };
             let (sx, sy) = (val(6), val(7));
-            let r = rot_xyz(val(3).to_radians(), val(4).to_radians(), val(5).to_radians());
-            let rs: M3 = std::array::from_fn(|k| [r[k][0] * sx, r[k][1] * sy, r[k][2]]);
-            let pos = [bx + val(0) * cw * s, by + val(1) * ch * s, val(2) * cw.max(ch) * s];
+            let r = rot_in_order(val(3).to_radians(), val(4).to_radians(), val(5).to_radians(), rot_order);
+            let mv = [val(0) * cw * s, val(1) * ch * s, val(2) * cw.max(ch) * s];
+            let (rs, pos): (M3, [f64; 3]) = if steps == [0, 1, 2] {
+                (std::array::from_fn(|k| [r[k][0] * sx, r[k][1] * sy, r[k][2]]), [bx + mv[0], by + mv[1], mv[2]])
+            } else {
+                // Compose the steps as an affine map of the card's own coordinates.
+                let mut m: M3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+                let mut t = [0.0f64; 3];
+                for st in steps {
+                    match st {
+                        0 => {
+                            let sc = [sx, sy, 1.0];
+                            m = std::array::from_fn(|k| [m[k][0] * sc[k], m[k][1] * sc[k], m[k][2] * sc[k]]);
+                            t = std::array::from_fn(|k| t[k] * sc[k]);
+                        }
+                        1 => {
+                            m = std::array::from_fn(|k| std::array::from_fn(|j| (0..3).map(|i| r[k][i] * m[i][j]).sum()));
+                            t = std::array::from_fn(|k| (0..3).map(|i| r[k][i] * t[i]).sum());
+                        }
+                        _ => t = std::array::from_fn(|k| t[k] + mv[k]),
+                    }
+                }
+                // The face normal of the scaled-and-turned card: the cross of its two edge
+                // directions (signed as the default order's, which keeps the turned z axis).
+                let n = cross(std::array::from_fn(|k| m[k][0]), std::array::from_fn(|k| m[k][1]));
+                let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+                let sign = if sx * sy < 0.0 { -1.0 } else { 1.0 };
+                for (k, row) in m.iter_mut().enumerate() {
+                    row[2] = if len > 1e-12 && len.is_finite() { n[k] / len * sign } else { r[k][2] };
+                }
+                (m, [bx + t[0], by + t[1], t[2]])
+            };
             let (tx0, ty0) = ((cx0 * s + b.offset[0]) as f32, (cy0 * s + b.offset[1]) as f32);
             let (tw, th) = ((cw * s) as f32, (ch * s) as f32);
             let poly = [[tx0, ty0], [tx0 + tw, ty0], [tx0 + tw, ty0 + th], [tx0, ty0 + th]];
             let mut pc = Piece::new(&poly, [bx as f32, by as f32], &rs, pos, cam)?;
-            pc.light(&light, &r, pos, eye);
+            pc.light(&light, &rs, pos, eye);
             Some(pc)
         })
         .collect();
@@ -481,4 +528,8 @@ pub(super) fn shatter_impl(ctx: &EffectCtx, b: &Buf) -> ShatterPlan {
         }
         ShatterPlan::Wire(SpritePlan { sprites: lines, tints: vec![], acc: Acc::Over, post: Post::Replace })
     }
+}
+
+fn cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
 }
