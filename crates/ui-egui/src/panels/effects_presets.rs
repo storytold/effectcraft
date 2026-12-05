@@ -623,6 +623,98 @@ fn contents_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Contex
     force_scan
 }
 
+#[derive(Clone, PartialEq)]
+struct ListCacheKey {
+    query: String,
+    depth: String,
+    presets: bool,
+    alphabetical: bool,
+    favorites: Vec<String>,
+    recent: Vec<String>,
+    language: String,
+    user_ptr: usize,
+    reg_len: usize,
+}
+
+struct CachedList {
+    key: ListCacheKey,
+    favs: Vec<usize>,
+    recent: Vec<usize>,
+    text_presets: Vec<(String, String)>,
+    builtin_categories: Vec<(String, Vec<(String, String)>)>,
+    user_files: Vec<PresetFile>,
+    alphabetical: Vec<usize>,
+    categories: Vec<(&'static str, Vec<usize>)>,
+}
+
+/// Build the filtered and sorted Effects & Presets list for `key`.
+fn build_cached_list(key: ListCacheKey, reg: &[&effectcraft_engine::effects::EffectSpec], user: &[PresetFile]) -> CachedList {
+    let query = &key.query;
+    let keep = |e: &effectcraft_engine::effects::EffectSpec| {
+        depth_keeps(&key.depth, e)
+            && (query.is_empty() || effectcraft_engine::effects::name_matches(e, query) || crate::i18n::effects::matches(e.id, e.name, query))
+    };
+    let lookup_idx = |id: &str| reg.iter().position(|e| e.id == id);
+
+    let mut favs: Vec<usize> = key.favorites.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(&reg[i])).collect();
+    favs.sort_by_key(|&i| reg[i].name);
+    let recent: Vec<usize> = key.recent.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(&reg[i])).collect();
+
+    let mut text_presets = Vec::new();
+    let mut builtin_categories: Vec<(String, Vec<(String, String)>)> = Vec::new();
+    let mut user_files = Vec::new();
+    if key.presets {
+        text_presets = effectcraft_engine::text_presets().into_iter().filter(|(_, n)| query.is_empty() || n.to_lowercase().contains(query)).collect();
+        let builtin: Vec<(String, String, String)> =
+            effectcraft_engine::animation_presets().into_iter().filter(|(_, n, _)| query.is_empty() || n.to_lowercase().contains(query)).collect();
+        for (id, name, cat) in builtin {
+            if let Some((_, list)) = builtin_categories.iter_mut().find(|(c, _)| c == &cat) {
+                list.push((id, name));
+            } else {
+                builtin_categories.push((cat, vec![(id, name)]));
+            }
+        }
+        user_files = user.iter().filter(|f| query.is_empty() || f.name.to_lowercase().contains(query)).cloned().collect();
+    }
+
+    let mut alphabetical = Vec::new();
+    let mut categories = Vec::new();
+    if key.alphabetical {
+        let mut all: Vec<(usize, String)> = reg.iter().enumerate().filter(|(_, e)| keep(e)).map(|(i, e)| (i, e.name.to_lowercase())).collect();
+        all.sort_by(|a, b| a.1.cmp(&b.1));
+        alphabetical = all.into_iter().map(|(i, _)| i).collect();
+    } else {
+        let mut cats: Vec<&'static str> = effectcraft_engine::effects::categories();
+        cats.retain(|c| reg.iter().any(|e| e.category == *c));
+        for cat in cats {
+            let mut items: Vec<(usize, String)> =
+                reg.iter().enumerate().filter(|(_, e)| e.category == cat && keep(e)).map(|(i, e)| (i, e.name.to_lowercase())).collect();
+            if items.is_empty() {
+                continue;
+            }
+            // After Effects lists a category by the effect's English name, whatever the interface
+            // language draws; the registry's own order is packing order, which reads as random.
+            items.sort_by(|a, b| a.1.cmp(&b.1));
+            categories.push((cat, items.into_iter().map(|(i, _)| i).collect()));
+        }
+    }
+
+    CachedList { key, favs, recent, text_presets, builtin_categories, user_files, alphabetical, categories }
+}
+
+/// Return the cached filtered/sorted list when inputs are unchanged, rebuilding only on change.
+fn cached_list(ctx: &egui::Context, key: ListCacheKey, reg: &[&effectcraft_engine::effects::EffectSpec], user: &[PresetFile]) -> Arc<CachedList> {
+    let id = egui::Id::unique("fx-list-cache");
+    if let Some(cached) = ctx.data(|d| d.get_temp::<Arc<CachedList>>(id))
+        && cached.key == key
+    {
+        return cached;
+    }
+    let built = Arc::new(build_cached_list(key, reg, user));
+    ctx.data_mut(|d| d.insert_temp(id, built.clone()));
+    built
+}
+
 /// The Effects & Presets panel: search, a contents menu (colour-depth and GPU filters, whether
 /// presets show, categories or one alphabetical list, refresh and clear of the recently used
 /// list), then Favourites, Recently Used, Animation Presets and the effects by category or
@@ -659,56 +751,53 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let mut apply: Option<Apply> = None;
     let mut nav = Nav { rows: vec![], stack: vec![], cursor: ctx.data(|d| d.get_temp::<egui::Id>(cursor_id())), offset: scroll.offset, list_top: list.min.y };
     let reg = effectcraft_engine::effects::all();
-    let keep = |e: &effectcraft_engine::effects::EffectSpec| {
-        depth_keeps(&view.depth, e)
-            && (query.is_empty() || effectcraft_engine::effects::name_matches(e, &query) || crate::i18n::effects::matches(e.id, e.name, &query))
+    let user = if view.presets { Some(user_presets(&ctx, force_scan, || presets_dir().map(|d| scan_presets(&d)).unwrap_or_default())) } else { None };
+    let key = ListCacheKey {
+        query: query.clone(),
+        depth: view.depth.clone(),
+        presets: view.presets,
+        alphabetical: view.alphabetical,
+        favorites: app.session.prefs.effects_favorites.clone(),
+        recent: app.ui.effects_recent.clone(),
+        language: crate::i18n::ui::current().to_string(),
+        user_ptr: user.as_ref().map_or(0, |u| Arc::as_ptr(u) as usize),
+        reg_len: reg.len(),
     };
-    let lookup = |id: &str| reg.iter().find(|e| e.id == id);
+    let cached = cached_list(&ctx, key, &reg, user.as_deref().map_or(&[], Vec::as_slice));
 
     // Favorites and Recently Used.
-    let favs: Vec<_> = app.session.prefs.effects_favorites.iter().filter_map(|id| lookup(id)).filter(|e| keep(e)).collect();
-    let recent: Vec<_> = app.ui.effects_recent.iter().filter_map(|id| lookup(id)).filter(|e| keep(e)).collect();
     let reveal_presets = ctx.data_mut(|data| data.remove_temp::<bool>(egui::Id::unique(REVEAL_PRESETS_ID))).unwrap_or(false);
     if reveal_presets {
         // These rows come before Animation Presets. Scroll past expanded lists so the section is
         // visible even when Favorites or Recently Used is long.
-        let preceding_rows =
-            rows_before_presets(favs.len(), recent.len(), searching, app.ui.effects_open.contains("favorites"), app.ui.effects_open.contains("recent"));
+        let preceding_rows = rows_before_presets(
+            cached.favs.len(),
+            cached.recent.len(),
+            searching,
+            app.ui.effects_open.contains("favorites"),
+            app.ui.effects_open.contains("recent"),
+        );
         scroll.offset = ROW_H * preceding_rows as f32;
         y = list.min.y - scroll.offset;
         nav.offset = scroll.offset;
     }
-    if !favs.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "favorites", "Favorites", 1, 0.0, searching, Some(Icon::Star)) {
-        let mut favs = favs;
-        favs.sort_by_key(|e| e.name);
-        for e in favs {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 2, 0.0, &query, "effects.favorites", &mut apply);
+    if !cached.favs.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "favorites", "Favorites", 1, 0.0, searching, Some(Icon::Star)) {
+        for &idx in &cached.favs {
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.favorites", &mut apply);
         }
     }
-    if !recent.is_empty() && !searching && folder_row(app, ui, &lp, list, &mut y, &mut nav, "recent", "Recently Used", 1, 0.0, false, None) {
-        for e in recent {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 2, 0.0, &query, "effects.recent", &mut apply);
+    if !cached.recent.is_empty() && !searching && folder_row(app, ui, &lp, list, &mut y, &mut nav, "recent", "Recently Used", 1, 0.0, false, None) {
+        for &idx in &cached.recent {
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.recent", &mut apply);
         }
     }
 
     // * Animation Presets: our own presets (Text, Transitions…) and the user's .ecpreset files.
     if view.presets {
-        let text: Vec<(String, String)> =
-            effectcraft_engine::text_presets().into_iter().filter(|(_, n)| query.is_empty() || n.to_lowercase().contains(&query)).collect();
-        let builtin: Vec<(String, String, String)> =
-            effectcraft_engine::animation_presets().into_iter().filter(|(_, n, _)| query.is_empty() || n.to_lowercase().contains(&query)).collect();
-        let mut categories: Vec<&str> = Vec::new();
-        for (_, _, c) in &builtin {
-            if !categories.contains(&c.as_str()) {
-                categories.push(c);
-            }
-        }
-        let user = user_presets(&ctx, force_scan, || presets_dir().map(|d| scan_presets(&d)).unwrap_or_default());
-        let files: Vec<&PresetFile> = user.iter().filter(|f| query.is_empty() || f.name.to_lowercase().contains(&query)).collect();
-        let any = !text.is_empty() || !builtin.is_empty() || !files.is_empty();
+        let any = !cached.text_presets.is_empty() || !cached.builtin_categories.is_empty() || !cached.user_files.is_empty();
         if any && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets", "* Animation Presets", 1, 0.0, searching, None) {
-            if !text.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets/Text", "Text", 2, 14.0, searching, None) {
-                for (id, name) in text {
+            if !cached.text_presets.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets/Text", "Text", 2, 14.0, searching, None) {
+                for (id, name) in &cached.text_presets {
                     preset_row(
                         app,
                         ui,
@@ -716,7 +805,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                         list,
                         &mut y,
                         &mut nav,
-                        &name,
+                        name,
                         &format!("effects.preset.text.{id}"),
                         &query,
                         PresetRef::Text(id.clone()),
@@ -724,11 +813,11 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     );
                 }
             }
-            for cat in &categories {
+            for (cat, items) in &cached.builtin_categories {
                 if !folder_row(app, ui, &lp, list, &mut y, &mut nav, &format!("presets/{cat}"), cat, 2, 14.0, searching, None) {
                     continue;
                 }
-                for (id, name, _) in builtin.iter().filter(|(_, _, c)| c == cat) {
+                for (id, name) in items {
                     preset_row(
                         app,
                         ui,
@@ -744,8 +833,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                     );
                 }
             }
-            if !files.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets/User", "User Presets", 2, 14.0, searching, None) {
-                for f in files {
+            if !cached.user_files.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "presets/User", "User Presets", 2, 14.0, searching, None) {
+                for f in &cached.user_files {
                     preset_row(
                         app,
                         ui,
@@ -766,29 +855,18 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
     // Effects: by category, or one alphabetical list.
     if view.alphabetical {
-        let mut all: Vec<_> = reg.iter().filter(|e| keep(e)).collect();
-        all.sort_by_key(|e| e.name.to_lowercase());
-        for e in all {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 1, -16.0, &query, "effects.item", &mut apply);
+        for &idx in &cached.alphabetical {
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 1, -16.0, &query, "effects.item", &mut apply);
         }
     } else {
-        let mut cats: Vec<&str> = effectcraft_engine::effects::categories();
-        cats.retain(|c| reg.iter().any(|e| e.category == *c));
-        for cat in cats {
-            let mut items: Vec<_> = reg.iter().filter(|e| e.category == cat && keep(e)).collect();
-            if items.is_empty() {
-                continue;
-            }
-            // After Effects lists a category by the effect's English name, whatever the interface
-            // language draws; the registry's own order is packing order, which reads as random.
-            items.sort_by_key(|e| e.name.to_lowercase());
+        for &(cat, ref items) in &cached.categories {
             // The folder draws the category in the interface language; `cat` stays the key (the
             // open/closed state and the automation id are the registry's English name).
             if !folder_row(app, ui, &lp, list, &mut y, &mut nav, cat, &crate::i18n::effects::category(cat), 1, 0.0, searching, None) {
                 continue;
             }
-            for e in items {
-                effect_row(app, ui, &lp, list, &mut y, &mut nav, e, 2, 0.0, &query, "effects.item", &mut apply);
+            for &idx in items {
+                effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.item", &mut apply);
             }
         }
     }
@@ -953,5 +1031,32 @@ mod tests {
         assert_eq!(super::presets_dir_for(None, Some(inherited.clone()), Some(stable_docs)), Some(inherited));
         assert_eq!(super::presets_dir_for(None, None, Some(stable_docs)), Some(stable_docs.join("Documents/EffectCraft/Presets")));
         assert_eq!(super::presets_dir_for(None, None, None), None);
+    }
+
+    #[test]
+    fn effects_list_cache_reuses_arc_until_inputs_change() {
+        let ctx = egui::Context::default();
+        let reg = effectcraft_engine::effects::all();
+        let make_key = |query: &str, depth: &str| ListCacheKey {
+            query: query.into(),
+            depth: depth.into(),
+            presets: true,
+            alphabetical: false,
+            favorites: vec![],
+            recent: vec![],
+            language: "en".into(),
+            user_ptr: 0,
+            reg_len: reg.len(),
+        };
+        let first = cached_list(&ctx, make_key("", "all"), &reg, &[]);
+        let hit = cached_list(&ctx, make_key("", "all"), &reg, &[]);
+        assert!(Arc::ptr_eq(&first, &hit));
+
+        let filtered = cached_list(&ctx, make_key("blur", "all"), &reg, &[]);
+        assert!(!Arc::ptr_eq(&first, &filtered));
+        assert!(filtered.categories.iter().map(|(_, v)| v.len()).sum::<usize>() < first.categories.iter().map(|(_, v)| v.len()).sum::<usize>());
+
+        let depth = cached_list(&ctx, make_key("blur", "gpu"), &reg, &[]);
+        assert!(!Arc::ptr_eq(&filtered, &depth));
     }
 }
