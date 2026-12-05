@@ -399,7 +399,12 @@ impl Gpu {
         let splits = split_k(op.m, op.n, op.k, op.batch);
         // the raw partial sums of the splits, [batch * splits, m, n]; without the room for them, one pass
         let partial = if splits > 1 {
-            op.batch.checked_mul(splits).and_then(|v| v.checked_mul(op.m)?.checked_mul(op.n)).and_then(|len| self.zeros(len).ok())
+            op.batch.checked_mul(splits).and_then(|v| v.checked_mul(op.m)?.checked_mul(op.n)).and_then(|len| {
+                // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
+                let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let buffer = self.zeros(len);
+                if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok() }
+            })
         } else {
             None
         };

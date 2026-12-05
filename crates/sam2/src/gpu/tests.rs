@@ -42,8 +42,18 @@ pub(crate) fn noise(n: usize, seed: u32) -> Vec<f32> {
 
 pub(crate) fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length");
-    let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let mut worst = 0f32;
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        assert!(a.is_finite() && b.is_finite(), "{what}: non-finite result at {i} (got {a}, expected {b})");
+        worst = worst.max((a - b).abs());
+    }
     assert!(worst <= tol, "{what}: max abs error {worst} (tolerance {tol})");
+}
+
+#[test]
+#[should_panic(expected = "non-finite result")]
+fn numerical_comparison_rejects_nan() {
+    assert_close(&[1.0, f32::NAN], &[1.0, 0.0], 0.01, "kernel output");
 }
 
 fn gelu(x: f32) -> f32 {
