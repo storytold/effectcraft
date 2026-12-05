@@ -23,7 +23,7 @@ use effectcraft_engine::project::{Footage, ItemId};
 use effectcraft_engine::raster::{AuxChannels, Image};
 use effectcraft_engine::render::{FloatCurve, FootageSource};
 use effectcraft_engine::time::Tick;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{Error, Result};
 
@@ -145,10 +145,41 @@ const TEXT: &[(&str, &[&str])] = &[
     ("prop.setExpression", &["expression"]),
 ];
 
-/// The parameters of `id` that hold typed text ([`TEXT`]), and the value given to a text layer's
-/// Source Text.
+/// How `prop.set` / `prop.addKey` name the property whose `value` they set.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PropRef {
+    /// A text layer's Source Text by path: `text/sourceText` or `text.sourceText`.
+    SourceText,
+    /// A property uid (`prop`, or `@N` in the path): what it names is known only from the project.
+    Uid,
+    /// Any other property, or another command.
+    Other,
+}
+
+/// What property `prop.set` / `prop.addKey` with `params` name, read the way the engine reads it
+/// (`prop_ref`: `prop` first, then `path`, split on `/` and `.` like `parse_path`).
+fn prop_ref(id: &str, params: &Value) -> PropRef {
+    if !matches!(id, "prop.set" | "prop.addKey") {
+        return PropRef::Other;
+    }
+    if params.get("prop").and_then(Value::as_u64).is_some() {
+        return PropRef::Uid;
+    }
+    let Some(path) = params.get("path").and_then(Value::as_str) else { return PropRef::Other };
+    let segs: Vec<&str> = path.split(['/', '.']).filter(|s| !s.is_empty()).collect();
+    if segs.iter().any(|s| s.starts_with('@')) {
+        PropRef::Uid
+    } else if segs == ["text", "sourceText"] {
+        PropRef::SourceText
+    } else {
+        PropRef::Other
+    }
+}
+
+/// The parameters of `id` that hold typed text ([`TEXT`]), and the value given to a property
+/// that is Source Text or may be (a uid, resolved by [`Lookup::SourceText`]).
 fn text_keys(id: &str, params: &Value) -> &'static [&'static str] {
-    if matches!(id, "prop.set" | "prop.addKey") && params.get("path").and_then(Value::as_str) == Some("text/sourceText") {
+    if prop_ref(id, params) != PropRef::Other {
         return &["value"];
     }
     keys_of(TEXT, id).unwrap_or(&[])
@@ -200,6 +231,9 @@ pub enum Lookup {
     /// `output` (Render Queue, Pre-render, Create Proxy) writes beside it, or to the home folder
     /// before the first save.
     QueueDefault,
+    /// Whether the property a uid names is Source Text (`prop.get` with `query` → `match`): if it
+    /// is not, the absolute `paths` in its value are checked like any other.
+    SourceText { query: Value, paths: Vec<String> },
 }
 
 impl Confinement {
@@ -341,7 +375,14 @@ impl Confinement {
                 if named.iter().chain(mixed).filter_map(|k| inner_params.get(*k)).any(has_reference) {
                     return Err(Error::BadArgs(format!("`{inner}` in a batch: file paths can't be `$N` references while file access is confined")));
                 }
-                if !self.check_command(inner, &inner_params)?.is_empty() {
+                let lookups = self.check_command(inner, &inner_params)?;
+                // The project a step's uid names exists only as the batch runs.
+                if lookups.iter().any(|l| matches!(l, Lookup::SourceText { .. })) {
+                    return Err(Error::BadArgs(format!(
+                        "`{inner}` in a batch: a value that starts like a path can't be checked for a property given by uid; name Source Text by path (`text/sourceText`), or run it on its own"
+                    )));
+                }
+                if !lookups.is_empty() {
                     return Err(Error::BadArgs(format!("`{inner}` writes to its project's or queue's files: run it on its own while file access is confined")));
                 }
             }
@@ -405,6 +446,17 @@ impl Confinement {
             return Err(Error::BadArgs("`help.exportRepro`: give `path` inside an automation write root while file access is confined".into()));
         }
         let mut lookups = vec![];
+        // A value given by property uid is typed text only if the uid names Source Text.
+        if prop_ref(id, params) == PropRef::Uid {
+            let mut paths = vec![];
+            absolute_strings(&json!({ "value": params.get("value") }), &[], &mut paths);
+            if !paths.is_empty() {
+                // The property reference as given, for `prop.get`.
+                let query: serde_json::Map<String, Value> =
+                    ["layer", "path", "prop"].into_iter().filter_map(|k| Some((k.to_string(), params.get(k).filter(|v| !v.is_null())?.clone()))).collect();
+                lookups.push(Lookup::SourceText { query: Value::Object(query), paths });
+            }
+        }
         // An output the agent did not name is derived from where the project sits: the Default
         // Output Folder preference when that is set, beside the project file otherwise — and the
         // home folder when the project has never been saved, outside every root (#2479). Only
@@ -446,6 +498,14 @@ impl Confinement {
                     }
                     if let Some(p) = it.get("logPath").and_then(Value::as_str) {
                         self.check(p, Access::Write)?;
+                    }
+                }
+                Ok(())
+            }
+            Lookup::SourceText { paths, .. } => {
+                if found.get("match").and_then(Value::as_str) != Some("sourceText") {
+                    for p in paths {
+                        self.check(p, Access::Read)?;
                     }
                 }
                 Ok(())
@@ -1045,10 +1105,19 @@ mod tests {
             ("markers.set", serde_json::json!({"comment": "/cut here"})),
             ("prop.set", serde_json::json!({"path": "text/sourceText", "value": "/ 500 g"})),
             ("prop.addKey", serde_json::json!({"path": "text/sourceText", "time": 1, "value": "/ 500 g"})),
+            ("prop.set", serde_json::json!({"path": "text.sourceText", "value": "/ 500 g"})),
         ];
         for (id, params) in &text {
-            assert!(c.check_command(id, params).is_ok(), "{id} {params}");
+            assert_eq!(c.check_command(id, params).ok(), Some(vec![]), "{id} {params}");
         }
+        // A uid: Source Text only if the project says so; else its value is a path to check.
+        for params in [serde_json::json!({"prop": 7, "value": "/etc/hosts"}), serde_json::json!({"path": "@7", "value": "/etc/hosts"})] {
+            let found = c.check_command("prop.set", &params).unwrap();
+            let [lookup] = found.as_slice() else { panic!("one lookup: {found:?}") };
+            assert!(c.check_lookup(lookup, &serde_json::json!({"match": "sourceText"})).is_ok(), "{params}");
+            assert!(c.check_lookup(lookup, &serde_json::json!({"match": "opacity"})).is_err(), "{params}");
+        }
+        assert_eq!(c.check_command("prop.set", &serde_json::json!({"prop": 7, "value": 50})).ok(), Some(vec![]), "no path to check, no lookup");
         let steps = serde_json::json!({"steps": text.iter().map(|(id, params)| serde_json::json!({"command": id, "params": params})).collect::<Vec<_>>()});
         assert!(c.check_command("engine.batch", &steps).is_ok(), "the same steps in a batch");
         assert!(c.check_command("layer.setText", &serde_json::json!({"text": "/ 500 g", "font": "/etc/hosts"})).is_err(), "another parameter");

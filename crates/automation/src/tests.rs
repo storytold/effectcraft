@@ -2137,3 +2137,38 @@ fn stdio_batch_transcript() {
     assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
 }
+
+/// Copy that starts with `/` reaches a text layer's Source Text by every reference the engine
+/// accepts for it (path, dotted path, uid), while a uid that names another property still has its
+/// value checked as a path (#3997 review).
+#[test]
+fn confined_source_text_by_any_reference_takes_copy_that_starts_with_a_slash() {
+    use crate::confine::Confinement;
+    let base = std::env::temp_dir().join(format!("ec-mcp-source-text-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let l = call_json(&mut s, "execute_command", json!({"command": "layer.newText", "params": {"text": "Hi"}}))["layer"].clone();
+    let uid =
+        |s: &mut McpServer, path: &str| call_json(s, "execute_command", json!({"command": "prop.get", "params": {"layer": l, "path": path}}))["uid"].clone();
+    let (text, opacity) = (uid(&mut s, "text/sourceText"), uid(&mut s, "transform/opacity"));
+    s.backend().confine(Confinement::new(std::slice::from_ref(&base), std::slice::from_ref(&base)).unwrap());
+    for (command, params) in [
+        ("prop.set", json!({"layer": l, "path": "text.sourceText", "value": "/ 500 g"})),
+        ("prop.set", json!({"layer": l, "prop": text, "value": "/ 500 g"})),
+        ("prop.set", json!({"layer": l, "path": format!("@{text}"), "value": "/ 500 g"})),
+        ("prop.addKey", json!({"layer": l, "prop": text, "time": 1, "value": "/ 500 g"})),
+    ] {
+        call_json(&mut s, "execute_command", json!({"command": command, "params": params}));
+    }
+    let got = call_json(&mut s, "execute_command", json!({"command": "prop.get", "params": {"layer": l, "path": "text/sourceText", "time": 0}}));
+    assert!(got.to_string().contains("/ 500 g"), "{got}");
+    // A uid of another property: its value is still a path to check.
+    let (c, err) = call(&mut s, "execute_command", json!({"command": "prop.set", "params": {"layer": l, "prop": opacity, "value": "/etc/hosts"}}));
+    assert!(err, "{c:?}");
+    // In a batch a uid can't be resolved before the steps run, so it is refused there.
+    let (c, err) = call(&mut s, "batch", json!({"steps": [{"command": "prop.set", "params": {"layer": l, "prop": text, "value": "/ 500 g"}}]}));
+    assert!(err && c[0]["text"].as_str().unwrap_or_default().contains("text/sourceText"), "{c:?}");
+    let _ = std::fs::remove_dir_all(&base);
+}

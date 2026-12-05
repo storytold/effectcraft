@@ -80,6 +80,7 @@ impl Backend {
                 let found = match lookup {
                     Lookup::ProjectFile | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
                     Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,
+                    Lookup::SourceText { ref query, .. } => self.run("prop.get", query.clone())?,
                 };
                 c.check_lookup(&lookup, &found)?;
             }
