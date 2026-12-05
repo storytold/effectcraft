@@ -881,3 +881,161 @@ fn reopening_a_project_restores_layer_times_and_current_time() {
     assert_eq!(s3.time(), c.frame_rate.snap_nearest(c.duration - c.frame_duration()));
     assert_eq!(s3.state.times.get(&b).copied(), Some(Tick::ZERO));
 }
+
+/// A session with a 640 × 360 comp holding a 3D solid, and a project path in a folder of its own
+/// (`name` keeps the tests that run at the same time apart).
+fn comp_with_3d_layer(name: &str) -> (Session, effectcraft_project::ItemId, std::path::PathBuf, String) {
+    let dir = std::env::temp_dir().join(format!("ec-test-views3d-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("views.ecproj").to_string_lossy().to_string();
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [solid], "switch": "threeD", "value": true})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    (s, cid, dir, path)
+}
+
+/// A project reopens with the 3D views it was saved with: how many views the viewer shows, the
+/// view of the main view and of each extra view, and the view cameras that were moved. They are
+/// editor state, so reopening doesn't make the project unsaved.
+#[test]
+fn reopening_a_project_restores_its_3d_views_and_view_layout() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("reopen");
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.setPaneView", json!({"pane": 2, "view": "left"})).unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0, "pitch": 10.0})).unwrap();
+    let views = s.state.views3d[&cid].clone();
+    assert_ne!(views.cam(View3D::Custom1, 640.0, 360.0), default_view_cam(View3D::Custom1, 640.0, 360.0), "the orbit moved Custom View 1");
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.view_layout, s.state.view_layout);
+    assert_eq!(s2.state.views3d.get(&cid), Some(&views), "the view of each view of the layout, and the moved view camera");
+    assert!(!s2.is_dirty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The views are editor state: changing them (layout, the view of a view, orbiting a custom
+/// view) leaves a saved project saved. And a project whose comps are at the default views in one
+/// view writes its file as before the views were saved: no `views3d`, no `viewLayout`.
+#[test]
+fn view_changes_leave_a_project_saved_and_default_views_are_not_written() {
+    let (mut s, cid, dir, path) = comp_with_3d_layer("defaults");
+    // Views used but left at the defaults: the comp's views exist unchanged, and one view again.
+    s.execute("view.set3DView", json!({"view": "activeCamera"})).unwrap();
+    assert!(s.state.views3d.contains_key(&cid));
+    s.execute("view.layout", json!({"views": 4})).unwrap();
+    s.execute("view.layout", json!({"views": 1})).unwrap();
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+    let without_views = effectcraft_project::SavedView { views3d: Default::default(), view_layout: None, ..s.saved_view() };
+    let before = s.project.to_file_json_with_view(&without_views, s.prefs.project.compact_project_files).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), before, "the file is the one written without the views");
+
+    assert!(!s.is_dirty());
+    s.execute("view.layout", json!({"views": 2})).unwrap();
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "left"})).unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    let orbit = s.execute("camera.orbit", json!({"yaw": 40.0, "pitch": 10.0})).unwrap();
+    assert_eq!(orbit["view"], "custom1", "the orbit moved the view, not a camera layer");
+    let changed = s.saved_view();
+    assert!(!changed.views3d.is_empty() && changed.view_layout.is_some(), "the views changed");
+    assert!(!s.is_dirty(), "changing the views doesn't make the project unsaved");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A file's views are input like the rest of it. Opening skips the views of an id that names no
+/// comp, and drops a view camera that can't be drawn (a zoom of 0 or below, coordinates so large
+/// that the distance to the point of interest overflows): that view opens at its default camera,
+/// while the comp's other views are kept.
+#[test]
+fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
+    use effectcraft_project::ItemId;
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (mut s, cid, dir, path) = comp_with_3d_layer("hostile");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let missing = ItemId(s.project.items.keys().map(|id| id.0).max().unwrap() + 100);
+    file["views3d"][missing.0.to_string()] = file["views3d"][cid.0.to_string()].clone();
+    let broken = [(View3D::Custom2, "zoom", json!(0.0)), (View3D::Custom3, "zoom", json!(-5.0)), (View3D::Default, "eye", json!([1e300, 0.0, 0.0]))];
+    for (view, key, value) in &broken {
+        let mut cam = serde_json::to_value(orbited).unwrap();
+        cam[*key] = value.clone();
+        let view = serde_json::to_value(view).unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = cam;
+    }
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert!(!s2.state.views3d.contains_key(&missing), "no views for an id that names no comp");
+    let views = &s2.state.views3d[&cid];
+    assert_eq!(views.cam(View3D::Custom1, 640.0, 360.0), orbited, "a view camera that can be drawn is kept");
+    for (view, key, _) in broken {
+        assert_eq!(views.cam(view, 640.0, 360.0), default_view_cam(view, 640.0, 360.0), "{view:?} with that {key} opens at its default camera");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Undoing a comp's creation rewinds the ids, so the next new comp can get the undone comp's id:
+/// it starts at the default views, not the undone comp's, and the project file keeps none for it.
+#[test]
+fn a_comp_made_after_undoing_another_starts_at_the_default_views() {
+    use effectcraft_render::three_d::Views3D;
+    let (mut s, _, dir, path) = comp_with_3d_layer("undo");
+    s.execute("comp.new", json!({"name": "A"})).unwrap();
+    let a = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(a).is_none());
+    s.execute("comp.new", json!({"name": "B"})).unwrap();
+    let b = s.active_comp_id().unwrap();
+    assert_eq!(b, a, "B has the id A had");
+    assert_eq!(s.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default());
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(s2.state.views3d.get(&b).cloned().unwrap_or_default(), Views3D::default(), "B reopens at the default views");
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// A comp that leaves the project and comes back by undo or redo is the same comp, so it comes
+/// back with the 3D views it left with: after its deletion is undone (and redone and undone
+/// again), and after its creation is undone and redone.
+#[test]
+fn a_comp_brought_back_by_undo_or_redo_keeps_its_3d_views() {
+    use effectcraft_render::three_d::{View3D, default_view_cam};
+    let (mut s, cid, dir, _) = comp_with_3d_layer("back");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let views = s.state.views3d[&cid].clone();
+    assert_ne!(views.cam(View3D::Custom1, 640.0, 360.0), default_view_cam(View3D::Custom1, 640.0, 360.0), "the orbit moved Custom View 1");
+
+    s.execute("project.delete", json!({"items": [cid.0]})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_some());
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "undoing the deletion brings the comp back with its views");
+    s.execute("edit.redo", json!({})).unwrap();
+    assert!(s.project.comp(cid).is_none());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "and so does undoing it after a redo");
+
+    while s.project.comp(cid).is_some() {
+        assert!(s.undo(), "the comp's creation can be undone");
+    }
+    while s.project.comp(cid).is_none() {
+        assert!(s.redo(), "the comp's creation can be redone");
+    }
+    assert_eq!(s.state.views3d.get(&cid), Some(&views), "redoing the comp's creation brings it back with its views");
+    let _ = std::fs::remove_dir_all(dir);
+}

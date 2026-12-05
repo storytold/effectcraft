@@ -37,6 +37,10 @@ impl Session {
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
         let r = f(&mut p, &mut st)?;
+        // A comp this edit made is a new comp, also when undo rewound the ids and it got the id of
+        // a comp that is gone: it starts at the default 3D views, and its file keeps none of the
+        // old comp's. A gone comp's views stay until then: undo or redo can bring that comp back.
+        st.views3d.retain(|id, _| before.comp(*id).is_some() || p.comp(*id).is_none());
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
