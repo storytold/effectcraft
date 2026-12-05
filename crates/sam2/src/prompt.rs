@@ -49,7 +49,8 @@ pub struct PromptEncoder {
     gauss: Vec<f32>,
     point_embed: Vec<f32>,
     not_a_point: Vec<f32>,
-    no_mask: Tensor,
+    /// The "no mask" embedding spread over the grid ([`PromptEncoder::dense_empty`]), built once.
+    dense_empty: Tensor,
     mask: MaskEmbed,
 }
 
@@ -67,11 +68,12 @@ impl PromptEncoder {
                 stride,
             ))
         };
+        let no_mask = w.get("prompt_encoder.no_mask_embed.weight", &[1, DIM])?;
         Ok(PromptEncoder {
             gauss: rows(w.get("prompt_encoder.shared_embedding.positional_embedding", &[2, DIM / 2])?)?,
             point_embed: rows(w.get("prompt_encoder.point_embed.weight", &[4, DIM])?)?,
             not_a_point: rows(w.get("prompt_encoder.not_a_point_embed.weight", &[1, DIM])?)?,
-            no_mask: w.get("prompt_encoder.no_mask_embed.weight", &[1, DIM])?,
+            dense_empty: no_mask.reshape((1, DIM, 1, 1))?.broadcast_as((1, DIM, GRID, GRID))?.contiguous()?,
             mask: MaskEmbed {
                 conv: [conv("conv1", 1, 4, 2, 2)?, conv("conv2", 4, 16, 2, 2)?, conv("conv3", 16, DIM, 1, 1)?],
                 ln1: layer_norm(w, "prompt_encoder.mask_embed.layer_norm1", 4, 1e-6)?,
@@ -157,7 +159,7 @@ impl PromptEncoder {
 
     /// The dense embedding for "no mask prompt", `[1, 256, GRID, GRID]`.
     pub fn dense_empty(&self) -> Result<Tensor> {
-        Ok(self.no_mask.reshape((1, DIM, 1, 1))?.broadcast_as((1, DIM, GRID, GRID))?.contiguous()?)
+        Ok(self.dense_empty.clone())
     }
 
     /// The dense embedding of a mask prompt `[1, 1, 4 * GRID, 4 * GRID]` (low-resolution logits).
@@ -223,6 +225,15 @@ mod tests {
         let none = encoder.sparse_none().unwrap();
         assert_eq!(none.dims(), &[1, 2, DIM]);
         assert!(none.flatten_all().unwrap().to_vec1::<f32>().unwrap().iter().all(|value| *value == -1000.0));
+    }
+
+    /// "No mask" is the same `[1, 256, GRID, GRID]` table on every call, built once.
+    #[test]
+    fn the_empty_dense_embedding_is_built_once_and_shared() {
+        let encoder = encoder();
+        let (a, b) = (encoder.dense_empty().unwrap(), encoder.dense_empty().unwrap());
+        assert_eq!(a.dims(), &[1, DIM, GRID, GRID]);
+        assert_eq!(a.id(), b.id());
     }
 
     #[test]

@@ -800,6 +800,6 @@ fn the_tracker_reports_its_peak_memory() {
     let req = TrackRequest::single(0, 3, vec![(0, Prompt { points: vec![([32.0, 24.0], true)], bbox: None, mask: None })]);
     model.tracker().unwrap().track(&req, &mut get, &|| false, &mut |_, _, _| {}).unwrap();
     let peak = model.peak_state_bytes().unwrap();
-    // three stored frames (about 2 MB each) and the cached frame features
+    // three stored frames (about 1 MB each) and the cached frame features
     assert!(peak > 6 << 20 && peak < 400 << 20, "peak {peak}");
 }

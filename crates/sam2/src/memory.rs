@@ -62,10 +62,12 @@ pub struct MemoryEncoder {
     fuser: Vec<FuserBlock>,
     projection: Conv,
     occlusion: Tensor,
+    /// The `[4096, 64]` position encoding every memory carries (the same for all frames), shared rather than copied.
+    pos: Tensor,
 }
 
 /// A frame's memory: `features` is `[HW, 64]` rounded through bfloat16 exactly as the reference
-/// stores it, `pos` is the `[HW, 64]` sine position encoding.
+/// stores it, `pos` is the `[HW, 64]` sine position encoding (shared by all memories).
 pub struct Memory {
     pub features: Tensor,
     pub pos: Tensor,
@@ -100,6 +102,7 @@ impl MemoryEncoder {
             fuser,
             projection: Conv::load(w, "memory_encoder.projection", &[64, 256, 1, 1], 0, 1, 1)?,
             occlusion: w.get("occlusion_spatial_embedding_parameter", &[1, 64])?,
+            pos: sine_position(32, 64, 64)?.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?,
         })
     }
 
@@ -132,7 +135,45 @@ impl MemoryEncoder {
     pub fn finish(&self, tokens: &Tensor, object_present: bool) -> Result<Memory> {
         let tokens = if object_present { tokens.clone() } else { tokens.broadcast_add(&self.occlusion)? };
         let features = tokens.to_dtype(candle_core::DType::BF16)?.to_dtype(candle_core::DType::F32)?;
-        let pos = sine_position(32, 64, 64)?;
-        Ok(Memory { features, pos: pos.flatten_from(2)?.squeeze(0)?.t()?.contiguous()? })
+        Ok(Memory { features, pos: self.pos.clone() })
+    }
+
+    /// The position encoding of every memory, `[4096, 64]`.
+    pub fn position(&self) -> &Tensor {
+        &self.pos
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use candle_core::{DType, Device};
+
+    /// Every stored memory carries the one shared position table (not a copy of its own), and it is the sine
+    /// encoding of the 64 x 64 grid laid out as `[4096, 64]`.
+    #[test]
+    fn memories_share_one_position_table() {
+        let pos = sine_position(32, 64, 64).unwrap().flatten_from(2).unwrap().squeeze(0).unwrap().t().unwrap().contiguous().unwrap();
+        let conv = |shape: &[usize]| Conv {
+            w: Tensor::zeros(shape.to_vec(), DType::F32, &Device::Cpu).unwrap(),
+            b: Tensor::zeros(shape[0], DType::F32, &Device::Cpu).unwrap(),
+            padding: 0,
+            stride: 1,
+            groups: 1,
+        };
+        let encoder = MemoryEncoder {
+            down: vec![],
+            final_conv: conv(&[1, 1, 1, 1]),
+            feature_projection: conv(&[1, 1, 1, 1]),
+            fuser: vec![],
+            projection: conv(&[1, 1, 1, 1]),
+            occlusion: Tensor::zeros((1, 64), DType::F32, &Device::Cpu).unwrap(),
+            pos: pos.clone(),
+        };
+        let tokens = Tensor::zeros((4096, 64), DType::F32, &Device::Cpu).unwrap();
+        let (a, b) = (encoder.finish(&tokens, true).unwrap(), encoder.finish(&tokens, false).unwrap());
+        assert_eq!(a.pos.id(), b.pos.id());
+        assert_eq!(a.pos.dims(), &[4096, 64]);
+        assert_eq!(a.pos.flatten_all().unwrap().to_vec1::<f32>().unwrap(), pos.flatten_all().unwrap().to_vec1::<f32>().unwrap());
     }
 }

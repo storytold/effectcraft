@@ -4,6 +4,7 @@
 //! Resizing masks to and from the model's resolution.
 
 use candle_core::{Device, Tensor};
+use rayon::prelude::*;
 
 use crate::Result;
 use crate::mask::validate_frame_size;
@@ -65,6 +66,56 @@ pub fn antialias_bilinear(src: &[f32], (h, w): (usize, usize), (oh, ow): (usize,
     Ok(out)
 }
 
+/// For each output index of a bilinear resize (`align_corners = false`): the two input indices and the weight of
+/// the second, as `candle` computes them (in `f64`).
+fn bilinear_axis(n_in: usize, n_out: usize) -> Vec<(usize, usize, f64)> {
+    let scale = n_in as f64 / n_out as f64;
+    (0..n_out)
+        .map(|i| {
+            let src = (scale * (i as f64 + 0.5) - 0.5).max(0.0);
+            let i0 = src.floor() as usize;
+            (i0, (i0 + 1).min(n_in.saturating_sub(1)), (src - i0 as f64).clamp(0.0, 1.0))
+        })
+        .collect()
+}
+
+/// `candle`'s `upsample_bilinear2d(.., align_corners = false)` of `planes` row-major `h x w` images to `oh x ow`,
+/// with `after(plane, value)` applied to each output value, over all cores. Every value comes out bit for bit as
+/// `candle` makes it (same `f64` arithmetic), then `after`; it only does the work in one pass instead of one pass
+/// per step on one core.
+pub(crate) fn bilinear_resize_map(
+    src: &[f32],
+    planes: usize,
+    (h, w): (usize, usize),
+    (oh, ow): (usize, usize),
+    after: impl Fn(usize, f32) -> f32 + Sync,
+) -> Vec<f32> {
+    let mut out = vec![0f32; planes.saturating_mul(oh).saturating_mul(ow)];
+    if ow == 0 || oh == 0 {
+        return out;
+    }
+    if (h, w) == (oh, ow) {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = after(i / (h * w), src.get(i).copied().unwrap_or(0.0));
+        }
+        return out;
+    }
+    let (ys, xs) = (bilinear_axis(h, oh), bilinear_axis(w, ow));
+    out.par_chunks_mut(ow).enumerate().for_each(|(r, row)| {
+        let (plane, y) = (r / oh, r % oh);
+        let Some(&(y0, y1, wy)) = ys.get(y) else { return };
+        let image = src.get(plane * h * w..(plane + 1) * h * w).unwrap_or(&[]);
+        let (top, bottom) = (image.get(y0 * w..(y0 + 1) * w).unwrap_or(&[]), image.get(y1 * w..(y1 + 1) * w).unwrap_or(&[]));
+        for (o, &(x0, x1, wx)) in row.iter_mut().zip(&xs) {
+            let at = |line: &[f32], x: usize| f64::from(line.get(x).copied().unwrap_or(0.0));
+            let upper = at(top, x0) * (1.0 - wx) + at(top, x1) * wx;
+            let lower = at(bottom, x0) * (1.0 - wx) + at(bottom, x1) * wx;
+            *o = after(plane, (upper * (1.0 - wy) + lower * wy) as f32);
+        }
+    });
+    out
+}
+
 /// A binary mask of any size as the model's mask prompt: `[1, 1, 1024, 1024]` of 0 and 1 (resized
 /// like the reference: antialiased bilinear, then thresholded at one half).
 pub fn mask_to_model(mask: &[u8], w: usize, h: usize) -> Result<Tensor> {
@@ -120,5 +171,20 @@ mod tests {
         let v = m.flatten_all().unwrap().to_vec1::<f32>().unwrap();
         assert!(v.iter().all(|x| *x == 0.0 || *x == 1.0));
         assert!(v.iter().sum::<f32>() > 0.0);
+    }
+
+    /// The all-cores resize is `candle`'s bilinear resize value for value: up, down, one axis, and not at all.
+    #[test]
+    fn the_parallel_bilinear_resize_equals_candles_bit_for_bit() {
+        let src: Vec<f32> = (0..3 * 9 * 13).map(|i| ((i * 7919 % 1013) as f32 / 97.0).sin() * 40.0).collect();
+        for (to_h, to_w) in [(20, 31), (4, 5), (9, 40), (9, 13)] {
+            let t = Tensor::from_slice(&src, (1, 3, 9, 13), &Device::Cpu).unwrap();
+            let want = t.upsample_bilinear2d(to_h, to_w, false).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
+            let got = bilinear_resize_map(&src, 3, (9, 13), (to_h, to_w), |_, v| v);
+            assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{to_h}x{to_w}");
+            assert_eq!(want.len(), got.len());
+        }
+        let per_plane = bilinear_resize_map(&[1.0; 2 * 4], 2, (2, 2), (3, 3), |plane, v| v + plane as f32);
+        assert!(per_plane[..9].iter().all(|v| *v == 1.0) && per_plane[9..].iter().all(|v| *v == 2.0));
     }
 }
