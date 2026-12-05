@@ -3698,3 +3698,247 @@ fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
     nest(&mut s, root, fx);
     assert!(comp_has_effects(&s.project, root));
 }
+
+/// #3316 review: a solid's Set Channels samples a precomp beyond the precomp layer's own span.
+/// A trim that changes the precomp's nested expression changes those samples, so the sampler's
+/// frames must go even where the precomp layer itself no longer shows.
+#[test]
+fn trim_comp_to_work_area_invalidates_layers_sampling_a_dirty_precomp() {
+    use effectcraft_engine::project::{LayerId, Value};
+    use effectcraft_engine::render::{NoFootage, Renderer};
+    use serde_json::json;
+
+    let mut s = effectcraft_host::session();
+    let id = |v: serde_json::Value, k: &str| v[k].as_u64().unwrap();
+    let pre = ItemId(id(s.execute("comp.new", json!({"name": "Pre", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap(), "comp"));
+    let dot = LayerId(id(s.execute("layer.newSolid", json!({"comp": pre.0, "color": "#ffffff", "width": 8, "height": 8})).unwrap(), "layer"));
+    s.execute("prop.setExpression", json!({"comp": pre.0, "layer": dot.0, "path": "transform/opacity", "expression": "comp(\"Main\").duration * 20"})).unwrap();
+    let main = ItemId(id(s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap(), "comp"));
+    let pre_layer = LayerId(id(s.execute("layer.addItem", json!({"comp": main.0, "item": pre.0})).unwrap(), "layer"));
+    let sampler = LayerId(id(s.execute("layer.newSolid", json!({"comp": main.0, "color": "#0000ff", "width": 8, "height": 8})).unwrap(), "layer"));
+    let plain = LayerId(id(s.execute("layer.newSolid", json!({"comp": main.0, "color": "#00ff00", "width": 8, "height": 8})).unwrap(), "layer"));
+    // The precomp shows on 30..60, the sampler reads it on 30..75 (past its end), then a plain
+    // solid fills 75..90.
+    for (layer, from, to) in [(pre_layer, 1.0, 2.0), (sampler, 1.0, 2.5), (plain, 2.5, 3.0)] {
+        s.execute("layer.timing", json!({"comp": main.0, "layers": [layer.0], "in": from, "out": to})).unwrap();
+    }
+    let fx = s.execute("effect.apply", json!({"comp": main.0, "layers": [sampler.0], "effect": "Set Channels"})).unwrap()["effects"][0].as_u64().unwrap();
+    let layer = Arc::make_mut(&mut s.project).comp_mut(main).unwrap().layer_mut(sampler).unwrap();
+    let g = layer.props.find_group_mut(fx).unwrap();
+    g.get_mut("sourceLayer4").unwrap().value = Value::Layer(Some(pre_layer.0));
+    g.get_mut("setAlphaTo").unwrap().value = Value::Enum(3);
+    let fr = s.project.comp(main).unwrap().frame_rate;
+    Arc::make_mut(&mut s.project).comp_mut(main).unwrap().work_area = (fr.tick_of(30), fr.tick_of(90));
+    let p0 = s.project.clone();
+    let host = s.expr.clone().unwrap();
+    let render = |p: &Project, i: i64| {
+        let mut r = Renderer::new(p, &NoFootage, RenderOpts::default());
+        r.expr = Some(&*host);
+        r.comp_frame(main, fr.tick_of(i))
+    };
+    let f = Frames::default();
+    let k = |content: u64, frame: i64| FrameKey { content, comp: main.0, ..key(0, frame, 0) };
+    let id0 = f.content_of(&p0, 1, main);
+    (30..90).for_each(|i| insert(&f, k(id0, i)));
+
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let p1 = s.project.clone();
+    let id1 = f.content_of(&p1, 2, main);
+    let kept = f.cached_frames(&k(id1, 0));
+    assert!(!kept.contains(&35) && !kept.contains(&44), "the sampler's frames must go: {kept:?}");
+    assert!(kept.contains(&50) && kept.contains(&59), "the plain layer's frames stay: {kept:?}");
+    assert_ne!(render(&p0, 65), render(&p1, 35), "frame 35 of the trim reads the precomp past its end");
+    for i in kept {
+        assert_eq!(render(&p0, i + 30), render(&p1, i), "kept frame {i} draws other pixels now");
+    }
+}
+
+/// #3316: Trim Comp to Work Area moves the cached frames to their new frame numbers instead of
+/// dropping them, in RAM and on disk, and undo moves them back.
+#[test]
+fn trim_comp_to_work_area_moves_the_cached_frames_and_undo_finds_them() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::project::LayerId;
+    use effectcraft_engine::render::render_frame;
+    use serde_json::json;
+
+    let mut s = Session::default();
+    let cid = ItemId(s.execute("comp.new", json!({"name": "A", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap()["comp"].as_u64().unwrap());
+    let l = LayerId(s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 8, "height": 8})).unwrap()["layer"].as_u64().unwrap());
+    for (t, x) in [(0.0, 0.0), (4.0, 16.0)] {
+        s.execute("prop.addKey", json!({"layer": l.0, "path": "transform/position", "time": t, "value": [x, 8.0, 0.0]})).unwrap();
+    }
+    let fr = s.project.comp(cid).unwrap().frame_rate;
+    {
+        let c = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        c.work_area = (fr.tick_of(30), fr.tick_of(90));
+        let l = c.layer_mut(l).unwrap();
+        (l.start_time, l.in_point, l.out_point) = (fr.tick_of(30), fr.tick_of(30), fr.tick_of(90));
+    }
+    let p0 = s.project.clone();
+    let f = Frames::default();
+    let k = |content: u64, frame: i64| FrameKey { content, comp: cid.0, ..key(0, frame, 0) };
+    let id0 = f.content_of(&p0, 1, cid);
+    for i in 30..90 {
+        insert(&f, k(id0, i));
+    }
+
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let p1 = s.project.clone();
+    let id1 = f.content_of(&p1, 2, cid);
+    assert_eq!(f.cached_frames(&k(id1, 0)), (0..60).collect::<Vec<_>>(), "the trimmed frames moved");
+    for i in [0, 1, 15, 30, 59] {
+        assert!(
+            render_frame(&p0, cid, fr.tick_of(i + 30), 1.0).data == render_frame(&p1, cid, fr.tick_of(i), 1.0).data,
+            "frame {i} renders differently after the trim"
+        );
+    }
+
+    s.execute("edit.undo", json!({})).unwrap();
+    let p2 = s.project.clone();
+    let id2 = f.content_of(&p2, 3, cid);
+    assert_eq!(f.cached_frames(&k(id2, 0)), (30..90).collect::<Vec<_>>(), "the undo moved them back");
+    for i in [30, 45, 60, 89] {
+        assert!(
+            render_frame(&p1, cid, fr.tick_of(i - 30), 1.0).data == render_frame(&p2, cid, fr.tick_of(i), 1.0).data,
+            "frame {i} renders differently after the undo"
+        );
+    }
+
+    // The same frames on disk (the blue bar) move with them.
+    let dir = std::env::temp_dir().join(format!("ec-trim-carry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let disk = DiskCache::open(&dir, 1 << 30).unwrap();
+    let opts = RenderOpts::default();
+    let oh = opts_hash(&opts);
+    let src = |p: &Arc<Project>| RenderSource {
+        project: p.clone(),
+        footage: Arc::new(effectcraft_engine::render::NoFootage),
+        expr: None,
+        layer_cache: Arc::default(),
+        gpu: None,
+        gpu_display: false,
+        disk: Some(disk.clone()),
+    };
+    let content0 = disk_cache::comp_content_key(&p0, cid);
+    for i in 30..90 {
+        disk.put_frame_now(disk_cache::frame_key(content0, i, 1000, oh), 1, 1, &[1, 2, 3, 255], &ReadFiles::default());
+    }
+    let d = Frames::default();
+    let series = |p: &Arc<Project>, rev: u64| FrameKey { revision: rev, content: d.content_of(p, rev, cid), comp: cid.0, opts: oh, ..key(0, 0, 0) };
+    let blue = |p: &Arc<Project>, rev: u64, want: &[i64]| {
+        let base = series(p, rev);
+        let mut got = vec![];
+        for _ in 0..1000 {
+            got = d.disk_frames(&src(p), &base, 0..120, &opts);
+            if got == want {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        got
+    };
+    assert_eq!(blue(&p0, 1, &(30..90).collect::<Vec<_>>()), (30..90).collect::<Vec<_>>(), "before the trim");
+    assert_eq!(blue(&p1, 2, &(0..60).collect::<Vec<_>>()), (0..60).collect::<Vec<_>>(), "after the trim");
+    assert_eq!(blue(&p2, 3, &(30..90).collect::<Vec<_>>()), (30..90).collect::<Vec<_>>(), "after the undo");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3316: a trim only carries frames inside the comp it made. A frame cached outside the work
+/// area stays under the old identity, so extending the comp later doesn't show it at a frame
+/// the trim emptied.
+#[test]
+fn a_trim_does_not_carry_frames_past_its_duration() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::project::LayerId;
+    use serde_json::json;
+
+    let mut s = Session::default();
+    let cid = ItemId(s.execute("comp.new", json!({"name": "A", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap()["comp"].as_u64().unwrap());
+    let l = LayerId(s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 8, "height": 8})).unwrap()["layer"].as_u64().unwrap());
+    let fr = s.project.comp(cid).unwrap().frame_rate;
+    {
+        let c = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        c.work_area = (fr.tick_of(30), fr.tick_of(90));
+        let l = c.layer_mut(l).unwrap();
+        (l.start_time, l.in_point, l.out_point) = (fr.tick_of(30), fr.tick_of(30), fr.tick_of(120));
+    }
+    let p0 = s.project.clone();
+    let f = Frames::default();
+    let k = |content: u64, frame: i64| FrameKey { content, comp: cid.0, ..key(0, frame, 0) };
+    let id0 = f.content_of(&p0, 1, cid);
+    for i in 30..120 {
+        insert(&f, k(id0, i));
+    }
+
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let p1 = s.project.clone();
+    let id1 = f.content_of(&p1, 2, cid);
+    // (58 and 59 are the cut edge's shutter samples.)
+    assert_eq!(f.cached_frames(&k(id1, 0)), (0..58).collect::<Vec<_>>(), "only the frames inside the trimmed comp moved");
+    assert!(!f.is_cached(&k(id1, 70)), "frame 70 (old 100) is past the trimmed comp's duration");
+
+    // Extending the comp keeps the trimmed frames; the frame the trim clipped is not reused.
+    s.execute("comp.settings", json!({"duration": 4.0})).unwrap();
+    let p2 = s.project.clone();
+    let id2 = f.content_of(&p2, 3, cid);
+    assert_eq!(f.cached_frames(&k(id2, 0)), (0..58).collect::<Vec<_>>(), "the trimmed frames stay cached");
+    assert!(!f.is_cached(&k(id2, 70)), "the extended comp's frame 70 renders instead of the clipped image");
+}
+
+/// #3316: a trim keeps the frames no comp time expression or comp-time effect reads, and drops
+/// the ones they draw.
+#[test]
+fn trim_comp_to_work_area_keeps_only_the_frames_no_comp_time_reaches() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::project::{Expression, LayerId};
+    use effectcraft_engine::render::render_frame;
+    use serde_json::json;
+
+    let mut s = Session::default();
+    let cid = ItemId(s.execute("comp.new", json!({"name": "A", "width": 32, "height": 18, "duration": 4, "frameRate": 30})).unwrap()["comp"].as_u64().unwrap());
+    let solid = |s: &mut Session, color: &str| {
+        LayerId(s.execute("layer.newSolid", json!({"color": color, "width": 16, "height": 16})).unwrap()["layer"].as_u64().unwrap())
+    };
+    let (plain, expr, timecode) = (solid(&mut s, "#ff0000"), solid(&mut s, "#00ff00"), solid(&mut s, "#0000ff"));
+    let fr = s.project.comp(cid).unwrap().frame_rate;
+    {
+        let c = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        for (l, from, to) in [(plain, 75, 90), (expr, 45, 75), (timecode, 30, 45)] {
+            let l = c.layer_mut(l).unwrap();
+            (l.start_time, l.in_point, l.out_point) = (fr.tick_of(from), fr.tick_of(from), fr.tick_of(to));
+        }
+        c.work_area = (fr.tick_of(30), fr.tick_of(90));
+    }
+    Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(expr).unwrap().props.prop_mut("transform/opacity").unwrap().expr =
+        Some(Expression { text: "time * 10".into(), enabled: true });
+    // The timecode text showing the comp's time (not the layer's).
+    s.execute("effect.apply", json!({"layers": [timecode.0], "effect": "Timecode"})).unwrap();
+    s.execute("prop.set", json!({"layer": timecode.0, "path": "effects/#1/timeSource", "value": 1})).unwrap();
+    s.execute("prop.set", json!({"layer": timecode.0, "path": "effects/#1/textSize", "value": 8})).unwrap();
+    s.execute("prop.set", json!({"layer": timecode.0, "path": "effects/#1/textPosition", "value": [0.5, 0.5]})).unwrap();
+    let p0 = s.project.clone();
+    let f = Frames::default();
+    let k = |content: u64, frame: i64| FrameKey { content, comp: cid.0, ..key(0, frame, 0) };
+    let id0 = f.content_of(&p0, 1, cid);
+    for i in 30..90 {
+        insert(&f, k(id0, i));
+    }
+
+    s.execute("comp.trimToWorkArea", json!({})).unwrap();
+    let p1 = s.project.clone();
+    let id1 = f.content_of(&p1, 2, cid);
+    let kept = f.cached_frames(&k(id1, 0));
+    assert!(kept.iter().all(|i| *i >= 45) && kept.contains(&50) && kept.contains(&59), "{kept:?}");
+    for i in kept {
+        assert!(
+            render_frame(&p0, cid, fr.tick_of(i + 30), 1.0).data == render_frame(&p1, cid, fr.tick_of(i), 1.0).data,
+            "kept frame {i} renders differently after the trim"
+        );
+    }
+    // (the frames the trim's comp time reaches do draw differently: the test means something)
+    assert!(
+        (0..45).any(|i| render_frame(&p0, cid, fr.tick_of(i + 30), 1.0).data != render_frame(&p1, cid, fr.tick_of(i), 1.0).data),
+        "the time-dependent frames should change"
+    );
+}
