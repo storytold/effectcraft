@@ -168,6 +168,17 @@ impl EffectHost for FxHost<'_, '_, '_> {
             self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false)
         })
     }
+
+    fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
+        let sub = self.r.nested();
+        // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
+        Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
+    }
 }
 
 /// Parameter `id` (a flattened id: match ids joined by `/`) of effect `effect_index` in
