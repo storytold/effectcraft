@@ -342,11 +342,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     } else if app.dialog == Some(crate::Dialog::Info) {
         crate::panels::forms::close_info(app);
     } else {
-        if app.dialog == Some(crate::Dialog::Settings)
-            && let Some(p) = app.dialog_state.prefs_snapshot.take()
-        {
-            app.session.prefs = p;
-            app.session.prefs_changed();
+        if app.dialog == Some(crate::Dialog::Settings) {
+            crate::panels::settings::cancel_changes(app);
         }
         if app.dialog == Some(crate::Dialog::UnsavedChanges) {
             app.dialog_state.unsaved.command = None;
@@ -372,11 +369,8 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         return;
     }
     // Escape in Settings is Cancel: restore the settings from when it opened.
-    if app.dialog == Some(crate::Dialog::Settings)
-        && let Some(p) = app.dialog_state.prefs_snapshot.take()
-    {
-        app.session.prefs = p;
-        app.session.prefs_changed();
+    if app.dialog == Some(crate::Dialog::Settings) {
+        crate::panels::settings::cancel_changes(app);
     }
     crate::panels::live_preview::cancel(app);
     app.dialog = None;

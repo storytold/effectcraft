@@ -341,6 +341,63 @@ pub(super) fn lenient_comp_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Re
     Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
 }
 
+/// A 3D view the user saved (the viewer's 3D View menu ▸ Save Current View as Preset), shown in
+/// the 3D View menu of every comp. The camera is kept relative to the comp, so a preset gives the
+/// same picture in any comp size: `eye` and `poi` are points around the comp centre, in units of
+/// the default camera's zoom for the comp width (a unit that grows with the width).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct ViewPreset {
+    /// Stable id (`preset7` as a view id). Never given to another preset, also once this one is
+    /// deleted (`Prefs::view_preset_next_id`).
+    pub id: u32,
+    pub name: String,
+    pub eye: [f64; 3],
+    pub poi: [f64; 3],
+    /// The direction that is down on screen.
+    pub down: [f64; 3],
+    /// Perspective: the zoom, a distance in comp pixels, in the same unit as `eye` and `poi`.
+    /// Orthographic: the scale (comp pixels on screen per comp pixel), kept as it is: a point's
+    /// offset on screen is the scale times its offset from the eye, which the unit already makes
+    /// grow with the comp's width. Either way the picture grows with the comp, as the comp does.
+    pub zoom: f64,
+    pub ortho: bool,
+}
+
+impl ViewPreset {
+    /// Longest preset name kept.
+    pub const MAX_NAME: usize = 128;
+
+    /// A camera that can be shown (a hand-edited settings file can hold anything): finite
+    /// numbers, a positive zoom, the eye apart from the point of interest, and a screen-down
+    /// that is not zero and not along the line of sight (that would leave the picture's roll
+    /// undefined).
+    pub fn is_valid(&self) -> bool {
+        use effectcraft_geom::Vec3;
+        let finite = |v: &[f64; 3]| v.iter().all(|x| x.is_finite());
+        let sight = Vec3::from(self.poi) - Vec3::from(self.eye);
+        let down = Vec3::from(self.down);
+        // The sine of the angle between the line of sight and screen-down.
+        let across = sight.cross(down).length() / (sight.length() * down.length());
+        !self.name.trim().is_empty()
+            && self.name.chars().count() <= Self::MAX_NAME
+            && finite(&self.eye)
+            && finite(&self.poi)
+            && finite(&self.down)
+            && sight.length() > 1e-9
+            && down.length() > 1e-9
+            && across > 1e-6
+            && self.zoom.is_finite()
+            && self.zoom > 0.0
+    }
+}
+
+/// Saved view presets, skipping entries that don't parse instead of losing the list.
+pub(super) fn lenient_view_presets<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<ViewPreset>, D::Error> {
+    let v = Vec::<Value>::deserialize(d)?;
+    Ok(v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect())
+}
+
 pub(super) fn default_labels() -> Vec<LabelPref> {
     Label::ALL.iter().skip(1).map(|l| LabelPref { name: l.name().to_string(), color: hex(l.rgb()) }).collect()
 }

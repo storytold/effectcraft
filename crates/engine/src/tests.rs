@@ -75,4 +75,5 @@ mod timeline;
 mod timeline_interchange;
 pub(crate) mod track;
 mod vector_import;
+mod view_presets;
 mod viewer;

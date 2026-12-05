@@ -307,16 +307,23 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------------------------------------------------------------- 3D views
 
-fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
+pub(super) fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
     s.state.views3d.entry(cid).or_default()
 }
 
-fn view_p(p: &Value, cmd: &str) -> Result<View3D> {
-    let v = str_p(p, "view").ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3)"))?;
-    View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))
+/// The `view` parameter. A view preset (`preset7`) must exist in the settings, and is given its
+/// saved angle in comp `cid` when the comp has not shown it yet.
+fn view_p(s: &mut Session, cid: ItemId, p: &Value, cmd: &str) -> Result<View3D> {
+    let v = str_p(p, "view")
+        .ok_or_else(|| bad(cmd, "missing `view` (activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id>)"))?;
+    let v = View3D::from_id(v).ok_or_else(|| bad(cmd, format!("unknown view `{v}`")))?;
+    if let View3D::Preset(id) = v {
+        super::view_presets::ensure_base(s, cid, id).map_err(|e| bad(cmd, e))?;
+    }
+    Ok(v)
 }
 
-fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
+pub(super) fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
     let vs = views(s, cid);
     if vs.current != v {
         vs.last = vs.current;
@@ -327,16 +334,28 @@ fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
 
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.set3DView")?;
+    let v = view_p(s, cid, p, "view.set3DView")?;
+    pick_preset(s, cid, v, "view.set3DView")?;
     Ok(switch_view(s, cid, v))
+}
+
+/// Picking a view preset by command shows its saved angle, as its menu row does: a move of its
+/// view is dropped. (Not in [`view_p`]: `view.set3DViewCamera` names a view to move it, and
+/// Switch to Last 3D View goes back to a view as it was left.)
+fn pick_preset(s: &mut Session, cid: ItemId, v: View3D, cmd: &str) -> Result<()> {
+    match v {
+        View3D::Preset(id) => super::view_presets::restore(s, cid, id).map_err(|e| bad(cmd, e)),
+        _ => Ok(()),
+    }
 }
 
 /// The view of one pane of the View Layout: pane 0 is the main view (the same as Switch 3D View),
 /// panes 1 to 3 are the extra views of a 2- or 4-view layout. UI state, not part of the project.
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.setPaneView")?;
+    let v = view_p(s, cid, p, "view.setPaneView")?;
     let pane = p.get("pane").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
+    pick_preset(s, cid, v, "view.setPaneView")?;
     if pane == 0 {
         switch_view(s, cid, v);
     } else {
@@ -397,7 +416,7 @@ fn reset_view(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn set_view_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
-    let v = view_p(p, "view.set3DViewCamera")?;
+    let v = view_p(s, cid, p, "view.set3DViewCamera")?;
     if v == View3D::ActiveCamera {
         return Err(bad("view.set3DViewCamera", "edit the camera layer for the active camera view"));
     }
@@ -449,7 +468,8 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let active = comp.active_camera(t).map(|l| json!({"id": l.id.0, "name": l.name, "twoNode": camera::is_two_node(l)}));
     Ok(json!({
         "view": vs.current.id(),
-        "label": vs.current.label(),
+        "label": super::view_presets::view_name(s, vs.current),
+        "changed": vs.is_changed(vs.current),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
         "camera": {"eye": [cam.eye.x, cam.eye.y, cam.eye.z], "forward": [f.x, f.y, f.z], "zoom": cam.zoom, "ortho": cam.ortho},
         "activeCameraLayer": active,
@@ -906,7 +926,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch 3D View",
             [],
             None,
-            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id> (a view preset at its saved angle, see view.presets), comp?}",
             has_comp,
             set_3d_view
         ),
@@ -915,7 +935,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3|preset<id>, comp?}",
             has_comp,
             set_pane_view
         ),

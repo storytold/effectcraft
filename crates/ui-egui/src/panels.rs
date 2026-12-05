@@ -59,6 +59,7 @@ pub mod timeline;
 pub mod tracker;
 pub mod unprecompose;
 pub mod unsaved;
+pub mod view_presets;
 pub mod viewer;
 pub mod viewer_drop;
 pub mod viewer_overlays;

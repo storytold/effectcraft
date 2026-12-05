@@ -709,10 +709,12 @@ fn iris_shape_and_highlights_shape_the_bokeh() {
 #[test]
 fn view_ids_round_trip() {
     for v in View3D::ALL {
-        assert_eq!(View3D::from_id(v.id()), Some(v));
+        assert_eq!(View3D::from_id(&v.id()), Some(v));
         assert_eq!(View3D::from_id(v.label()), Some(v));
     }
     assert_eq!(View3D::from_id("Custom View 2"), Some(View3D::Custom2));
+    assert_eq!(View3D::from_id(&View3D::Preset(7).id()), Some(View3D::Preset(7)));
+    assert_eq!(View3D::from_id("preset"), None, "a preset needs its id");
 }
 
 #[test]
