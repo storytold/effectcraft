@@ -359,6 +359,13 @@ impl Image {
             }
         });
     }
+    /// Blend Fill-scaled content with Fill separate from coverage and layer opacity.
+    pub fn blend_from_fill(&mut self, src: &Image, mode: BlendMode, opacity: f32, fill: effectcraft_color::FillBlend) {
+        self.data.par_iter_mut().zip(&src.data).for_each(|(d, s)| {
+            *d = fill.prescaled_pixel(mode, *d, s.map(|v| v * opacity), 0.5);
+        });
+    }
+
     /// Bounding box of non-transparent pixels (x0, y0, x1, y1), None if empty.
     pub fn alpha_bounds(&self) -> Option<(u32, u32, u32, u32)> {
         let w = self.width as usize;

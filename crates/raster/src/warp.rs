@@ -1,6 +1,6 @@
 //! Projective warps composited straight into a destination (the layer transform step).
 
-use effectcraft_color::{BlendMode, blend_pixel};
+use effectcraft_color::{BlendMode, FillBlend, blend_pixel};
 use effectcraft_geom::{Mat3, Rect, vec2};
 use rayon::prelude::*;
 
@@ -20,13 +20,15 @@ pub struct WarpOpts {
     pub opacity: f32,
     pub mode: BlendMode,
     pub seed: u32,
+    /// Separate Fill for a source whose pixels already contain that Fill scale.
+    pub fill: Option<FillBlend>,
     /// Only touch destination pixels inside this rect (dst pixel coords).
     pub clip: Option<Rect>,
 }
 
 impl Default for WarpOpts {
     fn default() -> Self {
-        WarpOpts { sampling: Sampling::Bilinear, opacity: 1.0, mode: BlendMode::Normal, seed: 0, clip: None }
+        WarpOpts { sampling: Sampling::Bilinear, opacity: 1.0, mode: BlendMode::Normal, seed: 0, fill: None, clip: None }
     }
 }
 
@@ -378,7 +380,7 @@ fn composite_warp_impl(
                 })
             }
             _ => affine_rows(dst, img, &inv, AffineRows { sampling: opts.sampling, opacity: op, quantize, bounds: [x0, x1, y0, y1] }, |d, s, _, _| {
-                blend_pixel(mode, d, s, 0.5)
+                opts.fill.map_or_else(|| blend_pixel(mode, d, s, 0.5), |fill| fill.prescaled_pixel(mode, d, s, 0.5))
             }),
         };
         return changed(r);
@@ -415,7 +417,7 @@ fn composite_warp_impl(
                 }
             }
             let n = if matches!(mode, BlendMode::Dissolve | BlendMode::DancingDissolve) { hash_noise(x as u32, y as u32, opts.seed) } else { 0.5 };
-            row[x] = blend_pixel(mode, row[x], s, n);
+            row[x] = opts.fill.map_or_else(|| blend_pixel(mode, row[x], s, n), |fill| fill.prescaled_pixel(mode, row[x], s, n));
         }
     });
     // Stencil modes also clear everything outside the layer bounds.
@@ -465,6 +467,25 @@ mod tests {
         assert_eq!(dst.get(3, 2), [1.0; 4]);
     }
 
+    #[test]
+    fn bicubic_fill_does_not_restore_more_than_opaque_coverage() {
+        let src = Image { width: 2, height: 4, data: vec![[0.0, 0.0, 0.0, 0.5]; 8] };
+        let m = Mat3::translate(vec2(0.5, 0.0));
+        assert_eq!(src.sample_bicubic(1.0, 1.5)[3], 9.0 / 16.0, "exercise the ringing sample");
+        for sample in [Sampling::Bicubic, Sampling::Nearest] {
+            let opts = WarpOpts { sampling: sample, mode: BlendMode::HardMix, fill: Some(FillBlend { amount: 0.5, hdr: true }), ..Default::default() };
+            for reference in [false, true] {
+                let mut dst = Image { width: 4, height: 4, data: vec![[0.4, 0.4, 0.4, 1.0]; 16] };
+                if reference {
+                    composite_warp_reference(&mut dst, &src, &m, &opts);
+                } else {
+                    composite_warp(&mut dst, &src, &m, &opts);
+                }
+                assert_eq!(dst.get(1, 1), [0.0, 0.0, 0.0, 1.0], "{sample:?}, reference={reference}");
+            }
+        }
+    }
+
     fn test_image(w: u32, h: u32, seed: u32) -> Image {
         let mut img = Image::new(w, h);
         for y in 0..h {
@@ -495,7 +516,7 @@ mod tests {
             for mode in modes {
                 for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
                     for opacity in [1.0, 0.6] {
-                        let opts = WarpOpts { sampling, opacity, mode, seed: 9, clip: None };
+                        let opts = WarpOpts { sampling, opacity, mode, seed: 9, fill: None, clip: None };
                         let mut a = test_image(48, 40, 77);
                         let mut b = a.clone();
                         composite_warp(&mut a, &src, m, &opts);
