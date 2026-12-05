@@ -243,6 +243,56 @@ fn depth_matte_fog_and_dof() {
 }
 
 #[test]
+fn depth_effects_upload_one_z_channel_per_source_in_the_stack() {
+    let Some(g) = gpu() else { return };
+    let (w, h) = (70, 44);
+    let first = AuxHost(Arc::new(aux_scene(w, h, 1.0)));
+    let mut other = AuxChannels::new(w, h, 1.0);
+    other.channels.push(("Z".into(), vec![750.0; (w * h) as usize]));
+    let other = AuxHost(Arc::new(other));
+    let missing = AuxHost(Arc::new(AuxChannels::new(w, h, 1.0)));
+    let size = [w as f64, h as f64];
+    let steps = [
+        ("ec.3d.depthmatte", "depth", 400.0, &first),
+        ("ec.3d.fog3d", "fogEndDepth", 1200.0, &first),
+        ("ec.3d.depthoffield", "maximumRadius", 5.0, &first),
+        // Same dimensions, different Z values, then a source with no Z at all.
+        ("ec.3d.fog3d", "fogEndDepth", 1000.0, &other),
+        ("ec.3d.depthmatte", "depth", 900.0, &missing),
+    ]
+    .map(|(id, param, value, host)| {
+        let spec = effectcraft_effects::find(id).unwrap();
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        params.values.insert(param.into(), n(value));
+        (spec, params, host)
+    });
+    let chain: Vec<_> = steps
+        .iter()
+        .map(|&(spec, ref params, host)| effectcraft_render::FxStep {
+            spec,
+            ctx: effectcraft_effects::EffectCtx {
+                params,
+                time: 0.0,
+                layer_size: size,
+                seed: 0,
+                adjustment: false,
+                env: EffectEnv { host: Some(host), ..Default::default() },
+            },
+        })
+        .collect();
+    let buf = effectcraft_effects::Buf { img: pattern(7, 39, 26), offset: [2.0, 1.0], scale: 0.5 };
+    let cpu = chain.iter().fold(buf.clone(), |b, step| (step.spec.render)(&step.ctx, b));
+    let before = g.ctx.transfer_stats();
+    let out = effectcraft_render::Accelerator::effects(g, &chain, &buf, None).expect("GPU effect stack");
+    let after = g.ctx.transfer_stats();
+    let d = diff(&cpu.img, &out.img, 1e-3);
+    assert_eq!(d.over, 0, "max {}, worst {:?}", d.max, d.worst);
+    assert_eq!(after.uploads - before.uploads, 3, "the input and two distinct Z planes");
+    assert_eq!(after.upload_bytes - before.upload_bytes, (buf.img.data.len() * 16) as u64 + 2 * u64::from(w * h) * 4);
+}
+
+#[test]
 fn ids_and_cryptomatte() {
     case("ec.3d.idmatte", &[("idSelection", n(2.0))]);
     case("ec.3d.idmatte", &[("idSelection", n(3.0)), ("feather", n(3.0)), ("useCoverage", on()), ("invert", on())]);

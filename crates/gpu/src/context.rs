@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};
 
 use effectcraft_effects::Buf;
-use effectcraft_raster::Image;
+use effectcraft_raster::{AuxChannels, Image};
 
 /// Compute entry points in `kernels.wgsl` (one pipeline each).
 const ENTRIES: &[&str] = &[
@@ -352,7 +352,7 @@ async fn adapter_by_name(_: &wgpu::Instance) -> Option<Result<wgpu::Adapter, Str
 }
 
 impl Transfers {
-    fn count(&self, up: bool, bytes: usize) {
+    pub(crate) fn count(&self, up: bool, bytes: usize) {
         use std::sync::atomic::Ordering::Relaxed;
         let (n, b) = if up { (&self.ups, &self.up_bytes) } else { (&self.downs, &self.down_bytes) };
         n.fetch_add(1, Relaxed);
@@ -1906,6 +1906,9 @@ impl GpuContext {
 /// Records GPU work for one render (a command encoder submitted at readback or the end).
 pub(crate) struct Enc<'g> {
     pub g: &'g GpuContext,
+    /// Last source-resolution Z texture used in this render. The weak key identifies its
+    /// decoded frame without keeping the host's channels alive.
+    pub(crate) depth_source: Option<(Weak<AuxChannels>, GpuImage)>,
     /// The open command encoder and its id in the texture pool.
     enc: Option<(wgpu::CommandEncoder, u64)>,
     last_submit: Option<wgpu::SubmissionIndex>,
@@ -1944,7 +1947,7 @@ impl Drop for Enc<'_> {
 impl<'g> Enc<'g> {
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: false }
+        Enc { g, depth_source: None, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: false }
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -1956,7 +1959,7 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: true }
+        Enc { g, depth_source: None, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: true }
     }
 
     /// `img` is used by this `Enc`: if another `Enc` made it, that one must not reuse it at once
@@ -2173,6 +2176,8 @@ impl<'g> Enc<'g> {
             let _ = self.g.memcap.should_wait(allocated, 0);
             return;
         }
+        // Release the reusable Z texture so the next submission can reclaim it too.
+        self.depth_source = None;
         let closing = self.enc.as_ref().map(|(_, id)| *id);
         let kept = self.g.kept_bytes(self.owner, closing);
         if !self.g.memcap.should_wait(allocated, kept) {
