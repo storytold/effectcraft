@@ -11,7 +11,9 @@
 //! - [`Mirror`] (page side): what the worker holds; turns the next project revision into a
 //!   [`FrameMsg::Project`] the first time and [`FrameMsg::Patch`] for subsequent diffs.
 //! - [`FrameServer`] (worker side): applies syncs, relayed Roto Brush segmentations and render
-//!   requests, and renders frames as premultiplied RGBA8 ([`rgba8_premultiplied`]).
+//!   requests, and renders frames as premultiplied RGBA8 ([`rgba8_premultiplied`]), or as half
+//!   floats when the request renders without the HDR step ([`f16_premultiplied`]; 32 bpc frames
+//!   whose display pass applies exposure first, #3346).
 //!
 //! - GPU frames: a worker with its own WebGPU device ([`FrameServer::accel`]) renders through
 //!   the GPU compositor and GPU effects. Its readbacks can't be waited for, so a frame renders
@@ -21,7 +23,7 @@
 //!   the frames' total times ([`effectcraft_render::AutoPick`]).
 //! - Disk cache: a render request may carry the frame's disk-cache key ([`FrameMsg::Render`]
 //!   `disk`); the transport stores the finished frame under it with the source files it read
-//!   ([`FrameServer::take_files`], `disk_cache::frame_entry`; the browser: in the Origin Private
+//!   ([`FrameServer::take_files`], [`disk_entry`]; the browser: in the Origin Private
 //!   File System) and reports [`FrameReply::Stored`]. A frame whose files can't all be named is
 //!   not stored. The page checks an entry's files before it uses it (#3184).
 //! - Layer buffers on disk: with `layers`, the server's layer cache is backed by a
@@ -170,8 +172,9 @@ pub enum FrameMsg {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum FrameReply {
-    /// Premultiplied RGBA8 pixels of request `id`, rendered in `ms` milliseconds (`passes`
-    /// render passes, `gpu`: through the GPU accelerator).
+    /// The pixels of request `id`, rendered in `ms` milliseconds (`passes` render passes, `gpu`:
+    /// through the GPU accelerator): premultiplied RGBA8, or with `half` half floats
+    /// ([`f16_premultiplied`]).
     Frame {
         id: u64,
         width: u32,
@@ -181,6 +184,8 @@ pub enum FrameReply {
         passes: u32,
         #[serde(default)]
         gpu: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        half: bool,
         /// Layer-cache lookups that missed the store (disk keys, 32 hex digits).
         #[serde(default, rename = "layerMisses", skip_serializing_if = "Vec::is_empty")]
         layer_misses: Vec<String>,
@@ -250,6 +255,36 @@ pub fn rgba8_premultiplied(img: &Image) -> Vec<u8> {
         out.extend_from_slice(&[c(p[0]), c(p[1]), c(p[2]), (a * 255.0 + 0.5) as u8]);
     }
     out
+}
+
+/// Premultiplied f32 → premultiplied RGBA half floats (IEEE binary16, little-endian, 8 bytes a
+/// pixel), as rendered: values above white kept, for a frame rendered without the HDR step
+/// (`RenderOpts::skip_hdr_step`), which the page's display pass applies after the exposure.
+pub fn f16_premultiplied(img: &Image) -> Vec<u8> {
+    img.data.as_flattened().iter().flat_map(|v| half::f16::from_f32(*v).to_le_bytes()).collect()
+}
+
+/// [`f16_premultiplied`]'s bytes as binary16 bits.
+pub fn f16_bits(px: &[u8]) -> Vec<u16> {
+    px.as_chunks::<2>().0.iter().map(|b| u16::from_le_bytes(*b)).collect()
+}
+
+/// The sealed disk-cache entry of a [`FrameReply::Frame`]'s pixels (`half`: half floats) with the
+/// source files it read (see `disk_cache::frame_entry`). `None` when it must not be stored.
+pub fn disk_entry(
+    half: bool,
+    width: u32,
+    height: u32,
+    px: &[u8],
+    files: &ReadFiles,
+    virtual_id: Option<effectcraft_render::disk_cache::VirtualFileId<'_>>,
+) -> Option<Vec<u8>> {
+    use effectcraft_render::disk_cache;
+    if half {
+        disk_cache::frame_entry_f16(width, height, &f16_bits(px), files, virtual_id)
+    } else {
+        disk_cache::frame_entry(width, height, px, files, virtual_id)
+    }
 }
 
 /// The worker's side: a project replica and what rendering needs.
@@ -485,10 +520,11 @@ impl FrameServer {
         if let Some(a) = &self.accel {
             a.frame_end();
         }
-        vec![(
-            FrameReply::Frame { id: pr.id, width: img.width, height: img.height, ms, passes: pr.passes, gpu, layer_misses, layer_hits },
-            Some(rgba8_premultiplied(&img)),
-        )]
+        // A frame without the HDR step (32 bpc) keeps its range: the page's display pass applies
+        // the step after the viewer's exposure.
+        let half = pr.opts.skip_hdr_step;
+        let px = if half { f16_premultiplied(&img) } else { rgba8_premultiplied(&img) };
+        vec![(FrameReply::Frame { id: pr.id, width: img.width, height: img.height, ms, passes: pr.passes, gpu, half, layer_misses, layer_hits }, Some(px))]
     }
 
     fn lost(&mut self, error: String) -> Vec<(FrameReply, Option<Vec<u8>>)> {

@@ -27,9 +27,10 @@
 //! registers with egui-wgpu and draws directly; pixels are read back only when something needs
 //! them (Info panel, eyedroppers, histograms).
 //!
-//! 32 bpc projects keep half-float frames on the desktop ([`F16Frame`], rendered without the HDR
-//! step): twice the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk
-//! cache keeps them as half-float entries.
+//! 32 bpc projects keep half-float frames ([`F16Frame`], rendered without the HDR step): twice
+//! the bytes of an 8-bit frame, so the RAM preview holds half as many. The disk cache keeps them
+//! as half-float entries. The browser does so only while the viewer needs the range (see
+//! `EffectcraftApp::f16_viewer_frames`).
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -669,13 +670,42 @@ pub struct RemoteJob {
     pub disk_key: Option<u128>,
 }
 
-/// Premultiplied RGBA8 pixels from a [`RemoteFrames`] renderer.
+/// A frame from a [`RemoteFrames`] renderer.
 pub struct RemoteFrame {
     pub width: u32,
     pub height: u32,
-    pub rgba: Vec<u8>,
+    pub pixels: RemotePixels,
     /// Render time (ms).
     pub ms: f64,
+}
+
+/// A remote frame's pixels.
+pub enum RemotePixels {
+    /// Premultiplied RGBA8.
+    Rgba8(Vec<u8>),
+    /// Premultiplied RGBA half floats (IEEE binary16 bits): a frame rendered without the HDR
+    /// step (`RenderOpts::skip_hdr_step`, see [`f16_frames`]).
+    F16(Vec<u16>),
+}
+
+impl RemoteFrame {
+    /// The frame of a sealed disk-cache entry (8-bit or half floats; `disk_cache::frame_entry`,
+    /// written by `effectcraft_engine::remote::disk_entry`) if its source files are unchanged.
+    pub fn from_disk_entry(data: &[u8], virtual_id: Option<disk_cache::VirtualFileId<'_>>) -> Option<RemoteFrame> {
+        let frame = |width, height, pixels| RemoteFrame { width, height, pixels, ms: 0.0 };
+        match disk_cache::read_frame_entry(data, virtual_id) {
+            Some(f) => Some(frame(f.width, f.height, RemotePixels::Rgba8(f.rgba))),
+            None => disk_cache::read_frame_entry_f16(data, virtual_id).map(|f| frame(f.width, f.height, RemotePixels::F16(f.rgba))),
+        }
+    }
+
+    /// The frame as a cached viewer frame; `encoding`: how a half-float frame is encoded.
+    fn into_image(self, encoding: effectcraft_engine::viewer::FrameEncoding) -> FrameImage {
+        match self.pixels {
+            RemotePixels::Rgba8(px) => FrameImage::Cpu(Arc::new(egui::ColorImage::from_rgba_premultiplied([self.width as usize, self.height as usize], &px))),
+            RemotePixels::F16(bits) => FrameImage::CpuF16(Arc::new(F16Frame::from_bits(self.width, self.height, bits, encoding))),
+        }
+    }
 }
 
 /// Called once with a remote frame (or why there is none).
@@ -919,16 +949,11 @@ impl Frames {
     }
 }
 
-/// Whether viewer frames of a project with `settings` are half floats ([`F16Frame`], rendered
-/// with `RenderOpts::skip_hdr_step`): 32 bpc on the desktop. The browser's frames (its frame
-/// worker's RGBA8, the GPU compositor's display textures) stay 8-bit for now.
+/// Whether viewer frames of a project with `settings` can be half floats ([`F16Frame`], rendered
+/// with `RenderOpts::skip_hdr_step`): 32 bpc. The browser keeps 8-bit frames while the viewer
+/// draws plainly (`EffectcraftApp::f16_viewer_frames`).
 pub fn f16_frames(settings: &effectcraft_engine::project::ProjectSettings) -> bool {
-    cfg!(not(target_arch = "wasm32")) && settings.bit_depth.levels().is_none()
-}
-
-/// Bytes per pixel of the viewer frames of a project with `settings` (see [`f16_frames`]).
-pub fn frame_pixel_bytes(settings: &effectcraft_engine::project::ProjectSettings) -> usize {
-    if f16_frames(settings) { F16_PIXEL_BYTES } else { 4 }
+    settings.bit_depth.levels().is_none()
 }
 
 /// A rendered frame as a cached viewer frame: half floats for `skip_hdr_step` renders (see
@@ -1830,6 +1855,7 @@ impl Frames {
             let busy = self.remote_busy.clone();
             let t0 = web_time::Instant::now();
             let disk_key = remote.disk().then(|| frame_disk_key(&w.content_keys, &job.src.project, &key, opts_hash(&job.opts)));
+            let encoding = effectcraft_engine::viewer::FrameEncoding::of(&job.src.project.settings, true);
             let rj = RemoteJob { project: job.src.project.clone(), revision: key.revision, comp: job.comp, t: job.t, opts: job.opts, disk_key };
             remote.start(
                 rj,
@@ -1838,10 +1864,7 @@ impl Frames {
                         *b = b.saturating_sub(1);
                     }
                     match r {
-                        Ok(f) => {
-                            let img = egui::ColorImage::from_rgba_premultiplied([f.width as usize, f.height as usize], &f.rgba);
-                            fw.finish_key(key, urgent, FrameImage::Cpu(Arc::new(img)), None, None, t0);
-                        }
+                        Ok(f) => fw.finish_key(key, urgent, f.into_image(encoding), None, None, t0),
                         Err(e) => {
                             // Not rendered (a stale revision, a lost worker): the viewer asks again.
                             log::debug!("remote frame: {e}");

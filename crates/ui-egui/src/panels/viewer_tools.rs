@@ -426,7 +426,12 @@ fn draw_through_pass(
     rect: Rect,
 ) {
     let smooth = app.session.prefs.viewer_zoom_smooth();
-    if let Some(gpu) = app.display_gpu()
+    // The browser's 8-bit frames and snapshots keep the CPU pass (lookup tables for opaque
+    // pixels), byte for byte as before; its half-float frames take the GPU pass, which is far
+    // faster there than the CPU pass on one thread.
+    let gpu_pass = !(cfg!(target_arch = "wasm32") && (snapshot || matches!(src, crate::display_gpu::Source::Rgba8(_))));
+    if gpu_pass
+        && let Some(gpu) = app.display_gpu()
         && let Some(rs) = &app.window_wgpu
     {
         let bake = if snapshot { &mut app.snapshot_bake } else { &mut app.viewer_bake };

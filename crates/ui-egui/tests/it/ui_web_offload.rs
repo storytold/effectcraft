@@ -12,9 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_engine::Session;
 use effectcraft_engine::offload::{Inbox, Offload, Post, WorkerRequest};
+use effectcraft_engine::project::ItemId;
 use effectcraft_engine::remote::{FrameMsg, FrameReply, FrameServer, Mirror};
 use effectcraft_engine::render::RenderOpts;
-use effectcraft_ui_egui::frames::{FrameImage, FrameKey, Frames, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RenderSource};
+use effectcraft_engine::time::Tick;
+use effectcraft_ui_egui::frames::{FrameImage, FrameKey, Frames, RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels, RenderSource};
 use effectcraft_ui_egui::{ControlRequest, EffectcraftApp};
 use egui_kittest::Harness;
 use serde_json::json;
@@ -80,7 +82,10 @@ impl RemoteFrames for FakeWorker {
             prefetch: vec![],
         }));
         match out.into_iter().next() {
-            Some((FrameReply::Frame { width, height, ms, .. }, Some(rgba))) => pending.push((done, RemoteFrame { width, height, rgba, ms })),
+            Some((FrameReply::Frame { width, height, ms, half, .. }, Some(px))) => {
+                let pixels = if half { RemotePixels::F16(effectcraft_engine::remote::f16_bits(&px)) } else { RemotePixels::Rgba8(px) };
+                pending.push((done, RemoteFrame { width, height, pixels, ms }))
+            }
             other => done(Err(format!("{:?}", other.map(|o| o.0)))),
         }
     }
@@ -166,6 +171,60 @@ fn viewer_frames_render_remotely_from_project_diffs() {
     // Without slots the remote renderer is unusable (frames render here again).
     frames.set_remote(Some(Arc::new(FakeWorker::new(&s, 0))));
     assert!(!frames.remote_active());
+}
+
+/// 32 bpc frames rendered without the HDR step come back from the frame worker as half floats,
+/// bit for bit what the page renders, values above white kept, so the viewer's exposure acts on
+/// the full range in the browser too (#3346); the worker's disk entry reads back the same.
+#[test]
+fn half_float_frames_come_back_from_the_worker_with_their_range() {
+    let mut s = Session::default();
+    let cid = ItemId(s.execute("comp.new", json!({"width": 16, "height": 8, "duration": 1})).unwrap()["comp"].as_u64().unwrap());
+    s.execute("file.projectSettings", json!({"bitDepth": 32, "workingSpace": "srgb", "hdr": "compand"})).unwrap();
+    let lid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("effect.apply", json!({"layers": [lid], "effect": "Exposure"})).unwrap();
+    s.execute("prop.set", json!({"layer": lid, "path": "effects/#1/master/exposure", "value": 2.0})).unwrap();
+    let opts = RenderOpts { skip_hdr_step: true, ..Default::default() };
+    let key = FrameKey {
+        revision: s.revision,
+        content: effectcraft_ui_egui::frames::comp_content(&s.project, cid),
+        comp: cid.0,
+        frame: 0,
+        scale: 1000,
+        view: 0,
+        opts: 0,
+    };
+    let worker = Arc::new(FakeWorker::new(&s, 1));
+    let mut frames = Frames::default();
+    frames.set_remote(Some(worker.clone()));
+    frames.request_urgent(&source(&s), key, cid, Tick::ZERO, opts);
+    assert_eq!(frames.dispatch_remote(), 1);
+    worker.deliver();
+    let Some(FrameImage::CpuF16(got)) = frames.get(&key) else { panic!("a half-float frame") };
+    let FrameImage::CpuF16(want) = effectcraft_ui_egui::frames::cpu_frame(&s.render(cid, Tick::ZERO, opts), &s.project, &opts) else {
+        panic!("a half-float frame here too")
+    };
+    assert!(want.pixel(0).unwrap()[0] > 1.0, "over range, without the HDR step");
+    assert_eq!(got.bits(), want.bits());
+    assert_eq!(got.encoding, want.encoding);
+    // The worker stores the frame in the disk cache; the page reads it back as half floats.
+    let mut server = FrameServer::new(s.footage.clone(), s.expr.clone());
+    assert!(server.handle(rt(&Mirror::default().sync(s.revision, &s.project).unwrap())).is_empty());
+    let out = server.handle(rt(&FrameMsg::Render {
+        id: 1,
+        revision: s.revision,
+        comp: cid,
+        time: Tick::ZERO,
+        opts: Box::new(opts),
+        disk: Some(format!("{:032x}", 7u128)),
+        layers: false,
+        prefetch: vec![],
+    }));
+    let Some((FrameReply::Frame { width, height, half: true, .. }, Some(px))) = out.into_iter().next() else { panic!("a half-float reply") };
+    let files = server.take_files().expect("the frame's files");
+    let entry = effectcraft_engine::remote::disk_entry(true, width, height, &px, &files, None).expect("stored");
+    let Some(RemoteFrame { pixels: RemotePixels::F16(bits), .. }) = RemoteFrame::from_disk_entry(&entry, None) else { panic!("half floats from disk") };
+    assert_eq!(bits, want.bits());
 }
 
 /// Holds offloaded jobs until the test runs them.

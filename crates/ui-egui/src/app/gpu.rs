@@ -24,7 +24,7 @@ impl EffectcraftApp {
     /// read frames back (its thread can't wait for the GPU), so there the viewer shows GPU frames
     /// directly whenever it draws them plainly (RGB, no exposure, no region of interest); the
     /// desktop reads them back (see [`frames::RenderSource::gpu_display`]).
-    fn gpu_display(&self) -> bool {
+    pub(crate) fn gpu_display(&self) -> bool {
         let v = &self.session.state.viewer;
         cfg!(target_arch = "wasm32")
             && v.channel == effectcraft_engine::viewer::Channel::Rgb

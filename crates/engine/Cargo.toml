@@ -42,6 +42,7 @@ rayon = { workspace = true }
 image = { workspace = true }
 web-time = { workspace = true }
 exr = { workspace = true }
+half = { workspace = true }
 
 [dev-dependencies]
 effectcraft-media = { workspace = true }

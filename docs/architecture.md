@@ -255,7 +255,7 @@ instead of skipping pixels (Viewer Zoom Quality More Accurate): GPU frames carry
 sampled trilinearly, CPU frames go up averaged down by the whole factor that leaves about one
 texel per screen pixel.
 
-32 bpc projects keep **half-float frames** on the desktop (`frames::F16Frame`, 8 bytes a pixel:
+32 bpc projects keep **half-float frames** (`frames::F16Frame`, 8 bytes a pixel:
 the RAM preview holds half as many as of 8-bit frames). They are rendered without Project
 Settings ▸ HDR (`RenderOpts::skip_hdr_step`), so the values above 1.0 stay. The viewer's
 **display pass** (`engine::viewer::DisplayPass`; on the GPU `ui-egui/src/display_gpu.rs` +
@@ -272,7 +272,13 @@ stay 8-bit with the HDR step applied when rendered; they go through the same pas
 a channel view or a display conversion applies, else they are drawn as they are. Panels that
 read the viewer's pixels as 8-bit (Video Preview, keyers, thumbnails) get the half-float frame
 converted on demand with the HDR step and without the exposure; the Info panel shows the
-frame's float values. The browser keeps 8-bit frames for now (its frame workers send RGBA8).
+frame's float values. The browser keeps 8-bit frames while the viewer draws plainly (no
+exposure, channel view, region of interest or Extended Viewer;
+`EffectcraftApp::f16_viewer_frames`): its GPU compositor then keeps frames on the GPU, finished
+with the HDR step. Otherwise its frame workers
+send half floats (`FrameReply::Frame` `half`), the Origin Private File System keeps them as
+half-float entries, and the pass runs on the page's device (WebGPU or WebGL2: a render pass);
+its 8-bit frames keep the CPU pass, byte for byte as before.
 
 A persistent **disk cache** (`render::disk_cache`, Settings ▸ Media & Disk Cache) backs both
 the layer cache and the viewer's RAM preview: layer buffers that were slow to render, every

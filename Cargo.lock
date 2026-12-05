@@ -2607,6 +2607,7 @@ dependencies = [
  "effectcraft-time",
  "effectcraft-track",
  "exr",
+ "half",
  "image",
  "kurbo",
  "log",
@@ -3080,6 +3081,7 @@ dependencies = [
  "sys-locale",
  "tempfile",
  "toml",
+ "wasm-bindgen-futures",
  "web-time",
 ]
 
