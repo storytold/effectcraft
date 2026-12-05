@@ -383,6 +383,79 @@ fn file_dialogs_wait_for_their_answer() {
     assert!(s.script_ui.windows.is_empty() && s.script_ui.file_dialogs.is_empty());
 }
 
+/// #3241: what the user picks in a script's file dialog is readable by that script without
+/// Allow Scripts to Write Files (read, exists, a picked folder's contents); nothing else outside
+/// the project is, no other script can read it, and a picked save path is still not writable.
+#[test]
+fn files_picked_in_a_file_dialog_can_be_read_by_their_script() {
+    let dir = std::env::temp_dir().join(format!("ec-script-picked-{}", std::process::id()));
+    let (proj, media) = (dir.join("proj"), dir.join("media"));
+    std::fs::create_dir_all(&proj).unwrap();
+    std::fs::create_dir_all(&media).unwrap();
+    for name in ["song.txt", "other.txt"] {
+        std::fs::write(dir.join(name), name).unwrap();
+    }
+    std::fs::write(media.join("in.txt"), "in media").unwrap();
+    let q = |p: std::path::PathBuf| serde_json::to_string(&p.to_string_lossy()).unwrap();
+    let mut s = session();
+    s.path = Some(proj.join("p.ecproj").to_string_lossy().to_string());
+    s.script_ui.answers_file_dialogs = true;
+    // Reads a File: its text, or "refused" when opening it throws.
+    const PEEK: &str = r#"function peek(f) { try { f.open("r"); var t = f.read(); f.close(); return t; } catch (e) { return "refused"; } }"#;
+    let code = format!(
+        r#"{PEEK}
+        var song = File.openDialog("Pick"); var folder = Folder.selectDialog("Pick a folder"); var target = File.saveDialog("Save as");
+        var wrote; try {{ target.open("w"); target.write("x"); target.close(); wrote = true; }} catch (e) {{ wrote = false; }}
+        JSON.stringify([song.exists, peek(song), peek(new File({other})), folder.getFiles().length, peek(new File({inside})), wrote])"#,
+        other = q(dir.join("other.txt")),
+        inside = q(media.join("in.txt")),
+    );
+    let answer = |s: &mut Session, path: std::path::PathBuf| s.execute("scriptui.fileDialog", json!({"paths": [path.to_string_lossy()]})).unwrap();
+    let o = run_code(&mut s, &code, "pick.jsx");
+    assert!(o.waiting, "{o:?}");
+    answer(&mut s, dir.join("song.txt"));
+
+    // The pick belongs to the script that asked: another script, run while it still waits, can't read it
+    let other = format!("{PEEK} peek(new File({}))", q(dir.join("song.txt")));
+    let o = run_code(&mut s, &other, "other.jsx");
+    assert_eq!(o.result, json!("refused"), "{o:?}");
+
+    answer(&mut s, media.clone());
+    let r = answer(&mut s, dir.join("saved.txt"));
+    assert_eq!(r["result"], json!(r#"[true,"song.txt","refused",1,"in media",false]"#), "{r}");
+    assert!(!dir.join("saved.txt").exists());
+    // Nor after the script ended
+    let later = format!("{PEEK} peek(new File({})) + peek(new File({}))", q(dir.join("song.txt")), q(media.join("in.txt")));
+    let o = run_code(&mut s, &later, "later.jsx");
+    assert_eq!(o.result, json!("refusedrefused"), "{o:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3241: a file picked in an open dialog grants that path only. When a folder stands at the
+/// picked path (the file was replaced after the pick), what is inside it stays refused; only a
+/// folder dialog's pick grants its contents.
+#[test]
+fn a_picked_file_does_not_grant_what_is_inside_a_folder_at_its_path() {
+    let dir = std::env::temp_dir().join(format!("ec-script-picked-file-{}", std::process::id()));
+    let item = dir.join("item.txt");
+    std::fs::create_dir_all(&item).unwrap();
+    std::fs::write(item.join("private.txt"), "private").unwrap();
+    std::fs::create_dir_all(dir.join("proj")).unwrap();
+    let mut s = session();
+    s.path = Some(dir.join("proj").join("p.ecproj").to_string_lossy().to_string());
+    s.script_ui.answers_file_dialogs = true;
+    let inside = serde_json::to_string(&item.join("private.txt").to_string_lossy()).unwrap();
+    let code = format!(
+        r#"function peek(f) {{ try {{ f.open("r"); var t = f.read(); f.close(); return t; }} catch (e) {{ return "refused"; }} }}
+        File.openDialog("Pick"); peek(new File({inside}))"#
+    );
+    let o = run_code(&mut s, &code, "pick.jsx");
+    assert!(o.waiting, "{o:?}");
+    let r = s.execute("scriptui.fileDialog", json!({"paths": [item.to_string_lossy()]})).unwrap();
+    assert_eq!(r["result"], json!("refused"), "{r}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A script can't answer or close another script's waiting file dialog (it would take the dialog
 /// off the list and leave its script waiting for good): refused, and the window still closes.
 #[test]
