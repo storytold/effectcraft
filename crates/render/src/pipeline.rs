@@ -850,6 +850,8 @@ impl<'a> Renderer<'a> {
                 _ => None,
             })
         };
+        // An effect that is a no-op at its current values (Fill without invert or feather, VR
+        // Chromatic Aberrations at zero) doesn't force the cover either (#4158, #1913).
         if !adjustment && video().next().is_some() {
             if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
