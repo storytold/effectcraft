@@ -335,12 +335,7 @@ fn upload_texture(e: &Enc, width: u32, height: u32, format: wgpu::TextureFormat,
         usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
-    g.queue.write_texture(
-        wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-        bytemuck::cast_slice(data),
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(height) },
-        size,
-    );
+    g.write_texture(&texture, bytemuck::cast_slice(data), bytes_per_row);
     Some(GpuImage::new(texture, width, height))
 }
 

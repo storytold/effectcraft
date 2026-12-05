@@ -292,6 +292,44 @@ fn depth_effects_upload_one_z_channel_per_source_in_the_stack() {
     assert_eq!(after.upload_bytes - before.upload_bytes, (buf.img.data.len() * 16) as u64 + 2 * u64::from(w * h) * 4);
 }
 
+/// A layer whose EXR has more samples than its nominal width needs its aux scale adjusted.
+#[test]
+fn scaled_footage_reuses_one_staged_z_plane_for_the_layer() {
+    struct ScaledZ(Arc<AuxChannels>);
+    impl FootageSource for ScaledZ {
+        fn frame(&self, item: ItemId, f: &Footage, t: Tick) -> Option<Arc<Image>> {
+            Pattern.frame(item, f, t)
+        }
+        fn aux(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<AuxChannels>> {
+            Some(self.0.clone())
+        }
+    }
+
+    let Some(g) = gpu() else { return };
+    // 515 × 515 f32: large enough for staging, with rows that need copy padding.
+    let mut a = AuxChannels::new(515, 515, 1.0);
+    a.channels.push(("Z".into(), (0..515 * 515).map(|i| (i % 997) as f32).collect()));
+    let source = ScaledZ(Arc::new(a));
+    let mut s = Scene::new(BitDepth::Bpc32);
+    let mut layer = s.footage(103, 103);
+    s.effect(&mut layer, "ec.3d.depthmatte", &[("depth", n(320.0))]);
+    s.effect(&mut layer, "ec.3d.fog3d", &[("fogEndDepth", n(900.0))]);
+    s.push(layer);
+    let cpu = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+    let mut r = Renderer::new(&s.p, &source, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    let copies = g.ctx.upload_staging().copies();
+    for _ in 0..2 {
+        let before = g.ctx.transfer_stats();
+        let out = g.render(&r, s.cid, Tick::ZERO).expect("GPU renders the footage layer");
+        let d = diff(&cpu, &out, tolerance(BitDepth::Bpc32));
+        assert_eq!(d.over, 0, "max {}, worst {:?}", d.max, d.worst);
+        assert_eq!(g.ctx.transfer_stats().uploads - before.uploads, 2, "the footage picture and its scaled Z plane");
+        let _ = g.ctx.poll_readbacks(wgpu::PollType::wait_indefinitely());
+    }
+    assert!(g.ctx.upload_staging().copies() > copies, "the large Z upload reuses a staging buffer");
+}
+
 #[test]
 fn ids_and_cryptomatte() {
     case("ec.3d.idmatte", &[("idSelection", n(2.0))]);

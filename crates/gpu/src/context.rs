@@ -1769,15 +1769,20 @@ impl GpuContext {
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
-        if !self.upload_staging.write(&self.device, &self.queue, img, &g.texture) {
+        self.write_texture(&g.texture, bytemuck::cast_slice(&img.data), img.width * 16);
+        Some(g)
+    }
+
+    /// Write tightly packed rows to a 2D texture, reusing a staging buffer for large uploads.
+    pub(crate) fn write_texture(&self, texture: &wgpu::Texture, data: &[u8], bytes_per_row: u32) {
+        if !self.upload_staging.write(&self.device, &self.queue, texture, data, bytes_per_row) {
             self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo { texture: &g.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                bytemuck::cast_slice(&img.data),
-                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(img.width * 16), rows_per_image: Some(img.height) },
-                wgpu::Extent3d { width: img.width, height: img.height, depth_or_array_layers: 1 },
+                texture.as_image_copy(),
+                data,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(bytes_per_row), rows_per_image: Some(texture.height()) },
+                texture.size(),
             );
         }
-        Some(g)
     }
 
     /// Upload a decoded footage picture once while the footage source keeps it: every layer
