@@ -245,6 +245,49 @@ pub(crate) fn modal_fit(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &
     modal_fit_placed(ctx, title, size, t, Placement::default(), body);
 }
 
+/// [`modal_fit`] that remembers a user-dragged size (clamped to `[min_size, modal_space]`) via a
+/// bottom-right resize grip.
+fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, min_size: egui::Vec2, t: &Tokens, body: impl FnOnce(&mut egui::Ui, f32)) {
+    let space = modal_space(ctx);
+    let id = egui::Id::unique(("modal", title));
+    let size_id = id.with("size");
+    let min_clamped = min_size.min(space);
+    let stored = ctx.data(|d| d.get_temp::<egui::Vec2>(size_id)).unwrap_or(default_size);
+    let mut size = stored.clamp(min_clamped, space);
+    let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+    ctx.data_mut(|d| d.insert_temp(modal_pass_id(), pass));
+    let offset_id = id.with("offset");
+    let room = ((ctx.content_rect().size() - size) * 0.5).max(vec2(0.0, 0.0));
+    let offset = ctx.data(|d| d.get_temp::<egui::Vec2>(offset_id)).unwrap_or(vec2(0.0, 0.0)).clamp(-room, room);
+    let mut outer_rect = Rect::NOTHING;
+    egui::Modal::new(id)
+        .area(egui::Modal::default_area(id).anchor(Align2::CENTER_CENTER, offset))
+        .backdrop_color(Color32::from_black_alpha(120))
+        .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).fill(t.panel_bg).inner_margin(egui::Margin::same(18)))
+        .show(ctx, |ui| {
+            ui.set_width((size.x - 36.0).max(120.0));
+            ui.set_min_height((size.y - 36.0).max(120.0));
+            let head = ui.label(egui::RichText::new(tr(title)).font(Tokens::semibold(15.0)).color(t.tab_text_active));
+            let row = Rect::from_x_y_ranges(ui.max_rect().x_range(), head.rect.y_range());
+            let grip = ui.interact(row, id.with("grip"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::Grab);
+            if grip.dragged() {
+                let moved = (offset + grip.drag_delta()).clamp(-room, room);
+                ui.ctx().data_mut(|d| d.insert_temp(offset_id, moved));
+            }
+            ui.add_space(10.0);
+            let title_h = ui.cursor().top() - ui.min_rect().top();
+            body(ui, (size.y - 36.0 - title_h).max(40.0));
+            outer_rect = ui.min_rect().expand(18.0);
+            let corner = Rect::from_min_size(outer_rect.max - vec2(16.0, 16.0), vec2(16.0, 16.0));
+            let resize = ui.interact(corner, id.with("resize"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            if resize.dragged() {
+                size = (size + resize.drag_delta()).clamp(min_clamped, space);
+                ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
+            }
+            crate::color_picker::note_overlay(ui.ctx(), outer_rect);
+        });
+}
+
 /// [`modal_fit`] at `place`.
 pub(crate) fn modal_fit_placed(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &Tokens, place: Placement, body: impl FnOnce(&mut egui::Ui, f32)) {
     let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
@@ -344,8 +387,8 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut close = false;
     let mut cmd: Option<&str> = None;
     let tab_id = egui::Id::unique("about_tab");
-    // Wide enough for every Contributors column at its natural width (modals shrink to the window).
-    modal(ctx, "About EffectCraft", vec2(820.0, 520.0), t, |ui| {
+    // Wide enough for every Contributors column at its natural width, and resizable by its corner.
+    modal_resizable(ctx, "About EffectCraft", vec2(900.0, 560.0), vec2(560.0, 360.0), t, |ui, body_h| {
         let mut tab = ui.data_mut(|d| d.get_temp::<usize>(tab_id)).unwrap_or(0);
         ui.horizontal(|ui| {
             for (i, (label, id)) in ABOUT_TABS.iter().enumerate() {
@@ -360,7 +403,7 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.separator();
         match tab {
             1 | 2 => {
-                let h = CREDITS_HEIGHT.min(ui.available_height().max(120.0));
+                let h = (body_h - 68.0).max(CREDITS_HEIGHT.min(body_h).max(120.0));
                 ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
                     ui.set_max_height(h);
                     if tab == 1 {
