@@ -251,8 +251,9 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
-- `scripting.allowScriptsWriteFiles`: the scripting file / network gate: `File` and `Folder` writes
-  and reads outside the project's folder, TCP connections through `Socket`, and `File.execute()`
+- `scripting.allowScriptsWriteFiles`: the scripting file / network gate: every `File` and `Folder`
+  write, reads outside the project's folder, TCP connections through `Socket` (desktop only; the
+  web version has no sockets), and `File.execute()`
 - `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
 - `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
   `scripting.autoComplete` (Tab accepts), `scripting.bracketMatching`, `scripting.wordWrap`:
