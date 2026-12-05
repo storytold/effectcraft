@@ -498,6 +498,46 @@ fn timeline_and_project_columns_move_with_the_focused_headers_arrow_keys() {
 }
 
 #[test]
+fn timeline_previous_key_stays_clickable_when_its_column_follows_name() {
+    use effectcraft_engine::time::Tick;
+
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, opacity) = (layer.id.0, layer.props.prop("transform/opacity").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    for (time, value) in [(0.0, 0), (1.0, 100)] {
+        h.state_mut().session.execute("prop.addKey", json!({"layer": lid, "prop": opacity, "time": time, "value": value})).unwrap();
+    }
+    for column in ["comment", "switches", "modes", "parent"] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": false})).unwrap();
+    }
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.opacity", json!({})).unwrap();
+
+    for (column, switches) in [("keys", false), ("keys", true), ("av", false)] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "keys", "visible": column == "keys"})).unwrap();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": true})).unwrap();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": "switches", "visible": switches})).unwrap();
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": column, "before": "comment"})).unwrap();
+        h.state_mut().session.set_time(Tick::from_seconds_f64(1.0));
+        h.run_steps(4);
+
+        let name = rect(&h, "timeline.header.name");
+        let header = rect(&h, &format!("timeline.header.{column}"));
+        let toggle = rect(&h, &format!("timeline.prop.{opacity}.addKey"));
+        let previous = toggle.center() - vec2(16.0, 0.0);
+        let editor = rect(&h, &format!("timeline.prop.{opacity}.value"));
+        let property_name = rect(&h, &format!("timeline.prop.{opacity}.name"));
+        assert!(header.min.x >= name.max.x - 1.0 && previous.x > header.min.x && previous.x < header.max.x);
+        assert!(editor.min.x > toggle.max.x, "{column}: the editor clears the navigator");
+        assert!(property_name.max.x < previous.x, "{column}: the name target clears the navigator");
+
+        click(&mut h, previous);
+        assert_eq!(h.state().session.time(), Tick::ZERO, "{column}: previous key moves the playhead");
+    }
+}
+
+#[test]
 fn timeline_pick_whip_between_name_and_values_leaves_the_wide_editor_clickable() {
     let mut h = harness(1400.0);
     let ctx = h.ctx.clone();

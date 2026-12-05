@@ -415,7 +415,8 @@ const STRETCH_W: f32 = 60.0;
 const PARENT_W: f32 = 116.0;
 const PROPERTY_WHIP_CENTER: f32 = 9.0;
 const PROPERTY_WHIP_SIZE: f32 = 15.0;
-const PROPERTY_WHIP_GAP: f32 = 4.0;
+const PROPERTY_NAME_OFFSET: f32 = 12.0;
+const PROPERTY_VALUE_GAP: f32 = 4.0;
 const PROPERTY_POPUP_W: f32 = 150.0;
 const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
 const PROPERTY_VECTOR_SEPARATOR_W: f32 = 8.0;
@@ -608,9 +609,9 @@ impl Vis {
         if let Some(parent) = values.iter().position(|id| *id == "parent") {
             let parent_x: f32 = values[..parent].iter().map(|id| self.width(id)).sum();
             let whip_left = parent_x + PROPERTY_WHIP_CENTER - PROPERTY_WHIP_SIZE / 2.0;
-            if whip_left < PROPERTY_POPUP_W + PROPERTY_WHIP_GAP {
+            if whip_left < PROPERTY_POPUP_W + PROPERTY_VALUE_GAP {
                 let whip_right = parent_x + PROPERTY_WHIP_CENTER + PROPERTY_WHIP_SIZE / 2.0;
-                needed = needed.max(whip_right + PROPERTY_WHIP_GAP + PROPERTY_POPUP_W);
+                needed = needed.max(whip_right + PROPERTY_VALUE_GAP + PROPERTY_POPUP_W);
             }
         }
         (needed - room).max(0.0)
@@ -2414,11 +2415,13 @@ fn expr_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx
 fn prop_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>) {
     let RowKind::Prop { uid } = &rc.row.kind else { return };
     let Some(prop) = rc.layer.props.find(*uid) else { return };
+    let keys = prop_key_rects(&g.tl.cw, prop, rc.cy);
+    let navigator = keys.map(|[prev, _, next]| prev.union(next)).filter(|rect| rect.min.x >= g.tl.cw.name_end);
     prop_background(app, g, rc, prop);
-    prop_key_navigator(app, ui, g, rc, prop);
+    prop_key_navigator(app, ui, g, rc, prop, keys);
     prop_stopwatch(app, ui, g, rc, prop);
-    let name_x = prop_name(app, ui, g, rc, prop);
-    prop_value_cell(app, ui, g, rc, ectx, prop, name_x);
+    prop_name(app, ui, g, rc, prop, navigator);
+    prop_value_cell(app, ui, g, rc, ectx, prop, navigator);
     prop_expression_hint(app, ui, g, rc, prop);
     if !g.graph_on {
         for k in &prop.keys {
@@ -4443,29 +4446,34 @@ fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Pro
     gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, t.tl_bg);
 }
 
+/// The three keyframe controls, in the Keys column or the A/V column when Keys is hidden.
+fn prop_key_rects(cw: &Cols, prop: &Property, cy: f32) -> Option<[Rect; 3]> {
+    if !prop.is_animated() || !(cw.vis.keys || cw.vis.av) {
+        return None;
+    }
+
+    let x = if cw.vis.keys { cw.keys + 12.0 } else { cw.av + 18.0 };
+    Some([
+        Rect::from_center_size(pos2(x, cy), vec2(12.0, 14.0)),
+        Rect::from_center_size(pos2(x + 16.0, cy), vec2(14.0, 14.0)),
+        Rect::from_center_size(pos2(x + 32.0, cy), vec2(12.0, 14.0)),
+    ])
+}
+
 /// The keyframe navigator (previous, toggle, next).
-fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, prop: &Property) {
+fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, prop: &Property, keys: Option<[Rect; 3]>) {
     let t = g.tl.t;
     let time = g.tl.time;
     let fr = g.tl.fr;
-    let vis = g.tl.vis;
-    let cw = &g.tl.cw;
     let actions = &mut g.tl.actions;
     let lp = g.lp.clone();
     let ui_actions = &mut g.ui_actions;
     let layer = rc.layer;
-    let cy = rc.cy;
     let uid = &prop.uid;
 
-    // Keyframe navigator (in the A/V column, like AE).
-    // (in the Keys column when it is shown).
-    if prop.is_animated() && (vis.keys || vis.av) {
+    if let Some([prev, mid, next]) = keys {
         let lt = layer.layer_time(time);
         let at_key = effectcraft_engine::keyframe::key_at(&prop.keys, lt).is_some();
-        let nav_x = if vis.keys { cw.keys + 12.0 } else { cw.av + 18.0 };
-        let prev = Rect::from_center_size(pos2(nav_x, cy), vec2(12.0, 14.0));
-        let mid = Rect::from_center_size(pos2(nav_x + 16.0, cy), vec2(14.0, 14.0));
-        let next = Rect::from_center_size(pos2(nav_x + 32.0, cy), vec2(12.0, 14.0));
         icons::paint(&lp, prev.shrink(2.0), Icon::ChevronLeft, t.text_dim);
         icons::paint(&lp, next.shrink(2.0), Icon::ChevronRight, t.text_dim);
         let kc = if at_key { t.keyframe_selected } else { Color32::TRANSPARENT };
@@ -4536,8 +4544,8 @@ fn prop_stopwatch(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
     }
 }
 
-/// The property name; returns its x.
-fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, prop: &Property) -> f32 {
+/// The property name and its selection and drag target.
+fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, prop: &Property, navigator: Option<Rect>) {
     let t = g.tl.t;
     let cid = g.tl.cid;
     let ctx = g.tl.ctx.clone();
@@ -4550,13 +4558,15 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
     let indent = rc.indent;
     let uid = &prop.uid;
 
-    let name_x = indent + 12.0;
+    let name_x = indent + PROPERTY_NAME_OFFSET;
     // 3D layers show Rotation as "Z Rotation" next to X/Y Rotation.
     let is_tr_rot = layer.transform().and_then(|t| t.get("rotation")).is_some_and(|r| r.uid == prop.uid);
     let base = if is_tr_rot && prop.name == "Rotation" && layer.is_3d() { "Z Rotation".to_string() } else { prop.name.clone() };
     let pname = if prop.has_expression() { format!("{base}  =") } else { base };
-    lp.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
-    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(cw.value_x - 2.0, r.max.y));
+    let name_right = navigator.map_or(cw.value_x - 2.0, |rect| (cw.value_x - 2.0).min(rect.min.x - PROPERTY_VALUE_GAP).max(name_x));
+    let name_rect = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_right, r.max.y));
+    let name_painter = if navigator.is_some() { lp.with_clip_rect(name_rect) } else { lp };
+    name_painter.text(pos2(name_x, cy), Align2::LEFT_CENTER, &pname, Tokens::ui(12.0), if prop.has_expression() { t.expr_text } else { t.text });
     let name_resp = ui.interact(name_rect, egui::Id::unique(("pname", uid)), Sense::click_and_drag());
     app.auto.add(&format!("timeline.prop.{uid}.name"), name_rect, &prop.name);
     if name_resp.drag_started() {
@@ -4570,7 +4580,6 @@ fn prop_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
         actions.push(("prop.select".into(), json!({"layer": layer.id.0, "prop": uid, "add": ui.input(|i| i.modifiers.shift)})));
     }
     prop_context_menu(app, &ctx, &name_resp, cid, layer, prop, &mut *actions);
-    name_x
 }
 
 /// `prop`'s context menu ([`prop_menu`]) on `resp`, its name or its stopwatch. Its Add or
@@ -4592,7 +4601,7 @@ fn prop_context_menu(
 }
 
 /// The value editors and the property pick whip.
-fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, name_x: f32) {
+fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, navigator: Option<Rect>) {
     let vis = g.tl.vis;
     let cw = &g.tl.cw;
     let actions = &mut g.tl.actions;
@@ -4603,18 +4612,33 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let uid = &prop.uid;
 
     let value = ectx.value(layer, prop);
-    let mut vx = (cw.value_x + PROPERTY_WHIP_GAP).max(name_x + 120.0);
+    let start_x = (cw.value_x + PROPERTY_VALUE_GAP).max(rc.indent + PROPERTY_NAME_OFFSET + 120.0);
+    let mut vx = start_x;
     let whip = (vis.parent && !prop.static_only)
         .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));
-    if let Some(whip) = whip
-        && vx < whip.max.x + PROPERTY_WHIP_GAP
+    // Moving past one control can put the editor over the next one.
+    let mut controls = [whip, navigator];
+    if let (Some(whip), Some(navigator)) = (whip, navigator)
+        && navigator.min.x < whip.min.x
     {
-        let width = property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression()));
-        if vx + width > whip.min.x {
-            vx = whip.max.x + PROPERTY_WHIP_GAP;
-            let right = vx + width + PROPERTY_WHIP_GAP;
-            g.value_overflow = g.value_overflow.max(right - g.tl.outline_end);
+        controls.swap(0, 1);
+    }
+
+    let mut width = None;
+    for control in controls.into_iter().flatten() {
+        let next_x = control.max.x + PROPERTY_VALUE_GAP;
+        if vx < next_x {
+            let width = *width.get_or_insert_with(|| property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression())));
+            if vx + width > control.min.x {
+                vx = next_x;
+            }
         }
+    }
+    if let Some(width) = width
+        && vx > start_x
+    {
+        let right = vx + width + PROPERTY_VALUE_GAP;
+        g.value_overflow = g.value_overflow.max(right - g.tl.outline_end);
     }
 
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
