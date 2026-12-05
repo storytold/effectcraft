@@ -881,6 +881,8 @@ fn camera_from_view(s: &mut Session, p: &Value) -> Result<Value> {
         apply_camera(&mut l, &comp, &params, t, "camera.fromView")?;
         insert_layer(proj, st, cid, l)
     })?;
+    // The new camera is the one to look through, not a camera picked earlier for the main view.
+    views(s, cid).pick_camera(0, None);
     switch_view(s, cid, View3D::ActiveCamera);
     Ok(json!({"layer": id.0, "from": cur.id()}))
 }

@@ -362,6 +362,22 @@ fn undoing_a_picked_camera_lets_go_of_the_pick() {
     assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
 }
 
+/// #3273: Create Camera from 3D View switches back to Active Camera looking through the new
+/// camera, even when the main view had picked another camera by name before.
+#[test]
+fn camera_from_view_drops_the_picked_camera() {
+    let mut s = session();
+    s.execute("layer.newCamera", json!({"name": "Wide", "position": [100, 100, -500], "poi": [100, 100, 0]})).unwrap();
+    s.execute("layer.newCamera", json!({"name": "Tele", "position": [300, 200, -800], "poi": [300, 200, 0]})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    s.execute("view.3d.custom2", json!({})).unwrap();
+    let new = s.execute("camera.fromView", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let views = &s.state.views3d[&cid];
+    assert_eq!(views.through_camera(s.active_comp().unwrap(), s.time_of(cid), 0).map(|l| l.id.0), Some(new));
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+}
+
 #[test]
 fn camera_tools_edit_active_camera_with_undo() {
     let mut s = session();
