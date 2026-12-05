@@ -413,9 +413,11 @@ impl Confinement {
                 v => vec![v],
             };
             for p in paths {
+                // Match the ICC path normalization in the viewer command.
+                let path = p.as_str().map(|s| if id == "view.customRgb" { s.trim() } else { s });
                 // A Render Queue output may name a template instead of a file, but not one that
                 // is a drive, home or `file:` form: the render would resolve it elsewhere.
-                match p.as_str() {
+                match path {
                     // The engine trims each overflow folder and skips blank and non-string entries.
                     Some(s) if id == "renderQueue.setOverflowFolders" => {
                         if !s.trim().is_empty() {
@@ -424,7 +426,7 @@ impl Confinement {
                     }
                     None if id == "renderQueue.setOverflowFolders" => {}
                     // An empty `icc` takes the profile away.
-                    Some(s) if id == "view.customRgb" && s.trim().is_empty() => {}
+                    Some("") if id == "view.customRgb" => {}
                     Some(s) if matches!(id, "render.preRender" | "file.createProxy") && !looks_like_path(s) && !looks_absolute(s) => {}
                     Some(s) => {
                         gave_a_file |= v.is_string();
