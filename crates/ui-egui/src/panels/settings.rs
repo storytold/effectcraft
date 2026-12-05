@@ -1069,8 +1069,54 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
 }
 
 /// Draw the Settings dialog, including its translated page list and the selected page's controls.
+/// The Agents page's id: drawn by the shared Agents page, not from the engine's schema.
+pub(crate) const AGENTS_PAGE: &str = "agents";
+
+/// The Agents page: the shared page of the Craft apps over the saved agent settings, shown with the
+/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
+/// own). A change runs `agents.settings`, which saves it where `effectcraft-cli mcp` reads it.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>) {
+    use craft_automation::agents::AgentSettings;
+    use craft_automation::ui::agents::AgentsPage;
+    use craft_ui::patterns::preferences::SettingsDraft;
+    const KEY: &str = "integrations";
+    let Some(agents) = app.agents() else { return };
+    let (settings, status) = (agents.settings().clone(), agents.status().clone());
+    ui.label(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
+    ui.add_space(4.0);
+    let mut draft = SettingsDraft::default();
+    if draft.replace(&json!({ KEY: &settings })).is_err() {
+        return;
+    }
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
+    if out.browsing.is_some() {
+        // EffectCraft gives the shared page no file service yet: say so rather than do nothing.
+        app.ui.status = tr("Browse… isn't available on this page yet: type the folder's path.").to_string();
+    }
+    if !out.changed {
+        return;
+    }
+    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
+    acts.push(Act::Run(
+        crate::agents::SETTINGS_COMMAND.into(),
+        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+    ));
+}
+
+/// The Agents page, while this window takes agents and the suite's `AI-MCP` flag is on.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_page_entry(app: &EffectcraftApp) -> Option<Page> {
+    app.agents().is_some_and(crate::agents::Agents::mcp_flag).then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agents_page_entry(_: &EffectcraftApp) -> Option<Page> {
+    None
+}
+
 pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
-    let all = pages();
+    let all: Vec<Page> = pages().into_iter().chain(agents_page_entry(app)).collect();
     let mut page = app.dialog_state.settings_page.clone();
     if !all.iter().any(|p| p.id == page) {
         page = "general".into();
@@ -1195,7 +1241,12 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.label(RichText::new(crate::i18n::settings_page_title(p.title)).font(Tokens::semibold(14.0)).color(t.tab_text_active));
                 ui.add_space(6.0);
                 egui::ScrollArea::vertical().max_height((body_h - 30.0).max(0.0)).auto_shrink([false, false]).show(ui, |ui| {
-                    page_ui(app, ui, p, &cur, t, &mut acts);
+                    if p.id == AGENTS_PAGE {
+                        #[cfg(not(target_arch = "wasm32"))]
+                        agents_page(app, ui, t, &mut acts);
+                    } else {
+                        page_ui(app, ui, p, &cur, t, &mut acts);
+                    }
                 });
             });
         }
