@@ -972,9 +972,15 @@ fn opens_as_bundle(dir: &std::path::Path) -> bool {
 /// Reveal in Finder. A path that is not followed ([`crate::doc_path`]), or a folder that is not a
 /// plain folder after following links, is refused.
 pub(crate) fn reveal_url(s: &Session, stored: &str) -> std::result::Result<String, String> {
+    reveal_folder_url(s, stored, || format!("Missing footage: {stored}. Use File ▸ Dependencies ▸ Relink Missing Footage or Replace Footage."))
+}
+
+/// [`reveal_url`] for any file the project names; `missing` says what to do when the file is not
+/// there (footage asks to relink, a render output to render first).
+pub(crate) fn reveal_folder_url(s: &Session, stored: &str, missing: impl FnOnce() -> String) -> std::result::Result<String, String> {
     let path = s.stored_path(stored).map_err(|why| crate::doc_path::refusal(stored, why))?;
     if !s.services.exists(&path.to_string_lossy()) {
-        return Err(format!("Missing footage: {stored}. Use File ▸ Dependencies ▸ Relink Missing Footage or Replace Footage."));
+        return Err(missing());
     }
     let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).ok_or_else(|| format!("{stored} is not in a folder"))?;
     let real = std::fs::canonicalize(dir).map_err(|e| format!("cannot show the folder of {stored}: {e}"))?;

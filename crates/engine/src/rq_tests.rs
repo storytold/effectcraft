@@ -369,3 +369,41 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }
+
+#[test]
+fn reveal_output_opens_the_folder_of_the_rendered_file() {
+    // #4213: Reveal in Explorer / Finder for a render queue item shows where its render went.
+    let (mut s, _) = rq_session();
+    let dir = std::env::temp_dir().join(format!("effectcraft-rq-reveal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("reveal me.mp4");
+    let a = s.execute("renderQueue.add", json!({"output": out.to_string_lossy()})).unwrap();
+    let id = a["item"].as_u64().unwrap();
+    assert!(s.is_enabled("renderQueue.revealOutput"));
+    // Not rendered: nothing to show yet, and the error says so.
+    let err = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap_err().to_string();
+    assert!(err.contains("has not been rendered yet") && !err.contains("Output To"), "{err}");
+    s.execute("renderQueue.render", json!({})).unwrap();
+    assert_eq!(std::path::Path::new(s.project.render_queue[0].last_output.as_deref().unwrap()), out);
+    // The mock exporter writes nothing; the real one leaves the file here.
+    std::fs::write(&out, b"x").unwrap();
+    s.drain_events();
+    let r = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap();
+    assert_eq!(std::path::Path::new(r["path"].as_str().unwrap()), out);
+    let urls: Vec<String> = s.drain_events().into_iter().filter_map(|e| if let Event::OpenUrl(u) = e { Some(u) } else { None }).collect();
+    let folder = dir.file_name().unwrap().to_string_lossy().into_owned();
+    assert_eq!(urls.len(), 1, "{urls:?}");
+    assert!(urls[0].starts_with("file://") && urls[0].ends_with(&folder), "the output's folder: {urls:?}");
+    assert_eq!(r["url"], urls[0]);
+    // A render deleted since is reported as gone (not as never rendered), and nothing opens.
+    std::fs::remove_file(&out).unwrap();
+    let err = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap_err().to_string();
+    assert!(err.contains("is no longer there") && !err.contains("has not been rendered"), "{err}");
+    assert!(!s.drain_events().iter().any(|e| matches!(e, Event::OpenUrl(_))));
+    // An unknown item is an error, and an empty queue disables the command.
+    assert!(s.execute("renderQueue.revealOutput", json!({"item": id + 1000})).is_err());
+    s.execute("renderQueue.remove", json!({"item": id})).unwrap();
+    assert!(!s.is_enabled("renderQueue.revealOutput"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
