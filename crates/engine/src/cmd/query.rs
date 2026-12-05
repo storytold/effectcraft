@@ -103,10 +103,11 @@ fn segment(g: &PropGroup, i: usize) -> String {
     if n == 1 { m.to_string() } else { format!("{m}#{n}") }
 }
 
-fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, depth: usize, max_depth: usize) -> Value {
+fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, depth: usize, max_depth: usize, in_effect: bool) -> Value {
     let children: Vec<Value> = if depth >= max_depth {
         vec![]
     } else {
+        let children_in_effect = in_effect || (depth == 1 && l.effects().is_some_and(|effects| effects.uid == g.uid));
         g.children
             .iter()
             .enumerate()
@@ -127,12 +128,12 @@ fn group_json(g: &PropGroup, path: &str, l: &Layer, t: effectcraft_time::Tick, d
                         if let Some(e) = &p.expr {
                             o["expression"] = json!(e.text);
                         }
-                        if let Some(opts) = l.popup_options(p) {
+                        if let Some(opts) = l.popup_options_with_effect_parent(p, in_effect.then_some(g)) {
                             o["options"] = super::popup_options(&opts);
                         }
                         o
                     }
-                    Node::Group(g) => group_json(g, &cpath, l, t, depth + 1, max_depth),
+                    Node::Group(g) => group_json(g, &cpath, l, t, depth + 1, max_depth, children_in_effect),
                 }
             })
             .collect()
@@ -163,7 +164,7 @@ fn layer_tree(s: &mut Session, p: &Value) -> Result<Value> {
     let t = p.get("time").and_then(Value::as_f64).map(effectcraft_time::Tick::from_seconds_f64).unwrap_or_else(|| s.time());
     let mut o = layer_json(l, idx);
     o["time"] = json!(t.seconds());
-    o["properties"] = group_json(&l.props, "", l, t, 0, depth);
+    o["properties"] = group_json(&l.props, "", l, t, 0, depth, false);
     Ok(o)
 }
 
