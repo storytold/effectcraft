@@ -274,7 +274,7 @@ impl MaskDecoder {
         let (masks, iou, sam_tokens) = if multimask {
             (masks.narrow(1, 1, 3)?, iou.narrow(1, 1, 3)?, mask_tokens_out.narrow(1, 1, 3)?)
         } else {
-            let (m, i) = dynamic_single(&masks, &iou)?;
+            let (m, i, _) = dynamic_single(&masks, &iou)?;
             (m, i, mask_tokens_out.narrow(1, 0, 1)?)
         };
         Ok(DecoderOutput { masks, iou, sam_tokens, object_score })
@@ -282,8 +282,9 @@ impl MaskDecoder {
 }
 
 /// Single-mask output with the stability fallback (`_dynamic_multimask_via_stability`): if the
-/// first mask token's mask is unstable, use the best of the other three.
-fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor)> {
+/// first mask token's mask is unstable, use the best of the other three. Also returns the chosen
+/// mask token (0 to 3).
+pub(crate) fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor, usize)> {
     const DELTA: f32 = 0.05;
     const THRESH: f32 = 0.98;
     let single = masks.narrow(1, 0, 1)?;
@@ -293,11 +294,11 @@ fn dynamic_single(masks: &Tensor, iou: &Tensor) -> Result<(Tensor, Tensor)> {
     let area_u = logits.iter().filter(|v| **v > -DELTA).count() as f32;
     let stability = if area_u > 0.0 { area_i / area_u } else { 1.0 };
     if stability >= THRESH {
-        return Ok((single, single_iou));
+        return Ok((single, single_iou, 0));
     }
     let multi_iou = iou.narrow(1, 1, 3)?.flatten_all()?.to_vec1::<f32>()?;
     let best = multi_iou.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
-    Ok((masks.narrow(1, 1 + best, 1)?, iou.narrow(1, 1 + best, 1)?))
+    Ok((masks.narrow(1, 1 + best, 1)?, iou.narrow(1, 1 + best, 1)?, 1 + best))
 }
 
 #[cfg(test)]

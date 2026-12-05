@@ -217,3 +217,132 @@ impl Gpu {
         Ok(())
     }
 }
+
+/// What [`Gpu::ew`] does to each sum.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Post {
+    None,
+    Sigmoid,
+    Gelu,
+    /// Round to bfloat16 and back, as `to_dtype(BF16)` then `to_dtype(F32)` on the CPU.
+    Bf16,
+}
+
+/// How [`Gpu::resize_bilinear`] maps each resized value before its affine step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Map {
+    Value,
+    /// 1 where the value is above 0, else 0.
+    Positive,
+    Sigmoid,
+}
+
+/// A bilinear resize of one `h x w` plane read at `offset` to `oh x ow` (as candle's `upsample_bilinear2d` without
+/// aligned corners), each value mapped and then multiplied by `scale` and shifted by `shift`. With `constant`, the
+/// plane is taken to hold that value everywhere (nothing is read).
+#[derive(Clone, Copy, Debug)]
+pub struct Resize {
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+    pub offset: usize,
+    pub map: Map,
+    pub scale: f32,
+    pub shift: f32,
+    pub constant: Option<f32>,
+}
+
+impl Gpu {
+    /// `out[out.1 + i] = post(a[a.1 + i] + b[b.1 + i % b.2])` for `i < n` (without `b`, `post(a[a.1 + i])`). `b` may be
+    /// shorter than `n` and repeat with its period (a per-channel vector added to every row). `a` and `out` must be
+    /// different buffers.
+    pub fn ew(&self, a: (&Buf, usize), b: Option<(&Buf, usize, usize)>, out: (&Buf, usize), n: usize, post: Post) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        need(a.0, a.1 + n, "ew input")?;
+        need(out.0, out.1 + n, "ew output")?;
+        let dummy;
+        let (bb, b_off, period) = match b {
+            Some((buf, off, period)) => {
+                if period == 0 {
+                    return Err(Error::Input("ew: a period of 0".into()));
+                }
+                need(buf, off + period.min(n), "ew addend")?;
+                (buf, off, period)
+            }
+            None => {
+                dummy = self.upload(&[0.0]);
+                (&dummy, 0, 1)
+            }
+        };
+        let op = match post {
+            Post::None => 0,
+            Post::Sigmoid => 1,
+            Post::Gelu => 2,
+            Post::Bf16 => 3,
+        };
+        let flags = u32::from(b.is_some()) | (op << 1);
+        self.run(
+            "ew",
+            &[(0, a.0), (1, bb), (3, out.0)],
+            &[n32(n, "n")?, flags, n32(a.1, "offset")?, n32(b_off, "offset")?, n32(period, "period")?, n32(out.1, "offset")?],
+            items(n)?,
+        );
+        Ok(())
+    }
+
+    /// The pixel shuffle after a 2 x 2 stride-2 transposed convolution done as one matrix product: `y` is
+    /// `[h * w, co * 4]` (columns ordered channel, row, column of each 2 x 2 block), `out` is channels-last
+    /// `[2h, 2w, co]`, each value `y + bias + skip` (then GELU when asked).
+    pub fn shuffle2x2(&self, y: &Buf, bias: &Buf, skip: &Buf, out: &Buf, (h, w, co): (usize, usize, usize), gelu: bool) -> Result<()> {
+        let n = 4 * h * w * co;
+        need(y, n, "shuffle2x2 input")?;
+        need(bias, co, "shuffle2x2 bias")?;
+        need(skip, n, "shuffle2x2 skip")?;
+        need(out, n, "shuffle2x2 output")?;
+        self.run(
+            "shuffle2x2",
+            &[(0, y), (1, bias), (2, skip), (3, out)],
+            &[n32(n, "n")?, n32(h, "h")?, n32(w, "w")?, n32(co, "co")?, u32::from(gelu)],
+            items(n)?,
+        );
+        Ok(())
+    }
+
+    /// See [`Resize`]: `out` gets `oh * ow` values.
+    pub fn resize_bilinear(&self, src: &Buf, r: &Resize, out: &Buf) -> Result<()> {
+        let ((h, w), (oh, ow)) = (r.from, r.to);
+        if h == 0 || w == 0 {
+            return Err(Error::Input("resize of an empty plane".into()));
+        }
+        let n = oh * ow;
+        if r.constant.is_none() {
+            need(src, r.offset + h * w, "resize input")?;
+        }
+        need(out, n, "resize output")?;
+        let map = match r.map {
+            Map::Value => 0,
+            Map::Positive => 1,
+            Map::Sigmoid => 2,
+        };
+        self.run(
+            "resize_bilinear",
+            &[(0, src), (3, out)],
+            &[
+                n32(n, "n")?,
+                n32(h, "h")?,
+                n32(w, "w")?,
+                n32(oh, "oh")?,
+                n32(ow, "ow")?,
+                n32(r.offset, "offset")?,
+                map,
+                r.scale.to_bits(),
+                r.shift.to_bits(),
+                u32::from(r.constant.is_some()),
+                r.constant.unwrap_or(0.0).to_bits(),
+            ],
+            items(n)?,
+        );
+        Ok(())
+    }
+}

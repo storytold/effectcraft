@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use candle_core::{Device, Tensor};
 
-use super::{Act, Buf, GLinear, GNorm, Gpu, Matmul, Strides};
+use super::{Act, Buf, GLinear, GNorm, Gpu, Matmul, Post, Strides};
 use crate::memattn::{GRID, rope_tables};
 use crate::weights::Weights;
 use crate::{Error, Result};
@@ -142,9 +142,54 @@ impl GpuMemoryAttention {
             return Err(Error::Input(format!("memory length {rotated} is not a multiple of {n}")));
         }
         let flat = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.contiguous()?.flatten_all()?.to_vec1::<f32>()?) };
-        let mut x = g.upload(&flat(&(current + (current_pos * 0.1)?)?)?);
+        let x = g.upload(&flat(&(current + (current_pos * 0.1)?)?)?);
         let mem = g.upload(&flat(memory)?);
         let keys_in = g.upload(&flat(&(memory + memory_pos)?)?);
+        let out = self.layers(x, &mem, &keys_in, m, rotated)?;
+        g.flush()?;
+        Ok(Tensor::from_vec(g.download(&out)?, (n, DIM), &Device::Cpu)?)
+    }
+
+    /// As [`GpuMemoryAttention::forward`] with everything on the GPU: `current` is the frame's features `[4096, 256]`,
+    /// `current_pos` its position encoding already scaled by 0.1, `bank` the memory frames (their features and
+    /// their position encodings with the temporal one added, `[4096, 64]` each) and `pointers` the object pointer
+    /// tokens and those tokens plus their position encoding (`[P, 64]` each, on the CPU: a few kilobytes). The bank is
+    /// put together on the GPU; the result `[4096, 256]` stays there. The caller holds [`Gpu::exclusive`] and submits.
+    pub fn forward_bank(&self, current: &Buf, current_pos: &Buf, bank: &[BankFrame<'_>], pointers: Option<(&[f32], &[f32])>) -> Result<Buf> {
+        let g = &self.gpu;
+        let n = GRID * GRID;
+        if current.len < n * DIM || current_pos.len < n * DIM || bank.iter().any(|f| f.features.len < n * 64 || f.pos.len < n * 64) {
+            return Err(Error::Input("memory attention: a frame or memory buffer is smaller than its grid".into()));
+        }
+        let (tokens, keyed) = pointers.unwrap_or((&[], &[]));
+        if tokens.len() != keyed.len() || !tokens.len().is_multiple_of(64) {
+            return Err(Error::Input("memory attention: the object pointers must be whole 64-wide tokens with a position each".into()));
+        }
+        let rotated = bank.len() * n;
+        let m = rotated + tokens.len() / 64;
+        if m == 0 {
+            return Err(Error::Input("memory attention needs a memory".into()));
+        }
+        let x = g.zeros(n * DIM)?;
+        g.ew((current, 0), Some((current_pos, 0, n * DIM)), (&x, 0), n * DIM, Post::None)?;
+        let (mem, keys_in) = (g.zeros(m * 64)?, g.zeros(m * 64)?);
+        for (i, f) in bank.iter().enumerate() {
+            g.ew((f.features, 0), None, (&mem, i * n * 64), n * 64, Post::None)?;
+            g.ew((f.features, 0), Some((f.pos, 0, n * 64)), (&keys_in, i * n * 64), n * 64, Post::None)?;
+        }
+        if !tokens.is_empty() {
+            let (t, k) = (g.upload(tokens), g.upload(keyed));
+            g.ew((&t, 0), None, (&mem, rotated * 64), tokens.len(), Post::None)?;
+            g.ew((&k, 0), None, (&keys_in, rotated * 64), keyed.len(), Post::None)?;
+        }
+        self.layers(x, &mem, &keys_in, m, rotated)
+    }
+
+    /// The four layers and the final norm on `x` (the frame plus a tenth of its position encoding), against `m`
+    /// memory rows of which the first `rotated` get the rotary encoding. Queued only.
+    fn layers(&self, mut x: Buf, mem: &Buf, keys_in: &Buf, m: usize, rotated: usize) -> Result<Buf> {
+        let g = &self.gpu;
+        let n = GRID * GRID;
         let scores = g.zeros(n * n.max(m))?;
         for l in &self.layers {
             // self-attention over the frame
@@ -163,8 +208,8 @@ impl GpuMemoryAttention {
             g.linear(&q_in, n, &l.cross.q, &q, Act::None, None)?;
             let q = self.rope(&q, n, n)?;
             let (k, v) = (g.zeros(m * DIM)?, g.zeros(m * DIM)?);
-            g.linear(&keys_in, m, &l.cross.k, &k, Act::None, None)?;
-            g.linear(&mem, m, &l.cross.v, &v, Act::None, None)?;
+            g.linear(keys_in, m, &l.cross.k, &k, Act::None, None)?;
+            g.linear(mem, m, &l.cross.v, &v, Act::None, None)?;
             let k = self.rope(&k, m, rotated)?;
             let a = self.attention(&q, &k, &v, n, m, &scores)?;
             let x2 = g.zeros(n * DIM)?;
@@ -177,8 +222,13 @@ impl GpuMemoryAttention {
             g.linear(&hidden, n, &l.lin2, &x3, Act::None, Some(&x2))?;
             x = x3;
         }
-        let out = self.norm(&x, n, &self.final_ln)?;
-        g.flush()?;
-        Ok(Tensor::from_vec(g.download(&out)?, (n, DIM), &Device::Cpu)?)
+        self.norm(&x, n, &self.final_ln)
     }
+}
+
+/// One memory frame of a bank on the GPU: its features `[4096, 64]` and its position encoding with the temporal
+/// encoding of its place in the bank added.
+pub struct BankFrame<'a> {
+    pub features: &'a Buf,
+    pub pos: &'a Buf,
 }

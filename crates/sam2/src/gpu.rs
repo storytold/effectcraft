@@ -1,8 +1,8 @@
 // Original work for EffectCraft (wgpu compute kernels); the maths follows the Hugging Face
 // `transformers` SAM 2 implementation (Apache-2.0, see NOTICE).
-//! An optional GPU path for the heavy parts of SAM 2 (the Hiera backbone, the neck and the memory
-//! attention), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike, where candle has
-//! no backend for the first. The CPU path stays the reference: every kernel is tested against it,
+//! An optional GPU path for SAM 2 (the Hiera backbone, the neck, the memory attention, the mask
+//! decoder and the memory encoder), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike,
+//! where candle has no backend for the first. The CPU path stays the reference: every kernel is tested against it,
 //! and any GPU failure (no adapter, an out-of-memory error, a lost device) is an `Err` the caller
 //! answers by running the CPU path.
 
@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{Error, Result};
 
-const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"));
+const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"), include_str!("gpu/kernels_decoder.wgsl"));
 /// Words in a kernel's parameter block.
 const PARAM_WORDS: usize = 24;
 
@@ -324,6 +324,51 @@ impl Gpu {
         Ok(out)
     }
 
+    /// Copy several buffers back to the CPU (after submitting everything queued) with one submission and one wait.
+    pub fn download_many(&self, bufs: &[&Buf]) -> Result<Vec<Vec<f32>>> {
+        let sizes: Vec<u64> = bufs.iter().map(|b| b.len as u64 * 4).collect();
+        let total: u64 = sizes.iter().sum();
+        if total == 0 {
+            return Ok(bufs.iter().map(|_| vec![]).collect());
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            self.encoder.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        let mut at = 0;
+        for (b, bytes) in bufs.iter().zip(&sizes) {
+            if *bytes > 0 {
+                enc.copy_buffer_to_buffer(&b.buffer, 0, &staging, at, *bytes);
+            }
+            at += bytes;
+        }
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.take_error()?;
+        rx.recv().map_err(|_| Error::Compute("GPU readback never completed".into()))?.map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+        let out = {
+            let view = staging.get_mapped_range(..).map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+            let all = bytemuck::cast_slice::<u8, f32>(&view);
+            let mut parts = Vec::with_capacity(bufs.len());
+            let mut start = 0usize;
+            for b in bufs {
+                parts.push(all.get(start..start + b.len).map(<[f32]>::to_vec).ok_or_else(|| Error::Compute("GPU readback is short".into()))?);
+                start += b.len;
+            }
+            parts
+        };
+        staging.unmap();
+        Ok(out)
+    }
+
     /// Queue `C[b] = act(alpha * A[b] . B[b] + bias) (+ residual)`.
     pub fn matmul(&self, op: &Matmul<'_>) -> Result<()> {
         let (a, sa) = op.a;
@@ -441,10 +486,13 @@ fn split_k(m: usize, n: usize, k: usize, batch: usize) -> usize {
     k.div_ceil(k.div_ceil(splits).next_multiple_of(16))
 }
 
+pub mod decoder;
 pub mod encoder;
 pub mod memattn;
 pub mod memenc;
 mod ops;
+
+pub use ops::{Map, Post, Resize};
 
 /// A linear layer's weight `[out, in]` and bias `[out]` on the GPU.
 pub struct GLinear {

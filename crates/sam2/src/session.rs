@@ -5,19 +5,20 @@
 //! The video tracker: per-object memory banks, prompts on any frame, propagation forwards and
 //! backwards with streaming results and cancellation.
 
-use std::collections::{BTreeMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 use candle_core::{DType, Tensor};
 use candle_nn::{Linear, ops::sigmoid};
 
-use crate::decoder::FeedForward;
-use crate::gpu::Gpu;
-use crate::gpu::encoder::GpuEncoder;
-use crate::gpu::memattn::GpuMemoryAttention;
+use crate::decoder::{DecoderOutput, FeedForward};
+use crate::gpu::decoder::{Dense, GpuDecoder};
+use crate::gpu::encoder::{GpuEncoder, GpuFrame};
+use crate::gpu::memattn::{BankFrame, GpuMemoryAttention};
 use crate::gpu::memenc::GpuMemoryEncoder;
+use crate::gpu::{Buf, Gpu, Map, Post, Resize};
 use crate::memattn::MemoryAttention;
 use crate::memory::{Memory, MemoryEncoder};
 use crate::model::{Encoded, ImageModel};
@@ -96,14 +97,68 @@ pub enum Backend {
     Auto,
 }
 
-/// The GPU path: kernels for the backbone and memory attention. Device failures disable it;
-/// memory-attention budget limits fall back to the CPU for that call only.
+/// The GPU path: kernels for the backbone, the memory attention, the mask decoder and the memory encoder. A frame's
+/// features, its memory and everything in between stay on the GPU. Device failures disable it; budget limits (a
+/// buffer larger than the GPU allows) fall back to the CPU for that call only.
 struct GpuParts {
+    gpu: Arc<Gpu>,
     encoder: GpuEncoder,
     attention: GpuMemoryAttention,
     memory_encoder: GpuMemoryEncoder,
+    decoder: GpuDecoder,
+    /// The no-memory embedding `[256]`, added to a conditioning frame's features.
+    no_memory: Buf,
+    /// The position encoding of the frame's features as tokens `[4096, 256]`, times 0.1 (the memory attention's input).
+    current_pos: Buf,
+    /// The memory position encoding plus each temporal row, `[4096, 64]`, uploaded on first use.
+    memory_pos: Mutex<HashMap<usize, Buf>>,
     ok: AtomicBool,
     adapter: String,
+}
+
+/// A frame's features: on the GPU when it encoded the frame, and on the CPU once the CPU path needs them (encoded
+/// there, or read back).
+pub(crate) struct FrameFeatures {
+    gpu: Option<GpuFrame>,
+    cpu: OnceLock<CpuFeatures>,
+}
+
+/// The CPU path's features of a frame (NCHW).
+#[derive(Clone)]
+struct CpuFeatures {
+    /// Lowest-resolution level `[1, 256, 64, 64]` and its position encoding.
+    low: Tensor,
+    pos: Tensor,
+    high: (Tensor, Tensor),
+}
+
+impl CpuFeatures {
+    fn from_encoded(enc: Encoded) -> Result<CpuFeatures> {
+        let (low, pos) = match (enc.features.features.get(2), enc.features.positions.get(2)) {
+            (Some(l), Some(p)) => (l.clone(), p.clone()),
+            _ => return Err(Error::Compute("vision encoder returned too few levels".into())),
+        };
+        Ok(CpuFeatures { low, pos, high: enc.high })
+    }
+}
+
+/// The memory position encoding as tokens `[4096, 64]` (as [`MemoryEncoder::finish`] makes it).
+fn memory_pos() -> Result<Tensor> {
+    Ok(crate::neck::sine_position(32, GRID, GRID)?.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?)
+}
+
+/// `[1, C, H, W]` as tokens `[H * W, C]`.
+fn tokens(t: &Tensor) -> Result<Tensor> {
+    Ok(t.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?)
+}
+
+fn values(t: &Tensor) -> Result<Vec<f32>> {
+    Ok(t.contiguous()?.flatten_all()?.to_vec1::<f32>()?)
+}
+
+/// The index of the largest value (the first of equals); 0 when empty.
+fn argmax(v: &[f32]) -> usize {
+    v.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, x)| if *x > b.1 { (i, *x) } else { b }).0
 }
 
 /// The weights of everything the video tracker needs.
@@ -164,13 +219,24 @@ impl VideoModel {
 
     fn load_gpu(w: &Weights, image: &ImageModel) -> Result<GpuParts> {
         let gpu = Gpu::shared()?;
+        let current_pos = (tokens(&image.vision.neck.position(GRID, GRID)?)? * 0.1)?;
         Ok(GpuParts {
             encoder: GpuEncoder::load(gpu.clone(), w, image.vision.hiera.clone())?,
             attention: GpuMemoryAttention::load(gpu.clone(), w)?,
             memory_encoder: GpuMemoryEncoder::load(gpu.clone(), w)?,
+            decoder: GpuDecoder::load(gpu.clone(), w, &image.prompt.image_positions()?)?,
+            no_memory: gpu.upload(&values(image.no_memory())?),
+            current_pos: gpu.upload(&values(&current_pos)?),
+            memory_pos: Mutex::default(),
             ok: AtomicBool::new(true),
             adapter: gpu.adapter_name().to_string(),
+            gpu,
         })
+    }
+
+    /// The GPU path, while it works.
+    fn gpu_on(&self) -> Option<&GpuParts> {
+        self.gpu.as_ref().filter(|g| g.ok.load(Ordering::Relaxed))
     }
 
     /// The device the heavy parts run on now: the GPU's name, or "CPU".
@@ -189,12 +255,158 @@ impl VideoModel {
         }
     }
 
-    fn gpu_failed(&self, what: &str, e: &Error) {
+    pub(crate) fn gpu_failed(&self, what: &str, e: &Error) {
         if let Some(g) = &self.gpu
             && g.ok.swap(false, Ordering::Relaxed)
         {
             log::warn!("SAM 2 {what} failed on the GPU ({e}); the CPU takes over");
         }
+    }
+
+    /// Encode a normalised `[1, 3, 1024, 1024]` frame: on the GPU if it is working, the features left there, else on the
+    /// CPU.
+    pub(crate) fn frame_features(&self, pixels: &Tensor) -> Result<FrameFeatures> {
+        if let Some(g) = self.gpu_on() {
+            match g.encoder.encode_frame(pixels) {
+                Ok(f) => return Ok(FrameFeatures { gpu: Some(f), cpu: OnceLock::new() }),
+                Err(e) => self.gpu_failed("encoding", &e),
+            }
+        }
+        let cpu = OnceLock::new();
+        let _ = cpu.set(CpuFeatures::from_encoded(self.image.encode(pixels)?)?);
+        Ok(FrameFeatures { gpu: None, cpu })
+    }
+
+    /// A frame's features on the CPU: kept there, or read back from the GPU, or (when the GPU cannot give them back)
+    /// encoded again from `pixels` on the CPU.
+    fn cpu_features(&self, f: &FrameFeatures, pixels: impl FnOnce() -> Result<Tensor>) -> Result<CpuFeatures> {
+        if let Some(c) = f.cpu.get() {
+            return Ok(c.clone());
+        }
+        if let (Some(gf), Some(g)) = (f.gpu.as_ref(), self.gpu.as_ref()) {
+            match self.read_back(g, gf) {
+                Ok(c) => {
+                    let _ = f.cpu.set(c.clone());
+                    return Ok(c);
+                }
+                Err(e) => self.gpu_failed("reading features back", &e),
+            }
+        }
+        let c = CpuFeatures::from_encoded(self.image.encode(&pixels()?)?)?;
+        let _ = f.cpu.set(c.clone());
+        Ok(c)
+    }
+
+    fn read_back(&self, g: &GpuParts, f: &GpuFrame) -> Result<CpuFeatures> {
+        let gpu = &g.gpu;
+        let back = {
+            let _turn = gpu.exclusive();
+            gpu.download_many(&[&f.low, &f.s0, &f.s1])?
+        };
+        let nchw = |v: &[f32], (h, w): (usize, usize), c: usize| -> Result<Tensor> {
+            Ok(Tensor::from_slice(v, (1, h, w, c), &candle_core::Device::Cpu)?.permute((0, 3, 1, 2))?.contiguous()?)
+        };
+        let [low, s0, s1] = f.sizes;
+        match back.as_slice() {
+            [l, a, b] => {
+                Ok(CpuFeatures { low: nchw(l, low, 256)?, pos: self.image.vision.neck.position(GRID, GRID)?, high: (nchw(a, s0, 32)?, nchw(b, s1, 64)?) })
+            }
+            _ => Err(Error::Compute("the features' readback is incomplete".into())),
+        }
+    }
+
+    /// The memory position encoding with temporal row `row` added, on the GPU.
+    fn memory_pos_gpu(&self, g: &GpuParts, row: usize) -> Result<Buf> {
+        let mut map = g.memory_pos.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(b) = map.get(&row) {
+            return Ok(b.clone());
+        }
+        let buf = g.gpu.upload(&values(&memory_pos()?.broadcast_add(&self.temporal(row)?)?)?);
+        map.insert(row, buf.clone());
+        Ok(buf)
+    }
+
+    /// Row `row` of the temporal position table `[1, 64]`.
+    fn temporal(&self, row: usize) -> Result<Tensor> {
+        let v = self.temporal_pos.get(row * 64..(row + 1) * 64).ok_or_else(|| Error::Weights("temporal position table".into()))?;
+        Ok(Tensor::from_slice(v, (1, 64), &candle_core::Device::Cpu)?)
+    }
+
+    /// A click on an encoded frame: the logits `[256 * 256]` of the best mask (by predicted IoU).
+    pub(crate) fn click(&self, f: &FrameFeatures, p: &Prompt, multimask: bool, pixels: impl FnOnce() -> Result<Tensor>) -> Result<Vec<f32>> {
+        let sparse = self.image.prompt.sparse(p)?;
+        if let (Some(gf), Some(g)) = (f.gpu.as_ref(), self.gpu_on()) {
+            let gpu = &g.gpu;
+            let run = || -> Result<DecoderOutput> {
+                let _turn = gpu.exclusive();
+                let n = GRID * GRID * 256;
+                let image = gpu.zeros(n)?;
+                gpu.ew((&gf.low, 0), Some((&g.no_memory, 0, 256)), (&image, 0), n, Post::None)?;
+                Ok(g.decoder.decode(&image, Dense::Empty, &values(&sparse)?, &gf.s0, &gf.s1, multimask)?.out)
+            };
+            match run() {
+                Ok(out) => return best_logits(&out),
+                Err(Error::Budget(reason)) => log::info!("SAM 2 decoding on the CPU for this click: {reason}"),
+                Err(e) => self.gpu_failed("decoding", &e),
+            }
+        }
+        let c = self.cpu_features(f, pixels)?;
+        let image = c.low.broadcast_add(self.image.no_memory())?;
+        best_logits(&self.image.decode_embedded(&image, &c.high, &sparse, &self.image.prompt.dense_empty()?, multimask)?)
+    }
+
+    /// Mask logits `[256 * 256]` as the probability of every pixel of a `w x h` frame (bilinear, then sigmoid): on the
+    /// GPU if it is working, else on the CPU.
+    pub(crate) fn probability(&self, logits: &[f32], w: usize, h: usize) -> Result<Vec<f32>> {
+        let side = 4 * GRID;
+        if logits.len() != side * side {
+            return Err(Error::Input(format!("{} mask logits are not {side} x {side}", logits.len())));
+        }
+        if let Some(g) = self.gpu_on() {
+            let gpu = &g.gpu;
+            let run = || -> Result<Vec<f32>> {
+                let _turn = gpu.exclusive();
+                let out = gpu.zeros(w.checked_mul(h).ok_or_else(|| Error::Input("frame size overflows".into()))?)?;
+                let r = Resize { from: (side, side), to: (h, w), offset: 0, map: Map::Sigmoid, scale: 1.0, shift: 0.0, constant: None };
+                gpu.resize_bilinear(&gpu.upload(logits), &r, &out)?;
+                gpu.download(&out)
+            };
+            match run() {
+                Ok(v) => return Ok(v),
+                Err(Error::Budget(reason)) => log::info!("SAM 2 mask resize on the CPU for this frame: {reason}"),
+                Err(e) => self.gpu_failed("resizing a mask", &e),
+            }
+        }
+        let t = Tensor::from_slice(logits, (1, 1, side, side), &candle_core::Device::Cpu)?;
+        Ok(candle_nn::ops::sigmoid(&t.upsample_bilinear2d(h, w, false)?)?.flatten_all()?.to_vec1::<f32>()?)
+    }
+
+    /// The mask a step keeps (`[1, 1, 256, 256]`, `-1024` everywhere when the object is absent) and the rest of its
+    /// choice: the best mask by predicted IoU of three, or the one of a single-mask output.
+    fn choose(&self, out: &DecoderOutput, multimask: bool) -> Result<(Choice, Tensor)> {
+        let score = scalar(&out.object_score)?;
+        let present = score > 0.0;
+        let ious = out.iou.flatten_all()?.to_vec1::<f32>()?;
+        let best = if multimask { argmax(&ious) } else { 0 };
+        let low = out.masks.narrow(1, best, 1)?;
+        let low = if present { low } else { Tensor::full(NO_OBJECT, low.dims(), low.device())? };
+        let token = if multimask { out.sam_tokens.narrow(1, best, 1)? } else { out.sam_tokens.narrow(1, 0, 1)? }.squeeze(1)?;
+        let pointer = if present { self.pointer_proj.forward(&token)? } else { self.no_object_pointer.clone() };
+        Ok((Choice { best, present, score, iou: ious.get(best).copied().unwrap_or(0.0), pointer }, low))
+    }
+
+    /// A mask prompt's decode (for the pointer) and memory on the GPU: `dense` is the prompt encoder's embedding of the
+    /// mask `[1, 256, 64, 64]`, `high` the scaled mask `[1, 1, 1024, 1024]`.
+    fn mask_prompt_gpu(&self, g: &GpuParts, f: &GpuFrame, dense: &Tensor, high: &Tensor, present: bool) -> Result<(DecoderOutput, Memory, Option<Buf>)> {
+        let gpu = &g.gpu;
+        let sparse = values(&self.image.prompt.sparse_none()?)?;
+        let _turn = gpu.exclusive();
+        let dense = gpu.upload(&values(&tokens(dense)?)?);
+        let out = g.decoder.decode(&f.low, Dense::Map(&dense), &sparse, &f.s0, &f.s1, true)?.out;
+        let memory = g.memory_encoder.memory(&f.low, &gpu.upload(&values(high)?), present)?;
+        let host = gpu.download(&memory)?;
+        let cpu = Memory { features: Tensor::from_vec(host, (GRID * GRID, 64), &candle_core::Device::Cpu)?, pos: memory_pos()? };
+        Ok((out, cpu, Some(memory)))
     }
 
     /// Encode a normalised `[1, 3, 1024, 1024]` frame on the GPU if it is working, else on the CPU.
@@ -241,9 +453,34 @@ impl VideoModel {
     }
 }
 
+/// Whether a prompt asks for three masks (a single click, or nothing on a tracked frame) instead of one.
+fn is_multimask(prompt: Option<&Prompt>) -> bool {
+    prompt.map_or(0, |p| p.points.len() + 2 * usize::from(p.bbox.is_some())) <= 1
+}
+
+/// What a step keeps of the decoder's output.
+struct Choice {
+    /// The chosen mask in the output.
+    best: usize,
+    present: bool,
+    score: f32,
+    iou: f32,
+    /// `[1, 256]`
+    pointer: Tensor,
+}
+
+/// The logits `[256 * 256]` of the mask with the best predicted IoU.
+fn best_logits(out: &DecoderOutput) -> Result<Vec<f32>> {
+    let best = argmax(&out.iou.flatten_all()?.to_vec1::<f32>()?);
+    values(&out.masks.narrow(1, best, 1)?)
+}
+
 /// What the tracker keeps for a frame it has processed.
 struct FrameOut {
+    /// On the CPU always (the CPU path takes over with it after a GPU failure).
     memory: Memory,
+    /// The memory features on the GPU, when it made them.
+    gpu_memory: Option<Buf>,
     /// `[1, 256]`
     pointer: Tensor,
     /// The mask of a conditioning frame (returned again, unchanged, when propagation passes it).
@@ -256,12 +493,18 @@ struct ObjectState {
     non_cond: BTreeMap<usize, FrameOut>,
 }
 
-struct FrameFeatures {
-    /// Lowest-resolution level `[1, 256, 64, 64]` and its position encoding.
-    low: Tensor,
-    pos: Tensor,
-    high: (Tensor, Tensor),
+/// One step of [`VideoTracker::step`].
+struct Step<'p> {
+    id: ObjectId,
+    frame: usize,
+    prompt: Option<&'p Prompt>,
+    reverse: bool,
+    conditioning: bool,
 }
+
+/// The memory frames a frame attends to (each with its temporal row) and the object pointer tokens `[P * 4, 64]` with
+/// their position encoding.
+type BankParts<'o> = (Vec<(&'o FrameOut, usize)>, Option<(Tensor, Tensor)>);
 
 /// What a tracker may hold and take. A call that would exceed it stops with [`Error::Budget`].
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -358,12 +601,7 @@ impl<'a> VideoTracker<'a> {
             return Ok(f.clone());
         }
         let pixels = self.frames.frame(frame)?;
-        let enc = self.model.encode(&pixels)?;
-        let (low, pos) = match (enc.features.features.get(2), enc.features.positions.get(2)) {
-            (Some(l), Some(p)) => (l.clone(), p.clone()),
-            _ => return Err(Error::Compute("vision encoder returned too few levels".into())),
-        };
-        let f = Arc::new(FrameFeatures { low, pos, high: enc.high });
+        let f = Arc::new(self.model.frame_features(&pixels)?);
         self.cache.push_back((frame, f.clone()));
         while self.cache.len() > 2 {
             self.cache.pop_front();
@@ -374,22 +612,36 @@ impl<'a> VideoTracker<'a> {
     /// The memory bank for `frame`: memory frames and object pointers with their position
     /// encodings, plus how many trailing tokens are pointers.
     fn memory_bank(&self, obj: &ObjectState, frame: usize, reverse: bool) -> Result<(Tensor, Tensor, usize)> {
+        let (frames, pointers) = self.bank_parts(obj, frame, reverse)?;
         let (mut feats, mut poss) = (vec![], vec![]);
-        let temporal = |off: usize| -> Result<Tensor> {
-            // The reference indexes with `offset - 1`, so the conditioning frames (offset 0) use the last row.
-            let row = if off == 0 { MEMORY_FRAMES - 1 } else { off - 1 };
-            let v = self.model.temporal_pos.get(row * 64..(row + 1) * 64).ok_or_else(|| Error::Weights("temporal position table".into()))?;
-            Ok(Tensor::from_slice(v, (1, 64), &candle_core::Device::Cpu)?)
-        };
-        for out in obj.cond.values() {
+        for (out, row) in frames {
             feats.push(out.memory.features.clone());
-            poss.push(out.memory.pos.broadcast_add(&temporal(0)?)?);
+            poss.push(out.memory.pos.broadcast_add(&self.model.temporal(row)?)?);
+        }
+        let mut n_pointer_tokens = 0;
+        if let Some((tokens, pe)) = pointers {
+            n_pointer_tokens = tokens.dim(0)?;
+            feats.push(tokens);
+            poss.push(pe);
+        }
+        if feats.is_empty() {
+            return Err(Error::Input("the object has no conditioning frame; add a prompt first".into()));
+        }
+        Ok((Tensor::cat(&feats, 0)?, Tensor::cat(&poss, 0)?, n_pointer_tokens))
+    }
+
+    /// What [`VideoTracker::memory_bank`] is made of: the memory frames with their temporal rows, and the pointers.
+    fn bank_parts<'o>(&self, obj: &'o ObjectState, frame: usize, reverse: bool) -> Result<BankParts<'o>> {
+        // The reference indexes with `offset - 1`, so the conditioning frames (offset 0) use the last row.
+        let row = |off: usize| if off == 0 { MEMORY_FRAMES - 1 } else { off - 1 };
+        let mut frames = vec![];
+        for out in obj.cond.values() {
+            frames.push((out, row(0)));
         }
         for off in (1..MEMORY_FRAMES).rev() {
             let prev = if reverse { frame.checked_add(off) } else { frame.checked_sub(off) };
             if let Some(out) = prev.and_then(|p| obj.non_cond.get(&p)) {
-                feats.push(out.memory.features.clone());
-                poss.push(out.memory.pos.broadcast_add(&temporal(off)?)?);
+                frames.push((out, row(off)));
             }
         }
         // Object pointers: conditioning frames on the already-tracked side, then recent frames.
@@ -411,23 +663,17 @@ impl<'a> VideoTracker<'a> {
                 pointers.push(out.pointer.clone());
             }
         }
-        let mut n_pointer_tokens = 0;
+        let mut tokens = None;
         if !pointers.is_empty() {
             let max_diff = (max_ptrs.saturating_sub(1)).max(1) as f32;
             let norm: Vec<f32> = offsets.iter().map(|o| o / max_diff).collect();
             let pe = apply(&self.model.pointer_time_proj, &sine_embedding_1d(&norm, 256)?)?;
             let ptrs = Tensor::cat(&pointers, 0)?; // [P, 256]
             let p = ptrs.dim(0)?;
-            let tokens = ptrs.reshape((p * 4, 64))?;
             let pe = pe.unsqueeze(1)?.broadcast_as((p, 4, 64))?.reshape((p * 4, 64))?;
-            n_pointer_tokens = p * 4;
-            feats.push(tokens);
-            poss.push(pe.contiguous()?);
+            tokens = Some((ptrs.reshape((p * 4, 64))?, pe.contiguous()?));
         }
-        if feats.is_empty() {
-            return Err(Error::Input("the object has no conditioning frame; add a prompt first".into()));
-        }
-        Ok((Tensor::cat(&feats, 0)?, Tensor::cat(&poss, 0)?, n_pointer_tokens))
+        Ok((frames, tokens))
     }
 
     /// Run the model on one frame for one object and store the result.
@@ -444,7 +690,15 @@ impl<'a> VideoTracker<'a> {
         let feats = self.features(frame)?;
         mark("encode");
         let model = self.model.clone();
-        let tokens = |t: &Tensor| -> Result<Tensor> { Ok(t.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?) };
+        let s = Step { id, frame, prompt, reverse, conditioning };
+        if let (Some(gf), Some(g)) = (feats.gpu.as_ref(), model.gpu_on()) {
+            match self.step_gpu(g, gf, &s, &mut mark) {
+                Ok((result, entry)) => return self.store(&s, result, entry),
+                Err(Error::Budget(reason)) => log::info!("SAM 2 tracking on the CPU for this frame: {reason}"),
+                Err(e) => model.gpu_failed("tracking", &e),
+            }
+        }
+        let feats = model.cpu_features(&feats, || self.frames.frame(frame))?;
         let conditioned = if conditioning {
             feats.low.broadcast_add(model.image.no_memory())?
         } else {
@@ -454,8 +708,7 @@ impl<'a> VideoTracker<'a> {
             out.t()?.contiguous()?.reshape((1, 256, GRID, GRID))?
         };
         mark("memory attention");
-        let num_points = prompt.map_or(0, |p| p.points.len() + 2 * usize::from(p.bbox.is_some()));
-        let multimask = num_points <= 1;
+        let multimask = is_multimask(prompt);
         let sparse = match prompt {
             Some(p) => model.image.prompt.sparse(p)?,
             None => model.image.prompt.sparse_none()?,
@@ -464,32 +717,99 @@ impl<'a> VideoTracker<'a> {
         let out = model.image.decode_embedded(&conditioned, &feats.high, &sparse, &dense, multimask)?;
 
         mark("decoder");
-        let score = scalar(&out.object_score)?;
-        let present = score > 0.0;
-        let ious = out.iou.flatten_all()?.to_vec1::<f32>()?;
-        let best = if multimask { ious.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0 } else { 0 };
-        let low = out.masks.narrow(1, best, 1)?;
-        let low = if present { low } else { Tensor::full(NO_OBJECT, low.dims(), low.device())? };
-        let token = if multimask { out.sam_tokens.narrow(1, best, 1)? } else { out.sam_tokens.narrow(1, 0, 1)? }.squeeze(1)?;
-        let pointer = if present { model.pointer_proj.forward(&token)? } else { model.no_object_pointer.clone() };
-
+        let (choice, low) = model.choose(&out, multimask)?;
         let high = low.upsample_bilinear2d(INPUT_SIZE, INPUT_SIZE, false)?;
         let for_memory = if prompt.is_some() { high.gt(0f32)?.to_dtype(DType::F32)? } else { sigmoid(&high)? };
         let for_memory = ((for_memory * 20.0)? - 10.0)?;
         mark("upsample and mask");
-        let memory = model.memorize(&feats.low, &for_memory, present)?;
+        let memory = model.memorize(&feats.low, &for_memory, choice.present)?;
         mark("memory encoder");
 
-        let iou = ious.get(best).copied().unwrap_or(0.0);
-        let result = FrameMask { frame, object: id, logits: low.flatten_all()?.to_vec1::<f32>()?, iou, object_score: score, occluded: !present };
-        let state = self.objects.entry(id).or_default();
-        let entry = FrameOut { memory, pointer, result: conditioning.then(|| result.clone()) };
-        if conditioning {
-            state.non_cond.remove(&frame);
-            state.cond.insert(frame, entry);
+        let result = FrameMask { frame, object: id, logits: values(&low)?, iou: choice.iou, object_score: choice.score, occluded: !choice.present };
+        let entry = FrameOut { memory, gpu_memory: None, pointer: choice.pointer, result: conditioning.then(|| result.clone()) };
+        self.store(&s, result, entry)
+    }
+
+    /// [`VideoTracker::step`] on the GPU: the memory attention, the decoder, the mask for the memory and the memory
+    /// encoder run there on the frame's features, which stay there; the decoder's outputs and the new memory come back
+    /// (the memory so that the CPU path can take over with it after a GPU failure).
+    fn step_gpu(&self, g: &GpuParts, gf: &GpuFrame, s: &Step<'_>, mark: &mut dyn FnMut(&str)) -> Result<(FrameMask, FrameOut)> {
+        let model = &self.model;
+        let multimask = is_multimask(s.prompt);
+        let sparse = values(&match s.prompt {
+            Some(p) => model.image.prompt.sparse(p)?,
+            None => model.image.prompt.sparse_none()?,
+        })?;
+        // the memory bank's parts, gathered before the GPU is taken
+        let parts = if s.conditioning {
+            None
         } else {
-            state.non_cond.insert(frame, entry);
-            Self::prune(state, frame);
+            let obj = self.objects.get(&s.id).ok_or_else(|| Error::Input("unknown object".into()))?;
+            let (frames, pointers) = self.bank_parts(obj, s.frame, s.reverse)?;
+            let pointers = match pointers {
+                Some((t, pe)) => Some((values(&t)?, values(&(&t + &pe)?)?)),
+                None => None,
+            };
+            let pos = frames.iter().map(|(_, row)| model.memory_pos_gpu(g, *row)).collect::<Result<Vec<_>>>()?;
+            Some((frames, pos, pointers))
+        };
+        let gpu = &g.gpu;
+        let _turn = gpu.exclusive();
+        let n = GRID * GRID * 256;
+        let image = match &parts {
+            None => {
+                let x = gpu.zeros(n)?;
+                gpu.ew((&gf.low, 0), Some((&g.no_memory, 0, 256)), (&x, 0), n, Post::None)?;
+                x
+            }
+            Some((frames, pos, pointers)) => {
+                // frames whose memory was made on the CPU (a budget fallback) are uploaded
+                let features = frames
+                    .iter()
+                    .map(|(out, _)| match &out.gpu_memory {
+                        Some(b) => Ok(b.clone()),
+                        None => Ok(gpu.upload(&values(&out.memory.features)?)),
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let bank: Vec<BankFrame<'_>> = features.iter().zip(pos).map(|(features, pos)| BankFrame { features, pos }).collect();
+                g.attention.forward_bank(&gf.low, &g.current_pos, &bank, pointers.as_ref().map(|(t, k)| (t.as_slice(), k.as_slice())))?
+            }
+        };
+        let decoded = g.decoder.decode(&image, Dense::Empty, &sparse, &gf.s0, &gf.s1, multimask)?;
+        mark("memory attention and decoder");
+        let (choice, low) = model.choose(&decoded.out, multimask)?;
+        let plane = decoded.planes.get(choice.best).copied().ok_or_else(|| Error::Compute("the decoder returned no such mask".into()))?;
+        // the mask for the memory: 256 -> 1024, the clicked frame's thresholded, a tracked frame's through a sigmoid, 20 m - 10
+        let side = 4 * GRID;
+        let mask = gpu.zeros(INPUT_SIZE * INPUT_SIZE)?;
+        let resize = Resize {
+            from: (side, side),
+            to: (INPUT_SIZE, INPUT_SIZE),
+            offset: plane * side * side,
+            map: if s.prompt.is_some() { Map::Positive } else { Map::Sigmoid },
+            scale: 20.0,
+            shift: -10.0,
+            constant: (!choice.present).then_some(NO_OBJECT),
+        };
+        gpu.resize_bilinear(&decoded.masks, &resize, &mask)?;
+        let memory = g.memory_encoder.memory(&gf.low, &mask, choice.present)?;
+        let host = gpu.download(&memory)?;
+        mark("upsample, mask and memory encoder");
+        let result = FrameMask { frame: s.frame, object: s.id, logits: values(&low)?, iou: choice.iou, object_score: choice.score, occluded: !choice.present };
+        let memory_cpu = Memory { features: Tensor::from_vec(host, (GRID * GRID, 64), &candle_core::Device::Cpu)?, pos: memory_pos()? };
+        let entry = FrameOut { memory: memory_cpu, gpu_memory: Some(memory), pointer: choice.pointer, result: s.conditioning.then(|| result.clone()) };
+        Ok((result, entry))
+    }
+
+    /// Keep a frame's result as a conditioning or a tracked frame.
+    fn store(&mut self, s: &Step<'_>, result: FrameMask, entry: FrameOut) -> Result<FrameMask> {
+        let state = self.objects.entry(s.id).or_default();
+        if s.conditioning {
+            state.non_cond.remove(&s.frame);
+            state.cond.insert(s.frame, entry);
+        } else {
+            state.non_cond.insert(s.frame, entry);
+            Self::prune(state, s.frame);
         }
         self.check_budget()?;
         Ok(result)
@@ -558,27 +878,31 @@ impl<'a> VideoTracker<'a> {
         // without the no-memory embedding.
         let down = mask.conv2d(&model.mask_down.0, 0, 4, 1, 1)?.broadcast_add(&model.mask_down.1.reshape((1, 1, 1, 1))?)?;
         let dense = model.image.prompt.dense_mask(&down)?;
-        let out = model.image.decode_embedded(&feats.low, &feats.high, &model.image.prompt.sparse_none()?, &dense, true)?;
+        let mut done = None;
+        if let (Some(gf), Some(g)) = (feats.gpu.as_ref(), model.gpu_on()) {
+            match model.mask_prompt_gpu(g, gf, &dense, &high, present) {
+                Ok(d) => done = Some(d),
+                Err(Error::Budget(reason)) => log::info!("SAM 2 mask prompt on the CPU: {reason}"),
+                Err(e) => model.gpu_failed("a mask prompt", &e),
+            }
+        }
+        let (out, memory, gpu_memory) = match done {
+            Some(d) => d,
+            None => {
+                let feats = model.cpu_features(&feats, || self.frames.frame(frame))?;
+                let out = model.image.decode_embedded(&feats.low, &feats.high, &model.image.prompt.sparse_none()?, &dense, true)?;
+                (out, model.memorize(&feats.low, &high, present)?, None)
+            }
+        };
         let ious = out.iou.flatten_all()?.to_vec1::<f32>()?;
-        let best = ious.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
-        let token = out.sam_tokens.narrow(1, best, 1)?.squeeze(1)?;
+        let token = out.sam_tokens.narrow(1, argmax(&ious), 1)?.squeeze(1)?;
         let decoder_present = scalar(&out.object_score)? > 0.0;
         let pointer = if decoder_present { model.pointer_proj.forward(&token)? } else { model.no_object_pointer.clone() };
         let pointer = if present { pointer } else { model.no_object_pointer.clone() };
-        let memory = model.memorize(&feats.low, &high, present)?;
         let score = if present { 10.0 } else { -10.0 };
         let result = FrameMask { frame, object: id, logits: low, iou: 1.0, object_score: score, occluded: !present };
-        let state = self.objects.entry(id).or_default();
-        let entry = FrameOut { memory, pointer, result: conditioning.then(|| result.clone()) };
-        if conditioning {
-            state.non_cond.remove(&frame);
-            state.cond.insert(frame, entry);
-        } else {
-            state.non_cond.insert(frame, entry);
-            Self::prune(state, frame);
-        }
-        self.check_budget()?;
-        Ok(result)
+        let entry = FrameOut { memory, gpu_memory, pointer, result: conditioning.then(|| result.clone()) };
+        self.store(&Step { id, frame, prompt: None, reverse: false, conditioning }, result, entry)
     }
 
     /// Track every object from `start` through `max_frames` frames (the rest of the clip when

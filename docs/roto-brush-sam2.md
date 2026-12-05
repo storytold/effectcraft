@@ -99,9 +99,21 @@ The list carries `recommended` and `hint` per model (`roto.models`).
 and 0.12 (Large) with the same masks, and the speed gain is under 10% (Large encode 0.72 s to 0.66 s).
 
 ### What stays on the CPU
-The mask decoder takes about 110 ms of a tracked frame (attention layers 42 ms, the two upscaling convolutions 50 ms).
-Rewriting the upscaling convolutions as a matrix product and a pixel shuffle did not make them faster, and a GPU port
-would save under 0.1 s of a 0.7 s frame, so it stays on the CPU.
+With a GPU, a tracked frame and a click run there from the encoded frame to the mask: the memory attention (its memory
+bank is put together on the GPU from the stored memories), the mask decoder (its two upscaling convolutions are each one
+matrix product and a pixel shuffle), the mask for the memory (resized to 1024 × 1024, thresholded or through a sigmoid),
+the memory encoder, and the resize of the result to the frame's size. The frame's features and its memory stay on the
+GPU; what comes back is the decoder's four 256 × 256 masks, its scores, the new memory (1 MB, kept on the CPU so that the
+CPU can take over after a GPU failure) and the probability at the frame's size.
+
+On the CPU remain the steps that are too small for a GPU dispatch to pay or that run once per prompt: the prompt
+encoder's tokens for the clicks, the object pointer (a three-layer network on one 256-value token), the positions of the
+object pointers, the choice of the mask, and for a mask prompt its down-sampling and dense embedding. The frame itself is
+resized to 1024 × 1024 on the CPU (`preprocess`): on the GPU that would mean uploading the frame at its own size, which is
+more data than the resized frame that is uploaded now.
+
+Before the decoder moved, it took about 110 ms of a tracked frame on the CPU (attention layers 42 ms, the two upscaling
+convolutions 50 ms), more than half of a GPU frame once the encoder and the memory attention had become fast.
 
 Every size was checked stage by stage against PyTorch (patch embedding, each Hiera block, neck, prompt encoder,
 decoder, memory encoder, memory attention) and on a whole clip forward and backward, on the CPU and the GPU: the video
@@ -165,12 +177,14 @@ session, and `roto.status` reports `tracker.device` (the GPU's name, or `CPU`).
 | Encode one 1024 × 1024 frame | 2.05 s | **0.24 s** |
 | Memory attention (full bank of 7 memory frames) | 2.3 s | **0.29 s** |
 | Memory encoder | 0.24 s | 0.05 s |
-| Decoder (CPU on both) | 0.11 s | 0.11 s |
+| Decoder | 0.11 s | 0.11 s (CPU when measured) |
 | **A tracked frame in all** | **4.3 s** | **0.7 s** |
-| A click on an encoded frame | 0.10 s | 0.10 s |
+| A click on an encoded frame | 0.10 s | 0.10 s (CPU when measured) |
 
-A 300-frame clip takes about 21 minutes on the CPU and about 3.5 minutes on this GPU; the decoder, still on the CPU, is the
-next 16 % of a GPU frame. The CPU numbers came down from 3.4 s per encode at the start of the speed
+The GPU column was measured while the decoder still ran on the CPU; it now runs on the GPU too (see
+[What stays on the CPU](#what-stays-on-the-cpu)). On an RTX 5090 (Vulkan) with a synthetic Tiny checkpoint, a tracked frame
+went from TBD ms to TBD ms with one memory frame and from TBD ms to TBD ms with seven, and a click from TBD ms to TBD ms.
+A 300-frame clip takes about 21 minutes on the CPU. The CPU numbers came down from 3.4 s per encode at the start of the speed
 work (parallel GELU and bias add, cached position encodings, pooling without permutes); chunking the attention queries was
 tried and did not help. The GPU kernels (`crates/sam2/src/gpu`) are tested against CPU definitions and PyTorch: the
 encoder's 64 × 64 level matches PyTorch to 7e-6, the memory attention to 1.8e-5, and a clip tracked on the GPU matches
