@@ -4,15 +4,14 @@
 //! project is untitled) and continues; Don't Save continues; Cancel keeps the project open.
 //! Revert only asks to discard. Agents running commands with `engine.execute` are never asked.
 //!
-//! Automation ids: `dialog.unsaved.save`, `dialog.unsaved.dontSave` (Revert: `dialog.unsaved.revert`),
-//! `dialog.unsaved.cancel`. Enter answers Save, Cmd+Backspace (Ctrl elsewhere) Don't Save and, in
-//! the Revert prompt, Cmd+R Revert.
+//! The question is the suite's shared one (`craft_ui::dialog::UnsavedChangesDialog`): Save, Don't Save and Cancel in
+//! the platform's order; Enter answers Save, Escape Cancel and Cmd+D (Ctrl elsewhere) Don't Save. Revert asks Revert
+//! and Cancel; Revert discards work, so Enter does not answer it and the question does not open with Revert focused.
 
-use crate::i18n::tr;
-use egui::{Color32, vec2};
+use craft_quit::{CloseAnswer, CloseScope};
+use craft_ui::dialog::{DialogResult, UnsavedChangesDialog};
 use serde_json::{Value, json};
 
-use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp};
 
 /// Commands that replace or close the open project (Quit is asked when the window closes).
@@ -52,6 +51,10 @@ fn ask(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     }
     app.dialog_state.unsaved.command = Some((id.to_string(), params.clone()));
     app.dialog = Some(Dialog::UnsavedChanges);
+    // Asked again (a second close while it is open): the new question replaces the old, whose Cancel answers nothing.
+    let q = question(app);
+    app.framework_dialogs.open(q);
+    let _ = app.framework_dialogs.take::<UnsavedChangesDialog>();
     true
 }
 
@@ -103,80 +106,65 @@ pub(crate) fn is_revert(app: &EffectcraftApp) -> bool {
     app.dialog_state.unsaved.command.as_ref().is_some_and(|(id, _)| id == "file.revert")
 }
 
-enum Answer {
-    Save,
-    Discard,
-    Cancel,
+/// Revert discards work, so Enter must not answer it: while the Revert question is open, the frame's Enter presses are
+/// dropped from `raw` before the pass. The shared question takes Enter as its accepting answer (Revert), and the UI
+/// runtime's input hook routes the key to it before any of EffectCraft's code runs in the pass, so the key has to go
+/// here, in `App::raw_input_hook`, ahead of that hook.
+pub(crate) fn hold_back_enter(app: &EffectcraftApp, raw: &mut egui::RawInput) {
+    if app.dialog == Some(Dialog::UnsavedChanges) && is_revert(app) {
+        raw.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, .. }));
+    }
 }
 
-pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
+/// Revert discards work, so the Revert question must not open with the focus on Revert, where Space would answer it.
+/// The shared question gives its accepting answer (Revert) the focus as it opens; this takes it back in the same pass,
+/// right after [`EffectcraftApp::framework_dialogs`] ran, so no button is focused until Tab or a click moves the focus.
+pub(crate) fn drop_revert_focus(app: &EffectcraftApp, ctx: &egui::Context) {
+    if app.dialog == Some(Dialog::UnsavedChanges)
+        && is_revert(app)
+        && craft_ui::runtime::focus::focus_came_with_open(ctx)
+        && let Some(focused) = ctx.memory(|m| m.focused())
+    {
+        ctx.memory_mut(|m| m.surrender_focus(focused));
+    }
+}
+
+/// The shared question for the waiting command: Quit asks before quitting, Revert asks to discard, the rest before
+/// closing.
+fn question(app: &EffectcraftApp) -> UnsavedChangesDialog {
+    let scope = match app.dialog_state.unsaved.command.as_ref().map(|(id, _)| id.as_str()) {
+        Some("app.quit") => CloseScope::Quit,
+        Some("file.revert") => CloseScope::Revert,
+        _ => CloseScope::Close,
+    };
+    UnsavedChangesDialog::new(scope, project_name(app)).document_wording(true)
+}
+
+/// Answers the waiting command with the shared question's answer from the last pass, and keeps the question open
+/// until then. The question runs on [`EffectcraftApp::framework_dialogs`].
+pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if app.dialog_state.unsaved.command.is_none() {
+        app.framework_dialogs.cancel::<UnsavedChangesDialog>(ctx);
         app.dialog = None;
         return;
     }
-    let revert = is_revert(app);
-    let name = project_name(app);
-    let mut answer = None;
-    let title = if revert { "Revert Project" } else { "Unsaved Changes" };
-    super::dialogs::modal(ctx, title, vec2(460.0, 170.0), t, |ui| {
-        let text = if revert {
-            format!("Revert “{name}” to the last saved version? Changes made since then will be lost.")
-        } else {
-            format!("Save changes to “{name}” before closing?")
-        };
-        ui.label(egui::RichText::new(text).color(t.tab_text_active));
-        if !revert {
-            ui.add_space(4.0);
-            ui.label(egui::RichText::new(tr("Your changes will be lost if you don't save them.")).color(t.text_dim).size(11.0));
+    match app.framework_dialogs.take::<UnsavedChangesDialog>() {
+        Some(DialogResult::Ok(a)) => answer_with(app, ctx, a.answer),
+        Some(_) => answer_with(app, ctx, CloseAnswer::Cancel),
+        None if !app.framework_dialogs.is_open::<UnsavedChangesDialog>() => {
+            let q = question(app);
+            app.framework_dialogs.open(q);
         }
-        ui.add_space(18.0);
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let (label, key) = if revert { ("  Revert  ", "dialog.unsaved.revert") } else { ("   Save   ", "dialog.unsaved.save") };
-            // Revert discards work: red, like Delete.
-            let r = ui.add(egui::Button::new(egui::RichText::new(label).color(Color32::WHITE)).fill(if revert { t.danger } else { t.accent }));
-            app.auto.add(key, r.rect, label.trim());
-            if r.clicked() {
-                answer = Some(if revert { Answer::Discard } else { Answer::Save });
-            }
-            let r = ui.button(tr("Cancel"));
-            app.auto.add("dialog.unsaved.cancel", r.rect, "Cancel");
-            if r.clicked() {
-                answer = Some(Answer::Cancel);
-            }
-            if !revert {
-                // Set apart from Save, as is customary.
-                ui.add_space(ui.available_width() - 90.0);
-                let r = ui.button(tr("Don't Save"));
-                app.auto.add("dialog.unsaved.dontSave", r.rect, "Don't Save");
-                if r.clicked() {
-                    answer = Some(Answer::Discard);
-                }
-            }
-        });
-    });
-    if answer.is_none() && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        answer = Some(Answer::Cancel);
-    }
-    // Enter is Save, the default button; Cmd+Backspace (Ctrl elsewhere) is Don't Save, as in
-    // macOS save prompts. Revert discards work, so it takes neither: Cmd+R.
-    if answer.is_none() && !revert && super::dialogs::ui_enter(ctx) {
-        answer = Some(Answer::Save);
-    }
-    let discard = if revert { egui::Key::R } else { egui::Key::Backspace };
-    if answer.is_none() && super::dialogs::ui_command_key(ctx, discard) {
-        answer = Some(Answer::Discard);
-    }
-    if let Some(a) = answer {
-        answer_with(app, ctx, a);
+        None => {}
     }
 }
 
-fn answer_with(app: &mut EffectcraftApp, ctx: &egui::Context, a: Answer) {
+fn answer_with(app: &mut EffectcraftApp, ctx: &egui::Context, a: CloseAnswer) {
     app.dialog = None;
     let Some((id, params)) = app.dialog_state.unsaved.command.take() else { return };
     match a {
-        Answer::Cancel => return,
-        Answer::Save => {
+        CloseAnswer::Cancel => return,
+        CloseAnswer::Save => {
             // An untitled project asks for a path; cancelling that dialog cancels the command.
             if let Err(e) = crate::menus::invoke(app, ctx, "file.save", json!({})) {
                 app.ui.status = e;
@@ -186,7 +174,7 @@ fn answer_with(app: &mut EffectcraftApp, ctx: &egui::Context, a: Answer) {
                 return;
             }
         }
-        Answer::Discard => {}
+        CloseAnswer::DontSave => {}
     }
     if id == "app.quit" {
         app.dialog_state.unsaved.quitting = true;
@@ -238,6 +226,36 @@ mod tests {
         frame(app, ctx, true)
     }
 
+    /// Passes of the dialogs and the dialog host as the app runs them, with `key` and `modifiers` pressed once the
+    /// question shows, and a last pass that takes its answer.
+    fn press(app: &mut EffectcraftApp, ctx: &egui::Context, key: egui::Key, modifiers: egui::Modifiers) {
+        for pressed in [false, false, true, false, false] {
+            let mut raw = egui::RawInput::default();
+            if pressed {
+                raw.events.push(egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+                raw.events.push(egui::Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+            }
+            // `App::raw_input_hook`'s part, before the runtime's input hook.
+            hold_back_enter(app, &mut raw);
+            let mut out = ctx.run_ui(raw, |ui| {
+                app.auto.begin_frame();
+                crate::panels::dialogs::show(app, ui.ctx());
+                app.framework_dialogs.run(ui);
+                drop_revert_focus(app, ui.ctx());
+            });
+            out.textures_delta.clear();
+        }
+    }
+
+    /// Whether the open question accepts `choice` (`save`, `dontSave`, `cancel`): it has that button.
+    fn offers(app: &mut EffectcraftApp, ctx: &egui::Context, choice: &str) -> bool {
+        let open = app.framework_dialogs.open_dialogs();
+        let id = open.iter().find(|d| d.fields.as_ref().is_some_and(|f| f.get("choice").is_some())).expect("the question is open").id;
+        let offered = app.framework_dialogs.set_json_field(ctx, id, "choice", json!(choice)).is_ok();
+        let _ = app.framework_dialogs.set_json_field(ctx, id, "choice", json!("cancel"));
+        offered
+    }
+
     fn modified(app: &mut EffectcraftApp) {
         app.session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64})).unwrap();
         assert!(app.session.is_dirty());
@@ -251,11 +269,11 @@ mod tests {
         assert_eq!(result, json!({"dialog": "unsavedChanges"}));
         assert_eq!(app.session.project.comps().count(), 1);
         assert!(app.session.is_dirty());
-        answer_with(&mut app, &ctx, Answer::Cancel);
+        answer_with(&mut app, &ctx, CloseAnswer::Cancel);
         assert_eq!(app.session.project.comps().count(), 1);
         assert!(app.session.is_dirty());
         crate::menus::invoke(&mut app, &ctx, "file.runShutdownScripts", json!({})).unwrap();
-        answer_with(&mut app, &ctx, Answer::Discard);
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         assert_eq!(app.session.project.comps().count(), 0);
         assert!(!app.session.is_dirty() && app.dialog.is_none());
     }
@@ -277,15 +295,16 @@ mod tests {
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
         assert_eq!(app.session.project.comps().count(), 1, "nothing closed yet");
         frame(&mut app, &ctx, false);
-        for id in ["dialog.unsaved.save", "dialog.unsaved.dontSave", "dialog.unsaved.cancel"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
+        assert!(app.framework_dialogs.is_open::<UnsavedChangesDialog>(), "the shared question asks");
+        for choice in ["save", "dontSave", "cancel"] {
+            assert!(offers(&mut app, &ctx, choice), "{choice}");
         }
-        answer_with(&mut app, &ctx, Answer::Cancel);
+        answer_with(&mut app, &ctx, CloseAnswer::Cancel);
         assert!(app.dialog.is_none() && app.session.is_dirty());
         assert_eq!(app.session.project.comps().count(), 1);
         // Don't Save runs the command.
         crate::menus::invoke(&mut app, &ctx, "file.newProject", json!({})).unwrap();
-        answer_with(&mut app, &ctx, Answer::Discard);
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         assert_eq!(app.session.project.comps().count(), 0);
         assert!(!app.session.is_dirty() && app.dialog.is_none());
         assert!(!app.dialog_state.unsaved.answered, "the answer is used once");
@@ -296,14 +315,15 @@ mod tests {
     }
 
     #[test]
-    fn cmd_backspace_is_dont_save_but_not_revert() {
-        let press = |app: &mut EffectcraftApp, ctx: &egui::Context| crate::panels::dialogs::press_key(app, ctx, egui::Key::Backspace, egui::Modifiers::COMMAND);
+    fn cmd_d_is_dont_save_but_not_revert() {
+        let cmd_d = |app: &mut EffectcraftApp, ctx: &egui::Context| press(app, ctx, egui::Key::D, egui::Modifiers::COMMAND);
         let (mut app, ctx) = app();
         modified(&mut app);
         crate::menus::invoke(&mut app, &ctx, "file.newProject", json!({})).unwrap();
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
-        press(&mut app, &ctx);
+        cmd_d(&mut app, &ctx);
         assert!(app.dialog.is_none() && !app.session.is_dirty());
+        assert!(!app.framework_dialogs.is_open::<UnsavedChangesDialog>(), "the question closed");
         assert_eq!(app.session.project.comps().count(), 0, "closed without saving");
         // The Revert prompt has no Don't Save.
         let dir = std::env::temp_dir().join(format!("ec-unsaved-key-{}", std::process::id()));
@@ -312,15 +332,19 @@ mod tests {
         app.session.execute("file.saveAs", json!({"path": dir.join("Kept.ecproj").to_string_lossy()})).unwrap();
         app.session.execute("layer.newNull", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "file.revert", json!({})).unwrap();
-        press(&mut app, &ctx);
+        cmd_d(&mut app, &ctx);
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "not reverted");
+        // Escape is Cancel.
+        press(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.dialog.is_none() && app.session.is_dirty());
         assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "not reverted");
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
-    fn enter_is_save_and_cmd_r_is_revert() {
-        let press = |app: &mut EffectcraftApp, ctx: &egui::Context| crate::panels::dialogs::press_key(app, ctx, egui::Key::Enter, egui::Modifiers::NONE);
+    fn enter_is_save_but_not_revert() {
+        let enter = |app: &mut EffectcraftApp, ctx: &egui::Context| press(app, ctx, egui::Key::Enter, egui::Modifiers::NONE);
         let (mut app, ctx) = app();
         let dir = std::env::temp_dir().join(format!("ec-unsaved-enter-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -330,17 +354,43 @@ mod tests {
         // The Revert prompt discards work: Enter leaves it open.
         app.session.execute("layer.newNull", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "file.revert", json!({})).unwrap();
-        press(&mut app, &ctx);
+        enter(&mut app, &ctx);
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
         assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "not reverted");
-        // Cmd+R is Revert.
-        crate::panels::dialogs::press_key(&mut app, &ctx, egui::Key::R, egui::Modifiers::COMMAND);
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         assert!(app.dialog.is_none());
         assert_eq!(app.session.active_comp().unwrap().layers.len(), 0, "reverted");
         app.session.execute("layer.newNull", json!({})).unwrap();
         // Save: the change is written, then the project closes.
         crate::menus::invoke(&mut app, &ctx, "file.closeProject", json!({})).unwrap();
-        press(&mut app, &ctx);
+        enter(&mut app, &ctx);
+        assert!(app.dialog.is_none());
+        assert_eq!(app.session.project.comps().count(), 0, "closed");
+        app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "the null was saved");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn space_answers_the_focused_save_but_revert_opens_unfocused() {
+        let space = |app: &mut EffectcraftApp, ctx: &egui::Context| press(app, ctx, egui::Key::Space, egui::Modifiers::NONE);
+        let (mut app, ctx) = app();
+        let dir = std::env::temp_dir().join(format!("ec-unsaved-space-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Kept.ecproj");
+        modified(&mut app);
+        app.session.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+        // The Revert prompt discards work: it does not open on Revert, so Space leaves it open.
+        app.session.execute("layer.newNull", json!({})).unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.revert", json!({})).unwrap();
+        space(&mut app, &ctx);
+        assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
+        assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "not reverted");
+        press(&mut app, &ctx, egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(app.dialog.is_none() && app.session.is_dirty());
+        // The close prompt opens on Save: Space saves, then the project closes.
+        crate::menus::invoke(&mut app, &ctx, "file.closeProject", json!({})).unwrap();
+        space(&mut app, &ctx);
         assert!(app.dialog.is_none());
         assert_eq!(app.session.project.comps().count(), 0, "closed");
         app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
@@ -362,13 +412,13 @@ mod tests {
         app.session.execute("layer.newNull", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "file.revert", json!({})).unwrap();
         frame(&mut app, &ctx, false);
-        assert!(app.auto.find("dialog.unsaved.revert").is_some() && app.auto.find("dialog.unsaved.save").is_none());
-        answer_with(&mut app, &ctx, Answer::Discard);
+        assert!(offers(&mut app, &ctx, "dontSave") && !offers(&mut app, &ctx, "save"), "Revert and Cancel, no Save");
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         assert_eq!(app.session.active_comp().unwrap().layers.len(), 0, "reverted");
         // Save: the change is written, then the project closes.
         app.session.execute("layer.newNull", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "file.closeProject", json!({})).unwrap();
-        answer_with(&mut app, &ctx, Answer::Save);
+        answer_with(&mut app, &ctx, CloseAnswer::Save);
         assert_eq!(app.session.project.comps().count(), 0, "closed");
         app.session.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!(app.session.active_comp().unwrap().layers.len(), 1, "the null was saved");
@@ -382,7 +432,7 @@ mod tests {
         modified(&mut app);
         assert!(frame(&mut app, &ctx, true), "the close is cancelled");
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
-        answer_with(&mut app, &ctx, Answer::Discard);
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         assert!(app.dialog_state.unsaved.quitting);
         assert_eq!(frame(&mut app, &ctx, true), cfg!(target_os = "macos"), "Don't Save uses the platform quit path");
         // Undoing back to the saved state needs no prompt.
@@ -410,10 +460,10 @@ mod tests {
         modified(&mut app);
         assert!(close_frame(&mut app, &ctx), "the prompt holds the window");
         assert_eq!(app.dialog, Some(Dialog::UnsavedChanges));
-        answer_with(&mut app, &ctx, Answer::Cancel);
+        answer_with(&mut app, &ctx, CloseAnswer::Cancel);
         assert!(app.session.is_dirty() && !app.dialog_state.unsaved.quitting);
         assert!(close_frame(&mut app, &ctx), "asked again after Cancel");
-        answer_with(&mut app, &ctx, Answer::Discard);
+        answer_with(&mut app, &ctx, CloseAnswer::DontSave);
         let macos = cfg!(target_os = "macos");
         assert_eq!(close_frame(&mut app, &ctx), macos, "Don't Save closes");
     }

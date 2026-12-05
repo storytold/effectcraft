@@ -462,8 +462,9 @@ build real projects through these interfaces; they are worked examples of everyt
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the
   desktop app, `ui.menu.invoke` of a command that closes a modified project (`file.open`,
   `file.newProject`, `file.closeProject`, `file.revert`…) and the window's close button show the
-  Save / Don't Save / Cancel prompt (`ui_click` on `dialog.unsaved.save` / `dontSave` / `cancel`;
-  `dialog.unsaved.revert` for Revert); the control channel's `app.quit {"force": true}` skips it.
+  shared Save / Don't Save / Cancel question (`ui_key`: Enter is Save, Escape Cancel, Cmd+D / Ctrl+D
+  Don't Save; the Revert question asks Revert / Cancel, and neither Enter nor its first focus
+  reverts); the control channel's `app.quit {"force": true}` skips it.
 
 ### Effect positions
 
