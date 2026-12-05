@@ -167,7 +167,7 @@ fn edge_blend_with_an_initial_hole_only_needs_the_png_sink() {
     let sink = PngSink::default();
     let mut progress = |done, _| {
         if done == 1 {
-            assert_eq!(*sink.probes.lock().unwrap(), [plan.dir.clone()], "only the absent directory should be checked up front");
+            assert_eq!(sink.probes.lock().unwrap().as_slice(), std::slice::from_ref(&plan.dir), "only the absent directory should be checked up front");
         }
         true
     };
