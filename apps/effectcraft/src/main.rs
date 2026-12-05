@@ -166,6 +166,48 @@ fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
 }
 
+/// The window's agents link: the launcher's switch, the agent settings saved in the settings
+/// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
+fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
+    use effectcraft_automation::agents::{self as cli, LAUNCHER_APP_ID};
+    let dir = effectcraft_host::config_dir();
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("EffectCraft has no settings folder (no home folder), so the agent settings can't be saved".into()),
+    });
+    let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope));
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`effectcraft-cli mcp --automation-read-root/--automation-write-root`).
+fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcraft_ui_egui::control::AgentScope, String> {
+    use effectcraft_automation::confine::Access;
+    let confinement = effectcraft_automation::agents::confinement_for(folders).map_err(|e| e.to_string())?;
+    let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
+    let check = confinement.clone();
+    let reads = confinement.clone();
+    Ok(effectcraft_ui_egui::control::AgentScope {
+        gate: confinement.gate(),
+        check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
+        folders: answer,
+        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+    })
+}
+
 /// Both native JSON projects and Save a Copy As XML projects are openable on launch.
 /// Keep this classification shared by project opening and the subsequent media-import pass.
 fn is_project_file(path: &str) -> bool {
@@ -593,6 +635,13 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 disable_app_nap();
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
+            }
+            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
+            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
+            // Nightly session, which the launcher doesn't list. With `--control` the launch options
+            // manage the connection for the whole run instead.
+            if stable_services() {
+                app = app.with_agents(agents(&cc.egui_ctx, control_port));
             }
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
