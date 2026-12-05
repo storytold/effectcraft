@@ -538,6 +538,46 @@ fn timeline_previous_key_stays_clickable_when_its_column_follows_name() {
 }
 
 #[test]
+fn timeline_deep_shape_stopwatch_stays_inside_name_beside_keys() {
+    use effectcraft_engine::project::LayerId;
+    use effectcraft_engine::time::Tick;
+
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let layer = app.session.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    let contents = app.session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.group("contents").unwrap().uid;
+    app.ui.timeline.open_layers.insert(layer);
+    app.ui.timeline.open_groups.insert(contents);
+    let mut group = contents;
+    for _ in 0..6 {
+        group = app.session.execute("layer.addShapeItem", json!({"layer": layer, "group": group, "kind": "group"})).unwrap()["uid"].as_u64().unwrap();
+        app.ui.timeline.open_groups.insert(group);
+    }
+    let shape = app.session.execute("layer.addShapeItem", json!({"layer": layer, "group": group, "kind": "rect"})).unwrap()["uid"].as_u64().unwrap();
+    app.ui.timeline.open_groups.insert(shape);
+    let props = &app.session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props;
+    let size = props.find_group(shape).unwrap().get("size").unwrap().uid;
+    for (time, value) in [(0.0, [100, 100]), (1.0, [150, 150])] {
+        app.session.execute("prop.addKey", json!({"layer": layer, "prop": size, "time": time, "value": value})).unwrap();
+    }
+    for (column, visible) in [("av", true), ("keys", true), ("comment", false), ("switches", false), ("modes", false), ("parent", false)] {
+        effectcraft_ui_egui::menus::invoke(app, &ctx, "timeline.column", json!({"column": column, "visible": visible})).unwrap();
+    }
+    effectcraft_ui_egui::menus::invoke(app, &ctx, "timeline.moveColumn", json!({"column": "keys", "before": "comment"})).unwrap();
+    effectcraft_ui_egui::menus::invoke(app, &ctx, "timeline.columnWidth", json!({"column": "name", "width": 120.0})).unwrap();
+    app.session.set_time(Tick::from_seconds_f64(1.0));
+    h.run_steps(4);
+
+    let name = rect(&h, "timeline.header.name");
+    let stopwatch = rect(&h, &format!("timeline.prop.{size}.stopwatch"));
+    let toggle = rect(&h, &format!("timeline.prop.{size}.addKey"));
+    assert!(stopwatch.min.x >= name.min.x && stopwatch.max.x <= name.max.x, "{stopwatch:?} must fit inside {name:?}");
+    click(&mut h, toggle.center() - vec2(16.0, 0.0));
+    assert_eq!(h.state().session.time(), Tick::ZERO, "the stopwatch does not take clicks on Previous Key");
+}
+
+#[test]
 fn timeline_pick_whip_between_name_and_values_leaves_the_wide_editor_clickable() {
     let mut h = harness(1400.0);
     let ctx = h.ctx.clone();

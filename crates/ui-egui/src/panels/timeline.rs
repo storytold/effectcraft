@@ -416,6 +416,7 @@ const PARENT_W: f32 = 116.0;
 const PROPERTY_WHIP_CENTER: f32 = 9.0;
 const PROPERTY_WHIP_SIZE: f32 = 15.0;
 const PROPERTY_NAME_OFFSET: f32 = 12.0;
+const PROPERTY_NAME_MIN_WIDTH: f32 = 36.0;
 const PROPERTY_VALUE_GAP: f32 = 4.0;
 const PROPERTY_POPUP_W: f32 = 150.0;
 const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
@@ -2417,6 +2418,10 @@ fn prop_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx
     let Some(prop) = rc.layer.props.find(*uid) else { return };
     let keys = prop_key_rects(&g.tl.cw, prop, rc.cy);
     let navigator = keys.map(|[prev, _, next]| prev.union(next)).filter(|rect| rect.min.x >= g.tl.cw.name_end);
+    // Keep deeply nested names and stopwatches inside Name when the navigator is to its right.
+    let indent_limit = g.tl.cw.name_end - PROPERTY_NAME_OFFSET - PROPERTY_NAME_MIN_WIDTH - PROPERTY_VALUE_GAP;
+    let indent = if navigator.is_some() { rc.indent.min(indent_limit) } else { rc.indent };
+    let rc = &RowCtx { indent, ..*rc };
     prop_background(app, g, rc, prop);
     prop_key_navigator(app, ui, g, rc, prop, keys);
     prop_stopwatch(app, ui, g, rc, prop);
