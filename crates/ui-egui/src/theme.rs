@@ -56,6 +56,10 @@ pub struct Tokens {
     pub focus: Color32,
     pub accent: Color32,
     pub accent_hover: Color32,
+    /// A default (primary) button: its fill, a blue close to `accent` but dark enough that its
+    /// label in `on_primary` reaches 4.5:1 text contrast (the accent itself gives about 3.5:1).
+    pub primary_fill: Color32,
+    pub on_primary: Color32,
     pub text: Color32,
     pub text_dim: Color32,
     pub text_faint: Color32,
@@ -168,6 +172,8 @@ impl Tokens {
             focus: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent: Color32::from_rgb(0x2d, 0x8c, 0xeb),
             accent_hover: Color32::from_rgb(0x4a, 0xa0, 0xf5),
+            primary_fill: Color32::from_rgb(0x25, 0x77, 0xc8),
+            on_primary: Color32::WHITE,
             text: Color32::from_rgb(0xc8, 0xc8, 0xc8),
             text_dim: Color32::from_rgb(0x9a, 0x9a, 0x9a),
             text_faint: Color32::from_rgb(0x8c, 0x8c, 0x8c),
@@ -885,6 +891,21 @@ mod script_font_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #4359 review: a default button's label reaches 4.5:1 in every theme, at every interface
+    /// brightness, on a fill that is still a blue.
+    #[test]
+    fn primary_button_label_reaches_text_contrast() {
+        for kind in [ThemeKind::Dark, ThemeKind::Darker, ThemeKind::Light] {
+            for b in [-1.0, -0.5, 0.0, 0.5, 1.0] {
+                let t = Tokens::for_kind(kind).with_brightness(b);
+                let ratio = contrast_ratio(t.primary_fill, t.on_primary);
+                assert!(ratio >= 4.5, "{kind:?} at brightness {b}: {:?} on {:?} is {ratio:.2}:1", t.on_primary, t.primary_fill);
+                let f = t.primary_fill;
+                assert!(f.b() > f.r() && f.b() > f.g(), "{f:?} is a blue");
+            }
+        }
+    }
 
     /// The last `n` font names of `family`, in order.
     fn tail(family: &[String], n: usize) -> Vec<&str> {

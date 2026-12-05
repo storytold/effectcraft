@@ -195,6 +195,175 @@ fn ease_presets_panel_eases_the_selected_keys_from_its_list() {
     assert_eq!(h.state().session.history.undo.len(), steps + 1);
 }
 
+/// The Ease Presets panel's layout: the presets (list, name, Rename / Save / Delete) framed on
+/// the left, the curve and its sliders on the right; the In / Out / Both switch is a segmented
+/// row of toggle buttons (clicking one presses it and releases the others), a slider moves the
+/// number next to it, and Apply is the default (accent) button.
+#[test]
+fn ease_presets_panel_layout_sliders_and_side_switch() {
+    use effectcraft_engine::scriptui::{Widget, WidgetKind};
+    let mut h = harness();
+    h.state_mut().session.execute("window.scriptPanel", json!({"name": "Ease Presets.jsx"})).unwrap();
+    h.run_steps(3);
+    let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Ease Presets.jsx").unwrap().id;
+    h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
+    h.run_steps(3);
+    let root = |h: &Harness<'_, EffectcraftApp>| h.state().session.script_ui.window(panel).unwrap().root.clone();
+    let named = |r: &Widget, n: &str| r.lookup(&json!(n)).unwrap_or_else(|| panic!("no control {n}")).clone();
+    let id = |n: &str| format!("scriptui.{panel}.{n}");
+    let r = root(&h);
+    // The frame holds the list, the name and the three buttons, side by side under the list.
+    let frame = r.children[0].children.iter().find(|c| c.kind == WidgetKind::Panel).expect("a framed presets panel").clone();
+    for n in ["presets", "name", "rename", "save", "delete"] {
+        assert!(frame.lookup(&json!(n)).is_some(), "{n} is inside the presets frame");
+    }
+    let (list, save) = (rect(&h, &id("presets")), rect(&h, &id("save")));
+    assert!(save.min.y > list.max.y, "the buttons are under the list");
+    let (rename, delete) = (rect(&h, &id("rename")), rect(&h, &id("delete")));
+    assert!(rename.max.x <= save.min.x && save.max.x <= delete.min.x && (rename.center().y - delete.center().y).abs() < 1.0);
+    // The curve and its controls are right of the presets; Apply is the default button.
+    assert!(rect(&h, &id("apply")).min.x > list.max.x, "the curve controls are right of the list");
+    assert!(named(&r, "apply").is_default, "Apply is the default (accent) button");
+    assert!(!named(&r, "fromKeys").is_default);
+    // Every number has a slider left of it; moving the slider updates the number.
+    for n in ["outInfluence", "outSpeed", "inInfluence", "inSpeed"] {
+        assert_eq!(named(&r, &format!("{n}Slider")).kind, WidgetKind::Slider, "{n}");
+        assert!(rect(&h, &id(&format!("{n}Slider"))).max.x <= rect(&h, &id(n)).min.x, "{n}: the number is right of its slider");
+    }
+    h.state_mut().session.execute("scriptui.set", json!({"window": panel, "widget": "outSpeedSlider", "value": 2.5})).unwrap();
+    h.run_steps(2);
+    assert_eq!(named(&root(&h), "outSpeed").text, "2.5");
+    // Typing a number moves its slider (held to the slider's range).
+    for (n, v) in [("inInfluence", "42"), ("inSpeed", "40")] {
+        h.state_mut().session.execute("scriptui.set", json!({"window": panel, "widget": n, "value": v})).unwrap();
+    }
+    h.run_steps(2);
+    assert_eq!(named(&root(&h), "inInfluenceSlider").value, 42.0);
+    assert_eq!(named(&root(&h), "inSpeedSlider").value, 10.0);
+    // The side switch: three touching toggle buttons, Both pressed.
+    let pressed = |h: &Harness<'_, EffectcraftApp>| ["In", "Out", "Both"].map(|m| named(&root(h), &format!("mode{m}")).checked);
+    for m in ["In", "Out", "Both"] {
+        assert!(named(&r, &format!("mode{m}")).toggle, "{m} is a toggle button");
+    }
+    assert_eq!(pressed(&h), [false, false, true]);
+    let (a, b) = (rect(&h, &id("modeIn")), rect(&h, &id("modeOut")));
+    assert!((a.max.x - b.min.x).abs() < 0.5, "the segments touch");
+    click(&mut h, &id("modeOut"));
+    assert_eq!(pressed(&h), [false, true, false]);
+    click(&mut h, &id("modeOut"));
+    assert_eq!(pressed(&h), [false, true, false], "clicking the pressed side keeps it");
+}
+
+/// ScriptUI default buttons (`defaultElement`, or a dialog's `ok` button) and toggle icon buttons
+/// (`properties: {toggle: true}`): clicking a toggle flips its value.
+#[test]
+fn script_default_and_toggle_buttons() {
+    use effectcraft_engine::scriptui::ScriptWindow;
+    let mut h = harness();
+    let code = r#"
+      var p = new Window("palette", "Tools");
+      var go = p.add("button", undefined, "Go", {name: "go"});
+      p.add("button", undefined, "Stop", {name: "stop"});
+      p.defaultElement = go;
+      p.show();
+      var w = new Window("dialog", "Pick");
+      var t = w.add("iconbutton", undefined, undefined, {name: "bold", style: "toolbutton", toggle: true});
+      t.text = "B";
+      w.add("button", undefined, "Cancel", {name: "cancel"});
+      w.add("button", undefined, "OK", {name: "ok"});
+      w.show();
+    "#;
+    h.state_mut().session.execute("script.run", json!({"code": code, "name": "buttons.jsx"})).unwrap();
+    h.run_steps(3);
+    let win = |h: &Harness<'_, EffectcraftApp>, title: &str| h.state().session.script_ui.windows.iter().find(|w| w.title == title).unwrap().clone();
+    let get = |w: &ScriptWindow, n: &str| w.root.lookup(&json!(n)).unwrap().clone();
+    let dialog = win(&h, "Pick");
+    assert!(get(&dialog, "ok").is_default && !get(&dialog, "cancel").is_default, "a dialog's OK button is its default");
+    let tools = win(&h, "Tools");
+    assert!(get(&tools, "go").is_default && !get(&tools, "stop").is_default, "defaultElement");
+    let bold = get(&dialog, "bold");
+    assert!(bold.toggle && !bold.checked);
+    click(&mut h, &format!("scriptui.{}.bold", dialog.id));
+    assert!(get(&win(&h, "Pick"), "bold").checked, "a click presses it");
+    click(&mut h, &format!("scriptui.{}.bold", dialog.id));
+    assert!(!get(&win(&h, "Pick"), "bold").checked, "a second click releases it");
+    h.state_mut().session.execute("scriptui.close", json!({"window": dialog.id})).unwrap();
+}
+
+/// Enter in a ScriptUI window presses its default button (`defaultElement`) after committing the
+/// edit, unless the focused field is multiline; a dialog's implicit OK button closes it the same
+/// way whether it is clicked or Enter is pressed.
+#[test]
+fn enter_runs_the_default_button() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Apply Tool");
+      var n = w.add("edittext", undefined, "Card", {name: "nameField"});
+      var notes = w.add("edittext", undefined, "", {name: "notes", multiline: true});
+      var go = w.add("button", undefined, "Apply", {name: "apply"});
+      go.onClick = function () { app.project.activeItem.layers.addSolid([0, 1, 0], n.text, 50, 50, 1); };
+      w.defaultElement = go;
+      w.show();
+      var d = new Window("dialog", "Accept");
+      d.add("button", undefined, "Cancel", {name: "cancel"});
+      d.add("button", undefined, "OK", {name: "accept"});
+      var r = d.show();
+      app.project.activeItem.layers.addNull().name = "dialog " + r;
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "enter.jsx"})).unwrap();
+    assert_eq!(r["waiting"], true, "{r}");
+    h.run_steps(3);
+    let win = |h: &Harness<'_, EffectcraftApp>, title: &str| h.state().session.script_ui.windows.iter().find(|w| w.title == title).unwrap().id;
+    // The modal dialog takes Enter first: its OK button is "accept", yet is the default (as painted).
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(layer_names(&h).contains(&"dialog 1".to_string()), "{:?}", layer_names(&h));
+    let id = win(&h, "Apply Tool");
+    let field = |n: &str| format!("scriptui.{id}.{n}");
+    // Editing the one-line field, then Enter: the edit is committed before Apply runs.
+    click(&mut h, &field("nameField"));
+    h.input_mut().events.push(Event::Text("X".into()));
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(layer_names(&h).iter().any(|n| n.contains('X') && n.len() == 5), "the typed text reaches Apply: {:?}", layer_names(&h));
+    // A multiline field keeps Enter for itself.
+    let before = layer_names(&h).len();
+    click(&mut h, &field("notes"));
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert_eq!(layer_names(&h).len(), before, "Enter in a multiline field adds no layer");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}
+
+/// PR #4359 review: a tab hidden with `visible = false` has no header to draw, register or click,
+/// and the tabs after it still match their own header (clicking the active one again changes
+/// nothing).
+#[test]
+fn hidden_tabs_have_no_header() {
+    let mut h = harness();
+    let code = r#"
+      var w = new Window("palette", "Tabs");
+      var tp = w.add("tabbedpanel", undefined, undefined, {name: "tabs"});
+      tp.add("tab", undefined, "One", {name: "one"});
+      tp.add("tab", undefined, "Two", {name: "two"}).visible = false;
+      tp.add("tab", undefined, "Three", {name: "three"});
+      tp.onChange = function () { app.project.activeItem.layers.addNull().name = "tab " + tp.selection.text; };
+      w.show();
+    "#;
+    let r = h.state_mut().session.execute("script.run", json!({"code": code, "name": "tabs.jsx"})).unwrap();
+    assert_eq!(r["ok"], true, "{r}");
+    h.run_steps(3);
+    let id = h.state().session.script_ui.windows.iter().find(|w| w.title == "Tabs").unwrap().id;
+    assert!(h.state().auto.find(&format!("scriptui.{id}.one")).is_some(), "a shown tab has a header");
+    assert!(h.state().auto.find(&format!("scriptui.{id}.two")).is_none(), "a hidden tab has no header");
+    click(&mut h, &format!("scriptui.{id}.three"));
+    assert_eq!(layer_names(&h), ["tab Three"]);
+    click(&mut h, &format!("scriptui.{id}.three"));
+    assert_eq!(layer_names(&h), ["tab Three"], "the active tab's header is the one after the hidden tab");
+    h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
+}
+
 #[test]
 fn history_panel_jumps_between_branches() {
     let mut h = harness();
