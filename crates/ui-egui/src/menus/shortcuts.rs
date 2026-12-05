@@ -511,6 +511,11 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
                 continue;
             }
         }
+        // X, Y and Z pressed during a layer drag in a comp with 3D layers keep the drag on that
+        // axis: they run no shortcut then.
+        if crate::panels::viewer::AXIS_KEYS.contains(&key) && crate::panels::viewer::axis_key_mods(mods) && crate::panels::viewer::axis_keys_live(app, ctx) {
+            continue;
+        }
         // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);
