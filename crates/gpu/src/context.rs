@@ -1668,7 +1668,10 @@ impl GpuContext {
     /// can raise it (static layers of a big frame upload once) or lower it (a small GPU); the
     /// least recently used textures go first.
     pub fn set_upload_budget(&self, bytes: usize) {
-        self.upload_budget.store(bytes.max(1 << 20), std::sync::atomic::Ordering::Relaxed);
+        let bytes = bytes.max(1 << 20);
+        let mut tables = self.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.upload_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        tables.trim(bytes);
     }
 
     pub fn upload_budget(&self) -> usize {

@@ -106,6 +106,8 @@ fn unchanged_lut_tables_upload_once_and_edits_take_effect() {
     let path = std::env::temp_dir().join(format!("effectcraft-gpu-lut-{}.cube", std::process::id()));
     std::fs::write(&path, cube_1d()).unwrap();
     let file = s(path.to_str().unwrap());
+    let budget = gpu.ctx.upload_budget();
+    gpu.ctx.set_upload_budget(16 << 20);
     let start = uploads();
     effect_direct("ec.utility.applylut", &[("lut", file.clone())], false);
     assert_eq!(uploads() - start, 1, "full and half size share the same LUT");
@@ -126,14 +128,18 @@ fn unchanged_lut_tables_upload_once_and_edits_take_effect() {
     }
     assert_eq!(uploads() - start, 2);
 
-    std::fs::write(&path, cube_3d()).unwrap();
+    std::fs::write(&path, format!("LUT_3D_SIZE 32\n{}", lattice(32, grade))).unwrap();
     effect_direct("ec.utility.applylut", &[("lut", file.clone())], false);
     effect_direct("ec.color.ociofile", &[("file", file.clone())], false);
     assert_eq!(uploads() - start, 4, "both parsers picked up the replacement lattice");
 
+    gpu.ctx.set_upload_budget(1 << 20);
+    assert!(gpu.ctx.lut_tables.lock().unwrap().bytes() <= (1 << 18), "lowering the budget releases retained tables");
+    gpu.ctx.set_upload_budget(16 << 20);
     gpu.ctx.discard_kept();
     effect_direct("ec.utility.applylut", &[("lut", file)], false);
     assert_eq!(uploads(), 1, "recovery starts with a fresh device cache");
+    gpu.ctx.set_upload_budget(budget);
     std::fs::remove_file(path).unwrap();
 }
 

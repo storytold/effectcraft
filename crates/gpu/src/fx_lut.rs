@@ -16,7 +16,7 @@
 //! resolved) to the same program; one longer than the kernel's 255 ops renders on the CPU.
 
 use std::collections::VecDeque;
-use std::sync::{Arc, Weak};
+use std::sync::{Arc, OnceLock, Weak};
 
 use effectcraft_effects::{ColorOp, EffectCtx, Lut, Straight, Tf};
 
@@ -112,23 +112,26 @@ impl<'a> Tables<'a> {
         if self.sources.is_empty() {
             return None;
         }
-        let mut cache = e.g.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(i) = cache.entries.iter().position(|t| t.matches(self))
-            && let Some(entry) = cache.entries.remove(i)
-        {
-            let buf = entry.buffer.clone();
-            cache.entries.push_back(entry);
-            return Some(buf);
-        }
+        let slot = {
+            let mut cache = e.g.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.reserve(self, e.g.upload_budget())
+        };
+        // Same-key callers share the first upload. Packing other LUTs, clearing the cache, and
+        // rendering an oversized (uncached) LUT never wait for it under the cache mutex.
+        Some(match slot {
+            Some(slot) => slot.get_or_init(|| self.upload(e)).clone(),
+            None => self.upload(e),
+        })
+    }
 
+    fn upload(&self, e: &Enc) -> wgpu::Buffer {
         let mut data = Vec::with_capacity(self.floats);
         for &(lut, shaper) in &self.sources {
             data.extend([lut.n1 as f32, lut.n3 as f32]);
             data.extend(lut.dmin);
             data.extend(lut.dmax);
-            for rgb in lut.d1.iter().chain(&lut.d3) {
-                data.extend(rgb);
-            }
+            data.extend_from_slice(lut.d1.as_flattened());
+            data.extend_from_slice(lut.d3.as_flattened());
             if let Some(s) = shaper {
                 data.extend(s.iter().map(|c| c.len() as f32));
                 for &(x, y) in s.iter().flatten() {
@@ -136,28 +139,24 @@ impl<'a> Tables<'a> {
                 }
             }
         }
-        let buffer = e.data(&data);
+        // The shader reads little-endian floats. Upload the packed allocation directly.
+        let words: &mut [u32] = bytemuck::cast_slice_mut(&mut data);
+        for w in &mut *words {
+            *w = w.to_le();
+        }
         #[cfg(test)]
         {
-            cache.uploads += 1;
+            e.g.lut_tables.lock().unwrap().uploads += 1;
         }
-        let budget = (e.g.upload_budget() / 4).min(MAX_FLOATS * 4) as u64;
-        if buffer.size() <= budget {
-            cache.entries.retain(|entry| entry.sources.iter().all(|(lut, _)| lut.strong_count() > 0));
-            while cache.bytes() + buffer.size() > budget || cache.entries.len() >= 64 {
-                cache.entries.pop_front();
-            }
-            let sources = self.sources.iter().map(|&(lut, shaper)| (Arc::downgrade(lut), shaper.map(Arc::downgrade))).collect();
-            cache.entries.push_back(Resident { sources, buffer: buffer.clone() });
-        }
-        Some(buffer)
+        e.g.buffer_init(Some("color LUT tables"), bytemuck::cast_slice(words), wgpu::BufferUsages::STORAGE)
     }
 }
 
 struct Resident {
     // Weak pointers keep addresses unique without retaining the CPU-side table data.
     sources: Vec<(Weak<Lut>, Option<Weak<Shaper>>)>,
-    buffer: wgpu::Buffer,
+    buffer: Arc<OnceLock<wgpu::Buffer>>,
+    bytes: u64,
 }
 
 impl Resident {
@@ -180,8 +179,42 @@ pub(crate) struct ResidentTables {
 }
 
 impl ResidentTables {
+    // At most a quarter of the upload budget, up to the largest supported colour program.
+    fn budget(upload_budget: usize) -> u64 {
+        (upload_budget / 4).min(MAX_FLOATS * 4) as u64
+    }
+
+    pub(crate) fn trim(&mut self, upload_budget: usize) {
+        while self.bytes() > Self::budget(upload_budget) {
+            self.entries.pop_front();
+        }
+    }
+
+    fn reserve(&mut self, tables: &Tables, upload_budget: usize) -> Option<Arc<OnceLock<wgpu::Buffer>>> {
+        if let Some(i) = self.entries.iter().position(|t| t.matches(tables))
+            && let Some(entry) = self.entries.remove(i)
+        {
+            let slot = entry.buffer.clone();
+            self.entries.push_back(entry);
+            return Some(slot);
+        }
+        let bytes = tables.floats as u64 * 4;
+        if bytes > Self::budget(upload_budget) {
+            return None;
+        }
+        self.entries.retain(|entry| entry.sources.iter().all(|(lut, _)| lut.strong_count() > 0));
+        if self.entries.len() >= 64 {
+            self.entries.pop_front();
+        }
+        let sources = tables.sources.iter().map(|&(lut, shaper)| (Arc::downgrade(lut), shaper.map(Arc::downgrade))).collect();
+        let buffer = Arc::new(OnceLock::new());
+        self.entries.push_back(Resident { sources, bytes, buffer: buffer.clone() });
+        self.trim(upload_budget);
+        Some(buffer)
+    }
+
     pub(crate) fn bytes(&self) -> u64 {
-        self.entries.iter().map(|r| r.buffer.size()).sum()
+        self.entries.iter().map(|r| r.bytes).sum()
     }
 }
 
