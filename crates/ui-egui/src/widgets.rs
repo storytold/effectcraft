@@ -61,6 +61,37 @@ pub struct HotSpec<'a> {
     pub suffix: &'a str,
 }
 
+const HOT_NUMBER_PAD: f32 = 4.0;
+const HOT_EDITOR_X_INSET: f32 = 2.0;
+const HOT_EDITOR_MIN_W: f32 = 54.0;
+const HOT_EDITOR_EXTRA_W: f32 = 24.0;
+
+/// The horizontal space of a hot number in the current pass, including its wider typing field.
+pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32) -> f32 {
+    let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let editing = ui.data_mut(|data| {
+        if data.get_temp::<String>(id.with("editing")).is_some() {
+            return true;
+        }
+
+        let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
+        let Some((from, back, at)) = order.pending else { return false };
+        if pass > at.saturating_add(2) {
+            return false;
+        }
+
+        let previous = if order.pass == pass { &order.last } else { &order.current };
+        let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
+        next.and_then(|i| previous.get(i)) == Some(&id)
+    });
+    if editing { (width + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W) - HOT_EDITOR_X_INSET } else { width + HOT_NUMBER_PAD }
+}
+
+fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(format!("{value:.decimals$}{suffix}"), Tokens::ui(12.0), color)
+}
+
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
 /// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
@@ -86,11 +117,10 @@ pub fn hot_number_step_at(
     if tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
     }
-    let text = format!("{value:.decimals$}{suffix}");
-    let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
-    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(4.0, 4.0));
+    let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
+    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
-        let er = Rect::from_min_size(rect_min - vec2(2.0, 1.0), vec2((galley.size().x + 24.0).max(54.0), 18.0));
+        let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
@@ -1206,6 +1236,40 @@ pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
         (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
     });
     dragged + (right as f32 - left as f32) * EDGE_KEY_STEP
+}
+
+/// The column that a focused header moves before, in the order of the shown columns.
+pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, shown: &[&'a str], column: &str, t: &Tokens) -> Option<Option<&'a str>> {
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(crate::i18n::tr("Left/Right arrow keys move the column")));
+    if !resp.has_focus() {
+        return None;
+    }
+
+    if resp.rect.is_positive() {
+        ui.painter().rect_stroke(resp.rect, 0.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|input| {
+        (input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    let from = shown.iter().position(|id| *id == column)?;
+    let to = from.saturating_add_signed(right as isize - left as isize).min(shown.len().saturating_sub(1));
+    if to == from {
+        return None;
+    }
+
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-moved-column"), true));
+    Some(shown.get(if to < from { to } else { to + 1 }).copied())
+}
+
+/// Scrolled header offset after moving the focused column, sufficient to put it back in view.
+pub fn reveal_moved_column(ui: &Ui, id: egui::Id, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    if !ui.data_mut(|d| d.remove_temp::<bool>(id.with("reveal-moved-column"))).unwrap_or(false) {
+        return scroll;
+    }
+
+    let delta = if full.min.x < clip.min.x { full.min.x - clip.min.x } else { (full.max.x - clip.max.x).clamp(0.0, full.min.x - clip.min.x) };
+    (scroll + delta).clamp(0.0, overflow)
 }
 
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).

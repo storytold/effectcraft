@@ -650,15 +650,26 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
     let Columns { cols, label_x, end_x, .. } = cl;
     let (label_x, end_x) = (*label_x, *end_x);
     let hp = p.with_clip_rect(hdr);
+    let shown: Vec<_> = cols.iter().skip(2).map(|col| col.0).collect();
     for (key, label, x, w) in cols {
-        let hr = Rect::from_min_size(pos2(x - 4.0, hdr.min.y), vec2(*w, hdr.height()));
-        let hr = if matches!(*key, "name" | "label") { hr } else { cl.opt_clip(hr) };
-        if hr.width() <= 0.0 {
+        let optional = !matches!(*key, "name" | "label");
+        let id = egui::Id::unique(("proj-sort", *key));
+        let full = Rect::from_min_size(pos2(x - 4.0, hdr.min.y), vec2(*w, hdr.height()));
+        if optional && ui.memory(|m| m.has_focus(id)) {
+            let scroll = widgets::reveal_moved_column(ui, id, full, cl.opt_clip(hdr), cl.hscroll, cl.overflow);
+            if scroll != cl.hscroll {
+                app.ui.project_hscroll = scroll;
+                ui.ctx().request_repaint();
+            }
+        }
+        let hr = if optional { cl.opt_clip(full) } else { full };
+        let hit = hr.intersect(hdr);
+        if !hit.is_positive() && !ui.memory(|m| m.has_focus(id)) {
             continue;
         }
         // An optional column's header also drags sideways to move the column.
-        let sense = if matches!(*key, "name" | "label") { Sense::click() } else { Sense::click_and_drag() };
-        let resp = ui.interact(hr.intersect(hdr), egui::Id::unique(("proj-sort", *key)), sense);
+        let sense = if optional { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(hit, id, sense);
         hp.with_clip_rect(hr).text(
             pos2(*x, hdr.center().y),
             Align2::LEFT_CENTER,
@@ -697,7 +708,12 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
             }
         }
         column_menu(app, &resp);
-        if !matches!(*key, "name" | "label") {
+        if optional {
+            if let Some(before) = widgets::column_move_by_keys(ui, &resp, &shown, key, &t)
+                && let Err(e) = crate::menus::invoke(app, ui.ctx(), "project.moveColumn", json!({"column": key, "before": before}))
+            {
+                app.ui.status = e;
+            }
             column_drag(app, ui, &hp, &resp, key, cl);
         }
     }
@@ -1404,7 +1420,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let content = if gutter { Rect::from_min_max(rect.min, pos2((rect.max.x - widgets::SCROLL_GUTTER).max(rect.min.x), rect.max.y)) } else { rect };
     let fit = auto_name_fit(app, &p);
     let cl = layout_columns(app, content, fit);
-    let (name_w, label_x, opt_x0, overflow, hscroll) = (cl.name_w, cl.label_x, cl.opt_x0, cl.overflow, cl.hscroll);
+    let (name_w, label_x, opt_x0, overflow) = (cl.name_w, cl.label_x, cl.opt_x0, cl.overflow);
     draw_header(app, ui, &p, hdr, &cl);
     // Rows.
     let footer_h = 28.0;
@@ -1553,7 +1569,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // The scroll bars, over the rows (which would take their presses otherwise).
     if overflow > 0.0 {
         let track = Rect::from_min_max(pos2(opt_x0, list.max.y - 5.0), pos2(rect.max.x - 4.0, list.max.y - 1.0));
-        app.ui.project_hscroll = widgets::scroll_bar(ui, &mut app.auto, "project.hscroll", track, hscroll, overflow, &t);
+        app.ui.project_hscroll = widgets::scroll_bar(ui, &mut app.auto, "project.hscroll", track, app.ui.project_hscroll, overflow, &t);
     }
     if max_scroll > 0.0 {
         let track = Rect::from_min_max(pos2(rect.max.x - 6.0, list.min.y + 1.0), pos2(rect.max.x - 2.0, list.max.y - 7.0));

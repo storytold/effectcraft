@@ -413,6 +413,12 @@ const COMMENT_W: f32 = 120.0;
 const TIME_W: f32 = 72.0;
 const STRETCH_W: f32 = 60.0;
 const PARENT_W: f32 = 116.0;
+const PROPERTY_WHIP_CENTER: f32 = 9.0;
+const PROPERTY_WHIP_SIZE: f32 = 15.0;
+const PROPERTY_WHIP_GAP: f32 = 4.0;
+const PROPERTY_POPUP_W: f32 = 150.0;
+const PROPERTY_VECTOR_LINK_W: f32 = 18.0;
+const PROPERTY_VECTOR_SEPARATOR_W: f32 = 8.0;
 const MODES_W: f32 = 92.0 + 112.0;
 /// The name column's width before its edge is dragged (it also fills a wider pane).
 const NAME_W: f32 = 190.0;
@@ -596,8 +602,18 @@ impl Vis {
         } else {
             right.iter().take_while(|id| matches!(**id, "comment" | "parent")).count()
         };
-        let room: f32 = right[skip..].iter().map(|id| self.width(id)).sum();
-        (VALUE_W - room).max(0.0)
+        let values = &right[skip..];
+        let room: f32 = values.iter().map(|id| self.width(id)).sum();
+        let mut needed = VALUE_W;
+        if let Some(parent) = values.iter().position(|id| *id == "parent") {
+            let parent_x: f32 = values[..parent].iter().map(|id| self.width(id)).sum();
+            let whip_left = parent_x + PROPERTY_WHIP_CENTER - PROPERTY_WHIP_SIZE / 2.0;
+            if whip_left < PROPERTY_POPUP_W + PROPERTY_WHIP_GAP {
+                let whip_right = parent_x + PROPERTY_WHIP_CENTER + PROPERTY_WHIP_SIZE / 2.0;
+                needed = needed.max(whip_right + PROPERTY_WHIP_GAP + PROPERTY_POPUP_W);
+            }
+        }
+        (needed - room).max(0.0)
     }
     /// The outline's width when the name column has its own width: the columns and the room
     /// for property values after them.
@@ -1867,6 +1883,8 @@ struct Tl {
     left_w: f32,
     overflow: f32,
     oscroll: f32,
+    /// Right edge of the base outline content, including its value reserve.
+    outline_end: f32,
     cw: Cols,
     graph_x0: f32,
     graph_x1: f32,
@@ -1909,6 +1927,7 @@ struct Rw {
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
     dim_hits: Vec<(u64, Vec<Rect>)>,
+    value_overflow: f32,
 }
 
 /// One visible row: what the per-kind drawing steps need to know about it.
@@ -1949,6 +1968,10 @@ struct KeyHit<'a> {
     this_key: serde_json::Value,
 }
 
+fn value_overflow_id(comp: ItemId) -> egui::Id {
+    egui::Id::unique(("tl-value-overflow", comp))
+}
+
 /// Computes this frame's layout: zoom, scroll and the panel's regions.
 fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp: &Arc<Comp>) -> Tl {
     let t = app.tokens;
@@ -1966,10 +1989,13 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     // Columns wider than the pane scroll horizontally (Shift+wheel / trackpad over the outline,
     // or the scroll bar above the footer); the name column keeps its minimum width.
     let natural_w = vis.natural();
-    let overflow = (natural_w - left_w).max(0.0);
+    let content_w = natural_w.max(left_w);
+    let value_overflow = ctx.data(|d| d.get_temp::<f32>(value_overflow_id(cid))).unwrap_or_default();
+    let overflow = content_w - left_w + value_overflow;
     app.ui.timeline.outline_scroll = app.ui.timeline.outline_scroll.clamp(0.0, overflow);
     let oscroll = app.ui.timeline.outline_scroll;
-    let cw = cols(rect.min.x - oscroll, left_w + overflow, vis);
+    let outline_start = rect.min.x - oscroll;
+    let cw = cols(outline_start, content_w, vis);
     let graph_x0 = rect.min.x + left_w + 1.0;
     let graph_x1 = rect.max.x - GUTTER_W;
     ctx.data_mut(|d| d.insert_temp(egui::Id::unique("timeline-graph-area"), (graph_x0, graph_x1 - graph_x0)));
@@ -2019,6 +2045,7 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
         left_w,
         overflow,
         oscroll,
+        outline_end: outline_start + content_w,
         cw,
         graph_x0,
         graph_x1,
@@ -2117,6 +2144,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
         dim_hits: Vec::new(),
+        value_overflow: 0.0,
         tl,
     }
 }
@@ -2177,6 +2205,19 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     pick_whip_edge_scroll(app, &g.tl);
     marquee::scroll(app, g);
     draw_rows(app, ui, g, &ectx);
+    let width_key = value_overflow_id(cid);
+    let measured = g.value_overflow.ceil();
+    let changed = g.tl.ctx.data_mut(|data| {
+        if data.get_temp::<f32>(width_key).unwrap_or_default() == measured {
+            return false;
+        }
+        data.insert_temp(width_key, measured);
+        true
+    });
+    if changed {
+        // The extra scroll range must not grow the Name column and push the editors farther right.
+        g.tl.ctx.request_repaint();
+    }
     ui.set_clip_rect(g.full_clip);
     background_menus(app, ui, g);
     outline_marquee(ui, g);
@@ -2909,8 +2950,38 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
     let hdr_rect = Rect::from_min_max(ch.min, pos2(graph_x0 - 1.0, ch.max.y));
     // Click (the name's: Source Name / Layer Name), right-click (the column menu) and drag
     // sideways (move the column).
-    let hresp = ui.interact(hdr_rect, egui::Id::unique("tl-colhdr"), Sense::click_and_drag());
+    let hresp = ui.interact(hdr_rect, egui::Id::unique("tl-colhdr"), Sense::CLICK | Sense::DRAG);
     app.auto.add("timeline.header", hdr_rect, "Columns (right-click)");
+    let shown: Vec<_> = cw.vis.order.map(|i| COLUMNS[i].0).into_iter().filter(|id| cw.vis.shown(id)).collect();
+    for id in &shown {
+        let Some((x, w)) = cw.span(id) else { continue };
+        let label = if *id == "name" && app.ui.timeline.source_name {
+            "Source Name"
+        } else {
+            COLUMNS.iter().find(|column| column.0 == *id).map_or(*id, |(_, label)| *label)
+        };
+        let full = Rect::from_min_size(pos2(x, ch.min.y), vec2(w, colhdr_h));
+        app.auto.add(&format!("timeline.header.{id}"), full, label);
+        let header = egui::Id::unique(("tl-colhdr-keyboard", id));
+        let focused = ui.memory(|m| m.has_focus(header));
+        let clip = full.intersect(hdr_rect);
+        if !clip.is_positive() && !focused {
+            continue;
+        }
+
+        if focused {
+            let scroll = crate::widgets::reveal_moved_column(ui, header, full, hdr_rect, g.oscroll, g.overflow);
+            if scroll != g.oscroll {
+                app.ui.timeline.outline_scroll = scroll;
+                ui.ctx().request_repaint();
+            }
+        }
+        let response = ui.interact(clip, header, Sense::focusable_noninteractive());
+        crate::a11y::role_name(&response, egui::accesskit::Role::ColumnHeader, tr(label));
+        if let Some(before) = crate::widgets::column_move_by_keys(ui, &response, &shown, id, &g.t) {
+            actions.push(("timeline.moveColumn".into(), json!({"column": id, "before": before})));
+        }
+    }
     // The icon-only headers say what they are on hover. Hover-only, on top of the header: its
     // clicks and right-click menu still go to the header.
     for (col, key, r) in header_tip_rects(cw, ch) {
@@ -2926,11 +2997,6 @@ fn column_header_interact(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut T
         // `label` and `#` are a column each: `timeline.header.label` / `.num` already name them.
         if col != key {
             app.auto.add(&format!("timeline.header.{col}.{key}"), r, name);
-        }
-    }
-    for (id, label) in COLUMNS {
-        if let Some((x, w)) = cw.span(id) {
-            app.auto.add(&format!("timeline.header.{id}"), Rect::from_min_size(pos2(x, ch.min.y), vec2(w, colhdr_h)), label);
         }
     }
     if hresp.clicked()
@@ -4537,7 +4603,20 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     let uid = &prop.uid;
 
     let value = ectx.value(layer, prop);
-    let vx = (cw.value_x + 4.0).max(name_x + 120.0);
+    let mut vx = (cw.value_x + PROPERTY_WHIP_GAP).max(name_x + 120.0);
+    let whip = (vis.parent && !prop.static_only)
+        .then(|| Rect::from_center_size(pos2(cw.parent + PROPERTY_WHIP_CENTER, cy), vec2(PROPERTY_WHIP_SIZE, PROPERTY_WHIP_SIZE)));
+    if let Some(whip) = whip
+        && vx < whip.max.x + PROPERTY_WHIP_GAP
+    {
+        let width = property_value_width(ui, layer, prop, &value, &g.tl.t.for_value(prop.has_expression()));
+        if vx + width > whip.min.x {
+            vx = whip.max.x + PROPERTY_WHIP_GAP;
+            let right = vx + width + PROPERTY_WHIP_GAP;
+            g.value_overflow = g.value_overflow.max(right - g.tl.outline_end);
+        }
+    }
+
     let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
     if !dims.is_empty() {
@@ -4545,12 +4624,12 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
     }
     // The property pick whip (Parent & Link column, AE CC 2018 and later): dropped on
     // a property it links this one to it, adding the expression if there is none.
-    if vis.parent && !prop.static_only {
+    if let Some(whip) = whip {
         pick_whip(
             app,
             ui,
             &lp,
-            Rect::from_center_size(pos2(cw.parent + 9.0, cy), vec2(15.0, 15.0)),
+            whip,
             (WHIP_PROP, layer.id.0, *uid),
             WhipText {
                 auto: &format!("timeline.prop.{uid}.propertyPickWhip"),
@@ -5286,7 +5365,6 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     let rect = g.tl.rect;
     let footer_h = g.tl.footer_h;
     let overflow = g.tl.overflow;
-    let oscroll = g.tl.oscroll;
     let graph_x0 = g.tl.graph_x0;
     let rows_rect = g.tl.rows_rect;
     let max_scroll = g.tl.max_scroll;
@@ -5297,7 +5375,7 @@ fn footer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw) -> Rect {
     if overflow > 0.0 {
         // Outline scroll bar along the top of the footer, under the columns.
         let track = Rect::from_min_max(pos2(rect.min.x + 2.0, footer.min.y + 1.0), pos2(graph_x0 - 3.0, footer.min.y + 5.0));
-        app.ui.timeline.outline_scroll = widgets::scroll_bar(ui, &mut app.auto, "timeline.outlineScroll", track, oscroll, overflow, &t);
+        app.ui.timeline.outline_scroll = widgets::scroll_bar(ui, &mut app.auto, "timeline.outlineScroll", track, app.ui.timeline.outline_scroll, overflow, &t);
     }
     if max_scroll > 0.0 {
         // The layer rows' scroll bar, on the right edge beside the time graph.
@@ -6195,6 +6273,68 @@ impl<'a> ValueEdit<'a> {
     }
 }
 
+/// The value's footprint includes the larger hot-text field when a number is being typed.
+fn property_value_width(ui: &egui::Ui, layer: &Layer, prop: &Property, value: &Value, t: &Tokens) -> f32 {
+    let scalar = egui::Id::unique(("v", prop.uid, 0));
+    let number = |id, value, decimals, suffix| widgets::hot_number_width(ui, id, value, decimals, suffix, t.hot_text);
+    let text_width = |text| ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text).size().x;
+    match value {
+        Value::Scalar(value) if matches!(prop.ui, ParamUi::Angle) => {
+            let (revolutions, degrees) = super::fx_widgets::split_angle(*value);
+            let id = scalar.with("rev");
+            let revolutions = widgets::hot_number_width(ui, id, revolutions as f64, 0, "x", t.hot_text);
+            revolutions + if degrees < 0.0 { 0.0 } else { text_width("+".into()) } + number(scalar, degrees, 1, "°") - 4.0
+        }
+        Value::Scalar(value) => {
+            let decimals = match &prop.ui {
+                ParamUi::Slider { decimals, .. } => (*decimals as usize).max(1),
+                _ => 1,
+            };
+            number(scalar, *value, decimals, scalar_suffix(layer, prop))
+        }
+        Value::Vec2(_) | Value::Vec3(_) => {
+            let components = value.components();
+            let n = shown_vector_dims(layer, prop, components.len());
+            let pct = matches!(prop.ui, ParamUi::Percent);
+            let fields: f32 = components
+                .iter()
+                .take(n)
+                .enumerate()
+                .map(|(d, c)| number(egui::Id::unique(("v", prop.uid, d)), *c, 1, if pct && d + 1 == n { "%" } else { "" }))
+                .sum();
+            let (linkable, _, _, _) = vector_link(layer, prop);
+            fields + n.saturating_sub(1) as f32 * PROPERTY_VECTOR_SEPARATOR_W + if linkable { PROPERTY_VECTOR_LINK_W } else { 0.0 }
+        }
+        Value::Layer(_) | Value::Enum(_) => PROPERTY_POPUP_W,
+        Value::Color(_) => 46.0,
+        Value::Bool(_) => 16.0,
+        Value::Path(_) => text_width(tr("Shape…").to_owned()),
+        Value::Gradient(_) => text_width(tr("Edit Gradient…").to_owned()) + 2.0,
+        Value::Str(s) => text_width(s.chars().take(30).collect()),
+        Value::Text(_) => 0.0,
+    }
+}
+
+fn scalar_suffix(layer: &Layer, prop: &Property) -> &'static str {
+    // A Range Selector's Start, End and Offset count characters with Units = Index (#1814).
+    let pct = matches!(prop.ui, ParamUi::Percent) || prop.match_id == "opacity";
+    if pct && !effectcraft_engine::render::text::in_index_units(layer, prop.uid) { "%" } else { "" }
+}
+
+fn shown_vector_dims(layer: &Layer, prop: &Property, count: usize) -> usize {
+    if prop.shown_dims > 0 && !(layer.is_3d() && count == 3) { (prop.shown_dims as usize).min(count) } else { count }
+}
+
+/// Scale, Mask Feather and Audio Levels link by default. Rectangle and Ellipse Size start unlinked.
+fn vector_link(layer: &Layer, prop: &Property) -> (bool, bool, bool, bool) {
+    let uid = prop.uid;
+    let feather = prop.match_id == "feather" && layer.props.parent_of(uid).is_some_and(|group| matches!(group.kind, GroupKind::Mask { .. }));
+    let levels = prop.match_id == "levels" && layer.props.parent_of(uid).is_some_and(|group| group.match_id == "audio");
+    let size = prop.match_id == "size" && layer.props.parent_of(uid).is_some_and(|group| matches!(group.match_id.as_str(), "rect" | "ellipse"));
+    let scale = matches!(prop.ui, ParamUi::Percent) && prop.match_id == "scale";
+    (feather || levels || size || scale, feather, levels, size)
+}
+
 /// Inline value editor for a property row; pushes `prop.set` actions. Returns the rects of a
 /// multi-dimension value's fields, one per dimension (none for other values).
 fn value_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, value: &Value, actions: &mut Vec<(String, serde_json::Value)>) -> Vec<Rect> {
@@ -6238,9 +6378,7 @@ fn scalar_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
             widgets::mark_step(actions.last_mut(), step);
         }
     } else {
-        // A Range Selector's Start, End and Offset count characters with Units = Index (#1814).
-        let pct = (matches!(prop.ui, ParamUi::Percent) || prop.match_id == "opacity") && !effectcraft_engine::render::text::in_index_units(layer, uid);
-        let suffix = if pct { "%" } else { "" };
+        let suffix = scalar_suffix(layer, prop);
         let (r, nv, _, step) = widgets::hot_number_step_at(
             ui,
             pos2(x, y),
@@ -6263,21 +6401,12 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     let t = app.tokens;
     let vt = t.for_value(prop.has_expression());
     let (mut x, y) = (at.x, at.y - 9.0);
-    let is_3d = layer.is_3d();
     let mut dims = vec![];
     let c = value.components();
-    let n = if prop.shown_dims > 0 && !(is_3d && c.len() == 3) { prop.shown_dims as usize } else { c.len() };
+    let n = shown_vector_dims(layer, prop, c.len());
     let pct = matches!(prop.ui, ParamUi::Percent);
-    // Mask Feather: two linked values, never negative (as in After Effects, #203).
-    let feather = prop.match_id == "feather" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.kind, GroupKind::Mask { .. }));
+    let (linkable, feather, levels, size) = vector_link(layer, prop);
     let range = if feather { (0.0, 1e9) } else { (-1e9, 1e9) };
-    // Audio Levels link their two channels too, on by default as in After Effects, by the same dB
-    // change (#2485, #4077).
-    let levels = prop.match_id == "levels" && layer.props.parent_of(uid).is_some_and(|g| g.match_id == "audio");
-    // Scale, Mask Feather and Audio Levels: the chain link (Constrain Proportions, on by default).
-    // Rectangle and Ellipse Path Size have it too, off by default (#2489).
-    let size = prop.match_id == "size" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.match_id.as_str(), "rect" | "ellipse"));
-    let linkable = feather || size || levels || (pct && prop.match_id == "scale");
     let linked = linkable && app.ui.timeline.is_linked(uid, !size);
     if linkable {
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
@@ -6288,7 +6417,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         if resp.clicked() {
             app.ui.timeline.toggle_link(uid, !size);
         }
-        x += 18.0;
+        x += PROPERTY_VECTOR_LINK_W;
     }
     for d in 0..n.min(c.len()) {
         let suffix = if pct && d + 1 == n { "%" } else { "" };
@@ -6353,7 +6482,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         x = r.max.x + if d + 1 < n { 2.0 } else { 0.0 };
         if d + 1 < n {
             p.text(pos2(x, at.y), Align2::LEFT_CENTER, ",", Tokens::ui(12.0), vt.hot_text);
-            x += 6.0;
+            x += PROPERTY_VECTOR_SEPARATOR_W - 2.0;
         }
     }
     dims
@@ -6418,7 +6547,7 @@ fn enum_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>, 
         None => layer.popup_options(prop),
     };
     if let Some(options) = options {
-        let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(150.0, 18.0));
+        let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
         let label = match &crypto {
             Some((_, shown)) => shown.clone().unwrap_or_default(),
             None => options.get(*i as usize).cloned().unwrap_or_default(),
@@ -6447,7 +6576,7 @@ fn layer_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>,
     // Layer references (a light's Source, a Displacement Map's layer…) pick from the
     // comp's layers, as in Effect Controls; the choice is written through the same
     // undoable prop.set as the other value arms.
-    let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(150.0, 18.0));
+    let r = Rect::from_min_size(pos2(x, at.y - 9.0), vec2(PROPERTY_POPUP_W, 18.0));
     if let Some(comp) = app.session.active_comp_arc()
         && let Some(chosen) = widgets::layer_picker(ui, r, &comp.layers, *l, &t, egui::Id::unique(("tl-lay", uid)))
     {

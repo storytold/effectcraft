@@ -450,6 +450,123 @@ fn timeline_columns_resize_and_move_by_dragging_headers() {
     assert!(hin.min.x < cell && cell < hin.max.x, "the layer's In cell sits under its header");
 }
 
+#[test]
+fn timeline_and_project_columns_move_with_the_focused_headers_arrow_keys() {
+    let mut h = harness(1400.0);
+    h.state_mut().ui.start_screen = false;
+    h.state_mut().ui.project_name_w = Some(120.0);
+    let ctx = h.ctx.clone();
+    for (column, visible) in [("in", true), ("out", false), ("duration", true), ("comment", true)] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": visible})).unwrap();
+    }
+    h.run_steps(3);
+
+    let header = h.get_by_label("In");
+    assert_eq!(header.accesskit_node().role(), egui::accesskit::Role::ColumnHeader);
+    assert!(header.accesskit_node().description().is_some_and(|description| description.contains("arrow keys")));
+    header.focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowRight);
+    assert!(rect(&h, "timeline.header.in").min.x > rect(&h, "timeline.header.duration").min.x, "In moves across the next shown column");
+    assert!(h.get_by_label("In").is_focused());
+    press_key(&mut h, egui::Key::ArrowLeft);
+    assert!(rect(&h, "timeline.header.in").min.x < rect(&h, "timeline.header.duration").min.x, "the same focused header moves back");
+
+    h.get_by_label("Layer Name").focus();
+    h.run_steps(2);
+    press_key(&mut h, egui::Key::ArrowRight);
+    assert!(rect(&h, "timeline.header.name").min.x > rect(&h, "timeline.header.comment").min.x);
+    assert!(h.get_by_label("Layer Name").is_focused());
+    press_key(&mut h, egui::Key::ArrowLeft);
+    assert!(rect(&h, "timeline.header.name").min.x < rect(&h, "timeline.header.comment").min.x);
+    let name = rect(&h, "timeline.header.name").center();
+    click(&mut h, name);
+    assert!(h.state().ui.timeline.source_name, "clicking the same header still toggles Layer Name");
+    assert_eq!(h.get_by_label("Source Name").accesskit_node().role(), egui::accesskit::Role::ColumnHeader);
+
+    let header = h.get_by_label("Sort by Type");
+    assert!(header.accesskit_node().description().is_some_and(|description| description.contains("arrow keys")));
+    header.focus();
+    h.run_steps(2);
+    let sort = h.state().ui.project_sort.clone();
+    press_key(&mut h, egui::Key::ArrowRight);
+    assert_eq!(h.state().ui.project_columns[..2], ["size", "type"]);
+    assert_eq!(h.state().ui.project_sort, sort, "moving a column does not sort the rows");
+    assert!(h.get_by_label("Sort by Type").is_focused());
+    press_key(&mut h, egui::Key::ArrowLeft);
+    assert_eq!(h.state().ui.project_columns[..2], ["type", "size"]);
+}
+
+#[test]
+fn timeline_pick_whip_between_name_and_values_leaves_the_wide_editor_clickable() {
+    let mut h = harness(1400.0);
+    let ctx = h.ctx.clone();
+    let layer = &h.state().session.active_comp().unwrap().layers[0];
+    let (lid, position, opacity) = (layer.id.0, layer.props.prop("transform/position").unwrap().uid, layer.props.prop("transform/opacity").unwrap().uid);
+    h.state_mut().session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": lid, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [-10000.0, -10000.0, -10000.0]})).unwrap();
+    for (column, visible) in [("in", true), ("comment", false), ("modes", false), ("switches", false), ("parent", true)] {
+        effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.column", json!({"column": column, "visible": visible})).unwrap();
+    }
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.moveColumn", json!({"column": "in", "before": "parent"})).unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    h.run_steps(4);
+
+    let whip = rect(&h, &format!("timeline.prop.{position}.propertyPickWhip"));
+    let outline = rect(&h, "timeline.header");
+    let values = [0, 1, 2].map(|dimension| rect(&h, &format!("timeline.prop.{position}.value.{dimension}")));
+    assert!(values.iter().all(|field| field.min.x >= whip.max.x && field.max.x <= outline.max.x), "{values:?} must clear {whip:?}, inside {outline:?}");
+    let z = values[2].center();
+    drag(&mut h, z, z + vec2(20.0, 0.0));
+    let updated = h.state().session.active_comp().unwrap().layers[0]
+        .props
+        .prop("transform/position")
+        .unwrap()
+        .value_at(effectcraft_engine::time::Tick::ZERO)
+        .components();
+    assert!(updated[2] > -10000.0, "the moved Z field still receives its scrub");
+
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.opacity", json!({})).unwrap();
+    h.run_steps(4);
+    let short = rect(&h, &format!("timeline.prop.{opacity}.value"));
+    let whip = rect(&h, &format!("timeline.prop.{opacity}.propertyPickWhip"));
+    assert!(short.max.x <= whip.min.x, "the short editor still fits at its original start");
+
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.columnWidth", json!({"column": "in", "width": 122.0})).unwrap();
+    h.state_mut()
+        .session
+        .execute("prop.set", json!({"layer": lid, "path": "transform/position", "value": [-100000000.0, -100000000.0, -100000000.0]}))
+        .unwrap();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "timeline.reveal.position", json!({})).unwrap();
+    h.run_steps(4);
+
+    let z_id = format!("timeline.prop.{position}.value.2");
+    let outline = rect(&h, "timeline.header");
+    assert!(rect(&h, &z_id).max.x > outline.max.x, "the wider editor needs horizontal scrolling");
+    let bar = rect(&h, "timeline.outlineScroll");
+    drag(&mut h, pos2(bar.min.x + 8.0, bar.center().y), pos2(bar.max.x + 40.0, bar.center().y));
+    let scrolled = rect(&h, &z_id);
+    assert!(scrolled.max.x <= outline.max.x, "the scroll range reaches the entire relocated field");
+    click(&mut h, scrolled.center());
+    let typing = rect(&h, &z_id);
+    assert!(typing.width() > scrolled.width(), "the wider typing field is open");
+    h.state_mut().ui.timeline.outline_scroll = f32::MAX;
+    h.run_steps(3);
+    assert!(rect(&h, &z_id).max.x <= outline.max.x, "the typing field remains wholly reachable");
+
+    h.event(Event::Text("-100000001.0".to_owned()));
+    h.step();
+    press_key(&mut h, egui::Key::Tab);
+    let position = h.state().session.active_comp().unwrap().layers[0]
+        .props
+        .prop("transform/position")
+        .unwrap()
+        .value_at(effectcraft_engine::time::Tick::ZERO)
+        .components();
+    assert_eq!(position[2], -100000001.0, "the relocated field accepts a typed edit");
+}
+
 /// #2747, #3685: with the name column moved last, the Switches column hidden or moved last, the
 /// outline keeps room after it for the property values, which then sit inside the outline instead of
 /// under the time graph, clear of the Parent & Link column's property pick whip.
