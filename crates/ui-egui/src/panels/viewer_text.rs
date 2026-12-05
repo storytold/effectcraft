@@ -46,7 +46,7 @@ fn drag_id() -> egui::Id {
 }
 /// The `egui::Id` of the invisible focusable widget that owns keyboard and IME focus while on-canvas text editing is
 /// active.
-fn focus_id() -> egui::Id {
+pub(super) fn focus_id() -> egui::Id {
     egui::Id::unique("viewer-text-focus")
 }
 
@@ -768,6 +768,141 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
         }
     }
     topmost
+}
+
+/// The paragraph box that keeps point text `doc` where it is: `[x, y, w, h]` in layer space, the
+/// laid-out lines' box. A box puts the first baseline lower than point text does, so the box is
+/// moved by what the lines shift when it is applied.
+fn paragraph_box_around(doc: &TextDoc) -> [f64; 4] {
+    let region = |d: &TextDoc| {
+        let lay = layout_doc(d);
+        let b = lay.layout.bounds;
+        let corners = [(b[0], b[1]), (b[2], b[1]), (b[2], b[3]), (b[0], b[3])].map(|(x, y)| lay.to_layer * Point::new(x as f64, y as f64));
+        let xs = corners.iter().map(|p| p.x);
+        let ys = corners.iter().map(|p| p.y);
+        [
+            xs.clone().fold(f64::INFINITY, f64::min),
+            ys.clone().fold(f64::INFINITY, f64::min),
+            xs.fold(f64::NEG_INFINITY, f64::max),
+            ys.fold(f64::NEG_INFINITY, f64::max),
+        ]
+    };
+    let r = region(doc);
+    // Rounded up, so the lines still fit and do not wrap.
+    let (w, h) = ((r[2] - r[0]).ceil().max(1.0), (r[3] - r[1]).ceil().max(1.0));
+    let mut trial = doc.clone();
+    trial.box_pos = [r[0], r[1]];
+    trial.box_size = Some([w, h]);
+    let moved = region(&trial);
+    [2.0 * r[0] - moved[0], 2.0 * r[1] - moved[1], w, h]
+}
+
+/// The `prop.set` steps that keep paragraph text `doc` of layer `id` where it is when its box
+/// goes: point text lays out from the layer origin, so the first line moves by the difference and
+/// the anchor moves with it. A keyed Anchor Point moves every key by that same difference, so the
+/// animation stays as it was; an unkeyed one is set once. Empty when the text has no line or the
+/// anchor is not known.
+fn point_text_anchor_steps(app: &EffectcraftApp, id: u64, doc: &TextDoc) -> Vec<Value> {
+    let first_line = |d: &TextDoc| layout_doc(d).line_boxes.first().map(|b| [b[0], b[1]]);
+    let mut point = doc.clone();
+    point.box_size = None;
+    let (Some(before), Some(after)) = (first_line(doc), first_line(&point)) else { return Vec::new() };
+    let delta = [after[0] - before[0], after[1] - before[1]];
+    let Some(comp) = app.session.active_comp() else { return Vec::new() };
+    let Some(layer) = comp.layer(LayerId(id)) else { return Vec::new() };
+    let Some(anchor) = layer.props.prop("transform/anchor") else { return Vec::new() };
+    let moved = |v: [f64; 3]| [v[0] + delta[0], v[1] + delta[1], v[2]];
+    let step = |value: [f64; 3], time: Option<f64>| {
+        let mut p = json!({"layer": id, "path": "transform/anchor", "value": value});
+        if let Some(t) = time {
+            p["time"] = json!(t);
+        }
+        json!({"command": "prop.set", "params": p})
+    };
+    if anchor.keys.is_empty() {
+        return vec![step(moved(anchor.value_at(layer.layer_time(app.session.time())).as_vec3()), None)];
+    }
+    anchor.keys.iter().map(|k| step(moved(k.value.as_vec3()), Some(k.time.seconds()))).collect()
+}
+
+/// The Type tool's right-click menu on text layers `layers`, as After Effects shows it with the
+/// Type tool active instead of the generic layer menu. Chosen commands go to `actions`.
+pub(super) fn context_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, layers: &[u64], actions: &mut Vec<(String, Value)>) {
+    let docs: Vec<(u64, TextDoc)> = layers.iter().filter_map(|id| layer_doc(&app.session, LayerId(*id)).map(|d| (*id, d))).collect();
+    let Some((primary, first)) = docs.first().map(|(id, d)| (*id, d.clone())) else { return };
+    let ids: Vec<u64> = docs.iter().map(|(id, _)| *id).collect();
+    let item = |app: &mut EffectcraftApp, ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: Value| -> Option<(String, Value)> {
+        let r = ui.button(crate::i18n::context_item(command, &params, label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            ui.close();
+            return Some((command.to_owned(), params));
+        }
+        None
+    };
+    // The entries of the menu bar's tree (Edit, Animation) come with its labels and enabled state.
+    let mut chosen = None;
+    actions.extend(item(app, ui, "edit", "Edit Text...", "text.edit", json!({"layer": primary})));
+    crate::menus::entry_for(app, ui, "edit.pasteTextFormattingOnly", &mut chosen);
+    ui.separator();
+    actions.extend(item(app, ui, "shapes", "Create Shapes from Text", "layer.create", json!({"op": "shapesFromText", "layers": ids})));
+    actions.extend(item(app, ui, "masks", "Create Masks from Text", "layer.create", json!({"op": "masksFromText", "layers": ids})));
+    ui.separator();
+    crate::menus::submenu_at(app, ui, &["Animation", "Animate Text"], &mut chosen);
+    crate::menus::submenu_at(app, ui, &["Animation", "Add Text Selector"], &mut chosen);
+    crate::menus::entry_for(app, ui, "text.removeAllAnimators", &mut chosen);
+    if chosen.is_some() {
+        // The commands act on the selection: the menu's text layers, not a shape or a locked layer next to them.
+        actions.push(("layer.select".into(), json!({"layers": ids})));
+        actions.extend(chosen);
+    }
+    ui.separator();
+    // The label names the type every selected text layer becomes; those that already are it stay.
+    // Point text has no lines to box while it is empty. The entry is enabled when any layer converts.
+    let to_paragraph = first.box_size.is_none();
+    let label = if to_paragraph { "Convert to Paragraph Text" } else { "Convert to Point Text" };
+    let converts = |d: &TextDoc| d.box_size.is_none() == to_paragraph && !(to_paragraph && d.text.is_empty());
+    let r = ui.add_enabled(docs.iter().any(|(_, d)| converts(d)), egui::Button::new(crate::i18n::tr(label)));
+    app.auto.add("viewer.typeMenu.convert", r.rect, label);
+    if r.clicked() {
+        // One undo step for all the layers.
+        let mut steps = Vec::new();
+        for (id, doc) in docs.iter().filter(|(_, d)| converts(d)) {
+            if to_paragraph {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": paragraph_box_around(doc)}}));
+            } else {
+                steps.push(json!({"command": "layer.setText", "params": {"layer": id, "box": Value::Null}}));
+                steps.extend(point_text_anchor_steps(app, *id, doc));
+            }
+        }
+        if !steps.is_empty() {
+            actions.push(("engine.batch".into(), json!({"label": label, "steps": steps})));
+        }
+        ui.close();
+    }
+    ui.separator();
+    for (key, label, vertical) in [("horizontal", "Horizontal", false), ("vertical", "Vertical", true)] {
+        let r = ui.radio(first.vertical == vertical, crate::i18n::tr(label));
+        app.auto.add(&format!("viewer.typeMenu.{key}"), r.rect, label);
+        if r.clicked() {
+            actions.push(("layer.setText".into(), json!({"layers": ids, "vertical": vertical})));
+            ui.close();
+        }
+    }
+    ui.separator();
+    let r = ui.button(crate::i18n::tr("Show Text Panels"));
+    app.auto.add("viewer.typeMenu.panels", r.rect, "Show Text Panels");
+    if r.clicked() {
+        actions.push(("window.panel".into(), json!({"panel": "character"})));
+        actions.push(("window.panel".into(), json!({"panel": "paragraph"})));
+        ui.close();
+    }
+    let r = ui.button(crate::i18n::tr("Reveal Source Text In Timeline"));
+    app.auto.add("viewer.typeMenu.revealSourceText", r.rect, "Reveal Source Text In Timeline");
+    if r.clicked() {
+        actions.push(("timeline.reveal.sourceText".into(), json!({"layers": ids})));
+        ui.close();
+    }
 }
 
 fn exec(app: &mut EffectcraftApp, id: &str, p: Value) -> Option<Value> {

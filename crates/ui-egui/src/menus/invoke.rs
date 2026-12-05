@@ -462,6 +462,17 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         if k == "animated" {
             return run_engine(app, ctx, "anim.reveal", json!({"kind": "keyframes"}));
         }
+        // Reveal Source Text In Timeline (the Type tool's text menu) shows it on the layers it names
+        // and never hides it again, and brings the Timeline up so the row is seen.
+        if k == "sourceText" {
+            let layers: Vec<u64> = match params.get("layers").and_then(Value::as_array) {
+                Some(a) => a.iter().filter_map(Value::as_u64).collect(),
+                None => reveal_targets(app),
+            };
+            app.ui.timeline.apply_reveal(&layers, vec!["sourceText".into()]);
+            app.show_panel(PanelKind::Timeline);
+            return Ok(Value::Null);
+        }
         reveal(app, k, now, false);
         return Ok(Value::Null);
     }

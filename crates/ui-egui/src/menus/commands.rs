@@ -59,6 +59,7 @@ pub const UI_COMMANDS: &[UiCommand] = &[
     uic!("timeline.reveal.feather", "Reveal Mask Feather", [], Some("F")),
     uic!("timeline.reveal.levels", "Reveal Audio Levels (press twice: Waveform)", [], Some("L")),
     uic!("timeline.reveal.timeRemap", "Reveal Time Remap", [], None),
+    uic!("timeline.reveal.sourceText", "Reveal Source Text In Timeline", [], None),
     uic!("timeline.reveal.expressions", "Reveal Expressions", [], None),
     uic!("timeline.reveal.maskOpacity", "Reveal Mask Opacity", [], None),
     uic!("timeline.reveal.maskPath", "Reveal Mask Path", [], None),
