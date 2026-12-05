@@ -758,7 +758,7 @@ fn undistorted(tracks: &CameraTracks, dist: &Distortion) -> CameraTracks {
 /// Solve the camera of a tracked clip.
 pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBool>) -> Result<CameraSolve, SolveError> {
     if !s.lens_distortion {
-        let c = solve_core(tracks, s, cancel)?;
+        let c = solve_core(tracks, s, cancel, fit_initial_homography)?;
         return finish(&c.d, tracks, s, c.r, c.method, c.kind);
     }
     // Lens distortion: solve, adjust (k1, k2) jointly on the raw tracks, then solve again on
@@ -767,7 +767,7 @@ pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBoo
     let mut out = None;
     for pass in 0..2 {
         let und = (pass > 0).then(|| undistorted(tracks, &dist));
-        let c = solve_core(und.as_ref().unwrap_or(tracks), s, cancel)?;
+        let c = solve_core(und.as_ref().unwrap_or(tracks), s, cancel, fit_initial_homography)?;
         let d = Data::new(tracks, &s.deleted)?;
         d.set_noise(c.d.noise());
         let mut r = c.r;
@@ -825,7 +825,12 @@ pub fn solve(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBoo
     out.ok_or_else(|| SolveError("the camera could not be solved".into()))
 }
 
-fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBool>) -> Result<Core, SolveError> {
+fn solve_core(
+    tracks: &CameraTracks,
+    s: &SolveSettings,
+    cancel: Option<&AtomicBool>,
+    fit: impl FnMut(&[SharedTrack], f64, u64) -> Option<Fit>,
+) -> Result<Core, SolveError> {
     let d = Data::new(tracks, &s.deleted)?;
     if d.n < 2 {
         return err("the clip must be at least two frames long");
@@ -853,7 +858,7 @@ fn solve_core(tracks: &CameraTracks, s: &SolveSettings, cancel: Option<&AtomicBo
     let mut results: Vec<(Attempt, f64)> = vec![];
     if try_general {
         // The abbreviated and full general solves start from the same first six keyframes.
-        let pairs = prepare_initial_pairs(&d, &kfs, s.method, cancel, fit_initial_homography)?;
+        let pairs = prepare_initial_pairs(&d, &kfs, s.method, cancel, fit)?;
         let f = match fixed_f {
             Some(f) => f,
             None => search_focal(d.w, &|f| {
@@ -1196,6 +1201,28 @@ mod initial_pair_tests {
             }
             assert_eq!(seeds, [33, 34, 35, 36, 37]);
         }
+    }
+
+    #[test]
+    fn solve_with_unknown_focal_length_fits_each_initial_pair_once() {
+        let tracks = wall_tracks();
+        let settings = SolveSettings { shot: ShotType::FixedAngle, method: SolveMethod::MostlyFlat, ..SolveSettings::default() };
+        let d = Data::new(&tracks, &settings.deleted).unwrap();
+        let kfs = keyframes(&d);
+        assert!(kfs.len() >= 3, "the solve must try multiple pairs");
+        let first = kfs[0];
+        let expected: Vec<u64> = kfs.iter().skip(1).take(5).map(|&later| (first * 31 + later) as u64).collect();
+        let mut seeds = Vec::new();
+        let core = solve_core(&tracks, &settings, None, |points, threshold, seed| {
+            seeds.push(seed);
+            fit_initial_homography(points, threshold, seed)
+        })
+        .unwrap();
+        let solved = finish(&core.d, &tracks, &settings, core.r, core.method, core.kind).unwrap();
+        assert_eq!(seeds, expected, "the focal trials and final solve must share the same pixel-space fits");
+        assert_eq!(solved.method_used, SolveMethod::MostlyFlat);
+        assert!(solved.frames.iter().filter(|frame| frame.solved).count() >= kfs.len());
+        assert!(solved.average_error < 0.1, "{} px", solved.average_error);
     }
 
     #[test]
