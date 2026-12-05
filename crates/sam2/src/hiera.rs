@@ -4,6 +4,8 @@
 //! The Hiera backbone: patch embedding, windowed positional embedding, and blocks with window or
 //! global attention and query pooling at the stage changes. Activations are NHWC like the reference.
 
+use std::sync::{Mutex, PoisonError};
+
 use candle_core::Tensor;
 use candle_nn::{Linear, ops::softmax_last_dim};
 
@@ -306,6 +308,8 @@ pub struct Hiera {
     hidden: usize,
     pub blocks: Vec<Block>,
     stage_ends: Vec<usize>,
+    /// The position table of the last grid size the CPU path ran at (the input size is fixed in practice).
+    pos_cache: Mutex<Option<((usize, usize), Tensor)>>,
 }
 
 impl Hiera {
@@ -332,6 +336,7 @@ impl Hiera {
             hidden,
             blocks,
             stage_ends,
+            pos_cache: Mutex::new(None),
         })
     }
 
@@ -366,6 +371,18 @@ impl Hiera {
         Ok(Tensor::from_vec(out, (1, h, w, self.hidden), &candle_core::Device::Cpu)?)
     }
 
+    /// [`Hiera::pos`], built once per grid size for the CPU path; the GPU encoder keeps its own copy.
+    fn pos_cached(&self, h: usize, w: usize) -> Result<Tensor> {
+        if let Some((key, t)) = self.pos_cache.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
+            && *key == (h, w)
+        {
+            return Ok(t.clone());
+        }
+        let t = self.pos(h, w)?;
+        *self.pos_cache.lock().unwrap_or_else(PoisonError::into_inner) = Some(((h, w), t.clone()));
+        Ok(t)
+    }
+
     /// Run all blocks. Returns the output of the last block of each stage (NHWC).
     pub fn forward(&self, pixels: &Tensor) -> Result<Vec<Tensor>> {
         let (_, _, ph, pw) = pixels.dims4()?;
@@ -377,7 +394,7 @@ impl Hiera {
         if h % self.window0 != 0 || w % self.window0 != 0 {
             return Err(Error::Input(format!("patch grid {w}x{h} must be a multiple of {}", self.window0)));
         }
-        x = x.broadcast_add(&self.pos(h, w)?)?;
+        x = x.broadcast_add(&self.pos_cached(h, w)?)?;
         let mut stages = vec![];
         for (i, b) in self.blocks.iter().enumerate() {
             x = b.forward(&x)?;
@@ -392,7 +409,7 @@ impl Hiera {
     pub fn forward_all(&self, pixels: &Tensor) -> Result<(Tensor, Vec<Tensor>)> {
         let emb = self.patch_embed(pixels)?;
         let (h, w) = (emb.dim(1)?, emb.dim(2)?);
-        let mut x = emb.broadcast_add(&self.pos(h, w)?)?;
+        let mut x = emb.broadcast_add(&self.pos_cached(h, w)?)?;
         let mut outs = vec![];
         for b in &self.blocks {
             x = b.forward(&x)?;
@@ -439,6 +456,29 @@ mod tests {
         let d = (got - want).unwrap().abs().unwrap().sum_all().unwrap().to_scalar::<f32>().unwrap();
         assert_eq!(d, 0.0);
         assert!(do_pool(&x, 0).is_err());
+    }
+
+    /// The CPU path builds the position table once per grid size and reuses it; another size gets its own table.
+    #[test]
+    fn the_cpu_path_reuses_the_position_table_for_a_grid_size() {
+        let (hidden, bg, window0) = (2usize, 4usize, 2usize);
+        let zeros = |shape: Vec<usize>| Tensor::zeros(shape, candle_core::DType::F32, &Device::Cpu).unwrap();
+        let hiera = Hiera {
+            cfg: HieraConfig { pos_background: bg, ..HieraConfig::tiny() },
+            patch_w: zeros(vec![hidden, 3, 7, 7]),
+            patch_b: zeros(vec![hidden]),
+            pos_embed: (0..hidden * bg * bg).map(|i| (i as f32 * 0.7).sin()).collect(),
+            pos_embed_window: (0..hidden * window0 * window0).map(|i| i as f32).collect(),
+            window0,
+            hidden,
+            blocks: vec![],
+            stage_ends: vec![],
+            pos_cache: Mutex::new(None),
+        };
+        let (a, b) = (hiera.pos_cached(8, 6).unwrap(), hiera.pos_cached(8, 6).unwrap());
+        assert_eq!(a.id(), b.id());
+        assert_eq!(a.flatten_all().unwrap().to_vec1::<f32>().unwrap(), hiera.pos(8, 6).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap());
+        assert_eq!(hiera.pos_cached(4, 4).unwrap().dims(), &[1, 4, 4, hidden]);
     }
 
     #[test]
