@@ -353,6 +353,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = [offs[0], offs[1], offs[2], 0.0];
         }
         "ec.color.cckernel" => {
+            if f("blendWithOriginal") > 0.0 {
+                // Blend w. Original runs on the CPU.
+                return None;
+            }
             let k = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"].map(f);
             let (scale, offset) = (f("scale"), f("offset"));
             let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
@@ -398,6 +402,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             data = Some(d);
         }
         "ec.color.cccolorneutralizer" => {
+            if pr.e("view") != 0 {
+                // The Correction view runs on the CPU.
+                return None;
+            }
             let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
             for (i, (u, bal)) in pairs.iter().enumerate() {
                 let (u, v) = (pr.color(u), pr.color(bal));

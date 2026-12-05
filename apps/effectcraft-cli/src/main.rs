@@ -32,13 +32,16 @@
 //!     (classical engine, MobileSAM and SAM 2.1 (any installed size) when installed; IoU, flicker, re-appearance, seconds per frame)
 //! effectcraft-cli script FILE.jsx [F.ecproj] | --eval CODE    run an After Effects-style script
 //! effectcraft-cli replay SCRIPT.jsonl [--keep-going]        replay a repro script (docs/agents.md)
-//! effectcraft-cli mcp [--autosave | --bridge PORT]            MCP server on stdio
+//! effectcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--autosave]   MCP server on stdio
 //!
 //! Project:  --project F.ecproj (or a positional *.ecproj) | --demo | --empty   (default: demo; mcp: empty)
 //! Saving:   --save (back to --project) | --save-as F.ecproj
 //! GPU:      --gpu renders on the GPU compositor (GPU Acceleration) when an adapter exists;
 //!           the default is the CPU (Software Rendering)
-//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session
+//! Bridge:   --bridge PORT drives a running `effectcraft --control PORT` instead of a headless session,
+//!           signed in with the token the app keeps for that port (`control/PORT.token` in the
+//!           settings folder, or EFFECTCRAFT_CONTROL_TOKEN)
+//!           (`mcp --bridge` is deprecated: plain `mcp` finds the open window by itself)
 //! Output:   --json for one compact JSON document on stdout (errors: {"error": …}, exit 1)
 //! ```
 //!
@@ -142,10 +145,18 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
   replay SCRIPT.jsonl [--keep-going]       replay a repro script headless (journal.export, crash repros):
                                            per-step ok/error and the first failure; exits 1 when a step
                                            fails, an expectation is not met or a command panics
-  mcp [--autosave | --bridge PORT]         MCP server (JSON-RPC over stdio); --autosave preserves unsaved headless work
+  mcp [--headless] [--when-closed launch|headless|error]
+                                           MCP server (JSON-RPC over stdio): the open EffectCraft window while the
+                                           ArtCraft Launcher's Settings > AI agents switch lets agents use it, else
+                                           a session without a window; when EffectCraft is closed, the choice in
+                                           Settings > AI Agents (or --when-closed); --headless never uses the window
+      [--autosave]                         headless only: preserves unsaved headless work
       [--automation-read-root DIR] [--automation-write-root DIR]
-                                           confine the agent's file access: reads under a read or write root,
-                                           writes under a write root (each repeatable); scripts are refused
+                                           the agent's file access: reads under a read or write root,
+                                           writes under a write root (repeatable; one write root unless
+                                           --headless); without a root, that direction is denied in a
+                                           session without a window; scripts are refused
+      [--bridge PORT]                      deprecated: drives `effectcraft --control PORT`
 options: --project F.ecproj | --demo | --empty   --save | --save-as F   --bridge PORT   --json   --gpu
 <comp>: id or name, '-' = active comp; <layer>: id, '#n' or name; <value>: JSON or bare string";
 
@@ -204,6 +215,7 @@ const VALUED: &[&str] = &[
     // mcp
     "--automation-read-root",
     "--automation-write-root",
+    "--when-closed",
 ];
 
 /// Options without a value. Any other `--option` is a usage error.
@@ -226,6 +238,7 @@ const FLAGS: &[&str] = &[
     "--small",
     "--adv3d",
     "--autosave",
+    "--headless",
     "--keep-going",
     "--progress",
 ];
@@ -367,6 +380,14 @@ enum Failure {
     Usage(String),
     Error(String),
 }
+impl Failure {
+    /// The message, without the usage hint.
+    fn message(self) -> String {
+        match self {
+            Failure::Usage(m) | Failure::Error(m) => m,
+        }
+    }
+}
 impl From<effectcraft_automation::Error> for Failure {
     fn from(e: effectcraft_automation::Error) -> Self {
         Failure::Error(e.to_string())
@@ -469,23 +490,39 @@ fn backend(args: &Args, default_demo: bool) -> Result<Backend, Failure> {
         if args.project.is_some() || args.flag("--demo") {
             return usage_err("--bridge drives the running app's project; use `exec file.open` to open another");
         }
-        return Ok(Backend::bridge(addr)?);
+        // The app keeps a per-launch token for its port (#2122); read again on every connection.
+        let sign_in = effectcraft_automation::SignIn::Control(effectcraft_automation::control_token::app(
+            effectcraft_host::config_dir,
+            effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+        ));
+        return Ok(Backend::bridge(addr, sign_in)?);
     }
     let mut b = Backend::headless(session(args)?);
+    open_start_project(&mut b, args, default_demo)?;
+    Ok(b)
+}
+
+/// Opens `--project`, or the demo project with `--demo` (or by default), through `b`'s checks.
+fn open_start_project(b: &mut Backend, args: &Args, default_demo: bool) -> Result<(), Failure> {
     if let Some(p) = &args.project {
         b.exec("file.open", json!({"path": p}))?;
     } else if args.flag("--demo") || (default_demo && !args.flag("--empty")) {
         b.exec("file.openDemoProject", json!({}))?;
     }
-    Ok(b)
+    Ok(())
 }
 
 /// A wired session whose caches share the budget of the installed RAM (#3941); `--gpu` attaches
 /// the GPU compositor (renders then follow the project's renderer setting, GPU Acceleration by
 /// default).
 fn session(args: &Args) -> Result<effectcraft_engine::Session, Failure> {
+    wired_session(args.flag("--autosave"), args.flag("--gpu"))
+}
+
+/// [`session`] for `--autosave` and `--gpu` as given.
+fn wired_session(autosave: bool, gpu: bool) -> Result<effectcraft_engine::Session, Failure> {
     let mut s = effectcraft_host::headless_session();
-    if args.flag("--autosave") {
+    if autosave {
         let dir = effectcraft_host::config_dir().ok_or_else(|| Failure::Error("--autosave: no config directory; set EFFECTCRAFT_CONFIG_DIR".into()))?;
         // Read only auto-save settings. Opting in must not change headless rendering or load
         // the desktop's models, shortcuts, disk cache or recovery sentinel.
@@ -496,7 +533,7 @@ fn session(args: &Args) -> Result<effectcraft_engine::Session, Failure> {
         }
         s.prefs.normalize();
     }
-    if args.flag("--gpu") {
+    if gpu {
         let g = effectcraft_gpu::Gpu::try_headless().map_err(|e| Failure::Error(format!("--gpu: no usable GPU adapter ({e})")))?;
         s.accel = Some(std::sync::Arc::new(g));
     } else {
@@ -834,13 +871,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             if args.flag("--autosave") && args.opt("--bridge").is_some() {
                 return usage_err("--autosave is for headless MCP; the bridged app owns its auto-saves");
             }
-            let mut b = backend(args, false)?;
-            let (read, write) = (args.opts("--automation-read-root"), args.opts("--automation-write-root"));
-            if !read.is_empty() || !write.is_empty() {
-                let roots = |r: Vec<&str>| r.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
-                b.confine(effectcraft_automation::confine::Confinement::new(&roots(read), &roots(write))?);
-            }
-            let server = McpServer::new(b);
+            let server = McpServer::new(mcp_backend(args)?);
             let mut server = if args.flag("--autosave") {
                 let root =
                     effectcraft_host::config_dir().ok_or_else(|| Failure::Error("--autosave: no config directory; set EFFECTCRAFT_CONFIG_DIR".into()))?;
@@ -857,6 +888,88 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
         other => return usage_err(&format!("unknown subcommand `{other}`")),
     }
     Ok(())
+}
+
+/// Where `mcp` runs its tools. Plain `mcp`: the open window while the ArtCraft Launcher's switch
+/// lets agents use EffectCraft, otherwise a session without a window, looked up before every call
+/// (`effectcraft_automation::agents`). `--headless`, `--autosave` and the project options (`--project`,
+/// `--demo`, `--empty`) always run headless; `--bridge PORT` (deprecated) drives one
+/// `effectcraft --control PORT`.
+fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
+    use effectcraft_automation::agents::{self, LiveConfig};
+    let roots = |r: Vec<&str>| r.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
+    let (read, write) = (roots(args.opts("--automation-read-root")), roots(args.opts("--automation-write-root")));
+    let when_closed = match args.opt("--when-closed") {
+        Some(v) => Some(
+            craft_control::agents::WhenAppClosed::parse(v)
+                .ok_or_else(|| Failure::Usage(format!("--when-closed takes launch, headless or error, not `{v}`")))?,
+        ),
+        None => None,
+    };
+    let headless = args.flag("--headless") || args.flag("--autosave") || args.project.is_some() || args.flag("--demo") || args.flag("--empty");
+    if args.opt("--bridge").is_some() {
+        if args.flag("--headless") || when_closed.is_some() {
+            return usage_err("--bridge drives one running app: it can't be combined with --headless or --when-closed");
+        }
+        note!(
+            "effectcraft-cli: `mcp --bridge` is deprecated and will be removed: plain `mcp` finds the open EffectCraft window by itself while the ArtCraft Launcher's Settings > AI agents switch lets agents use EffectCraft"
+        );
+    } else if headless && when_closed.is_some() {
+        return usage_err("--when-closed is for a session that may use the open window: --headless, --autosave and the project options always run without it");
+    }
+    let config_dir = effectcraft_host::config_dir();
+    if config_dir.is_none() && when_closed.is_some_and(|w| w != craft_control::agents::WhenAppClosed::Headless) {
+        return Err(Failure::Error(
+            "--when-closed launch and error need EffectCraft's settings folder to find the open window, and there is none: set EFFECTCRAFT_CONFIG_DIR, or use --when-closed headless".into(),
+        ));
+    }
+    // With agents let in, a session that can't read the agent settings mustn't quietly run
+    // without their folders.
+    if config_dir.is_none() && args.opt("--bridge").is_none() && !headless && when_closed.is_none() && agents::allowed_now() {
+        return Err(Failure::Error(
+            "EffectCraft has no settings folder, so plain mcp can't read the agent settings: set EFFECTCRAFT_CONFIG_DIR, or use --headless with --automation-read-root / --automation-write-root".into(),
+        ));
+    }
+    let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
+        if args.opt("--bridge").is_some() {
+            let mut b = backend(args, false)?;
+            // The deprecated bridge keeps its old rule (the app it drives decides), confined only
+            // when roots are given.
+            if !read.is_empty() || !write.is_empty() {
+                b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
+            }
+            return Ok(b);
+        }
+        // A headless session reaches only the automation roots, as in every Craft app's `mcp`: a
+        // direction without a root grants nothing. Confined before `--project` opens, so the
+        // start project must lie inside them too.
+        let mut b = Backend::headless(session(args)?);
+        {
+            let mut read = read;
+            // `--autosave` sessions recover from their checkpoints (open_project latestPath), so
+            // they may read them.
+            if let (true, Some(root), Some(s)) = (args.flag("--autosave"), effectcraft_host::config_dir(), b.session()) {
+                let folder = effectcraft_automation::autosave_folder(&root, &s.prefs);
+                std::fs::create_dir_all(&folder).map_err(|e| Failure::Error(format!("MCP auto-save in {}: {e}", folder.display())))?;
+                read.push(folder);
+            }
+            b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
+        }
+        open_start_project(&mut b, args, false)?;
+        return Ok(b);
+    };
+    if write.len() > 1 {
+        return usage_err("plain mcp takes one --automation-write-root; several need --headless");
+    }
+    let gpu = args.flag("--gpu");
+    let headless_session: agents::HeadlessFn =
+        Box::new(move || Ok(Backend::headless(wired_session(false, gpu).map_err(|e| effectcraft_automation::Error::Other(e.message()))?)));
+    let mut cfg = LiveConfig::new(config_dir, headless_session);
+    cfg.when_closed = when_closed;
+    cfg.read_roots = read;
+    cfg.write_root = write.into_iter().next();
+    cfg.launch = std::env::current_exe().ok().and_then(|cli| craft_control::agents::launcher(&cli, agents::APP_EXE));
+    Ok(agents::live(cfg)?)
 }
 
 fn positional<const N: usize>(args: &Args, usage: &str) -> Result<[String; N], Failure> {

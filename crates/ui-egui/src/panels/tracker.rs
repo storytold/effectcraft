@@ -257,9 +257,20 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         ("scale", "Scale", settings.as_ref().is_some_and(|s| s.scale)),
     ] {
         let cr = Rect::from_min_size(pos2(xx, y + 2.0), vec2(16.0, 16.0));
-        let resp = ui.add_enabled_ui(transformish, |ui| widgets::checkbox(ui, cr, on && transformish, &t, egui::Id::unique(("tracker-cb", key)))).inner;
+        let right = xx + 80.0;
+        let label = widgets::label_painter(&p, right).text(
+            pos2(cr.max.x + 4.0, cr.center().y),
+            Align2::LEFT_CENTER,
+            text,
+            Tokens::ui(12.0),
+            if transformish { t.text } else { t.text_faint },
+        );
+        let resp = ui
+            .add_enabled_ui(transformish, |ui| {
+                widgets::checkbox_labelled_within(ui, cr, label, right, on && transformish, &t, egui::Id::unique(("tracker-cb", key)))
+            })
+            .inner;
         app.auto.add(&format!("tracker.{key}"), cr, text);
-        p.text(pos2(cr.max.x + 4.0, cr.center().y), Align2::LEFT_CENTER, text, Tokens::ui(12.0), if transformish { t.text } else { t.text_faint });
         if resp.changed() && transformish {
             run(app, &ctx, "track.setType", with(json!({ key: !on })));
         }

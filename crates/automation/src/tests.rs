@@ -526,8 +526,15 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
                 "render.frame" => render_frame(&session, p),
                 "ui.screenshot" => {
                     let png = crate::encode_png(8, 8, vec![128; 256], 0).unwrap();
-                    std::fs::write(p["path"].as_str().unwrap(), png).unwrap();
-                    json!({"ok": true, "result": {"path": p["path"]}})
+                    match p["path"].as_str() {
+                        Some(path) => {
+                            std::fs::write(path, png).unwrap();
+                            json!({"ok": true, "result": {"path": path}})
+                        }
+                        // `base64: true`: the PNG inline, as the app answers it.
+                        None if p["base64"] == true => json!({"ok": true, "result": {"png": base64::encode(&png)}}),
+                        None => json!({"ok": false, "error": "ui.screenshot: give `path` or `base64`"}),
+                    }
                 }
                 "ui.key" => json!({"ok": true, "result": null}),
                 m => json!({"ok": false, "error": format!("unknown method `{m}`")}),
@@ -543,7 +550,7 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
 #[test]
 fn bridge_forwards_to_control_channel() {
     let port = fake_app();
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     let r = rpc(&mut s, 1, "initialize", json!({}));
     assert!(r["serverInfo"]["title"].as_str().unwrap().contains("bridge"));
     let names: Vec<String> =
@@ -570,8 +577,8 @@ fn bridge_forwards_to_control_channel() {
 
 #[test]
 fn bridge_rejects_non_loopback() {
-    assert!(Backend::bridge("10.0.0.1:9877").is_err());
-    assert!(Backend::bridge("localhost:9877").is_ok());
+    assert!(Backend::bridge("10.0.0.1:9877", crate::SignIn::None).is_err());
+    assert!(Backend::bridge("localhost:9877", crate::SignIn::None).is_ok());
 }
 
 /// The app applies the first request but loses its reply. The next connection can be either
@@ -614,7 +621,7 @@ fn lost_reply_server(first_reply: Option<&'static str>) -> (String, std::thread:
 #[test]
 fn bridge_does_not_replay_a_mutation_when_its_reply_is_lost() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.exec("comp.new", json!({"width": 64, "height": 48, "duration": 1})).unwrap_err();
     assert!(error.to_string().contains("outcome is unknown"), "{error}");
     let state = backend.control("ui.inspect", json!({})).unwrap();
@@ -626,7 +633,7 @@ fn bridge_does_not_replay_a_mutation_when_its_reply_is_lost() {
 #[test]
 fn bridge_retries_read_only_queries_after_a_lost_reply() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let state = backend.control("ui.inspect", json!({})).unwrap();
     assert_eq!(state["requests"], 2);
     assert_eq!(state["mutations"], 0);
@@ -637,7 +644,7 @@ fn bridge_retries_read_only_queries_after_a_lost_reply() {
 #[test]
 fn bridge_script_server_timeout_reports_unknown_outcome_without_replaying() {
     let (addr, worker) = lost_reply_server(Some(r#"{"id":1,"ok":false,"error":"timeout"}"#));
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend
         .exec(
             "script.run",
@@ -659,7 +666,7 @@ fn bridge_script_server_timeout_reports_unknown_outcome_without_replaying() {
 #[test]
 fn bridge_reports_unknown_outcome_after_a_malformed_mutation_reply() {
     let (addr, worker) = lost_reply_server(Some("{invalid reply"));
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.exec("comp.new", json!({"width": 64, "height": 48, "duration": 1})).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("outcome is unknown") && message.contains("bad reply"), "{message}");
@@ -670,7 +677,7 @@ fn bridge_reports_unknown_outcome_after_a_malformed_mutation_reply() {
 #[test]
 fn bridge_does_not_assume_an_unknown_method_is_read_only() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.control("future.customOperation", json!({})).unwrap_err();
     assert!(error.to_string().contains("outcome is unknown"), "{error}");
     assert_eq!(backend.control("ui.inspect", json!({})).unwrap()["mutations"], 1);
@@ -681,7 +688,7 @@ fn bridge_does_not_assume_an_unknown_method_is_read_only() {
 fn bridge_playback_edits_and_default_toggle_are_not_replayed() {
     for params in [json!({}), json!({"action": "toggle"}), json!({"action": "play"}), json!({"action": "stop"})] {
         let (addr, worker) = lost_reply_server(None);
-        let mut backend = Backend::bridge(&addr).unwrap();
+        let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
         let error = backend.control("ui.playback", params).unwrap_err();
         assert!(error.to_string().contains("outcome is unknown"), "{error}");
         assert_eq!(backend.control("ui.inspect", json!({})).unwrap()["mutations"], 1);
@@ -692,7 +699,7 @@ fn bridge_playback_edits_and_default_toggle_are_not_replayed() {
 #[test]
 fn bridge_playback_status_can_be_retried() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let state = backend.control("ui.playback", json!({"action": "status"})).unwrap();
     assert_eq!(state["requests"], 2);
     assert_eq!(state["mutations"], 0);
@@ -704,7 +711,7 @@ fn bridge_connect_failure_can_be_retried_when_the_app_starts() {
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    let mut backend = Backend::bridge(&addr.to_string()).unwrap();
+    let mut backend = Backend::bridge(&addr.to_string(), crate::SignIn::None).unwrap();
     let error = backend.control("ui.inspect", json!({})).unwrap_err();
     assert!(error.to_string().contains("cannot connect"), "{error}");
     assert!(!error.to_string().contains("outcome is unknown"), "nothing was sent");
@@ -1758,7 +1765,7 @@ fn bridged_render_frame_asks_the_app_before_it_writes() {
             writeln!(out, "{reply}").unwrap();
         }
     });
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"width": 16, "height": 16}}));
     call_json(&mut s, "execute_command", json!({"command": "file.import", "params": {"paths": [clip.to_string_lossy()]}}));
 
@@ -2108,7 +2115,7 @@ fn contact_sheet_path_is_checked_like_a_frames() {
 #[test]
 fn bridged_contact_sheet_comes_back_inline() {
     let port = fake_app();
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"width": 8, "height": 4}}));
     let (c, err) = call(&mut s, "render_frame", json!({"times": [0, 0.5, 1]}));
     assert!(!err, "{c:?}");
@@ -2135,7 +2142,7 @@ fn bridged_contact_sheet_keeps_the_times_asked_for() {
         reply["result"].as_object_mut().unwrap().remove("time");
         reply
     });
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     let info = call_json(&mut s, "render_frame", json!({"times": [1.5, 0.25, 3], "inline": false}));
     assert_eq!(info["times"], json!([1.5, 0.25, 3.0]));
 }
