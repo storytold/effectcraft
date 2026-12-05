@@ -74,7 +74,8 @@ pub(super) async fn run(
     let mut staged: Option<StagedPngs> = None;
     // The existing sequence can itself be an input, including through a precomp. Preserve the
     // read-before-overwrite order for a reused destination.
-    let overwrites = (0..plan.times.len()).any(|index| services.exists(&frame_path(dir, index)));
+    let dir_exists = !written.made_dir || services.exists(&plan.dir);
+    let overwrites = dir_exists && (0..plan.times.len()).any(|index| services.exists(&frame_path(dir, index)));
     let mut found_hole = false;
     let mut done = 0;
     let total = 2 * plan.times.len() as u64;

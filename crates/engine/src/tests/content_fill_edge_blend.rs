@@ -136,15 +136,23 @@ fn edge_blend_without_a_hole_leaves_existing_numbered_pngs_alone() {
 #[test]
 fn edge_blend_with_an_initial_hole_only_needs_the_png_sink() {
     #[derive(Default)]
-    struct PngSink(Mutex<Vec<(String, usize)>>);
+    struct PngSink {
+        writes: Mutex<Vec<(String, usize)>>,
+        probes: Mutex<Vec<String>>,
+    }
     impl crate::Services for PngSink {
         fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
             std::fs::read(path)
         }
 
         fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
-            self.0.lock().unwrap().push((path.to_owned(), data.len()));
+            self.writes.lock().unwrap().push((path.to_owned(), data.len()));
             Ok(())
+        }
+
+        fn exists(&self, path: &str) -> bool {
+            self.probes.lock().unwrap().push(path.to_owned());
+            Path::new(path).exists()
         }
 
         fn store_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
@@ -155,12 +163,17 @@ fn edge_blend_with_an_initial_hole_only_needs_the_png_sink() {
     let (session, _, layer, _) = setup(SIZE.0, SIZE.1, 0.12, |index| frame(index, true));
     // The host can keep PNGs even when its destination cannot be opened as a native scratch directory.
     let blocked = tempfile::NamedTempFile::new().unwrap();
-    let plan = plan(&session, layer, blocked.path());
+    let plan = plan(&session, layer, &blocked.path().join("output"));
     let sink = PngSink::default();
-    let paths =
-        block_on(run_plan(&plan, &session.project, session.footage.as_ref(), None, &LayerCache::new(0), &sink, None, None, &mut |_, _| true, &mut |_| {}))
-            .unwrap();
-    let written = sink.0.into_inner().unwrap();
+    let mut progress = |done, _| {
+        if done == 1 {
+            assert_eq!(*sink.probes.lock().unwrap(), [plan.dir.clone()], "only the absent directory should be checked up front");
+        }
+        true
+    };
+    let paths = block_on(run_plan(&plan, &session.project, session.footage.as_ref(), None, &LayerCache::new(0), &sink, None, None, &mut progress, &mut |_| {}))
+        .unwrap();
+    let written = sink.writes.into_inner().unwrap();
     assert_eq!(written.len(), FRAMES as usize);
     assert!(written.iter().zip(paths).all(|((path, bytes), returned)| path == &returned && *bytes > 0));
     assert_eq!(blocked.as_file().metadata().unwrap().len(), 0);
