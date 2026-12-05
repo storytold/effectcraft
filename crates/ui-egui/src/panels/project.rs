@@ -231,11 +231,13 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egu
         *slot.lock().ok()? = Some(job());
     } else {
         let s = slot.clone();
+        let wake = ctx.clone();
         let spawned = std::thread::Builder::new().name("proj-thumb".into()).spawn(move || {
             let r = job();
             if let Ok(mut s) = s.lock() {
                 *s = Some(r);
             }
+            wake.request_repaint();
         });
         if spawned.is_err() {
             return tex;
