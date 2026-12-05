@@ -384,6 +384,13 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
                         let _ = dialogs::open_comp_settings(app);
                         close = true;
                     }
+                    // Keeps the comp the Timeline shows; available while another comp's Timeline is open.
+                    let others = app.session.is_enabled("comp.closeOthers");
+                    let item = ui.add_enabled(others, egui::Button::new(tr("Close Other Timeline Panels")));
+                    if item.clicked() {
+                        let _ = crate::menus::invoke(app, &ui.ctx().clone(), "comp.closeOthers", serde_json::json!({}));
+                        close = true;
+                    }
                 }
                 PanelKind::Composition | PanelKind::Viewer(_) => {
                     for (label, cmd) in [
