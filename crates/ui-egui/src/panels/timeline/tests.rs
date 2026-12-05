@@ -252,6 +252,43 @@ fn columns_toggle_and_layout() {
     assert!(app.ui.timeline.source_name);
 }
 
+/// #2747, #3685: a resized column pushes the columns after it, keeps its minimum and goes back
+/// to its default width; a moved column takes its new place, and property values never start
+/// left of the name column.
+#[test]
+fn columns_resize_and_move() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    let at = |app: &EffectcraftApp| cols(0.0, 600.0, Vis::of(&app.ui.timeline));
+    crate::menus::invoke(&mut app, &ctx, "timeline.column", json!({"column": "comment", "visible": true})).unwrap();
+    let before = at(&app);
+    let wider = before.switches - before.comment + 60.0;
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment", "width": wider})).unwrap();
+    let after = at(&app);
+    assert!(after.switches > before.switches && after.parent > before.parent, "the columns right of Comment move right");
+    assert_eq!(after.value_x, after.switches);
+    let r = crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name", "width": 1.0})).unwrap();
+    assert!(r["width"].as_f64().unwrap() > 1.0, "the name column keeps its minimum width");
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "comment"})).unwrap();
+    crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "name"})).unwrap();
+    assert!(app.ui.timeline.column_widths.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.columnWidth", json!({"column": "switches", "width": 90})).is_err());
+
+    // Switches moved left of the name column: values start after the name and its comment.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "av"})).unwrap();
+    let moved = at(&app);
+    assert!(moved.switches < moved.av && moved.av < moved.name);
+    assert!(moved.value_x >= moved.name_end && moved.value_x > moved.comment, "{} vs {}", moved.value_x, moved.name_end);
+    // …and after the Parent & Link column beside them, clear of its pick whip (centred at +9).
+    assert!(moved.value_x > moved.parent + 9.0 + 7.5, "{} vs {}", moved.value_x, moved.parent);
+    assert_eq!(column_at(&moved, moved.switches + 5.0), Some("switches"));
+    // Back where it was: the default order again.
+    crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "switches", "before": "modes"})).unwrap();
+    assert!(app.ui.timeline.column_order.is_empty());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "bogus"})).is_err());
+    assert!(crate::menus::invoke(&mut app, &ctx, "timeline.moveColumn", json!({"column": "in", "before": 3})).is_err());
+}
+
 #[test]
 fn reveal_keys_add_with_shift_and_uu_reveals_modified() {
     let mut app = app();

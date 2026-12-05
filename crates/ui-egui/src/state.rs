@@ -512,6 +512,15 @@ pub struct TimelineState {
     /// The name column shows Source Name instead of Layer Name (click its header).
     #[serde(default)]
     pub source_name: bool,
+    /// Widths dragged at a column header's right edge, by column id (`name`, `comment`, `in`,
+    /// `out`, `duration`, `stretch`); a column without one has its default width. A double-click
+    /// on the edge removes it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub column_widths: BTreeMap<String, f32>,
+    /// The column order dragged in the column headers, left to right (column ids); empty for
+    /// After Effects' order. Columns it does not list follow in After Effects' order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_order: Vec<String>,
     /// A pending scroll, applied when the Timeline is next drawn.
     #[serde(skip)]
     pub scroll_to: Option<ScrollTo>,
@@ -574,6 +583,8 @@ impl Default for TimelineState {
             link_epoch: 0,
             columns: default_tl_columns(),
             source_name: false,
+            column_widths: BTreeMap::new(),
+            column_order: vec![],
             scroll_to: None,
             marquee_preview: None,
         }
@@ -772,7 +783,8 @@ pub struct UiState {
     #[serde(default)]
     pub project_sort_desc: bool,
     /// Visible Project panel columns after Name and Label, in order (`type`, `size`, `fps`,
-    /// `duration`, `path`, `comment`); toggled from the column header's context menu.
+    /// `duration`, `path`, `comment`); toggled from the column header's context menu, moved by
+    /// dragging their headers.
     #[serde(default = "default_project_columns")]
     pub project_columns: Vec<String>,
     /// Horizontal scroll of the Project panel's optional columns (Name and Label stay put).
@@ -782,6 +794,10 @@ pub struct UiState {
     /// `None` fits the longest name shown (double-clicking the edge goes back to that).
     #[serde(default)]
     pub project_name_w: Option<f32>,
+    /// Widths of the Project panel's optional columns dragged at their header's right edge, by
+    /// column key; a column without one has its default width (double-clicking the edge).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_col_widths: BTreeMap<String, f32>,
     /// Vertical scroll of the Project panel's item list (points); only visible rows are drawn.
     #[serde(default)]
     pub project_scroll: f32,
@@ -889,6 +905,7 @@ impl Default for UiState {
             project_sort_desc: false,
             project_hscroll: 0.0,
             project_name_w: None,
+            project_col_widths: BTreeMap::new(),
             project_scroll: 0.0,
             project_columns: default_project_columns(),
             fx_closed: BTreeSet::new(),
