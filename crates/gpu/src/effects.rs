@@ -594,7 +594,7 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let (sw, sh) = if pr.b("transform/uniformScaling") { (s, s) } else { (f("transform/scaleWidth"), f("transform/scaleHeight")) };
             let sub = (f("subSettings/subScaling") / 100.0).clamp(0.1, 1.0);
             p.u[0] = [10, kind, octaves.ceil() as u32, f("evolutionOptions/seed") as u32 ^ 0x51ed];
-            p.u[1] = [pr.b("invert") as u32, pr.e("overflow"), mode, 0];
+            p.u[1] = [pr.b("invert") as u32, effectcraft_effects::fractal_overflow(ctx), mode, 0];
             p.f[0] = [
                 f("contrast") as f32 / 100.0,
                 f("brightness") as f32 / 100.0,
