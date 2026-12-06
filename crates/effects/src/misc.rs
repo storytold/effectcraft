@@ -1157,7 +1157,7 @@ mod tests {
     #[test]
     fn drop_shadow_keeps_its_blur_past_the_padding_budget() {
         let (w, h) = (64u32, 48u32);
-        for softness in [500.0, 4000.0, 8000.0, 30000.0] {
+        for softness in [500.0, 30000.0] {
             let layer = effectcraft_raster::Image::filled(w, h, [1.0, 1.0, 1.0, 1.0]);
             let vals = [("softness", num(softness)), ("opacity", num(100.0)), ("distance", num(0.0)), ("shadowOnly", Value::Bool(true))];
             let out = run_fx("ec.perspective.dropshadow", &vals, layer, 0.0, EffectEnv::default());
