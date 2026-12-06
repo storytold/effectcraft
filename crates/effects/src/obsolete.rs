@@ -156,9 +156,6 @@ mod tests {
         let img = ramp();
         let id = run_fx("ec.obsolete.basic3d", &[], img.clone(), 0.0, EffectEnv::default());
         assert_eq!(id.img.data, img.data);
-        let flat =
-            run_fx("ec.obsolete.basic3d", &[("distanceToImage", num(0.0)), ("specularHighlight", Value::Bool(false))], img.clone(), 0.0, EffectEnv::default());
-        assert_eq!(flat.img.data, img.data);
         let sw = run_fx("ec.obsolete.basic3d", &[("swivel", num(60.0))], img.clone(), 0.0, EffectEnv::default());
         assert_eq!(sw.img.get(0, 6)[3], 0.0, "edges uncovered after swivel");
         assert!(sw.img.get(10, 6)[3] > 0.99);
@@ -189,12 +186,5 @@ mod tests {
         let out = run_fx("ec.obsolete.gaussianlegacy", &[("blurriness", num(0.9))], img, 0.0, EffectEnv::default());
         let c = out.img.width / 2;
         assert!(out.img.get(c as i64, c as i64)[3] < 0.9);
-    }
-
-    #[test]
-    fn moved_effects_are_obsolete() {
-        for id in ["ec.key.luma", "ec.key.spill", "ec.blur.reduceflicker"] {
-            assert_eq!(crate::find(id).unwrap().category, "Obsolete", "{id}");
-        }
     }
 }

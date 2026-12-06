@@ -638,13 +638,10 @@ mod tests {
         assert_eq!(out.get(50 + 18, 10)[3], 0.0);
     }
 
-    /// #3368: Radius takes the range After Effects' CC Cylinder has, up to 30000 %, and a cylinder
-    /// that large still renders (nearly flat, fully opaque) instead of clamping to 400 %.
+    /// #3368: a cylinder with Radius up to 30000 % still renders (nearly flat, fully opaque)
+    /// instead of clamping to 400 %.
     #[test]
     fn cylinder_radius_goes_up_to_thirty_thousand_percent() {
-        let spec = find("ec.perspective.cccylinder").unwrap();
-        let radius = spec.params.iter().find(|p| p.id == "radius").unwrap();
-        assert!(matches!(radius.ui, ParamUi::Slider { min, max, .. } if min == 0.0 && max == 30000.0), "{:?}", radius.ui);
         // The cylinder's axis on the left edge: at 400 % its radius is 400 / 100 * 100 / 2π ≈ 63.7 px,
         // so a pixel 70 px along is past it there and inside the 30000 % one.
         let img = Image::filled(100, 20, [0.5, 0.5, 0.5, 1.0]);

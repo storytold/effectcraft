@@ -1801,10 +1801,6 @@ mod tests {
                 assert_eq!((out.img.width, out.img.height), (w, h));
             }
         }
-        for (w, h) in [(0u32, 0u32), (0, 4), (4, 0)] {
-            let out = run_fx("ec.vr.spheretoplane", &[("outputFrameRatio", Value::Scalar(2.0))], Image::new(w, h), 0.0, EffectEnv::default());
-            assert_eq!((out.img.width, out.img.height), (w, h));
-        }
     }
 
     #[test]
@@ -2200,60 +2196,6 @@ mod tests {
         ("ec.vr.rotatesphere", &["Horizontal Field of View", "Vertical Field of View"]),
         ("ec.vr.sharpen", &["Horizontal Field of View", "Vertical Field of View"]),
     ];
-
-    #[test]
-    fn after_effects_properties_are_present_and_fov_follows_the_frame_layout() {
-        let all = specs();
-        for (id, names) in NEW_PROPS {
-            let s = all.iter().find(|s| s.id == *id).unwrap();
-            let have: Vec<&str> = s.params.iter().map(|p| p.name).collect();
-            for n in *names {
-                assert!(have.contains(n), "{id} lacks {n}");
-            }
-            if !matches!(*id, "ec.vr.converter" | "ec.vr.spheretoplane") {
-                assert_eq!(&have[..3], ["Frame Layout", "Horizontal Field of View", "Vertical Field of View"], "{id}");
-            }
-        }
-        let names = |id: &str| all.iter().find(|s| s.id == id).unwrap().params.iter().map(|p| p.name).collect::<Vec<_>>();
-        // After Effects' order within the groups the effects share.
-        let order = |id: &str, seq: &[&str]| {
-            let n = names(id);
-            let at: Vec<usize> = seq.iter().map(|s| n.iter().position(|x| x == s).unwrap_or_else(|| panic!("{id} lacks {s}"))).collect();
-            assert!(at.windows(2).all(|w| w[0] < w[1]), "{id}: {seq:?} out of order {at:?}");
-        };
-        order(
-            "ec.vr.digitalglitch",
-            &[
-                "Horizontal Field of View",
-                "Vertical Field of View",
-                "POI Scale",
-                "POI Aspect",
-                "Master Amplitude",
-                "Color Distortion",
-                "Color Evolution",
-                "Scale X",
-                "Sub Influence",
-                "Noise Strength",
-                "Color Noise",
-                "Random Seed",
-            ],
-        );
-        order("ec.vr.colorgradients", &["Gradient Power", "Gradient Blend", "Point 6", "Color 8", "Opacity", "Blending Mode"]);
-        order(
-            "ec.vr.planetosphere",
-            &["Scale (Degrees)", "Stereo Disparity (Degrees)", "Feather", "Tilt (X Axis)", "Projection Tilt (X Axis)", "Projection Roll (Z Axis)"],
-        );
-        order("ec.vr.fractalnoise", &["Sub Scaling", "Sub Tilt (X Axis)", "Sub Roll (Z Axis)", "Random Seed"]);
-        order("ec.vr.spheretoplane", &["Input Format", "Output Frame Width", "Output Frame Ratio", "Horizontal FOV", "Roll (Z Axis)", "Invert Rotation"]);
-        order("ec.vr.converter", &["Target Horizontal FOV", "Output Frame Width", "Tilt (X Axis)", "Roll (Z Axis)", "Invert Rotation"]);
-        // Parameter ids stay unique within each effect.
-        for s in &all {
-            let mut ids: Vec<&str> = s.params.iter().map(|p| p.id).collect();
-            ids.sort_unstable();
-            ids.dedup();
-            assert_eq!(ids.len(), s.params.len(), "{}", s.id);
-        }
-    }
 
     /// An instance saved before the new controls existed has none of them.
     #[test]

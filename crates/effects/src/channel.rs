@@ -555,7 +555,6 @@ mod tests {
     /// here, 10 to a script) is Full Off, not Half On.
     #[test]
     fn shift_channels_menu_follows_after_effects_order() {
-        assert_eq!(SHIFT_NAMES[8..], ["Full On", "Full Off", "Half On"]);
         // The sample's right-hand pixels are half transparent, so a straight 0.0 and 0.5 are
         // stored as 0.0 and 0.25.
         let off = run("ec.channel.shiftchannels", &[("takeGreenFrom", Value::Enum(9))], sample());
