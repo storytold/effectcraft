@@ -856,7 +856,7 @@ fn agents_turned_off(dir: &std::path::Path) -> crate::agents::Agents {
         "EffectCraft test".into(),
         craft_automation::agents::AgentSwitch::fixed(true, false),
         settings,
-        Box::new(|_| Ok(())),
+        Box::new(|_, _| Ok(())),
         Box::new(|_| Err("unused".into())),
     )
 }

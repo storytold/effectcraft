@@ -1,4 +1,5 @@
-//! Agents in the open window: the ArtCraft Launcher's switch lets agents into this window.
+//! Agents in the open window: Allow Agent Control (Settings › AI Agents) lets agents into this
+//! window; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch decides instead.
 //!
 //! The switch, the control server, its token and the connection file `effectcraft-cli mcp` finds
 //! the window by are the framework's (`craft_automation::agents::AgentSwitch` and `AgentLink`).
@@ -22,8 +23,9 @@ use crate::control::{AgentScope, ControlRequest};
 /// The UI command the Agents page runs to change the agent settings.
 pub const SETTINGS_COMMAND: &str = "agents.settings";
 
-/// Saves the agent settings where `effectcraft-cli mcp` reads them; `Err` says why it couldn't.
-pub type SaveFn = Box<dyn Fn(&AgentSettings) -> Result<(), String>>;
+/// Saves the agent settings and EffectCraft's own consent where `effectcraft-cli mcp` reads them;
+/// `Err` says why it couldn't.
+pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
 /// The scope agent requests run in for these folders; `Err` when they can't be used (the scope
 /// for no folder grants no file access).
 pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, String>>;
@@ -36,6 +38,8 @@ pub struct Agents {
     launch: AgentLinkStatus,
     switch: AgentSwitch,
     settings: AgentSettings,
+    /// EffectCraft's own consent: without the `AI-MCP` flag, agents may use this window.
+    consent: bool,
     save: SaveFn,
     scope_for: ScopeFn,
     channel: Option<ControlChannel>,
@@ -55,6 +59,7 @@ impl Agents {
             launch: AgentLinkStatus::default(),
             switch,
             settings,
+            consent: false,
             save,
             scope_for,
             channel: None,
@@ -69,6 +74,13 @@ impl Agents {
         self.link = None;
         self.launch.port = Some(port);
         self.launch.launch_flags = true;
+        self
+    }
+
+    /// `consent` is EffectCraft's own consent saved before (`connectAgents`): without the `AI-MCP`
+    /// flag it lets agents into this window.
+    pub fn with_consent(mut self, consent: bool) -> Self {
+        self.consent = consent;
         self
     }
 
@@ -93,16 +105,22 @@ impl Agents {
         self.switch.mcp_flag()
     }
 
-    /// Whether the launcher's switch lets agents use EffectCraft now.
-    pub fn allowed(&self) -> bool {
-        // EffectCraft had no agent consent of its own before the switch.
-        self.switch.allows(false)
+    /// EffectCraft's own consent (`connectAgents`), which decides without the `AI-MCP` flag.
+    pub fn consent(&self) -> bool {
+        self.consent
     }
 
-    /// Saves `settings` and applies them on the next [`Self::sync`].
-    pub fn set(&mut self, settings: AgentSettings) -> Result<(), String> {
-        (self.save)(&settings)?;
+    /// Whether agents may use EffectCraft now: with the `AI-MCP` flag the launcher's switch,
+    /// without it EffectCraft's own consent (Allow Agent Control).
+    pub fn allowed(&self) -> bool {
+        self.switch.allows(self.consent)
+    }
+
+    /// Saves `settings` and `consent` and applies them on the next [`Self::sync`].
+    pub fn set(&mut self, settings: AgentSettings, consent: bool) -> Result<(), String> {
+        (self.save)(&settings, consent)?;
         self.settings = settings;
+        self.consent = consent;
         Ok(())
     }
 
@@ -153,21 +171,36 @@ impl Agents {
     }
 
     /// `agents.settings`: without params, the settings and where the link stands; with params,
-    /// saves those settings (`controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`).
+    /// saves those settings (`controlPort`, `readRoot`, `writeRoot`, `whenAppClosed`,
+    /// `allowAgentControl`, and EffectCraft's own consent `connectAgents`).
     pub fn command(&mut self, params: &Value) -> Result<Value, String> {
         let given = params.as_object().filter(|p| !p.is_empty());
         if let Some(given) = given {
             let mut next = serde_json::to_value(&self.settings).map_err(|e| e.to_string())?;
+            let mut consent = self.consent;
             for (key, value) in given {
-                if !matches!(key.as_str(), "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed") {
-                    return Err(format!("`{SETTINGS_COMMAND}`: unknown setting `{key}` (controlPort, readRoot, writeRoot, whenAppClosed)"));
+                match key.as_str() {
+                    "connectAgents" => {
+                        consent = value.as_bool().ok_or_else(|| format!("`{SETTINGS_COMMAND}`: `connectAgents` takes true or false"))?;
+                    }
+                    "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed" | "allowAgentControl" => next[key] = value.clone(),
+                    _ => {
+                        return Err(format!(
+                            "`{SETTINGS_COMMAND}`: unknown setting `{key}` (controlPort, readRoot, writeRoot, whenAppClosed, allowAgentControl, connectAgents)"
+                        ));
+                    }
                 }
-                next[key] = value.clone();
             }
             let next: AgentSettings = serde_json::from_value(next).map_err(|e| format!("`{SETTINGS_COMMAND}`: {e}"))?;
-            self.set(next)?;
+            self.set(next, consent)?;
         }
-        Ok(json!({"settings": self.settings, "status": self.status(), "allowed": self.allowed(), "mcpFlag": self.mcp_flag()}))
+        Ok(json!({
+            "settings": self.settings,
+            "connectAgents": self.consent,
+            "status": self.status(),
+            "allowed": self.allowed(),
+            "mcpFlag": self.mcp_flag(),
+        }))
     }
 }
 
@@ -188,7 +221,7 @@ mod tests {
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_| Ok(())), Box::new(scope))
+        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_, _| Ok(())), Box::new(scope))
             .with_default_folder(Some(dir.join("Agents")))
     }
 
@@ -214,5 +247,29 @@ mod tests {
         assert!(!off.still_allows(&scope), "a request ran with the switch off");
         drop(on);
         assert!(!dir.path().join(CONNECTION_FILE).exists(), "a closed window leaves no connection file");
+    }
+
+    /// Without the suite's `AI-MCP` flag, the window serves agents while Allow Agent Control (the
+    /// app's own consent) is on; with the flag that consent alone doesn't let agents in.
+    #[test]
+    fn without_the_flag_the_apps_own_consent_lets_agents_into_the_window() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let host = WindowHost::of(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut off = agents(dir.path(), AgentSwitch::fixed(false, false));
+        off.sync(&host);
+        assert!(off.status().port.is_none() && !dir.path().join(CONNECTION_FILE).exists(), "listening without consent");
+        let mut on = agents(dir.path(), AgentSwitch::fixed(false, false)).with_consent(true);
+        on.sync(&host);
+        assert!(on.status().port.is_some(), "{:?}", on.status());
+        assert!(dir.path().join(CONNECTION_FILE).exists(), "plain mcp finds the window through the connection file");
+        // Turning the consent off through the settings command stops the link.
+        on.command(&json!({"connectAgents": false})).unwrap();
+        on.sync(&host);
+        assert!(on.status().port.is_none() && !dir.path().join(CONNECTION_FILE).exists(), "still listening after consent was turned off");
+        let mut flagged = agents(dir.path(), AgentSwitch::fixed(true, false)).with_consent(true);
+        flagged.sync(&host);
+        assert!(flagged.status().port.is_none(), "with the flag the launcher's switch decides");
     }
 }

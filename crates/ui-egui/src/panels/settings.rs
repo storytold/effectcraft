@@ -1072,9 +1072,11 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
 /// The Agents page's id: drawn by the shared Agents page, not from the engine's schema.
 pub(crate) const AGENTS_PAGE: &str = "agents";
 
-/// The Agents page: the shared page of the Craft apps over the saved agent settings, shown with the
-/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
-/// own). A change runs `agents.settings`, which saves it where `effectcraft-cli mcp` reads it.
+/// The Agents page: the shared page of the Craft apps over the saved agent settings. With the
+/// suite's `AI-MCP` flag the ArtCraft Launcher's switch decides (the page has no switch of its
+/// own); without it the page shows Allow Agent Control, EffectCraft's own consent (`connectAgents`,
+/// off by default), and Control Port. A change runs `agents.settings`, which saves it where
+/// `effectcraft-cli mcp` reads it.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>) {
     use craft_automation::agents::AgentSettings;
@@ -1082,14 +1084,20 @@ fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &m
     use craft_ui::patterns::preferences::SettingsDraft;
     const KEY: &str = "integrations";
     let Some(agents) = app.agents() else { return };
-    let (settings, status) = (agents.settings().clone(), agents.status().clone());
+    let (settings, status, mcp_flag) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag());
+    // Without the flag, Allow Agent Control shows EffectCraft's own consent: on only once the
+    // person turned it on here.
+    let mut shown = settings.clone();
+    if !mcp_flag {
+        shown.allow_agent_control = agents.consent() && settings.allow_agent_control;
+    }
     ui.label(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
     ui.add_space(4.0);
     let mut draft = SettingsDraft::default();
-    if draft.replace(&json!({ KEY: &settings })).is_err() {
+    if draft.replace(&json!({ KEY: &shown })).is_err() {
         return;
     }
-    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
     if out.browsing.is_some() {
         // EffectCraft gives the shared page no file service yet: say so rather than do nothing.
         app.ui.status = tr("Browse… isn't available on this page yet: type the folder's path.").to_string();
@@ -1097,17 +1105,22 @@ fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &m
     if !out.changed {
         return;
     }
-    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
-    acts.push(Act::Run(
-        crate::agents::SETTINGS_COMMAND.into(),
-        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
-    ));
+    let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != shown) else { return };
+    let mut params = json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed});
+    if !mcp_flag && next.allow_agent_control != shown.allow_agent_control {
+        // Turning it on lets agents in; turning it off withdraws only EffectCraft's own consent.
+        params["connectAgents"] = json!(next.allow_agent_control);
+        if next.allow_agent_control {
+            params["allowAgentControl"] = json!(true);
+        }
+    }
+    acts.push(Act::Run(crate::agents::SETTINGS_COMMAND.into(), params));
 }
 
-/// The Agents page, while this window takes agents and the suite's `AI-MCP` flag is on.
+/// The Agents page, while this window takes agents (with or without the suite's `AI-MCP` flag).
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_entry(app: &EffectcraftApp) -> Option<Page> {
-    app.agents().is_some_and(crate::agents::Agents::mcp_flag).then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
+    app.agents().is_some().then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
 }
 
 #[cfg(target_arch = "wasm32")]

@@ -71,18 +71,18 @@ fn publish(dir: &Path, port: u16, token: &str) {
     write_connection(dir, &Connection::new(port, dir.join(TOKEN_FILE), "EffectCraft test")).unwrap();
 }
 
-fn config(dir: &Path, allowed: fn() -> bool) -> LiveConfig {
+fn config(dir: &Path, allowed: fn(&Path) -> bool) -> LiveConfig {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), Box::new(|| Ok(Backend::headless(Session::default()))));
     cfg.allowed = allowed;
     cfg.default_folder = Some(dir.join("Agents").join("EffectCraft"));
     cfg
 }
 
-fn allowed() -> bool {
+fn allowed(_: &Path) -> bool {
     true
 }
 
-fn not_allowed() -> bool {
+fn not_allowed(_: &Path) -> bool {
     false
 }
 
