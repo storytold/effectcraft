@@ -29,12 +29,17 @@ use crate::state::FxPick;
 
 const STATE_ID: &str = "effectcraft.screen-pick.state";
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct State {
     /// A color picker is armed and owns the pointer.
     armed: bool,
     /// The host can sample real screen pixels (the desktop app, not the web/tests).
     native: bool,
+    /// The status text shown while armed, so cancelling clears only that prompt.
+    prompt: Option<String>,
+    /// Expiry pass for a primary release belonging to the press that just sampled. The
+    /// picker is already disarmed by then, so this survives into the next frame.
+    pending_release: Option<u64>,
 }
 
 fn state(ctx: &Context) -> State {
@@ -118,27 +123,63 @@ pub fn to_screen_pixel(pos: Pos2, inner_rect: Rect, pixels_per_point: f32) -> Op
 /// Consume this frame's input while a color pick is armed. Must be called from
 /// `App::raw_input_hook`, before egui sees the events.
 pub fn capture_input(app: &mut EffectcraftApp, ctx: &Context, raw_input: &mut RawInput) {
+    let pass = ctx.cumulative_pass_nr();
+    let mut state = state(ctx);
+    // A release that was not in the sampling frame is only relevant for the next frame or two.
+    state.pending_release = state.pending_release.filter(|until| *until >= pass);
     let native = app.hooks.screen_pixel.is_some();
     let active = native && picking(app, ctx);
-    set_state(ctx, State { armed: active, native });
+    if active && !state.armed {
+        state.prompt = Some(app.ui.status.clone());
+    }
+    state.armed = active;
+    state.native = native;
+    set_state(ctx, state.clone());
+
     if !active {
+        if state.pending_release.is_some() {
+            let mut kept = Vec::with_capacity(raw_input.events.len());
+            for event in raw_input.events.drain(..) {
+                if matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }) {
+                    state.pending_release = None;
+                } else {
+                    kept.push(event);
+                }
+            }
+            raw_input.events = kept;
+            set_state(ctx, state);
+        }
         return;
     }
 
     let mut press = None;
     let mut cancel = false;
+    let mut swallowed_release = false;
     let mut kept = Vec::with_capacity(raw_input.events.len());
     for event in raw_input.events.drain(..) {
         match event {
-            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } => press = Some(pos),
-            // Swallow both halves of the primary click: leaving a release without its press
-            // would confuse egui's pointer state (and drag gestures) for the next frame.
-            Event::PointerButton { button: PointerButton::Primary, .. } => {}
-            Event::Key { key: Key::Escape, pressed: true, .. } => cancel = true,
+            // Both key halves are swallowed while armed; a key-up must not reach a shortcut.
+            Event::Key { key: Key::Escape, pressed, .. } => {
+                if pressed {
+                    cancel = true;
+                }
+            }
+            Event::PointerButton { button: PointerButton::Primary, .. } if cancel => {}
+            // Only the first primary press samples. A second press in the same batch belongs to
+            // the ordinary UI flow after the first sample disarms the picker, so it is kept.
+            Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, .. } if press.is_none() => press = Some(pos),
+            Event::PointerButton { button: PointerButton::Primary, pressed: false, .. } if press.is_some() && !swallowed_release => swallowed_release = true,
+            Event::PointerButton { button: PointerButton::Primary, .. } => kept.push(event),
             other => kept.push(other),
         }
     }
     raw_input.events = kept;
+
+    // If the release was not in this batch, remember to swallow it in the next frame.
+    if press.is_some() && !swallowed_release {
+        state.pending_release = Some(pass.saturating_add(2));
+        set_state(ctx, state);
+    }
 
     if cancel {
         finish(app, ctx, None);
@@ -151,6 +192,13 @@ pub fn capture_input(app: &mut EffectcraftApp, ctx: &Context, raw_input: &mut Ra
     let Some((x, y)) = to_screen_pixel(pos, inner, ctx.pixels_per_point()) else { return };
     let rgb = app.hooks.screen_pixel.as_ref().and_then(|sample| sample(x, y));
     finish(app, ctx, rgb);
+}
+
+/// Clear the pick prompt without discarding a status set while the picker was armed.
+fn clear_pick_prompt(app: &mut EffectcraftApp, ctx: &Context) {
+    if state(ctx).prompt.as_deref().is_some_and(|prompt| prompt == app.ui.status) {
+        app.ui.status.clear();
+    }
 }
 
 /// Apply (or cancel) the sample and disarm every picker that could have claimed it.
@@ -167,7 +215,7 @@ fn finish(app: &mut EffectcraftApp, ctx: &Context, rgb: Option<[f32; 3]>) {
         // make the next ordinary click write to its property.
         app.ui.fx_pick = None;
         app.ui.text_color_pick = None;
-        app.ui.status.clear();
+        clear_pick_prompt(app, ctx);
     } else if let Some(pick) = app.ui.fx_pick.clone()
         && pick.kind == "color"
         && !is_keyer(app, &pick)
@@ -175,12 +223,12 @@ fn finish(app: &mut EffectcraftApp, ctx: &Context, rgb: Option<[f32; 3]>) {
         if let Some(rgb) = rgb {
             let params = json!({"layer": pick.layer, "prop": pick.prop, "value": [rgb[0], rgb[1], rgb[2], 1.0]});
             match crate::menus::invoke(app, ctx, "prop.set", params) {
-                Ok(_) => app.ui.status.clear(),
+                Ok(_) => clear_pick_prompt(app, ctx),
                 Err(e) => app.ui.status = e,
             }
         } else {
-            // Cancelled: drop the "Click anywhere…" prompt, keep any unrelated status.
-            app.ui.status.clear();
+            // Cancelled: drop only the "Click anywhere…" prompt, keep any unrelated status.
+            clear_pick_prompt(app, ctx);
         }
         app.ui.fx_pick = None;
     } else if let Some(pick) = app.ui.text_color_pick.clone() {
@@ -198,15 +246,18 @@ fn finish(app: &mut EffectcraftApp, ctx: &Context, rgb: Option<[f32; 3]>) {
         if let (Some(rgb), Some(mut params)) = (rgb, target) {
             params[&pick.field] = json!([rgb[0], rgb[1], rgb[2]]);
             match crate::menus::invoke(app, ctx, "layer.setText", params) {
-                Ok(_) => app.ui.status.clear(),
+                Ok(_) => clear_pick_prompt(app, ctx),
                 Err(e) => app.ui.status = e,
             }
         } else {
-            app.ui.status.clear();
+            clear_pick_prompt(app, ctx);
         }
         app.ui.text_color_pick = None;
     }
-    set_state(ctx, State { armed: false, native: state(ctx).native });
+    let mut state = state(ctx);
+    state.armed = false;
+    state.prompt = None;
+    set_state(ctx, state);
     ctx.request_repaint();
 }
 
@@ -307,5 +358,56 @@ mod tests {
         assert_eq!(raw.events.len(), 1);
         assert!(app.ui.fx_pick.is_some());
         assert!(!armed(&ctx));
+    }
+
+    #[test]
+    fn release_in_the_next_frame_is_swallowed() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_pick(Some(Box::new(|_, _| Some([0.1, 0.2, 0.3]))));
+        let mut first = input(vec![click()]);
+        capture_input(&mut app, &ctx, &mut first);
+        let release = Event::PointerButton { pos: Pos2::new(10.0, 20.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let mut next = input(vec![release]);
+        capture_input(&mut app, &ctx, &mut next);
+        assert!(next.events.is_empty(), "a release without its press must not reach widgets");
+    }
+
+    #[test]
+    fn only_the_first_press_in_a_batch_samples() {
+        let ctx = egui::Context::default();
+        let calls = std::rc::Rc::new(std::cell::Cell::new(0));
+        let counted = calls.clone();
+        let mut app = app_with_pick(Some(Box::new(move |x, y| {
+            assert_eq!((x, y), (330, 200), "the first press samples");
+            counted.set(counted.get() + 1);
+            Some([0.1, 0.2, 0.3])
+        })));
+        let first_release =
+            Event::PointerButton { pos: Pos2::new(10.0, 20.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let second = Event::PointerButton { pos: Pos2::new(30.0, 40.0), button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        let release = Event::PointerButton { pos: Pos2::new(30.0, 40.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let mut raw = input(vec![click(), first_release, second, release]);
+        capture_input(&mut app, &ctx, &mut raw);
+        assert_eq!(calls.get(), 1);
+        assert_eq!(raw.events.len(), 2, "the later click stays ordinary UI input");
+    }
+
+    #[test]
+    fn cancel_clears_only_the_pick_prompt() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_pick(Some(Box::new(|_, _| Some([0.1, 0.2, 0.3]))));
+        app.ui.status = "Click anywhere in EffectCraft to sample Color A".into();
+        capture_input(&mut app, &ctx, &mut input(vec![]));
+        app.ui.status = "An unrelated status".into();
+        let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        capture_input(&mut app, &ctx, &mut input(vec![escape]));
+        assert_eq!(app.ui.status, "An unrelated status");
+
+        let mut app = app_with_pick(Some(Box::new(|_, _| Some([0.1, 0.2, 0.3]))));
+        app.ui.status = "Click anywhere in EffectCraft to sample Color A".into();
+        capture_input(&mut app, &ctx, &mut input(vec![]));
+        let escape = Event::Key { key: Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        capture_input(&mut app, &ctx, &mut input(vec![escape]));
+        assert!(app.ui.status.is_empty(), "the pick's own prompt is cleared");
     }
 }
