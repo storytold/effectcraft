@@ -209,7 +209,11 @@ fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui
     let (consent, settings) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
     let save_dir = dir.clone();
     let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings, consent| match &save_dir {
-        Some(dir) => cli::write_settings(dir, settings, consent).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        Some(dir) => {
+            // Without a new consent, keep the one saved now: another window may have changed it.
+            let consent = consent.unwrap_or_else(|| cli::read_consent(dir));
+            cli::write_settings(dir, settings, consent).map(|()| consent).map_err(|e| format!("couldn't save the agent settings: {e}"))
+        }
         None => Err("EffectCraft has no settings folder (no home folder), so the agent settings can't be saved".into()),
     });
     let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope))

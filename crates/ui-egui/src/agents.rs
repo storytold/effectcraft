@@ -23,9 +23,10 @@ use crate::control::{AgentScope, ControlRequest};
 /// The UI command the Agents page runs to change the agent settings.
 pub const SETTINGS_COMMAND: &str = "agents.settings";
 
-/// Saves the agent settings and EffectCraft's own consent where `effectcraft-cli mcp` reads them;
-/// `Err` says why it couldn't.
-pub type SaveFn = Box<dyn Fn(&AgentSettings, bool) -> Result<(), String>>;
+/// Saves the agent settings and EffectCraft's own consent where `effectcraft-cli mcp` reads them:
+/// `Some` saves that consent, `None` keeps the consent saved there now (another window may have
+/// changed it). `Ok` is the consent saved; `Err` says why it couldn't save.
+pub type SaveFn = Box<dyn Fn(&AgentSettings, Option<bool>) -> Result<bool, String>>;
 /// The scope agent requests run in for these folders; `Err` when they can't be used (the scope
 /// for no folder grants no file access).
 pub type ScopeFn = Box<dyn Fn(&AgentFolders) -> Result<AgentScope, String>>;
@@ -116,11 +117,11 @@ impl Agents {
         self.switch.allows(self.consent)
     }
 
-    /// Saves `settings` and `consent` and applies them on the next [`Self::sync`].
-    pub fn set(&mut self, settings: AgentSettings, consent: bool) -> Result<(), String> {
-        (self.save)(&settings, consent)?;
+    /// Saves `settings` and `consent` (`None`: the consent saved now stays) and applies them on
+    /// the next [`Self::sync`].
+    pub fn set(&mut self, settings: AgentSettings, consent: Option<bool>) -> Result<(), String> {
+        self.consent = (self.save)(&settings, consent)?;
         self.settings = settings;
-        self.consent = consent;
         Ok(())
     }
 
@@ -177,11 +178,13 @@ impl Agents {
         let given = params.as_object().filter(|p| !p.is_empty());
         if let Some(given) = given {
             let mut next = serde_json::to_value(&self.settings).map_err(|e| e.to_string())?;
-            let mut consent = self.consent;
+            // Only a given `connectAgents` changes the consent; otherwise the saved one stays, so
+            // a stale value of this window can't undo a change saved since.
+            let mut consent = None;
             for (key, value) in given {
                 match key.as_str() {
                     "connectAgents" => {
-                        consent = value.as_bool().ok_or_else(|| format!("`{SETTINGS_COMMAND}`: `connectAgents` takes true or false"))?;
+                        consent = Some(value.as_bool().ok_or_else(|| format!("`{SETTINGS_COMMAND}`: `connectAgents` takes true or false"))?);
                     }
                     "controlPort" | "readRoot" | "writeRoot" | "whenAppClosed" | "allowAgentControl" => next[key] = value.clone(),
                     _ => {
@@ -221,8 +224,9 @@ mod tests {
     fn agents(dir: &std::path::Path, switch: AgentSwitch) -> Agents {
         let mut settings = AgentSettings::default();
         settings.control_port = 0;
-        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, Box::new(|_, _| Ok(())), Box::new(scope))
-            .with_default_folder(Some(dir.join("Agents")))
+        // Saving without a new consent keeps the saved one, off here.
+        let save: SaveFn = Box::new(|_, consent| Ok(consent.unwrap_or(false)));
+        Agents::new(Some(dir.to_path_buf()), "EffectCraft test".into(), switch, settings, save, Box::new(scope)).with_default_folder(Some(dir.join("Agents")))
     }
 
     #[test]
