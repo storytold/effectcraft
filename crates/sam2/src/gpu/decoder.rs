@@ -94,34 +94,35 @@ fn flat(t: Tensor) -> Result<Vec<f32>> {
     Ok(t.flatten_all()?.to_vec1::<f32>()?)
 }
 
+/// A linear layer `{name}.weight` `[out, in]` and `{name}.bias`, kept in f32 even when `EFFECTCRAFT_SAM2_F16` asks for
+/// half-precision weights: the decoder's weights are small, and the documented error figures assume f32 here.
+fn linear(g: &Gpu, w: &Weights, name: &str, inp: usize, out: usize) -> Result<GLinear> {
+    Ok(GLinear { w: g.upload(&flat(w.get(&format!("{name}.weight"), &[out, inp])?)?), b: g.upload(&flat(w.get(&format!("{name}.bias"), &[out])?)?), inp, out })
+}
+
 fn attn(g: &Gpu, w: &Weights, prefix: &str, downsample: usize, heads: usize) -> Result<GAttn> {
     let inner = DIM / downsample;
     Ok(GAttn {
-        q: GLinear::load(g, w, &format!("{prefix}.q_proj"), DIM, inner)?,
-        k: GLinear::load(g, w, &format!("{prefix}.k_proj"), DIM, inner)?,
-        v: GLinear::load(g, w, &format!("{prefix}.v_proj"), DIM, inner)?,
-        o: GLinear::load(g, w, &format!("{prefix}.o_proj"), inner, DIM)?,
+        q: linear(g, w, &format!("{prefix}.q_proj"), DIM, inner)?,
+        k: linear(g, w, &format!("{prefix}.k_proj"), DIM, inner)?,
+        v: linear(g, w, &format!("{prefix}.v_proj"), DIM, inner)?,
+        o: linear(g, w, &format!("{prefix}.o_proj"), inner, DIM)?,
         heads,
         inner,
     })
 }
 
 fn mlp(g: &Gpu, w: &Weights, prefix: &str, hidden: usize, output: usize, num_layers: usize) -> Result<GMlp> {
-    let mut layers = vec![GLinear::load(g, w, &format!("{prefix}.proj_in"), DIM, hidden)?];
+    let mut layers = vec![linear(g, w, &format!("{prefix}.proj_in"), DIM, hidden)?];
     for i in 0..num_layers.saturating_sub(2) {
-        layers.push(GLinear::load(g, w, &format!("{prefix}.layers.{i}"), hidden, hidden)?);
+        layers.push(linear(g, w, &format!("{prefix}.layers.{i}"), hidden, hidden)?);
     }
-    layers.push(GLinear::load(g, w, &format!("{prefix}.proj_out"), hidden, output)?);
+    layers.push(linear(g, w, &format!("{prefix}.proj_out"), hidden, output)?);
     Ok(GMlp { layers })
 }
 
 fn up(g: &Gpu, w: &Weights, name: &str, ci: usize, co: usize) -> Result<GUp> {
-    Ok(GUp {
-        w: g.upload_weights(&flat(w.get(&format!("{name}.weight"), &[ci, co, 2, 2])?)?),
-        b: g.upload(&flat(w.get(&format!("{name}.bias"), &[co])?)?),
-        ci,
-        co,
-    })
+    Ok(GUp { w: g.upload(&flat(w.get(&format!("{name}.weight"), &[ci, co, 2, 2])?)?), b: g.upload(&flat(w.get(&format!("{name}.bias"), &[co])?)?), ci, co })
 }
 
 impl GpuDecoder {
@@ -141,8 +142,8 @@ impl GpuDecoder {
                     ln1: GNorm::load(g, w, &format!("{p}.layer_norm1"), DIM)?,
                     token_to_image: attn(g, w, &format!("{p}.cross_attn_token_to_image"), 2, 8)?,
                     ln2: GNorm::load(g, w, &format!("{p}.layer_norm2"), DIM)?,
-                    mlp_in: GLinear::load(g, w, &format!("{p}.mlp.proj_in"), DIM, 2048)?,
-                    mlp_out: GLinear::load(g, w, &format!("{p}.mlp.proj_out"), 2048, DIM)?,
+                    mlp_in: linear(g, w, &format!("{p}.mlp.proj_in"), DIM, 2048)?,
+                    mlp_out: linear(g, w, &format!("{p}.mlp.proj_out"), 2048, DIM)?,
                     ln3: GNorm::load(g, w, &format!("{p}.layer_norm3"), DIM)?,
                     ln4: GNorm::load(g, w, &format!("{p}.layer_norm4"), DIM)?,
                     image_to_token: attn(g, w, &format!("{p}.cross_attn_image_to_token"), 2, 8)?,
@@ -173,11 +174,6 @@ impl GpuDecoder {
             grid,
             gpu,
         })
-    }
-
-    /// The side of the embedding grid this decoder was loaded for.
-    pub fn grid(&self) -> usize {
-        self.grid
     }
 
     /// `out[out_off..] = act(x[x_off..] . W^T + b) (+ residual)` for `rows` rows.
@@ -327,6 +323,7 @@ impl GpuDecoder {
                 self.attention(&l.self_attn, (&qp, nt), (&qp, &queries, nt), Some(&queries))?
             };
             let q = self.norm(&q, nt, &l.ln1, 1e-5, false)?;
+            // the keys with their positions, for both cross-attentions (the keys change only after the second)
             let (qp, kp) = (self.add(&q, &tokens, nt * DIM)?, self.add(&keys, &self.image_pos, n * DIM)?);
             let q2 = self.attention(&l.token_to_image, (&qp, nt), (&kp, &keys, n), Some(&q))?;
             let q2 = self.norm(&q2, nt, &l.ln2, 1e-5, false)?;
@@ -335,7 +332,7 @@ impl GpuDecoder {
             let q3 = g.zeros(nt * DIM)?;
             self.lin((&hidden, 0), nt, &l.mlp_out, (&q3, 0), Act::None, Some(&q2))?;
             let q3 = self.norm(&q3, nt, &l.ln3, 1e-5, false)?;
-            let (qp, kp) = (self.add(&q3, &tokens, nt * DIM)?, self.add(&keys, &self.image_pos, n * DIM)?);
+            let qp = self.add(&q3, &tokens, nt * DIM)?;
             let k2 = self.attention(&l.image_to_token, (&kp, n), (&qp, &q3, nt), Some(&keys))?;
             keys = self.norm(&k2, n, &l.ln4, 1e-5, false)?;
             queries = q3;

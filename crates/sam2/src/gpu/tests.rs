@@ -539,13 +539,20 @@ fn adapters_without_compute_shaders_are_refused() {
 
 /// Weights for every tensor `load` asks for, found by loading until nothing is missing: deterministic noise of
 /// 0.05, layer norm scales 1.
-fn random_weights(load: impl Fn(&crate::weights::Weights) -> Result<()>) -> crate::weights::Weights {
+pub(crate) fn random_weights(load: impl Fn(&crate::weights::Weights) -> Result<()>) -> crate::weights::Weights {
+    crate::weights::Weights::from_map_unchecked(random_map(HashMap::new(), load))
+}
+
+/// The tensors of [`random_weights`], added to `map` (which can hold what the loader cannot ask for by name).
+pub(crate) fn random_map(
+    mut map: HashMap<String, candle_core::Tensor>,
+    load: impl Fn(&crate::weights::Weights) -> Result<()>,
+) -> HashMap<String, candle_core::Tensor> {
     use candle_core::{Device, Tensor};
-    let mut map = HashMap::new();
     for seed in 0..5000u32 {
-        let w = crate::weights::Weights::from_map(map.clone()).unwrap();
+        let w = crate::weights::Weights::from_map_unchecked(map.clone());
         match load(&w) {
-            Ok(()) => return w,
+            Ok(()) => return map,
             Err(Error::Weights(m)) => {
                 let name = m.split('`').nth(1).unwrap().to_string();
                 let shape: Vec<usize> = match m.split("expected [").nth(1) {
@@ -566,7 +573,7 @@ fn random_weights(load: impl Fn(&crate::weights::Weights) -> Result<()>) -> crat
     panic!("the module kept asking for tensors");
 }
 
-fn values(t: &candle_core::Tensor) -> Vec<f32> {
+pub(crate) fn values(t: &candle_core::Tensor) -> Vec<f32> {
     t.contiguous().unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
 }
 

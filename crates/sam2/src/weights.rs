@@ -46,6 +46,12 @@ impl Weights {
         Ok(Weights { map: out })
     }
 
+    /// Tensors as they are, without the checks of [`Weights::from_map`] (tests that build a checkpoint tensor by tensor).
+    #[cfg(test)]
+    pub(crate) fn from_map_unchecked(map: HashMap<String, Tensor>) -> Weights {
+        Weights { map }
+    }
+
     pub fn contains(&self, name: &str) -> bool {
         self.map.contains_key(name)
     }

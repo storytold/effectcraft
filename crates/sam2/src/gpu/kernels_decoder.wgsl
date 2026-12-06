@@ -3,20 +3,20 @@
 // (appended to kernels.wgsl and kernels_ops.wgsl: the same bindings, `u`, `f`, `gid1` and `gelu_`).
 
 // bfloat16 rounding exactly as the `half` crate's `bf16::from_f32` (which candle's `to_dtype(BF16)` calls): NaN keeps
-// its high half with the quiet bit set, everything else rounds up when bit 15 is set.
+// its high half with the quiet bit set, everything else rounds to nearest, ties to even.
 fn bf16_round(x: f32) -> f32 {
     let b = bitcast<u32>(x);
     if ((b & 0x7fffffffu) > 0x7f800000u) { return bitcast<f32>(((b >> 16u) | 0x40u) << 16u); }
     var h = b >> 16u;
-    if ((b & 0x8000u) != 0u) { h = h + 1u; }
+    if ((b & 0x8000u) != 0u && (b & 0x17fffu) != 0u) { h = h + 1u; }
     return bitcast<f32>(h << 16u);
 }
 
 fn sigmoid_(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
 
 // ---------------------------------------------------------------- elementwise
-//  words: 0 n, 1 flags (bit 0: add in1; bits 1-2, applied after the add: 0 nothing, 1 sigmoid, 2 GELU, 3 bfloat16
-//  rounding), 2 in0 offset, 3 in1 offset, 4 in1 period, 5 out0 offset.
+//  words: 0 n, 1 flags (bit 0: add in1; bits 1-2, applied after the add: 0 nothing, 1 sigmoid, 2 bfloat16 rounding),
+//  2 in0 offset, 3 in1 offset, 4 in1 period, 5 out0 offset.
 //  out0[o + i] = op(in0[a + i] + in1[b + i % period]) for i < n.
 @compute @workgroup_size(256)
 fn ew(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
@@ -26,7 +26,7 @@ fn ew(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u3
     var v = in0[u(2u) + i];
     if ((flags & 1u) != 0u) { v = v + in1[u(3u) + i % u(4u)]; }
     let op = (flags >> 1u) & 3u;
-    if (op == 1u) { v = sigmoid_(v); } else if (op == 2u) { v = gelu_(v); } else if (op == 3u) { v = bf16_round(v); }
+    if (op == 1u) { v = sigmoid_(v); } else if (op == 2u) { v = bf16_round(v); }
     out0[u(5u) + i] = v;
 }
 

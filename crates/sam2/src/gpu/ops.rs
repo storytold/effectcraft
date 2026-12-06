@@ -223,7 +223,6 @@ impl Gpu {
 pub enum Post {
     None,
     Sigmoid,
-    Gelu,
     /// Round to bfloat16 and back, as `to_dtype(BF16)` then `to_dtype(F32)` on the CPU.
     Bf16,
 }
@@ -278,8 +277,7 @@ impl Gpu {
         let op = match post {
             Post::None => 0,
             Post::Sigmoid => 1,
-            Post::Gelu => 2,
-            Post::Bf16 => 3,
+            Post::Bf16 => 2,
         };
         let flags = u32::from(b.is_some()) | (op << 1);
         self.run(

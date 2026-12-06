@@ -142,9 +142,15 @@ impl CpuFeatures {
     }
 }
 
-/// The memory position encoding as tokens `[4096, 64]` (as [`MemoryEncoder::finish`] makes it).
+/// The memory position encoding as tokens `[4096, 64]` (as [`MemoryEncoder::finish`] makes it), made once: every
+/// memory the GPU path keeps shares it.
 fn memory_pos() -> Result<Tensor> {
-    Ok(crate::neck::sine_position(32, GRID, GRID)?.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?)
+    static POS: OnceLock<Tensor> = OnceLock::new();
+    if let Some(t) = POS.get() {
+        return Ok(t.clone());
+    }
+    let t = crate::neck::sine_position(32, GRID, GRID)?.flatten_from(2)?.squeeze(0)?.t()?.contiguous()?;
+    Ok(POS.get_or_init(|| t).clone())
 }
 
 /// `[1, C, H, W]` as tokens `[H * W, C]`.
@@ -332,27 +338,43 @@ impl VideoModel {
         Ok(Tensor::from_slice(v, (1, 64), &candle_core::Device::Cpu)?)
     }
 
-    /// A click on an encoded frame: the logits `[256 * 256]` of the best mask (by predicted IoU).
-    pub(crate) fn click(&self, f: &FrameFeatures, p: &Prompt, multimask: bool, pixels: impl FnOnce() -> Result<Tensor>) -> Result<Vec<f32>> {
+    /// A click on an encoded frame: the probability of every pixel of the `(w, h)` frame, from the mask with the best
+    /// predicted IoU. On the GPU the chosen mask is resized to the frame there.
+    pub(crate) fn click(
+        &self,
+        f: &FrameFeatures,
+        p: &Prompt,
+        multimask: bool,
+        (w, h): (usize, usize),
+        pixels: impl FnOnce() -> Result<Tensor>,
+    ) -> Result<Vec<f32>> {
         let sparse = self.image.prompt.sparse(p)?;
         if let (Some(gf), Some(g)) = (f.gpu.as_ref(), self.gpu_on()) {
             let gpu = &g.gpu;
-            let run = || -> Result<DecoderOutput> {
+            let run = || -> Result<Vec<f32>> {
                 let _turn = gpu.exclusive();
                 let n = GRID * GRID * 256;
                 let image = gpu.zeros(n)?;
                 gpu.ew((&gf.low, 0), Some((&g.no_memory, 0, 256)), (&image, 0), n, Post::None)?;
-                Ok(g.decoder.decode(&image, Dense::Empty, &values(&sparse)?, &gf.s0, &gf.s1, multimask)?.out)
+                let decoded = g.decoder.decode(&image, Dense::Empty, &values(&sparse)?, &gf.s0, &gf.s1, multimask)?;
+                let best = argmax(&decoded.out.iou.flatten_all()?.to_vec1::<f32>()?);
+                let plane = decoded.planes.get(best).copied().ok_or_else(|| Error::Compute("the decoder returned no such mask".into()))?;
+                let side = 4 * GRID;
+                let out = gpu.zeros(w.checked_mul(h).ok_or_else(|| Error::Input("frame size overflows".into()))?)?;
+                let r = Resize { from: (side, side), to: (h, w), offset: plane * side * side, map: Map::Sigmoid, scale: 1.0, shift: 0.0, constant: None };
+                gpu.resize_bilinear(&decoded.masks, &r, &out)?;
+                gpu.download(&out)
             };
             match run() {
-                Ok(out) => return best_logits(&out),
+                Ok(v) => return Ok(v),
                 Err(Error::Budget(reason)) => log::info!("SAM 2 decoding on the CPU for this click: {reason}"),
                 Err(e) => self.gpu_failed("decoding", &e),
             }
         }
         let c = self.cpu_features(f, pixels)?;
         let image = c.low.broadcast_add(self.image.no_memory())?;
-        best_logits(&self.image.decode_embedded(&image, &c.high, &sparse, &self.image.prompt.dense_empty()?, multimask)?)
+        let logits = best_logits(&self.image.decode_embedded(&image, &c.high, &sparse, &self.image.prompt.dense_empty()?, multimask)?)?;
+        self.probability(&logits, w, h)
     }
 
     /// Mask logits `[256 * 256]` as the probability of every pixel of a `w x h` frame (bilinear, then sigmoid): on the
@@ -1009,6 +1031,120 @@ fn pass_order(starts: &[(ObjectId, usize)], frames: usize, reverse: bool) -> imp
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Most values of `got` within `tol` of `want` (relative to the larger peak): a mask pixel within rounding of zero
+    /// may be thresholded differently on the two devices and move a few values of a memory, nothing more.
+    fn assert_mostly_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
+        assert_eq!(got.len(), want.len(), "{what}: length");
+        let peak = want.iter().chain(got).fold(1e-3f32, |m, v| m.max(v.abs()));
+        let off = got.iter().zip(want).filter(|(a, b)| !a.is_finite() || (*a - *b).abs() > tol * peak).count();
+        assert!(off <= got.len() / 1000, "{what}: {off} of {} values differ by more than {tol} of the peak {peak}", got.len());
+    }
+
+    struct NoFrames(usize);
+    impl FrameSource for NoFrames {
+        fn num_frames(&self) -> usize {
+            self.0
+        }
+        fn frame(&self, _: usize) -> Result<Tensor> {
+            Err(Error::Input("the test gives the tracker every frame's features".into()))
+        }
+    }
+
+    /// One clip on the GPU path and on the CPU path, from the same encoded frames: a click on frame 0, then tracked
+    /// frames (a memory bank of one and of two frames with their temporal rows, and the object pointers), and with
+    /// `mask_prompt` a second object prompted with a mask on frame 1 and a click resized to a frame. Returns the GPU
+    /// and the CPU tracker's results, in order.
+    fn gpu_and_cpu_clip(w: &Weights, frames: usize, mask_prompt: bool) -> Option<[(Vec<FrameMask>, VideoTracker<'static>); 2]> {
+        use crate::gpu::tests::noise;
+        let Ok(gpu_model) = VideoModel::load_with(w, Backend::Gpu) else { return None };
+        let (gpu_model, cpu_model) = (Arc::new(gpu_model), Arc::new(VideoModel::load_with(w, Backend::Cpu).unwrap()));
+        let g = gpu_model.gpu_on().unwrap();
+        let mut trackers = [gpu_model.clone(), cpu_model.clone()].map(|m| VideoTracker::new(m, Box::new(NoFrames(frames))).unwrap());
+        for i in 0..frames {
+            let pixels =
+                Tensor::from_vec(noise(3 * INPUT_SIZE * INPUT_SIZE, 200 + i as u32), (1, 3, INPUT_SIZE, INPUT_SIZE), &candle_core::Device::Cpu).unwrap();
+            let on_gpu = gpu_model.frame_features(&pixels).unwrap();
+            let cpu = OnceLock::new();
+            let _ = cpu.set(gpu_model.read_back(g, on_gpu.gpu.as_ref().unwrap()).unwrap());
+            trackers[0].cache.push_back((i, Arc::new(on_gpu)));
+            trackers[1].cache.push_back((i, Arc::new(FrameFeatures { gpu: None, cpu })));
+        }
+        let click = Prompt { points: vec![([400.0, 500.0], true)], bbox: None };
+        let disc: Vec<f32> =
+            (0..INPUT_SIZE * INPUT_SIZE).map(|p| f32::from(((p % INPUT_SIZE) as f32 - 600.0).hypot((p / INPUT_SIZE) as f32 - 400.0) < 150.0)).collect();
+        let disc = Tensor::from_vec(disc, (1, 1, INPUT_SIZE, INPUT_SIZE), &candle_core::Device::Cpu).unwrap();
+        Some(trackers.map(|mut t| {
+            let mut got = vec![t.prompt(0, ObjectId(1), &click).unwrap()];
+            t.propagate_objects(Some(&[ObjectId(1)]), 0, Direction::Forward, Some(frames - 1), &Cancel::new(), &mut |m| got.push(m)).unwrap();
+            if mask_prompt {
+                got.push(t.prompt_mask(1, ObjectId(2), &disc).unwrap());
+                // a click as the mask model makes it, resized to a 300 x 200 frame
+                let f = t.cache.iter().find(|(i, _)| *i == 0).map(|(_, f)| f.clone()).unwrap();
+                let none = || Err(Error::Input("no frame".into()));
+                let prob = t.model.click(&f, &click, true, (300, 200), none).unwrap();
+                got.push(FrameMask { frame: 0, object: ObjectId(9), logits: prob, iou: 0.0, object_score: 0.0, occluded: false });
+                // a tracked frame's mask resized to the frame, as the tracker hands it to the host
+                let prob = t.model.probability(&got[2].logits, 300, 200).unwrap();
+                got.push(FrameMask { frame: 1, object: ObjectId(10), logits: prob, iou: 0.0, object_score: 0.0, occluded: false });
+            }
+            (got, t)
+        }))
+    }
+
+    fn compare_clips(clips: &[(Vec<FrameMask>, VideoTracker<'static>); 2], what: &str) {
+        let [(gpu, tg), (cpu, tc)] = clips;
+        assert_eq!(gpu.len(), cpu.len());
+        for (a, b) in gpu.iter().zip(cpu) {
+            let at = format!("{what}: object {} on frame {}", b.object.0, b.frame);
+            assert_eq!((a.frame, a.object, a.occluded), (b.frame, b.object, b.occluded), "{at}");
+            assert!((a.object_score - b.object_score).abs() <= 1e-3 * (1.0 + b.object_score.abs()), "{at}: score {} / {}", a.object_score, b.object_score);
+            assert!((a.iou - b.iou).abs() <= 1e-3, "{at}: IoU {} / {}", a.iou, b.iou);
+            assert_mostly_close(&a.logits, &b.logits, 1e-3, &format!("{at}: logits"));
+        }
+        // the memories and pointers each tracker keeps
+        for (id, og) in &tg.objects {
+            let oc = &tc.objects[id];
+            for (kind, mg, mc) in [("conditioning", &og.cond, &oc.cond), ("tracked", &og.non_cond, &oc.non_cond)] {
+                assert_eq!(mg.keys().collect::<Vec<_>>(), mc.keys().collect::<Vec<_>>(), "{what}: {kind} frames of object {}", id.0);
+                for (f, a) in mg {
+                    let b = &mc[f];
+                    let at = format!("{what}: {kind} frame {f} of object {}", id.0);
+                    assert!(a.gpu_memory.is_some() && b.gpu_memory.is_none(), "{at}: made on the GPU and on the CPU");
+                    assert_mostly_close(&values(&a.memory.features).unwrap(), &values(&b.memory.features).unwrap(), 2e-2, &format!("{at}: memory"));
+                    assert_mostly_close(&values(&a.pointer).unwrap(), &values(&b.pointer).unwrap(), 1e-3, &format!("{at}: pointer"));
+                }
+            }
+        }
+    }
+
+    /// The GPU path of a tracked frame, a mask prompt and a click (the memory bank, the no-memory embedding, the
+    /// decoder's prompts, the mask for the memory with its threshold or sigmoid and scale, the memory encoder) gives
+    /// what the CPU path gives, on random weights, for an object that is there and for one that is not.
+    #[test]
+    fn the_gpu_path_tracks_as_the_cpu_path() {
+        let Some(_turn) = crate::gpu::tests::gpu() else { return };
+        // the size is read from the patch embedding's width (96: Tiny), which the loader does not ask for by name
+        let tiny = std::collections::HashMap::from([(
+            "vision_encoder.backbone.patch_embed.projection.weight".to_string(),
+            Tensor::from_vec(crate::gpu::tests::noise(96 * 147, 300).iter().map(|v| v * 0.05).collect(), (96, 3, 7, 7), &candle_core::Device::Cpu).unwrap(),
+        )]);
+        let mut map = crate::gpu::tests::random_map(tiny, |w| VideoModel::load_with(w, Backend::Cpu).map(|_| ()));
+        // weights where each piece shows: the IoU head prefers the last of the three masks, and the no-memory and temporal
+        // embeddings are large enough to move the result
+        let cpu = &candle_core::Device::Cpu;
+        let scaled = |n: usize, seed: u32, k: f32| crate::gpu::tests::noise(n, seed).iter().map(|v| v * k).collect::<Vec<f32>>();
+        map.insert("mask_decoder.iou_prediction_head.proj_out.bias".into(), Tensor::new(&[0f32, -5.0, -5.0, 5.0], cpu).unwrap());
+        map.insert("no_memory_embedding".into(), Tensor::from_vec(scaled(256, 301, 5.0), (1, 1, 256), cpu).unwrap());
+        map.insert("memory_temporal_positional_encoding".into(), Tensor::from_vec(scaled(7 * 64, 302, 20.0), (7, 1, 1, 64), cpu).unwrap());
+        for (score, frames, mask_prompt, what) in [(100.0f32, 3, true, "present"), (-100.0, 2, false, "absent")] {
+            let mut map = map.clone();
+            map.insert("mask_decoder.pred_obj_score_head.proj_out.bias".into(), Tensor::new(&[score], &candle_core::Device::Cpu).unwrap());
+            let Some(clips) = gpu_and_cpu_clip(&Weights::from_map_unchecked(map), frames, mask_prompt) else { return };
+            assert!(clips[0].0.iter().filter(|m| m.object == ObjectId(1)).all(|m| m.occluded == (score < 0.0)), "{what}");
+            compare_clips(&clips, what);
+        }
+    }
 
     fn order(starts: &[(u32, usize)], frames: usize, reverse: bool) -> Vec<(u32, usize)> {
         let starts: Vec<(ObjectId, usize)> = starts.iter().map(|(o, s)| (ObjectId(*o), *s)).collect();

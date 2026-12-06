@@ -109,8 +109,9 @@ CPU can take over after a GPU failure) and the probability at the frame's size.
 On the CPU remain the steps that are too small for a GPU dispatch to pay or that run once per prompt: the prompt
 encoder's tokens for the clicks, the object pointer (a three-layer network on one 256-value token), the positions of the
 object pointers, the choice of the mask, and for a mask prompt its down-sampling and dense embedding. The frame itself is
-resized to 1024 × 1024 on the CPU (`preprocess`): on the GPU that would mean uploading the frame at its own size, which is
-more data than the resized frame that is uploaded now.
+still resized to 1024 × 1024 and normalised on the CPU (`preprocess`): the tracker takes its frames through the public
+`FrameSource` trait as that model input, and for frames above about one megapixel a GPU resize would also upload more data
+than the resized frame that is uploaded now.
 
 Before the decoder moved, it took about 110 ms of a tracked frame on the CPU (attention layers 42 ms, the two upscaling
 convolutions 50 ms), more than half of a GPU frame once the encoder and the memory attention had become fast.
