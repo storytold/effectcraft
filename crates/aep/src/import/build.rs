@@ -407,9 +407,19 @@ fn parent_of(path: &str) -> &str {
 /// to it: a project that stores `D:\old\clip.mp4` and was moved with the clip to `E:\new\`
 /// finds `E:\new\clip.mp4`, as After Effects does, instead of showing a placeholder.
 fn relocate(stored: &str, folder: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
+    relocate_on(cfg!(windows), stored, folder, exists)
+}
+
+/// [`relocate`] on a Windows host (`windows_host`), where a backslash also separates folders, or
+/// on another one, where it is part of a name.
+fn relocate_on(windows_host: bool, stored: &str, folder: &str, exists: &dyn Fn(&str) -> bool) -> Option<String> {
     let parts: Vec<&str> = stored.split(['\\', '/']).filter(|p| !p.is_empty() && *p != "." && *p != "..").collect();
-    let sep = if folder.contains('\\') { '\\' } else { '/' };
-    let folder = folder.trim_end_matches(['\\', '/']);
+    // The folder is a path on this machine: a Windows one (a drive, a share, or a backslash on
+    // Windows) is joined with `\`; any other with `/`, where a backslash is part of a name.
+    let windows = folder.starts_with(r"\\")
+        || folder.as_bytes().get(1) == Some(&b':') && folder.starts_with(|c: char| c.is_ascii_alphabetic())
+        || windows_host && folder.contains('\\');
+    let (sep, folder) = if windows { ('\\', folder.trim_end_matches(['\\', '/'])) } else { ('/', folder.trim_end_matches('/')) };
     // Keep the drive or share out: only the components below it can move with the project. A
     // path that starts at `/`, or a relative one, has no such component.
     let root = if stored.starts_with(r"\\") || stored.starts_with("//") {
@@ -1304,6 +1314,13 @@ mod tests {
         assert_eq!(relocate("/a/b/c/d/e.png", "/p", &both).as_deref(), Some("/p/b/c/d/e.png"));
         // A bare root names no file.
         assert_eq!(relocate(r"D:\", "/p", &|_| true), None);
+        // On Unix a backslash in the project's folder is part of a name: neither a separator nor trimmed.
+        let unix = |folder: &str, want: &'static str| relocate_on(false, r"D:\old\clip.mp4", folder, &at(want));
+        assert_eq!(unix(r"/work/job\2026", r"/work/job\2026/clip.mp4").as_deref(), Some(r"/work/job\2026/clip.mp4"));
+        assert_eq!(unix(r"/work/job\", r"/work/job\/clip.mp4").as_deref(), Some(r"/work/job\/clip.mp4"));
+        // On Windows it separates folders, as before.
+        let windows = relocate_on(true, r"D:\old\clip.mp4", r"E:\work\job\", &at(r"E:\work\job\clip.mp4"));
+        assert_eq!(windows.as_deref(), Some(r"E:\work\job\clip.mp4"));
     }
 
     /// A sequence moved to a folder with the other separator takes that separator, and the
