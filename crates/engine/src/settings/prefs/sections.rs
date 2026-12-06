@@ -266,6 +266,24 @@ page!(
     }
 );
 
+page!(
+    /// Window ▸ AI Chat: the panel's connections and prompt.
+    AiChatPrefs {
+        /// A user-configured local endpoint implementing the AI Chat bridge protocol.
+        bridge_url: String = "127.0.0.1:8765".into(),
+        /// A local Ollama server, for the direct connection.
+        ollama_url: String = "127.0.0.1:11434".into(),
+        /// The model the direct Ollama connection asks for (`aiChat.agent` = `ollama`).
+        model: String = "".into(),
+        /// The agent the panel talks to; `ollama` (or empty) = the local model directly.
+        agent: String = "ollama".into(),
+        /// A model identifier passed unchanged to the bridge; empty = its default.
+        agent_model: String = "".into(),
+        /// Sent as the first message of every conversation.
+        system_prompt: String = "You are the AI Chat panel inside EffectCraft, an open-source After Effects-style motion graphics app. Keep replies short, concrete and friendly. You cannot see the project yet; if asked to change it, say what you would do.".into(),
+    }
+);
+
 page!(Scripting {
     allow_scripts_write_files: bool = false,
     warn_executing_files: bool = true,

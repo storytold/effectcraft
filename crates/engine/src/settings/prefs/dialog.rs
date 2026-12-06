@@ -361,6 +361,24 @@ pub fn pages() -> Vec<Page> {
             ],
         },
         Page {
+            id: "aiChat",
+            title: "AI Chat",
+            items: vec![
+                Section("Agent"),
+                s("aiChat.agent", "Agent", Kind::Text, true),
+                s("aiChat.agentModel", "Agent Model", Kind::Text, true),
+                Section("Connection"),
+                s("aiChat.bridgeUrl", "Bridge URL", Kind::Text, true),
+                s("aiChat.ollamaUrl", "Ollama URL", Kind::Text, true),
+                s("aiChat.model", "Ollama Model", Kind::Text, true),
+                Section("Prompt"),
+                s("aiChat.systemPrompt", "System Prompt", Kind::Text, true),
+                Note(
+                    "AI Chat accepts only loopback HTTP endpoints; HTTPS is rejected. Configure an installed Ollama Model or a bridge implementing the documented protocol. Agent Model is passed unchanged; empty uses the bridge default. Chat is session-only and excluded from serialized UI state.",
+                ),
+            ],
+        },
+        Page {
             id: "roto",
             title: "Roto Brush",
             items: vec![
