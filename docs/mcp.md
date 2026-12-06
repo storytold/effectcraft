@@ -22,7 +22,10 @@ client may not search `PATH`. There are two setups.
 The agent works in the EffectCraft window you have open, and you see every change live. In
 EffectCraft, open **Settings › AI Agents** and turn on **Let AI agents use this window** (off by default).
 With the suite's `AI-MCP` flag on, that page doesn't show this setting: the ArtCraft Launcher's
-**Settings › AI agents** switch lets agents in instead. Then register plain `mcp`:
+**Settings › AI agents** switch lets agents in instead. In both modes Allow Agent Control (on by
+default) must stay on, and EffectCraft must run without `--control`: a window started with it
+doesn't publish the agent link (drive it with the deprecated `mcp --bridge PORT` instead). Then
+register plain `mcp`:
 
 ```json
 {

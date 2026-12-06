@@ -25,7 +25,10 @@ so they apply directly to the live session instead of going through a file round
 Turn on **Settings › AI Agents › Let AI agents use this window** (off by default) and register plain
 `effectcraft-cli mcp`, by its absolute path, in your MCP client ([mcp.md](mcp.md#in-the-open-window)).
 With the suite's `AI-MCP` flag on, the ArtCraft Launcher's **Settings › AI agents** switch decides
-instead and the page doesn't show Let AI agents use this window. While agents are let in:
+instead and the page doesn't show Let AI agents use this window. Allow Agent Control (on by
+default) must stay on too. A window started with `--control` doesn't publish the agent link, so
+plain `mcp` can't find it: start EffectCraft without `--control`, or use `mcp --bridge PORT`
+(deprecated). While agents are let in:
 
 - **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token readable
   only by you, and publishes where in its settings folder (`agent-connection.json`, which holds the
@@ -38,8 +41,10 @@ instead and the page doesn't show Let AI agents use this window. While agents ar
   handshake). While agents aren't let in, the session runs without a window, and stays so once a
   tool call ran there: to move to the window after letting agents in, save any work you want to
   keep and restart the MCP server (in most clients, reconnect it). While they are and
-  EffectCraft is closed, EffectCraft is started and the session waits for it;
-  `--when-closed launch|headless|error` chooses otherwise for one session. `--headless` never uses
+  EffectCraft is closed, the session follows the saved closed-app choice (`whenAppClosed` in
+  `agents.json`, **When EffectCraft is closed** on the page with the `AI-MCP` flag): by default
+  EffectCraft is started and the session waits for it; a saved `headless` or `error` runs without
+  a window or answers that EffectCraft must be opened first. `--when-closed launch|headless|error` overrides it for one session. `--headless` never uses
   the window, and neither do `--autosave` and the project options (`--project`, `--demo`,
   `--empty`).
 - **Agent folders.** Agent requests open files only from the agent folders and save only into
