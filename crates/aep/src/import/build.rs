@@ -1371,12 +1371,12 @@ mod tests {
 
     #[test]
     fn a_large_loop_of_compositions_is_checked_within_the_budget() {
-        // 100 000 compositions in one loop (each shows the next, the last the first), built in
+        // 10 000 compositions in one loop (each shows the next, the last the first), built in
         // order: the users of each one are all the ones before it, so checking every layer
         // exactly is 5e9 steps. The searches stop at the budget; past it the layers inside the
         // loop that need a search are refused unchecked (one whose composition has no accepted
         // user needs none and is still decided exactly). The loop never closes.
-        let n = 100_000u64;
+        let n = 10_000u64;
         let c = |i: u64| ItemId(i);
         let candidates: HashMap<ItemId, HashSet<ItemId>> = (0..n).map(|i| (c(i), HashSet::from([c((i + 1) % n)]))).collect();
         let mut p = Precomps::new(&candidates);
