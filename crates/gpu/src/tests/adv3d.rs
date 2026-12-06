@@ -517,9 +517,9 @@ fn gpu_environment_light_on_flat_extrusions_has_no_nan() {
 #[test]
 fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
     let Some(g) = gpu() else { return };
-    for case in 0..9 {
+    for case in 0..10 {
         let (mut p, cid) = scene_project();
-        if case >= 4 {
+        if case >= 4 && case != 8 {
             p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
         }
         let classic = case >= 8;

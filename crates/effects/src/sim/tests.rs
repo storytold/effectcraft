@@ -94,7 +94,8 @@ fn bubbles_rise() {
     let blank = Image::new(40, 40);
     let y0 = mass_y(&run("ec.sim.ccbubbles", &one, ramp(40, 40), 0.0), &blank);
     let y1 = mass_y(&run("ec.sim.ccbubbles", &one, ramp(40, 40), 0.1), &blank);
-    assert!(y0 >= 0.0 && y1 >= 0.0 && (y1 < y0 || y0 < 8.0), "{y0} -> {y1}");
+    assert!(y0 >= 8.0, "fixture starts low enough to rise: {y0}");
+    assert!(y1 < y0, "{y0} -> {y1}");
 }
 
 /// #2024: bubbles near the layer's edges show its edge pixels, not the pale colour that stands

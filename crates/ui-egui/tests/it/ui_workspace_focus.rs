@@ -327,13 +327,14 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     assert_eq!(d.h.state().session.state.times, times);
     assert!(Arc::ptr_eq(&d.h.state().session.project, &project));
     assert!(!d.h.state().playback.playing);
-    for _ in 0..200 {
+    d.ok("ui.key", json!({"key":"Tab"}), true);
+    d.ok("ui.set", json!({"focused":"Timeline"}), true);
+    let wrapped = (0..200).any(|_| {
         d.ok("ui.key", json!({"key":"Tab"}), true);
         assert!(d.h.state().ui.mini_flowchart.is_none(), "wrapping widget traversal must not dispatch the application Tab binding");
-        if tab_focused(&d.h, "Project") {
-            break;
-        }
-    }
+        tab_focused(&d.h, "Project")
+    });
+    assert!(wrapped, "Tab traversal wraps back to the Project tab");
 }
 
 #[test]

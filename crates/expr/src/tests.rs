@@ -709,8 +709,9 @@ fn reading_a_property_that_has_an_expression() {
 
 #[test]
 fn own_property_reads_pre_expression_value() {
-    let f = fx();
-    assert_close!(f.num("transform.rotation + 1", 0.5), 46.0);
+    let mut f = fx();
+    f.set_expr(f.a, ROT, "transform.rotation + 1");
+    assert_close!(eval_property(&f.p, f.cid, f.a, ROT, 0.5).unwrap().as_f64(), 46.0);
 }
 
 #[test]

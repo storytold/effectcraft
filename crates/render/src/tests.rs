@@ -68,7 +68,7 @@ fn position_keyframes_move_layer() {
 }
 
 #[test]
-fn opacity_and_blend_modes() {
+fn multiply_blend_multiplies_the_layer_below() {
     let (mut p, cid, comp) = setup();
     let bottom = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
     let mut top = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);

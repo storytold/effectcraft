@@ -454,7 +454,7 @@ mod tests {
         assert!((r(BlendMode::Darken) - 0.3).abs() < 1e-6);
         assert!((r(BlendMode::Lighten) - 0.6).abs() < 1e-6);
         assert!((r(BlendMode::Subtract) - 0.3).abs() < 1e-6);
-        assert!((r(BlendMode::Divide) - 1.0).abs() < 1e-6 || r(BlendMode::Divide) > 1.0);
+        assert!((r(BlendMode::Divide) - 2.0).abs() < 1e-6);
         assert!((r(BlendMode::LinearBurn) - 0.0).abs() < 1e-6);
         assert!((r(BlendMode::Exclusion) - (0.9 - 0.36)).abs() < 1e-6);
         // Overlay with base 0.6 (>0.5): screen(0.3, 2*0.6-1)

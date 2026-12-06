@@ -1183,7 +1183,7 @@ fn a_pattern_inside_a_plain_clip_group_keeps_its_own_backdrop_analysis() {
         render_complexity: 4,
         fallback: None,
     };
-    let Node::Shape(mut filled) = solid_rect(kurbo::Rect::new(0.0, 0.0, 20.0, 20.0), [0.0; 3]) else { return };
+    let Node::Shape(mut filled) = solid_rect(kurbo::Rect::new(0.0, 0.0, 20.0, 20.0), [0.0; 3]) else { panic!("solid_rect returns a shape") };
     filled.fill = Some(Paint::Pattern(pattern));
     let doc = doc_of(20.0, 20.0, vec![clip_group(kurbo::Rect::new(2.0, 2.0, 18.0, 18.0), vec![Node::Shape(filled)])]);
     let img = rasterize(&doc, 20, 20, 1.0);
