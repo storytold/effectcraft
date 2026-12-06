@@ -7,7 +7,6 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::BitDepth;
-use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
 use crate::tests::{Scene, c, check, compare_at, diff, gpu, n, opts, pattern, set};
@@ -52,6 +51,8 @@ fn direct(id: &str, vals: &[(&str, Value)], allow: f64) {
     }
 }
 
+/// Half scale is checked on the effect alone (`direct`, with and without adjustment): the
+/// half-resolution composite adds no VR-specific path.
 fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
     direct(id, vals, allow);
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
@@ -63,7 +64,6 @@ fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
         set(&mut l, "transform/rotation", Value::Scalar(8.0));
         s.push(l);
         check(&format!("{id} {vals:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), allow);
-        check(&format!("{id} {vals:?} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), allow);
     }
 }
 

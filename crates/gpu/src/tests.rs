@@ -691,7 +691,24 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
     }
 }
 
-/// One footage layer with `fx` applied, composited over a background, at 8 and 32 bpc.
+/// Effects whose GPU kernel reads the effect host (the original layer, other frames), which only
+/// the composite provides: their half-resolution composite is the one check of that host data
+/// at a reduced scale. Every other effect's half-scale kernel is checked by [`effect_direct`].
+const HOST_AT_HALF_SCALE: &[&str] = &[
+    "ec.channel.cccomposite",
+    "ec.color.colorstabilizer",
+    "ec.key.ccsimplewireremoval",
+    "ec.time.echo",
+    "ec.time.posterizetime",
+    "ec.time.timedifference",
+    "ec.time.timedisplacement",
+    "ec.time.timewarp",
+];
+
+/// One footage layer with `fx` applied, composited over a background, at 8 and 32 bpc. The
+/// effect alone runs at full and half scale ([`effect_direct`], with and without adjustment);
+/// the composite runs at half scale too only for [`HOST_AT_HALF_SCALE`] effects, since half-scale
+/// placement does not depend on the effect (`effect stacks half`, `nested precomps half`).
 pub(crate) fn effect_case(id: &str, vals: &[(&str, Value)]) {
     effect_direct(id, vals, false);
     effect_direct(id, vals, true);
@@ -704,7 +721,9 @@ pub(crate) fn effect_case(id: &str, vals: &[(&str, Value)]) {
         set(&mut l, "transform/rotation", Value::Scalar(8.0));
         s.push(l);
         check(&format!("{id} {vals:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
-        check(&format!("{id} {vals:?} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+        if HOST_AT_HALF_SCALE.contains(&id) {
+            check(&format!("{id} {vals:?} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+        }
     }
 }
 
