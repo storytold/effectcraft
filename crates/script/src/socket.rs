@@ -161,14 +161,14 @@ mod imp {
                 break;
             }
             s.set_read_timeout(Some(left.max(Duration::from_millis(1))))?;
-            match s.read(&mut chunk) {
+            // Read no more than the limit allows and reserve first, so neither the limit nor a
+            // failed allocation drops bytes already taken from the stream. A failed allocation is
+            // an error, never an abort (#audit F3).
+            let room = chunk.len().min(MAX_READ - buf.len());
+            buf.try_reserve(room).map_err(|e| std::io::Error::other(e.to_string()))?;
+            match s.read(&mut chunk[..room]) {
                 Ok(0) => *eof = true,
-                Ok(n) => {
-                    let take = n.min(MAX_READ - buf.len());
-                    // A failed allocation is an error, never an abort (#audit F3).
-                    buf.try_reserve(take).map_err(|e| std::io::Error::other(e.to_string()))?;
-                    buf.extend_from_slice(&chunk[..take]);
-                }
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
                     if e.kind() != ErrorKind::Interrupted {
                         break;
@@ -596,6 +596,25 @@ mod tests {
         let mut eof = false;
         let e = super::imp::fill(&mut stream, &mut buf, &mut eof, Duration::from_secs(1), |_| false).expect_err("the read limit is enforced");
         assert!(e.to_string().contains("at most"), "{e}");
+        run("close", id, &J::Null);
+    }
+
+    /// A read that reaches `MAX_READ` mid-chunk takes only what fits and leaves the rest in the
+    /// stream for the next read.
+    #[test]
+    fn a_read_at_the_limit_leaves_later_bytes_in_the_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = open(&listener.local_addr().unwrap().to_string());
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"abc").unwrap();
+        let mut stream = super::imp::test_stream(id);
+        let mut buf = vec![0u8; super::imp::MAX_READ - 1];
+        let mut eof = false;
+        super::imp::fill(&mut stream, &mut buf, &mut eof, Duration::from_secs(1), |b| b.len() >= super::imp::MAX_READ).unwrap();
+        assert_eq!((buf.len(), buf.last()), (super::imp::MAX_READ, Some(&b'a')));
+        let mut rest = Vec::new();
+        super::imp::fill(&mut stream, &mut rest, &mut eof, Duration::from_secs(1), |b| b.len() >= 2).unwrap();
+        assert_eq!(rest, b"bc");
         run("close", id, &J::Null);
     }
 }
