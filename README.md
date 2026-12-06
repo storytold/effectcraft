@@ -176,10 +176,11 @@ channel or an attached MCP bridge. Headless MCP sessions expose supported engine
 but not UI-only commands or bridge-only `ui_*` tools.
 
 - **MCP server:** your MCP client starts `effectcraft-cli` (by its absolute path, after
-  `cargo install --path apps/effectcraft-cli --locked`) with the arguments
-  `mcp --headless --automation-read-root DIR --automation-write-root DIR` and speaks the Model
-  Context Protocol with it over stdio, in a session without a window that reads and writes files
-  only inside those folders ([docs/mcp.md](docs/mcp.md#setup)). Tools cover commands, the
+  `cargo install --path apps/effectcraft-cli --locked`) and speaks the Model Context Protocol with
+  it over stdio ([docs/mcp.md](docs/mcp.md#setup)). With the arguments `mcp` it works in the open
+  EffectCraft window once you turn on Settings › AI Agents › Allow Agent Control; with
+  `mcp --headless --automation-read-root DIR --automation-write-root DIR` it works in a session
+  without a window that reads and writes files only inside those folders. Tools cover commands, the
   project and property tree, keyframes and rendered frames. This repository ships a ready
   [`.mcp.json`](.mcp.json).
 - **Command line:** one-shot calls with JSON output, for example

@@ -15,8 +15,35 @@ cargo install --path apps/effectcraft-cli --locked
 
 You don't run the server in a terminal: your MCP client starts it and talks to it over stdio. Add
 it to the client's MCP configuration with the absolute path of the binary as `command`, since a
-client may not search `PATH`. Create both root folders
-first: the server refuses to start with a root that doesn't exist. Most clients take a configuration like this one:
+client may not search `PATH`. There are two setups.
+
+### In the open window
+
+The agent works in the EffectCraft window you have open, and you see every change live. In
+EffectCraft, open **Settings › AI Agents** and turn on **Allow Agent Control** (off by default).
+Then register plain `mcp`:
+
+```json
+{
+  "mcpServers": {
+    "effectcraft": {
+      "command": "/absolute/path/to/effectcraft-cli",
+      "args": ["mcp"]
+    }
+  }
+}
+```
+
+The server finds the window by itself on every tool call, so the configuration holds no port and
+no token ([agents.md](agents.md#agents-in-the-open-window)). The agent opens and saves files only
+in the agent folders of that page (`Documents/ArtCraft/Agents/EffectCraft` while they are empty).
+While Allow Agent Control is off the session runs without a window, with no file access.
+
+### Without a window
+
+The agent works in a session of its own that holds its project in memory. Create both root
+folders first: the server refuses to start with a root that doesn't exist. Most clients take a
+configuration like this one:
 
 ```json
 {

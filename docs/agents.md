@@ -10,14 +10,53 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | MCP clients | no |
+| **MCP** (`effectcraft-cli mcp`) | MCP clients | the open window while Allow Agent Control is on; `--headless` never |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
 
 While the desktop app is open, a `.ecproj` saved by another process (CLI, headless MCP, an editor)
 is detected by the project watcher (1 s while the window is in front, 5 s otherwise) and reloaded
 into the running session once it is clean and idle. Unsaved GUI work is never discarded: the change
-is held and the status line asks for File ▸ Revert.
+is held and the status line asks for File ▸ Revert. Prefer the open window (below) for agent edits
+so they apply directly to the live session instead of going through a file round-trip.
+
+## Agents in the open window
+
+Turn on **Settings › AI Agents › Allow Agent Control** (off by default) and register plain
+`effectcraft-cli mcp`, by its absolute path, in your MCP client ([mcp.md](mcp.md#in-the-open-window)).
+While it is on:
+
+- **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token readable
+  only by you, and publishes where in its settings folder (`agent-connection.json`, which holds the
+  port, the process id and the token file, but no secret). When you turn it off, it stops at once
+  and removes the file. A file left behind by a crash is removed at the next start. This is the
+  shared agent link of the Craft apps; see [control-protocol.md](control-protocol.md#agents-channel).
+- **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
+  port and no token, and EffectCraft may start, quit or change port while the client stays
+  connected. The CLI checks that the window holds the token before it sends anything (challenge
+  handshake). While agents aren't let in, the session runs without a window. While they are and
+  EffectCraft is closed, EffectCraft is started and the session waits for it;
+  `--when-closed launch|headless|error` chooses otherwise for one session. `--headless` never uses
+  the window, and neither do `--autosave` and the project options (`--project`, `--demo`,
+  `--empty`).
+- **Agent folders.** Agent requests open files only from the agent folders and save only into
+  them, in the window too: `Documents/ArtCraft/Agents/EffectCraft` (created when first used). The
+  checks are the same as for `--automation-read-root` / `--automation-write-root` (see
+  [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
+  commands its queued keys and clicks run until they have been applied. A screenshot or frame
+  without a file comes back inline. A project an agent opens reads its footage only inside the
+  agent folders: footage outside them shows as missing until you open a project yourself. A folder
+  that can't be used means no file access, never unrestricted access. The `agent_folders` tool
+  names the folders the session really uses. Agents can't change the agent settings; only you can.
+  `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
+  they must pass both those and the window's agent folders.
+- **Settings › AI Agents** has Allow Agent Control and Control Port (0 picks a free port). These
+  settings are saved as you change them, in `agents.json` in the settings folder, where
+  `effectcraft-cli mcp` reads them.
+
+What you do in the window yourself is never confined. `--control` (below) is separate: it keeps
+its own channel for the whole run, and the AI Agents page then says the launch options manage the
+connection.
 
 ## MCP setup
 
@@ -25,7 +64,8 @@ Clone the repository and, from its root, install the CLI once with
 `cargo install --path apps/effectcraft-cli --locked` (it prints where it put the binary), or build it with `cargo build --release -p effectcraft-cli`
 (`target/release/effectcraft-cli`). Then add it to your MCP client's configuration: the client
 starts the server and talks to it over stdio, so `command` is the absolute path of the binary
-([mcp.md](mcp.md#setup)):
+([mcp.md](mcp.md#setup)). For the open window, the arguments are just `["mcp"]`
+([above](#agents-in-the-open-window)). For a session without a window:
 
 ```json
 {
@@ -79,7 +119,8 @@ The release packages ship `effectcraft-cli` alongside the desktop app, so no bui
 | macOS | `EffectCraft.app/Contents/MacOS/effectcraft-cli` inside the app, or the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset |
 
 Use the CLI's path from this table as the `command` in your MCP client's configuration, with the
-same `args` as above (`["mcp", "--headless", "--automation-read-root", ..., "--automation-write-root", ...]`).
+same `args` as above: `["mcp"]` for the open window, or
+`["mcp", "--headless", "--automation-read-root", ..., "--automation-write-root", ...]` without one.
 
 The server speaks JSON-RPC 2.0 over stdio, one message per line, and supports MCP protocol versions
 2025-06-18, 2025-03-26 and 2024-11-05 (`initialize`, `ping`, `tools/list`, `tools/call`).
