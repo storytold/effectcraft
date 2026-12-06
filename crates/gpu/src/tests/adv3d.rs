@@ -14,16 +14,10 @@ use effectcraft_time::{FrameRate, Tick};
 
 use crate::Gpu;
 
-/// A device of the test's own (the test holds [`crate::tests::hold_gpu_lock`]).
-fn gpu() -> Option<Gpu> {
-    crate::tests::hold_gpu_lock();
-    match Gpu::try_headless() {
-        Ok(g) => Some(g),
-        Err(e) => {
-            eprintln!("effectcraft-gpu adv3d tests: no GPU ({e}), skipping");
-            crate::tests::require_gpu("effectcraft-gpu adv3d tests", Err(&e))
-        }
-    }
+/// The shared test device (the test holds [`crate::tests::hold_gpu_lock`]). Every comparison
+/// here reads transfer counts as deltas, so none needs a device of its own.
+fn gpu() -> Option<&'static Gpu> {
+    crate::tests::gpu()
 }
 
 fn add(p: &mut Project, cid: ItemId, src: LayerSource, edit: impl FnOnce(&mut effectcraft_project::Layer)) {
@@ -165,7 +159,7 @@ fn gpu_matches_cpu_lit_scene() {
     assert!(!s.shadows.is_empty() && s.env.is_some() && s.opaque_count < s.indices.len() as u32);
     // The Environment light casts its shadow (the sky gradient's dominant direction).
     assert!(s.env.is_some_and(|e| e.shadow >= 0 && e.sun != [0.0; 3]), "the environment shadow map is built");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
@@ -174,12 +168,12 @@ fn gpu_matches_cpu_unlit_and_full_frames() {
     let (mut p, cid) = scene_project();
     // Unlit: remove the lights.
     p.comp_mut(cid).unwrap().layers.retain(|l| !l.is_light());
-    compare(&scene(&p, cid), &g);
+    compare(&scene(&p, cid), g);
     // Whole frames through the renderer with the GPU attached.
     let (p, cid) = scene_project();
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = r.comp_frame(cid, Tick::ZERO);
     let diff = cpu.data.iter().zip(&gimg.data).filter(|(a, b)| (0..4).any(|k| (a[k] - b[k]).abs() > 3.0 / 255.0)).count();
     assert!((diff as f64) < 0.02 * cpu.data.len() as f64, "{diff} pixels differ");
@@ -194,7 +188,7 @@ fn gpu_matches_cpu_shadow_catcher() {
     set(floor, "materialOptions/acceptsShadows", Value::Enum(2));
     let s = scene(&p, cid);
     assert!(s.materials.iter().any(|m| m.shadows_only) && !s.shadows.is_empty());
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
@@ -339,7 +333,7 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
     assert_eq!(prep.samples, 3);
     let dof = prep.dof.expect("depth of field");
     assert_eq!(dof.iris.sides, 6);
-    compare_run(&p, cid, &g, "dof + motion blur");
+    compare_run(&p, cid, g, "dof + motion blur");
     let (blurred, _) = g.render_3d(&prep).unwrap().unwrap();
     let mut sharp_prep = adv::Prepared::new(&r, &ctx, &run, (240, 160));
     sharp_prep.dof = None;
@@ -355,13 +349,13 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
             pr.value = Value::Scalar(0.0);
         }
     }
-    compare_run(&p, cid, &g, "fast rectangle");
+    compare_run(&p, cid, g, "fast rectangle");
     for l in &mut p.comp_mut(cid).unwrap().layers {
         if let Some(pr) = l.props.prop_mut("cameraOptions/dof") {
             pr.value = Value::Bool(false);
         }
     }
-    compare_run(&p, cid, &g, "motion blur only");
+    compare_run(&p, cid, g, "motion blur only");
 }
 
 #[test]
@@ -408,7 +402,7 @@ fn gpu_runs_match_cpu_for_extrusions_and_collapsed_precomps() {
     let (ctx, run) = run_of(&p, cid);
     let s = adv::scene_of(&Renderer::new(&p, &NoFootage, RenderOpts::default()), &ctx, &run, (240, 160));
     assert!(s.indices.len() / 3 > 500, "meshes: {} triangles", s.indices.len() / 3);
-    compare_run(&p, cid, &g, "extrusions + collapsed precomp");
+    compare_run(&p, cid, g, "extrusions + collapsed precomp");
 }
 
 #[test]
@@ -426,7 +420,7 @@ fn gpu_compositor_draws_advanced_3d_runs_on_the_device() {
     assert!(Renderer::new(&p, &NoFootage, RenderOpts::default()).prepare_adv_run(&ctx, &run, (240, 160)).is_some());
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
     let (share, max) = off_share(&cpu.data, &gimg.data);
     eprintln!("walk: {:.3} % beyond 1/255 (max {max:.4})", share * 100.0);
@@ -438,7 +432,7 @@ fn gpu_compositor_draws_advanced_3d_runs_on_the_device() {
     assert!(Renderer::new(&p, &NoFootage, RenderOpts::default()).prepare_adv_run(&ctx, &run, (240, 160)).is_none());
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = r.comp_frame(cid, Tick::ZERO);
     let (share, _) = off_share(&cpu.data, &gimg.data);
     assert!(share <= 0.01, "blend-mode run: {:.3} %", share * 100.0);
@@ -460,7 +454,7 @@ fn gpu_wireframes_match_cpu_exactly() {
     });
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
     let white = cpu.data.iter().filter(|q| **q == [1.0; 4]).count();
     assert!(white > 100, "outline drawn: {white}");
@@ -479,7 +473,7 @@ fn gpu_dof_with_capped_radii() {
         }
         l.switches.motion_blur = false;
     }
-    compare_run(&p, cid, &g, "capped radii");
+    compare_run(&p, cid, g, "capped radii");
 }
 
 #[test]
@@ -513,7 +507,7 @@ fn gpu_environment_light_on_flat_extrusions_has_no_nan() {
     let t = g.raster_3d(&s).unwrap();
     let nan = t.color.iter().filter(|c| c.iter().any(|x| !x.is_finite())).count();
     assert_eq!(nan, 0, "non-finite pixels");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 /// Advanced 3D runs whose layers take the 2D compositing path (blend modes, a 2D and a 3D track
@@ -580,7 +574,7 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         }
         let cpu = r0.comp_frame(cid, Tick::ZERO);
         let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-        r.accel = Some(&g);
+        r.accel = Some(g);
         let hybrid = r.comp_frame_cpu(cid, Tick::ZERO);
         let before = g.context().transfer_stats().readbacks;
         let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
