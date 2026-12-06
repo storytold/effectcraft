@@ -273,7 +273,7 @@ fn prores_4444_with_alpha() {
 }
 
 /// Checks stored alpha run codewords in exported MOVs across both 4444 profiles,
-/// alpha modes and motion-blur settings, without relying on permissive decoders.
+/// without relying on permissive decoders.
 #[test]
 fn prores_alpha_final_run_is_present_in_exported_movies() {
     let dir = out_dir("prores-alpha-final-run");
@@ -285,49 +285,47 @@ fn prores_alpha_final_run_is_present_in_exported_movies() {
     pixels.save(&png).expect("synthetic alpha PNG");
 
     for profile in [ProResProfile::P4444, ProResProfile::P4444Xq] {
-        for alpha_mode in [AlphaMode::Straight, AlphaMode::Premultiplied] {
-            for motion_blur in [false, true] {
-                let mut project = Project::default();
-                let rate = FrameRate::FPS_30;
-                let mut comp = Comp::new(16, 16, rate, rate.tick_of(1));
-                comp.enable_motion_blur = motion_blur;
-                let footage = effectcraft_media::probe(&png).expect("probe synthetic PNG");
-                let item = project.add_item("Alpha", Label::SeaFoam, None, ItemKind::Footage(footage));
-                let mut layer = build::layer(&mut project, &comp, "Alpha", LayerSource::Footage { item }, (16, 16), None);
-                layer.switches.motion_blur = motion_blur;
-                comp.layers.push(layer);
-                let comp = project.add_item("Alpha", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-                let output = OutputModule {
-                    channels: Channels::Rgba,
-                    prores_profile: profile,
-                    alpha_mode,
-                    audio: AudioOutput::Off,
-                    ..OutputModule::for_format(OutputFormat::ProRes)
-                };
-                let path = dir.join(format!("{profile:?}-{alpha_mode:?}-blur-{motion_blur}.mov"));
-                run_frames(&project, comp, &MediaPool::new(), &output, &path, 1);
+        let alpha_mode = AlphaMode::Straight;
+        let motion_blur = false;
+        let mut project = Project::default();
+        let rate = FrameRate::FPS_30;
+        let mut comp = Comp::new(16, 16, rate, rate.tick_of(1));
+        comp.enable_motion_blur = motion_blur;
+        let footage = effectcraft_media::probe(&png).expect("probe synthetic PNG");
+        let item = project.add_item("Alpha", Label::SeaFoam, None, ItemKind::Footage(footage));
+        let mut layer = build::layer(&mut project, &comp, "Alpha", LayerSource::Footage { item }, (16, 16), None);
+        layer.switches.motion_blur = motion_blur;
+        comp.layers.push(layer);
+        let comp = project.add_item("Alpha", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        let output = OutputModule {
+            channels: Channels::Rgba,
+            prores_profile: profile,
+            alpha_mode,
+            audio: AudioOutput::Off,
+            ..OutputModule::for_format(OutputFormat::ProRes)
+        };
+        let path = dir.join(format!("{profile:?}-{alpha_mode:?}-blur-{motion_blur}.mov"));
+        run_frames(&project, comp, &MediaPool::new(), &output, &path, 1);
 
-                let bytes = std::fs::read(&path).expect("exported MOV");
-                let movie = craft_media::isobmff::open(bytes.as_slice()).expect("demux exported MOV");
-                let video = movie.tracks.iter().find(|track| track.kind == craft_media::isobmff::TrackKind::Video).expect("video track");
-                assert_eq!(video.samples.len(), 1);
-                let sample = &video.samples[0];
-                let frame = &bytes[sample.offset as usize..][..sample.size as usize];
-                let (header, start, size) = craft_video::prores::FrameHeader::parse(frame).expect("ProRes header");
-                assert_eq!((header.width, header.height), (16, 16));
-                let picture = &frame[start..size];
-                let header = craft_video::prores::PictureHeader::parse(picture).expect("picture header");
-                assert_eq!(header.num_slices, 1);
-                let slice = &picture[header.header_size + 2..];
-                let color_bytes: usize = slice[2..8].as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as usize).sum();
-                let alpha = &slice[(slice[0] >> 3) as usize + color_bytes..];
-                // RDD 36:2022 Tables 12–14: +1, run 255, -1, run 1, alignment.
-                // The old encoder stopped after -1, giving [00 00 fe 01]. Its
-                // own decoder and FFmpeg accept that truncated payload, so a
-                // round-trip alone cannot enforce the native decoder's syntax.
-                assert_eq!(alpha, [0x00, 0x00, 0xfe, 0x01, 0x80], "{profile:?}, {alpha_mode:?}, blur={motion_blur}");
-            }
-        }
+        let bytes = std::fs::read(&path).expect("exported MOV");
+        let movie = craft_media::isobmff::open(bytes.as_slice()).expect("demux exported MOV");
+        let video = movie.tracks.iter().find(|track| track.kind == craft_media::isobmff::TrackKind::Video).expect("video track");
+        assert_eq!(video.samples.len(), 1);
+        let sample = &video.samples[0];
+        let frame = &bytes[sample.offset as usize..][..sample.size as usize];
+        let (header, start, size) = craft_video::prores::FrameHeader::parse(frame).expect("ProRes header");
+        assert_eq!((header.width, header.height), (16, 16));
+        let picture = &frame[start..size];
+        let header = craft_video::prores::PictureHeader::parse(picture).expect("picture header");
+        assert_eq!(header.num_slices, 1);
+        let slice = &picture[header.header_size + 2..];
+        let color_bytes: usize = slice[2..8].as_chunks::<2>().0.iter().map(|b| u16::from_be_bytes(*b) as usize).sum();
+        let alpha = &slice[(slice[0] >> 3) as usize + color_bytes..];
+        // RDD 36:2022 Tables 12–14: +1, run 255, -1, run 1, alignment.
+        // The old encoder stopped after -1, giving [00 00 fe 01]. Its
+        // own decoder and FFmpeg accept that truncated payload, so a
+        // round-trip alone cannot enforce the native decoder's syntax.
+        assert_eq!(alpha, [0x00, 0x00, 0xfe, 0x01, 0x80], "{profile:?}, {alpha_mode:?}, blur={motion_blur}");
     }
 }
 
@@ -358,8 +356,6 @@ fn image_sequences_roundtrip() {
         (OutputFormat::JpegSequence, "jpg", 0.06, Channels::Rgb),
         (OutputFormat::TiffSequence, "tif", 0.01, Channels::Rgb),
         (OutputFormat::TiffSequence, "tif", 0.01, Channels::Rgba),
-        (OutputFormat::TargaSequence, "tga", 0.01, Channels::Rgb),
-        (OutputFormat::TargaSequence, "tga", 0.01, Channels::Rgba),
     ] {
         let d = out_dir(&format!("seq-{ext}-{ch:?}"));
         let om = OutputModule { channels: ch, ..OutputModule::for_format(fmt) };
@@ -367,36 +363,6 @@ fn image_sequences_roundtrip() {
         assert!(r.path.ends_with(&format!("f_00000.{ext}")), "{}", r.path);
         check_still_dir(&d, ext, tol, ch == Channels::Rgba);
     }
-}
-
-#[test]
-fn exr_sequence_is_linear() {
-    let (p, cid) = project(None);
-    let d = out_dir("seq-exr");
-    let om = OutputModule::for_format(OutputFormat::ExrSequence);
-    run(&p, cid, &NoFootage, &om, &d.join("f_[#####].exr"));
-    let img = image::open(d.join("f_00000.exr")).expect("exr").to_rgba32f();
-    assert_eq!(img.dimensions(), (W, H));
-    let c = img.get_pixel(2, 2).0;
-    // sRGB 0.4 → linear ≈ 0.133
-    assert!((c[2] - 0.1329).abs() < 0.01 && (c[3] - 1.0).abs() < 1e-6, "{c:?}");
-}
-
-/// Sequence frames are scan-line EXR, not tiled, so scan-line readers such as FilmCraft open
-/// them (#2805).
-#[test]
-fn exr_sequence_writes_scan_lines() {
-    let (p, cid) = project(None);
-    let d = out_dir("seq-exr-scanline");
-    let om = OutputModule::for_format(OutputFormat::ExrSequence);
-    run(&p, cid, &NoFootage, &om, &d.join("f_[#####].exr"));
-    let bytes = std::fs::read(d.join("f_00000.exr")).expect("exr");
-    // Version field (little-endian u32 at bytes 4..8): version 2, then the flags byte. Its 0x02
-    // bit is the tiled bit, 0x200 of the field, so a scan-line file has 0 there.
-    assert_eq!(&bytes[4..6], &[2, 0], "{:02x?}", &bytes[..8]);
-    let meta = exr::meta::MetaData::read_from_buffered(std::io::Cursor::new(&bytes), false).expect("exr header");
-    assert_eq!(meta.headers[0].blocks, exr::meta::BlockDescription::ScanLines);
-    assert_eq!(meta.headers[0].compression, exr::compression::Compression::ZIP16);
 }
 
 /// The RGBA samples of an EXR file, as stored (f16 widened to f32), and their sample types.

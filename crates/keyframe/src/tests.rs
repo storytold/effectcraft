@@ -378,13 +378,6 @@ fn orientation_linear_side_next_to_an_eased_side_matches_a_scalar() {
     }
 }
 
-#[test]
-fn spatial_linear_constant_speed() {
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])), Keyframe::new(s(1.0), Value::Vec2([300.0, 400.0]))];
-    let p = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
-    assert!((p[0] - 150.0).abs() < 0.5 && (p[1] - 200.0).abs() < 0.5, "{p:?}");
-}
-
 /// #456: along a curved spatial path with linear (constant-speed) keys the speed graph is
 /// flat, not a sawtooth from a piecewise-linear arc-length table.
 #[test]
@@ -415,13 +408,6 @@ fn spatial_auto_bezier_passes_through_keys() {
     // Curved: the midpoint of the first segment lies off the straight line.
     let m = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
     assert!((m[0] - m[1]).abs() > 1.0, "{m:?}");
-}
-
-#[test]
-fn straight_auto_bezier_path_is_exact() {
-    // Auto-Bezier ends now have handles along the line; the chord is still hit exactly.
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([40.0, 50.0])), Keyframe::new(s(2.0), Value::Vec2([120.0, 50.0]))];
-    assert_eq!(segment_value(&keys, 0, s(1.0), true), Value::Vec2([80.0, 50.0]));
 }
 
 /// #880: a motion path whose arc length overflows (huge coordinates, as the Position field

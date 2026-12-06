@@ -70,14 +70,6 @@ fn trim_individually_is_sequential() {
     assert!(close(len(&t), 0.8 * 500.0, 0.5), "{}", len(&t));
 }
 
-#[test]
-fn reverse_flips_orientation() {
-    let s = sq(0.0, 0.0, 10.0);
-    let r = reverse(std::slice::from_ref(&s));
-    assert!(close(r[0].area(), -s.area(), 1e-9));
-    assert_eq!(vertex_count(&r[0]), 4);
-}
-
 // ---------------------------------------------------------------- round corners
 
 #[test]

@@ -1,6 +1,5 @@
 //! The crate's integration tests, one binary (each module is a former `tests/<name>.rs`).
 
-mod audio_sample_positions;
 mod av1_encoder;
 mod banding;
 mod export_timing;

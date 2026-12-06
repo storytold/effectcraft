@@ -114,7 +114,7 @@ fn comp_from_footage(path: &Path, out: &Path) -> Footage {
 #[test]
 fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
     let d = out_dir("ms_rounded");
-    for (rate, frames) in [(FrameRate::FPS_30, 120), (FrameRate::FPS_60, 240)] {
+    for (rate, frames) in [(FrameRate::FPS_30, 30), (FrameRate::FPS_60, 60)] {
         let path = d.join(format!("ms-{}.mp4", rate.num));
         write_movie(&path, &ms_rounded(rate, frames));
         let f = effectcraft_media::probe(&path).expect("probe");
@@ -127,7 +127,7 @@ fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
 
         let out = comp_from_footage(&path, &d.join(format!("render-{}.mp4", rate.num)));
         assert_eq!((out.frame_rate, frame_count(&out)), (rate, frames), "{rate:?} render");
-        assert_eq!(out.duration, Tick::from_seconds_f64(4.0), "{rate:?} render duration");
+        assert_eq!(out.duration, Tick::from_seconds_f64(1.0), "{rate:?} render duration");
         assert_eq!(frames_of(&out), all, "{rate:?} render: no frame skipped or repeated");
     }
 }

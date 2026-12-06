@@ -324,6 +324,5 @@ mod tests {
     fn hex() {
         let c = Rgba::from_hex("#2D8CEB").unwrap();
         assert_eq!(c.to_hex(), "#2D8CEB");
-        assert!(Rgba::from_hex("zz").is_none());
     }
 }

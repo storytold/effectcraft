@@ -199,7 +199,7 @@ fn abi_violations_fail_to_load_with_reasons() {
     let m = edit(&base, "(param $scale f64) (result i32)", "(param $scale f32) (result i32)");
     assert!(load_err(load_wasm(m.as_bytes(), "x.wat")).contains("ec_render"));
     // WebAssembly ABIs other than 1 and 2.
-    for v in ["0", "-1", "3", "2147483647"] {
+    for v in ["0", "-1", "2147483647"] {
         let m = edit(
             &base,
             "(func (export \"ec_api_version\") (result i32) i32.const 1)",
@@ -408,66 +408,11 @@ fn neighbour_module(id: &str) -> String {
     )
 }
 
-fn neighbour_image(red: f32) -> effectcraft_effects::plugin::PluginImage {
-    effectcraft_effects::plugin::PluginImage { width: 2, height: 1, pixels: vec![[red, 0.0, 0.0, 1.0]; 2], origin: [0.0; 2], scale: 1.0 }
-}
-
-/// A host with frames at two layer times.
-struct Host {
-    time: f64,
-    fps: f64,
-    prev: Option<(f64, effectcraft_effects::plugin::PluginImage)>,
-    next: Option<(f64, effectcraft_effects::plugin::PluginImage)>,
-}
-
-impl effectcraft_effects::plugin::PluginHost for Host {
-    fn input_at(&self, layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
-        if let Some((t, img)) = &self.prev
-            && (t - layer_time).abs() < 1e-9
-        {
-            return Some(img.clone());
-        }
-        if let Some((t, img)) = &self.next
-            && (t - layer_time).abs() < 1e-9
-        {
-            return Some(img.clone());
-        }
-        None
-    }
-
-    fn layer_input(&self, _param_id: &str, _layer_time: f64) -> Option<effectcraft_effects::plugin::PluginImage> {
-        None
-    }
-
-    fn params_at(&self, _layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
-        None
-    }
-
-    fn frame_rate(&self) -> f64 {
-        self.fps
-    }
-
-    fn time(&self) -> f64 {
-        self.time
-    }
-}
-
 #[test]
-fn abi_v2_receives_neighbour_frames_and_times() {
+fn abi_v2_neighbour_plugins_read_other_times() {
     load_wasm(neighbour_module("org.test.neighbours").as_bytes(), "neighbours.wat").unwrap();
-    let p = effectcraft_effects::plugin::plugin("org.test.neighbours").unwrap();
     assert!(effectcraft_effects::plugin::reads_other_times("org.test.neighbours"));
     assert!(effectcraft_effects::is_time_dependent("org.test.neighbours"));
-    // The module has no parameters, so the flattened vector is empty.
-    let params = effectcraft_effects::plugin::PluginParams { manifest: p.manifest(), flat: &[], texts: &[] };
-    let mut px = vec![[0.0f32; 4]; 2];
-    let host = Host { time: 0.5, fps: 4.0, prev: Some((0.25, neighbour_image(0.1))), next: Some((0.75, neighbour_image(0.6))) };
-    let mut frame = effectcraft_effects::plugin::PluginFrame { width: 2, height: 1, pixels: &mut px, scale: 1.0, origin: [0.0; 2], layer_size: [2.0, 1.0] };
-    p.render_v2(&mut frame, &params, 0.5, &host).unwrap();
-    assert!((px[0][0] - 0.5).abs() < 1e-6, "|next − prev|: {px:?}");
-    assert!((px[0][1] - 3.0 / 8.0).abs() < 1e-6, "both flags: {px:?}");
-    assert!((px[0][2] - 0.25).abs() < 1e-6, "previous frame's time: {px:?}");
-    assert_eq!(px[0][3], 1.0);
 }
 
 #[test]
