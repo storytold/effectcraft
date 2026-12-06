@@ -241,7 +241,7 @@ impl Fractal {
             noise_type: pr.get("noiseType").map(Value::as_enum).unwrap_or(NOISE_SOFT_LINEAR),
             contrast: pr.f("contrast") as f32 / 100.0,
             brightness: pr.f("brightness") as f32 / 100.0,
-            overflow: fractal_overflow(ctx),
+            overflow: FractalGpu::overflow(ctx),
             invert: pr.b("invert"),
             rot: rot.sin_cos(),
             size: [(sw * NOISE_CELL * b.scale).max(1.0) as f32, (sh * NOISE_CELL * b.scale).max(1.0) as f32],
@@ -368,13 +368,15 @@ pub struct FractalGpu {
     pub blend: f32,
 }
 
-/// Fractal Noise's Overflow mode as it renders at the project's depth. Allow HDR Results only
-/// exists in 32 bpc: After Effects 2026 renders it the same as Clip at 8 and 16 bpc, where a
-/// negative value would otherwise darken an Add over white. The GPU kernels take the mode from here.
-pub fn fractal_overflow(ctx: &EffectCtx) -> u32 {
-    match ctx.params.e("overflow") {
-        OVERFLOW_HDR if !ctx.env.float_depth => OVERFLOW_CLIP,
-        o => o,
+impl FractalGpu {
+    /// Fractal Noise's Overflow mode as it renders at the project's depth. Allow HDR Results only
+    /// exists in 32 bpc: After Effects 2026 renders it the same as Clip at 8 and 16 bpc, where a
+    /// negative value would otherwise darken an Add over white. The GPU kernels take the mode from here.
+    pub fn overflow(ctx: &EffectCtx) -> u32 {
+        match ctx.params.e("overflow") {
+            OVERFLOW_HDR if !ctx.env.float_depth => OVERFLOW_CLIP,
+            o => o,
+        }
     }
 }
 
