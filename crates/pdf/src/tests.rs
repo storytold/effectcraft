@@ -340,6 +340,14 @@ fn predictor_overflow_and_empty_rows_decode_to_nothing() {
     ] {
         assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 12 {parms} >> >>"), &raw, 16), Some(vec![]));
     }
+    for parms in [format!("/Columns {} /Colors 2 /BitsPerComponent 8", usize::MAX), "/Columns 0".into()] {
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(vec![]));
+    }
+    // A row longer than the data, and a short last row, are undone as far as they go.
+    for (parms, data, expected) in [("/Columns 1000000000000000", vec![1, 2, 3], vec![1, 3, 6]), ("/Columns 2", vec![10, 20, 30], vec![10, 30, 30])] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(expected));
+    }
 }
 
 #[test]
@@ -419,10 +427,23 @@ fn ascii85_and_hex_outputs_are_bounded() {
 
 #[test]
 fn predictors_and_normal_lzw_decode_within_limit() {
-    for predictor in [1, 12] {
-        let (data, expected) = if predictor == 12 { (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]) } else { (vec![10, 20], vec![10, 20]) };
+    for predictor in [1, 2, 12] {
+        let (data, expected) = match predictor {
+            12 => (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]),
+            2 => (vec![10, 20], vec![10, 30]),
+            _ => (vec![10, 20], vec![10, 20]),
+        };
         let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
         let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor {predictor} /Columns 2 >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
+    }
+    // TIFF differences restart each row, step by whole pixels, and carry across 16-bit samples.
+    for (parms, data, expected) in [
+        ("/Colors 3 /Columns 2", vec![1, 2, 3, 10, 20, 30, 5, 5, 5, 255, 1, 0], vec![1, 2, 3, 11, 22, 33, 5, 5, 5, 4, 6, 5]),
+        ("/BitsPerComponent 16 /Columns 2", vec![1, 255, 0, 2], vec![1, 255, 2, 1]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
         assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
     }
     for early in [false, true] {
