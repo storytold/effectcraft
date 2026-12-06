@@ -603,6 +603,12 @@ fn import_dialog_offers_the_image_sequence_option() {
     step_until(&mut h, |h| !footage_items(h).is_empty());
     assert_eq!(footage_items(&h), [("frame_0002.png".to_string(), 0)]);
 
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", json!({})).unwrap();
+    h.run_steps(2);
+    click_id(&mut h, "form.field.sequence");
+    click_id(&mut h, "form.ok");
+    step_until(&mut h, |h| footage_items(h).len() == 2);
+    assert_eq!(footage_items(&h)[1], ("frame_[0001-0003].png".to_string(), 3));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

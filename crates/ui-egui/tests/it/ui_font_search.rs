@@ -29,7 +29,7 @@ fn type_text(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
 }
 
 #[test]
-fn font_search_filters_selects_and_undoes_in_both_panels() {
+fn font_search_in_the_character_panel_filters_selects_and_undoes() {
     let _device = crate::gpu_test::lock();
     let (panel, prefix) = (PanelKind::Character, "character.font");
     let mut s = Session::default();

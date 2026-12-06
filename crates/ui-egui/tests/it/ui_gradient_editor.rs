@@ -421,7 +421,7 @@ fn a_layer_deleted_during_the_preview_is_reported_at_the_next_edit() {
 }
 
 #[test]
-fn the_preview_applies_edits_live_and_cancel_rolls_them_back() {
+fn the_preview_applies_edits_live_as_one_undo_step() {
     let (mut h, l, colors) = setup(&[]);
     let undo = undo_len(&h);
     open_editor(&mut h, colors);

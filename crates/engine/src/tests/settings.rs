@@ -582,7 +582,7 @@ fn defaults_have_no_conflicts_and_match_the_menus() {
 }
 
 #[test]
-fn fast_previews_and_show_channel_modes_have_default_keys() {
+fn default_keys_do_not_conflict_and_preview_and_channel_modes_switch() {
     let s = Session::default();
     let t = s.shortcuts();
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());

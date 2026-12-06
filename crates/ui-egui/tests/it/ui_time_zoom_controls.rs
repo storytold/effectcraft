@@ -141,7 +141,7 @@ fn leaving_the_graph_keeps_its_time_zoom() {
 }
 
 #[test]
-fn zoomed_in_the_ruler_stops_at_the_comp_end_and_a_scrub_past_the_edge_scrolls() {
+fn zoomed_in_the_ruler_stops_at_the_comp_end() {
     let mut h = harness(false);
     for _ in 0..4 {
         send(&mut h, "ui.key", json!({"key": "="}));

@@ -150,7 +150,7 @@ fn bidi_reorders_rtl_runs() {
 }
 
 #[test]
-fn caps_and_small_caps() {
+fn all_caps_baseline_shift_and_underline() {
     let s = st(50.0);
     let up = measure("HELLO", &s);
     let all = measure("hello", &TextStyle { caps: Caps::All, ..s.clone() });

@@ -504,7 +504,7 @@ fn parenting_uniform_parent_preserves_eased_position_at_quarter_times_and_undo()
 }
 
 #[test]
-fn camera_unparent_restores_position_and_poi() {
+fn parenting_camera_to_default_null_preserves_framing() {
     use effectcraft_engine::render::three_d::camera::layer_frame;
     let mut s = Session::default();
     command(&mut s, "comp.new", json!({"name":"Camera","width":640,"height":360,"duration":2,"frameRate":24}));
@@ -527,6 +527,9 @@ fn camera_unparent_restores_position_and_poi() {
     };
     let undo = s.history.undo.len();
     parent(&mut s, cam, Some(null), true);
+    assert!(frame_error(frame(&s), (eye0, fwd0, down0)) < 1e-9, "the camera frame must not move");
+    assert!((authored(&s, "transform/position")[0] - pos0[0]).abs() > 1.0, "position is re-expressed in the null's space");
+    assert!((authored(&s, "transform/poi")[0] - poi0[0]).abs() > 1.0, "point of interest follows it");
     assert_eq!(s.history.undo.len(), undo + 1, "parent compensation is one undo action");
     // Unparenting restores the authored transform and the same frame.
     parent(&mut s, cam, None, true);
