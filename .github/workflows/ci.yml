@@ -25,15 +25,32 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
-      # Pull requests run the gates for the crates the change can affect (docs/testing.md, "Affected-only CI"),
-      # against the base parent of the PR's merge commit. Pushes to main and the `full-ci` label run everything.
-      # The gate leg builds and runs the tests (`--tests`); the `lint (<os>)` leg beside it runs the other
-      # checks (`--lint`: fmt, clippy, pdf-deps, lock-patches, layers, assets, wasm), so together they are
-      # `cargo xtask ci`.
-      command: >-
-        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
-        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1'
-        || 'cargo xtask ci --tests' }}
+      # The `lint (<os>)` leg runs the checks that build no tests (`cargo xtask ci --lint`: fmt, clippy,
+      # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
+      # affect (docs/testing.md, "Affected-only CI"). The `test <k>/6` legs run the rest of `cargo xtask ci`,
+      # every test on every event. Each restores the rolling workspace cache, builds the whole test set
+      # (only what the change reaches) and runs its share. Shards 1-5 split the nextest tests outside
+      # effectcraft-gpu by name hash; nextest still runs the `gpu` test group one at a time within each
+      # shard, and each shard is a runner of its own. Shard 6 runs the audio-backend probe, the
+      # effectcraft-gpu library suite in one process (to reuse its device), the translation report
+      # and the doctests.
+      test-shards: 6
+      shard-command: |
+        if [ "$GATE_SHARD" -lt "$GATE_SHARDS" ]; then
+          exec cargo nextest run --workspace --lib --bins --tests --no-fail-fast --partition "hash:$GATE_SHARD/$((GATE_SHARDS - 1))" -E 'not package(effectcraft-gpu)'
+        fi
+        status=0
+        pkg-config --exists alsa || { echo "::error::pkg-config cannot find alsa (libasound2-dev)"; status=1; }
+        tests=$(cargo test --workspace --lib --bins --tests --no-run --message-format=json-render-diagnostics) || exit
+        lib() { jq -r --arg n "$1" 'select(.reason == "compiler-artifact" and .profile.test and .target.name == $n and (.target.kind | index("lib"))) | "\(.executable)\t\(.manifest_path)"' <<<"$tests" | head -n 1; }
+        IFS=$'\t' read -r bin manifest <<<"$(lib effectcraft_gpu)"
+        if [ -n "$bin" ]; then (cd "$(dirname "$manifest")" && "$bin") || status=$?; else echo "::error::no effectcraft-gpu lib test binary"; status=1; fi
+        IFS=$'\t' read -r bin manifest <<<"$(lib effectcraft_ui_egui)"
+        if [ -n "$bin" ]; then (cd "$(dirname "$manifest")" && "$bin" missing_translations_report --include-ignored --nocapture) || status=$?; else echo "::error::no effectcraft-ui-egui lib test binary"; status=1; fi
+        cargo test --workspace --doc --no-fail-fast || status=$?
+        exit "$status"
+      # A pull request that changes only Markdown outside the code directories runs no test shards.
+      markdown-only-skips-tests: true
       lint-command: >-
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
