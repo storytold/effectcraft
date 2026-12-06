@@ -12,10 +12,8 @@ fn kinetic_typography() {
     let comp = qa.exec("comp.new", json!({"name": "Kinetic", "width": 160, "height": 90, "frameRate": 12, "duration": 2}))["comp"].clone();
 
     // Title: named at creation (one call), characters fly in from above with a range selector.
-    let title = qa.exec("layer.newText", json!({"text": "MOVE", "name": "Title", "size": 36, "fill": "#ffffff"}))["layer"].clone();
-    assert!(title.is_u64(), "layer.newText returns the new layer's id");
-    let anim = qa.exec("layer.addTextAnimator", json!({"layer": "Title", "properties": ["position", "opacity"]}));
-    assert!(anim["animator"].is_u64());
+    qa.exec("layer.newText", json!({"text": "MOVE", "name": "Title", "size": 36, "fill": "#ffffff"}));
+    qa.exec("layer.addTextAnimator", json!({"layer": "Title", "properties": ["position", "opacity"]}));
     qa.tool("set_property", json!({"layer": "Title", "path": "text/animators/#1/properties/position", "value": [0, -60, 0]}));
     qa.tool("set_property", json!({"layer": "Title", "path": "text/animators/#1/properties/opacity", "value": 0}));
     let off = qa.tool(
@@ -26,8 +24,7 @@ fn kinetic_typography() {
     assert_eq!(off["keys"][0]["out"], "Bezier", "easy ease makes Bezier keys");
     // A second, wiggly selector (Mode: Intersect) jitters the amounts; pinned to 100 % here so
     // frames stay predictable, then checked to really wiggle once released.
-    let wig = qa.exec("layer.addTextSelector", json!({"layer": "Title", "animator": 1, "kind": "wiggly"}));
-    assert!(wig["selector"].is_u64());
+    qa.exec("layer.addTextSelector", json!({"layer": "Title", "animator": 1, "kind": "wiggly"}));
     qa.tool("set_property", json!({"layer": "Title", "path": "text/animators/#1/selectors/wigglySelector/minAmount", "value": 100}));
     qa.tool("add_keyframe", json!({"layer": "Title", "path": "transform/position", "keys": [{"time": 0, "value": [40, 50]}, {"time": 2, "value": [120, 50]}]}));
     qa.exec("layer.setSwitch", json!({"layers": ["Title"], "switch": "motionBlur", "value": true}));

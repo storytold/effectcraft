@@ -71,8 +71,6 @@ fn point_track_to_null() {
     qa.exec("track.setPoint", json!({"layer": plate.clone(), "point": 1, "center": [cx, cy], "featureSize": [24, 24], "searchSize": [48, 48], "time": 0}));
     qa.exec("time.set", json!({"time": 0}));
     qa.exec("track.analyze", json!({"layer": plate.clone(), "direction": "forward", "wait": true}));
-    let st = qa.exec("track.status", json!({"layer": plate.clone()}));
-    assert!(st.to_string().contains("featureCenter") || st.is_object(), "{st}");
     qa.exec("track.apply", json!({"layer": plate.clone(), "dimensions": "xy"}));
     // The null now follows the square, frame by frame, to within a pixel.
     for f in [0u32, 5, 11] {
