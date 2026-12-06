@@ -27,8 +27,18 @@ impl Session {
     pub fn sanitize_after_replacement(&mut self, before: Option<&commands::text_edit::EditorSnapshot>) {
         let project = self.project.clone();
         self.retain_mask_reveals_in(&project);
+        self.retain_camera_picks_in(&project);
         self.sanitize_state();
         commands::text_edit::after_replacement(self, before);
+    }
+
+    /// Let go of cameras picked in a 3D View menu that the restored state lacks: undo can rewind
+    /// the layer id allocator, and a camera created next with the same id is not the one picked.
+    pub(crate) fn retain_camera_picks_in(&mut self, project: &crate::Project) {
+        for (cid, views) in &mut self.state.views3d {
+            let comp = project.comp(*cid);
+            views.cameras.retain(|_, id| comp.and_then(|c| c.layer(*id)).is_some_and(|l| l.is_camera()));
+        }
     }
 
     /// Drop reveals for removed masks before the restored allocator can reuse their IDs.
@@ -296,7 +306,24 @@ impl Session {
         if !c.has_3d() {
             return None;
         }
-        self.state.views3d.get(&comp)?.override_camera(c.width as f64, c.height as f64)
+        let views = self.state.views3d.get(&comp)?;
+        let t = self.time_of(comp);
+        // A camera layer picked by name looks through that layer; the active camera needs no override.
+        if let Some(layer) = views.through_camera(c, t, 0).filter(|l| c.active_camera(t).map(|a| a.id) != Some(l.id)) {
+            let ctx = effectcraft_render::EvalCtx {
+                project: &self.project,
+                comp_id: comp,
+                comp: c,
+                time: t,
+                expr: self.expr.as_deref(),
+                footage: None,
+                property_overrides: &[],
+                media_overrides: &[],
+                reads: None,
+            };
+            return Some(effectcraft_render::three_d::camera::layer_camera(&ctx, layer));
+        }
+        views.override_camera(c.width as f64, c.height as f64)
     }
 
     /// Resolve a comp reference (item id number or name; `None`/null = the active comp).
