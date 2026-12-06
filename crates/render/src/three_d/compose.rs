@@ -69,7 +69,7 @@ pub(crate) struct Item<'a> {
 /// Depth of field of a plane for an accelerator to apply ([`Plane3d::dof`]): pad the buffer by
 /// `pad` transparent pixels, boost its highlights, then blur it at each of `levels` with
 /// [`super::bokeh::kernel_spans`] and blend the levels by each pixel's `radius` (padded buffer
-/// pixels, row-major) with [`super::bokeh::level_weight`] — what the CPU's depth of field does.
+/// pixels, row-major), as the CPU's depth of field does.
 #[derive(Clone, Debug)]
 pub struct PlaneDof {
     pub pad: u32,

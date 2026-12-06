@@ -607,10 +607,6 @@ impl OutputFormat {
     pub fn is_movie(self) -> bool {
         matches!(self, OutputFormat::H264 | OutputFormat::ProRes | OutputFormat::Uncompressed | OutputFormat::WebM | OutputFormat::Hevc | OutputFormat::Av1)
     }
-    /// Formats whose video codec options live in [`OutputModule::codec`] (HEVC, AV1).
-    pub fn has_codec_options(self) -> bool {
-        matches!(self, OutputFormat::Hevc | OutputFormat::Av1)
-    }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
         matches!(self, OutputFormat::Wav | OutputFormat::Aiff)
