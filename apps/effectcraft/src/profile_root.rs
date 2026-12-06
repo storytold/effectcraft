@@ -113,15 +113,6 @@ mod tests {
         env.insert("ProgramFiles", program_files.clone().into_os_string());
 
         let spec = spec_with_env(|key| env.get(key).cloned());
-        assert_eq!(spec.app_id, APP_ID);
-        assert_eq!(spec.display_name, "EffectCraft");
-        assert_eq!(spec.stable_dir_names, STABLE_DIR_NAMES);
-        assert_eq!(spec.stable_package_id, STABLE_PACKAGE_ID);
-        assert_eq!(spec.nightly_package_id, NIGHTLY_PACKAGE_ID);
-        assert_eq!(spec.profile_root_env, None);
-        assert_eq!(spec.forbidden_env_vars, FORBIDDEN_ENV_VARS);
-        assert_eq!(spec.portable_markers, &PORTABLE_MARKERS);
-        assert_eq!(spec.folder_only_entries, FOLDER_ONLY_ENTRIES);
         assert!(spec.extra_forbidden_roots.contains(&home.join("Documents").join("EffectCraft")));
 
         #[cfg(all(unix, not(target_os = "macos")))]

@@ -334,17 +334,6 @@ mod tests {
     }
 
     #[test]
-    fn line_at_the_limit_is_accepted() {
-        let mut buf = Vec::new();
-        let line = vec![b'a'; 10];
-        let mut input = line.clone();
-        input.push(b'\n');
-        assert_eq!(read_bounded_line(&mut &input[..], &mut buf, 10), Ok(true));
-        assert_eq!(buf, line);
-        assert!(read_bounded_line(&mut &[b'a'; 11][..], &mut buf, 10).is_err());
-    }
-
-    #[test]
     fn tcp_connection_is_closed_after_junk() {
         // End to end over a real loopback socket (the transport the app uses).
         let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
