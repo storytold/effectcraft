@@ -363,19 +363,27 @@ fn undoing_a_picked_camera_lets_go_of_the_pick() {
 }
 
 /// #3273: Create Camera from 3D View switches back to Active Camera looking through the new
-/// camera, even when the main view had picked another camera by name before.
+/// camera, even when the main view had picked another camera by name before and when an enabled
+/// camera sits above the selected layer, where the new camera is inserted.
 #[test]
-fn camera_from_view_drops_the_picked_camera() {
+fn camera_from_view_looks_through_the_new_camera() {
     let mut s = session();
     s.execute("layer.newCamera", json!({"name": "Wide", "position": [100, 100, -500], "poi": [100, 100, 0]})).unwrap();
-    s.execute("layer.newCamera", json!({"name": "Tele", "position": [300, 200, -800], "poi": [300, 200, 0]})).unwrap();
+    let low = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let tele = s.execute("layer.newCamera", json!({"name": "Tele", "position": [300, 200, -800], "poi": [300, 200, 0]})).unwrap()["layer"].as_u64().unwrap();
     let cid = s.active_comp_id().unwrap();
     s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
     s.execute("view.3d.custom2", json!({})).unwrap();
+    // The solid sits below Tele, so the new camera goes in between and Tele stays the comp's active camera.
+    s.execute("layer.select", json!({"layers": [low]})).unwrap();
     let new = s.execute("camera.fromView", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let comp = s.active_comp().unwrap();
+    let at = |name: &str| comp.layers.iter().position(|l| l.name == name).unwrap();
+    assert!(at("Tele") < at("Camera 1"), "an enabled camera is above the new one");
+    assert_eq!(comp.active_camera(s.time_of(cid)).map(|l| l.id.0), Some(tele));
     let views = &s.state.views3d[&cid];
-    assert_eq!(views.through_camera(s.active_comp().unwrap(), s.time_of(cid), 0).map(|l| l.id.0), Some(new));
-    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+    assert_eq!(views.through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(new));
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Camera 1");
 }
 
 #[test]
