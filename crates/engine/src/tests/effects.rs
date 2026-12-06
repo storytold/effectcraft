@@ -938,6 +938,38 @@ fn resetting_an_old_cineon_converter_keeps_its_version() {
     }
 }
 
+/// Reset on a Version 1 Polar Coordinates (saved before #3708) keeps its Version while its Type of
+/// Conversion stays keyframed, so the earlier keys still run what they ran. A static choice is
+/// replaced by Reset, so the instance moves to the current Version.
+#[test]
+fn resetting_an_old_polar_coordinates_keeps_its_version_while_its_conversion_is_keyed() {
+    let (mut s, la, lb) = comp_with_two_solids();
+    for (a, keyed) in [(la, true), (lb, false)] {
+        let fx = apply(&mut s, a, "Polar Coordinates");
+        let version = effect_group(&s, a, fx).prop("version").unwrap().uid;
+        s.execute("prop.set", json!({"layer": a, "prop": version, "value": 1.0})).unwrap();
+        if keyed {
+            animate_effect(&mut s, a, fx, "conversion", &[(0.0, 1.0)]);
+        } else {
+            let conversion = effect_group(&s, a, fx).prop("conversion").unwrap().uid;
+            s.execute("prop.set", json!({"layer": a, "prop": conversion, "value": 1})).unwrap();
+        }
+        s.execute("time.set", json!({"time": 1.5})).unwrap();
+        s.execute("effect.reset", json!({"layer": a, "effect": fx})).unwrap();
+        s.execute("time.set", json!({"time": 0.0})).unwrap();
+        let g = effect_group(&s, a, fx);
+        let conversion = g.prop("conversion").unwrap();
+        if keyed {
+            assert_eq!(g.prop("version").unwrap().value, KV::Scalar(1.0), "keyed: the Version changed");
+            let keys: Vec<u32> = conversion.keys.iter().map(|k| k.value.as_enum()).collect();
+            assert_eq!(keys, [1, 0], "keyed: the earlier key kept, the default keyed at the CTI");
+        } else {
+            assert_eq!(g.prop("version").unwrap().value, KV::Scalar(2.0), "static: not at the current Version");
+            assert_eq!(conversion.value.as_enum(), 0, "static: not back to Rect to Polar");
+        }
+    }
+}
+
 /// Removes what a build before Cineon Converter version 2 did not write into an animation
 /// preset: format 1, and no `cineonVersion` on its properties.
 fn preset_before_cineon_version_2(preset: &serde_json::Value) -> serde_json::Value {

@@ -1173,12 +1173,18 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
     }
     .ok_or_else(|| bad("effect.reset", "unknown effect"))?;
     let name = g.name.clone();
-    // Reset keeps a Cineon Converter's Version.
-    let cineon_version = if spec.id == "ec.utility.cineon" { g.get("version").map(|v| v.value.as_f64()) } else { None };
+    // Reset keeps a Cineon Converter's Version. It keeps a Polar Coordinates' Version while its
+    // Type of Conversion has keyframes or an expression that Reset leaves in place: a new Version
+    // would run each of those values as the other conversion (#3708).
+    let keep_version = match spec.id {
+        "ec.utility.cineon" => true,
+        "ec.distort.polar" => g.get("conversion").is_some_and(|c| c.is_animated() || c.has_expression()),
+        _ => false,
+    };
     s.edit(&format!("Reset {name}"), None, |proj, _| {
         let g = layer_mut(proj, cid, lid)?.props.find_group_mut(uid).ok_or_else(|| bad("effect.reset", "gone"))?;
         for ps in &spec.params {
-            if ps.id == "version" && cineon_version.is_some() {
+            if ps.id == "version" && keep_version {
                 continue;
             }
             // (`group/param` ids live in twirl-down groups.)
