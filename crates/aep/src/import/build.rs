@@ -1130,36 +1130,7 @@ fn resolve_mattes(
 /// The layers whose parent chain comes back to them (`links`: layer to parent). Each layer is
 /// visited once, so a long chain costs its length, not its length squared.
 fn parent_cycles(links: &HashMap<LayerId, LayerId>) -> HashSet<LayerId> {
-    // Absent: not seen; `false`: on the chain being walked; `true`: finished.
-    let mut done: HashMap<LayerId, bool> = HashMap::with_capacity(links.len());
-    let mut cycles = HashSet::new();
-    for &start in links.keys() {
-        let mut chain = Vec::new();
-        let mut at = start;
-        loop {
-            match done.get(&at) {
-                Some(false) => {
-                    // Back on the chain: the part from `at` on is a loop.
-                    if let Some(i) = chain.iter().position(|l| *l == at) {
-                        cycles.extend(chain.get(i..).unwrap_or_default().iter().copied());
-                    }
-                    break;
-                }
-                Some(true) => break,
-                None => {}
-            }
-            done.insert(at, false);
-            chain.push(at);
-            match links.get(&at) {
-                Some(next) => at = *next,
-                None => break,
-            }
-        }
-        for l in chain {
-            done.insert(l, true);
-        }
-    }
-    cycles
+    crate::export::plan::loop_of(links).into_keys().collect()
 }
 
 /// Sets the parent links that point at an imported layer, without loops.

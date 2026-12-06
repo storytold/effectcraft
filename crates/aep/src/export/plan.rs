@@ -725,7 +725,7 @@ fn parents_to_cut(links: &[(LayerId, Option<LayerId>)], exported: &HashSet<Layer
 
 /// The loop each layer is on (a number per loop), for the links `layer -> parent`. Each layer is
 /// visited once.
-fn loop_of(links: &HashMap<LayerId, LayerId>) -> HashMap<LayerId, usize> {
+pub(crate) fn loop_of(links: &HashMap<LayerId, LayerId>) -> HashMap<LayerId, usize> {
     // Absent: not seen; `false`: on the chain being walked; `true`: finished.
     let mut done: HashMap<LayerId, bool> = HashMap::with_capacity(links.len());
     let mut on_loop: HashMap<LayerId, usize> = HashMap::new();

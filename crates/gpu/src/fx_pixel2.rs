@@ -105,7 +105,7 @@ pub(crate) fn gauss_plane(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64) -> GpuI
         if sigma <= 0.05 {
             continue;
         }
-        for r in crate::effects::box_radii(sigma, 3) {
+        for r in effectcraft_raster::blur::box_radii(sigma, 3) {
             if r == 0 {
                 continue;
             }
@@ -197,27 +197,6 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 
 // per-pixel colour effects
 
-/// channel2::cc_composite's Composite Original modes.
-fn composite_mode(m: u32) -> BlendMode {
-    match m {
-        2 => BlendMode::Add,
-        3 => BlendMode::Multiply,
-        4 => BlendMode::Screen,
-        5 => BlendMode::Overlay,
-        6 => BlendMode::SoftLight,
-        7 => BlendMode::HardLight,
-        8 => BlendMode::Darken,
-        9 => BlendMode::Lighten,
-        10 => BlendMode::Difference,
-        11 => BlendMode::Hue,
-        12 => BlendMode::Saturation,
-        13 => BlendMode::Color,
-        14 => BlendMode::Luminosity,
-        15 => BlendMode::StencilAlpha,
-        _ => BlendMode::Normal,
-    }
-}
-
 /// The per-pixel effects of `fp2_point` (Cineon, HDR Compander and Highlight Compression, CC
 /// Overbrights, CC Composite, Color Link): their parameters packed for the kernel, or `None`.
 fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -268,7 +247,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             }
             p.u[1][0] = original.is_some() as u32;
             let m = pr.e("compositeOriginal");
-            let mode = if m == 1 { BlendMode::Normal } else { composite_mode(m) };
+            let mode = if m == 1 { BlendMode::Normal } else { effectcraft_effects::cc_composite_mode(m) };
             p.u[0] = [6, (m == 1) as u32, mode_id(mode), pr.b("rgbOnly") as u32];
             p.f[0][0] = (pr.f("opacity") as f32 / 100.0).clamp(0.0, 1.0);
         }

@@ -276,22 +276,6 @@ pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data
 
 // blurs
 
-/// raster::blur::box_radii.
-pub(crate) fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
-    if sigma <= 0.0 {
-        return vec![0; n];
-    }
-    let w_ideal = (12.0 * sigma * sigma / n as f64 + 1.0).sqrt();
-    let mut wl = w_ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
-    }
-    let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - (n as i64 * wl * wl) as f64 - 4.0 * n as f64 * wl as f64 - 3.0 * n as f64) / (-4.0 * wl as f64 - 4.0);
-    let m = m_ideal.round() as i64;
-    (0..n as i64).map(|i| (((if i < m { wl } else { wu }) - 1) / 2).max(0) as usize).collect()
-}
-
 /// Horizontal passes with radii `rx`, then vertical passes with radii `ry` (raster::blur).
 pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize], repeat: bool) -> GpuImage {
     let mut cur = img.clone();
@@ -318,8 +302,8 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
 
 /// raster::gaussian_blur (3 box passes per axis).
 pub(crate) fn gaussian_blur(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> GpuImage {
-    let rx = if sx > 0.05 { box_radii(sx, 3) } else { vec![] };
-    let ry = if sy > 0.05 { box_radii(sy, 3) } else { vec![] };
+    let rx = if sx > 0.05 { effectcraft_raster::blur::box_radii(sx, 3) } else { vec![] };
+    let ry = if sy > 0.05 { effectcraft_raster::blur::box_radii(sy, 3) } else { vec![] };
     box_passes(e, img, &rx, &ry, repeat)
 }
 
