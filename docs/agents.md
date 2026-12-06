@@ -21,14 +21,17 @@ is held and the status line asks for File ▸ Revert.
 
 ## MCP setup
 
-Build once with `cargo build --release -p effectcraft-cli`, then register the server with your
-agent tool as a stdio MCP server ([mcp.md](mcp.md#setup)):
+Install the CLI once with `cargo install --path apps/effectcraft-cli --locked` (it prints where it
+put the binary), or build it with `cargo build --release -p effectcraft-cli`
+(`target/release/effectcraft-cli`). Then add it to your MCP client's configuration: the client
+starts the server and talks to it over stdio, so `command` is the absolute path of the binary
+([mcp.md](mcp.md#setup)):
 
 ```json
 {
   "mcpServers": {
     "effectcraft": {
-      "command": "/path/to/effectcraft/target/release/effectcraft-cli",
+      "command": "/absolute/path/to/effectcraft-cli",
       "args": ["mcp", "--headless",
                "--automation-read-root", "/path/to/inputs",
                "--automation-write-root", "/path/to/outputs"]
@@ -73,12 +76,8 @@ The release packages ship `effectcraft-cli` alongside the desktop app, so no bui
 | Linux (deb, rpm) | `/usr/bin/effectcraft-cli` |
 | macOS | `EffectCraft.app/Contents/MacOS/effectcraft-cli` inside the app, or the separate `effectcraft-cli-<version>-macos-<arch>.zip` release asset |
 
-```sh
-# Windows (PowerShell), default install folder
-& "$env:LOCALAPPDATA\Programs\ArtCraft\EffectCraft\effectcraft-cli.exe" mcp --headless --automation-read-root DIR --automation-write-root DIR
-# Linux, or macOS with the CLI unzipped onto PATH
-effectcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
-```
+Use the CLI's path from this table as the `command` in your MCP client's configuration, with the
+same `args` as above (`["mcp", "--headless", "--automation-read-root", ..., "--automation-write-root", ...]`).
 
 The server speaks JSON-RPC 2.0 over stdio, one message per line, and supports MCP protocol versions
 2025-06-18, 2025-03-26 and 2024-11-05 (`initialize`, `ping`, `tools/list`, `tools/call`).

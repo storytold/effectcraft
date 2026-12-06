@@ -2,26 +2,26 @@
 
 ## Setup
 
-Build the CLI once (release packages ship `effectcraft-cli` too; [agents.md](agents.md#from-an-installed-release)
-lists where):
+Install the CLI once from the repository root:
 
 ```sh
-cargo build --release -p effectcraft-cli
+cargo install --path apps/effectcraft-cli --locked
 ```
 
-Then register it with your agent tool as an MCP server over stdio:
+`cargo install` prints where it put `effectcraft-cli` (by default in Cargo's `bin` folder, such as
+`~/.cargo/bin`). Alternatively, `cargo build --release -p effectcraft-cli` builds it as
+`target/release/effectcraft-cli` without installing it, and the release packages ship it too
+([agents.md](agents.md#from-an-installed-release) lists where).
 
-```sh
-effectcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
-```
-
-Most MCP clients take a configuration like this one:
+You don't run the server in a terminal: your MCP client starts it and talks to it over stdio. Add
+it to the client's MCP configuration with the absolute path of the binary as `command`, since a
+client may not search `PATH`. Most clients take a configuration like this one:
 
 ```json
 {
   "mcpServers": {
     "effectcraft": {
-      "command": "/path/to/effectcraft/target/release/effectcraft-cli",
+      "command": "/absolute/path/to/effectcraft-cli",
       "args": ["mcp", "--headless",
                "--automation-read-root", "/path/to/inputs",
                "--automation-write-root", "/path/to/outputs"]
@@ -35,7 +35,7 @@ or write root and writes only under a write root ([Confining file access](#confi
 without roots the server starts but opens and saves no file. Add `--demo` or
 `--project file.ecproj` (inside a root) to start with content, `--autosave` to keep unsaved work
 ([agents.md](agents.md#keeping-headless-work-across-restarts)) and `--gpu` to render on the GPU.
-`effectcraft-cli mcp --bridge 9877` (deprecated) drives a desktop app started with `--control 9877`.
+The arguments `mcp --bridge 9877` (deprecated) drive a desktop app started with `--control 9877`.
 
 `agent_folders` (no arguments) names the folders the session's file commands may use:
 `read_folder` and `write_folder`, or `unrestricted: true` for the deprecated `--bridge` started
