@@ -2148,13 +2148,13 @@ fn a_kept_layer_reads_the_project_again() {
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisComp.layer(\"Bee\").index * 10 + thisComp.layer(2).name.length", 0.0), 11.0);
     assert_close!(f.num("thisLayer.index", 0.0), 2.0);
-    let _ = f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0);
+    f.ev(f.a, ROT, "thisLayer.mine = 5; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.mine === undefined ? 1 : 0", 0.0), 1.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; L.__c = 'x'; L.__l = 99; L.__i = ['Z', 7]; L.__s = __S; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0);
+    f.ev(f.a, ROT, "var L = thisLayer; delete L.__c; delete L.__l; delete L.__i; delete L.__s; 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 21.0);
-    let _ = f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0);
+    f.ev(f.a, ROT, "Object.freeze(thisLayer); 0", 0.0).unwrap();
     f.layer_mut(f.a).name = "Ay".into();
     f.p.comp_mut(f.cid).unwrap().layers.swap(0, 1);
     assert_close!(f.num("thisLayer.index * 10 + thisLayer.name.length", 0.0), 12.0);
@@ -2179,7 +2179,7 @@ fn the_kept_layers_are_bounded() {
 #[test]
 fn the_kept_layers_dont_go_through_object_prototype() {
     let f = fx();
-    let _ = f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0);
+    f.ev(f.a, ROT, "try { Object.prototype[thisComp.__c] = Object.freeze({}); } catch (e) {} 0", 0.0).unwrap();
     assert_close!(f.num("thisLayer === thisComp.layer(thisLayer.index) ? 1 : 0", 0.0), 1.0);
 }
 
@@ -2208,7 +2208,7 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
         "Object.defineProperty(globalThis, 'thisComp', { get: function () { return 0; } })",
     ];
     for a in attacks {
-        let _ = f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0);
+        f.ev(f.a, ROT, &format!("try {{ {a} }} catch (e) {{}} 0"), 0.0).unwrap();
         assert_eq!(f.ev(f.a, ROT, read, 0.5).unwrap(), before, "after `{a}`");
     }
 }
@@ -2252,7 +2252,7 @@ fn bench_evaluation() {
             }
             let start = std::time::Instant::now();
             for i in 0..iters {
-                let _ = f.ev(f.a, path, text, f64::from(i % 10) * 0.1);
+                f.ev(f.a, path, text, f64::from(i % 10) * 0.1).expect(label);
             }
             best = best.min(start.elapsed().as_nanos() / u128::from(iters));
         }
