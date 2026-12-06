@@ -10459,6 +10459,7 @@ mod tests {
         ("updates_ui.rs", include_str!("../updates_ui.rs")),
         ("widgets.rs", include_str!("../widgets.rs")),
         ("panels/aep_losses.rs", include_str!("../panels/aep_losses.rs")),
+        ("panels/ai_chat.rs", include_str!("../panels/ai_chat.rs")),
         ("panels/anim_tools.rs", include_str!("../panels/anim_tools.rs")),
         ("panels/camera_tracker_ui.rs", include_str!("../panels/camera_tracker_ui.rs")),
         ("panels/comp_settings.rs", include_str!("../panels/comp_settings.rs")),

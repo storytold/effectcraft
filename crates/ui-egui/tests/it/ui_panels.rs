@@ -7,6 +7,7 @@ use effectcraft_ui_egui::dock::WorkspaceExt as _;
 use std::sync::Arc;
 
 use effectcraft_engine::{Session, config::MemoryConfig};
+use effectcraft_ui_egui::Dialog;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::{Event, Pos2, pos2};
@@ -63,6 +64,7 @@ fn window_menu_opens_the_new_panels() {
         ("metadata", PanelKind::Metadata, "metadata.projectComment"),
         ("progress", PanelKind::Progress, ""),
         ("contentAwareFill", PanelKind::ContentAwareFill, "contentFill.method"),
+        ("aiChat", PanelKind::AiChat, "aiChat.agent"),
     ] {
         open(&mut h, name);
         assert!(h.state().ui.dock.is_open(kind), "{name} shown");
@@ -70,6 +72,41 @@ fn window_menu_opens_the_new_panels() {
             assert!(h.state().auto.find(auto).is_some(), "{name}: {auto}");
         }
     }
+}
+
+/// The AI Chat panel's Settings button opens Settings ▸ AI Chat — one click from the panel —
+/// where Agent Model accepts a configurable model identifier.
+#[test]
+fn ai_chat_settings_button_opens_its_page() {
+    let mut h = harness();
+    open(&mut h, "aiChat");
+    click(&mut h, "aiChat.settings");
+    h.run_steps(2);
+    assert_eq!(h.state().dialog, Some(Dialog::Settings));
+    assert!(h.state().auto.find("settings.aiChat.bridgeUrl").is_some(), "the AI Chat page is showing");
+    assert!(h.state().auto.find("settings.aiChat.agentModel").is_some(), "the Agent Model field is on the page");
+}
+
+/// The panel's agent picker edits the `aiChat.agent` pref — the same key the Settings page
+/// edits — instead of keeping a separate panel-side selection.
+#[test]
+fn ai_chat_picker_persists_the_agent_pref() {
+    let mut h = harness();
+    h.state_mut().session.execute("prefs.set", json!({"key": "aiChat.agent", "value": "codex"})).unwrap();
+    open(&mut h, "aiChat");
+    click(&mut h, "aiChat.agent");
+    // Alt+Down opens the picker's option list on every option.
+    h.input_mut().events.push(egui::Event::Key {
+        key: egui::Key::ArrowDown,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::ALT,
+    });
+    h.run_steps(2);
+    h.get_by_label("Ollama (direct)").click();
+    h.run_steps(2);
+    assert_eq!(h.state().session.prefs.ai_chat.agent, "ollama");
 }
 
 /// #1630: choosing a checked panel in the Window menu closes it, as in After Effects (it only
