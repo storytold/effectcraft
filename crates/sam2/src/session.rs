@@ -117,10 +117,19 @@ struct GpuParts {
 }
 
 /// A frame's features: on the GPU when it encoded the frame, and on the CPU once the CPU path needs them (encoded
-/// there, or read back).
+/// there, or read back). A read-back frame keeps its GPU copy for the GPU path, so it holds both.
 pub(crate) struct FrameFeatures {
     gpu: Option<GpuFrame>,
     cpu: OnceLock<CpuFeatures>,
+}
+
+impl FrameFeatures {
+    /// Bytes this frame holds now: its GPU copy and its CPU copy, whichever exist.
+    fn bytes(&self) -> usize {
+        let gpu = self.gpu.as_ref().map_or(0, |f| (f.low.len + f.s0.len + f.s1.len) * 4);
+        let cpu = if self.cpu.get().is_some() { FEATURE_BYTES } else { 0 };
+        gpu + cpu
+    }
 }
 
 /// The CPU path's features of a frame (NCHW).
@@ -283,13 +292,13 @@ impl VideoModel {
         Ok(FrameFeatures { gpu: None, cpu })
     }
 
-    /// A frame's features on the CPU: kept there, or read back from the GPU, or (when the GPU cannot give them back)
-    /// encoded again from `pixels` on the CPU.
+    /// A frame's features on the CPU: kept there, or read back from the GPU while it works, or (when the GPU is off or
+    /// cannot give them back) encoded again from `pixels` on the CPU.
     fn cpu_features(&self, f: &FrameFeatures, pixels: impl FnOnce() -> Result<Tensor>) -> Result<CpuFeatures> {
         if let Some(c) = f.cpu.get() {
             return Ok(c.clone());
         }
-        if let (Some(gf), Some(g)) = (f.gpu.as_ref(), self.gpu.as_ref()) {
+        if let (Some(gf), Some(g)) = (f.gpu.as_ref(), self.gpu_on()) {
             match self.read_back(g, gf) {
                 Ok(c) => {
                     let _ = f.cpu.set(c.clone());
@@ -547,7 +556,8 @@ impl Default for Budget {
 const FRAME_BYTES: usize = 2 * GRID * GRID * 64 * 4 + 256 * 4;
 /// Bytes of a conditioning frame's kept result (`256 x 256` logits).
 const RESULT_BYTES: usize = 4 * GRID * 4 * GRID * 4;
-/// Bytes of one frame's cached neck features (lowest level and position, two skip levels).
+/// Bytes of one frame's neck features on the CPU (lowest level and position, two skip levels). On the GPU a frame holds
+/// the same without the position, which every frame shares.
 const FEATURE_BYTES: usize = (2 * 256 * GRID * GRID + 32 * 16 * GRID * GRID + 64 * 4 * GRID * GRID) * 4;
 
 pub struct VideoTracker<'a> {
@@ -592,10 +602,10 @@ impl<'a> VideoTracker<'a> {
         self.budget = budget;
     }
 
-    /// Bytes held now: stored frames, kept results and cached features.
+    /// Bytes held now: stored frames, kept results and cached features (each frame's GPU copy and CPU copy).
     pub fn state_bytes(&self) -> usize {
         let frames: usize = self.objects.values().map(|o| (o.cond.len() + o.non_cond.len()) * FRAME_BYTES + o.cond.len() * RESULT_BYTES).sum();
-        frames + self.cache.len() * FEATURE_BYTES
+        frames + self.cache.iter().map(|(_, f)| f.bytes()).sum::<usize>()
     }
 
     /// The most [`VideoTracker::state_bytes`] reached so far.
@@ -1036,9 +1046,21 @@ mod tests {
     /// may be thresholded differently on the two devices and move a few values of a memory, nothing more.
     fn assert_mostly_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
         assert_eq!(got.len(), want.len(), "{what}: length");
+        // one infinite value would make the peak, and so the tolerance, infinite and hide every other difference
+        assert!(got.iter().chain(want).all(|v| v.is_finite()), "{what}: a value is not finite");
         let peak = want.iter().chain(got).fold(1e-3f32, |m, v| m.max(v.abs()));
-        let off = got.iter().zip(want).filter(|(a, b)| !a.is_finite() || (*a - *b).abs() > tol * peak).count();
+        let off = got.iter().zip(want).filter(|(a, b)| (*a - *b).abs() > tol * peak).count();
         assert!(off <= got.len() / 1000, "{what}: {off} of {} values differ by more than {tol} of the peak {peak}", got.len());
+    }
+
+    /// One infinite value must not widen the tolerance until every other difference passes.
+    #[test]
+    #[should_panic(expected = "not finite")]
+    fn a_non_finite_value_is_not_close() {
+        let want = vec![0.0f32; 1000];
+        let mut got = vec![5.0f32; 1000];
+        got[0] = f32::INFINITY;
+        assert_mostly_close(&got, &want, 1e-3, "all but one value far off");
     }
 
     struct NoFrames(usize);
@@ -1055,9 +1077,10 @@ mod tests {
     /// frames (a memory bank of one and of two frames with their temporal rows, and the object pointers), and with
     /// `mask_prompt` a second object prompted with a mask on frame 1 and a click resized to a frame. Returns the GPU
     /// and the CPU tracker's results, in order.
-    fn gpu_and_cpu_clip(w: &Weights, frames: usize, mask_prompt: bool) -> Option<[(Vec<FrameMask>, VideoTracker<'static>); 2]> {
+    fn gpu_and_cpu_clip(w: &Weights, frames: usize, mask_prompt: bool) -> [(Vec<FrameMask>, VideoTracker<'static>); 2] {
         use crate::gpu::tests::noise;
-        let Ok(gpu_model) = VideoModel::load_with(w, Backend::Gpu) else { return None };
+        // the caller found a GPU, so a model that does not load on it is a failure, not a reason to skip
+        let gpu_model = VideoModel::load_with(w, Backend::Gpu).unwrap_or_else(|e| panic!("the model does not load on the GPU: {e}"));
         let (gpu_model, cpu_model) = (Arc::new(gpu_model), Arc::new(VideoModel::load_with(w, Backend::Cpu).unwrap()));
         let g = gpu_model.gpu_on().unwrap();
         let mut trackers = [gpu_model.clone(), cpu_model.clone()].map(|m| VideoTracker::new(m, Box::new(NoFrames(frames))).unwrap());
@@ -1074,7 +1097,7 @@ mod tests {
         let disc: Vec<f32> =
             (0..INPUT_SIZE * INPUT_SIZE).map(|p| f32::from(((p % INPUT_SIZE) as f32 - 600.0).hypot((p / INPUT_SIZE) as f32 - 400.0) < 150.0)).collect();
         let disc = Tensor::from_vec(disc, (1, 1, INPUT_SIZE, INPUT_SIZE), &candle_core::Device::Cpu).unwrap();
-        Some(trackers.map(|mut t| {
+        trackers.map(|mut t| {
             let mut got = vec![t.prompt(0, ObjectId(1), &click).unwrap()];
             t.propagate_objects(Some(&[ObjectId(1)]), 0, Direction::Forward, Some(frames - 1), &Cancel::new(), &mut |m| got.push(m)).unwrap();
             if mask_prompt {
@@ -1089,7 +1112,7 @@ mod tests {
                 got.push(FrameMask { frame: 1, object: ObjectId(10), logits: prob, iou: 0.0, object_score: 0.0, occluded: false });
             }
             (got, t)
-        }))
+        })
     }
 
     fn compare_clips(clips: &[(Vec<FrameMask>, VideoTracker<'static>); 2], what: &str) {
@@ -1118,18 +1141,63 @@ mod tests {
         }
     }
 
+    /// Random weights of the Tiny model for every tensor the video model asks for.
+    fn tiny_weights() -> std::collections::HashMap<String, Tensor> {
+        // the size is read from the patch embedding's width (96: Tiny), which the loader does not ask for by name
+        let tiny = std::collections::HashMap::from([(
+            "vision_encoder.backbone.patch_embed.projection.weight".to_string(),
+            Tensor::from_vec(crate::gpu::tests::noise(96 * 147, 300).iter().map(|v| v * 0.05).collect(), (96, 3, 7, 7), &candle_core::Device::Cpu).unwrap(),
+        )]);
+        crate::gpu::tests::random_map(tiny, |w| VideoModel::load_with(w, Backend::Cpu).map(|_| ()))
+    }
+
+    /// A GPU model and a frame it encoded there. The caller found a GPU, so a model that does not load on it fails.
+    fn encoded_on_gpu() -> (Arc<VideoModel>, Arc<FrameFeatures>) {
+        let model = VideoModel::load_with(&Weights::from_map_unchecked(tiny_weights()), Backend::Gpu)
+            .unwrap_or_else(|e| panic!("the model does not load on the GPU: {e}"));
+        let pixels =
+            Tensor::from_vec(crate::gpu::tests::noise(3 * INPUT_SIZE * INPUT_SIZE, 400), (1, 3, INPUT_SIZE, INPUT_SIZE), &candle_core::Device::Cpu).unwrap();
+        let f = model.frame_features(&pixels).unwrap();
+        assert!(f.gpu.is_some(), "the frame is encoded on the GPU");
+        (Arc::new(model), Arc::new(f))
+    }
+
+    /// A frame read back from the GPU keeps its GPU copy for the GPU path, so the tracker's budget counts the CPU copy
+    /// on top of it.
+    #[test]
+    fn a_read_back_frame_counts_both_of_its_copies() {
+        let Some(_turn) = crate::gpu::tests::gpu() else { return };
+        let (model, f) = encoded_on_gpu();
+        let mut t = VideoTracker::new(model.clone(), Box::new(NoFrames(1))).unwrap();
+        t.cache.push_back((0, f.clone()));
+        let on_gpu = t.state_bytes();
+        assert!(on_gpu > 0, "the GPU copy counts");
+        model.cpu_features(&f, || Err(Error::Input("no frame".into()))).unwrap();
+        assert_eq!(t.state_bytes(), on_gpu + FEATURE_BYTES, "the CPU copy counts as well");
+    }
+
+    /// After `disable_gpu` nothing is read back from the device: a frame with no CPU copy is encoded again on the CPU.
+    #[test]
+    fn a_disabled_gpu_gives_no_features_back() {
+        let Some(_turn) = crate::gpu::tests::gpu() else { return };
+        let (model, f) = encoded_on_gpu();
+        model.disable_gpu();
+        let encoded_again = std::cell::Cell::new(false);
+        let r = model.cpu_features(&f, || {
+            encoded_again.set(true);
+            Err(Error::Input("no frame".into()))
+        });
+        assert!(r.is_err() && encoded_again.get(), "the CPU path asked for the frame's pixels");
+        assert!(f.cpu.get().is_none(), "nothing was read back");
+    }
+
     /// The GPU path of a tracked frame, a mask prompt and a click (the memory bank, the no-memory embedding, the
     /// decoder's prompts, the mask for the memory with its threshold or sigmoid and scale, the memory encoder) gives
     /// what the CPU path gives, on random weights, for an object that is there and for one that is not.
     #[test]
     fn the_gpu_path_tracks_as_the_cpu_path() {
         let Some(_turn) = crate::gpu::tests::gpu() else { return };
-        // the size is read from the patch embedding's width (96: Tiny), which the loader does not ask for by name
-        let tiny = std::collections::HashMap::from([(
-            "vision_encoder.backbone.patch_embed.projection.weight".to_string(),
-            Tensor::from_vec(crate::gpu::tests::noise(96 * 147, 300).iter().map(|v| v * 0.05).collect(), (96, 3, 7, 7), &candle_core::Device::Cpu).unwrap(),
-        )]);
-        let mut map = crate::gpu::tests::random_map(tiny, |w| VideoModel::load_with(w, Backend::Cpu).map(|_| ()));
+        let mut map = tiny_weights();
         // weights where each piece shows: the IoU head prefers the last of the three masks, and the no-memory and temporal
         // embeddings are large enough to move the result
         let cpu = &candle_core::Device::Cpu;
@@ -1140,7 +1208,7 @@ mod tests {
         for (score, frames, mask_prompt, what) in [(100.0f32, 3, true, "present"), (-100.0, 2, false, "absent")] {
             let mut map = map.clone();
             map.insert("mask_decoder.pred_obj_score_head.proj_out.bias".into(), Tensor::new(&[score], &candle_core::Device::Cpu).unwrap());
-            let Some(clips) = gpu_and_cpu_clip(&Weights::from_map_unchecked(map), frames, mask_prompt) else { return };
+            let clips = gpu_and_cpu_clip(&Weights::from_map_unchecked(map), frames, mask_prompt);
             assert!(clips[0].0.iter().filter(|m| m.object == ObjectId(1)).all(|m| m.occluded == (score < 0.0)), "{what}");
             compare_clips(&clips, what);
         }

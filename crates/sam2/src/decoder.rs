@@ -112,7 +112,8 @@ pub struct DecoderOutput {
     pub masks: Tensor,
     /// Predicted IoU per mask `[1, k]`.
     pub iou: Tensor,
-    /// The output tokens of the chosen masks `[1, k, 256]` (the object pointer is made from these).
+    /// The output tokens of the chosen masks `[1, k, 256]` (the object pointer is made from these). A single-mask output
+    /// (`k` is 1) carries the first token, also when the stability fallback chose the mask of another token.
     pub sam_tokens: Tensor,
     /// Object-presence logit `[1, 1]` (negative: the object is not in the frame).
     pub object_score: Tensor,

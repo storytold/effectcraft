@@ -647,6 +647,18 @@ fn bilinear_resize_matches_candle() {
     assert_close(&run_and_read(&g, &out), &[-10.0; 64], 0.0, "constant plane");
 }
 
+/// The sigmoid of the decoder's kernels holds at the extremes: a large negative value gives 0 and a large positive one 1,
+/// not `exp` overflowing to infinity and a not-a-number from it.
+#[test]
+fn the_gpu_sigmoid_holds_for_large_values() {
+    let Some(g) = gpu() else { return };
+    let x = [-3.0e38, -1000.0, -100.0, -30.0, -1.0, 0.0, 1.0, 30.0, 100.0, 1000.0, 3.0e38];
+    let (input, out) = (g.upload(&x), g.zeros(x.len()).unwrap());
+    g.ew((&input, 0), None, (&out, 0), x.len(), Post::Sigmoid).unwrap();
+    let want: Vec<f32> = x.iter().map(|v| (1.0 / (1.0 + (-f64::from(*v)).exp())) as f32).collect();
+    assert_close(&run_and_read(&g, &out), &want, 1e-6, "sigmoid of large values");
+}
+
 /// A memory's occlusion embedding and bfloat16 rounding on the GPU equal [`crate::memory::MemoryEncoder::finish`]
 /// bit for bit, ties of the rounding included.
 #[test]
@@ -677,10 +689,17 @@ fn the_memory_is_finished_on_the_gpu_bit_for_bit_as_on_the_cpu() {
 fn memory_attention_with_the_bank_assembled_on_the_gpu_matches_the_uploaded_bank() {
     use candle_core::{Device, Tensor};
     let Some(g) = gpu() else { return };
+    let n = 4096;
+    // The attention scores of the 8200 memory rows are one `n x 8200` buffer: 128 MiB and a bit.
+    let scores = (n * 8200 * 4) as u64;
+    let limits = g.device.limits();
+    if scores > limits.max_storage_buffer_binding_size || scores > limits.max_buffer_size {
+        eprintln!("skipped: the {} MiB attention scores are over this GPU's buffer limits", scores >> 20);
+        return;
+    }
     let w = random_weights(|w| crate::memattn::MemoryAttention::load(w).map(|_| ()));
     let att = memattn::GpuMemoryAttention::load(g.1.clone(), &w).unwrap();
     let d = &Device::Cpu;
-    let n = 4096;
     let t = |rows: usize, cols: usize, seed: u32| Tensor::from_vec(noise(rows * cols, seed), (rows, cols), d).unwrap();
     let (cur, cur_pos) = (t(n, 256, 80), t(n, 256, 81));
     let (f1, f2, p1, p2) = (t(n, 64, 82), t(n, 64, 83), t(n, 64, 84), t(n, 64, 85));

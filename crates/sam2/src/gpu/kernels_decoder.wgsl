@@ -12,7 +12,11 @@ fn bf16_round(x: f32) -> f32 {
     return bitcast<f32>(h << 16u);
 }
 
-fn sigmoid_(x: f32) -> f32 { return 1.0 / (1.0 + exp(-x)); }
+// exp of a non-positive number only, so a large negative x gives 0 instead of exp overflowing to infinity.
+fn sigmoid_(x: f32) -> f32 {
+    let e = exp(-abs(x));
+    return select(e / (1.0 + e), 1.0 / (1.0 + e), x >= 0.0);
+}
 
 // ---------------------------------------------------------------- elementwise
 //  words: 0 n, 1 flags (bit 0: add in1; bits 1-2, applied after the add: 0 nothing, 1 sigmoid, 2 bfloat16 rounding),
