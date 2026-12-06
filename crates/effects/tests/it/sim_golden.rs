@@ -35,6 +35,9 @@ impl EffectHost for Host {
         let img = other(id);
         Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
     }
+    fn layer_at(&self, id: u64, _: f64, _: bool) -> Option<LayerPixels> {
+        self.layer(id, true)
+    }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None
     }
