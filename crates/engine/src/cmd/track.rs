@@ -439,9 +439,7 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
     if times.len() < 2 {
         return Err(bad("track.analyze", "nothing to analyze in that direction (at the layer's end)"));
     }
-    // Only when a frame is left over: reaching the end on the cap-th frame is not truncation.
-    let truncated = times.len() >= crate::warp::MAX_ANALYSIS_FRAMES
-        && analysis_times_up_to(comp, layer, dir, now, start, end, crate::warp::MAX_ANALYSIS_FRAMES + 1).len() > crate::warp::MAX_ANALYSIS_FRAMES;
+    let truncated = analysis_times_truncated(comp, layer, dir, now, start, end, &times);
     let lt0 = layer.layer_time(times[0]);
     let points: Vec<_> = tg.track_points().map(|g| point_values(g, lt0)).collect();
     if points.is_empty() {
@@ -477,6 +475,21 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
 /// layer's In/Out points; the first is the start frame.
 pub(crate) fn analysis_times(comp: &effectcraft_project::Comp, layer: &Layer, dir: Direction, now: Tick, start: Option<Tick>, end: Option<Tick>) -> Vec<Tick> {
     analysis_times_up_to(comp, layer, dir, now, start, end, crate::warp::MAX_ANALYSIS_FRAMES)
+}
+
+/// Whether `times` (from [`analysis_times`]) stopped at the frame cap with a frame left over:
+/// reaching the end on the cap-th frame is not truncation.
+pub(crate) fn analysis_times_truncated(
+    comp: &effectcraft_project::Comp,
+    layer: &Layer,
+    dir: Direction,
+    now: Tick,
+    start: Option<Tick>,
+    end: Option<Tick>,
+    times: &[Tick],
+) -> bool {
+    times.len() >= crate::warp::MAX_ANALYSIS_FRAMES
+        && analysis_times_up_to(comp, layer, dir, now, start, end, crate::warp::MAX_ANALYSIS_FRAMES + 1).len() > crate::warp::MAX_ANALYSIS_FRAMES
 }
 
 /// [`analysis_times`] with at most `cap` of them.
