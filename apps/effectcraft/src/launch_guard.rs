@@ -19,6 +19,18 @@ use std::time::{Duration, Instant};
 use effectcraft_engine::prefs::{PREFS_FILE, Prefs};
 use eframe::wgpu::Backends;
 
+fn read_prefs(path: &Path) -> Prefs {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Prefs::from_json(&text),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                log::warn!("reading {} failed: {e}", path.display());
+            }
+            Prefs::default()
+        }
+    }
+}
+
 /// Left in the settings folder from a launch until its window has settled.
 const MARKER: &str = "launch-pending";
 const LOCK: &str = "launch.lock";
@@ -116,7 +128,7 @@ impl Launch {
         }
         let Some(dir) = dir else { return Launch::default() };
         let prefs_path = dir.join(PREFS_FILE);
-        let mut prefs = std::fs::read_to_string(&prefs_path).map(|t| Prefs::from_json(&t)).unwrap_or_default();
+        let mut prefs = read_prefs(&prefs_path);
         let marker = dir.join(MARKER);
         let Some(lock) = acquire_guard(dir) else {
             let backends = (prefs.startup.window_graphics == "gl").then_some(Backends::GL);
@@ -124,7 +136,7 @@ impl Launch {
             return Launch { backends, source, ..Launch::default() };
         };
         // Read again while owning the guard: another launch may have just changed preferences.
-        prefs = std::fs::read_to_string(&prefs_path).map(|t| Prefs::from_json(&t)).unwrap_or_default();
+        prefs = read_prefs(&prefs_path);
         let mut notice = None;
         if marker.exists() && prefs.startup.window_graphics == "auto" && cfg!(not(target_os = "macos")) {
             prefs.startup.window_graphics = "gl".into();
@@ -195,12 +207,16 @@ pub fn opengl_failed(dir: Option<&Path>) {
     let Some(dir) = dir else { return };
     let Some(_lock) = acquire_guard(dir) else { return };
     let prefs_path = dir.join(PREFS_FILE);
-    let mut prefs = std::fs::read_to_string(&prefs_path).map(|t| Prefs::from_json(&t)).unwrap_or_default();
+    let mut prefs = read_prefs(&prefs_path);
     prefs.startup.window_graphics = "auto".into();
     if let Err(e) = std::fs::write(&prefs_path, prefs.to_json()) {
         log::warn!("saving Window Graphics failed: {e}");
     }
-    let _ = std::fs::remove_file(dir.join(MARKER));
+    if let Err(e) = std::fs::remove_file(dir.join(MARKER))
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        log::warn!("removing the launch marker failed: {e}");
+    }
 }
 
 #[cfg(test)]
