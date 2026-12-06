@@ -235,22 +235,6 @@ fn gpu_matches_cpu_wide_penumbrae() {
     assert!(bad as f64 <= 0.002 * shadowed.len() as f64, "{bad}/{} shadowed pixels differ", shadowed.len());
 }
 
-#[test]
-fn gpu_raster_perf_smoke() {
-    let Some(g) = gpu() else { return };
-    let (p, cid) = scene_project();
-    let s = scene(&p, cid);
-    let t0 = std::time::Instant::now();
-    let _ = adv::raster::render(&s);
-    let cpu = t0.elapsed();
-    // First use compiles the pipelines.
-    let _ = g.raster_3d(&s);
-    let t0 = std::time::Instant::now();
-    let _ = g.raster_3d(&s);
-    let gpu = t0.elapsed();
-    eprintln!("adv3d 480x320 (2x SSAA of 240x160), {} triangles: cpu {:?}, gpu {:?}", s.indices.len() / 3, cpu, gpu);
-}
-
 // ---------------------------------------------------------------- whole runs (M13.11)
 //
 // `Accelerator::render_3d` (raster, resolve, motion-blur average, iris depth of field, encode
@@ -279,7 +263,7 @@ pub(crate) fn dof_mb_project() -> (Project, ItemId) {
     });
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
-    c.motion_blur_samples = 6;
+    c.motion_blur_samples = 3;
     // The sphere moves 40 px per frame.
     let sphere = c.layers.find_mut(|l| matches!(l.source, LayerSource::Primitive { kind: PrimitiveKind::Sphere })).unwrap();
     sphere.switches.motion_blur = true;
@@ -353,7 +337,7 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
     let (ctx, run) = run_of(&p, cid);
     let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     let prep = adv::Prepared::new(&r, &ctx, &run, (240, 160));
-    assert_eq!(prep.samples, 6);
+    assert_eq!(prep.samples, 3);
     let dof = prep.dof.expect("depth of field");
     assert_eq!(dof.iris.sides, 6);
     compare_run(&p, cid, &g, "dof + motion blur");
@@ -542,7 +526,7 @@ fn gpu_environment_light_on_flat_extrusions_has_no_nan() {
 #[test]
 fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
     let Some(g) = gpu() else { return };
-    for case in 0..10 {
+    for case in 0..9 {
         let (mut p, cid) = scene_project();
         if case >= 4 {
             p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;

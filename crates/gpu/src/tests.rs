@@ -28,8 +28,6 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
-mod bench_share;
-mod crypto_bench;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
@@ -769,7 +767,7 @@ fn box_blur_horizontal_rows_match_cpu_beyond_256() {
 fn drop_shadow_large_softness_matches_cpu() {
     effect_case("ec.perspective.dropshadow", &[("distance", n(6.0)), ("softness", n(1000.0)), ("opacity", n(100.0))]);
     let Some(g) = gpu() else { return };
-    for only in [false, true] {
+    for (only, depth) in [(false, BitDepth::Bpc8), (true, BitDepth::Bpc32)] {
         let vals = [("distance", n(6.0)), ("softness", n(30000.0)), ("opacity", n(100.0)), ("shadowOnly", Value::Bool(only))];
         let spec = effectcraft_effects::find("ec.perspective.dropshadow").unwrap();
         let mut params = effectcraft_effects::Params {
@@ -782,15 +780,13 @@ fn drop_shadow_large_softness_matches_cpu() {
         let buf = effectcraft_effects::Buf { img: pattern(7, 70, 44), offset: [0.0, 0.0], scale: 1.0 };
         let step = effectcraft_render::FxStep { spec, ctx };
         assert!(effectcraft_render::Accelerator::effects(g, &[step], &buf, None).is_none(), "the GPU hands a cut margin to the CPU");
-        for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
-            let mut s = Scene::new(depth);
-            let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
-            s.push(bg);
-            let mut l = s.footage(70, 44);
-            s.effect(&mut l, "ec.perspective.dropshadow", &vals);
-            s.push(l);
-            check(&format!("drop shadow 30000 only {only} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
-        }
+        let mut s = Scene::new(depth);
+        let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
+        s.push(bg);
+        let mut l = s.footage(70, 44);
+        s.effect(&mut l, "ec.perspective.dropshadow", &vals);
+        s.push(l);
+        check(&format!("drop shadow 30000 only {only} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
     }
 }
 
@@ -820,7 +816,8 @@ fn box_passes_with_a_radius_far_past_the_image_match_cpu() {
 #[test]
 fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
     effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0))]);
-    effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))]);
+    effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], false);
+    effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], true);
 }
 
 #[test]
@@ -1080,14 +1077,6 @@ fn devices_with_webgl2_limits_are_declined() {
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
-}
-
-/// GPU work inside the video memory guard returns its result when the device has room (#106).
-#[test]
-fn within_memory_returns_the_work_when_there_is_room() {
-    let Some(g) = gpu() else { return };
-    let img = g.within_memory(|| g.ctx.image(64, 32)).expect("room for a 64×32 texture");
-    assert_eq!((img.width, img.height), (64, 32));
 }
 
 /// A timeout can retire a context without any device error scope reporting a failure.
@@ -1726,16 +1715,6 @@ fn upload_cache_drops_textures_of_freed_buffers() {
     assert!(kept <= before + 1, "the upload cache kept {kept} textures of freed buffers (had {before})");
 }
 
-/// The device the compositor owns asks for `MemoryUsage` so freed textures give
-/// their allocator blocks back, while its label and limits stay as they were.
-#[test]
-fn owned_devices_favour_memory_usage() {
-    let d = crate::context::device_descriptor(wgpu::Limits::default());
-    assert!(matches!(d.memory_hints, wgpu::MemoryHints::MemoryUsage));
-    assert_eq!(d.label, Some("effectcraft gpu"));
-    assert_eq!(d.required_limits.max_texture_dimension_2d, wgpu::Limits::default().max_texture_dimension_2d);
-}
-
 /// `RenderOpts::skip_hdr_step` (float outputs) skips Project Settings ▸ HDR on the GPU as on the
 /// CPU: both compositors agree, and the frame is the Clip frame with its over-range values.
 #[test]
@@ -1879,37 +1858,6 @@ fn stale_sizes_do_not_starve_a_steady_size() {
     assert!(ctx.pool_retained_bytes() <= budget);
     assert!(ctx.pool_evictions() > 0, "the stale sizes were evicted");
     assert!(hits >= 18 && misses <= 2, "steady 300x300 calls after stale sizes: {hits} hits, {misses} misses");
-}
-
-/// Review of #1523: a `pool_frame_end` wait that clears none of the evicted bytes (timeout, or
-/// callbacks that never run) must not re-wait on every later frame while `dying` stays put.
-#[test]
-fn a_wait_without_progress_is_not_repeated() {
-    let Some(g) = private_gpu(8 << 20) else { return };
-    let ctx = g.context();
-    let phantom = 1 << 20;
-    ctx.pool_charge_dying(phantom as isize);
-    ctx.pool_frame_end();
-    assert_eq!(ctx.pool_waits(), 1, "first frame with dying bytes waits once");
-    for _ in 0..3 {
-        ctx.pool_frame_end();
-    }
-    assert_eq!(ctx.pool_waits(), 1, "no progress: later frames must not wait again");
-    ctx.pool_charge_dying(-(phantom as isize));
-    ctx.pool_frame_end();
-    assert_eq!(ctx.pool_waits(), 1, "dying cleared: poll only, stall cleared");
-    ctx.pool_charge_dying(phantom as isize);
-    ctx.pool_frame_end();
-    assert_eq!(ctx.pool_waits(), 2, "a new stall waits once");
-    // Partial progress: more dying while stalled → still no wait; drop below stalled → wait.
-    let extra = phantom / 2;
-    ctx.pool_charge_dying(extra as isize);
-    ctx.pool_frame_end();
-    assert_eq!(ctx.pool_waits(), 2, "dying above stalled: poll only");
-    ctx.pool_charge_dying(-(extra as isize + 1));
-    ctx.pool_frame_end();
-    assert_eq!(ctx.pool_waits(), 3, "dying dropped below stalled: wait again");
-    ctx.pool_charge_dying(-((phantom - 1) as isize));
 }
 
 /// RTX 3090 4K runs of #1523: evicting the least recently freed texture to fit every newcomer

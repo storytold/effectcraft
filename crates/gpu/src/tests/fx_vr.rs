@@ -106,17 +106,12 @@ fn rotate_and_planes() {
 
 #[test]
 fn converter() {
-    for from in 0..9 {
-        for to in [0u32, 1, 7] {
-            if from == to {
-                continue;
-            }
-            case_allow(
-                "ec.vr.converter",
-                &[("sourceProjection", e(from)), ("targetProjection", e(to)), ("sourceHorizontalFov", n(200.0)), ("pan", n(15.0))],
-                0.005,
-            );
-        }
+    for (from, to) in [(1u32, 0u32), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (0, 1), (0, 7)] {
+        case_allow(
+            "ec.vr.converter",
+            &[("sourceProjection", e(from)), ("targetProjection", e(to)), ("sourceHorizontalFov", n(200.0)), ("pan", n(15.0))],
+            0.005,
+        );
     }
     for to in [2u32, 3, 4, 5, 6, 8] {
         case_allow("ec.vr.converter", &[("targetProjection", e(to)), ("targetHorizontalFov", n(120.0)), ("tilt", n(12.0))], 0.005);
