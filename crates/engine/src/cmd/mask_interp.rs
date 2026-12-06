@@ -170,6 +170,7 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     if times.len() < 2 {
         return Err(bad(CMD, "nothing to track in that direction (at the layer's end)"));
     }
+    let truncated = super::track::analysis_times_truncated(comp, layer, dir, now, start, end, &times);
     let mg = layer.props.find_group(uid).ok_or_else(|| bad(CMD, "no mask"))?;
     let KV::Path(path) = mg.get("path").map(|pr| pr.value_at(layer.layer_time(times[0]))).unwrap_or(KV::Scalar(0.0)) else {
         return Err(bad(CMD, "the mask has no path"));
@@ -192,6 +193,10 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.mask_track_method = method;
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_mask_track(work, uid, dir, wait).map_err(EngineError::Other)?;
+    if truncated {
+        let message = format!("Tracking stops after {} frames: track again from the last tracked frame to go further", crate::warp::MAX_ANALYSIS_FRAMES);
+        s.events.push(crate::Event::Toast { message, error: false });
+    }
     let prog = s.mask_track_progress();
     Ok(json!({
         "mask": uid,
@@ -199,6 +204,8 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
         // The engine face tracking tries first (the classic one when the model finds no face).
         "faceModel": method.is_face().then(|| s.models.face().map_or(effectcraft_segment::CLASSICAL, |m| m.info().id)),
         "frames": times.len() - 1,
+        // Hit the frame cap: track again from the last frame to go further.
+        "truncated": truncated,
         "start": times[0].seconds(),
         "end": times.last().map(|t| t.seconds()),
         "running": s.is_mask_tracking(),
