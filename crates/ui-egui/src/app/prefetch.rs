@@ -667,7 +667,8 @@ impl EffectcraftApp {
     /// frames are half floats, twice the bytes of 8-bit ones).
     fn frame_bytes(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> f64 {
         let side = |n: u32| (n as f64 * scale).ceil().max(1.0);
-        side(comp.width) * side(comp.height) * frames::frame_pixel_bytes(&self.session.project.settings) as f64
+        let pixel = if self.f16_viewer_frames() { frames::F16_PIXEL_BYTES } else { 4 };
+        side(comp.width) * side(comp.height) * pixel as f64
     }
 
     /// Frames rendered at once by a preview or idle caching: the lanes (in the browser the frame

@@ -62,10 +62,11 @@ impl EffectcraftApp {
         self.viewer_bake.id()
     }
 
-    /// The display pass's pipelines on egui-wgpu's device, made the first time (desktop; the
-    /// browser's viewer converts on the CPU for now). `None` without a device.
+    /// The display pass's pipelines on egui-wgpu's device, made the first time. `None` without a
+    /// device, and in the browser until the device has accepted them. (The browser runs only its
+    /// half-float frames through it, see `viewer_tools::draw_through_pass`.)
     pub(crate) fn display_gpu(&mut self) -> Option<Arc<crate::display_gpu::DisplayGpu>> {
-        if cfg!(target_arch = "wasm32") || self.display_gpu_failed {
+        if self.display_gpu_failed {
             return None;
         }
         if self.display_gpu.is_none() {
@@ -78,7 +79,16 @@ impl EffectcraftApp {
                 }
             }
         }
-        self.display_gpu.clone()
+        match self.display_gpu.as_ref()?.accepted() {
+            Some(true) => self.display_gpu.clone(),
+            Some(false) => {
+                self.display_gpu = None;
+                self.display_gpu_failed = true;
+                None
+            }
+            // (the CPU pass meanwhile)
+            None => None,
+        }
     }
 
     /// The viewer's Resolution: the active composition's (saved with the project).
@@ -218,6 +228,16 @@ impl EffectcraftApp {
         self.request_frame_with(comp, frame, scale, frames::Frames::request_background);
     }
 
+    /// Whether viewer frames are half floats now (32 bpc, see [`frames::f16_frames`]). Not while
+    /// the browser's viewer draws plainly ([`Self::gpu_display`]): its GPU compositor then keeps
+    /// frames on the GPU as 8-bit textures finished with the HDR step, and the frame workers send
+    /// 8-bit frames too, so playback there stays as fast as before. With exposure, a channel
+    /// view, a region of interest or the Extended Viewer the frames are half floats, so exposure
+    /// acts on the full range.
+    pub(crate) fn f16_viewer_frames(&self) -> bool {
+        frames::f16_frames(&self.session.project.settings) && !self.gpu_display()
+    }
+
     /// Render options of viewer frames of `comp` at `scale`.
     pub fn frame_opts(&self, comp: ItemId, scale: f64) -> RenderOpts {
         let (draft, _) = self.session.state.viewer.fast_previews.render(self.ui.viewer.interacting || self.ui.viewer.property_interacting);
@@ -233,8 +253,8 @@ impl EffectcraftApp {
             nested_switches: self.session.prefs.general.switches_affect_nested_comps,
             draft_shadows: self.session.prefs.three_d.realtime_shadows,
             // 32 bpc: half-float frames without the HDR step; the display pass applies it after
-            // the viewer's exposure (#2797).
-            skip_hdr_step: frames::f16_frames(&self.session.project.settings),
+            // the viewer's exposure (#2797, #3346).
+            skip_hdr_step: self.f16_viewer_frames(),
             proxy: Default::default(),
         }
     }

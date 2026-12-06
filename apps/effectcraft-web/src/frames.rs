@@ -25,7 +25,7 @@ use std::sync::Arc;
 use effectcraft_engine::offload::footage_files;
 use effectcraft_engine::remote::{FrameMsg, FrameReply, FrameServer, Mirror};
 use effectcraft_gpu::Gpu;
-use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob};
+use effectcraft_ui_egui::frames::{RemoteDone, RemoteFrame, RemoteFrames, RemoteJob, RemotePixels};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
@@ -185,7 +185,7 @@ impl RemoteFrames for WebFrames {
                     match crate::diskcache::read(k).await {
                         Some(f) => {
                             STATE.with(|s| s.borrow_mut().disk_hits += 1);
-                            done(Ok(RemoteFrame { width: f.width, height: f.height, rgba: f.rgba, ms: 0.0 }));
+                            done(Ok(f));
                         }
                         None => WebFrames.render(job, done),
                     }
@@ -213,17 +213,25 @@ fn on_message(index: u32, json: JsValue, bytes: JsValue, error: JsValue) {
         }
         let reply: FrameReply = serde_json::from_str(&json.as_string()?).ok()?;
         match reply {
-            FrameReply::Frame { id, width, height, ms, passes, gpu, layer_misses, layer_hits } => {
+            FrameReply::Frame { id, width, height, ms, passes, gpu, half, layer_misses, layer_hits } => {
                 crate::diskcache::note_layers(&layer_misses, &layer_hits);
                 let (_, d) = w.busy.take_if(|b| b.0 == id)?;
-                let rgba = bytes.dyn_into::<js_sys::Uint8Array>().map(|b| b.to_vec()).unwrap_or_default();
+                let bytes = bytes.dyn_into::<js_sys::Uint8Array>().ok();
+                let pixels = match bytes {
+                    // Half floats (binary16, little-endian like wasm32) are copied as they are.
+                    Some(b) if half => {
+                        RemotePixels::F16(js_sys::Uint16Array::new_with_byte_offset_and_length(&b.buffer(), b.byte_offset(), b.length() / 2).to_vec())
+                    }
+                    Some(b) => RemotePixels::Rgba8(b.to_vec()),
+                    None => RemotePixels::Rgba8(vec![]),
+                };
                 st.rendered += 1;
                 st.last_ms = ms;
                 if gpu {
                     st.gpu_frames += 1;
                     st.last_passes = passes;
                 }
-                Some((d, Ok(RemoteFrame { width, height, rgba, ms })))
+                Some((d, Ok(RemoteFrame { width, height, pixels, ms })))
             }
             FrameReply::Failed { id, error, .. } => {
                 st.failed += 1;
@@ -339,6 +347,8 @@ pub fn worker_frame_check(params: JsValue) -> js_sys::Promise {
             };
             let t = time.map(effectcraft_engine::time::Tick::from_seconds_f64).unwrap_or_else(|| s.time());
             let mut opts = app.frame_opts(comp, scale);
+            // Both sides 8-bit (a 32 bpc frame with the viewer's exposure would be half floats).
+            opts.skip_hdr_step = false;
             opts.backend = match backend.as_str() {
                 "cpu" => effectcraft_engine::render::Backend::Cpu,
                 "auto" => effectcraft_engine::render::Backend::Auto,
@@ -366,9 +376,9 @@ pub fn worker_frame_check(params: JsValue) -> js_sys::Promise {
                 Box::new(move |r: Result<RemoteFrame, String>| {
                     let Some((resolve, reject, (w, h, want), t0)) = CHECKS.with(|c| c.borrow_mut().remove(&id)) else { return };
                     match r {
-                        Ok(f) if (f.width, f.height) == (w, h) && f.rgba.len() == want.len() => {
+                        Ok(RemoteFrame { width, height, pixels: RemotePixels::Rgba8(rgba), ms }) if (width, height) == (w, h) && rgba.len() == want.len() => {
                             let (mut max, mut sum, mut over) = (0u32, 0u64, 0u64);
-                            for (a, b) in f.rgba.iter().zip(&want) {
+                            for (a, b) in rgba.iter().zip(&want) {
                                 let d = (*a as i32 - *b as i32).unsigned_abs();
                                 max = max.max(d);
                                 sum += d as u64;
@@ -377,8 +387,8 @@ pub fn worker_frame_check(params: JsValue) -> js_sys::Promise {
                             let n = want.len().max(1) as f64;
                             let c = ((h / 2 * w + w / 2) * 4) as usize;
                             let v = json!({"width": w, "height": h, "maxDiff": max, "meanDiff": sum as f64 / n, "over4": over as f64 / n,
-                                           "workerMs": f.ms, "wallMs": js_sys::Date::now() - t0, "gpuFrames": stats()["gpuFrames"],
-                                           "center": [&f.rgba[c..c + 4], &want[c..c + 4]]});
+                                           "workerMs": ms, "wallMs": js_sys::Date::now() - t0, "gpuFrames": stats()["gpuFrames"],
+                                           "center": [&rgba[c..c + 4], &want[c..c + 4]]});
                             let _ = resolve.call1(&JsValue::NULL, &JsValue::from_str(&v.to_string()));
                         }
                         Ok(f) => {
@@ -478,8 +488,8 @@ pub async fn worker_frame(json: String) {
     let (files, virtual_id) = SERVER.with(|c| c.borrow_mut().as_mut().map(|s| (s.take_files(), s.virtual_id().cloned())).unwrap_or_default());
     for (r, px) in replies {
         post_reply(&r, px.as_deref());
-        if let (FrameReply::Frame { width, height, .. }, Some(px), Some(key), Some(files)) = (&r, &px, &disk, &files) {
-            let Some(entry) = effectcraft_engine::render::disk_cache::frame_entry(*width, *height, px, files, virtual_id.as_deref()) else { continue };
+        if let (FrameReply::Frame { width, height, half, .. }, Some(px), Some(key), Some(files)) = (&r, &px, &disk, &files) {
+            let Some(entry) = effectcraft_engine::remote::disk_entry(*half, *width, *height, px, files, virtual_id.as_deref()) else { continue };
             let name = format!("{key}.ecc");
             match JsFuture::from(crate::diskcache::cache_write(&name, js_sys::Uint8Array::from(&entry[..]))).await {
                 Ok(n) => post_reply(&FrameReply::Stored { key: key.clone(), bytes: n.as_f64().unwrap_or(entry.len() as f64) as u64, layer: false }, None),

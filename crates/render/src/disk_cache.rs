@@ -1638,18 +1638,37 @@ pub fn frame_entry(width: u32, height: u32, rgba: &[u8], files: &ReadFiles, virt
     Some(seal_format(Kind::Frame, FORMAT_RGBA8_FILES, &with_files(&files, encode_frame(width, height, rgba))))
 }
 
+/// [`frame_entry`] for a half-float frame (a 32 bpc frame rendered without the HDR step).
+pub fn frame_entry_f16(width: u32, height: u32, rgba: &[u16], files: &ReadFiles, virtual_id: Option<VirtualFileId<'_>>) -> Option<Vec<u8>> {
+    if rgba.len() as u64 != width as u64 * height as u64 * 4 {
+        return None;
+    }
+    let files = EntryFiles::of(files, virtual_id)?;
+    Some(seal_format(Kind::Frame, FORMAT_F16_FILES, &with_files(&files, encode_frame_f16(width, height, rgba))))
+}
+
 /// The frame of a sealed entry's bytes, if its source files are unchanged. `None` when damaged,
 /// of another format, or made of files that changed since: a miss, to be rendered again.
 pub fn read_frame_entry(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<Frame8> {
-    let payload = verify(data, Kind::Frame)?;
-    if data.get(5) != Some(&FORMAT_RGBA8_FILES) {
+    read_entry_of(data, FORMAT_RGBA8_FILES, virtual_id, decode_frame)
+}
+
+/// [`read_frame_entry`] for an entry of [`frame_entry_f16`].
+pub fn read_frame_entry_f16(data: &[u8], virtual_id: Option<VirtualFileId<'_>>) -> Option<FrameF16> {
+    read_entry_of(data, FORMAT_F16_FILES, virtual_id, decode_frame_f16)
+}
+
+fn read_entry_of<T>(data: &[u8], format: u8, virtual_id: Option<VirtualFileId<'_>>, decode: fn(&[u8]) -> Option<T>) -> Option<T> {
+    // (the format first: an entry of the other format is not checksummed for nothing)
+    if data.get(5) != Some(&format) {
         return None;
     }
+    let payload = verify(data, Kind::Frame)?;
     let (files, pixels) = EntryFiles::decode(payload)?;
     if !files.unchanged(virtual_id) {
         return None;
     }
-    decode_frame(pixels)
+    decode(pixels)
 }
 
 /// A sealed layer-buffer entry with the source files it was made of: what the browser's frame

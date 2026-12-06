@@ -54,6 +54,10 @@ sys-locale = { workspace = true }
 craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+# Awaits the display pass's error scopes in the browser.
+wasm-bindgen-futures = "0.4"
+
 [features]
 # Tests only, never enable in a product: Settings ▸ General ▸ Language ▸ Match System resolves to
 # English, so English label lookups pass on any system language (#3244). The self dev-dependency
