@@ -10,89 +10,43 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | Claude Code and other MCP clients | the open window while the ArtCraft Launcher lets agents use EffectCraft, otherwise headless |
+| **MCP** (`effectcraft-cli mcp`) | MCP clients | no |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
 
 While the desktop app is open, a `.ecproj` saved by another process (CLI, headless MCP, an editor)
 is detected by the project watcher (1 s while the window is in front, 5 s otherwise) and reloaded
 into the running session once it is clean and idle. Unsaved GUI work is never discarded: the change
-is held and the status line asks for File ▸ Revert. Prefer the open window (below) for agent edits
-so they apply directly to the live session instead of going through a file round-trip.
-
-## Agents in the open window
-
-The ArtCraft Launcher has one switch for every Craft app: **Settings › AI agents › Let AI agents
-use Craft apps**. Turning it on registers the suite once in your MCP clients (Claude Desktop,
-Claude Code, Cursor, LM Studio). EffectCraft writes no client configuration of its own. While the
-switch names EffectCraft (behind the suite's `AI-MCP` flag):
-
-- **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token and
-  publishes where in its settings folder (`agent-connection.json`, which holds the port, the
-  process id and the token file, but no secret). When the switch turns off, it stops at once and
-  removes the file. A file left behind by a crash is removed at the next start. This is the shared
-  `craft_automation::agents::AgentLink`; see [control-protocol.md](control-protocol.md#agents-channel).
-- **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
-  port and no token, and EffectCraft may start, quit or change port while the client stays
-  connected. The CLI checks that the window holds the token before it sends anything (challenge
-  handshake). While agents aren't let in, the session runs headless. While they are and EffectCraft
-  is closed, the closed-app choice below decides. A session that went headless stays headless.
-- **When EffectCraft is closed**, Settings › AI Agents decides:
-  - start EffectCraft and wait (the default);
-  - use a session without a window, with the agent folders;
-  - report "EffectCraft isn't running: open it, then try again."
-
-  `--when-closed launch|headless|error` overrides the setting for one session, and `--headless`
-  never uses the window. So do `--autosave` and the project options (`--project`, `--demo`,
-  `--empty`).
-- **Agent folders.** Agent requests open files only from the agent folders and save only into
-  them, in the window too: the Automation Read and Write Folders on the Agents page, or
-  `Documents/ArtCraft/Agents/EffectCraft` (created when first used) when they are empty. The checks
-  are the same as for `--automation-read-root` / `--automation-write-root` (see
-  [MCP conventions](mcp.md#confining-file-access)). They cover each command an agent runs, and the
-  commands its queued keys and clicks run until they have been applied. A screenshot or frame
-  without a file comes back inline. A project an agent opens reads its footage only inside the
-  agent folders, as a headless session does: footage outside them shows as missing until the person
-  opens a project themselves. A folder that can't be used means no file access, never
-  unrestricted access, and the Agents page says why. The `agent_folders` tool names the folders the
-  session really uses. Agents can't change the agent settings; only the person can.
-  `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
-  they must pass both those and the window's agent folders.
-- **Settings › AI Agents** (shown with the `AI-MCP` flag) has the launcher's state, the port agents
-  connect on, Control Port, the two folders and the closed-app choice. These settings are saved as
-  you change them, in `agents.json` in the settings folder, where `effectcraft-cli mcp` reads them.
-  Browse… doesn't open a folder picker on this page yet: type the path.
-
-What the person does in the window is never confined. `--control` (below) is separate: it keeps
-its own channel for the whole run, and the Agents page then says the launch options manage the
-connection.
+is held and the status line asks for File ▸ Revert.
 
 ## MCP setup
 
-Build once with `cargo build --release -p effectcraft-cli`, then register the server. For Claude
-Code, add a `.mcp.json` at the project root:
+Build once with `cargo build --release -p effectcraft-cli`, then register the server with your
+agent tool as a stdio MCP server ([mcp.md](mcp.md#setup)):
 
 ```json
 {
   "mcpServers": {
     "effectcraft": {
       "command": "/path/to/effectcraft/target/release/effectcraft-cli",
-      "args": ["mcp"]
+      "args": ["mcp", "--headless",
+               "--automation-read-root", "/path/to/inputs",
+               "--automation-write-root", "/path/to/outputs"]
     }
   }
 }
 ```
 
+The agent reads files only under a read or write root and writes only under a write root
+([MCP conventions](mcp.md#confining-file-access)).
+
 This repository ships a ready-made [`.mcp.json`](../.mcp.json): `effectcraft` (headless, demo
-project loaded) and `effectcraft-app` (bridged to a desktop app started with `--control 9877`). Both
-run through `cargo run --release`, so the first start compiles; run
-`cargo build --release -p effectcraft-cli` once beforehand to avoid an MCP startup timeout.
+project loaded, no automation roots, so it opens and saves no file) and `effectcraft-app` (bridged
+to a desktop app started with `--control 9877`). Both run through `cargo run --release`, so the
+first start compiles; run `cargo build --release -p effectcraft-cli` once beforehand to avoid an
+MCP startup timeout.
 
-You can also register it from the command line:
-`claude mcp add effectcraft -- /path/to/target/release/effectcraft-cli mcp`. Other clients (Claude
-Desktop, Cursor and the like) take the same `command` and `args`.
-
-- **Headless** (`["mcp"]`): an in-process session with no window. Add `"--demo"` or
+- **Headless** (`["mcp", "--headless", ...]` with the roots): an in-process session with no window. Add `"--demo"` or
   `"--project", "file.ecproj"` to start with content. Startup is instant. It renders on the CPU
   unless you add `"--gpu"` (`["mcp", "--gpu"]`), which attaches the GPU compositor on a device of
   its own; if no adapter is usable the server says why and exits. `get_project`'s `renderer`
@@ -100,8 +54,8 @@ Desktop, Cursor and the like) take the same `command` and `args`.
 - **Bridge** (`["mcp", "--bridge", "9877"]`, deprecated): drives a running `effectcraft --control 9877`,
   so you see every change live. Bridge mode adds `screenshot` and the `ui_*` tools. It signs in with
   the token the app keeps for that port ([control-protocol.md](control-protocol.md#authentication)),
-  so run it as the same user as the app. Plain `mcp`
-  reaches the open window by itself (see above); `mcp --bridge` prints a deprecation line and will be
+  so run it as the same user as the app.
+  `mcp --bridge` prints a deprecation line and will be
   removed in a later release.
 
 After a broken connection, the bridge retries explicitly read-only control queries once.
@@ -121,9 +75,9 @@ The release packages ship `effectcraft-cli` alongside the desktop app, so no bui
 
 ```sh
 # Windows (PowerShell), default install folder
-claude mcp add effectcraft -- "$env:LOCALAPPDATA\Programs\ArtCraft\EffectCraft\effectcraft-cli.exe" mcp
+& "$env:LOCALAPPDATA\Programs\ArtCraft\EffectCraft\effectcraft-cli.exe" mcp --headless --automation-read-root DIR --automation-write-root DIR
 # Linux, or macOS with the CLI unzipped onto PATH
-claude mcp add effectcraft -- effectcraft-cli mcp
+effectcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
 ```
 
 The server speaks JSON-RPC 2.0 over stdio, one message per line, and supports MCP protocol versions

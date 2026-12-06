@@ -1,12 +1,41 @@
 # MCP conventions
 
-Run `effectcraft-cli mcp`: it reaches the open EffectCraft window while the ArtCraft Launcher's
-Settings › AI agents switch lets agents use EffectCraft, runs headless while it doesn't, and
-follows the closed-app choice while it does and EffectCraft is closed
-([agents.md](agents.md#agents-in-the-open-window)). `--headless` always runs headless, and
-`--when-closed launch|headless|error` chooses what happens while EffectCraft is closed.
-`effectcraft-cli mcp --bridge 9877` (deprecated) still drives a desktop app started with
-`--control 9877`.
+## Setup
+
+Build the CLI once (release packages ship `effectcraft-cli` too; [agents.md](agents.md#from-an-installed-release)
+lists where):
+
+```sh
+cargo build --release -p effectcraft-cli
+```
+
+Then register it with your agent tool as an MCP server over stdio:
+
+```sh
+effectcraft-cli mcp --headless --automation-read-root DIR --automation-write-root DIR
+```
+
+Most MCP clients take a configuration like this one:
+
+```json
+{
+  "mcpServers": {
+    "effectcraft": {
+      "command": "/path/to/effectcraft/target/release/effectcraft-cli",
+      "args": ["mcp", "--headless",
+               "--automation-read-root", "/path/to/inputs",
+               "--automation-write-root", "/path/to/outputs"]
+    }
+  }
+}
+```
+
+The session has no window and holds its project in memory. The agent reads files only under a read
+or write root and writes only under a write root ([Confining file access](#confining-file-access));
+without roots the server starts but opens and saves no file. Add `--demo` or
+`--project file.ecproj` (inside a root) to start with content, `--autosave` to keep unsaved work
+([agents.md](agents.md#keeping-headless-work-across-restarts)) and `--gpu` to render on the GPU.
+`effectcraft-cli mcp --bridge 9877` (deprecated) drives a desktop app started with `--control 9877`.
 
 `agent_folders` (no arguments) names the folders the session's file commands may use:
 `read_folder` and `write_folder`, or `unrestricted: true` for the deprecated `--bridge` started
@@ -14,11 +43,10 @@ without automation roots.
 
 ## Confining file access
 
-`--automation-read-root DIR` and `--automation-write-root DIR` (as in PhotoCraft; read roots are
-repeatable, and several write roots need `--headless`, since plain `mcp` takes one) confine what the agent can reach: files are read only under a read or write root and
+`--automation-read-root DIR` and `--automation-write-root DIR` (as in PhotoCraft; both are
+repeatable with `--headless`) confine what the agent can reach: files are read only under a read or write root and
 written only under a write root; with no write root nothing is written. A session without a window
-is always confined, as in every Craft app: a direction without a root (or, on plain `mcp`, without
-an agent folder) grants nothing, so `mcp --headless` without roots opens and saves no file. Every engine command
+is always confined, as in every Craft app: a direction without a root grants nothing, so `mcp --headless` without roots opens and saves no file. Every engine command
 (`execute_command`, `command_run`, each `batch` step) is checked before it runs: its file
 parameters must be absolute paths inside the roots (symbolic links resolved, no `..`), and so must
 any other absolute path in its parameters. Save, Increment and Save and rendering the Render

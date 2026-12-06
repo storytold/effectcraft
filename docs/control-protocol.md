@@ -91,26 +91,6 @@ TOKEN=$(cat ~/.config/effectcraft/control/9877.token)   # macOS: ~/Library/Appli
 printf '{"id":"a","method":"auth","params":{"token":"%s"}}\n{"id":1,"method":"engine.execute","params":{"command":"comp.new","params":{"name":"A"}}}\n' "$TOKEN" | nc 127.0.0.1 9877
 ```
 
-## Agents channel
-
-While the ArtCraft Launcher's switch names EffectCraft, the window serves a second channel for
-agents ([agents.md](agents.md#agents-in-the-open-window)), on a port of its own or the Control Port
-of Settings › AI Agents. It speaks the same methods with these differences:
-
-- **Authentication.** Each connection signs in first with the challenge handshake of the Craft apps'
-  shared control server (`craft_automation::server`): `auth.challenge {clientNonce}` is answered with
-  `{serverNonce, serverProof}`, and the client checks the proof before it sends
-  `auth {proof}`. Both proofs are HMACs of the token in `agent-control.token`, named by
-  `agent-connection.json` in the settings folder. Nothing else is answered before then.
-- **Limits.** The shared server's: requests up to 1 MiB, at most 16 connections, 10 s to sign in.
-- **Agent folders.** Each request runs inside the agent folders: engine and menu commands are
-  checked before they run, and so are the commands the input it queues runs until that input has
-  been applied. `ui.screenshot` and `render.frame` write a file only inside the write folder, and
-  without `path` they come back inline (`png`, base64). `agent.folders` names the folders.
-  `agents.settings` with changes is refused.
-
-`ui.screenshot {base64: true}` without a `path` returns the PNG inline on this channel too.
-
 ## Engine
 
 | Method | Params | Result |
