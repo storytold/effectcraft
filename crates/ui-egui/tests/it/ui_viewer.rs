@@ -1978,31 +1978,30 @@ fn puppet_click_adds_a_pin_at_the_click_and_the_next_drag_is_its_own_step() {
 #[test]
 fn puppet_starch_drag_on_a_deformed_mesh_rests_where_a_click_would() {
     let near = |a: [f64; 2], b: [f64; 2], tol: f64| (a[0] - b[0]).abs() < tol && (a[1] - b[1]).abs() < tol;
-    for tool in [Tool::PuppetStarch] {
-        let (mut h, id) = puppet_tool_harness(tool);
-        let s = &mut h.state_mut().session;
-        s.execute("puppet.addPin", json!({"layer": id, "position": [10, 40]})).unwrap();
-        let b = s.execute("puppet.addPin", json!({"layer": id, "position": [70, 40]})).unwrap()["pin"].as_u64().unwrap();
-        // Stretch the Box to the right (not a plain shift, so a Starch pin's stiffness changes the
-        // deformation): comp (380, 180), layer (100, 40), is on the stretched art.
-        s.execute("puppet.movePin", json!({"layer": id, "pin": b, "position": [130, 40]})).unwrap();
-        h.run_steps(3);
-        let rest_of_new = |h: &mut Harness<'_, EffectcraftApp>| {
-            let pins = puppet_pins(h, id);
-            assert_eq!(pins.len(), 3, "{tool:?}: one new pin: {pins:?}");
-            pins[2].1
-        };
-        let release = screen(&h, [380.0, 180.0]);
-        click(&mut h, release);
-        let clicked = rest_of_new(&mut h);
-        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-        h.run_steps(2);
-        let press = screen(&h, [360.0, 180.0]);
-        hold_drag(&mut h, press, release, Default::default());
-        let dragged = rest_of_new(&mut h);
-        assert!(near(dragged, clicked, 0.25), "{tool:?}: the drag rests where the click does: {dragged:?} vs {clicked:?}");
-        assert!(!near(dragged, [100.0, 40.0], 1.5), "{tool:?}: not at the deformed release point: {dragged:?}");
-    }
+    let tool = Tool::PuppetStarch;
+    let (mut h, id) = puppet_tool_harness(tool);
+    let s = &mut h.state_mut().session;
+    s.execute("puppet.addPin", json!({"layer": id, "position": [10, 40]})).unwrap();
+    let b = s.execute("puppet.addPin", json!({"layer": id, "position": [70, 40]})).unwrap()["pin"].as_u64().unwrap();
+    // Stretch the Box to the right (not a plain shift, so a Starch pin's stiffness changes the
+    // deformation): comp (380, 180), layer (100, 40), is on the stretched art.
+    s.execute("puppet.movePin", json!({"layer": id, "pin": b, "position": [130, 40]})).unwrap();
+    h.run_steps(3);
+    let rest_of_new = |h: &mut Harness<'_, EffectcraftApp>| {
+        let pins = puppet_pins(h, id);
+        assert_eq!(pins.len(), 3, "{tool:?}: one new pin: {pins:?}");
+        pins[2].1
+    };
+    let release = screen(&h, [380.0, 180.0]);
+    click(&mut h, release);
+    let clicked = rest_of_new(&mut h);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    let press = screen(&h, [360.0, 180.0]);
+    hold_drag(&mut h, press, release, Default::default());
+    let dragged = rest_of_new(&mut h);
+    assert!(near(dragged, clicked, 0.25), "{tool:?}: the drag rests where the click does: {dragged:?} vs {clicked:?}");
+    assert!(!near(dragged, [100.0, 40.0], 1.5), "{tool:?}: not at the deformed release point: {dragged:?}");
 }
 
 /// On a layer cut into two pieces, each with its own mesh, a press-drag with the Starch or Overlap

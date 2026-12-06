@@ -150,16 +150,15 @@ fn changing_a_light_to_environment_undoes_and_redoes() {
 #[test]
 fn the_other_light_types_are_created_and_kept() {
     let mut h = harness();
-    for k in [LightKind::Spot] {
-        invoke(&mut h, "layer.newLight", json!({}));
-        choose(&mut h, k);
-        ok(&mut h);
-        let id = last_layer(&h);
-        assert_eq!(kind(&h, id), k);
-        reopen(&mut h, id);
-        ok(&mut h);
-        assert_eq!(kind(&h, id), k, "{} kept on reopening", k.label());
-    }
+    let k = LightKind::Spot;
+    invoke(&mut h, "layer.newLight", json!({}));
+    choose(&mut h, k);
+    ok(&mut h);
+    let id = last_layer(&h);
+    assert_eq!(kind(&h, id), k);
+    reopen(&mut h, id);
+    ok(&mut h);
+    assert_eq!(kind(&h, id), k, "{} kept on reopening", k.label());
 }
 
 #[test]
