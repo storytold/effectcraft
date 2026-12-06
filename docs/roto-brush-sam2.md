@@ -183,8 +183,9 @@ session, and `roto.status` reports `tracker.device` (the GPU's name, or `CPU`).
 | A click on an encoded frame | 0.10 s | 0.10 s (CPU when measured) |
 
 The GPU column was measured while the decoder still ran on the CPU; it now runs on the GPU too (see
-[What stays on the CPU](#what-stays-on-the-cpu)). On an RTX 5090 (Vulkan) with a synthetic Tiny checkpoint, a tracked frame
-went from TBD ms to TBD ms with one memory frame and from TBD ms to TBD ms with seven, and a click from TBD ms to TBD ms.
+[What stays on the CPU](#what-stays-on-the-cpu)). On an RTX 5090 (Vulkan) with a synthetic Tiny checkpoint (median of 7
+rounds), that took a tracked frame from 141 ms to 37 ms with one memory frame and from 170 ms to 66 ms with seven, and a
+click on a 1080p frame from 69 ms to 9 ms; the decoder alone went from about 57 ms to 4 ms.
 A 300-frame clip takes about 21 minutes on the CPU. The CPU numbers came down from 3.4 s per encode at the start of the speed
 work (parallel GELU and bias add, cached position encodings, pooling without permutes); chunking the attention queries was
 tried and did not help. The GPU kernels (`crates/sam2/src/gpu`) are tested against CPU definitions and PyTorch: the
