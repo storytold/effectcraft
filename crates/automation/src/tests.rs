@@ -526,8 +526,15 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
                 "render.frame" => render_frame(&session, p),
                 "ui.screenshot" => {
                     let png = crate::encode_png(8, 8, vec![128; 256], 0).unwrap();
-                    std::fs::write(p["path"].as_str().unwrap(), png).unwrap();
-                    json!({"ok": true, "result": {"path": p["path"]}})
+                    match p["path"].as_str() {
+                        Some(path) => {
+                            std::fs::write(path, png).unwrap();
+                            json!({"ok": true, "result": {"path": path}})
+                        }
+                        // `base64: true`: the PNG inline, as the app answers it.
+                        None if p["base64"] == true => json!({"ok": true, "result": {"png": base64::encode(&png)}}),
+                        None => json!({"ok": false, "error": "ui.screenshot: give `path` or `base64`"}),
+                    }
                 }
                 "ui.key" => json!({"ok": true, "result": null}),
                 m => json!({"ok": false, "error": format!("unknown method `{m}`")}),
@@ -543,7 +550,7 @@ fn fake_app_with(render_frame: fn(&Session, &Value) -> Value) -> u16 {
 #[test]
 fn bridge_forwards_to_control_channel() {
     let port = fake_app();
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     let r = rpc(&mut s, 1, "initialize", json!({}));
     assert!(r["serverInfo"]["title"].as_str().unwrap().contains("bridge"));
     let names: Vec<String> =
@@ -570,8 +577,8 @@ fn bridge_forwards_to_control_channel() {
 
 #[test]
 fn bridge_rejects_non_loopback() {
-    assert!(Backend::bridge("10.0.0.1:9877").is_err());
-    assert!(Backend::bridge("localhost:9877").is_ok());
+    assert!(Backend::bridge("10.0.0.1:9877", crate::SignIn::None).is_err());
+    assert!(Backend::bridge("localhost:9877", crate::SignIn::None).is_ok());
 }
 
 /// The app applies the first request but loses its reply. The next connection can be either
@@ -591,6 +598,9 @@ fn lost_reply_server(first_reply: Option<&'static str>) -> (String, std::thread:
             let request: Value = serde_json::from_str(&input).unwrap();
             let result = if request["method"] == "engine.execute" {
                 mutations += 1;
+                if request["params"]["command"] == "script.run" {
+                    effectcraft_script::install(&mut session);
+                }
                 session.execute(request["params"]["command"].as_str().unwrap(), request["params"]["params"].clone()).unwrap()
             } else if request["method"] == "ui.inspect" || (request["method"] == "ui.playback" && request["params"]["action"] == "status") {
                 json!({"mutations": mutations, "requests": attempt + 1, "comps": session.project.comps().count()})
@@ -611,7 +621,7 @@ fn lost_reply_server(first_reply: Option<&'static str>) -> (String, std::thread:
 #[test]
 fn bridge_does_not_replay_a_mutation_when_its_reply_is_lost() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.exec("comp.new", json!({"width": 64, "height": 48, "duration": 1})).unwrap_err();
     assert!(error.to_string().contains("outcome is unknown"), "{error}");
     let state = backend.control("ui.inspect", json!({})).unwrap();
@@ -623,17 +633,40 @@ fn bridge_does_not_replay_a_mutation_when_its_reply_is_lost() {
 #[test]
 fn bridge_retries_read_only_queries_after_a_lost_reply() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let state = backend.control("ui.inspect", json!({})).unwrap();
     assert_eq!(state["requests"], 2);
     assert_eq!(state["mutations"], 0);
     worker.join().unwrap();
 }
 
+/// A server timeout is not a script rollback: the same project survives a follow-up query.
+#[test]
+fn bridge_script_server_timeout_reports_unknown_outcome_without_replaying() {
+    let (addr, worker) = lost_reply_server(Some(r#"{"id":1,"ok":false,"error":"timeout"}"#));
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
+    let error = backend
+        .exec(
+            "script.run",
+            json!({"code":
+                "app.beginUndoGroup('Title'); var c = app.project.items.addComp('Title', 640, 360, 1, 5, 30); \
+                 for (var i=0; i<12; i++) { var t=c.layers.addText('Line '+i); \
+                 var p=t.property('ADBE Transform Group').property('ADBE Opacity'); \
+                 p.setValueAtTime(0,0); p.setValueAtTime(1,100); } app.endUndoGroup(); c.numLayers;"
+            }),
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("outcome is unknown"), "{error}");
+    let state = backend.control("ui.inspect", json!({})).unwrap();
+    assert_eq!(state["mutations"], 1, "a timed-out script must not be replayed");
+    assert_eq!(state["comps"], 1, "the timeout must not replace or roll back the project");
+    worker.join().unwrap();
+}
+
 #[test]
 fn bridge_reports_unknown_outcome_after_a_malformed_mutation_reply() {
     let (addr, worker) = lost_reply_server(Some("{invalid reply"));
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.exec("comp.new", json!({"width": 64, "height": 48, "duration": 1})).unwrap_err();
     let message = error.to_string();
     assert!(message.contains("outcome is unknown") && message.contains("bad reply"), "{message}");
@@ -644,7 +677,7 @@ fn bridge_reports_unknown_outcome_after_a_malformed_mutation_reply() {
 #[test]
 fn bridge_does_not_assume_an_unknown_method_is_read_only() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let error = backend.control("future.customOperation", json!({})).unwrap_err();
     assert!(error.to_string().contains("outcome is unknown"), "{error}");
     assert_eq!(backend.control("ui.inspect", json!({})).unwrap()["mutations"], 1);
@@ -655,7 +688,7 @@ fn bridge_does_not_assume_an_unknown_method_is_read_only() {
 fn bridge_playback_edits_and_default_toggle_are_not_replayed() {
     for params in [json!({}), json!({"action": "toggle"}), json!({"action": "play"}), json!({"action": "stop"})] {
         let (addr, worker) = lost_reply_server(None);
-        let mut backend = Backend::bridge(&addr).unwrap();
+        let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
         let error = backend.control("ui.playback", params).unwrap_err();
         assert!(error.to_string().contains("outcome is unknown"), "{error}");
         assert_eq!(backend.control("ui.inspect", json!({})).unwrap()["mutations"], 1);
@@ -666,7 +699,7 @@ fn bridge_playback_edits_and_default_toggle_are_not_replayed() {
 #[test]
 fn bridge_playback_status_can_be_retried() {
     let (addr, worker) = lost_reply_server(None);
-    let mut backend = Backend::bridge(&addr).unwrap();
+    let mut backend = Backend::bridge(&addr, crate::SignIn::None).unwrap();
     let state = backend.control("ui.playback", json!({"action": "status"})).unwrap();
     assert_eq!(state["requests"], 2);
     assert_eq!(state["mutations"], 0);
@@ -678,7 +711,7 @@ fn bridge_connect_failure_can_be_retried_when_the_app_starts() {
     let reserved = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = reserved.local_addr().unwrap();
     drop(reserved);
-    let mut backend = Backend::bridge(&addr.to_string()).unwrap();
+    let mut backend = Backend::bridge(&addr.to_string(), crate::SignIn::None).unwrap();
     let error = backend.control("ui.inspect", json!({})).unwrap_err();
     assert!(error.to_string().contains("cannot connect"), "{error}");
     assert!(!error.to_string().contains("outcome is unknown"), "nothing was sent");
@@ -1587,6 +1620,7 @@ fn automation_roots_refuse_running_script_code() {
         ("scriptui.set", json!({"window": 1, "widget": 2, "value": 1})),
         ("scriptui.mouse", json!({"window": 1, "widget": 2, "type": "click"})),
         ("scriptui.close", json!({"window": 1})),
+        ("scriptui.fileDialog", json!({"host": 1, "paths": null})),
     ] {
         let msg = refused(&mut s, "execute_command", json!({"command": command, "params": params}));
         assert!(msg.contains("not available while file access is confined"), "`{command}`: {msg}");
@@ -1731,7 +1765,7 @@ fn bridged_render_frame_asks_the_app_before_it_writes() {
             writeln!(out, "{reply}").unwrap();
         }
     });
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"width": 16, "height": 16}}));
     call_json(&mut s, "execute_command", json!({"command": "file.import", "params": {"paths": [clip.to_string_lossy()]}}));
 
@@ -2081,7 +2115,7 @@ fn contact_sheet_path_is_checked_like_a_frames() {
 #[test]
 fn bridged_contact_sheet_comes_back_inline() {
     let port = fake_app();
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"width": 8, "height": 4}}));
     let (c, err) = call(&mut s, "render_frame", json!({"times": [0, 0.5, 1]}));
     assert!(!err, "{c:?}");
@@ -2108,7 +2142,32 @@ fn bridged_contact_sheet_keeps_the_times_asked_for() {
         reply["result"].as_object_mut().unwrap().remove("time");
         reply
     });
-    let mut s = McpServer::new(Backend::bridge(&port.to_string()).unwrap());
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
     let info = call_json(&mut s, "render_frame", json!({"times": [1.5, 0.25, 3], "inline": false}));
     assert_eq!(info["times"], json!([1.5, 0.25, 3.0]));
+}
+
+#[test]
+fn stdio_batch_transcript() {
+    let input = concat!(
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":\"client\"}}\n",
+        "[]\n",
+        "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":9}}]\n",
+        "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}]\n",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n"
+    );
+    let mut s = server();
+    let mut out = Vec::new();
+    s.serve(std::io::Cursor::new(input), &mut out).unwrap();
+
+    let replies: Vec<Value> = String::from_utf8(out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(replies.len(), 4, "{replies:?}");
+    assert_eq!(replies[0]["id"], 1);
+    assert_eq!(replies[0]["result"]["serverInfo"]["name"], "effectcraft");
+    assert_eq!(replies[1]["id"], Value::Null);
+    assert_eq!(replies[1]["error"]["code"], -32600);
+    assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
+    assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
 }

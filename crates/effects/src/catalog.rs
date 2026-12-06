@@ -82,11 +82,35 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
             "sourceCrops/edgeColourAlpha",
         ],
     ),
-    ("ec.noise.addgrain", &["viewingMode", "preset", "color/redBalance", "color/greenBalance", "color/blueBalance", "previewRegion/"]),
+    (
+        "ec.noise.addgrain",
+        &[
+            "viewingMode",
+            "preset",
+            "color/redBalance",
+            "color/greenBalance",
+            "color/blueBalance",
+            "previewRegion/",
+            "application/channelBalance/",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.blur.cameralens", &["irisProperties/diffractionFringe", "blurMap/blurMapLayer"]),
-    ("ec.noise.removegrain", &["temporalFiltering/enabled"]),
+    (
+        "ec.noise.removegrain",
+        &[
+            "temporalFiltering/enabled",
+            "noiseReductionSettings/channelNoiseReduction/",
+            "fineTuning/chromaSuppression",
+            "fineTuning/noiseSizeBias",
+            "fineTuning/cleanSolidAreas",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.distort.liquify", &["viewFreezeAreaMask", "viewMesh"]),
     ("ec.distort.ccpowerpin", &["unstretch"]),
+    // #4368: Two-Point Bend's Distort = Preserve Length.
+    ("ec.distort.ccbendit", &["distort"]),
     ("ec.matte.refinesoft", &["reduceChatter", "useMotionBlur", "invert"]),
     ("ec.matte.refinehard", &["reduceChatter", "useMotionBlur", "invert"]),
 ];
@@ -147,7 +171,7 @@ pub fn effects_markdown() -> String {
          - **Status**: {} implemented in full, {partial} partial (what is missing is listed).\n\n",
         r.len() - partial
     ));
-    s.push_str("Effects are addressed by id (`ec.<category>.<name>`) or display name in commands, scripts and the control channel, and every parameter by its id (`effects/#1/blurriness`).\n\n");
+    s.push_str("Effects are addressed by id (`ec.<category>.<name>`) or display name in commands, scripts and the control channel, and every parameter by its id (`effects/#1/blurriness`). A parameter that was renamed keeps its old name working in expressions of older projects: `effect(\"CC Ball Action\")(\"Instability State\")` still reads Scatter Motion.\n\n");
     for cat in CATEGORIES {
         let list: Vec<_> = r.iter().filter(|e| e.category == *cat).collect();
         if list.is_empty() {

@@ -67,6 +67,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.text(rect.center(), Align2::CENTER_CENTER, crate::i18n::tr("Select a layer to see its properties"), Tokens::ui(12.0), t.text_faint);
         return;
     };
+    let watch = super::drag_preview::DragWatch::begin(app);
     let project = app.session.project.clone();
     let expr = app.session.expr.clone();
     let now = app.session.time();
@@ -125,9 +126,10 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 
     // ---------------------------------------------------------------- Text / Paragraph / Animation
-    // While the layer's text is edited in the viewer, the text sections show and change the
-    // selected characters.
-    let text_target = crate::panels::text_panels::text_target(app).filter(|tt| tt.layer == layer.id.0);
+    // Like the Character panel: while a text layer is edited in the viewer, the text sections
+    // show and change its selected characters, even when another layer is shown here; otherwise
+    // they show and change the selected text layers.
+    let text_target = crate::panels::text_panels::text_target(app);
     if matches!(layer.source, LayerSource::Text)
         && let Some(doc) = text_target.as_ref().map(|tt| tt.doc.clone()).or_else(|| effectcraft_engine::render::text::source_text(&ectx, &layer))
     {
@@ -190,6 +192,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             app.ui.status = e;
         }
     }
+    watch.end(app, &ctx);
 }
 
 fn section_header(app: &mut EffectcraftApp, p: &egui::Painter, x0: f32, w: f32, y: f32, title: &str, auto: &str) {

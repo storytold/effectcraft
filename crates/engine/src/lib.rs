@@ -20,6 +20,7 @@ mod interchange;
 pub mod menus;
 mod output_guard;
 pub mod preview;
+pub mod project_reload;
 pub mod render_queue;
 pub mod replay;
 pub mod scriptui;
@@ -98,7 +99,8 @@ pub use doc_state::{CompSelection, EditorState, KeyClip, KeyMove, KeyRef, LinkCl
 pub use error::{EngineError, Result};
 pub use event::Event;
 pub use fonts::{FontRow, font_features, font_menu, font_preview, font_styles, text_families};
-pub use services::{FsServices, Importer, Services};
+pub use output_guard::OutputGuard;
+pub use services::{FsServices, Importer, PCRAFT_MAX_INPUT, Services, pcraft_too_large};
 pub use session::upgrade_effects;
 
 pub struct Session {
@@ -119,6 +121,12 @@ pub struct Session {
     /// snapshot, so undoing back to the saved state clears the modified mark.
     pub saved_project: Arc<Project>,
     pub path: Option<String>,
+    /// Size + mtime of `path` as last opened/saved by this session. The project watcher uses it
+    /// to tell its own writes from an external edit.
+    pub project_stamp: Option<(u64, u128)>,
+    /// A save whose post-write check failed: the first observation of this path must be reported
+    /// as an external change, never adopted as the baseline.
+    pub project_stamp_unverified: bool,
     pub state: EditorState,
     pub services: Arc<dyn Services>,
     pub footage: Arc<dyn FootageSource>,
@@ -167,6 +175,13 @@ pub struct Session {
     pub journal: Vec<(String, Value)>,
     /// Processed-layer pixels reused across frames and edits (content-keyed, never stale).
     pub layer_cache: Arc<LayerCache>,
+    /// Set when this project closes ([`Session::replace_project`]), then replaced by a fresh flag
+    /// for the next one: work started for the project off the UI thread (Project panel
+    /// thumbnails) stops reading its footage and lets go of what it read, so it can't fill the
+    /// shared caches with a closed project's frames. Public only so that other crates can build a
+    /// `Session { .. }`.
+    #[doc(hidden)]
+    pub project_closed: Arc<std::sync::atomic::AtomicBool>,
     /// The last Cryptomatte pick probe (see [`Session::crypto_probe_job`]). Public only so that
     /// other crates can build a `Session { .. }`; its type is crate-private.
     #[doc(hidden)]
@@ -220,6 +235,14 @@ pub struct Session {
     /// The last physical-memory reading (Settings ▸ Memory & CPU budgets); `None` = unknown
     /// (headless sessions don't query it, see [`Session::memory_tick`]).
     pub sys_memory: Option<sysinfo::SysMemory>,
+    /// The system is in a low-memory episode (the cache budgets stay reduced until it ends, see
+    /// [`sysinfo::SysMemory::still_low`] and [`Session::memory_budget`]).
+    pub memory_low: bool,
+    /// The most the footage frames (and decoded planes) hold by themselves, below the common
+    /// budget ([`Session::apply_cache_budgets`]); `None`: the whole budget, as in the desktop app.
+    /// Headless sessions (the CLI, its MCP server) set it: their renders read each footage frame
+    /// about once, so frames kept up to the whole budget only cost memory (#4157).
+    pub footage_cap: Option<usize>,
     /// The keyframe drag in progress (`keys.move` with a merge key).
     pub key_move: Option<KeyMove>,
     /// Reads the system's memory in the background for [`Session::memory_tick`].
@@ -259,14 +282,44 @@ pub struct Session {
     /// Each footage file's size and modification time when last seen (Settings ▸ Import ▸
     /// Reload Footage Changed on Disk, [`footage_reload`]).
     pub footage_stamps: std::collections::HashMap<String, footage_reload::Stamp>,
+    /// Footage reloaded so far ([`Session::forget_decoded`]): part of the Project panel's
+    /// thumbnail keys ([`Session::thumbnail_key`]), which otherwise look at no file.
+    pub footage_reloads: std::sync::atomic::AtomicU64,
     /// The footage files effects read the channels of, as last given to the footage source
     /// ([`Session::refresh_aux_footage`]); `None` = not given yet.
     pub aux_footage: Option<Vec<String>>,
+    /// What the effects read of each of those files, as last given ([`Session::refresh_aux_footage`],
+    /// #3271); `None` = not given yet.
+    pub aux_needs: Option<Vec<(String, effectcraft_raster::channels3d::AuxNeed)>>,
     /// How many script-issued commands are running ([`Session::execute_for_script`]): while one
     /// is, settings that guard what scripts may do can't change (see
     /// [`prefs::Scripting::same_permissions`]).
     pub script_calls: ScriptCalls,
+    /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
+    /// writes with one, #3328).
+    pub output_guards: std::sync::atomic::AtomicU64,
+    /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
+    /// while it runs an agent's request, so the agent stays inside its agent folders.
+    pub command_gate: Option<CommandGate>,
+    /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
+    /// while the gate is taken for the command itself): a project opened then
+    /// reads its footage through this wrapper (the agent folders), as a headless agent session does
+    /// (#4387). The person's next project reads through [`Session::footage`] as before.
+    pub agent_footage: Option<FootageWrap>,
+    /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
+    pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Set while `file.revert` reopens the open project from its own file (also the reload after
+    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    pub reverting: bool,
 }
+
+/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
+pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
+
+/// A check run before a command (id, params), with the session to look things up in: `Err` refuses
+/// the command with that reason. While it runs, the session has no gate, so the commands it runs
+/// to look things up aren't checked again.
+pub type CommandGate = Arc<dyn Fn(&mut Session, &str, &Value) -> std::result::Result<(), String> + Send + Sync>;
 
 /// The count behind [`Session::running_for_script`]; only the engine changes it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -326,6 +379,8 @@ impl Default for Session {
             ime_revision: commands::text_edit::next_ime_revision().unwrap_or(u64::MAX),
             saved_revision: 0,
             path: None,
+            project_stamp: None,
+            project_stamp_unverified: false,
             state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
@@ -351,6 +406,7 @@ impl Default for Session {
             events: vec![],
             journal: vec![],
             layer_cache: Arc::new(LayerCache::default()),
+            project_closed: Default::default(),
             crypto_probe: Default::default(),
             disk_cache: None,
             pending_disk_drops: Default::default(),
@@ -372,6 +428,8 @@ impl Default for Session {
             library: Default::default(),
             script_ui: scriptui::ScriptUi::default(),
             sys_memory: None,
+            memory_low: false,
+            footage_cap: None,
             key_move: None,
             memory_watch: Default::default(),
             disk_watch: Default::default(),
@@ -389,8 +447,15 @@ impl Default for Session {
             check_footage_on_open: false,
             stored_paths: Default::default(),
             footage_stamps: Default::default(),
+            footage_reloads: Default::default(),
             aux_footage: None,
+            aux_needs: None,
             script_calls: ScriptCalls::default(),
+            output_guards: Default::default(),
+            command_gate: None,
+            agent_footage: None,
+            unconfined_footage: None,
+            reverting: false,
         }
     }
 }

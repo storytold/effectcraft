@@ -64,6 +64,7 @@ impl ToolDef {
 
 /// Tools that only read.
 const READ_ONLY: &[&str] = &[
+    "agent_folders",
     "command_list",
     "list_commands",
     "describe_command",
@@ -117,7 +118,12 @@ pub fn run(b: &mut Backend, name: &str, args: &Value) -> Result<Reply> {
         return Err(Error::BadArgs(format!("`{name}` is not available while file access is confined (--automation-read-root/--automation-write-root)")));
     }
     let empty = json!({});
-    (t.run)(b, if args.is_null() { &empty } else { args })
+    let args = if args.is_null() { &empty } else { args };
+    // Plain `mcp`: every call of this tool goes where its first one goes.
+    if let Some(inner) = b.route()? {
+        return (t.run)(&mut crate::backend::lock(&inner), args);
+    }
+    (t.run)(b, args)
 }
 
 // ------------------------------------------------------------------ schema fragments
@@ -599,13 +605,25 @@ fn screenshot(b: &mut Backend, a: &Value) -> Result<Reply> {
     if let (Some(c), Some(p)) = (b.confinement(), &keep) {
         c.check(p, crate::confine::Access::Write)?;
     }
-    let path =
-        keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-mcp-shot-{}.png", std::process::id())).to_string_lossy().into_owned());
-    b.control("ui.screenshot", obj(&[("path", Some(&json!(path))), ("panel", get(a, "panel")), ("id", get(a, "id"))]))?;
-    let bytes = std::fs::read(&path).map_err(|e| Error::Other(format!("screenshot: {e}")))?;
-    if keep.is_none() {
-        let _ = std::fs::remove_file(&path);
-    }
+    // Inline unless the agent keeps the file: the window's agents channel writes only inside the
+    // agent folders, and a temporary file is outside them.
+    let target = match &keep {
+        Some(path) => ("path", json!(path)),
+        None => ("base64", json!(true)),
+    };
+    let r = b.control("ui.screenshot", obj(&[(target.0, Some(&target.1)), ("panel", get(a, "panel")), ("id", get(a, "id"))]))?;
+    let bytes = match (r.get("png").and_then(Value::as_str), r.get("path").and_then(Value::as_str)) {
+        (Some(data), _) => crate::base64::decode(data).ok_or_else(|| Error::App("screenshot: bad base64".into()))?,
+        (None, Some(path)) => {
+            // An app from before inline screenshots wrote a file of its own choosing.
+            let bytes = std::fs::read(path).map_err(|e| Error::Other(format!("screenshot: {e}")))?;
+            if keep.is_none() {
+                let _ = std::fs::remove_file(path);
+            }
+            bytes
+        }
+        (None, None) => return Err(Error::App("ui.screenshot returned no image".into())),
+    };
     let (png, w, h) = recompress_png(&bytes, max_side)?;
     Ok(Reply::Image { png, info: json!({"width": w, "height": h, "path": keep}) })
 }
@@ -1096,7 +1114,19 @@ static TOOLS: &[ToolDef] = &[
         schema: || schema(json!({}), &[]),
         run: doc_inspect,
     },
+    ToolDef {
+        name: craft_control::agents::FOLDERS_TOOL,
+        description: craft_control::agents::FOLDERS_TOOL_DESCRIPTION,
+        bridge_only: false,
+        schema: || schema(json!({}), &[]),
+        run: agent_folders,
+    },
 ];
+
+/// The folders this session's file commands may use (`agent_folders`).
+fn agent_folders(b: &mut Backend, _: &Value) -> Result<Reply> {
+    json_reply(b.agent_folders()?)
+}
 
 fn doc_inspect(b: &mut Backend, _: &Value) -> Result<Reply> {
     let project = b.exec("project.summary", json!({}))?;
