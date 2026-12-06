@@ -8,6 +8,19 @@ fn comp_frame_at(comp: &Comp, t: Tick) -> Tick {
     comp.frame_rate.snap_nearest(t.max(Tick::ZERO)).min(last)
 }
 
+/// A view camera read from a project file can be drawn: every number is finite, the zoom is
+/// above 0 (the view commands keep it there), and the eye-to-point-of-interest distance and the
+/// screen-down hint have a length that is a number, so the view has a direction and an up.
+fn drawable_view_cam(cam: &effectcraft_render::three_d::ViewCam) -> bool {
+    let length2 = |v: [f64; 3]| v.iter().map(|x| x * x).sum::<f64>();
+    let to_poi = [0, 1, 2].map(|i| cam.poi[i] - cam.eye[i]);
+    [cam.eye, cam.poi, cam.down].iter().flatten().all(|x| x.is_finite())
+        && cam.zoom.is_finite()
+        && cam.zoom > 0.0
+        && length2(to_poi).is_finite()
+        && length2(cam.down).is_finite()
+}
+
 impl Session {
     /// Keep selections valid after the project was replaced by another state (undo, redo, a
     /// history jump, a rollback): the same layer id can name a different document, so the
@@ -49,7 +62,9 @@ impl Session {
     /// counts only inside the comp that owns it, so the active comp never sees another comp's layers.
     /// Validate property UIDs too: undo can remove a control and rewind the allocator, so keeping
     /// its selection could silently select a different property when the UID is reused. Group
-    /// selections remain valid even though groups are not leaf properties.
+    /// selections remain valid even though groups are not leaf properties. The 3D views of a comp
+    /// that is gone stay, for the undo or redo that brings it back; [`Session::edit`] drops them
+    /// when a new comp gets its id.
     pub fn sanitize_state(&mut self) {
         let p = self.project.clone();
         self.state.open_comps.retain(|c| p.comp(*c).is_some());
@@ -261,18 +276,53 @@ impl Session {
         self.events.push(Event::OpenComp(id));
     }
 
-    /// The open compositions and their current times, as a project file records them
-    /// ([`effectcraft_project::SavedView`]).
+    /// The open compositions, their current times and their 3D views, as a project file records
+    /// them ([`effectcraft_project::SavedView`]).
     pub fn saved_view(&self) -> effectcraft_project::SavedView {
         let comp_times = self.state.times.iter().filter(|(id, _)| self.project.comp(**id).is_some()).map(|(id, t)| (*id, *t)).collect();
-        effectcraft_project::SavedView { active_comp: self.state.active_comp, open_comps: self.state.open_comps.clone(), comp_times }
+        // Each comp's 3D views (the view of every view of the layout, the moved view cameras).
+        // Comps still at the default views are left out, and so is a comp whose views would not
+        // read back (a view camera holding a number JSON can't store).
+        let views3d = self
+            .state
+            .views3d
+            .iter()
+            .filter(|(id, v)| self.project.comp(**id).is_some() && **v != effectcraft_render::three_d::Views3D::default())
+            .filter_map(|(id, v)| {
+                let value = serde_json::to_value(v).ok()?;
+                serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone()).ok().filter(|back| back == v)?;
+                Some((*id, value))
+            })
+            .collect();
+        effectcraft_project::SavedView {
+            active_comp: self.state.active_comp,
+            open_comps: self.state.open_comps.clone(),
+            comp_times,
+            views3d,
+            view_layout: Some(self.state.view_layout).filter(|n| matches!(n, 2 | 4)),
+        }
     }
 
     /// Reopen the compositions a project file was saved with (#748), each at its saved current
-    /// time (#1714). Ids that no longer name a comp are skipped; with none left the project stays
-    /// on the comp [`Session::replace_project`] opened (its first), as files from before the view
-    /// was saved do.
+    /// time (#1714) and with its saved 3D views and view layout. Ids that no longer name a comp
+    /// are skipped, and so are 3D views that don't read; a view camera that can't be drawn (a
+    /// number that isn't finite, a zoom of 0 or less, coordinates so large that a length
+    /// overflows) is dropped, so that view opens at its default camera, as values past the
+    /// limits are corrected on opening (#788). With no comp left the project stays on the
+    /// comp [`Session::replace_project`] opened (its first), as files from before the view was
+    /// saved do.
     pub fn restore_view(&mut self, view: &effectcraft_project::SavedView) {
+        for (id, value) in &view.views3d {
+            if self.project.comp(*id).is_some()
+                && let Ok(mut views) = serde_json::from_value::<effectcraft_render::three_d::Views3D>(value.clone())
+            {
+                views.cams.retain(|_, cam| drawable_view_cam(cam));
+                self.state.views3d.insert(*id, views);
+            }
+        }
+        if let Some(n) = view.view_layout {
+            self.state.view_layout = n;
+        }
         for (id, t) in &view.comp_times {
             if let Some(comp) = self.project.comp(*id) {
                 let t = comp_frame_at(comp, *t);
