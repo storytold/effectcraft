@@ -922,8 +922,14 @@ fn a_merged_decode_too_large_leaves_each_request_that_fits_its_planes() {
     set_before_read(path, None);
     assert!(joined.load(Ordering::SeqCst));
     assert!(merged_seen.load(Ordering::SeqCst), "the second request joined the first one's decode");
-    let got_first = got_first.expect("the picture alone fits");
-    let got_second = got_second.expect("the passes alone fit");
+    // The later retry can find the other's planes still held by its caller: refused for now, and
+    // served when asked again once both callers are done.
+    let again = |got: Result<Vec<usize>, Refused>, want: &Want| match got {
+        Err(Refused::NoMemory(why)) if why.contains("still in use") => store.get(path, &source, &index, want, Use::Other).map(|b| b.ids.clone()),
+        got => got,
+    };
+    let got_first = again(got_first, &first).expect("the picture alone fits");
+    let got_second = again(got_second, &second).expect("the passes alone fit");
     assert!(picture.iter().all(|id| got_first.contains(id)), "{got_first:?}");
     assert!(passes.iter().all(|id| got_second.contains(id)), "{got_second:?}");
 }
