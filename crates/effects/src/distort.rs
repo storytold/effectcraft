@@ -243,8 +243,11 @@ const POLAR_RECT_TO_POLAR: u32 = 0;
 /// Whether Polar Coordinates with `params` converts Rect to Polar. Version 1 (an instance saved
 /// before #3708, given Version 1 when it opens) ran each item's conversion the other way round;
 /// it keeps doing so, so its stored choice, and what an expression reads from it, stay as saved.
+/// Version 1 keeps the old test exactly (value 1 is Rect to Polar), so a value outside the popup,
+/// which a script can store, also runs what it ran before.
 pub fn polar_rect_to_polar(params: &crate::Params) -> bool {
-    (params.e("conversion") == POLAR_RECT_TO_POLAR) == (params.f("version") >= 2.0)
+    let conversion = params.e("conversion");
+    if params.f("version") >= 2.0 { conversion == POLAR_RECT_TO_POLAR } else { conversion == 1 }
 }
 
 fn polar(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -695,6 +698,8 @@ mod tests {
             assert_eq!(old.data, render(2.0, 1 - item).data, "version 1 item {item}");
             assert_ne!(old.data, render(2.0, item).data, "version 1 item {item} matches the current mapping");
         }
+        // A value outside the popup ran Polar to Rect before Version existed, and still does.
+        assert_eq!(render(1.0, 2).data, render(1.0, 0).data, "version 1 value 2");
     }
 
     #[test]
