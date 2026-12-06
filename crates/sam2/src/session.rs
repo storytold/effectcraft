@@ -510,7 +510,7 @@ fn best_logits(out: &DecoderOutput) -> Result<Vec<f32>> {
 struct FrameOut {
     /// On the CPU always (the CPU path takes over with it after a GPU failure).
     memory: Memory,
-    /// The memory features on the GPU, when it made them.
+    /// The memory features on the GPU, when it made them (counted by [`VideoTracker::state_bytes`] on top of `memory`).
     gpu_memory: Option<Buf>,
     /// `[1, 256]`
     pointer: Tensor,
@@ -552,7 +552,7 @@ impl Default for Budget {
     }
 }
 
-/// Bytes of one stored frame: memory features and position encoding `[4096, 64]`, the pointer.
+/// Bytes of one stored frame on the CPU: memory features and position encoding `[4096, 64]`, the pointer.
 const FRAME_BYTES: usize = 2 * GRID * GRID * 64 * 4 + 256 * 4;
 /// Bytes of a conditioning frame's kept result (`256 x 256` logits).
 const RESULT_BYTES: usize = 4 * GRID * 4 * GRID * 4;
@@ -602,9 +602,13 @@ impl<'a> VideoTracker<'a> {
         self.budget = budget;
     }
 
-    /// Bytes held now: stored frames, kept results and cached features (each frame's GPU copy and CPU copy).
+    /// Bytes held now: stored frames, kept results and cached features (each frame's GPU copy and CPU copy, and a stored memory's GPU copy).
     pub fn state_bytes(&self) -> usize {
         let frames: usize = self.objects.values().map(|o| (o.cond.len() + o.non_cond.len()) * FRAME_BYTES + o.cond.len() * RESULT_BYTES).sum();
+        // a frame made on the GPU keeps its memory there next to the CPU copy `FRAME_BYTES` counts
+        let on_gpu: usize =
+            self.objects.values().flat_map(|o| o.cond.values().chain(o.non_cond.values())).filter_map(|f| f.gpu_memory.as_ref()).map(|b| b.len * 4).sum();
+        let frames = frames + on_gpu;
         frames + self.cache.iter().map(|(_, f)| f.bytes()).sum::<usize>()
     }
 
@@ -1125,6 +1129,10 @@ mod tests {
             assert!((a.iou - b.iou).abs() <= 1e-3, "{at}: IoU {} / {}", a.iou, b.iou);
             assert_mostly_close(&a.logits, &b.logits, 1e-3, &format!("{at}: logits"));
         }
+        // a memory kept on the GPU is counted next to its CPU copy
+        let held = |t: &VideoTracker<'_>| t.state_bytes() - t.cache.iter().map(|(_, f)| f.bytes()).sum::<usize>();
+        let stored: usize = tg.objects.values().map(|o| o.cond.len() + o.non_cond.len()).sum();
+        assert_eq!(held(tg), held(tc) + stored * GRID * GRID * 64 * 4, "{what}: bytes held");
         // the memories and pointers each tracker keeps
         for (id, og) in &tg.objects {
             let oc = &tc.objects[id];
@@ -1196,7 +1204,11 @@ mod tests {
     /// what the CPU path gives, on random weights, for an object that is there and for one that is not.
     #[test]
     fn the_gpu_path_tracks_as_the_cpu_path() {
-        let Some(_turn) = crate::gpu::tests::gpu() else { return };
+        let Some(turn) = crate::gpu::tests::gpu() else { return };
+        // the memory attention of a 2-frame bank scores 4096 tokens against 8192 memory rows and the pointers
+        if !crate::gpu::tests::attention_scores_fit(&turn, 2 * GRID * GRID + 64) {
+            return;
+        }
         let mut map = tiny_weights();
         // weights where each piece shows: the IoU head prefers the last of the three masks, and the no-memory and temporal
         // embeddings are large enough to move the result

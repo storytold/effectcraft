@@ -647,8 +647,9 @@ fn bilinear_resize_matches_candle() {
     assert_close(&run_and_read(&g, &out), &[-10.0; 64], 0.0, "constant plane");
 }
 
-/// The sigmoid of the decoder's kernels holds at the extremes: a large negative value gives 0 and a large positive one 1,
-/// not `exp` overflowing to infinity and a not-a-number from it.
+/// The sigmoid of the decoder's kernels holds at the extremes: a large negative value gives 0 and a large positive one 1.
+/// WGSL leaves the result of an overflowing `exp` indeterminate, so this guards the drivers where that gives a
+/// not-a-number or garbage; on a conformant GPU the plain formula passes it as well.
 #[test]
 fn the_gpu_sigmoid_holds_for_large_values() {
     let Some(g) = gpu() else { return };
@@ -657,6 +658,18 @@ fn the_gpu_sigmoid_holds_for_large_values() {
     g.ew((&input, 0), None, (&out, 0), x.len(), Post::Sigmoid).unwrap();
     let want: Vec<f32> = x.iter().map(|v| (1.0 / (1.0 + (-f64::from(*v)).exp())) as f32).collect();
     assert_close(&run_and_read(&g, &out), &want, 1e-6, "sigmoid of large values");
+}
+
+/// Whether the memory attention's score buffer for one frame's 4096 tokens against `memory_rows` memory rows (4096 of
+/// them against themselves at least) fits this adapter's buffer limits; says so when it does not, so the caller skips.
+pub(crate) fn attention_scores_fit(g: &Gpu, memory_rows: usize) -> bool {
+    let bytes = (4096 * memory_rows.max(4096) * 4) as u64;
+    let limits = g.device.limits();
+    let fits = bytes <= limits.max_storage_buffer_binding_size && bytes <= limits.max_buffer_size;
+    if !fits {
+        eprintln!("skipped: the {} MiB attention scores are over this GPU's buffer limits", bytes >> 20);
+    }
+    fits
 }
 
 /// A memory's occlusion embedding and bfloat16 rounding on the GPU equal [`crate::memory::MemoryEncoder::finish`]
@@ -690,11 +703,7 @@ fn memory_attention_with_the_bank_assembled_on_the_gpu_matches_the_uploaded_bank
     use candle_core::{Device, Tensor};
     let Some(g) = gpu() else { return };
     let n = 4096;
-    // The attention scores of the 8200 memory rows are one `n x 8200` buffer: 128 MiB and a bit.
-    let scores = (n * 8200 * 4) as u64;
-    let limits = g.device.limits();
-    if scores > limits.max_storage_buffer_binding_size || scores > limits.max_buffer_size {
-        eprintln!("skipped: the {} MiB attention scores are over this GPU's buffer limits", scores >> 20);
+    if !attention_scores_fit(&g, 8200) {
         return;
     }
     let w = random_weights(|w| crate::memattn::MemoryAttention::load(w).map(|_| ()));
