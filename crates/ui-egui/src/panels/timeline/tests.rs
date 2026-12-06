@@ -513,13 +513,11 @@ fn the_property_context_menu_draws_in_the_interface_language() {
     assert!(actions.is_empty());
 }
 
-/// UI fidelity (M13.5): compact After Effects-like rows and muted label-coloured bars.
 #[test]
 fn rows_and_bars_follow_after_effects_proportions() {
     let t = crate::theme::Tokens::for_kind(crate::theme::ThemeKind::Dark);
     let red = t.label(effectcraft_engine::color::Label::Red);
     let bar = bar_color(red, false);
-    // Muted: darker and less saturated than the label, still reddish.
     assert!(bar.r() < red.r() && bar.r() > bar.g() + 30 && bar.g() >= red.g().min(0x3a) - 1);
     let sel = bar_color(red, true);
     assert!(sel.r() > bar.r());
@@ -913,13 +911,11 @@ fn every_icon_only_header_has_a_hover_text() {
             assert!(!ra.intersects(*rb) || ra.intersect(*rb).area() < 1.0, "{a} and {b} overlap");
         }
     }
-    // The icons the header draws over the A/V and switch columns, left to right.
     let av: Vec<&str> = rects.iter().filter(|r| r.0 == "av").map(|r| r.1).collect();
     let sw: Vec<&str> = rects.iter().filter(|r| r.0 == "switches").map(|r| r.1).collect();
     for name in av.iter().chain(&sw).chain(&["preserveTransparency"]) {
         assert!(switch_tip(name).is_some(), "the {name} switch has a hover text");
     }
-    // A hidden column has no hover targets.
     let none = crate::state::TimelineState { columns: Default::default(), show_modes: false, ..Default::default() };
     assert!(header_tip_rects(&cols(0.0, 800.0, Vis::of(&none)), ch).is_empty());
 }
@@ -944,27 +940,20 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
         rows.push(Row { layer: LayerId(*id), depth: 0, kind: RowKind::Layer });
         rows.push(Row { layer: LayerId(*id), depth: 1, kind: RowKind::Prop { uid: uid(*id) } });
     }
-    // Rows are 20 pt and 400 pt wide: the outline is left of x 200, a key at 0 s sits at x 205.
     let tm = TMap { x0: 205.0, start: 0.0, pps: 100.0 };
     let view = marquee::View { tm, top: 0.0, graph_x0: 200.0, graph_on: false };
-    // Press at `from` with the rows scrolled by `s0`, release at `to` scrolled by `s1`.
     let drag = |from: Pos2, s0: f32, to: Pos2, s1: f32| {
         let (paint, sel) = marquee::Anchor::press(&view, s0, from).selection(&view, s1, to);
         marquee::targets(comp, &rows, &tm, -s1, 20.0, paint, &sel)
     };
     let go = |from: Pos2, to: Pos2| drag(from, 0.0, to, 0.0);
     let keyed = |ks: &[effectcraft_engine::KeyRef]| ks.iter().map(|k| k.layer.0).collect::<Vec<_>>();
-    // Only over the outline: rows, no keys; only over the graph: keys, and the rows crossed.
     let (ls, ks) = go(pos2(10.0, 5.0), pos2(150.0, 65.0));
     assert_eq!((ls.len(), ks.len()), (2, 0), "a key under the outline isn't touched");
-    // Kept inside the time graph: keys only, no rows (a marquee over empty track area).
     let (ls, ks) = go(pos2(204.0, 5.0), pos2(260.0, 65.0));
     assert_eq!((ls.len(), keyed(&ks)), (0, vec![layers[0], layers[1]]));
-    // A locked layer is not selected as a row (the engine drops its keys in keys.select).
     let (ls, _) = go(pos2(10.0, 5.0), pos2(260.0, 119.0));
     assert_eq!(ls, [layers[0], layers[1]]);
-    // Scrolled 20 pt mid-drag: the pressed corner stays on layer A's row (#2859), so A is still
-    // selected; a screen-fixed anchor would start the box below A and select only B.
     let (ls, _) = drag(pos2(10.0, 5.0), 0.0, pos2(260.0, 45.0), 20.0);
     assert_eq!(ls, [layers[0], layers[1]]);
 }

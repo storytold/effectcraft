@@ -196,12 +196,10 @@ fn the_shader_is_the_reference() {
     let _g = DEVICE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let Some(d) = device() else { return eprintln!("no wgpu adapter: skipping") };
     let gpu = DisplayGpu::new(&d.device);
-    // 64 × 64: colours 0..2 in every channel, alpha 1, 0.5 and a few others, some over range.
     let px: Vec<[f32; 4]> = (0..16 * 16)
         .map(|i| {
             let (x, y) = (i % 16, i / 16);
             let a = [1.0, 0.5, 0.25, 0.8, 1.0, 1.0, 0.0, 1.0][y % 8];
-            // Row 5: negative values too (32 bpc frames can hold them).
             let lo = if y % 8 == 5 { 0.75 } else { 0.0 };
             let v = |k: usize| ((x * 7 + y * k) % 64) as f32 / 32.0 - lo;
             [v(3) * a, v(5) * a, v(11) * a, a]
@@ -236,7 +234,6 @@ fn the_shader_is_the_reference() {
             Simulation { profile: SimProfile::Mac18, preserve_rgb: true },
             &Default::default(),
         ),
-        // A LUT-based My Custom RGB profile.
         Some(DisplayColor::from_lut(test_lut(1.0))),
     ];
     let (mut report, mut off, mut total) = (vec![], 0usize, 0usize);

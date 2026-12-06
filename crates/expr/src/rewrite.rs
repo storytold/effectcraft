@@ -999,10 +999,6 @@ mod tests {
 
     #[test]
     fn long_chains_without_brackets_are_an_error_not_a_stack_overflow() {
-        // Found by the expression fuzzer (#786): the parser also recurses on chains that need no
-        // bracket, so a few hundred `?:`, `=>` or `if`, or a few thousand `.`/`<`/`()` links,
-        // aborted the app with a stack overflow; so did 75 nested template substitutions or
-        // regex groups (both hidden inside one token), and 6 000 prefix `new`/`++` the rewriter.
         let chains: [(&str, &str); 19] = [
             ("x?x:", ""),
             ("()=>", ""),
@@ -1031,7 +1027,6 @@ mod tests {
                 assert!(crate::check_syntax(&src).unwrap_err().contains("nested too deeply"), "{open} × {n}");
             }
         }
-        // A chain inside one template substitution (the template is one token to the rewriter).
         let src = format!("`${{{}1}}`", "x??".repeat(20_000));
         assert!(crate::check_syntax(&src).unwrap_err().contains("nested too deeply"));
     }

@@ -675,7 +675,6 @@ mod tests {
         use effectcraft_engine::render::cache::LayerCache;
         use std::time::{Duration, Instant};
 
-        /// Footage audio that takes `delay` to read the first time (then a constant 0.5).
         struct Slow {
             gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         }
@@ -727,7 +726,6 @@ mod tests {
         assert_eq!(playback.clock(), 0, "the clock waits for the sound");
         assert_eq!(playback.feed.queued_frames(), 0, "nothing before the footage opens");
         open.send(()).unwrap();
-        // The feeder thread delivers it once the footage is open.
         while playback.feed.queued_frames() == 0 {
             assert!(t.elapsed() < Duration::from_secs(30), "the feeder never delivered");
             std::thread::sleep(Duration::from_millis(10));
@@ -811,7 +809,6 @@ mod tests {
         playback.stop();
     }
 
-    /// #2104: only edits that change the mix drop the queued sound.
     #[test]
     fn only_audible_edits_change_the_audio() {
         use effectcraft_engine::color::Label;
@@ -826,7 +823,6 @@ mod tests {
         comp.layers = vec![layer].into();
         let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
         let old = p;
-        // Muting, solo and a moved in point do change it.
         for edit in 0..3 {
             let mut edited = old.clone();
             if let Some(l) = edited.comp_mut(cid).and_then(|c| c.layers.first_mut()) {

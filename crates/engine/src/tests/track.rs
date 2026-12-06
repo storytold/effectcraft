@@ -384,15 +384,12 @@ fn sampling_clip() -> (Session, ItemId, LayerId) {
     (s, cid, clip)
 }
 
-/// #3231: `prop.get` evaluates an expression that samples footage pixels with the footage source,
-/// as the render and `expr.errors` do: the same value and no spurious `expressionError`.
 #[test]
 fn prop_get_evaluates_footage_sampling_expressions_with_the_footage_source() {
     let (mut s, cid, clip) = sampling_clip();
     let got = s.execute("prop.get", json!({"layer": clip.0, "path": "transform/opacity", "time": 0.0})).unwrap();
     assert!(got.get("expressionError").is_none(), "no spurious error: {got}");
     assert_eq!(got["evaluated"].as_f64(), Some(25.0), "the footage pixel, not the keyframed 100: {got}");
-    // The render applies the same opacity: the clip alone (outside the solid) covers 25 %.
     let img = s.render(cid, Tick::ZERO, crate::render::RenderOpts::default());
     let a = img.get(5, 5)[3];
     assert!((a - 0.25).abs() < 0.01, "rendered opacity {a}");

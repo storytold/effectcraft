@@ -138,7 +138,6 @@ fn layers_move_to_the_comp_ends_and_by_ten_frames() {
     s.execute("layer.moveLater", json!({})).unwrap();
     s.execute("layer.moveEarlier", json!({})).unwrap();
     assert_eq!(span(&s, ids[0]), (8.0, 10.0));
-    // The unselected layer never moved.
     assert_eq!(span(&s, ids[2]), (0.0, 10.0));
 }
 

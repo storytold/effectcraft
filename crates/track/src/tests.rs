@@ -190,7 +190,6 @@ fn layer_offset_and_channels() {
     for (channel, blur, enhance) in Channel::ALL.iter().map(|&c| (c, 0.0, false)).chain([(Channel::Rgb, 3.0, false), (Channel::Rgb, 0.0, true)]) {
         let opts = TrackOptions { channel, blur, enhance, ..Default::default() };
         let f0 = frame(240, 200, pose(0), 36.0, 0.01, 0, None);
-        // Layer coordinates are image pixels minus the offset.
         let off = [10.0, -5.0];
         let c0 = [pose(0).c[0] - off[0], pose(0).c[1] - off[1]];
         let mut tr = Tracker::new(opts, &[spec(c0, 29.0, 61.0)], &Frame { img: &f0, offset: off });

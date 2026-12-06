@@ -554,7 +554,6 @@ mod tests {
         for p in PanelKind::ALL.iter().filter(|p| !matches!(p, ScriptConsole | EssentialGraphics | MaskInterpolation)) {
             assert!(all.is_open(*p), "All Panels lacks {p:?}");
         }
-        // No built-in workspace uses accordions: right columns are frames split vertically.
         fn no_stack(node: &Node<PanelKind>) -> bool {
             match node {
                 Node::Split { first, second, .. } => no_stack(first) && no_stack(second),

@@ -800,7 +800,6 @@ fn frames_started_first_are_done_first() {
                 f.request_background(&src, key, cid, t, RenderOpts::default());
             }
             if frame == 1 {
-                // Its parallel work has started (and idle threads have taken pieces of it).
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
         }
@@ -823,14 +822,11 @@ fn queued_frames_render_when_a_preview_starts_or_stops() {
             f.request(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
         }
     };
-    // Queued for the pool, then a preview starts.
     request(1..15);
     f.set_playhead(Some(playhead));
-    // Queued for the lanes, then the preview stops.
     request(15..29);
     f.set_playhead(None);
     wait_for_renders(&f);
-    // Queued for the lanes, then the viewer shows one of them.
     for frame in 29..43 {
         f.request_background(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
     }

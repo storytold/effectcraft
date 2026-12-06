@@ -231,9 +231,6 @@ fn scrub_left(h: &mut Harness<'_, EffectcraftApp>, modifiers: Modifiers) {
     h.run_steps(2);
 }
 
-/// An expression shifts the shown levels: a scrub moves the keyframed value under it (of the
-/// shown layer and of every other selected layer) by the scrub's change, the same as without the
-/// expression, not by the change plus the expression's offset; Ctrl+Alt spreads that change.
 #[test]
 fn a_scrub_of_expression_driven_levels_moves_every_selected_layer_by_the_scrub() {
     let mut s = effectcraft_host::session();
@@ -255,7 +252,6 @@ fn a_scrub_of_expression_driven_levels_moves_every_selected_layer_by_the_scrub()
         h.run_steps(2);
     };
     let before = left(&h);
-    // Without an expression: the change a 40 px scrub makes.
     scrub_left(&mut h, Modifiers::NONE);
     let change = left(&h)[0] - before[0];
     assert!(change > 1.0, "the scrub raised Left: {before:?} -> {:?}", left(&h));

@@ -679,7 +679,6 @@ fn security_gate_for_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #816: CompItem.saveFrameToPng writes the frame as a PNG, behind the file-write preference.
 #[test]
 fn save_frame_to_png_writes_behind_the_file_gate() {
     let dir = std::env::temp_dir().join(format!("ec-save-frame-{}", std::process::id()));
@@ -694,7 +693,6 @@ fn save_frame_to_png_writes_behind_the_file_gate() {
     ok(&mut s, &code);
     let bytes = std::fs::read(&png).unwrap();
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    // IHDR width and height.
     assert_eq!((u32::from_be_bytes(bytes[16..20].try_into().unwrap()), u32::from_be_bytes(bytes[20..24].try_into().unwrap())), (40, 30));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -819,7 +817,6 @@ fn scripts_cant_change_what_scripts_may_do() {
 #[test]
 fn engine_entry_points() {
     let mut s = session();
-    // script.run reports errors in the result, not as a command failure.
     let r = s.execute("script.run", json!({"code": "writeLn('hi'); 1 + 2"})).unwrap();
     assert_eq!(r["ok"], json!(true));
     assert_eq!(r["result"], json!(3));
@@ -827,16 +824,12 @@ fn engine_entry_points() {
     let r = s.execute("script.run", json!({"code": "\nnope()"})).unwrap();
     assert_eq!(r["ok"], json!(false));
     assert_eq!(r["error"]["line"], json!(2));
-    // Scripts can't run scripts.
     let r = s.execute("script.run", json!({"code": "app.run('script.run', {code: '1'})"})).unwrap();
     assert!(r["error"]["message"].as_str().unwrap().contains("scripts can't run scripts"), "{r}");
-    // Compiled .jsxbin scripts (by name or by their header) are unsupported, not a SyntaxError
-    // at 1:1 (#176).
     for p in [json!({"code": "@JSXBIN@ES@2.0@MyBbyBn0AB", "name": "compiled.bin"}), json!({"code": "1", "name": "/x/compiled.JSXBIN"})] {
         let e = s.execute("script.run", p.clone()).unwrap_err().to_string();
         assert!(e.contains(".jsxbin scripts are not supported: run the .jsx source"), "{p}: {e}");
     }
-    // File ▸ Scripts ▸ Run Script File… runs .jsx as JavaScript.
     let dir = std::env::temp_dir().join(format!("ec-script-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("make.jsx");
@@ -846,7 +839,6 @@ fn engine_entry_points() {
     std::fs::write(&f, "\n\nbroken(;").unwrap();
     let e = s.execute("file.runScript", json!({"path": f.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("make.jsx (line 3)"), "{e}");
-    // JSON command scripts still work.
     let j = dir.join("steps.json");
     std::fs::write(&j, r#"[{"command": "comp.new", "params": {"name": "From Steps"}}]"#).unwrap();
     s.execute("file.runScript", json!({"path": j.to_string_lossy()})).unwrap();
@@ -938,7 +930,6 @@ fn layer_switches_timing_and_comp_settings() {
     assert_eq!(v[13], json!("S 2"));
     assert_eq!(v[14], json!(1));
     assert_eq!(v[15], json!("Bin"));
-    // Removing the copy through the object model.
     let o = ok(&mut s, "var n = app.project.numItems; app.project.item(1).remove(); n - app.project.numItems");
     assert_eq!(o.result, json!(1));
 }

@@ -86,7 +86,6 @@ fn position_anchor_and_effect_edits_present_intermediate_pixels() {
         session.execute("comp.new", json!({"width":64,"height":36,"duration":1})).unwrap();
         let layer = session.execute("layer.newSolid", json!({"color":"#ffffff","width":24,"height":16})).unwrap()["layer"].as_u64().unwrap();
         if effect == Some("Fast Radial Blur") {
-            // A uniform solid is invariant under a radial blur; give the point edit visible detail.
             session.execute("effect.apply", json!({"layers":[layer],"effect":"Gradient Ramp"})).unwrap();
         }
         let property = if let Some(effect) = effect {

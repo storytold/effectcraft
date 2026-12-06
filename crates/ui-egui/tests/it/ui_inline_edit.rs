@@ -223,21 +223,17 @@ fn the_property_pick_whip_links_a_property_to_another() {
         drag(h, from, to);
     };
     assert_eq!(expr(&h), None);
-    // Onto another property's name: no expression yet, one is added.
     whip_to(&mut h, &format!("timeline.prop.{rotation}.name"));
     assert_eq!(expr(&h), Some(("transform.rotation".into(), true)));
-    // A disabled expression is replaced by the reference, and enabled.
     h.state_mut().session.execute("prop.setExpression", json!({"layer": layer, "prop": opacity, "expression": "50 + 1", "enabled": false})).unwrap();
     h.run_steps(3);
     whip_to(&mut h, &format!("timeline.prop.{rotation}.name"));
     assert_eq!(expr(&h), Some(("transform.rotation".into(), true)));
-    // Onto an effect's property in Effect Controls: its value, then one of a point's values.
     let (slider, point) = (props(&h).prop("effects/#1/slider").unwrap().uid, props(&h).prop("effects/#2/point").unwrap().uid);
     whip_to(&mut h, &format!("effectControls.prop.{slider}.value"));
     assert_eq!(expr(&h), Some(("effect(\"Slider Control\")(\"Slider\")".into(), true)));
     whip_to(&mut h, &format!("effectControls.prop.{point}.value.1"));
     assert_eq!(expr(&h), Some(("effect(\"Point Control\")(\"Point\")[1]".into(), true)));
-    // Onto itself: nothing changes.
     whip_to(&mut h, &format!("timeline.prop.{opacity}.name"));
     assert_eq!(expr(&h), Some(("effect(\"Point Control\")(\"Point\")[1]".into(), true)));
 }
@@ -482,7 +478,6 @@ fn a_typed_step_applies_to_each_selected_layer() {
         key(&mut h, Key::Enter);
         assert_eq!((opacity_of(&h, a), opacity_of(&h, b)), expected, "{text}");
     }
-    // `+10` where the edited layer stops at 100: the others still add 10, not the 5 it moved.
     for (l, v) in [(a, 95.0), (b, 30.0)] {
         h.state_mut().session.execute("prop.set", json!({"layer": l, "path": "transform/opacity", "value": v})).unwrap();
     }
@@ -831,9 +826,6 @@ fn drag_with(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, modifier
     h.run_steps(3);
 }
 
-/// #1072: with Alt held as it drops, a pick whip refers to an effect's property by its index,
-/// `effect("Slider Control")(1)`, as in After Effects; without Alt, by its name. Onto Effect
-/// Controls or the Timeline, and into the expression being edited (with a dimension).
 #[test]
 fn an_alt_pick_whip_refers_to_an_effect_property_by_index() {
     let (mut h, _) = harness();
@@ -869,7 +861,6 @@ fn an_alt_pick_whip_refers_to_an_effect_property_by_index() {
     assert_eq!(h.state().session.history.undo.len(), undo + 1, "one undo step");
     whip(&mut h, &format!("timeline.prop.{slider}.name"), alt);
     assert_eq!(expr(&h).as_deref(), Some("effect(\"Slider Control\")(1)"), "Alt onto the Timeline");
-    // Into the expression being edited, at the cursor, with the value it was dropped on.
     let p = center(&h, &format!("timeline.prop.{opacity}.expression"));
     click(&mut h, p, 1);
     key(&mut h, Key::End);

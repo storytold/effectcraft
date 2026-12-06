@@ -73,12 +73,10 @@ fn new_viewers_lock_route_comps_and_activate_on_click() {
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
-    // View ▸ New Viewer: viewer 1 shows A too, viewer 0 (the Composition panel) is locked.
     invoke(&mut h, "view.newViewer", json!({}));
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(1)));
     assert!(viewers::locked(h.state(), 0) && !viewers::locked(h.state(), 1));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(a)));
-    // Side by side, so both draw.
     h.state_mut()
         .apply_dock(craft_behavior::dock::Action::move_beside(
             PanelKind::Viewer(1),
@@ -88,31 +86,24 @@ fn new_viewers_lock_route_comps_and_activate_on_click() {
         .unwrap();
     h.state_mut().apply_dock(craft_behavior::dock::Action::activate(PanelKind::Composition)).unwrap();
     h.run_steps(3);
-    // Opening B shows it in the active (unlocked) viewer; the locked one keeps A.
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(b)));
-    // A click on viewer 0 makes it active, and A the active comp.
     click(&mut h, "viewers.0");
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(a)));
     assert_eq!(shows(&h, 1), Some(b));
-    // Viewer 0 is locked to A: opening C goes to the unlocked viewer 1.
     invoke(&mut h, "comp.open", json!({"comp": c}));
     assert_eq!((h.state().ui.active_viewer, shows(&h, 0), shows(&h, 1)), (1, Some(a), Some(c)));
-    // Every viewer locked: opening B makes a new viewer.
     h.state_mut().ui.locked_tabs.insert(PanelKind::Viewer(1).id());
     invoke(&mut h, "comp.open", json!({"comp": b}));
     assert_eq!(h.state().ui.active_viewer, 2);
     assert!(h.state().ui.dock.is_docked(PanelKind::Viewer(2)));
     assert_eq!((shows(&h, 0), shows(&h, 1), shows(&h, 2)), (Some(a), Some(c), Some(b)));
-    // Closing the active viewer forgets it; another open viewer takes over.
     h.state_mut().close_panel(PanelKind::Viewer(2));
     h.run_steps(2);
     assert!(!h.state().ui.viewers.contains_key(&2));
-    // Viewer 0 takes over with its own comp (it is locked to A), which becomes the active comp.
     assert_eq!(h.state().ui.active_viewer, 0);
     assert_eq!((shows(&h, 0), h.state().session.active_comp_id()), (Some(a), Some(ItemId(a))));
-    // The tab names the comp each viewer shows.
     let titles: Vec<String> = h
         .state()
         .auto

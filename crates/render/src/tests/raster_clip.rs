@@ -218,12 +218,10 @@ fn moving(label: &str, pos: Keys, poi: Keys, text_pos: Keys, text_rot: &[(f64, f
                 near += 1;
             }
         } else {
-            // Held at the cap whole: the clipped raster is sharper, and small.
             let buf = clipped.layer_buf(&ctx, layer).unwrap();
             assert!(buf.img.width as u64 * buf.img.height as u64 <= 16_500_000, "{label}: frame {f}");
             let shows = |img: &effectcraft_raster::Image| img.data.iter().filter(|px| px[3] > 0.5).count();
             let (sa, sb) = (shows(&a), shows(&whole.comp_frame(cid, t)));
-            // The same text shows (or none, the camera past it); coverage within a few percent.
             assert!(sa.abs_diff(sb) * 50 <= sb.max(1) + 50, "{label}: frame {f}: {sa} px of text, {sb} rasterised whole");
             capped += 1;
         }

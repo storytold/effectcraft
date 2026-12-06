@@ -192,15 +192,11 @@ fn the_memory_budget_follows_the_installed_ram() {
         assert_eq!(b.bytes as u64 >> 20, mb, "{gb} GB: {b:?}");
         assert_eq!((b.installed, b.reduced), (Some(gb << 30), false));
     }
-    // Unknown RAM: the old three budgets' sum.
     let b = p.memory_budget(None, false);
     assert_eq!((b.bytes as u64, b.installed), (FALLBACK_MEMORY_BUDGET, None));
-    // Less RAM than the reserve: the floor, for the caches together.
     assert_eq!(p.memory_budget(at(4), false).bytes as u64, MIN_MEMORY_BUDGET);
-    // A larger reserve leaves less.
     p.memory.ram_reserved_gb = 32;
     assert_eq!(p.memory_budget(at(64), false).bytes as u64, (32u64 << 30) * 80 / 100);
-    // Low on memory: halved; off: not.
     let b = p.memory_budget(at(64), true);
     assert!(b.reduced && b.bytes as u64 == (32u64 << 30) * 80 / 200, "{b:?}");
     p.memory.reduce_cache_when_low = false;
@@ -280,11 +276,9 @@ fn a_low_memory_episode_toasts_once_and_reapplies_the_budget() {
 fn cache_frames_when_idle_is_on_by_default() {
     use crate::prefs::Prefs;
     assert!(Prefs::from_json(r#"{"version": 6, "previews": {"fastPreviews": true}}"#).previews.cache_frames_when_idle, "not saved: on");
-    // An old file with the old default: on, once.
     let old = Prefs::from_json(r#"{"version": 5, "previews": {"cacheFramesWhenIdle": false}}"#);
     assert!(old.previews.cache_frames_when_idle, "the old default becomes the new one");
     assert!(Prefs::from_json(r#"{"version": 4, "previews": {"cacheFramesWhenIdle": true}}"#).previews.cache_frames_when_idle, "on stays on");
-    // Turned off after the migration: stays off, also after the next save.
     let off = Prefs::from_json(r#"{"version": 6, "previews": {"cacheFramesWhenIdle": false}}"#);
     assert!(!off.previews.cache_frames_when_idle, "saved off: off");
     let mut p = old;
@@ -313,10 +307,6 @@ fn the_old_cache_budgets_are_dropped_from_saved_settings() {
     }
 }
 
-/// What each cache may hold by itself: on the desktop all of the budget (the accountant
-/// decides), in the browser its cap, as before one budget: the RAM preview keeps its 3 GB and the
-/// layer and footage caches their 512 / 256 MB (#3298 review: the preview may not take the whole
-/// web budget), all within the web budget.
 #[test]
 fn caches_have_no_limit_of_their_own_below_the_budget() {
     use crate::prefs::{MemoryBudget, WEB_LAYER_CACHE, WEB_MEDIA_CACHE, WEB_MEMORY_BUDGET, WEB_PREVIEW_CACHE};
@@ -365,12 +355,10 @@ fn import_export_helpers() {
         "3 missing frames (3–4, 6)"
     );
     assert!(crate::sequence::missing_report(&["a1.png".into(), "a2.png".into()]).is_none());
-    // Append Bit Depth to File Name.
     assert_eq!(p.output_name("/out/Comp 1.png", 16), "/out/Comp 1.png");
     p.export.append_bits_to_name = true;
     assert_eq!(PathBuf::from(p.output_name("/out/Comp 1.png", 16)), PathBuf::from("/out/Comp 1_16bpc.png"));
     assert_eq!(p.output_name("Comp_[#####].exr", 32), "Comp_[#####]_32bpc.exr");
-    // Segments: sequences by file count, movies by size at the data rate.
     assert_eq!(p.segment_frames(100, true, 0.0), None);
     p.export.segment_sequences = true;
     p.export.segment_sequence_files = 30;
@@ -379,7 +367,6 @@ fn import_export_helpers() {
     p.export.segment_movie_mb = 1;
     assert_eq!(p.segment_frames(100, false, 1_048_576.0 / 10.0), Some(10));
     assert_eq!(p.segment_frames(5, false, 1_048_576.0 / 10.0), None);
-    // Recent fonts.
     for f in ["A", "B", "C", "A"] {
         p.push_recent_font(f);
     }
@@ -590,7 +577,6 @@ fn assign_shortcut_slots_move_keys_between_views_and_workspaces() {
     assert_eq!(r["replaced"], json!(["Front"]));
     assert_eq!(s.shortcuts().shortcut_of("view.3d.top", &Value::Null), Some("F10"));
     assert_eq!(s.shortcuts().shortcut_of("view.3d.front", &Value::Null), None);
-    // Workspaces: Shift+F11 now opens Animation instead of Standard.
     s.execute("window.assignWorkspaceShortcut", json!({"slot": "Shift+F11", "workspace": "Animation"})).unwrap();
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Animation"})), Some("Shift+F11"));
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Standard"})), None);
@@ -608,7 +594,6 @@ fn compatibility_report_and_logging() {
     }
     let text = crate::commands::report_text_for_tests(&r);
     assert!(text.contains("Operating system") && text.contains("Import:"));
-    // #596: without a GPU compositor the report says why, and names the window's adapter.
     s.accel_note = Some("GPU compositor unavailable: no storage textures".into());
     s.window_adapter = Some("NVIDIA GeForce RTX 4070 (Gl, DiscreteGpu)".into());
     let r = s.execute("help.systemReport", json!({"quiet": true})).unwrap();
@@ -617,7 +602,6 @@ fn compatibility_report_and_logging() {
     assert!(text.contains("GPU: none (CPU compositing): GPU compositor unavailable: no storage textures"), "{text}");
     assert!(text.contains("Window graphics: NVIDIA GeForce RTX 4070 (Gl, DiscreteGpu)"), "{text}");
     assert!(r["issues"][0].as_str().is_some_and(|i| i.contains("no storage textures")), "{r}");
-    // Logging into a file in the settings folder.
     let dir = tmp("cfg");
     std::fs::create_dir_all(&dir).unwrap();
     s.config = Some(std::sync::Arc::new(crate::config::DirConfig::new(dir.clone())));
@@ -805,7 +789,6 @@ fn dynamic_menus_and_window_viewer_labels() {
     s.prefs.push_recent("/p/One.ecproj");
     let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
     assert_eq!((e[0].label.as_str(), e[0].command.as_str()), ("One.ecproj", "file.openRecent"));
-    // Two projects with the same file name show their paths.
     s.prefs.push_recent("/q/One.ecproj");
     s.prefs.push_recent("/p/Two.ecproj");
     let (e, _) = crate::menus::dynamic(&s, "recentProjects", &Default::default());
@@ -824,13 +807,11 @@ fn dynamic_menus_and_window_viewer_labels() {
     assert_eq!(crate::menus::entry_label(&s, &entry("window.panel", "timeline")), "Timeline: Main");
     assert!(crate::menus::entry_label(&s, &entry("window.panel", "layer")).starts_with("Layer: "));
     assert_eq!(crate::menus::entry_label(&s, &entry("window.panel", "footage")), "Footage: (none)");
-    // Other open comps are listed as viewers.
     let other = s.execute("comp.new", json!({"name": "Second"})).unwrap()["comp"].as_u64().unwrap();
     let (e, _) = crate::menus::dynamic(&s, "openViewers", &Default::default());
     assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Composition: Main"]);
     assert_eq!(e[0].command, "comp.open");
     let _ = other;
-    // Every tree entry of the new menus resolves.
     for (path, e) in crate::menus::entries() {
         if ["History", "VR", "Recent Animation Presets", "Import Recent Footage"].iter().any(|p| path.contains(&p.to_string())) {
             assert!(crate::commands::find(&e.command).is_some());

@@ -103,14 +103,12 @@ fn viewer_points_selection_and_effect_controls() {
     pts.dedup();
     let n = pts.len();
     assert_eq!(n, 24, "every visible point is drawn");
-    // Click a point: it is selected; Shift-click another adds it.
     let r = rect(&h, "viewer.cameraTracker.point.7");
     click(&mut h, r.center(), Default::default());
     assert_eq!(h.state().session.state.camera_points, vec![7]);
     let r = rect(&h, "viewer.cameraTracker.point.9");
     click(&mut h, r.center(), egui::Modifiers::SHIFT);
     assert_eq!(h.state().session.state.camera_points, vec![7, 9]);
-    // Marquee over the first row selects its six points.
     let (a0, a5) = (rect(&h, "viewer.cameraTracker.point.0"), rect(&h, "viewer.cameraTracker.point.5"));
     let from = a0.left_top() - egui::vec2(6.0, 6.0);
     let to = a5.right_bottom() + egui::vec2(6.0, 6.0);

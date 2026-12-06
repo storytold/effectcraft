@@ -370,13 +370,10 @@ fn a_single_colour_stop_saves_and_undoes() {
     assert_eq!(colors_prop(&h, l, colors).value, before);
 }
 
-/// Typing a Location that moves a stop past its neighbour keeps the selection on that stop, and
-/// in the same frame the Opacity field shows its value, not the neighbour's (now at its old index).
 #[test]
 fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     let (mut h, _, colors) = setup(&[]);
     open_editor(&mut h, colors);
-    // Opacity 100% at 0 and 40% at 1, plus a stop at 0.5 sampled from them: 70%.
     let right = h.state().gradient_draft().opacities[1].id;
     h.state_mut().gradient_draft_mut().set_opacity(right, 0.4);
     let p = along(&h, "dialog.gradient.addOpacity", 0.5);
@@ -384,7 +381,6 @@ fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     let middle = h.state().gradient_draft().selected.expect("the new stop").1;
     let i = h.state().gradient_draft().index_of(Track::Opacity, middle).unwrap();
     assert!((h.state().gradient_draft().opacities[i].value - 0.7).abs() < 0.02, "it sampled 70%");
-    // Select the 100% stop at 0 and type 80 into Location: it passes the stop at 0.5.
     click(&mut h, "dialog.gradient.opacityStop.0");
     click(&mut h, "dialog.gradient.location");
     assert!(h.ctx.egui_wants_keyboard_input(), "the Location field is being typed in");
@@ -392,8 +388,6 @@ fn location_moves_past_a_neighbour_and_the_fields_follow_the_stop() {
     h.input_mut().events.push(Event::Text("80".into()));
     h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
     h.step();
-    // The frame that moved it: Opacity already shows this stop's 100%, never the neighbour's 70%
-    // that is now at its old index. (Location itself was drawn before the move: 0 until the next.)
     let shown = shown_numbers(&h);
     assert!(shown.contains(&100.0), "this stop's 100%: {shown:?}");
     assert!(!shown.iter().any(|v| (v - 70.0).abs() < 1.0), "never the neighbour's 70%: {shown:?}");
@@ -434,8 +428,6 @@ fn a_layer_deleted_during_the_preview_is_reported_at_the_next_edit() {
     assert_eq!(h.state().dialog, None);
 }
 
-/// Preview (on by default, as in After Effects): edits reach the property as they are made, in one
-/// undo step, and Cancel and Escape roll them back to how the editor opened.
 #[test]
 fn the_preview_applies_edits_live_and_cancel_rolls_them_back() {
     let (mut h, l, colors) = setup(&[]);

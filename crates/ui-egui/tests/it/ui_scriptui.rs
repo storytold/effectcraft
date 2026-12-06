@@ -54,13 +54,11 @@ fn script_windows_are_drawn_and_clickable() {
     assert_eq!(r["ok"], true, "{r}");
     h.run_steps(3);
     let win = h.state().session.script_ui.windows[0].id;
-    // Every control has an automation id (by id and by name).
     for id in [format!("scriptui.{win}"), format!("scriptui.{win}.1"), format!("scriptui.{win}.2"), format!("scriptui.{win}.add")] {
         assert!(h.state().auto.find(&id).is_some(), "missing {id}");
     }
     click(&mut h, &format!("scriptui.{win}.add"));
     assert_eq!(layer_names(&h), ["Card"]);
-    // A modal dialog: the script waits in show() until OK is clicked.
     let code = r#"
       var d = new Window("dialog", "Confirm");
       d.add("statictext", undefined, "Make a null?");
@@ -76,13 +74,11 @@ fn script_windows_are_drawn_and_clickable() {
     click(&mut h, &format!("scriptui.{d}.ok"));
     assert_eq!(layer_names(&h), ["Yes", "Card"]);
     assert!(h.state().session.script_ui.windows.iter().all(|w| !w.modal));
-    // Window ▸ <panel>: the sample ScriptUI panel docks as its own tab.
     h.state_mut().session.execute("window.scriptPanel", json!({"name": "Layer Tools.jsx"})).unwrap();
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Layer Tools.jsx").unwrap().id;
     assert!(h.state().ui.dock.is_docked(PanelKind::ScriptPanel(panel)), "the panel docks");
     assert!(h.state().auto.find(&format!("scriptui.{panel}")).is_some());
-    // Closing the panel's tab closes its script window.
     h.state_mut().close_panel(PanelKind::ScriptPanel(panel));
     h.run_steps(2);
     assert!(h.state().session.script_ui.window(panel).is_none());
@@ -164,7 +160,6 @@ fn history_panel_jumps_between_branches() {
     assert_eq!(layer_names(&h), ["C", "A"]);
     h.state_mut().show_panel(PanelKind::History);
     h.run_steps(3);
-    // Original, New Composition, A, C, and B on its branch.
     let states = h.state().session.history_tree();
     let b = states.iter().find(|n| n.depth == 1).unwrap().index;
     click(&mut h, &format!("history.state.{b}"));

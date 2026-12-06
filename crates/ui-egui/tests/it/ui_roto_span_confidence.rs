@@ -72,7 +72,6 @@ fn the_span_bar_shows_the_trackers_confidence() {
     s.execute("roto.stroke", json!({"layer": id, "points": [[20.0, 40.0], [60.0, 40.0]], "radius": 6})).unwrap();
     s.execute("roto.stroke", json!({"layer": id, "kind": "bg", "points": [[5.0, 5.0], [75.0, 5.0]], "radius": 4})).unwrap();
     let _model = crate::roto_model_guard::install(Arc::new(Scripted));
-    // the model stays loaded while the panel draws (its id is part of the cache keys)
     s.execute("roto.propagate", json!({"layer": id, "direction": "both", "wait": true})).unwrap();
 
     let mut h = Harness::builder()
@@ -104,7 +103,6 @@ fn the_span_bar_shows_the_trackers_confidence() {
         let y = (track[1] + track[3] - 2.0) * scale;
         image.get_pixel(x as u32, y as u32).0
     };
-    // the colours the bar uses (see `trust_color`)
     let (green, amber, red, slate) = ([70, 200, 90], [230, 180, 50], [220, 70, 60], [110, 118, 150]);
     for (f, want, what) in [(2, green, "sure"), (7, amber, "doubtful"), (11, red, "unsure"), (14, slate, "absent"), (18, green, "sure again")] {
         let got = sample(f);

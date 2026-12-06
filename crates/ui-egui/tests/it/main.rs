@@ -119,6 +119,7 @@ mod ui_view_layout;
 mod ui_viewer;
 mod ui_viewer_trackpad;
 mod ui_viewers;
+mod ui_visual_review;
 mod ui_web_gpu_storage;
 mod ui_web_job_gpu;
 mod ui_web_offload;

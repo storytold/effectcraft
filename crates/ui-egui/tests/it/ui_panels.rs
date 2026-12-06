@@ -149,7 +149,6 @@ fn saved_workspaces_persist_across_sessions() {
     let ctx = h.ctx.clone();
     invoke(h.state_mut(), &ctx, "window.workspace", json!({"name": "My Layout"})).unwrap();
     assert_eq!(h.state().ui.dock, saved);
-    // A damaged file is ignored.
     store.write(effectcraft_ui_egui::WORKSPACES_FILE, "{not json").unwrap();
     assert!(launch().state().saved_workspace_names().is_empty());
 }
@@ -263,9 +262,6 @@ fn type_scale(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
     h.run_steps(4);
 }
 
-/// #284, #682: Settings ▸ Appearance ▸ UI Scale takes any typed percentage from 75 to 200 and
-/// sizes the whole interface once it is entered, Cancel puts it back, OK keeps it and later
-/// sessions start with it; Ctrl+0 (Window ▸ Project) doesn't reset it.
 #[test]
 fn ui_scale_setting_sizes_the_interface() {
     let mut h = harness();
@@ -287,7 +283,6 @@ fn ui_scale_setting_sizes_the_interface() {
     key(&mut h, egui::Key::Num0, egui::Modifiers::COMMAND);
     h.run_steps(2);
     assert_eq!(ctx.zoom_factor(), 0.9);
-    // A saved scale applies from the first frame.
     let s = Session { prefs: effectcraft_engine::prefs::Prefs::from_json(&h.state().session.prefs.to_json()), ..Default::default() };
     let mut h2 = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))

@@ -110,8 +110,6 @@ fn keys_buttons_and_slider_zoom_the_layer_bars() {
     check_controls(false);
 }
 
-/// In the Graph Editor the curves follow the time zoom: a key's screen distance from the CTI
-/// grows with `=`, and the navigator's end handle zooms the graph too.
 #[test]
 fn graph_curves_follow_the_time_zoom_and_the_navigator() {
     let mut h = harness(true);
@@ -148,7 +146,6 @@ fn zoomed_in_the_ruler_stops_at_the_comp_end_and_a_scrub_past_the_edge_scrolls()
     for _ in 0..4 {
         send(&mut h, "ui.key", json!({"key": "="}));
     }
-    // Scrolled as far right as it goes: the view ends at the comp's end, not past it (AE).
     h.state_mut().ui.timeline.start = 9.9;
     h.run_steps(3);
     let (start, span) = view(&h);

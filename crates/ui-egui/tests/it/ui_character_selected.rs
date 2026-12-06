@@ -59,7 +59,6 @@ fn two_text_layers(edit: bool) -> (Harness<'static, EffectcraftApp>, u64, u64) {
 fn a_size_scrub_reaches_every_selected_text_layer_in_one_step() {
     let (mut h, a, b) = two_text_layers(false);
 
-    // Scrub the font size: both layers follow, in one undo step.
     let steps = h.state().session.history.undo.len();
     let from = center(&h, "character.size");
     drag(&mut h, from, from + vec2(40.0, 0.0));

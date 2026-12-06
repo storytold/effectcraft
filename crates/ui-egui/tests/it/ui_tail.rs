@@ -145,10 +145,6 @@ fn style_value(h: &mut Harness<'_, EffectcraftApp>, lid: u64, path: &str) -> f64
     h.state_mut().session.execute("prop.get", json!({"layer": lid, "path": format!("layerStyles/dropShadow/{path}")})).unwrap()["value"].as_f64().unwrap()
 }
 
-/// #1062: the Layer Style dialog's OK and Cancel stay in view below the list and the style's
-/// controls, at 100 % and 200 % UI Scale (they were laid out past its bottom edge, under the fold
-/// of its scroll area, so a click on them did nothing until the dialog was scrolled). OK keeps an
-/// edit; Cancel puts the project and its undo history back as they were before the dialog.
 #[test]
 fn layer_style_buttons_stay_in_view() {
     for scale in [100, 200] {
@@ -156,7 +152,6 @@ fn layer_style_buttons_stay_in_view() {
             let mut h = harness(1400.0);
             let lid = open_drop_shadow(&mut h, scale);
             let buttons = [in_view(&h, "dialog.layerStyle.ok"), in_view(&h, "dialog.layerStyle.cancel")];
-            // An edit, as the dialog's controls make them.
             h.state_mut()
                 .session
                 .execute("prop.set", json!({"layer": lid, "path": "layerStyles/dropShadow/distance", "value": 40, "merge": "layer-style-dialog"}))

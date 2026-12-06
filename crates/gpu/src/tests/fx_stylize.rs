@@ -282,7 +282,6 @@ fn posterize_matches_the_cpu_on_every_8bpc_pair() {
         effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
     for level in [4.0, 9.0] {
         params.values.insert("level".into(), n(level));
-        // Pixel (x, a - 1): premultiplied colour min(x, a)/255 on alpha a/255.
         let mut img = effectcraft_raster::Image::new(256, 255);
         for a in 1..=255u32 {
             for x in 0..256u32 {

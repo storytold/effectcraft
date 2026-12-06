@@ -86,7 +86,6 @@ fn main_comp_and_blend(qa: &mut Qa, seq_item: &Value, psd_comp: &Value) -> Img {
 }
 
 fn track_matte(qa: &mut Qa) {
-    // Track matte: a magenta solid seen only through text.
     qa.exec("layer.newText", json!({"text": "MATTE", "name": "Matte", "size": 40, "fill": "#ffffff"}));
     qa.exec("layer.newSolid", json!({"name": "Fill", "color": "#ff00ff", "width": 160, "height": 90}));
     let magenta = |p: &image::Rgba<u8>| p[0] > 230 && p[1] < 30 && p[2] > 230;
@@ -101,7 +100,6 @@ fn track_matte(qa: &mut Qa) {
 }
 
 fn adjustment_layer(qa: &mut Qa, normal: &Img) {
-    // Adjustment layer: Lumetri exposure, inside a feathered, expanded elliptical mask; then Glow.
     qa.exec("layer.newAdjustment", json!({"name": "Grade"}));
     let fx = qa.exec("effect.apply", json!({"effect": "Color Grading", "layers": ["Grade"]}));
     assert_eq!(fx["paths"], json!(["effects/#1"]), "effect.apply answers with the instance path: {fx}");
@@ -126,7 +124,6 @@ fn adjustment_layer(qa: &mut Qa, normal: &Img) {
     assert!(bright(&grown, normal) > bright(&hard, normal) + 100, "expansion grows the graded area");
     qa.exec("layer.mask.set", json!({"layer": "Grade", "field": "feather", "value": 20}));
     let soft = qa.frame(None, 0.5);
-    // At the ellipse's edge (x = 40 − 8): feathered is in between none and full.
     let (edge_hard, edge_soft) = (lum(&grown, 33, 45), lum(&soft, 33, 45));
     assert!((edge_hard - edge_soft).abs() > 5.0, "feather softens the edge: {edge_hard} vs {edge_soft}");
     qa.exec("effect.apply", json!({"effect": "Glow", "layers": ["Grade"]}));
@@ -136,7 +133,6 @@ fn adjustment_layer(qa: &mut Qa, normal: &Img) {
 
 /// The 3D stage with depth of field and a light; returns the stage comp.
 fn stage_3d(qa: &mut Qa) -> Value {
-    // 3D stage: a near and a far card, a camera with depth of field, a light.
     let stage = qa.exec("comp.new", json!({"name": "Stage", "width": 160, "height": 90, "frameRate": 12, "duration": 1}))["comp"].clone();
     qa.exec("layer.newSolid", json!({"name": "Near", "color": "#ff4040", "width": 40, "height": 40}));
     qa.exec("layer.newSolid", json!({"name": "Far", "color": "#40ff40", "width": 40, "height": 40}));
@@ -154,7 +150,6 @@ fn stage_3d(qa: &mut Qa) -> Value {
     let red = |p: &image::Rgba<u8>| p[0] > 200 && p[1] < 120;
     assert!(coverage(&dof, green) < coverage(&sharp, green) * 0.8, "the far card defocuses");
     assert!((coverage(&dof, red) - coverage(&sharp, red)).abs() < 0.02, "the card at the focus distance stays sharp");
-    // A light behind the near card leaves it dark; in front, lit.
     let light = qa.exec("layer.newLight", json!({"kind": "Point", "name": "Key", "intensity": 100, "position": [50, 45, 400]}))["layer"].clone();
     let back = qa.frame(None, 0.0);
     qa.tool("set_property", json!({"layer": light, "path": "transform/position", "value": [50, 45, -150]}));
@@ -169,7 +164,6 @@ fn stage_3d(qa: &mut Qa) -> Value {
 }
 
 fn alpha_renders(qa: &mut Qa, stage: &Value) {
-    // Renders with alpha: the stage has no background layer, so most of it is transparent.
     let mov = qa.path("stage.mov");
     let webm = qa.path("stage.webm");
     qa.exec("renderQueue.add", json!({"comp": stage.clone(), "format": "prores", "proresProfile": "4444", "channels": "rgba", "output": mov}));

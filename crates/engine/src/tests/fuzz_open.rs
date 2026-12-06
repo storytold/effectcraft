@@ -312,7 +312,6 @@ fn fuzz_file_open_never_crashes() {
     let iters = env_u64("EFFECTCRAFT_FUZZ_ITERS", 3_000);
     let budget = Duration::from_secs(env_u64("EFFECTCRAFT_FUZZ_SECS", 2));
     let seeds = seeds();
-    // The unmutated seeds open.
     for s in &seeds {
         assert_eq!(run_guarded(s.clone(), Duration::from_secs(30)), Ok(true));
     }

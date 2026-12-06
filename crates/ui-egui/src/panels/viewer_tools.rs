@@ -1086,7 +1086,6 @@ mod tests {
         for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
     }

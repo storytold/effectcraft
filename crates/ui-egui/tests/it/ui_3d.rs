@@ -1,7 +1,3 @@
-//! Headless UI checks for the 3D viewer (egui_kittest). The `snapshot` test renders the window
-//! with wgpu and writes PNGs when `EC_SNAPSHOT_DIR` is set (`cargo test -p effectcraft-ui-egui
-//! --test it ui_3d:: -- --ignored`); the other test only runs the UI logic.
-
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::View3D;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -38,7 +34,6 @@ fn viewer_registers_3d_controls() {
     h.step();
     let ids: Vec<String> = h.state().auto.previous.iter().chain(h.state().auto.elements.iter()).map(|e| e.id.clone()).collect();
     assert!(ids.iter().any(|i| i.starts_with("viewer.light.")), "light wireframe registered");
-    // In a custom view the active camera is drawn as a wireframe too.
     h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
     settle(&mut h);
     h.step();
@@ -71,7 +66,6 @@ fn renderer_menu_shows_and_switches_the_comp_renderer() {
     click_id(&mut h, "viewer.renderer3dItem.1");
     h.run_steps(2);
     assert_eq!(label(&h).as_deref(), Some("Advanced 3D"));
-    // One undoable Composition Settings step.
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!(h.state().session.active_comp().unwrap().renderer, effectcraft_engine::project::Renderer::Classic3D);
 }
@@ -85,7 +79,6 @@ fn camera_and_light_dialogs_create_layers() {
     let n0 = h.state().session.active_comp().unwrap().layers.len();
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.newCamera", json!({})).unwrap();
     h.step();
-    // OK through the dialog state (Enter).
     h.key_press(egui::Key::Enter);
     h.step();
     assert!(h.state().dialog.is_none());
@@ -104,7 +97,6 @@ fn extended_viewer_renders_past_the_comp_frame() {
     let mut h =
         Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app());
     h.state_mut().session.execute("view.3d.custom1", json!({})).unwrap();
-    // Zoom out so the viewer shows plenty of pasteboard.
     h.state_mut().ui.viewer.zoom = Some(0.15);
     settle(&mut h);
     assert_eq!(h.state_mut().session.execute("view.extendedViewer", json!({"value": true})).unwrap(), json!(true));
@@ -121,7 +113,6 @@ fn extended_viewer_renders_past_the_comp_frame() {
     let img = h.state_mut().viewer_pixels().expect("frame");
     let s = img.size[0] as f64 / region[2];
     assert!((img.size[1] as f64 / region[3] - s).abs() < 0.05, "frame covers the region");
-    // Opaque pixels outside the comp rectangle.
     let (fx0, fy0) = (-region[0] * s, -region[1] * s);
     let (fx1, fy1) = (fx0 + cw * s, fy0 + ch * s);
     let mut outside = 0;
@@ -134,7 +125,6 @@ fn extended_viewer_renders_past_the_comp_frame() {
         }
     }
     assert!(outside > 50, "pixels drawn on the pasteboard: {outside}");
-    // The Active Camera view (Draft 3D off) shows just the frame.
     h.state_mut().session.execute("view.3d.activeCamera", json!({})).unwrap();
     h.step();
     h.step();
@@ -188,15 +178,12 @@ fn four_views() -> Harness<'static, EffectcraftApp> {
     h
 }
 
-/// #670: every pane of a multi-view layout has its own view selector; choosing a view changes
-/// that pane (its camera and its wireframes) and no other, and it is remembered for the comp.
 #[test]
 fn each_layout_pane_chooses_its_own_view() {
     let mut h = four_views();
     let present = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.find(&format!("viewer.view.{view}")).is_some();
     let has_camera = |h: &Harness<'_, EffectcraftApp>, view: &str| h.state().auto.query(&format!("viewer.view.{view}.camera.")).len() == 1;
     assert!(present(&h, "front") && has_camera(&h, "front"));
-    // Pane 2 (the Front view) becomes the Left view.
     let left = View3D::ALL.iter().position(|v| *v == View3D::Left).unwrap();
     click_id(&mut h, "viewer.view.2.type");
     click_id(&mut h, &format!("viewer.view.2.typeItem.{left}"));
@@ -206,7 +193,6 @@ fn each_layout_pane_chooses_its_own_view() {
     assert!(present(&h, "top") && present(&h, "right"), "the other panes keep their views");
     let cid = h.state().session.active_comp_id().unwrap();
     assert_eq!(h.state().session.state.views3d[&cid].pane(1), View3D::Left);
-    // The Active Camera view of a pane does not draw the camera it looks through.
     h.state_mut().session.execute("view.setPaneView", json!({"pane": 1, "view": "activeCamera"})).unwrap();
     settle(&mut h);
     assert!(present(&h, "activeCamera") && !has_camera(&h, "activeCamera"));

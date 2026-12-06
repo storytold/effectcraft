@@ -687,7 +687,6 @@ mod tests {
             out.textures_delta.clear();
         }
         let [_, y, _, h] = app.auto.find("shortcuts.close").expect("OK button").rect;
-        // The window less the modal's margin and its frame padding.
         assert!(y + h <= size.y - 24.0 - 18.0 + 0.5, "OK ends at {} in a {size:?} window", y + h);
     }
 

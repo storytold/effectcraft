@@ -180,7 +180,6 @@ fn adaptive_sample_limit_drives_layer_samples() {
     s.execute("comp.settings", json!({"shutterAngle": 360, "shutterPhase": 0})).unwrap();
     let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "motionBlur", "value": true})).unwrap();
-    // 100 px per frame (keys 3 frames apart, 300 px).
     s.execute("prop.addKey", json!({"layer": l, "path": "transform/position", "time": 0.0, "value": [50, 50]})).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "transform/position", "time": 0.1, "value": [350, 50]})).unwrap();
     let max_step = |s: &Session| {
@@ -198,7 +197,6 @@ fn adaptive_sample_limit_drives_layer_samples() {
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().motion_blur_adaptive_limit, 16);
     assert_eq!(roundtrip(&s).comp(s.active_comp_id().unwrap()).unwrap().motion_blur_adaptive_limit, 16);
-    // Older projects without the field read the After Effects default.
     fn strip(v: &mut Value) {
         match v {
             Value::Object(o) => {

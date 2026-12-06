@@ -44,7 +44,6 @@ fn exposure_reaches_over_range_values() {
             assert_eq!(rgb(SRGB, stops).pixel(grey(l))[0], w, "linear {l} at {stops} EV");
         }
     }
-    // Premultiplied: alpha stays, colour scales with it.
     let e = PassCurve::Srgb.encode(4.0);
     let half = rgb(SRGB, -2.0).pixel([e * 0.5, e * 0.5, e * 0.5, 0.5]);
     assert!(half[3] == 128 && half[..3].iter().all(|c| (127..=128).contains(c)), "{half:?}");

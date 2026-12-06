@@ -1371,11 +1371,6 @@ mod tests {
 
     #[test]
     fn a_large_loop_of_compositions_is_checked_within_the_budget() {
-        // 10 000 compositions in one loop (each shows the next, the last the first), built in
-        // order: the users of each one are all the ones before it, so checking every layer
-        // exactly is 5e9 steps. The searches stop at the budget; past it the layers inside the
-        // loop that need a search are refused unchecked (one whose composition has no accepted
-        // user needs none and is still decided exactly). The loop never closes.
         let n = 10_000u64;
         let c = |i: u64| ItemId(i);
         let candidates: HashMap<ItemId, HashSet<ItemId>> = (0..n).map(|i| (c(i), HashSet::from([c((i + 1) % n)]))).collect();
@@ -1385,14 +1380,11 @@ mod tests {
             let link = p.accept(c(i), c((i + 1) % n), &mut Users::NotSearched);
             *seen.entry(link).or_insert(0usize) += 1;
         }
-        // Before the budget runs out every link is accepted (none closes the loop yet); after
-        // it, the ones that need a search are refused unchecked; the closing one never gets in.
         let accepted = seen.get(&Link::Accepted).copied().unwrap_or(0);
         assert!(accepted > 1000 && accepted < n as usize, "{seen:?}");
         assert!(seen.get(&Link::Unchecked).copied().unwrap_or(0) > 0, "{seen:?}");
         assert!(!seen.contains_key(&Link::Loop), "{seen:?}");
         assert_eq!(accepted + seen.get(&Link::Unchecked).copied().unwrap_or(0), n as usize, "{seen:?}");
-        // The accepted links hold no loop: every component of them is a single composition.
         let mut forward: HashMap<ItemId, HashSet<ItemId>> = HashMap::new();
         for (to, froms) in &p.used_by {
             for from in froms {
@@ -1401,7 +1393,6 @@ mod tests {
         }
         let parts = components(&forward);
         assert_eq!(parts.values().collect::<HashSet<_>>().len(), parts.len());
-        // Below the budget the same loop is decided exactly: the closing link is refused.
         let small: HashMap<ItemId, HashSet<ItemId>> = (0..100).map(|i| (c(i), HashSet::from([c((i + 1) % 100)]))).collect();
         let mut p = Precomps::new(&small);
         let links: Vec<Link> = (0..100).map(|i| p.accept(c(i), c((i + 1) % 100), &mut Users::NotSearched)).collect();

@@ -738,7 +738,6 @@ fn render_queue_add_accepts_documented_settings_when_checked() {
         "renderQueue.add",
         json!({"format": "gif", "output": "/tmp/x.gif", "resolution": "quarter", "timeSpan": "custom", "start": 0.0, "end": 0.5, "quality": "draft", "loop": true}),
     );
-    // Without an exporter the add itself still succeeds (rendering is what needs one).
     assert!(r.is_ok(), "{r:?}");
 }
 

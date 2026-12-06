@@ -93,7 +93,6 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(cmds.contains(&egui::ViewportCommand::Maximized(false)), "{cmds:?}");
 }
 
-/// The default keys of the keyboard-only commands parse and reach them.
 #[test]
 fn keyboard_only_commands_are_bound() {
     let app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -107,7 +106,6 @@ fn timeline_keys_scroll_and_toggle_the_parent_column() {
     let ctx = egui::Context::default();
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
-    // Shift+F4 shows and hides the Parent column.
     let parent = crate::panels::timeline::column_visible(&app.ui.timeline, "parent");
     run(&mut app, "timeline.parentColumn");
     assert_eq!(crate::panels::timeline::column_visible(&app.ui.timeline, "parent"), !parent);
@@ -122,11 +120,9 @@ fn viewer_keys_fit_and_step_through_open_comps() {
     let run = |app: &mut EffectcraftApp, id: &str| invoke(app, &ctx, id, json!({})).unwrap();
     let new = |app: &mut EffectcraftApp, name: &str| app.session.execute("comp.new", json!({"name": name, "duration": 4})).unwrap()["comp"].as_u64();
     let active = |app: &EffectcraftApp| app.session.state.active_comp.map(|c| c.0);
-    // With one composition open there is nothing to step to.
     let a = new(&mut app, "A");
     run(&mut app, "view.nextItem");
     assert_eq!(active(&app), a);
-    // Shift+, / Shift+.: through the open compositions, wrapping.
     let b = new(&mut app, "B");
     assert_eq!(active(&app), b);
     run(&mut app, "view.nextItem");
@@ -383,7 +379,6 @@ fn save_as_dialogs_start_from_the_open_project() {
     assert_eq!(dialog, crate::FileDialog::Save { default: project.to_string_lossy().to_string(), ext: "ecproj".into(), project: true });
 }
 
-/// File ▸ Scripts ▸ Recent Script Files and its key run a script again without a file dialog.
 #[test]
 fn recent_script_files_run_without_a_dialog() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());

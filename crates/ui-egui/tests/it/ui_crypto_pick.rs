@@ -467,7 +467,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     log: &ReadLog,
 ) {
     use std::sync::atomic::Ordering;
-    // A click before the probe is built waits for it.
     // (egui reports the hover a pass after the pointer moves.)
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -483,9 +482,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     assert_eq!(selection(h, ids), "c13_10", "then picks");
     assert_eq!(hover(h, b), "c25_20");
     let steps = h.state().session.history.undo.len();
-    // An edit while a click waits drops the click.
-    // edit(41) drops the probe; press starts a new build (held). edit(42) cancels that build and
-    // drops the click — release so the cancelled build can leave the hold, then wait_probe.
     edit(h, 41.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -498,7 +494,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     h.run_steps(2);
     assert_eq!(selection(h, ids), "c13_10", "not picked after the edit");
     assert_eq!(h.state().session.history.undo.len(), steps + 2, "only the two edits");
-    // Esc while a click waits: no pick, disarmed. Hold the build started by press; Esc cancels it.
     edit(h, 43.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -511,8 +506,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     hold.store(false, Ordering::Release);
     drain(h);
     assert_eq!(selection(h, ids), "c13_10");
-    // Disarmed while a click waits, then armed again: the old click is not made.
-    // arm() waits the probe — hold only after arming, across the READING assert and disarm.
     edit(h, 44.0);
     arm(h, ids);
     hold.store(true, Ordering::Release);
@@ -527,8 +520,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     drain(h);
     assert_eq!(selection(h, ids), "c13_10", "the old click stays unmade");
     assert_eq!(hover(h, b), "c25_20", "still picks");
-    // The viewer hidden while a click waits (Effect Controls maximised), then shown again: the
-    // pick still on, the old click is not made either.
     edit(h, 45.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -550,7 +541,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
 /// Popups and dialogs over the viewer take the pointer. Another selected layer keeps the pick;
 /// deleting the layer or switching comps ends it.
 fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, EffectcraftApp>, ids: &Ids, b: Pos2) {
-    // A popup over the viewer takes the pointer: no hover, its click is its own.
     let area = h.state().auto.find("viewer.fxPick").unwrap().rect;
     let inside = |p: Pos2| p.x > area[0] && p.y > area[1] && p.x < area[0] + area[2] && p.y < area[1] + area[3];
     let res = at(h, "viewer.resolution");
@@ -564,13 +554,11 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     assert_eq!(selection(h, ids), "c13_10", "the popup's click picked nothing");
     assert!(h.state().ui.fx_pick.is_some(), "still armed");
     assert_eq!(hover(h, b), "c25_20");
-    // A click on the viewer while the popup is open only closes the popup.
     click(h, res, Modifiers::NONE);
     assert!(h.state().auto.find("viewer.resolutionItem.0").is_some(), "open again");
     click(h, b, Modifiers::SHIFT);
     assert!(h.state().auto.find("viewer.resolutionItem.0").is_none(), "closed");
     assert_eq!(selection(h, ids), "c13_10", "the closing click picked nothing");
-    // So does a dialog.
     h.state_mut().dialog = Some(Dialog::CompSettings);
     h.run_steps(3);
     let d = at(h, "dialog.comp.name");
@@ -578,14 +566,12 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     assert_eq!(hover(h, d), HINT, "nothing hovered under the dialog");
     h.state_mut().dialog = None;
     h.run_steps(2);
-    // Another layer selected: the pick stays with its layer.
     let solid = h.state_mut().session.execute("layer.newSolid", json!({"name": "Other", "width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
     h.state_mut().session.state.selected_layers = vec![LayerId(solid)];
     settle(h);
     assert!(h.state().ui.fx_pick.as_ref().is_some_and(|p| p.layer == ids.layer));
     click(h, b, Modifiers::SHIFT);
     assert_eq!(selection(h, ids), "c13_10, c25_20");
-    // The layer deleted: the pick ends; undone, it is not armed again.
     h.state_mut().session.state.selected_layers = vec![LayerId(ids.layer)];
     h.state_mut().session.execute_checked("edit.clear", json!({"layers": [ids.layer]})).unwrap();
     h.run_steps(3);
@@ -593,7 +579,6 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     h.state_mut().session.execute_checked("edit.undo", json!({})).unwrap();
     h.run_steps(3);
     assert!(h.state().ui.fx_pick.is_none());
-    // Another comp: the pick ends.
     h.state_mut().session.state.selected_layers = vec![LayerId(ids.layer)];
     h.run_steps(3);
     arm(h, ids);
@@ -1386,10 +1371,6 @@ fn button(h: &mut Harness<'static, EffectcraftApp>, pos: Pos2, pressed: bool, mo
     h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
 }
 
-/// A click is the frame and the project shown at its press: a frame step or an edit before its
-/// release (an arrow key or PageDown that the window delivers before the release, Windows
-/// round 3) drops it and says so, and it isn't made afterwards. Keys with the release, after
-/// the click, drop it too. Without a change it is made (the control).
 #[test]
 fn a_click_is_dropped_when_the_frame_or_project_changes_before_its_release_or_ids() {
     type Change = Box<dyn Fn(&mut Harness<'static, EffectcraftApp>)>;
@@ -1407,7 +1388,6 @@ fn a_click_is_dropped_when_the_frame_or_project_changes_before_its_release_or_id
         ("layer.nudge before the release", Some(exec("layer.nudge", json!({"x": 2}))), false),
         ("PageDown with the release", Some(key(egui::Key::PageDown)), true),
     ];
-    // And with the key in the pass whose end makes the click (its IDs stored just before).
     {
         let k = egui::Key::PageDown;
         let (mut h, ids, hold) = held_session(&format!("atomic-arrive-{k:?}"));

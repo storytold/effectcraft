@@ -581,13 +581,11 @@ fn defaults_have_no_conflicts_and_match_the_menus() {
     assert!(t.bindables.len() > 500);
 }
 
-/// Each Fast Previews and Show Channel mode is a command with a default key.
 #[test]
 fn fast_previews_and_show_channel_modes_have_default_keys() {
     let s = Session::default();
     let t = s.shortcuts();
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
-    // The commands set their mode; a channel's key again is RGB.
     let mut s = Session::default();
     s.execute("view.fastPreviews.fastDraft", json!({})).unwrap();
     assert_eq!(s.state.viewer.fast_previews.id(), "fastDraft");
@@ -597,7 +595,6 @@ fn fast_previews_and_show_channel_modes_have_default_keys() {
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("green", false));
     s.execute("view.channel.green", json!({})).unwrap();
     assert_eq!(s.state.viewer.channel.id(), "rgb");
-    // Grayscale and colorized of one channel replace each other; the same again is RGB.
     s.execute("view.channel.redColorized", json!({})).unwrap();
     s.execute("view.channel.red", json!({})).unwrap();
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("red", false));
@@ -1234,7 +1231,6 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
         assert_eq!(s.prefs.general.language, "ja");
         assert_eq!(store.read(PREFS_FILE).unwrap(), saved);
     }
-    // zh-hans is registered alongside en and ja: it is accepted, persisted and read back.
     s.execute("prefs.set", json!({"key": "general.language", "value": "zh-hans"})).unwrap();
     let mut zh = Session { config: Some(store.clone()), ..Default::default() };
     zh.load_settings();

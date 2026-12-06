@@ -84,9 +84,6 @@ fn project_item_and_timeline_layer_keep_their_own_context_menus() {
     assert!(h.query_by_label("Composition Settings…").is_none());
 }
 
-/// #407: right-clicking a property's name in the Timeline opens After Effects' property menu:
-/// Reset, Edit Value…, Separate Dimensions (Position only, checked once separated), Add or
-/// Remove Expression and Add Property to Essential Graphics.
 #[test]
 fn timeline_property_names_have_the_property_menu() {
     let mut h = harness();
@@ -112,13 +109,11 @@ fn timeline_property_names_have_the_property_menu() {
         }
         h.run_steps(3);
     };
-    // Reset: Rotation's default.
     let rotation = uid(&h, "transform/rotation");
     menu(&mut h, rotation);
     assert!(h.query_by_label("Edit Value…").is_some());
     assert!(h.query_by_label("Separate Dimensions").is_none(), "only Position separates");
     egui::Popup::close_all(&h.ctx);
-    // Separate Dimensions on Position; X Position's menu has it too, and joins them again.
     let position = uid(&h, "transform/position");
     menu(&mut h, position);
     choose(&mut h, position, "separateDimensions");
@@ -222,8 +217,6 @@ fn context_menu_rows_leave_no_gap_between_them() {
     snapshot(&mut h, "project-rows");
 }
 
-/// The layer context menu offers the whole effect palette as an "Effects" submenu (synced with
-/// the Effect menu), between Blending Mode and Arrange; picking an effect applies it.
 #[test]
 fn timeline_layer_context_menu_places_effects_between_blending_mode_and_arrange() {
     let mut h = harness();
@@ -231,7 +224,6 @@ fn timeline_layer_context_menu_places_effects_between_blending_mode_and_arrange(
     h.run_steps(3);
     let r = rect(&h, &format!("timeline.layer.{layer}.row"));
     right_click(&mut h, pos2(r.min.x + 210.0, r.center().y));
-    // The palette sits between Blending Mode and Arrange, as After Effects' layer menu does.
     let blending = h.get_by_label("Blending Mode").rect();
     let effects = h.get_by_label("Effects").rect();
     let arrange = h.get_by_label("Arrange").rect();

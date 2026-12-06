@@ -264,7 +264,6 @@ pub(crate) fn dof_mb_project() -> (Project, ItemId) {
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
     c.motion_blur_samples = 3;
-    // The sphere moves 40 px per frame.
     let sphere = c.layers.find_mut(|l| matches!(l.source, LayerSource::Primitive { kind: PrimitiveKind::Sphere })).unwrap();
     sphere.switches.motion_blur = true;
     sphere.props.prop_mut("transform/position").unwrap().keys = vec![
@@ -341,14 +340,12 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
     let dof = prep.dof.expect("depth of field");
     assert_eq!(dof.iris.sides, 6);
     compare_run(&p, cid, &g, "dof + motion blur");
-    // The depth of field really blurs (against the same frame in focus).
     let (blurred, _) = g.render_3d(&prep).unwrap().unwrap();
     let mut sharp_prep = adv::Prepared::new(&r, &ctx, &run, (240, 160));
     sharp_prep.dof = None;
     let (sharp, _) = g.render_3d(&sharp_prep).unwrap().unwrap();
     let (changed, _) = off_share(&blurred.data, &sharp.data);
     assert!(changed > 0.2, "out-of-focus pixels: {:.1} %", changed * 100.0);
-    // Fast Rectangle iris, no highlights; and without depth of field.
     let (mut p, cid) = dof_mb_project();
     for l in &mut p.comp_mut(cid).unwrap().layers {
         if let Some(pr) = l.props.prop_mut("cameraOptions/irisShape") {
@@ -534,21 +531,17 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         let classic = case >= 8;
         let case = if classic { 3 } else { case % 4 };
         if classic {
-            // Classic 3D: the sky on the GPU too, then the run's planes.
             p.comp_mut(cid).unwrap().renderer = R3::Classic3D;
         }
         let bg = p.add_item("B", Default::default(), None, ItemKind::Solid(Solid { color: [0.1, 0.1, 0.15], width: 240, height: 160, pixel_aspect: 1.0 }));
         let comp = p.comp(cid).unwrap().clone();
         let l = build::layer(&mut p, &comp, "B", LayerSource::Solid { item: bg }, (240, 160), None);
         p.comp_mut(cid).unwrap().layers.push(l);
-        // A varying environment image (so the sky's lookup shows; a CPU effect, so the frame's
-        // only readback is its own).
         let mut next = p.next_id;
         let spec = effectcraft_effects::find("ec.generate.fractal").unwrap();
         let ramp = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut next), spec.name, [32.0, 16.0]);
         p.next_id = next;
         if case == 3 {
-            // A 2D track matte layer above the run.
             let sid = p.add_item("M", Default::default(), None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 120, height: 90, pixel_aspect: 1.0 }));
             add(&mut p, cid, LayerSource::Solid { item: sid }, |m| {
                 m.switches.video = false;
@@ -566,19 +559,16 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         match case {
             0 => by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Screen,
             1 => {
-                // The card is a 3D track matte (luma) for the sphere; the torus multiplies.
                 let card = ids[0];
                 by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Multiply;
                 by_id(c, ids[2]).track_matte = Some(effectcraft_project::TrackMatte { layer: card, kind: effectcraft_project::MatteKind::Luma });
                 by_id(c, ids[0]).switches.video = false;
             }
             2 => {
-                // Preserve Transparency and an Overlay layer.
                 by_id(c, ids[0]).preserve_transparency = true;
                 by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Overlay;
             }
             _ => {
-                // An environment background behind the run, and the 2D track matte.
                 c.layers.find_mut(|l| l.environment).unwrap().environment_background = true;
                 by_id(c, ids[0]).track_matte = Some(effectcraft_project::TrackMatte { layer: top, kind: effectcraft_project::MatteKind::Alpha });
             }
@@ -591,11 +581,9 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         let cpu = r0.comp_frame(cid, Tick::ZERO);
         let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
         r.accel = Some(&g);
-        // The CPU compositor on the GPU's rasters.
         let hybrid = r.comp_frame_cpu(cid, Tick::ZERO);
         let before = g.context().transfer_stats().readbacks;
         let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
-        // On the device end to end: the frame's own readback only (no CPU fallback).
         assert_eq!(g.context().transfer_stats().readbacks - before, 1, "case {case}: readbacks");
         let (share, max) = off_share(&hybrid.data, &gimg.data);
         eprintln!("split case {case}: gpu walk vs cpu compositing {:.4} % beyond 1/255 (max {max:.4})", share * 100.0);

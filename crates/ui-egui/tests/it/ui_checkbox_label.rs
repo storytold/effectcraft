@@ -158,11 +158,6 @@ fn effect_controls_checkbox_toggles_from_its_label() {
     assert!(value(&h, uids[0]) && value(&h, uids[1]), "the drag took in both labels");
 }
 
-/// A translated label wider than the English one never reaches over the next widget in its row:
-/// in the Paint panel's Clone Source Overlay row the opacity field starts 150 points in, and the
-/// French label ("Superposition de la source de clonage :") is wider than that. Clicking the
-/// number edits it and leaves Show Overlay as it was, in every language; the label still toggles
-/// it where it is visible.
 #[test]
 fn clone_overlay_opacity_is_not_covered_by_a_long_translated_label() {
     for language in ["en", "fr"] {
@@ -189,7 +184,6 @@ fn clone_overlay_opacity_is_not_covered_by_a_long_translated_label() {
         assert_eq!(shown(&h), before, "{language}: clicking the opacity value must not toggle Show Overlay");
         click(&mut h, pos2(check.max.x + 12.0, check.center().y));
         assert_eq!(shown(&h), !before, "{language}: the label toggles Show Overlay");
-        // The Difference box at the row's right edge is its own control, whatever the label's width.
         let (diff, overlay) = (rect_of(&h, "paint.overlayDifference"), shown(&h));
         assert!(diff.min.x > number.min.x, "{language}: the Difference box is right of the opacity field");
         let difference = |h: &Harness<'_, EffectcraftApp>| h.state().session.state.paint.overlay_difference;

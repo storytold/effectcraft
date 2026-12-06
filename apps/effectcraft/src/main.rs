@@ -1017,8 +1017,6 @@ mod tests {
         assert!(!super::startup_update_check(port(&[], Ok("9877".into()))));
     }
 
-    /// A missing, non-numeric or zero `--control` value stops the launch instead of starting
-    /// without a control server, and the argument after `--control` isn't reinterpreted (#997).
     #[test]
     fn control_needs_a_port_from_1_to_65535() {
         let need = "--control needs a port number from 1 to 65535";
@@ -1046,8 +1044,6 @@ mod tests {
         assert!(!a.demo);
     }
 
-    /// `--control` wins over `EFFECTCRAFT_CONTROL_PORT`; the variable is checked only when it is
-    /// used, so a bad value doesn't stop `--control` or `--version`.
     #[test]
     fn control_port_variable_is_checked_when_used() {
         let need = "EFFECTCRAFT_CONTROL_PORT needs a port number from 1 to 65535";

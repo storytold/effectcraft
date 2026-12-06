@@ -161,13 +161,11 @@ fn typing_deleting_and_caret_movement() {
     s.execute("text.insert", json!({"text": "Z", "merge": "typing-1"})).unwrap();
     assert_eq!(doc(&s, t).text, "abcXYZ def");
     assert_eq!(sel(&s), (6, 6));
-    // One undo step for the merged typing.
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(doc(&s, t).text, "abc def");
     assert_eq!(sel(&s), (6, 6));
     s.execute("edit.redo", json!({})).unwrap();
     s.execute("text.setSelection", json!({"start": 6})).unwrap();
-    // Backspace / Delete, by character and by word.
     s.execute("text.delete", json!({})).unwrap();
     assert_eq!(doc(&s, t).text, "abcXY def");
     s.execute("text.delete", json!({"direction": "forward", "word": true})).unwrap();
@@ -176,7 +174,6 @@ fn typing_deleting_and_caret_movement() {
     assert_eq!(doc(&s, t).text, "");
     s.execute("text.insert", json!({"text": "one two\nthree"})).unwrap();
     assert_eq!(sel(&s), (13, 13));
-    // Caret movement: words, lines, up / down, extend.
     let mv = |s: &mut Session, to: &str, extend: bool| -> (usize, usize) {
         let r = s.execute("text.moveCaret", json!({"to": to, "extend": extend})).unwrap();
         (r["anchor"].as_u64().unwrap() as usize, r["caret"].as_u64().unwrap() as usize)
@@ -190,7 +187,6 @@ fn typing_deleting_and_caret_movement() {
     assert_eq!(mv(&mut s, "down", false).1, 13);
     assert_eq!(mv(&mut s, "start", true), (13, 0));
     assert_eq!(mv(&mut s, "paraEnd", false), (7, 7));
-    // Select All while editing selects the text, not the layers.
     s.execute("edit.selectAll", json!({})).unwrap();
     assert_eq!(sel(&s), (0, 13));
     s.execute("text.endEdit", json!({})).unwrap();
@@ -263,7 +259,6 @@ fn type_tool_layers_point_box_and_empty_layer_is_kept() {
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 4})).unwrap();
     let t = s.execute("layer.newText", json!({"text": "", "position": [100, 200], "justify": "left", "edit": true})).unwrap()["layer"].as_u64().unwrap();
     assert_eq!(s.state.text_edit.as_ref().map(|e| e.layer.0), Some(t));
-    // Leaving an untouched Type-tool layer keeps it, as After Effects does.
     s.execute("text.endEdit", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 1, "an empty Type-tool layer is kept, as in AE");
     let b = s.execute("layer.newText", json!({"text": "", "box": [40, 50, 300, 120], "edit": true})).unwrap()["layer"].as_u64().unwrap();
@@ -277,7 +272,6 @@ fn type_tool_layers_point_box_and_empty_layer_is_kept() {
     assert_eq!([pos[0], pos[1]], [190.0, 110.0]);
     s.execute("text.endEdit", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 2, "both text layers stay, the empty one included");
-    // Resizing the box (layer space) is an attribute too.
     s.execute("layer.setText", json!({"layer": b, "box": [-100, -60, 200, 120]})).unwrap();
     assert_eq!(doc(&s, b).box_size, Some([200.0, 120.0]));
 }
@@ -651,8 +645,6 @@ fn a_failed_atomic_batch_with_a_transient_edit_keeps_its_high_water_ime_revision
     );
     assert!(r.is_err());
     assert_text(&s, t, "abcdef");
-    // The intermediate document edit is real even though the final document equals the
-    // pre-batch one: its stamp must remain the high-water mark.
     assert!(ime_stamp_revision(&s) > revision, "a transient edit must not rewind the IME revision");
 }
 
@@ -1147,7 +1139,6 @@ fn ime_byte_deletion_keeps_a_reversed_selection_direction() {
     let (anchor, caret) = sel(&s);
     assert_eq!((anchor, caret), (3, 1), "reversed before the replacement");
 
-    // Four bytes cover each whole emoji: the selection text stays, shifted, still reversed.
     s.execute("text.deleteSurrounding", json!({"before": 4, "after": 4, "bytes": true})).unwrap();
     assert_text(&s, t, "ab");
     assert_eq!(sel(&s), (2, 0), "the anchor stays after the caret");
@@ -1174,8 +1165,6 @@ fn deselect_all_ends_the_open_edit() {
 #[test]
 fn duplicate_during_an_edit_copies_the_layer_not_a_selected_property_group() {
     use effectcraft_project::LayerId;
-    // Opening the editor by command, as a Type-tool click does, keeps the property selection, so
-    // an effect, shape item or text animator can still be selected while the user types.
     for what in ["effect", "shape item"] {
         let (mut s, t) = session("Hello");
         let (owner, path) = match what {
@@ -1201,12 +1190,9 @@ fn duplicate_during_an_edit_copies_the_layer_not_a_selected_property_group() {
         assert_eq!(items(&s).len(), n, "{what}: the selected {what} is not duplicated");
         assert_eq!(layer_count(&s), before + 1, "{what}: the edited layer is");
         assert_eq!(s.state.selected_layers, vec![LayerId(r[0].as_u64().unwrap())], "{what}: and its copy is selected");
-        // The selection the edit passed over goes with it: the next Duplicate copies the selected
-        // copy rather than reaching back to the original's {what}.
         s.execute("edit.duplicate", json!({})).unwrap();
         assert_eq!(items(&s).len(), n, "{what}: a second Duplicate leaves the original's {what} alone");
         assert_eq!(layer_count(&s), before + 2, "{what}: and copies the copy");
-        // With no edit open, the selected item keeps its precedence over the layers.
         s.execute("prop.select", json!({"layer": owner, "prop": item})).unwrap();
         s.execute("edit.duplicate", json!({})).unwrap();
         assert_eq!(items(&s).len(), n + 1, "{what}: outside an edit Duplicate copies the selected {what}");

@@ -185,12 +185,10 @@ fn headless_workflow() {
     assert_eq!(comp["width"], 320);
     assert_eq!(comp["layers"][0]["id"], l);
 
-    // Static set + read back.
     let p = call_json(&mut s, "set_property", json!({"layer": l, "path": "transform/opacity", "value": 50}));
     assert_eq!(p["value"], 50.0);
     assert_eq!(call_json(&mut s, "get_property", json!({"layer": "#1", "path": "transform/opacity"}))["value"], 50.0);
 
-    // Keyframes with easing.
     let p = call_json(
         &mut s,
         "add_keyframe",
@@ -201,16 +199,13 @@ fn headless_workflow() {
     let mid = call_json(&mut s, "get_property", json!({"layer": l, "path": "transform/position", "time": 1.0}));
     assert!((mid["value"][0].as_f64().unwrap() - 160.0).abs() < 1.0, "{mid}");
 
-    // Expression via set_property.
     let p = call_json(&mut s, "set_property", json!({"layer": l, "path": "transform/rotation", "expression": "time * 90"}));
     assert_eq!(p["expression"], "time * 90");
 
-    // Property tree carries paths; flat mode too.
     let tree = call_json(&mut s, "get_layer", json!({"layer": l, "flat": true}));
     let props = tree["properties"].as_array().unwrap();
     assert!(props.iter().any(|p| p["path"] == "transform/position" && p["keys"] == 2));
 
-    // Render: an inline PNG at the requested size.
     let (c, err) = call(&mut s, "render_frame", json!({"time": 1.0, "max_side": 160}));
     assert!(!err, "{c:?}");
     assert_eq!(c[0]["type"], "image");
@@ -220,7 +215,6 @@ fn headless_workflow() {
     let info: Value = serde_json::from_str(c[1]["text"].as_str().unwrap()).unwrap();
     assert_eq!(info["width"], 160);
 
-    // Undo / redo.
     let before = call_json(&mut s, "get_project", json!({}))["undo"].as_array().unwrap().len();
     let u = call_json(&mut s, "undo", json!({"steps": 2}));
     assert_eq!(u["steps"], 2);
@@ -228,7 +222,6 @@ fn headless_workflow() {
     call_json(&mut s, "redo", json!({"steps": 2}));
     assert_eq!(call_json(&mut s, "get_project", json!({}))["undo"].as_array().unwrap().len(), before);
 
-    // Save + reopen.
     let dir = std::env::temp_dir().join(format!("ec-mcp-test-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("t.ecproj").to_string_lossy().into_owned();
@@ -777,8 +770,6 @@ fn compact_listings_keep_only_ids_and_names() {
     assert!(cmds.as_array().unwrap().contains(&json!({"id": "layer.newSolid", "label": "Solid..."})), "{cmds}");
     let fx = call_json(&mut s, "list_effects", json!({"filter": "gaussian", "compact": true}));
     assert!(fx.as_array().unwrap().contains(&json!({"id": "ec.blur.gaussian", "name": "Gaussian Blur", "category": "Blur & Sharpen"})), "{fx}");
-    // Each compact listing is the full one with the same arguments, entry for entry; `compact`
-    // wins over `schemas`.
     let check = |s: &mut McpServer, tool: &str, args: Value, keys: &[&str]| {
         let full = call_json(s, tool, args.clone());
         let want: Value = full.as_array().unwrap().iter().map(|e| Value::Object(keys.iter().map(|&k| (k.to_string(), e[k].clone())).collect())).collect();
@@ -791,7 +782,6 @@ fn compact_listings_keep_only_ids_and_names() {
     }
     check(&mut s, "list_effects", json!({}), &["id", "name", "category"]);
     check(&mut s, "list_effects", json!({"filter": "gaussian"}), &["id", "name", "category"]);
-    // `compact: false` is the default listing, byte for byte; `compact: true` is a fraction of it.
     let text = |s: &mut McpServer, tool: &str, args: Value| call(s, tool, args).0[0]["text"].as_str().unwrap().to_string();
     for (tool, ratio) in [("list_commands", 2), ("list_effects", 10)] {
         let full = text(&mut s, tool, json!({}));
@@ -811,7 +801,6 @@ fn high_level_tools_add_effect_and_report_state() {
     let r = call_json(&mut s, "add_effect", json!({"layer": l, "effect": "Gaussian Blur", "values": {"blurriness": 7}}));
     assert_eq!(r["path"], "effects/#1", "{r}");
     assert!(r["params"].as_array().unwrap().iter().any(|p| p["path"] == "effects/#1/blurriness" && p["value"] == 7.0), "{r}");
-    // A second effect lands at #2.
     let r = call_json(&mut s, "add_effect", json!({"layer": l, "effect": "ec.color.levels"}));
     assert_eq!(r["path"], "effects/#2", "{r}");
     let p = call_json(&mut s, "get_property", json!({"layer": l, "path": "effects/#1/blurriness"}));
@@ -819,7 +808,6 @@ fn high_level_tools_add_effect_and_report_state() {
     let st = call_json(&mut s, "get_state", json!({}));
     assert!(st["state"].is_object() && st["app"]["commands"].as_u64().unwrap() > 500, "{st}");
     assert!(st["app"]["effects"]["total"].as_u64().unwrap() > 200, "{st}");
-    // Unknown effects fail cleanly.
     let (c, err) = call(&mut s, "add_effect", json!({"layer": l, "effect": "No Such Effect"}));
     assert!(err && c[0]["text"].as_str().unwrap().contains("unknown effect"), "{c:?}");
 }
@@ -856,22 +844,16 @@ fn list_fonts_lists_families_with_styles() {
     let all = call_json(&mut s, "list_fonts", json!({}));
     let fams = all["families"].as_array().unwrap();
     assert!(fams.iter().any(|f| f["family"] == "Inter" && f["origin"] == "bundled"), "{all}");
-    // The query filters by substring: the bundled JetBrains Mono, and any installed family whose
-    // name contains it (JetBrainsMono Nerd Font…) (#149).
     let one = call_json(&mut s, "list_fonts", json!({"query": "jetbrains"}));
     let matched = one["families"].as_array().unwrap();
     assert_eq!(one["count"].as_u64(), Some(matched.len() as u64), "{one}");
     assert!(matched.iter().all(|f| f["family"].as_str().unwrap().to_lowercase().contains("jetbrains")), "{one}");
     assert!(matched.len() < fams.len(), "the query filters: {one}");
-    // `variable` keeps only the variable fonts (the font menu's filter); the static bundled
-    // families drop out.
     let var = call_json(&mut s, "list_fonts", json!({"variable": true}));
     let listed = var["families"].as_array().unwrap();
     assert!(listed.iter().all(|f| f["variable"] == true && f["family"] != "Inter"), "{var}");
 }
 
-/// Trained models over MCP (Roto Brush and face tracking): listed with their authors and
-/// licence, chosen, refused when unknown.
 #[test]
 fn trained_models_over_mcp() {
     let mut s = server();
@@ -1248,7 +1230,6 @@ fn render_progress_and_cancel() {
     let a = dir.join("a.mp4").to_string_lossy().to_string();
     send(run(3, "renderQueue.add", json!({"output": a}), None));
     assert_eq!(next()["result"]["isError"], false);
-    // progress for the token, strictly increasing; doc_inspect answered while rendering
     send(run(4, "renderQueue.render", json!({}), Some(json!("tok"))));
     let (mut last, mut notes, mut asked, mut answered) = (-1.0, 0, false, false);
     let done = loop {
@@ -1277,7 +1258,6 @@ fn render_progress_and_cancel() {
     let v: Value = serde_json::from_str(done["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(v["items"][0]["statusLabel"], "Done", "{v}");
     assert!(notes >= 2 && answered, "{notes} notifications; doc_inspect answered during the render: {answered}");
-    // cancel after the first notification: no response, the partial file is gone
     let b = dir.join("b.mp4");
     send(run(6, "renderQueue.add", json!({"output": b.to_string_lossy()}), None));
     assert_eq!(next()["result"]["isError"], false);
@@ -1304,7 +1284,6 @@ fn render_progress_and_cancel() {
     let v = loop {
         send(run(9, "renderQueue.list", json!({}), None));
         let v: Value = serde_json::from_str(next()["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-        // the queue stops rendering a moment before the stopped item's status is updated
         if v["rendering"] == false && v["items"][1]["statusLabel"] != "Rendering" {
             break v;
         }
@@ -1377,7 +1356,6 @@ fn panicked_render_worker_finishes_with_an_error() {
     assert_eq!(reply["result"]["isError"], true, "{reply}");
 }
 
-/// `id` is an accepted alias of `command` (#365 made unknown keys an error).
 #[test]
 fn command_tools_accept_id_as_an_alias() {
     let mut s = server();
@@ -1924,10 +1902,8 @@ fn times_render_one_contact_sheet_in_the_order_given() {
     let (end, start, mid) = (grey(8, 8), grey(24, 8), grey(8, 24));
     assert!(end > mid && mid > start, "{tool}: 2 s, 0 s, 1 s in reading order: {end} {start} {mid}");
     assert_eq!(sheet.get_pixel(24, 24).0, [0, 0, 0, 255], "{tool}: the cell without a frame is black");
-    // Each cell is the frame render_frame renders at that time and size.
     let (single, _) = image_reply(&call(&mut s, "render_frame", json!({"time": 2, "max_side": 16})).0);
     assert!(single.enumerate_pixels().all(|(x, y, p)| sheet.get_pixel(x, y) == p), "{tool}");
-    // `columns` sets the width, `max_side` each cell; labels (the default) mark each cell's corner.
     let (c, err) = call(&mut s, "render_frame", json!({"times": [0, 0.5, 1, 1.5], "columns": 4, "max_side": 64}));
     assert!(!err, "{c:?}");
     let (sheet, info) = image_reply(&c);
@@ -1937,7 +1913,6 @@ fn times_render_one_contact_sheet_in_the_order_given() {
     let (plain, _) = image_reply(&call(&mut s, "render_frame", json!({"times": [0, 0.5, 1, 1.5], "columns": 4, "max_side": 64, "labels": false})).0);
     assert_ne!(sheet.get_pixel(2, 2), plain.get_pixel(2, 2), "a label in the corner");
     assert_eq!(sheet.get_pixel(32, 40), plain.get_pixel(32, 40), "the rest is the frame");
-    // `inline: false` returns only the metadata.
     let info = call_json(&mut s, "render_frame", json!({"times": [0, 1], "max_side": 16, "inline": false}));
     assert_eq!(info["width"], 32);
 }
@@ -1965,7 +1940,6 @@ fn contact_sheet_arguments_are_checked() {
         let text = c[0]["text"].as_str().unwrap();
         assert!(err && text.contains(want), "{tool} {args}: {text}");
     }
-    // A sheet over `sheet::MAX_SIDE` (7680) pixels on a side is refused, not allocated.
     call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Wide", "width": 3000, "height": 8}}));
     let (c, err) = call(&mut s, "render_frame", json!({"comp": "Wide", "times": [0, 0, 0], "columns": 3, "max_side": 0}));
     let text = c[0]["text"].as_str().unwrap();
@@ -1984,7 +1958,6 @@ fn contact_sheet_cells_default_to_320_pixels() {
     let (sheet, info) = image_reply(&c);
     assert_eq!((info["cellWidth"].as_u64(), info["cellHeight"].as_u64()), (Some(320), Some(180)), "{tool}");
     assert_eq!(sheet.dimensions(), (640, 360), "{tool}");
-    // An explicit `max_side` still sets each cell.
     let (sheet, info) = image_reply(&call(&mut s, tool, json!({"times": [0, 1], "max_side": 640})).0);
     assert_eq!((info["cellWidth"].as_u64(), sheet.dimensions()), (Some(640), (1280, 360)), "{tool}");
     let (frame, _) = image_reply(&call(&mut s, tool, json!({"time": 0})).0);

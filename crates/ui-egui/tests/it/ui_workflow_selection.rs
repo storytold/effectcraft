@@ -61,9 +61,6 @@ fn timeline_shift_click_selects_range_and_ctrl_toggles() {
     click(&mut h, p, Modifiers::COMMAND);
     assert_eq!(h.state().session.state.selected_layers, vec![ids[0], ids[2]]);
 }
-/// A plain click on empty track area (beside a layer's bar or below the last layer) deselects
-/// the layers, as in After Effects; Shift / Cmd keep the selection, a click on a bar selects
-/// its layer and a key marquee that catches nothing leaves nothing selected.
 #[test]
 fn timeline_click_on_empty_track_area_deselects_layers() {
     let mut h = harness();
@@ -88,7 +85,6 @@ fn timeline_click_on_empty_track_area_deselects_layers() {
     assert_eq!(h.state().session.state.selected_layers, vec![ids[1]], "Cmd-click on empty keeps the selection");
     click(&mut h, after, Modifiers::NONE);
     assert!(h.state().session.state.selected_layers.is_empty());
-    // Below the last layer, in the track area and in the outline.
     let last = rect(&h, &format!("timeline.layer.{}.bar", ids[3].0));
     select(&mut h, &ids);
     click(&mut h, pos2(last.center().x, last.max.y + 30.0), Modifiers::NONE);

@@ -247,22 +247,18 @@ fn invalidation_resolve_cancel_and_undo() {
     assert!((st["focalLength"].as_f64().unwrap() - F).abs() < 0.01 * F);
     let cid = s.active_comp_id().unwrap();
     let uid = st["effect"].as_u64().unwrap();
-    // Undo removes the analysis (one step); redo restores it.
     assert!(s.undo());
     assert_eq!(status(&mut s)["analyzed"], false);
     assert!(s.redo());
     assert_eq!(status(&mut s)["solved"], true);
-    // A mask is part of the tracked input (#3535): drawing one clears the tracks, undo keeps them.
     s.execute_checked("mask.new", json!({"layer": clip.0, "vertices": [[10, 10], [200, 10], [200, 150]]})).unwrap();
     assert_eq!(status(&mut s)["analyzed"], false);
     s.execute_checked("edit.undo", json!({})).unwrap();
     assert_eq!(status(&mut s)["solved"], true);
-    // An effect below the tracker isn't.
     s.execute_checked("effect.apply", json!({"layers": [clip.0], "effect": "ec.blur.gaussian"})).unwrap();
     assert_eq!(status(&mut s)["solved"], true);
     s.execute_checked("edit.undo", json!({})).unwrap();
 
-    // Changing the Solve Method keeps the tracks and only re-solves.
     s.execute_checked("prop.set", json!({"layer": clip.0, "path": "effects/#1/advanced/solveMethod", "value": 1})).unwrap();
     let st = status(&mut s);
     assert_eq!(st["analyzed"], true);
@@ -273,7 +269,6 @@ fn invalidation_resolve_cancel_and_undo() {
     assert_eq!(st["solved"], true, "{st}");
     assert_eq!(st["methodUsed"], "Typical");
 
-    // Deleting points re-solves without them.
     let pts = s.execute("camera.points", json!({})).unwrap();
     let del: Vec<u64> = pts["points"].as_array().unwrap().iter().take(3).map(|p| p["id"].as_u64().unwrap()).collect();
     s.execute_checked("camera.deletePoints", json!({"points": del, "wait": true})).unwrap();
@@ -285,7 +280,6 @@ fn invalidation_resolve_cancel_and_undo() {
     let sv = ct::solve(&crate::camera_track::static_params(&g)).unwrap();
     assert!(sv.points.iter().all(|p| !del.contains(&(p.id as u64))));
 
-    // Trimming the layer changes its frames: tracks and solve are cleared and queued.
     s.edit("trim", None, |p, _| {
         p.comp_mut(cid).unwrap().layer_mut(clip).unwrap().in_point = frame_time(2);
         Ok(())

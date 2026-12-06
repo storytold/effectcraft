@@ -129,7 +129,6 @@ fn a_key_drag_follows_the_pointer_for_its_whole_length() {
 fn ctrl_c_and_ctrl_v_copy_and_paste_keys_at_the_current_time() {
     let (mut h, id, uid) = harness();
     let ks = keys(&h, uid);
-    // Click the 1 s key to select it, Ctrl+C (a clipboard event, not a key press).
     h.input_mut().events.push(Event::PointerMoved(ks[1]));
     h.step();
     h.input_mut().events.push(Event::PointerButton { pos: ks[1], button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
@@ -149,10 +148,7 @@ fn ctrl_c_and_ctrl_v_copy_and_paste_keys_at_the_current_time() {
             _ => None,
         })
         .collect();
-    // The system clipboard has the key as After Effects keyframe text (for other applications),
-    // so it isn't empty and Ctrl+V sends a paste event.
     let [text] = copied.as_slice() else { panic!("one copy: {copied:?}") };
-    // Move to 3 s, Ctrl+V: the key lands there.
     h.state_mut().session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(3.0));
     h.input_mut().events.push(Event::Paste(text.clone()));
     h.run_steps(2);
@@ -284,12 +280,10 @@ fn shift_click_toggles_and_ctrl_click_switches_interpolation() {
     click_with(&mut h, ks[0], Default::default());
     let key =
         |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(id).unwrap().props.prop("transform/opacity").unwrap().keys[0].clone();
-    // Ctrl+click: Linear → Auto Bezier → Linear.
     click_with(&mut h, ks[0], egui::Modifiers::COMMAND);
     assert!(key(&h).auto_bezier, "Auto Bezier");
     click_with(&mut h, ks[0], egui::Modifiers::COMMAND);
     assert_eq!(key(&h).out_interp, effectcraft_engine::keyframe::Interp::Linear);
-    // Ctrl+Alt+click: Hold.
     click_with(&mut h, ks[0], egui::Modifiers { alt: true, ..egui::Modifiers::COMMAND });
     assert_eq!(key(&h).out_interp, effectcraft_engine::keyframe::Interp::Hold);
 }
@@ -442,9 +436,6 @@ fn a_graph_handle_drag_moves_the_handles_of_every_selected_key() {
     assert!((handle(&h, 0).x - k0.x - px_per_s * 0.2).abs() < 2.0, "key 0's handle moved on screen");
 }
 
-/// #457: on a Timeline narrower than the Graph Editor's whole button row, the buttons that don't
-/// fit go to a "»" menu at the end of the bar instead of being cut off; each stays reachable and
-/// works from there.
 #[test]
 fn graph_editor_buttons_that_do_not_fit_move_to_the_more_menu() {
     let (mut h, _, _) = harness();
@@ -493,9 +484,6 @@ fn graph_editor_buttons_that_do_not_fit_move_to_the_more_menu() {
     assert!(hidden.contains(&"transformBox"), "{hidden:?}");
 }
 
-/// #355, #491: with three layers selected the Properties panel heads "(3) Selected Objects"; its
-/// stopwatch animates Position on all three (one undo step) and scrubbing X moves all three by
-/// the same amount.
 #[test]
 fn properties_panel_edits_every_selected_layer() {
     let mut s = Session::default();
@@ -523,7 +511,6 @@ fn properties_panel_edits_every_selected_layer() {
         let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}"));
         pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
     };
-    // Scrub X: each layer moves by the same amount.
     let before: Vec<f64> = ids.iter().map(|l| pos(&h, *l).value.components()[0]).collect();
     let x = at(&h, &format!("properties.prop.{uid}.value.0"));
     drag(&mut h, x, x + egui::vec2(30.0, 0.0), Default::default());

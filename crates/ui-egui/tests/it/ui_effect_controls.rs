@@ -310,8 +310,6 @@ fn effect_header_down_and_up_select_the_next_and_previous_effect() {
     }
 }
 
-/// #3585: with several effects selected, Down goes on from the lowest one and Up from the highest,
-/// leaving one effect selected. Headers of other layers, stale ids and parameters don't count.
 #[test]
 fn effect_header_down_and_up_go_on_from_the_ends_of_a_multiple_selection() {
     let (mut h, lid, [(first, _), (second, _), (third, _)]) = header_arrow_harness();
@@ -327,25 +325,19 @@ fn effect_header_down_and_up_go_on_from_the_ends_of_a_multiple_selection() {
     }
 }
 
-/// #3585: without an effect header selected on the panel's layer, or with the panel or the
-/// keyboard elsewhere, plain Up / Down keep nudging the layer (or go to whoever owns the keys),
-/// and the effect selection stays.
 #[test]
 fn effect_header_down_and_up_leave_the_nudge_and_other_keyboard_owners_alone() {
     let (mut h, lid, [(first, _), (second, prop), _]) = header_arrow_harness();
-    // A parameter, a stale header and another layer's header: the layer moves down, then up.
     let picked = vec![(lid, prop), (lid, u64::MAX), (LayerId(0), first)];
     h.state_mut().session.state.selected_props = picked.clone();
     let y = position(&h, lid)[1];
     header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::NONE);
-    // (One pixel at the viewer's magnification.)
     let step = position(&h, lid)[1] - y;
     assert!(step > 0.0, "Down still nudges the layer");
     header_arrow_key(&mut h, egui::Key::ArrowUp, egui::Modifiers::NONE);
     assert!((position(&h, lid)[1] - y).abs() < 1e-6, "Up still nudges the layer");
     assert_eq!(h.state().session.state.selected_props, picked);
 
-    // With an effect selected: Shift nudges ten pixels, Cmd/Ctrl keeps its own meaning.
     h.state_mut().session.state.selected_props = vec![(lid, second)];
     header_arrow_key(&mut h, egui::Key::ArrowDown, egui::Modifiers::SHIFT);
     assert!((position(&h, lid)[1] - (y + 10.0 * step)).abs() < 1e-6, "Shift+Down nudges ten pixels");
@@ -433,7 +425,6 @@ fn effect_controls_widgets_register_automation_ids() {
     ];
     let missing: Vec<&String> = want.iter().filter(|w| !have.contains(w)).collect();
     assert!(missing.is_empty(), "missing {missing:?}");
-    // Levels sits below: collapse Curves to bring it into view.
     h.state_mut().ui.fx_closed.insert(x.curves);
     h.step();
     h.step();
@@ -442,12 +433,10 @@ fn effect_controls_widgets_register_automation_ids() {
         ["histogram", "channel", "inBlack", "gamma", "inWhite", "outBlack", "outWhite"].map(|k| format!("effectControls.effect.{}.levels.{k}", x.levels));
     let missing: Vec<&String> = want.iter().filter(|w| !have.contains(w)).collect();
     assert!(missing.is_empty(), "missing {missing:?}");
-    // Twirling the angle open shows its dial.
     h.state_mut().ui.fx_slider_open.insert(x.angle);
     h.step();
     h.step();
     assert!(ids(&h).contains(&format!("effectControls.prop.{}.dial", x.angle)));
-    // No effect selected: no on-viewer point control. Selecting the effect shows it.
     let pt_id = format!("viewer.effectPoint.{}", x.point);
     assert!(!ids(&h).contains(&pt_id));
     h.state_mut().session.state.selected_props = vec![(LayerId(x.small), x.point_fx)];
@@ -815,8 +804,6 @@ fn type_into(h: &mut Harness<'_, EffectcraftApp>, id: &str, text: &str) {
     h.run_steps(3);
 }
 
-/// An angle's revolutions ("0x") scrub and take typing on their own, in Effect Controls and
-/// the Timeline, keeping the degrees (#93).
 #[test]
 fn angle_revolutions_scrub_and_take_typing() {
     let (app, x) = app();
@@ -827,12 +814,10 @@ fn angle_revolutions_scrub_and_take_typing() {
     h.state_mut().session.execute("prop.set", json!({"layer": x.small, "prop": x.angle, "value": 45.0})).unwrap();
     h.run_steps(3);
     let revs = format!("effectControls.prop.{}.revolutions", x.angle);
-    // Ten pixels a turn, however slowly the pointer moves; the degrees stay.
     let from = rect_of(&h, &revs).center();
     slow_drag(&mut h, from, 40.0);
     let v = angle(&h);
     assert!((v - 45.0).rem_euclid(360.0).abs() < 1e-9 && (2.0..=4.0).contains(&((v - 45.0) / 360.0)), "{v}");
-    // Negative angles keep their sign: -1x-30° → 2x-30°.
     h.state_mut().session.execute("prop.set", json!({"layer": x.small, "prop": x.angle, "value": -390.0})).unwrap();
     h.run_steps(3);
     type_into(&mut h, &revs, "2");
@@ -1175,14 +1160,10 @@ fn custom_effect_editors_activate_their_owner() {
     assert!(h.state().session.state.selected_props.contains(&(LayerId(x.small), x.curves)));
 }
 
-/// #514: Apply Color LUT asks for its LUT as it is applied (as in After Effects), Effect
-/// Controls shows the file with a Choose… button that picks another, and the LUT changes the
-/// pixels. #473: a text parameter (Cryptomatte's Selection) has a field that sets it.
 #[test]
 fn file_and_text_parameters_have_widgets() {
     let dir = std::env::temp_dir().join(format!("ec-ui-lut-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
-    // A 2×2×2 LUT that inverts, and one that does nothing.
     let cube = |inv: bool| {
         let mut t = String::from("LUT_3D_SIZE 2\n");
         for b in 0..2 {
@@ -1236,7 +1217,6 @@ fn file_and_text_parameters_have_widgets() {
     click(&mut h, at);
     assert_eq!(lut(&h).1, identity.to_string_lossy());
 
-    // A text parameter: type into its field; it is set when the field loses the focus.
     let crypto = h.state_mut().session.execute("effect.apply", json!({"layers": [l], "effect": "ec.3d.cryptomatte"})).unwrap()["effects"][0].as_u64().unwrap();
     settle(&mut h);
     let sel =
@@ -1585,8 +1565,6 @@ fn applying_an_effect_while_locked_keeps_the_selection() {
     assert_eq!(h.state().ui.status, "Effect Controls is locked to A");
 }
 
-/// #3193: agents lock Effect Controls with `ui.set {effectControlsLocked}`; with no layer shown
-/// there is nothing to lock.
 #[test]
 fn effect_controls_lock_over_the_control_channel() {
     use effectcraft_ui_egui::control::{self, ControlRequest, Outcome};

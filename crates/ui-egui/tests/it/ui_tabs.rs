@@ -83,25 +83,20 @@ fn open_comps(h: &Harness<'_, EffectcraftApp>) -> Vec<u64> {
 #[test]
 fn project_double_click_opens_a_comp_as_its_own_timeline_tab() {
     let (mut h, pre, main) = harness();
-    // Double-click the precomp's name in the Project panel: it opens (no rename) next to Main.
     let name = rect(&h, &format!("project.item.{pre}.name"));
     click_n(&mut h, name.center(), 2);
     assert_eq!(open_comps(&h), vec![main, pre]);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(pre)));
     assert_eq!(h.state().session.project.item(ItemId(pre)).map(|i| i.name.clone()), Some("Pre".into()));
-    // One comp tab per comp in the Timeline's tab strip, the newest last.
     let tm = rect(&h, &format!("panel.tab.Timeline.{main}"));
-    // Clicking Main's tab shows Main again; both stay open.
     click_n(&mut h, tm.center(), 1);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(main)));
     assert_eq!(open_comps(&h), vec![main, pre]);
-    // × closes the shown comp's Timeline only: the panel stays with Pre.
     let close = named(&h, "Close Main");
     click_n(&mut h, close.center(), 1);
     assert_eq!(open_comps(&h), vec![pre]);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(pre)));
     assert!(h.state().ui.dock.is_docked(PanelKind::Timeline));
-    // Double-clicking an open comp again adds no second tab.
     let name = rect(&h, &format!("project.item.{pre}.name"));
     click_n(&mut h, name.center(), 2);
     assert_eq!(open_comps(&h), vec![pre]);
@@ -320,13 +315,11 @@ fn project_empty_area_double_click_and_dropped_files_import() {
         vec![p.clone()]
     }));
     let imports = |h: &Harness<'_, EffectcraftApp>| h.state().session.journal.iter().filter(|(c, p)| c == "file.import" && p["paths"] == json!([png])).count();
-    // Below the last row.
     let last = rect(&h, "project.item.2");
     let empty = rect(&h, "project.empty");
     click_n(&mut h, pos2(empty.center().x, (last.max.y + empty.max.y) / 2.0), 2);
     assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1, "the file dialog opened");
     assert_eq!(imports(&h), 1, "the picked file was imported");
-    // Dropping a file on the window imports it.
     h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(png.clone().into())));
     h.run_steps(2);
     assert_eq!(imports(&h), 2, "the dropped file was imported");
@@ -391,9 +384,6 @@ fn a_tab_dropped_on_a_frame_joins_it() {
     assert!(group.starts_with(&[PanelKind::Properties]) && group.contains(&PanelKind::EffectControls), "{group:?}");
     assert!(dock(&h).is_visible(PanelKind::EffectControls) && !dock(&h).is_visible(PanelKind::Properties));
     assert!(dock(&h).is_visible(PanelKind::Preview));
-    // The frame's other tab shows Properties again, the frame stays open. The right column is
-    // narrow: the active tab keeps its whole title and a tab with no room for its first letters
-    // is in the » menu.
     if has(&h, "panel.tab.Properties") {
         let tab = rect(&h, "panel.tab.Properties");
         click_n(&mut h, tab.center(), 1);
@@ -401,7 +391,6 @@ fn a_tab_dropped_on_a_frame_joins_it() {
         use egui_kittest::kittest::{NodeT, Queryable};
         let more = h.query_all_by_label("More tabs").map(|node| node.rect()).find(|r| props.x_range().contains(r.center().x)).expect("the frame's » menu");
         click_n(&mut h, more.center(), 1);
-        // The menu names a panel by its tab title ("Properties: <layer>").
         let item = h
             .query_all(egui_kittest::kittest::By::new().predicate(|_| true))
             .find(|node| {

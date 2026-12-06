@@ -188,7 +188,6 @@ fn effect_controls_layer_param_picks_through_the_shared_widget() {
     h.run_steps(3);
     assert_eq!(layer_value(&h, base, prop), Some(map), "the parameter holds the layer id");
     assert_eq!(h.state().session.history.undo.len(), steps + 1, "one undo step");
-    // The row names the picked layer, as the Timeline's Source row does.
     assert!(painted_in(&h, rect_of(&h, &value_id), &entry), "the parameter row shows the layer's name");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     h.run_steps(2);

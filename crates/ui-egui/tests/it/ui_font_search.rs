@@ -49,7 +49,6 @@ fn font_search_filters_selects_and_undoes_in_both_panels() {
     let field = h.state().auto.find(prefix).unwrap();
     let search = h.state().auto.find(&format!("{prefix}.search")).unwrap();
     assert!((field.rect[1] + field.rect[3] / 2.0 - search.rect[1] - search.rect[3] / 2.0).abs() < 1.0, "font selection and search must occupy the same row");
-    // Search gets focus on open. Mixed case and surrounding whitespace are accepted.
     type_text(&mut h, "  jEtBrAiNs  ");
     let rows = h.state().auto.query(&format!("{prefix}.option."));
     assert!(!rows.is_empty());
@@ -72,7 +71,6 @@ fn font_search_filters_selects_and_undoes_in_both_panels() {
     key(&mut h, Key::Escape);
     assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter");
     click(&mut h, prefix);
-    // Reopening clears the previous query, and mouse selection still works.
     h.run_steps(2);
     if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
         h.render_serialized().unwrap().save(format!("{dir}/{prefix}-reopened.png")).unwrap();
@@ -183,9 +181,6 @@ fn pinned_variable_font(family: &str) -> Vec<u8> {
     out
 }
 
-/// The font menu's Variable Fonts filter (After Effects 26.3): the checkbox keeps only variable
-/// families, works with the typed search (which keeps the keyboard), and stays on when the menu
-/// is reopened until it is turned off.
 #[test]
 fn font_menu_filters_variable_fonts() {
     const FAMILY: &str = "Inter Variable Menu Test";
@@ -210,14 +205,12 @@ fn font_menu_filters_variable_fonts() {
     click(&mut h, "character.font.variable");
     let shown = families(&h);
     assert!(shown.iter().any(|f| f == FAMILY), "{shown:?}");
-    // The search field keeps the keyboard and narrows the filtered list further.
     type_text(&mut h, " variable menu");
     assert_eq!(families(&h), vec![FAMILY.to_string()]);
     type_text(&mut h, "x");
     assert!(families(&h).is_empty());
     assert!(h.state().auto.find("character.font.empty").is_some());
     key(&mut h, Key::Escape);
-    // Reopened: still filtered; turning it off lists the static families again.
     click(&mut h, "character.font");
     h.run_steps(2);
     let shown = families(&h);
@@ -266,8 +259,6 @@ fn font_menu_grows_back_after_an_empty_search() {
     assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono", "a click on a row picks the font");
 }
 
-/// #1089: the font menu can re-run the system scan without restarting the app, and the press
-/// does not also flip the "Variable fonts only" filter.
 #[test]
 fn font_menu_rescan_keeps_the_popup_and_the_variable_filter() {
     let mut s = Session::default();
@@ -283,7 +274,6 @@ fn font_menu_rescan_keeps_the_popup_and_the_variable_filter() {
     h.run_steps(3);
     assert!(h.state().auto.find("character.font.rescan").is_some(), "the filter row offers a rescan");
     click(&mut h, "character.font.rescan");
-    // The popup stays open, the variable filter did not flip, and the list still has the bundled families.
     assert!(h.state().auto.find("character.font.search").is_some(), "the popup stays open");
     let rows = h.state().auto.query("character.font.option.");
     assert!(rows.iter().any(|r| r.label == "Inter"), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());

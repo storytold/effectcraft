@@ -10583,8 +10583,6 @@ mod tests {
         set_current("en");
     }
 
-    /// French sets a no-break space before `:`, `;`, `?` and `!`, never a plain one, and keeps the
-    /// project's own text untouched.
     #[test]
     fn french_rows_keep_a_nbsp_before_high_punctuation() {
         for (en, fr) in FRENCH {

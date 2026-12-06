@@ -897,8 +897,6 @@ mod tests {
                 let mut shared = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 let mut separate = Analyzer::new(size, AnalyzeOpts { detailed, ..Default::default() });
                 for k in 0..12 {
-                    // Also cover partial downsample blocks, an offset/size change and the
-                    // resulting reset of active features halfway through the clip.
                     if k == 6 {
                         scene.size = [size[0] + 7.0, size[1] + 5.0];
                     }

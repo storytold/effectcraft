@@ -1161,8 +1161,6 @@ fn gpu_adapter_name_mismatch_is_a_clean_error() {
     assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
 }
 
-/// Renders two seconds of the demo at quarter resolution (long enough for several progress
-/// updates) and returns stderr, which `output()` reads through a pipe: not a terminal.
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
     let out = tmp(name);
     let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];

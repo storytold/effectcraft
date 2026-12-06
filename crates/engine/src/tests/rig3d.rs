@@ -116,7 +116,6 @@ fn stereo_rig_builds_eye_comps_and_glasses() {
         assert_eye_comp(&s, src, ItemId(r[key].as_u64().unwrap()), name, x);
     }
     assert_stereo_comp(&s, &r);
-    // One undo step; redo; serde.
     let json = serde_json::to_string(&*s.project).unwrap();
     let back: Project = serde_json::from_str(&json).unwrap();
     assert_eq!(back, *s.project);
@@ -205,11 +204,9 @@ fn control_light_with_camera_follows_and_releases() {
     let (ce, cf) = frame(&s, cam);
     let (le, lf) = frame(&s, light);
     assert!((le - ce).length() < 1e-6 && (lf - cf).length() < 1e-6, "light at the camera: {le:?} {lf:?}");
-    // Moving the camera carries the light.
     s.execute("prop.set", json!({"layer": cam, "path": "transform/position", "value": [100, 180, -800]})).unwrap();
     let (le2, _) = frame(&s, light);
     assert!((le2 - vec3(100.0, 180.0, -800.0)).length() < 1e-6, "{le2:?}");
-    // Again: released where it is (unparented, aimed the same way).
     s.execute("light.controlWithCamera", json!({"layers": [light]})).unwrap();
     let l = layer_in(&s, cid(&s), light);
     assert_eq!(l.parent, None);
@@ -219,7 +216,6 @@ fn control_light_with_camera_follows_and_releases() {
     assert!((lf3 - cf2).length() < 1e-6, "{lf3:?} {cf2:?}");
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(layer_in(&s, cid(&s), light).parent, Some(LayerId(cam)));
-    // Not a light → error.
     assert!(s.execute("light.controlWithCamera", json!({"layers": [cam]})).is_err());
 }
 
@@ -316,8 +312,6 @@ fn keyed_orientation_under_a_z_turn_keeps_the_direction_at_every_time() {
     }
 }
 
-/// Under a tilted null the re-expressed endpoints preserve the quaternion arc exactly,
-/// without adding keys between them.
 #[test]
 fn keyed_orientation_under_a_tilted_null_follows_between_the_keys() {
     {

@@ -112,8 +112,6 @@ fn angle_degrees_continue_across_zero_and_repeated_monitor_wraps() {
             );
             let mut last = p;
             let mut expected = initial;
-            // Feed small real movements, including zero/whole-turn crossings, then
-            // the synthetic OS warp. Every real pixel contributes exactly once.
             for step in 0..800 {
                 let direction = if step < 400 { direction } else { -direction };
                 let next = pos2((last.x + direction * 13.0).clamp(1.0, 799.0), last.y);

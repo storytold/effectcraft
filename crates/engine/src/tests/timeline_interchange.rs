@@ -23,10 +23,8 @@ fn export_and_reimport_timeline_commands() {
     let main = s.active_comp_id().unwrap().0;
     for (ext, format) in [("xml", "xml"), ("fcpxml", "fcpxml"), ("otio", "otio")] {
         let path = tmp(&format!("Main.{ext}"));
-        // No exporter in a bare session: the small solid can't be pre-rendered and is left out.
         let r = s.execute_checked("file.exportTimeline", json!({"comp": main, "path": path})).unwrap();
         assert_eq!(r["format"], format);
-        // Only Final Cut Pro XML carries colour mattes; the other formats would pre-render solids.
         assert_eq!(r["videoTracks"], if format == "xml" { 1 } else { 0 }, "{r}");
         assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains("pre-render")), "{r}");
         let r = s.execute_checked("file.importTimeline", json!({"path": path})).unwrap();
@@ -48,11 +46,9 @@ fn export_and_reimport_timeline_commands() {
         let folder = ItemId(r["folder"].as_u64().unwrap());
         assert_eq!(s.project.item(folder).unwrap().name, format!("Main.{ext}"));
     }
-    // A path without an extension gets the format's.
     let r = s.execute_checked("file.exportTimeline", json!({"comp": main, "path": tmp("NoExt"), "format": "otio", "prerender": "none"})).unwrap();
     assert!(r["path"].as_str().unwrap().ends_with("NoExt.otio"));
     assert!(s.execute_checked("file.exportTimeline", json!({"path": tmp("x.xml"), "prerender": "sometimes"})).is_err());
-    // In the background (the export dialog, #2269): a job, then the same file and result.
     let path = tmp("Background.xml");
     let r = s.execute_checked("file.exportTimeline", json!({"comp": main, "path": path, "background": true})).unwrap();
     assert!(r["job"].is_string(), "{r}");

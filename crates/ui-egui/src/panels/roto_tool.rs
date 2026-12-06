@@ -522,7 +522,6 @@ mod tests {
     #[test]
     fn confidence_colours_run_from_green_to_red_and_absent_is_slate() {
         let (g, a, r) = (trust_color(0.99, false), trust_color(0.6, false), trust_color(0.1, false));
-        // the boundaries
         assert_eq!(trust_color(0.85, false), g);
         assert_eq!(trust_color(0.5, false), a);
         assert_eq!(trust_color(f32::NAN, false), r);

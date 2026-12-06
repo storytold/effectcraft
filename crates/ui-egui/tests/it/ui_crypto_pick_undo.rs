@@ -637,18 +637,14 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     }
     let total = m.cur;
     assert!(total >= 20, "{total} undo steps");
-    // Undo all the way with Ctrl+Z, and once more (nothing left).
     for k in 0..=total {
         step_history(&mut h, &f, &mut m, dims, false, &format!("undo {k}"));
     }
     assert_eq!(m.cur, 0);
-    // Redo all the way with Ctrl+Shift+Z, and once more.
     for k in 0..=total {
         step_history(&mut h, &f, &mut m, dims, true, &format!("redo {k}"));
     }
     assert_eq!(m.cur, total);
-    // Ctrl+Y is New Solid (After Effects' binding), not Redo: it opens the Solid Settings dialog
-    // and changes nothing; Esc closes the dialog.
     for _ in 0..3 {
         step_history(&mut h, &f, &mut m, dims, false, "undo before Ctrl+Y");
     }
@@ -666,7 +662,6 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     assert!(h.state().ui.fx_pick.is_none(), "a second Esc disarms");
     m.armed = None;
     verify(&mut h, &f, &mut m, dims, "after Ctrl+Y and Esc");
-    // Undo partway, then a new pick: no redo left, the undone steps kept as a branch.
     for k in 0..4 {
         step_history(&mut h, &f, &mut m, dims, false, &format!("partway {k}"));
     }
@@ -681,7 +676,6 @@ fn long_sequence(tag: &str, size: egui::Vec2, res: Resolution) {
     let branches = m.branches;
     run_step(&mut h, &f, &mut m, dims, &Pick(lp, mods, name), 101);
     assert_eq!((m.branches, m.cur + 1 == m.line.len()), (branches + 1, true), "the redo line became a branch");
-    // Random undo / redo (fixed seed), with an occasional new pick or re-arm.
     let mut seed: u64 = 0x5eed_c0ff_ee12_3457;
     let mut rnd = || {
         seed ^= seed << 13;
@@ -781,8 +775,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
         m.record(&label, o, &format!("blur {v}"));
     };
 
-    // (a) Undo a pick while armed: the probe goes with the edit, the chip says it is reading,
-    // then names the right IDs with the right "(selected)" for the state undone to.
     let pb = sp(&h, &m, b);
     assert_eq!(hover(&mut h, pb), "c25_20 (selected)");
     let builds = h.state().session.crypto_probe_stats().1;
@@ -797,7 +789,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     eprintln!("probes built for undoing one pick: {rebuilt}");
     verify(&mut h, &f, &mut m, dims, "(a) undo a pick while armed");
 
-    // (b) Ctrl+Z while the IDs are being read (a build in flight for the state undone).
     blur(&mut h, &mut m, 41.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -810,7 +801,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     assert_eq!(blur_value(&h, &f), json!(40.0));
     verify(&mut h, &f, &mut m, dims, "(b) undo while reading");
     assert_eq!(hover(&mut h, pb), "c25_20", "the probe answers for the state undone to");
-    // ... and Ctrl+Shift+Z while reading.
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
     h.state_mut().session.drop_crypto_probe();
@@ -823,8 +813,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     assert_eq!(blur_value(&h, &f), json!(41.0));
     verify(&mut h, &f, &mut m, dims, "(b) redo while reading");
 
-    // (c) A click waiting for the probe, then Ctrl+Z: the undo goes first and the waiting click
-    // is not made on the state undone to (it was aimed at the state before the undo).
     blur(&mut h, &mut m, 42.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -836,22 +824,18 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     assert_eq!(chip(&h).as_deref(), Some(READING), "the click waits");
     h.state_mut().ui.status.clear();
     undo_now(&mut h, &mut m, false);
-    // (Asked at once: a status message goes after 5 s, which is 20 steps here.)
     assert!(h.state().ui.status.starts_with("Pick not made"), "the dropped click says so: {:?}", h.state().ui.status);
     hold.store(false, Ordering::Release);
     wait_probe(&mut h);
     h.run_steps(3);
     verify(&mut h, &f, &mut m, dims, "(c) waiting click, then Ctrl+Z: the click is not made");
 
-    // (d) Ctrl+Z, then a click while the probe is rebuilt: the click is made on the state undone
-    // to, as one step, and the redo line becomes a branch.
     undo_now(&mut h, &mut m, false); // the blur 41
     undo_now(&mut h, &mut m, false); // the pick of c13_10: the Selection is now empty
     assert_eq!(sel_of(m.state(), pl), "", "{:?}", m.state());
     let pb = sp(&h, &m, b);
     h.event(Event::PointerMoved(pb));
     h.run_steps(2);
-    // (The blur's render is in the layer cache: the rebuild can be done already.)
     press(&mut h, pb, Modifiers::SHIFT);
     wait_probe(&mut h);
     h.run_steps(3);
@@ -861,11 +845,8 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     m.record(&label, o, "(d) click after undo");
     verify(&mut h, &f, &mut m, dims, "(d) Ctrl+Z, then a click while reading");
 
-    // (e) Ctrl+Z, a click waiting, then Ctrl+Shift+Z: the click is not made.
     blur(&mut h, &mut m, 43.0);
     verify(&mut h, &f, &mut m, dims, "(e) blur 43");
-    // (Undo goes back to a render the layer cache keeps: forget it, so the probe takes a while.)
-    // Hold before undo_now: it steps the UI and would otherwise start (and finish) a rebuild.
     h.state().session.layer_cache.clear();
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -882,7 +863,6 @@ fn undo_and_redo_while_reading_and_with_clicks_waiting() {
     h.run_steps(3);
     verify(&mut h, &f, &mut m, dims, "(e) waiting click, then Ctrl+Shift+Z: the click is not made");
 
-    // (f) A click waiting, Ctrl+Z, another click: only the second is made, on the undone state.
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
     blur(&mut h, &mut m, 44.0);

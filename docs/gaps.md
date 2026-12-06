@@ -140,7 +140,7 @@ The most important missing piece: it turns every other estimate here into a meas
   30 s work area), and a tone lasting only the first 100 ms reaches the output. Video off still
   starts at once, no device plays the picture, and Stop while preparing leaves nothing playing.
 - Regression evidence for [#612](https://github.com/storytold/effectcraft/issues/612): the
-  `ui_gradient_value` and `ui_gradient_editor` input tests, checked headlessly on Windows, open
+  `ui_gradient_editor` input tests, checked headlessly on Windows, open
   the Gradient Editor from the Timeline's "Edit Gradient…" on a shape layer's Gradient Fill. They
   check that OK sets the edited stops (added, dragged, recoloured in the picker, down to a single
   colour stop) in one undo step, at the composition time the editor opened (also on offset and
@@ -219,12 +219,10 @@ The most important missing piece: it turns every other estimate here into a meas
   `dragging_over_layer_switches_sets_them_all`.
 - Regression evidence for the shape layer items of
   [#227](https://github.com/storytold/effectcraft/issues/227), checked headlessly on Windows:
-  `shape_tools_draw_into_the_selected_shape_layer` and `ui_viewer`
-  `shape_tool_draws_into_the_selected_shape_layer` (a shape tool adds a group to the selected
+  `shape_tools_draw_into_the_selected_shape_layer` (a shape tool adds a group to the selected
   shape layer), `shape_contents_copy_cut_and_paste_between_shape_layers` and
   `ctrl_c_and_ctrl_v_copy_a_shape_group_into_another_shape_layer` (Copy, Cut and Paste of shape
-  items), `duplicate_with_shape_items_selected_duplicates_them_in_place` and
-  `ctrl_d_duplicates_the_selected_shape_group_in_its_layer` (Duplicate), and
+  items), `duplicate_with_shape_items_selected_duplicates_them_in_place` (Duplicate), and
   `shape_tool_options_paint_new_shapes`, `masks_of_every_shape_tool_kind`,
   `tool_creates_mask_draws_a_mask_on_the_selected_shape_layer` and
   `fill_options_paint_the_next_shape` (Tool Creates Shape / Mask, Fill and Stroke Options).

@@ -157,7 +157,6 @@ fn cmd_dragging_the_current_time_scrubs_and_an_idle_scrub_closes() {
     h.step();
     h.event(Event::ModifiersChanged(Modifiers::NONE));
     h.step();
-    // An idle second closes the output.
     h.state_mut().clock_mut().advance(1.1);
     h.step();
     assert!(h.state().scrub.is_none() && fake.0.lock().unwrap().1, "closed and stopped");
@@ -246,8 +245,6 @@ fn preview_with_audio_holds_the_first_frame_and_sounds_from_it() {
     assert!(h.state().playback.waiting, "the picture waits for its frame");
 }
 
-/// A long (30 s) preview sounds once the frames ahead of its first frame are cached, not the
-/// whole work area (#208), and from that first frame (#947).
 #[test]
 fn preview_with_audio_sounds_without_caching_the_work_area() {
     let fake = Fake::default();
@@ -457,7 +454,6 @@ fn startup_finishes_at_any_ram_preview_budget() {
     let probe = Fake::default();
     let (app, _) = setup(true, &probe);
     let ahead = (app.frames.lanes() * 2).max(4) as i64;
-    // A 64×36 frame is 9216 bytes; `fit` frames fit in (fit + ½) frames' worth / 0.9.
     let mut fits = vec![2, ahead - 1, ahead, ahead + 1];
     fits.sort();
     fits.dedup();
@@ -694,7 +690,6 @@ fn startup_gives_up_on_a_first_frame_that_never_caches() {
     let (mut h, cid, size) = extended_viewer(&fake);
     let (comp_bytes, real_bytes) = (160 * 120 * 4, size[0] * size[1] * 4);
     assert!(real_bytes > comp_bytes * 2, "Extended Viewer frames ({size:?}) are larger than the comp");
-    // Room for a comp-sized frame but not a real one: the current frame can never be cached.
     let budget = (comp_bytes + real_bytes) / 2;
     h.state().frames.set_budget(budget);
     h.state().frames.clear();

@@ -35,7 +35,6 @@ fn hevc_and_av1_output_module_options() {
     assert!(s.execute("renderQueue.setOutputModule", json!({"item": id, "level": "0.5"})).is_err());
     assert!(s.execute("renderQueue.setOutputModule", json!({"item": id, "rateControl": "cbr2"})).is_err());
 
-    // WebM: VP9 with alpha, then AV1 (alpha dropped) with voice-tuned Opus.
     s.execute("renderQueue.setOutputModule", json!({"item": id, "format": "webm", "channels": "rgba"})).unwrap();
     assert_eq!(s.project.render_queue[0].output.channels, Channels::Rgba);
     s.execute("renderQueue.setOutputModule", json!({"item": id, "webmCodec": "av1", "audioBitrate": 24, "opusApplication": "voice"})).unwrap();
@@ -191,7 +190,6 @@ fn exr_compression_and_bit_depth_options() {
     let log = s.project.render_queue[1].output.describe();
     assert!(log.contains(&("Compression", "RLE".to_string())) && log.contains(&("Bit Depth", "16-bit Half Float".to_string())), "{log:?}");
 
-    // Saved and opened again, the project keeps them.
     let dir = std::env::temp_dir().join(format!("ec-exr-options-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("exr.ecproj");

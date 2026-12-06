@@ -33,14 +33,12 @@ fn bundled_faces_list_their_features() {
 #[test]
 fn opentype_features_substitute_glyphs() {
     let plain = st(100.0);
-    // Stylistic sets, fractions, ordinals, figure widths and discretionary ligatures.
     assert_ne!(ids("1234567890", &plain), ids("1234567890", &ot(|o| o.set_stylistic_set(1, true))), "ss01 alternate digits");
     assert_ne!(ids("1/2", &plain), ids("1/2", &ot(|o| o.fractions = true)), "frac");
     assert_ne!(ids("1a 2o No", &plain), ids("1a 2o No", &ot(|o| o.ordinals = true)), "ordn");
     let tab = measure("1111", &ot(|o| o.figure_width = effectcraft_keyframe::FigureWidth::Tabular));
     let prop = measure("1111", &ot(|o| o.figure_width = effectcraft_keyframe::FigureWidth::Proportional));
     assert!((tab - prop).abs() > 1.0, "tabular {tab} vs proportional {prop}");
-    // Old-style figures (Noto Serif).
     let old = TextStyle { opentype: OpenType { figure_style: effectcraft_keyframe::FigureStyle::OldStyle, ..Default::default() }, ..serif() };
     assert_ne!(ids("123", &serif()), ids("123", &old), "onum");
 }
@@ -79,7 +77,6 @@ fn true_small_caps_and_superscripts_with_faux_fallback() {
 #[test]
 fn tracking_adds_a_thousandth_em_per_cluster() {
     let kern = measure("AVAVAV", &st(100.0));
-    // tracking adds 1/1000 em per cluster
     let tracked = measure("AVAVAV", &TextStyle { tracking: 100.0, ..st(100.0) });
     assert!((tracked - kern - 6.0 * 10.0).abs() < 0.5, "{tracked} {kern}");
 }

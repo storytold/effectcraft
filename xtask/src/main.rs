@@ -497,8 +497,6 @@ fn tests_for(packages: &[String], nextest: bool, has_lib: bool, doctests: bool) 
         // GPU tests share one device, so reuse the selected build in one libtest process.
         runs.push(lib_test_binary("effectcraft-gpu", &selection).and_then(|mut c| run(&mut c)));
     }
-    // The test runs above hide a passing test's output, so the always-passing report runs again
-    // with --nocapture, from the binary already built.
     if includes("effectcraft-ui-egui") {
         runs.push(
             lib_test_binary("effectcraft-ui-egui", &selection).and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),

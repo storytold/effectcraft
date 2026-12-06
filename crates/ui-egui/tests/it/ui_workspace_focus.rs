@@ -284,8 +284,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     let times = d.h.state().session.state.times.clone();
     assert_eq!(d.h.state().ui.focused, PanelKind::Timeline);
     assert!(d.h.state().ui.mini_flowchart.is_none());
-    // From no focus, Tab with the Timeline active is the Mini-Flowchart (`ui_mini_flowchart.rs`):
-    // enter keyboard traversal from the Project panel, then keep traversing with the Timeline active.
     d.ok("ui.set", json!({"focused":"Project"}), true);
     d.ok("ui.click", json!({"id":"tools.Selection"}), true);
     for i in 0..5 {
@@ -305,8 +303,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     d.ok("ui.drag", json!({"from":{"id":"dock.gutter.aa","fx":0.5,"fy":0.5},"to":{"id":"dock.gutter.aa","fx":10.5,"fy":0.5},"steps":8}), true);
     d.ok("ui.set", json!({"focused":"Project"}), true);
     d.ok("ui.click", json!({"id":"tools.Selection"}), true);
-    // The toolbar can grow as upstream adds controls. Traverse to the actual response
-    // identity rather than assuming a fixed number of focus stops.
     let target = "Effect Controls";
     for tabs in 1..=200 {
         d.ok("ui.key", json!({"key":"Tab"}), true);
@@ -316,7 +312,6 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
             break;
         }
     }
-    // A tab strip is one Tab stop: Tab reaches the shown tab, the arrows move between tabs.
     d.ok("ui.key", json!({"key":"ArrowRight"}), true);
     assert!(tab_focused(&d.h, target), "Effect Controls must remain reachable by control-channel keyboard traversal");
     d.ok("ui.key", json!({"key":"Space"}), true);
@@ -404,11 +399,9 @@ fn failed_workspace_save_is_reported_and_retryable() {
     assert_eq!(app.ui.workspace, "caption craft");
     assert_eq!(app.saved_workspace_names(), ["caption craft"]);
     assert!(store.read("workspaces.json").is_none());
-    // Rename and Delete report the same way.
     assert!(invoke(&mut app, "window.editWorkspaces", json!({"name": "caption craft", "rename": "Captions"})).is_err());
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
-    // Writable again: an explicit Save keeps it.
     store.full.store(false, std::sync::atomic::Ordering::Relaxed);
     invoke(&mut app, "window.workspace", json!({"name": "Captions"})).unwrap();
     invoke(&mut app, "window.saveWorkspace", json!({})).unwrap();

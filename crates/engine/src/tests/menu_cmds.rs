@@ -127,15 +127,11 @@ fn video_others_takes_cameras_and_lights() {
     assert_eq!(get(&s, |l| l.switches.video), [true, false, false]);
 }
 
-/// A null's Video switch (the eye) works like any layer's, as in After Effects: it toggles,
-/// Alt-click and Hide Other Video take nulls along, and its children still follow it while it is
-/// hidden (parenting ignores the eye).
 #[test]
 fn null_video_switch() {
     let mut s = comp();
     let a = solid(&mut s, "#ff0000");
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
-    // The hidden null still carries its child.
     s.execute("layer.setParent", json!({"layers": [a], "parent": n})).unwrap();
     s.execute("prop.set", json!({"layer": n, "path": "transform/position", "value": [420, 180, 0]})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -157,7 +153,6 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(l.props.prop("transform/position").unwrap().value, KV::Vec3([100.0, 50.0, 0.0]));
     assert!(s.execute("layer.setTransform", json!({"prop": "skew", "value": 1})).is_err());
 
-    // Move the anchor off-centre, then Center Anchor Point keeps the layer in place.
     s.execute("layer.setTransform", json!({"prop": "anchor", "value": [0, 0]})).unwrap();
     s.execute("layer.setTransform", json!({"prop": "rotation", "value": 0})).unwrap();
     let before = layer(&s, a).props.prop("transform/position").unwrap().value.as_vec3();
@@ -709,13 +704,11 @@ fn label_group_purge_and_edit_original() {
 fn animation_menu_keys_presets_text() {
     let mut s = comp();
     let a = solid(&mut s, "#ff0000");
-    // Add Keyframe on selected properties.
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("anim.addKeyframe", json!({})).unwrap();
     s.execute("time.set", json!({"time": 1.0})).unwrap();
     s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [400, 400]})).unwrap();
     assert_eq!(layer(&s, a).props.prop("transform/scale").unwrap().keys.len(), 2);
-    // Exponential Scale: a key per frame, geometric in between.
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("keys.exponentialScale", json!({})).unwrap();
     let keys = layer(&s, a).props.prop("transform/scale").unwrap().keys.clone();
@@ -723,7 +716,6 @@ fn animation_menu_keys_presets_text() {
     assert!((keys[15].value.as_vec3()[0] - 200.0).abs() < 1e-6, "{:?}", keys[15].value);
     s.execute("edit.undo", json!({})).unwrap();
 
-    // Presets round-trip through a file onto another layer at the CTI.
     let path = tmp("scale.ecpreset");
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("anim.savePreset", json!({"path": path})).unwrap();
@@ -735,12 +727,10 @@ fn animation_menu_keys_presets_text() {
     assert_eq!(keys.len(), 2);
     assert!((keys[0].time.seconds() - 3.0).abs() < 1e-6);
 
-    // Text: animate, add selector, reveal, remove all.
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.addTextAnimator", json!({"properties": ["anchor", "position", "scale", "skew", "rotation", "opacity"]})).unwrap();
     s.execute("text.addSelector", json!({"kind": "range"})).unwrap();
     let anim = layer(&s, t).props.group("text/animators").unwrap().groups().next().unwrap().clone();
-    // Skew brings Skew Axis along.
     assert_eq!(anim.sub("properties").unwrap().children.len(), 7);
     s.execute("text.addSelector", json!({"kind": "wiggly"})).unwrap();
     assert!(s.execute("text.addSelector", json!({"kind": "other"})).is_err());
@@ -775,7 +765,6 @@ fn reveal_layer_source_selects_each_layers_source_item() {
     assert_eq!(r["items"], json!([ia.0, ib.0]));
     assert_eq!(s.state.project_selection, vec![ia, ib]);
     assert_eq!(frontend_events(&mut s), vec![("project.reveal".to_string(), json!({"items": [ia.0, ib.0]}))]);
-    // A null has no source. Alone it is refused; in a mixed selection only the sources are revealed.
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [n]})).unwrap();
     assert!(s.execute("layer.revealSource", json!({})).is_err());
@@ -2641,13 +2630,9 @@ fn unprecompose_forced_with_everything_at_once() {
     assert!(whole_project(&s) == before, "undo restores the exact project");
 }
 
-/// Quick Set Anchor (#2967): every one of the nine points moves the Anchor Point of a rotated,
-/// scaled layer with keyed Position to that point of its content, and the layer looks the same
-/// on every frame (Position and its keys are compensated), in one undo step.
 #[test]
 fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
     let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
-    // (name, anchor in the 200×100 solid's layer space)
     let points = [("topLeft", [0.0, 0.0]), ("center", [100.0, 50.0]), ("bottomRight", [200.0, 100.0])];
     for (name, want) in points {
         let mut s = comp();
@@ -2673,7 +2658,6 @@ fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
         for (b, n) in before.iter().zip(look(&mut s)) {
             assert!(near(*b, n), "{name}: the layer moved, {b:?} → {n:?}");
         }
-        // The centre is where the anchor already is: nothing changes, so there's no undo step.
         assert_eq!(s.history.undo.len(), undo + usize::from(name != "center"), "{name}: one undo step");
         if name == "center" {
             continue;
@@ -2734,31 +2718,14 @@ fn quick_set_anchor_skips_locked_and_3d_layers_and_checks_its_point() {
     assert!(s.execute("layer.quickSetAnchor", json!({"layers": [flat]})).is_err());
 }
 
-/// The anchor is set at the current time and the Position shift comes from the current Anchor
-/// Point, Scale and Rotation, so a layer where one of them is keyed would move at other frames:
-/// it is skipped, and alone it is an error.
 #[test]
-fn quick_set_anchor_skips_layers_whose_anchor_scale_or_rotation_is_keyed() {
+fn quick_set_anchor_skips_layers_whose_rotation_is_keyed() {
     let path = "transform/rotation";
     let mut s = comp();
     let flat = solid(&mut s, "#00ff00");
     let keyed = solid(&mut s, "#0000ff");
-    let value = if path.ends_with("rotation") {
-        json!(0)
-    } else if path.ends_with("scale") {
-        json!([100, 100])
-    } else {
-        json!([100, 50])
-    };
-    let later = if path.ends_with("rotation") {
-        json!(90)
-    } else if path.ends_with("scale") {
-        json!([50, 50])
-    } else {
-        json!([20, 10])
-    };
-    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 0, "value": value})).unwrap();
-    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 2, "value": later})).unwrap();
+    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 0, "value": 0})).unwrap();
+    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 2, "value": 90})).unwrap();
     let before = layer(&s, keyed);
     let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, keyed], "point": "topLeft"})).unwrap();
     assert_eq!(r["layers"], 1, "{path}: only the layer without keys changed");
@@ -2766,8 +2733,6 @@ fn quick_set_anchor_skips_layers_whose_anchor_scale_or_rotation_is_keyed() {
     assert!(s.execute("layer.quickSetAnchor", json!({"layers": [keyed], "point": "top"})).is_err(), "{path}: nothing to do");
 }
 
-/// An expression on Position (or on the separated X / Y) would override the shifted value, and
-/// Auto-Orient along the path adds a rotation the shift does not know: those layers are skipped.
 #[test]
 fn quick_set_anchor_skips_position_expressions_and_along_path_layers() {
     for case in ["position", "alongPath"] {

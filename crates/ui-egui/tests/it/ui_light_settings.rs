@@ -95,7 +95,6 @@ fn new_light_creates_an_environment_light() {
     let id = last_layer(&h);
     let l = layer(&h, id);
     assert!(l.props.prop("lightOptions/source").is_some() && l.props.prop("lightOptions/falloff").is_none());
-    // One undoable step, redone as Environment.
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert!(h.state().session.active_comp().unwrap().layer(LayerId(id)).is_none());
     h.state_mut().session.execute("edit.redo", json!({})).unwrap();

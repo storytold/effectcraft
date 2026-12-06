@@ -850,7 +850,6 @@ mod tests {
         assert_eq!(panel_bars(DOCK, DOCK + vec2(0.0, 1.0)), VisibleWhenNeeded);
     }
 
-    /// Script colours are sRGB, not linear: `#2B2B2B` drew as RGB 114 when read as linear light.
     #[test]
     fn no_draw_colour_is_the_theme_colour() {
         assert_eq!(draw_color(&None, Color32::RED), Color32::RED, "no colour is the theme colour");

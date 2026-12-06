@@ -179,9 +179,6 @@ fn environment_lights_switch_classic_comps_to_advanced_3d() {
     assert!(toasts(&mut s).is_empty(), "and doesn't toast either");
 }
 
-/// An Environment light takes Casts Shadows (with Shadow Darkness and Diffusion) like every
-/// other light — the Light Settings dialog offers them for all types but Ambient — and keeps no
-/// Falloff, which an environment light shining from every direction has no use for (#2436).
 #[test]
 fn environment_light_takes_shadow_options_but_no_falloff() {
     let mut s = session();
@@ -192,7 +189,6 @@ fn environment_light_takes_shadow_options_but_no_falloff() {
         s.active_comp().unwrap().layer(effectcraft_project::LayerId(env)).unwrap().props.prop("lightOptions/falloff").is_none(),
         "an environment light has no Falloff"
     );
-    // The shadow values carry over when the type changes, both ways.
     s.execute("layer.lightSettings", json!({"layer": env, "kind": "Spot", "coneAngle": 70})).unwrap();
     assert!(prop(&s, env, "lightOptions/castsShadows").as_bool());
     assert_eq!(prop(&s, env, "lightOptions/shadowDarkness").as_f64(), 60.0);
@@ -212,7 +208,6 @@ fn three_d_switch_undo_redo() {
     let mut s = session();
     let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
-    // Turning 3D off discards Z and the 3D-only rotations.
     s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [10, 20, 300]})).unwrap();
     s.execute("prop.set", json!({"layer": id, "path": "transform/rotationX", "value": 45})).unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": false})).unwrap();
@@ -248,7 +243,6 @@ fn views_switch_and_override_camera() {
     assert!((cam.forward().y - 1.0).abs() < 1e-9);
     s.execute("view.3d.last", json!({})).unwrap();
     assert_eq!(s.state.views3d[&cid].current, View3D::Top);
-    // Orbit a custom view: edits the view camera, not the project.
     s.execute("view.3d.custom1", json!({})).unwrap();
     let rev = s.revision;
     let before = s.view_camera(cid).unwrap().eye;
@@ -459,15 +453,12 @@ fn the_point_under_the_cursor_skips_hidden_and_guide_layers() {
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }
 
-/// With a layer soloed, a nearer non-solo plane is not drawn and so not picked: the cursor modes
-/// take the soloed plane's depth, and Orbit Around Scene's centre ignores the hidden plane (#2586).
 #[test]
 fn the_camera_tool_pivot_respects_solo() {
     let mut s = session();
     let far = solid3d(&mut s, 640, 360, [320.0, 180.0, 0.0]);
     let near = solid3d(&mut s, 200, 200, [320.0, 180.0, -300.0]);
     s.execute("layer.newCamera", json!({})).unwrap();
-    // Nothing soloed: the nearer plane under the cursor is picked.
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundCursor", "cursor": [320, 180]})).unwrap();
     assert!((arr3(&r["pivot"])[2] + 300.0).abs() < 1e-6, "{}", r["pivot"]);
     s.execute("layer.setSwitch", json!({"layer": far, "switch": "solo", "value": true})).unwrap();
@@ -476,7 +467,6 @@ fn the_camera_tool_pivot_respects_solo() {
     let r = s.execute(cmd, json!({"yaw": 0, "dx": 0, "dy": 0, "amount": 0, "mode": mode, "cursor": [320, 180]})).unwrap();
     let pivot = arr3(&r["pivot"]);
     assert!(pivot[2].abs() < 1e-6, "{cmd}: the soloed plane's depth, not the hidden one's: {pivot:?}");
-    // The scene centre is the soloed plane's, not the middle of both.
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundScene"})).unwrap();
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }

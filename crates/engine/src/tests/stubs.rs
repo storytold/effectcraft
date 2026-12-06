@@ -147,7 +147,6 @@ fn mask_motion_blur_feather_falloff_and_hide_locked() {
     s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "on"})).unwrap();
     assert!(matches!(mask_kind(&s, l), GroupKind::Mask { motion_blur: MaskMotionBlur::On, .. }));
     assert!(s.execute("layer.mask.motionBlur", json!({"layer": l, "mode": "sometimes"})).is_err());
-    // Mask motion blur blurs an animated mask path.
     s.execute("layer.mask.set", json!({"layer": l, "field": "feather", "value": 0})).unwrap();
     let still = s.render_rgba8(cid, Tick::from_seconds_f64(0.5), 0).unwrap();
     s.execute("prop.addKey", json!({"layer": l, "path": "masks/#1/path", "time": 0.0})).unwrap();
@@ -173,7 +172,6 @@ fn look_at_layers_2d_and_3d() {
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     let r = s.execute("view.lookAtSelected", json!({})).unwrap();
     assert_eq!(r["rect"], json!([30.0, 50.0, 70.0, 70.0]));
-    // 3D: a custom view frames the layers; the active camera view moves the camera (undoable).
     s.execute("layer.setSwitch", json!({"layer": a, "switch": "threeD", "value": true})).unwrap();
     s.execute("layer.newCamera", json!({})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -358,10 +356,8 @@ fn templates_save_apply_default_and_persist() {
     let t = s.execute("renderQueue.templates", json!({})).unwrap();
     let names: Vec<&str> = t["renderSettings"].as_array().unwrap().iter().map(|r| r["name"].as_str().unwrap()).collect();
     assert_eq!(names, ["Best Settings", "Draft Settings", "DV Settings", "Multi-Machine Settings", "Current Settings"]);
-    // A new item starts from the Movie defaults.
     let a = s.execute("renderQueue.add", json!({"output": "/tmp/t/a.mp4"})).unwrap();
     assert_eq!(a["renderSettingsSummary"], "Best Settings");
-    // Edit it: Custom; save templates from it; make them the defaults.
     let r = s
         .execute(
             "renderQueue.setRenderSettings",
@@ -386,16 +382,13 @@ fn templates_save_apply_default_and_persist() {
     assert_eq!(it.output.resize.width, 320);
     assert_eq!(it.output.output, "/tmp/t/b_[####].png");
     assert_eq!((b["width"].as_u64(), b["height"].as_u64()), (Some(320), Some(200)));
-    // Apply built-ins to an item; the output path keeps its name with the new extension.
     let r = s.execute("renderQueue.applyTemplate", json!({"item": a["item"], "renderSettings": "DV Settings", "outputModule": "High Quality"})).unwrap();
     assert_eq!(r["renderSettingsSummary"], "DV Settings");
     assert_eq!(r["outputModuleSummary"], "High Quality");
     assert!(r["outputPath"].as_str().unwrap().ends_with("a.mov"), "{r}");
-    // Persisted with the project.
     let p = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     assert_eq!(p.render_templates, s.project.render_templates);
     assert_eq!(p.render_queue, s.project.render_queue);
-    // Delete: saved ones go; built-ins stay. Undo restores.
     s.execute("renderQueue.deleteTemplate", json!({"kind": "outputModule", "name": "Small PNG"})).unwrap();
     assert!(s.project.render_templates.output_module("Small PNG").is_none());
     assert!(s.execute("renderQueue.deleteTemplate", json!({"kind": "renderSettings", "name": "Best Settings"})).is_err());
@@ -1077,14 +1070,12 @@ fn bounds(p: &effectcraft_keyframe::ShapePath) -> ([f64; 2], [f64; 2]) {
 fn rounded_mask_roundness_is_set_on_creation_and_editable() {
     let mut s = comp();
     let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 400, "height": 300})).unwrap()["layer"].as_u64().unwrap();
-    // A 20 px radius by default; an explicit radius moves the first vertex.
     let m = s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100]})).unwrap()["mask"].as_u64().unwrap();
     let m2 =
         s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "rect": [100, 100, 200, 100], "roundness": 30})).unwrap()["mask"].as_u64().unwrap();
     assert_eq!(mask_path(&s, l, m2).vertices[0], [300.0, 130.0]);
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "ellipse", "roundness": 5})).is_err());
     assert!(s.execute("layer.addMask", json!({"layer": l, "shape": "rounded", "roundness": -1})).is_err());
-    // Edit it afterwards: same box, new radius; 0 is a plain rectangle; undo restores.
     s.execute("mask.setRoundness", json!({"layer": l, "mask": m, "roundness": 50})).unwrap();
     let p = mask_path(&s, l, m);
     assert_eq!(p.vertices[0], [300.0, 150.0]);

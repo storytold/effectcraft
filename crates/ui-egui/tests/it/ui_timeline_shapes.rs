@@ -147,7 +147,6 @@ fn classic_3d_shape_layers_offer_change_renderer() {
     s.execute("layer.setSwitch", json!({"layers": [l], "switch": "threeD", "value": true})).unwrap();
     let mut h = harness(s);
     open_layer(&mut h, l);
-    // Advanced 3D shows the extrusion options instead.
     h.state_mut().dialog = None;
     h.state_mut().session.execute("comp.renderer", json!({"renderer": "advanced3d"})).unwrap();
     h.run_steps(3);

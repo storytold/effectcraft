@@ -906,14 +906,12 @@ mod tests {
         for (family, stack) in &chinese.families {
             assert_eq!(tail(stack, installed.len()), expected, "{family:?}");
         }
-        // A Japanese interface keeps the kana probe first, as it was before the language existed.
         let mut japanese = FontDefinitions::default();
         let installed = install_script_fallbacks(&mut japanese, "ja");
         if let Some(first) = cjk(&installed).first() {
             assert_eq!(installed.first(), Some(first));
             assert_eq!(first, "japanese-system", "the kana probe comes first");
         }
-        // And an English interface leaves the operating system's locale in charge.
         let mut english = FontDefinitions::default();
         install_script_fallbacks(&mut english, "en");
     }

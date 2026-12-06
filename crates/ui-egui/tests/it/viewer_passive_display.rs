@@ -50,12 +50,10 @@ fn passive_viewer_matches_the_monitor_conversion() {
     frames(&mut app, &ctx, &mut textures, &["viewer-display", "viewer-0"]);
     assert_eq!(pixel(&textures, "viewer-display"), [37, 89, 122, 255]);
     assert_eq!(pixel(&textures, "viewer-0"), [37, 89, 122, 255]);
-    // Changing which viewer is active keeps the conversion in both.
     viewers::activate(&mut app, &ctx, 0);
     frames(&mut app, &ctx, &mut textures, &["viewer-display", "viewer-1"]);
     assert_eq!(pixel(&textures, "viewer-display"), [37, 89, 122, 255]);
     assert_eq!(pixel(&textures, "viewer-1"), [37, 89, 122, 255]);
-    // No output-to-monitor conversion needed: both show the raw frame.
     app.session.execute("prefs.set", json!({"key": "previews.displayProfile", "value": "srgb"})).unwrap();
     frames(&mut app, &ctx, &mut textures, &["viewer-frame", "viewer-1"]);
     assert_eq!(pixel(&textures, "viewer-frame"), [0, 90, 125, 255]);

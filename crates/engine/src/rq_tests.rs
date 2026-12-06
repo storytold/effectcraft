@@ -123,7 +123,6 @@ fn targa_sequence_output_module() {
     let om = &s.project.render_queue[0].output;
     assert_eq!((format!("{:?}", om.format), om.channels.label()), ("TargaSequence".to_string(), "RGB + Alpha"));
     assert!(a["outputPath"].as_str().unwrap().ends_with("_[#####].tga"), "{a}");
-    // Uncompressed: an 18-byte header and 4 bytes a pixel with alpha, 3 without.
     assert_eq!(crate::render_queue::bytes_per_frame(om, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 4.0);
     s.execute("renderQueue.setOutputModule", json!({"index": 1, "channels": "rgb"})).unwrap();
     assert_eq!(crate::render_queue::bytes_per_frame(&s.project.render_queue[0].output, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 3.0);
@@ -335,7 +334,6 @@ fn render_queue_runs_and_one_off_exports_follow_the_memory_budget() {
 
 #[test]
 fn the_gpu_frames_setting_reaches_every_render_queue_job() {
-    // #3335: Settings ▸ Memory & CPU ▸ GPU Frames Rendered at Once is Auto (`None`) or 1–3.
     struct Seen(Mutex<Vec<Option<usize>>>);
     impl Exporter for Seen {
         fn formats(&self) -> Vec<OutputFormat> {
@@ -357,7 +355,6 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
         s.execute("renderQueue.render", json!({})).unwrap();
         assert_eq!(ex.0.lock().unwrap().last().copied(), Some(want), "{value}");
     }
-    // A hand-edited settings file's nonsense is Auto.
     s.prefs.memory.gpu_frames_in_flight = "9".into();
     assert_eq!(s.prefs.memory.gpu_frames(), None);
 }

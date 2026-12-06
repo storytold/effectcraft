@@ -9058,8 +9058,6 @@ mod tests {
         }
     }
 
-    /// Exercise each engine spelling on every host: a macOS-only run must still catch a
-    /// Windows/Linux catalog miss, while filenames and unrelated commands stay untouched.
     #[test]
     fn ukrainian_reveal_labels_follow_the_platform_file_manager() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -9101,7 +9099,6 @@ mod tests {
             assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), *explorer, "{code}");
             assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), *manager, "{code}");
         }
-        // English keeps the source, and the macOS wording still comes from the catalog.
         app.session.execute("prefs.set", json!({"key":"general.language", "value": "en"})).unwrap();
         assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "Reveal in Explorer");
     }
@@ -9279,7 +9276,6 @@ mod tests {
         use crate::dock::PanelKind;
         const WITHOUT_A_ROW: &[&str] = &["History", "ScriptUI Panel"];
         for (name, catalog, code) in [("ja", JAPANESE, "ja"), ("zh-hans", SIMPLIFIED_CHINESE, "zh-hans"), ("zh-hant", TRADITIONAL_CHINESE, "zh-hant")] {
-            // The dock asks both catalogs, so a title may be named by either.
             ui::set_current(code);
             for p in PanelKind::ALL {
                 let title = p.title();

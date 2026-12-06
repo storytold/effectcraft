@@ -496,7 +496,6 @@ fn horizontal_scroll_keeps_hidden_keys_without_selecting_outline_layers() {
     assert_eq!(h.state().session.state.selected_layers, [LayerId(id)]);
 }
 
-/// Returning the viewport shrinks the box again without editing the document or its history.
 #[test]
 fn shrinking_after_scrolling_removes_keys_again_and_selection_does_not_edit_the_project() {
     let (mut h, id) = harness_for(20.0);
@@ -554,7 +553,6 @@ fn cancellation_preserves_selection_and_does_not_restart_until_a_new_press() {
     }
 }
 
-/// A release-frame pointer move takes effect, modifiers add, and locked keys remain excluded.
 #[test]
 fn release_uses_the_release_position_and_additive_modifiers_and_excludes_locked_keys() {
     for modifiers in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND] {

@@ -207,7 +207,6 @@ fn parse_rejects_bad_trees() {
 #[test]
 fn reveal_labels_name_the_platform_file_browser() {
     let find = |mac: bool, path: &[&str], label: &str| platform_entries(mac).into_iter().find(|(p, e)| p == path && e.label == label).map(|(_, e)| e);
-    // "Reveal in Finder" names the platform's file browser.
     assert!(find(true, &["File"], "Reveal in Finder").is_some());
     let other = if cfg!(target_os = "windows") { "Reveal in Explorer" } else { "Reveal in File Manager" };
     for path in [&["File"][..], &["Layer"], &["Layer", "Reveal"]] {

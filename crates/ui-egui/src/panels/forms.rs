@@ -1338,8 +1338,6 @@ mod tests {
         assert_eq!(at, 12, "OK on the unedited time stays put");
     }
 
-    /// File ▸ Export ▸ Adobe Premiere Pro Project… opens a form that says it writes Final Cut Pro
-    /// XML; its fields register automation ids and OK runs `file.exportTimeline`.
     #[test]
     fn premiere_export_dialog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());

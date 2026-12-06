@@ -25,11 +25,9 @@ fn default_3d_view_ignores_camera_layers() {
     s.execute("view.3d.default", json!({})).unwrap();
     let vs = s.state.views3d.get(&cid).unwrap().clone();
     assert_eq!(vs.current, View3D::Default);
-    // The comp's default camera: at −zoom looking at the centre, not the camera layer.
     let cam = s.view_camera(cid).unwrap();
     let zoom = effectcraft_geom::default_camera_zoom(64.0);
     assert!((cam.eye.z + zoom).abs() < 1e-9 && (cam.eye.x - 32.0).abs() < 1e-9 && !cam.ortho, "{:?}", cam.eye);
-    // Orbitable like a custom view; Reset 3D View restores it; Last view goes back.
     s.execute("camera.orbit", json!({"yaw": 30})).unwrap();
     assert!((s.view_camera(cid).unwrap().eye.x - 32.0).abs() > 1.0);
     s.execute("view.reset3DView", json!({})).unwrap();
@@ -46,11 +44,9 @@ fn locked_viewer_keeps_its_comp() {
     assert!(!s.is_enabled("view.closeLockedViewer"));
     let r = s.execute("view.splitLockedViewer", json!({})).unwrap();
     assert_eq!(r, json!({"comp": a.0, "view": "top"}));
-    // Another comp becomes active; the locked viewer stays on the first.
     s.execute("comp.new", json!({"name": "B"})).unwrap();
     assert_ne!(s.active_comp_id(), Some(a));
     assert_eq!(s.state.locked_viewer.unwrap().comp, a);
-    // Serde of the editor state.
     let back: crate::EditorState = serde_json::from_value(serde_json::to_value(&s.state).unwrap()).unwrap();
     assert_eq!(back.locked_viewer, s.state.locked_viewer);
     assert!(s.execute("view.splitLockedViewer", json!({"view": "sideways"})).is_err());
@@ -65,29 +61,23 @@ fn px(r: u8, g: u8, b: u8) -> Vec<[u8; 4]> {
 #[test]
 fn display_color_management_and_simulation() {
     let mut s = session();
-    // Unmanaged projects: nothing to convert.
     assert!(DisplayColor::of(&s).is_none());
     s.execute("file.projectSettings", json!({"workingSpace": "rec2020"})).unwrap();
-    // Managed, sRGB display, no simulation: the frame is already display-referred.
     assert!(DisplayColor::of(&s).is_none());
-    // A Display P3 monitor: pure sRGB red becomes less saturated P3 numbers.
     s.execute("prefs.set", json!({"key": "previews.displayProfile", "value": "p3"})).unwrap();
     let mut p = px(255, 0, 0);
     DisplayColor::of(&s).unwrap().apply(&mut p);
     assert!((p[0][0] as i32 - 234).abs() <= 2 && (p[0][1] as i32 - 51).abs() <= 3 && (p[0][2] as i32 - 35).abs() <= 3, "{p:?}");
-    // Display colour management off: the working space's (Rec. 2020) numbers go to the screen.
     s.execute("view.displayColorManagement", json!({})).unwrap();
     let mut q = px(255, 0, 0);
     DisplayColor::of(&s).unwrap().apply(&mut q);
     assert!(q[0][0] < 230 && q[0][1] > 60, "raw Rec. 2020 numbers: {q:?}");
     s.execute("view.displayColorManagement", json!({"value": true})).unwrap();
     s.execute("prefs.set", json!({"key": "previews.displayProfile", "value": "srgb"})).unwrap();
-    // Simulate Output ▸ Linear with Preserve RGB: linear numbers shown as-is (darker mid-grey).
     s.execute("view.simulateOutput", json!({"profile": "linear", "preserveRgb": true})).unwrap();
     let mut g = px(128, 128, 128);
     DisplayColor::of(&s).unwrap().apply(&mut g);
     assert!((g[0][0] as i32 - 55).abs() <= 2, "{g:?}");
-    // Without Preserve RGB the round trip through 8-bit linear bands the shadows.
     s.execute("view.simulateOutput", json!({"profile": "linear"})).unwrap();
     let dc = DisplayColor::of(&s).unwrap();
     let levels: std::collections::BTreeSet<u8> = (0..32u8)
@@ -98,7 +88,6 @@ fn display_color_management_and_simulation() {
         })
         .collect();
     assert!(levels.len() < 20, "banding: {levels:?}");
-    // Rec. 709 simulation keeps in-gamut colours; legacy Mac gamma 1.8 with Preserve RGB darkens.
     s.execute("view.simulateOutput", json!({"profile": "rec709"})).unwrap();
     let mut c = px(200, 100, 50);
     DisplayColor::of(&s).unwrap().apply(&mut c);
@@ -107,14 +96,12 @@ fn display_color_management_and_simulation() {
     let mut m = px(128, 128, 128);
     DisplayColor::of(&s).unwrap().apply(&mut m);
     assert!(m[0][0] < 120, "gamma 1.8 numbers on an sRGB display look darker: {m:?}");
-    // Custom… uses (and sets) the custom profile.
     s.execute("view.simulateOutput", json!({"profile": "custom", "space": "p3", "preserveRgb": false})).unwrap();
     assert_eq!(s.state.viewer.custom_simulation, Simulation { profile: SimProfile::P3, preserve_rgb: false });
     assert_eq!(crate::menus::checked(&s, "view.simulateOutput", &json!({"profile": "custom"})), Some(true));
     s.execute("view.simulateOutput", json!({"profile": "none"})).unwrap();
     assert!(DisplayColor::of(&s).is_none());
     assert!(s.execute("view.simulateOutput", json!({"profile": "cmyk"})).is_err());
-    // Every menu profile parses.
     for p in SimProfile::ALL {
         assert_eq!(SimProfile::parse(p.id()), Some(p));
     }
@@ -194,7 +181,6 @@ fn feet_and_frames_display_and_entry() {
     s.execute("file.projectSettings", json!({"timeDisplay": "feet35"})).unwrap();
     let t = comp.frame_rate.tick_of(16 * 3 + 5);
     assert_eq!(crate::commands::time::display_time(&s, &comp, t), "0003+05");
-    // Typed feet+frames in the time field.
     let r = s.execute("time.set", json!({"timecode": "2+10"})).unwrap();
     assert_eq!(r["frame"], 42);
     assert_eq!(r["display"], "0002+10");
@@ -219,7 +205,6 @@ fn my_custom_rgb_simulation() {
     let mut s = session();
     s.config = Some(std::sync::Arc::new(crate::config::MemoryConfig::default()));
     s.execute("file.projectSettings", json!({"workingSpace": "srgb"})).unwrap();
-    // Rec. 709 / D65 / gamma 1.8 behaves exactly like Legacy Macintosh RGB.
     s.execute("view.simulateOutput", json!({"profile": "mac18", "preserveRgb": true})).unwrap();
     let mut a = px(128, 90, 200);
     DisplayColor::of(&s).unwrap().apply(&mut a);
@@ -234,10 +219,8 @@ fn my_custom_rgb_simulation() {
     let mut b = px(128, 90, 200);
     DisplayColor::of(&s).unwrap().apply(&mut b);
     assert_eq!(a, b);
-    // Persisted in Settings.
     let saved = s.config.as_ref().unwrap().read(crate::prefs::PREFS_FILE).unwrap();
     assert!(saved.contains("\"customRgb\"") && saved.contains("Old Mac"), "{saved}");
-    // An ICC profile: the primaries, white and curve come from the file.
     let p3 = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
     let icc = effectcraft_color::icc::write_matrix_profile("Studio Monitor", p3, [0.3127, 0.3290], 2.4);
     let path = std::env::temp_dir().join(format!("ec-custom-{}.icc", std::process::id()));
@@ -249,19 +232,16 @@ fn my_custom_rgb_simulation() {
     assert!((c.green[0] - 0.265).abs() < 1e-3 && (c.green[1] - 0.690).abs() < 1e-3, "{c:?}");
     assert!((c.gamma - 2.4).abs() < 0.01 && !c.srgb_curve);
     assert!(DisplayColor::of(&s).is_some());
-    // The same path again keeps typed-in edits; an empty path forgets the profile.
     s.execute("view.customRgb", json!({"icc": c.icc, "gamma": 2.0})).unwrap();
     assert_eq!(s.prefs.custom_rgb.gamma, 2.0);
     s.execute("view.customRgb", json!({"icc": ""})).unwrap();
     assert!(s.prefs.custom_rgb.icc.is_empty());
-    // Bad definitions are refused and change nothing.
     let before = s.prefs.custom_rgb.clone();
     assert!(s.execute("view.customRgb", json!({"red": [0.3, 0.6], "green": [0.3, 0.6]})).is_err());
     assert!(s.execute("view.customRgb", json!({"gamma": 0.0})).is_err());
     assert!(s.execute("view.customRgb", json!({"white": [1.2, 0.3]})).is_err());
     assert!(s.execute("view.customRgb", json!({"icc": "/no/such/profile.icc"})).is_err());
     assert_eq!(s.prefs.custom_rgb, before);
-    // Define without simulating it.
     s.execute("view.simulateOutput", json!({"profile": "none"})).unwrap();
     s.execute("view.customRgb", json!({"reset": true, "apply": false})).unwrap();
     assert_eq!(s.state.viewer.simulation.profile, SimProfile::None);
@@ -277,7 +257,6 @@ fn my_custom_rgb_lut_profiles() {
     let mut s = session();
     s.config = Some(std::sync::Arc::new(crate::config::MemoryConfig::default()));
     s.execute("file.projectSettings", json!({"workingSpace": "srgb"})).unwrap();
-    // The device: P3 primaries, D65 white, gamma 2.4.
     let p3 = [[0.680, 0.320], [0.265, 0.690], [0.150, 0.060]];
     let d65 = [0.3127, 0.3290];
     let m = space::mul(&space::bradford(d65, D50), &space::rgb_to_xyz(p3, d65));
@@ -289,7 +268,6 @@ fn my_custom_rgb_lut_profiles() {
         json!({"name": "Matrix", "red": p3[0], "green": p3[1], "blue": p3[2], "white": d65, "gamma": 2.4, "srgbCurve": false, "preserveRgb": false}),
     )
     .unwrap();
-    // (Inside both gamuts, away from the edges where a coarse B2A0 grid bends.)
     let colors = [px(128, 90, 200), px(90, 170, 110), px(225, 225, 225), px(60, 60, 60), px(200, 120, 100)];
     let reference: Vec<Vec<[u8; 4]>> = colors
         .iter()
@@ -307,7 +285,6 @@ fn my_custom_rgb_lut_profiles() {
         let r = s.execute("view.customRgb", json!({"icc": path.to_string_lossy(), "preserveRgb": false})).unwrap();
         let _ = std::fs::remove_file(&path);
         assert_eq!((r["name"].as_str(), r["lutProfile"].as_bool()), (Some("LUT Display"), Some(true)), "{r}");
-        // The numbers approximate the device.
         let c = s.prefs.custom_rgb.clone();
         assert!((c.red[0] - 0.680).abs() < 0.01 && (c.green[1] - 0.690).abs() < 0.01, "{kind:?} {c:?}");
         assert!((c.gamma - 2.4).abs() < 0.1, "{kind:?} {}", c.gamma);
@@ -321,13 +298,11 @@ fn my_custom_rgb_lut_profiles() {
             assert!(d <= tol, "{kind:?} b2a {b2a}: {c:?} → {got:?}, matrix {want:?}");
         }
     }
-    // Kept in Settings (base64) and restored with the preferences.
     let saved = s.config.as_ref().unwrap().read(crate::prefs::PREFS_FILE).unwrap();
     assert!(saved.contains("\"iccLut\""));
     let back: crate::viewer::CustomRgb = serde_json::from_value(serde_json::from_str::<serde_json::Value>(&saved).unwrap()["customRgb"].clone()).unwrap();
     assert_eq!(back, s.prefs.custom_rgb);
     assert!(format!("{back:?}").len() < 400);
-    // Typed-in numbers replace the tables.
     s.execute("view.customRgb", json!({"gamma": 2.2})).unwrap();
     assert!(s.prefs.custom_rgb.icc_lut.is_empty());
     assert!(!DisplayColor::of(&s).unwrap().is_lut());
