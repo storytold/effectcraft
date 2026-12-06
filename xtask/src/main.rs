@@ -572,8 +572,38 @@ fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, Strin
 
 type Stage = fn() -> Result<(), String>;
 
+/// Which gate steps `cargo xtask ci` runs: `--lint` the checks that build no tests (CI's `lint` leg),
+/// `--tests` the audio backend check and the tests (the `gate` leg), neither of them everything.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    All,
+    Lint,
+    Tests,
+}
+
+impl Part {
+    pub fn from_args(args: &[String]) -> Result<Part, String> {
+        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
+            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
+            (true, false) => Ok(Part::Lint),
+            (false, true) => Ok(Part::Tests),
+            (false, false) => Ok(Part::All),
+        }
+    }
+
+    /// Whether this part runs the step labelled `label` ("tests (3)" is a tests step).
+    pub fn runs(self, label: &str) -> bool {
+        let tests = label == "audio backend" || label == "tests" || label.starts_with("tests (");
+        match self {
+            Part::All => true,
+            Part::Lint => !tests,
+            Part::Tests => tests,
+        }
+    }
+}
+
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci() -> Result<(), String> {
+fn ci(part: Part) -> Result<(), String> {
     let stages: [(&str, Stage); 9] = [
         ("audio backend", audio_backend),
         ("fmt", || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
@@ -585,7 +615,11 @@ fn ci() -> Result<(), String> {
         ("assets", assets),
         ("wasm", wasm),
     ];
-    let failed: Vec<&str> = stages.iter().filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name)).collect();
+    let failed: Vec<&str> = stages
+        .iter()
+        .filter(|(name, _)| part.runs(name))
+        .filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
+        .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
 
@@ -600,7 +634,12 @@ fn main() -> ExitCode {
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
-            if rest.iter().any(|a| a == "--affected") { affected::run(&root(), &rest) } else { ci() }
+            let part = Part::from_args(&rest);
+            match part {
+                Err(e) => Err(e),
+                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
+                Ok(part) => ci(part),
+            }
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -613,7 +652,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

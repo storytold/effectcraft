@@ -4,6 +4,7 @@
 cargo test --workspace     # everything
 cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
+cargo xtask ci --lint      # only the checks that build no tests (CI's `lint` leg); --tests: the rest
 ```
 
 The After Effects test projects of `crates/aep` are not in the repository; without them the
@@ -50,7 +51,8 @@ or `cargo nextest run -p <crate> -E 'binary(it) and test(/^<module>::/)'`.
 Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
 CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
 full `cargo xtask ci`, which is also the required check before a release and what affected mode
-falls back to when a workspace-wide input changed.
+falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (audio
+backend and tests) on `gate` and `--lint` (every other check) on `lint`; both flags combine with `--affected`.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
