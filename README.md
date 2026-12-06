@@ -175,10 +175,15 @@ need the running app's frontend dispatcher: complete menu access requires the ap
 channel or an attached MCP bridge. Headless MCP sessions expose supported engine commands,
 but not UI-only commands or bridge-only `ui_*` tools.
 
-- **MCP server:** `effectcraft-cli mcp` speaks the Model Context Protocol over stdio. It drives
-  the open window while the ArtCraft Launcher's Settings › AI agents switch lets agents use
-  EffectCraft, runs headless while it doesn't, and follows the closed-app choice while EffectCraft is closed ([docs/agents.md](docs/agents.md#agents-in-the-open-window)). Tools cover commands, the project and property
-  tree, keyframes and rendered frames. This repository ships a ready [`.mcp.json`](.mcp.json).
+- **MCP server:** your MCP client starts `effectcraft-cli` (by its absolute path, after
+  `cargo install --path apps/effectcraft-cli --locked`) and speaks the Model Context Protocol with
+  it over stdio ([docs/mcp.md](docs/mcp.md#setup)). With the arguments `mcp` it works in the open
+  EffectCraft window once you turn on Settings › AI Agents › Let AI agents use this window (with
+  the suite's `AI-MCP` flag, the ArtCraft Launcher's Settings › AI agents switch instead); with
+  `mcp --headless --automation-read-root DIR --automation-write-root DIR` it works in a session
+  without a window that reads and writes files only inside those folders. Tools cover commands, the
+  project and property tree, keyframes and rendered frames. This repository ships a ready
+  [`.mcp.json`](.mcp.json).
 - **Command line:** one-shot calls with JSON output, for example
   `effectcraft-cli set Main '#1' transform/position '[100,360]' --time 0 main.ecproj --save`
   or `effectcraft-cli render --comp Main --out main.mp4`, or

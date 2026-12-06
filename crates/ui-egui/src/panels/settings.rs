@@ -1072,9 +1072,13 @@ fn labels_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, cur: &Value, acts: &mu
 /// The Agents page's id: drawn by the shared Agents page, not from the engine's schema.
 pub(crate) const AGENTS_PAGE: &str = "agents";
 
-/// The Agents page: the shared page of the Craft apps over the saved agent settings, shown with the
-/// suite's `AI-MCP` flag (the ArtCraft Launcher's switch decides; the page has no switch of its
-/// own). A change runs `agents.settings`, which saves it where `effectcraft-cli mcp` reads it.
+/// The Agents page: the shared page of the Craft apps over the saved agent settings. With the
+/// suite's `AI-MCP` flag the ArtCraft Launcher's switch decides (the page has no switch of its
+/// own); without it the page starts with Let AI agents use this window, EffectCraft's own consent
+/// (`connectAgents`, off by default) and where the link stands, above the shared page's Allow
+/// Agent Control (off stops the agents' control server, `allowAgentControl`; a `--control` port
+/// given at launch still runs) and Control Port. A change runs `agents.settings`, which saves it
+/// where `effectcraft-cli mcp` reads it.
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mut Vec<Act>) {
     use craft_automation::agents::AgentSettings;
@@ -1082,14 +1086,27 @@ fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &m
     use craft_ui::patterns::preferences::SettingsDraft;
     const KEY: &str = "integrations";
     let Some(agents) = app.agents() else { return };
-    let (settings, status) = (agents.settings().clone(), agents.status().clone());
+    let (settings, status, mcp_flag, consent) = (agents.settings().clone(), agents.status().clone(), agents.mcp_flag(), agents.consent());
     ui.label(RichText::new(tr("These settings are saved as you change them; Cancel doesn't undo them.")).color(t.text_dim));
     ui.add_space(4.0);
+    if !mcp_flag {
+        let label = tr("Let AI agents use this window");
+        let mut on = consent;
+        let r = ui.checkbox(&mut on, label);
+        app.auto.add_response("settings.agents.connectAgents", &r, label);
+        if on != consent {
+            acts.push(Act::Run(crate::agents::SETTINGS_COMMAND.into(), json!({"connectAgents": on})));
+        }
+        // The shared page shows where the link stands only with the flag: say it here, so a
+        // problem such as a Control Port in use is not hidden.
+        agents_status_line(ui, t, &status);
+        ui.add_space(4.0);
+    }
     let mut draft = SettingsDraft::default();
     if draft.replace(&json!({ KEY: &settings })).is_err() {
         return;
     }
-    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(true).show(ui);
+    let out = AgentsPage::new(KEY, &mut draft, &status).mcp_flag(mcp_flag).show(ui);
     if out.browsing.is_some() {
         // EffectCraft gives the shared page no file service yet: say so rather than do nothing.
         app.ui.status = tr("Browse… isn't available on this page yet: type the folder's path.").to_string();
@@ -1100,14 +1117,35 @@ fn agents_page(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &m
     let Some(next) = draft.get::<AgentSettings>(KEY).filter(|next| *next != settings) else { return };
     acts.push(Act::Run(
         crate::agents::SETTINGS_COMMAND.into(),
-        json!({"controlPort": next.control_port, "readRoot": next.read_root, "writeRoot": next.write_root, "whenAppClosed": next.when_app_closed}),
+        json!({
+            "controlPort": next.control_port,
+            "readRoot": next.read_root,
+            "writeRoot": next.write_root,
+            "whenAppClosed": next.when_app_closed,
+            "allowAgentControl": next.allow_agent_control,
+        }),
     ));
 }
 
-/// The Agents page, while this window takes agents and the suite's `AI-MCP` flag is on.
+/// Where the agent link stands, without the suite's `AI-MCP` flag: the launch options manage it,
+/// its problem, the port agents connect on, or off.
+#[cfg(not(target_arch = "wasm32"))]
+fn agents_status_line(ui: &mut egui::Ui, t: &Tokens, status: &craft_automation::agents::AgentLinkStatus) {
+    if status.launch_flags {
+        ui.label(RichText::new(tr("Managed by the launch options (--control).")).color(t.text_dim));
+    } else if let Some(problem) = &status.problem {
+        ui.label(RichText::new(tr(&problem.to_string())).color(t.danger));
+    } else if let Some(port) = status.port {
+        ui.label(tr_args("Agents can connect on 127.0.0.1:{}.", &[&port]));
+    } else {
+        ui.label(RichText::new(tr("Off: agents can't connect to this window.")).color(t.text_dim));
+    }
+}
+
+/// The Agents page, while this window takes agents (with or without the suite's `AI-MCP` flag).
 #[cfg(not(target_arch = "wasm32"))]
 fn agents_page_entry(app: &EffectcraftApp) -> Option<Page> {
-    app.agents().is_some_and(crate::agents::Agents::mcp_flag).then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
+    app.agents().is_some().then(|| Page { id: AGENTS_PAGE, title: "AI Agents", items: vec![] })
 }
 
 #[cfg(target_arch = "wasm32")]

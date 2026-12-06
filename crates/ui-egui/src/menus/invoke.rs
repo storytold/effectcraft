@@ -199,11 +199,13 @@ fn only_comp(p: &Value) -> Option<effectcraft_engine::project::ItemId> {
 }
 
 /// `agents.settings`: the agent settings and the link's state, or with params, saves them. Only the
-/// person may change them: an agent's request or input (`Session::command_gate`) is refused.
+/// person may change them, by hand: a request from the agent link or the control channel, and
+/// the input either of them queued (`Session::command_gate`, synthetic input), are refused, so no
+/// client can grant itself the consent (`connectAgents`) or move the port.
 #[cfg(not(target_arch = "wasm32"))]
 fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
     let changes = params.as_object().is_some_and(|p| !p.is_empty());
-    if changes && app.session.command_gate.is_some() {
+    if changes && (app.session.command_gate.is_some() || app.in_control_request || app.synthetic_in_flight()) {
         return Err("Agents can't change the agent settings: only the person can, in Settings › AI Agents.".into());
     }
     match app.agents.as_mut() {

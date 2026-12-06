@@ -1,8 +1,10 @@
-//! Agents in the open window: EffectCraft's side of the ArtCraft Launcher's switch.
+//! Agents in the open window: EffectCraft's side of the shared agent link.
 //!
-//! While the launcher's *Settings › AI agents* switch names EffectCraft (behind the suite's
-//! `AI-MCP` flag), the desktop app serves agents on loopback and publishes where in its settings
-//! folder (`craft_automation::agents::AgentLink`). Plain `effectcraft-cli mcp` reads that file on
+//! While the person lets agents use EffectCraft, the desktop app serves agents on loopback and
+//! publishes where in its settings folder (`craft_automation::agents::AgentLink`). Who decides
+//! ([`allowed_in`]): with the suite's `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents*
+//! switch; without it EffectCraft's own consent, *Let AI agents use this window* on the AI Agents page of
+//! Settings (`connectAgents` in [`SETTINGS_FILE`], off by default). Plain `effectcraft-cli mcp` reads that file on
 //! every tool call ([`live`], over the shared `craft_control::agents::Live`), so an MCP client's
 //! configuration holds no port and no token, and the app may start, quit or move to another port
 //! while the client stays connected. Adding EffectCraft to MCP clients is the launcher's job (one
@@ -30,24 +32,40 @@ pub const APP_NAME: &str = "EffectCraft";
 /// The desktop app's file name beside the CLI (without `.exe`).
 pub const APP_EXE: &str = "effectcraft";
 /// The agent settings in the settings folder: `{"controlPort", "readRoot", "writeRoot",
-/// "whenAppClosed", "allowAgentControl"}` (`craft_control::agents::AgentSettings`). The app writes it
-/// when they change, so `effectcraft-cli mcp` reads the current choice on every tool call.
+/// "whenAppClosed", "allowAgentControl"}` (`craft_control::agents::AgentSettings`) and EffectCraft's
+/// own consent ([`CONSENT_KEY`]). The app writes it when they change, so `effectcraft-cli mcp`
+/// reads the current choice on every tool call.
 pub const SETTINGS_FILE: &str = "agents.json";
+/// The key of EffectCraft's own consent in [`SETTINGS_FILE`]: without the suite's `AI-MCP` flag,
+/// agents may use the open window (off by default; the name PhotoCraft saves it under).
+pub const CONSENT_KEY: &str = "connectAgents";
 /// The control method the `agent_folders` tool calls in the open window.
 pub const FOLDERS_METHOD: &str = "agent.folders";
 
 /// The largest settings file read; the settings are a few short strings.
 const MAX_SETTINGS_FILE: u64 = 64 * 1024;
 
-/// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be
-/// read, so neither the app nor the CLI fails over them. One bad value resets only itself.
-pub fn read_settings(dir: &Path) -> AgentSettings {
-    let Ok(file) = std::fs::File::open(dir.join(SETTINGS_FILE)) else { return AgentSettings::default() };
+/// The settings file in `dir` as a JSON object; `None` when it is missing, too large or not one.
+fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
+    let file = std::fs::File::open(dir.join(SETTINGS_FILE)).ok()?;
     let mut text = String::new();
     if file.take(MAX_SETTINGS_FILE + 1).read_to_string(&mut text).is_err() || text.len() as u64 > MAX_SETTINGS_FILE {
-        return AgentSettings::default();
+        return None;
     }
-    let Ok(Value::Object(saved)) = serde_json::from_str::<Value>(&text) else { return AgentSettings::default() };
+    match serde_json::from_str::<Value>(&text) {
+        Ok(Value::Object(saved)) => Some(saved),
+        _ => None,
+    }
+}
+
+/// EffectCraft's own consent in the saved settings ([`CONSENT_KEY`]): only a saved `true` is on,
+/// so settings saved before the key existed (a Control Port among them) read as off.
+fn consent_in(saved: &serde_json::Map<String, Value>) -> bool {
+    saved.get(CONSENT_KEY).and_then(Value::as_bool).unwrap_or(false)
+}
+
+/// The agent settings in the saved settings; one bad value resets only itself.
+fn settings_in(saved: serde_json::Map<String, Value>) -> AgentSettings {
     let mut settings = AgentSettings::default();
     for (key, value) in saved {
         let mut one = serde_json::to_value(&settings).unwrap_or_default();
@@ -63,11 +81,37 @@ pub fn read_settings(dir: &Path) -> AgentSettings {
     settings
 }
 
-/// Saves `settings` in `dir` (created when missing), replacing the file in one step so an
-/// `effectcraft-cli mcp` reading it at the same time sees the old or the new settings, never half.
-pub fn write_settings(dir: &Path, settings: &AgentSettings) -> std::io::Result<()> {
+/// EffectCraft's own consent saved in `dir` ([`CONSENT_KEY`]): off unless `connectAgents` is
+/// saved as `true`.
+pub fn read_consent(dir: &Path) -> bool {
+    read_saved(dir).is_some_and(|saved| consent_in(&saved))
+}
+
+/// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be
+/// read, so neither the app nor the CLI fails over them. One bad value resets only itself.
+pub fn read_settings(dir: &Path) -> AgentSettings {
+    read_saved(dir).map(settings_in).unwrap_or_default()
+}
+
+/// [`read_consent`] and [`read_settings`] from one read of the file, so a change saved between
+/// two reads can't pair the consent of one version with the settings of another.
+pub fn read_agents(dir: &Path) -> (bool, AgentSettings) {
+    match read_saved(dir) {
+        Some(saved) => (consent_in(&saved), settings_in(saved)),
+        None => (false, AgentSettings::default()),
+    }
+}
+
+/// Saves `settings` and the consent (`consent`, [`CONSENT_KEY`]) in `dir` (created when missing),
+/// replacing the file in one step so an `effectcraft-cli mcp` reading it at the same time sees the
+/// old or the new settings, never half.
+pub fn write_settings(dir: &Path, settings: &AgentSettings, consent: bool) -> std::io::Result<()> {
     std::fs::create_dir_all(dir)?;
-    let text = serde_json::to_vec_pretty(settings).map_err(std::io::Error::other)?;
+    let mut saved = serde_json::to_value(settings).map_err(std::io::Error::other)?;
+    if let Some(o) = saved.as_object_mut() {
+        o.insert(CONSENT_KEY.into(), Value::Bool(consent));
+    }
+    let text = serde_json::to_vec_pretty(&saved).map_err(std::io::Error::other)?;
     let partial = dir.join(format!("{SETTINGS_FILE}.{}.tmp", std::process::id()));
     std::fs::write(&partial, text)?;
     std::fs::rename(&partial, dir.join(SETTINGS_FILE)).inspect_err(|_| {
@@ -75,11 +119,17 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings) -> std::io::Result<(
     })
 }
 
-/// Whether the person lets agents use EffectCraft now: with the suite's `AI-MCP` flag, the
-/// launcher's switch. EffectCraft had no agent consent of its own before the switch, so without the
-/// flag agents get a session without a window, as `mcp` always gave them.
-pub fn allowed_now() -> bool {
-    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), false)
+/// Whether the person lets agents use EffectCraft now, with the settings saved in `dir` (`None`:
+/// no settings folder, so no consent of EffectCraft's own): with the suite's `AI-MCP` flag, the
+/// launcher's switch; without it, Let AI agents use this window ([`read_consent`]).
+pub fn allowed_in(dir: Option<&Path>) -> bool {
+    allowed_with(dir.is_some_and(read_consent))
+}
+
+/// Whether the person lets agents use EffectCraft now, given EffectCraft's own saved consent
+/// (`consent`): with the suite's `AI-MCP` flag the launcher's switch decides, without it `consent`.
+pub fn allowed_with(consent: bool) -> bool {
+    shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), consent)
 }
 
 /// What a session with these folders may read and write: the read folder, and the write folder,
@@ -124,8 +174,9 @@ pub struct LiveConfig {
     /// Starts the app; `None` when this install can't.
     pub launch: Option<shared::LaunchFn>,
     pub launch_timeout: Duration,
-    /// Whether agents may use the app now ([`allowed_now`]); tests replace it.
-    pub allowed: fn() -> bool,
+    /// Whether agents may use the app now, given EffectCraft's own consent saved in the settings
+    /// folder ([`allowed_with`]); tests replace it.
+    pub allowed: fn(bool) -> bool,
     /// The default agent folder for an empty folder setting; tests replace it.
     pub default_folder: Option<PathBuf>,
     /// Makes each new headless session.
@@ -142,7 +193,7 @@ impl LiveConfig {
             write_root: None,
             launch: None,
             launch_timeout: shared::LAUNCH_TIMEOUT,
-            allowed: allowed_now,
+            allowed: allowed_with,
             default_folder: shared::default_folder(APP_NAME),
             headless,
         }
@@ -157,7 +208,11 @@ pub(crate) type Live = shared::Live<Arc<Mutex<Backend>>, Arc<Mutex<Backend>>>;
 /// is the shared `craft_control::agents::Live`; a session that went headless stays headless.
 pub fn live(cfg: LiveConfig) -> Result<Backend> {
     let LiveConfig { config_dir, when_closed, read_roots, write_root, launch, launch_timeout, allowed, default_folder, headless } = cfg;
-    let consent = move |dir: &Path| Consent::new(allowed(), read_settings(dir));
+    // One read of the settings file for both, so they come from the same saved version.
+    let consent = move |dir: &Path| {
+        let (own, settings) = read_agents(dir);
+        Consent::new(allowed(own), settings)
+    };
     // The command's folders bind the window too: its calls must pass them here and the window's
     // agent folders there, so an agent reaches only what both allow.
     let own_roots =

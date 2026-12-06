@@ -856,7 +856,7 @@ fn agents_turned_off(dir: &std::path::Path) -> crate::agents::Agents {
         "EffectCraft test".into(),
         craft_automation::agents::AgentSwitch::fixed(true, false),
         settings,
-        Box::new(|_| Ok(())),
+        Box::new(|_: &craft_automation::agents::AgentSettings, consent: Option<bool>| Ok(consent.unwrap_or(false))),
         Box::new(|_| Err("unused".into())),
     )
 }
@@ -943,6 +943,32 @@ fn agents_cannot_change_the_agent_settings() {
     app.session.command_gate = Some(agent_scope(agent_dir.path()).gate.clone());
     let e = crate::menus::invoke(&mut app, &ctx, crate::agents::SETTINGS_COMMAND, json!({"writeRoot": "/"})).unwrap_err();
     assert!(e.contains("Agents can't change the agent settings"), "{e}");
+}
+
+/// No client grants itself the consent: `agents.settings` with `connectAgents` or a Control Port,
+/// sent over the agent link or the control channel, is refused and changes nothing.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn no_agent_or_control_request_can_turn_on_the_agent_consent() {
+    let ctx = headless();
+    let frame = eframe::Frame::_new_kittest();
+    let dir = tempfile::tempdir().unwrap();
+    let mut app = app_with_comp().with_agents(agents_turned_off(dir.path()));
+    let grant = json!({"connectAgents": true, "controlPort": 7979});
+    // An agent's request, or input it queued, runs behind its gate.
+    app.session.command_gate = Some(agent_scope(dir.path()).gate.clone());
+    assert!(crate::menus::invoke(&mut app, &ctx, crate::agents::SETTINGS_COMMAND, grant.clone()).is_err());
+    app.session.command_gate = None;
+    // A client of the control channel.
+    let (tx, rx) = std::sync::mpsc::channel();
+    let (request, reply) = ControlRequest::new("ui.menu.invoke", json!({"command": crate::agents::SETTINGS_COMMAND, "params": grant}));
+    tx.send(request).unwrap();
+    app = app.with_control(rx);
+    hidden_tick(&mut app, &ctx, &frame);
+    let answer = reply.try_recv().expect("the request was answered");
+    assert_ne!(answer["ok"], true, "{answer}");
+    let agents = app.agents().unwrap();
+    assert!(!agents.consent() && agents.settings().control_port == 0, "a request changed the agent settings");
 }
 
 #[test]

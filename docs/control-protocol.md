@@ -93,9 +93,11 @@ printf '{"id":"a","method":"auth","params":{"token":"%s"}}\n{"id":1,"method":"en
 
 ## Agents channel
 
-While the ArtCraft Launcher's switch names EffectCraft, the window serves a second channel for
-agents ([agents.md](agents.md#agents-in-the-open-window)), on a port of its own or the Control Port
-of Settings › AI Agents. It speaks the same methods with these differences:
+While agents are let in (Settings › AI Agents › Let AI agents use this window, or with the suite's
+`AI-MCP` flag the ArtCraft Launcher's switch) and Allow Agent Control is on, and the window was
+not started with `--control`, it serves a second channel for
+agents ([agents.md](agents.md#agents-in-the-open-window)), on a free port or the Control Port of
+that page. It speaks the same methods with these differences:
 
 - **Authentication.** Each connection signs in first with the challenge handshake of the Craft apps'
   shared control server (`craft_automation::server`): `auth.challenge {clientNonce}` is answered with

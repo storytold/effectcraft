@@ -192,7 +192,8 @@ fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
 }
 
-/// The window's agents link: the launcher's switch, the agent settings saved in the settings
+/// The window's agents link: the launcher's switch, EffectCraft's own consent (Let AI agents use this window,
+/// which decides without the `AI-MCP` flag), the agent settings saved in the settings
 /// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
 fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
     use effectcraft_automation::agents::{self as cli, LAUNCHER_APP_ID};
@@ -205,13 +206,18 @@ fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui
         let ctx = ctx.clone();
         move || ctx.request_repaint()
     });
-    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let (consent, settings) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
     let save_dir = dir.clone();
-    let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
-        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+    let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings, consent| match &save_dir {
+        Some(dir) => {
+            // Without a new consent, keep the one saved now: another window may have changed it.
+            let consent = consent.unwrap_or_else(|| cli::read_consent(dir));
+            cli::write_settings(dir, settings, consent).map(|()| consent).map_err(|e| format!("couldn't save the agent settings: {e}"))
+        }
         None => Err("EffectCraft has no settings folder (no home folder), so the agent settings can't be saved".into()),
     });
-    let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope));
+    let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope))
+        .with_consent(consent);
     match control_port {
         Some(port) => agents.launched_with_control(port),
         None => agents,
@@ -678,8 +684,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
-            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
+            // Agents in the open window: while Let AI agents use this window (Settings › AI Agents) is on, or
+            // with the `AI-MCP` flag while the ArtCraft Launcher's switch names EffectCraft, the
+            // window serves agents and publishes where. Not in a
             // Nightly session, which the launcher doesn't list. With `--control` the launch options
             // manage the connection for the whole run instead.
             if stable_services() {

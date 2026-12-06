@@ -67,6 +67,7 @@ impl EffectcraftApp {
             ui_pass_seq: 0,
             want_paint: false,
             synthetic_in_flight: false,
+            in_control_request: false,
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
             control_rx: None,

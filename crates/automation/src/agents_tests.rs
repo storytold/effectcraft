@@ -13,7 +13,7 @@ use craft_automation::security::{AuthStep, ServerHandshake, generate_token};
 use craft_control::agents::{Connection, TOKEN_FILE, WhenAppClosed, write_connection};
 use serde_json::{Value, json};
 
-use crate::agents::{LiveConfig, live};
+use crate::agents::{LiveConfig, live, read_agents, read_consent, write_settings};
 use crate::{Backend, McpServer, Session};
 
 fn temp(tag: &str) -> PathBuf {
@@ -71,18 +71,18 @@ fn publish(dir: &Path, port: u16, token: &str) {
     write_connection(dir, &Connection::new(port, dir.join(TOKEN_FILE), "EffectCraft test")).unwrap();
 }
 
-fn config(dir: &Path, allowed: fn() -> bool) -> LiveConfig {
+fn config(dir: &Path, allowed: fn(bool) -> bool) -> LiveConfig {
     let mut cfg = LiveConfig::new(dir.to_path_buf(), Box::new(|| Ok(Backend::headless(Session::default()))));
     cfg.allowed = allowed;
     cfg.default_folder = Some(dir.join("Agents").join("EffectCraft"));
     cfg
 }
 
-fn allowed() -> bool {
+fn allowed(_: bool) -> bool {
     true
 }
 
-fn not_allowed() -> bool {
+fn not_allowed(_: bool) -> bool {
     false
 }
 
@@ -317,4 +317,23 @@ fn the_bridge_reads_the_control_token_the_app_keeps_for_its_port() {
     assert!(e.contains("could not prove it holds"), "{e}");
     assert!(seen_stale.lock().unwrap().is_empty());
     assert_eq!(*seen.lock().unwrap(), ["ui.inspect"]);
+}
+
+/// EffectCraft's own consent is on only when `connectAgents` is saved as `true`: settings saved
+/// before the key existed, a usable Control Port among them, read as off, and saving the consent
+/// keeps the other settings.
+#[test]
+fn only_a_saved_true_turns_on_the_apps_own_consent() {
+    let dir = temp("consent");
+    assert!(!read_consent(&dir), "no settings file");
+    std::fs::write(dir.join(crate::agents::SETTINGS_FILE), r#"{"controlPort": 9877}"#).unwrap();
+    let (consent, settings) = read_agents(&dir);
+    assert!(!consent && !read_consent(&dir), "a saved Control Port alone turned the consent on");
+    assert_eq!(settings.control_port, 9877);
+    std::fs::write(dir.join(crate::agents::SETTINGS_FILE), r#"{"controlPort": 9877, "connectAgents": "yes"}"#).unwrap();
+    assert!(!read_consent(&dir), "a value other than true turned the consent on");
+    write_settings(&dir, &settings, true).unwrap();
+    let (consent, saved) = read_agents(&dir);
+    assert!(consent && read_consent(&dir), "a saved true reads as off");
+    assert_eq!(saved, settings, "saving the consent changed the other settings");
 }
