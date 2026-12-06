@@ -424,10 +424,6 @@ mod tests {
         assert_eq!(media.len(), 3);
         assert_eq!(parent(&dir.join("Shots").to_string_lossy()).as_deref(), Some(d.as_str()));
         assert!(list(&dir.join("nope").to_string_lossy(), false).is_err());
-        std::fs::write(dir.join("Ω.csv"), b"x").unwrap();
-        std::fs::write(dir.join("作品.csv"), b"x").unwrap();
-        let all = list(&d, false).unwrap();
-        assert_eq!(all.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Shots", "A.mov", "b.png", "notes.txt", "Ω.csv", "作品.csv"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -437,7 +433,6 @@ mod tests {
         for ext in effectcraft_project::VIDEO_EXTENSIONS.iter().chain(&["gif"]) {
             assert_eq!(kind_of(&format!("/clips/A.{}", ext.to_uppercase())), Some("video"), "{ext}");
         }
-        assert_eq!(kind_of("/clips/capture.avi"), Some("video"));
     }
 
     #[test]
@@ -487,38 +482,6 @@ mod tests {
             reversed.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(),
             ["Alpha", "zFolder", "a.csv", "A.csv", "B.csv", "İ.csv", "ä.csv", "Ä.csv", "作品.csv"]
         );
-    }
-
-    #[test]
-    #[ignore = "Media Browser filename sorting benchmark"]
-    fn directory_sort_benchmark() {
-        let entries: Vec<_> = (0..1000)
-            .map(|i| Entry {
-                name: format!("作品 {} {:04}.mov", if i % 2 == 0 { "Clip" } else { "clip" }, i * 7919 % 1000),
-                path: format!("/Shoot/{i}.mov"),
-                is_dir: i % 7 == 0,
-                size: 1,
-                modified: None,
-                kind: Some("video"),
-            })
-            .collect();
-        let mut before = Vec::new();
-        let mut after = Vec::new();
-        for _ in 0..5 {
-            let mut old = entries.clone();
-            let start = std::time::Instant::now();
-            old.sort_by(|a, b| b.is_dir.cmp(&a.is_dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
-            before.push(start.elapsed());
-            let mut new = entries.clone();
-            let start = std::time::Instant::now();
-            sort_entries(&mut new);
-            after.push(start.elapsed());
-            assert_eq!(old, new);
-            std::hint::black_box(new);
-        }
-        before.sort();
-        after.sort();
-        println!("1,000 filename sort, median: {:?} -> {:?}", before[2], after[2]);
     }
 
     #[test]

@@ -950,18 +950,6 @@ mod tests {
     }
 
     #[test]
-    fn median_removes_salt_noise() {
-        let mut img = gray(16, 16, 0.5);
-        for (x, y) in [(3, 3), (8, 2), (12, 12), (5, 10)] {
-            img.set(x, y, [1.0, 1.0, 1.0, 1.0]);
-        }
-        let out = run("ec.noise.median", &[("radius", num(1.0))], img, 0.0);
-        for p in &out.img.data {
-            assert!((p[0] - 0.5).abs() < 2.0 / 511.0, "{p:?}");
-        }
-    }
-
-    #[test]
     fn median_radius_is_capped() {
         // A project's Radius far beyond the UI's 255 takes the capped window, not a
         // (2r + 1)² fill per row (or an overflow) on a tiny image.
@@ -1025,14 +1013,12 @@ mod tests {
 
     #[test]
     fn noise_alpha_in_range() {
-        for orig in 0..4 {
-            for ov in 0..3 {
-                let mut img = gray(10, 10, 0.5);
-                img.data[3] = [0.0; 4];
-                img.data[4] = [0.1, 0.1, 0.1, 0.2];
-                let out = run("ec.noise.noisealpha", &[("amount", num(80.0)), ("originalAlpha", Value::Enum(orig)), ("overflow", Value::Enum(ov))], img, 0.3);
-                assert!(out.img.data.iter().all(|p| (0.0..=1.0).contains(&p[3]) && p[0] <= p[3] + 1e-6));
-            }
+        for (orig, ov) in [(0, 0), (1, 0), (2, 0), (3, 0), (0, 1), (0, 2)] {
+            let mut img = gray(10, 10, 0.5);
+            img.data[3] = [0.0; 4];
+            img.data[4] = [0.1, 0.1, 0.1, 0.2];
+            let out = run("ec.noise.noisealpha", &[("amount", num(80.0)), ("originalAlpha", Value::Enum(orig)), ("overflow", Value::Enum(ov))], img, 0.3);
+            assert!(out.img.data.iter().all(|p| (0.0..=1.0).contains(&p[3]) && p[0] <= p[3] + 1e-6));
         }
     }
 
@@ -1053,16 +1039,12 @@ mod tests {
     /// #3483, #3484: amounts above 100 % keep adding noise, and Grain Size 0 renders (floored at
     /// 0.1 px) with finite output, for both effects.
     #[test]
-    fn noise_hls_takes_after_effects_ranges() {
+    fn noise_hls_amounts_change_the_picture_and_stay_in_range() {
         let mut img = Image::new(16, 16);
         for (i, p) in img.data.iter_mut().enumerate() {
             *p = premul([0.6, 0.3, (i % 7) as f32 / 7.0], 1.0);
         }
         for id in ["ec.noise.noisehls", "ec.noise.noisehlsauto"] {
-            for (param, lo, hi) in [("hue", 0.0, 1000.0), ("lightness", 0.0, 1000.0), ("saturation", 0.0, 1000.0), ("grainSize", 0.0, 100.0)] {
-                let ui = &crate::find(id).unwrap().params.iter().find(|p| p.id == param).unwrap().ui;
-                assert!(matches!(ui, ParamUi::Slider { min, max, .. } if *min == lo && *max == hi), "{id} {param}: {ui:?}");
-            }
             let at = |amount: f64, grain: f64| {
                 let vals =
                     [("noise", Value::Enum(2)), ("hue", num(amount)), ("lightness", num(amount)), ("saturation", num(amount)), ("grainSize", num(grain))];

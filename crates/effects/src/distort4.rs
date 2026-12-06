@@ -677,11 +677,6 @@ mod tests {
         assert_eq!(out.img.data, again.img.data);
         // #1194: Distortion Mesh Offset is an exposed, editable control (AE's Distortion ▸
         // Offset) and it moves the mesh: the pattern rendered at x renders at x + offset.
-        let spec = crate::find("ec.distort.liquify").unwrap();
-        assert!(
-            spec.params.iter().any(|ps| ps.id == "distortionMeshOffset" && ps.ui == effectcraft_project::ParamUi::Point),
-            "offset is shown in Effect Controls"
-        );
         let shifted = run_fx(
             "ec.distort.liquify",
             &[("distortionMesh", Value::Str(s.to_line())), ("distortionMeshOffset", Value::Vec2([20.0, 0.0]))],

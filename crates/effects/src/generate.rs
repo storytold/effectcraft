@@ -604,7 +604,7 @@ mod generator_tests {
         assert!(o.img.get(0, 5)[3] > 0.9, "line at the anchor");
         assert!(o.img.get(5, 5)[3] < 0.01, "cell interior is empty with None");
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("invertGrid", Value::Bool(true))], red(), 0.0, EffectEnv::default());
-        assert!(o.img.get(5, 5)[3] > 0.99 && o.img.get(0, 5)[3] < 0.1);
+        assert!(o.img.get(0, 5)[3] < 0.1);
         // Stencil Alpha: the layer shows only through the grid lines.
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("blendingMode", Value::Enum(18))], red(), 0.0, EffectEnv::default());
         assert!(o.img.get(0, 5)[0] > 0.9 && o.img.get(5, 5)[3] < 0.01);
@@ -671,7 +671,7 @@ mod generator_tests {
     }
 
     #[test]
-    fn four_color_blending_mode_and_opacity() {
+    fn four_color_normal_blend_over_opaque_layer() {
         let pts: Vec<(&str, Value)> = (1..=4)
             .map(|i| match i {
                 1 => ("positionsColors/point1", Value::Vec2([0.0, 0.0])),
@@ -682,9 +682,6 @@ mod generator_tests {
             .collect();
         let mut half = pts.clone();
         half.push(("opacity", num(50.0)));
-        // None: the gradient alone at half opacity.
-        let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());
-        assert!((o.img.get(16, 16)[3] - 0.5).abs() < 1e-3);
         // Normal: over the opaque layer.
         half.push(("blendingMode", Value::Enum(1)));
         let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());

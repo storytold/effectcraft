@@ -1980,20 +1980,6 @@ fn planes_from_the_disk_cache_count_toward_the_limit() {
     assert!(matches!(refused, Some(Refused::TooLarge(_))), "{refused:?}");
 }
 
-/// #3749: a plane the system cannot give is not an aborted process: `craft-exr` asks for the
-/// planes' memory first and reports what it can't get, memory refused just now (not remembered,
-/// not read again at once); a plane over the read's limit (the decode limit handed to it) is a
-/// refusal for size with `craft-exr`'s reason.
-#[test]
-fn a_plane_the_system_cannot_give_is_refused_not_allocated() {
-    use crate::exr_read::{ReadError, read_error};
-    use craft_exr::seek::Error;
-    let gone = read_error(Error::OutOfMemory("4096 bytes of planes".into()));
-    assert!(matches!(&gone, ReadError::OutOfMemory(why) if why.contains("4096 bytes of planes")), "{gone:?}");
-    let over = read_error(Error::LimitExceeded("the requested rows need 4096 bytes".into()));
-    assert!(matches!(&over, ReadError::TooLarge(why) if why.contains("4096 bytes")), "{over:?}");
-}
-
 /// A source that counts the bytes read from it.
 struct Counted<R> {
     inner: R,

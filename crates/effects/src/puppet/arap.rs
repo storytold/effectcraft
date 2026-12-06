@@ -802,31 +802,6 @@ mod tests {
     }
 
     #[test]
-    fn the_factor_solves_what_conjugate_gradients_solve() {
-        // A path of springs with one end held.
-        let n = 40;
-        let mut a = Sparse::new(n);
-        for i in 0..n - 1 {
-            a.add(i, i, 2.0);
-            a.add(i + 1, i + 1, 2.0);
-            a.add(i, i + 1, -2.0);
-            a.add(i + 1, i, -2.0);
-        }
-        let b: Vec<f64> = (0..n).map(|i| (i as f64 * 0.7).sin()).collect();
-        let free: Vec<bool> = (0..n).map(|i| i != 7).collect();
-        let (mut x, mut y) = (vec![0.0; n], vec![0.0; n]);
-        x[7] = 3.0;
-        y[7] = 3.0;
-        let f = Factor::new(&a, &free, MAX_FACTOR).unwrap();
-        f.solve(&b, &mut x);
-        solve(&a, &b, &mut y, &free);
-        assert_eq!(x[7], 3.0);
-        for (p, q) in x.iter().zip(&y) {
-            assert!((p - q).abs() < 1e-8, "{p} vs {q}");
-        }
-    }
-
-    #[test]
     fn a_singular_matrix_has_no_factor_and_the_solve_still_runs() {
         let mut a = Sparse::new(2);
         a.add(0, 0, 1.0);

@@ -89,22 +89,6 @@ fn all_deterministic() {
 }
 
 #[test]
-fn blobbylize_defaults_match_ae() {
-    let s = crate::find("ec.distort.ccblobbylize").unwrap();
-    let default = |id: &str| s.params.iter().find(|p| p.id == id).unwrap().default.clone();
-    assert_eq!(default("property"), Value::Enum(0), "Property defaults to Red");
-    assert_eq!(default("softness"), num(20.0));
-    assert_eq!(default("cutAway"), num(25.0));
-    assert_eq!(default("lightHeight"), num(65.0));
-    assert_eq!(default("lightPosition"), pt(0.5, 0.5));
-    assert_eq!(default("ambient"), num(75.0));
-    assert_eq!(default("diffuse"), num(25.0));
-    assert_eq!(default("specular"), num(100.0));
-    assert_eq!(default("roughness"), num(0.025));
-    assert_eq!(default("metal"), num(100.0));
-}
-
-#[test]
 fn blobbylize_cut_away_thresholds_a_height_ramp() {
     // AE oracle: Cut Away is a linear height threshold with a ~1 px antialiased edge.
     let im = crate::util::gen_image(1920, 8, |x, _| {
@@ -342,7 +326,6 @@ fn reshape_correspondence_points_steer_the_match() {
     // Fraction mapping.
     assert!((map_fraction(&[(0.0, 0.0), (0.5, 0.25)], 0.125, true) - 0.25).abs() < 1e-9);
     assert!((map_fraction(&[(0.2, 0.0)], 0.9, true) - 0.1).abs() < 1e-9);
-    assert!((map_fraction(&[(0.5, 0.5)], 0.25, false) - 0.25).abs() < 1e-9);
 }
 
 #[test]

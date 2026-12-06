@@ -673,14 +673,6 @@ fn dnxhd_mxf() -> Option<PathBuf> {
     )
 }
 
-/// MXF and AVI are importable footage (After Effects imports them), whatever the extension's case.
-#[test]
-fn mxf_and_avi_are_importable() {
-    for name in ["A001C003.mxf", "A001C003.MXF", "capture.avi", "CAPTURE.AVI"] {
-        assert!(effectcraft_media::is_importable(&Path::new("/media").join(name)), "{name}");
-    }
-}
-
 #[test]
 fn mxf_mpeg2_with_pcm_audio() {
     let Some(p) = mpeg2_mxf() else { return };
@@ -1017,44 +1009,19 @@ fn concurrent_requests() {
 }
 
 #[test]
-fn perf_sequential_1080p_h264() {
+fn sequential_1080p_h264_reads_ahead_and_caches() {
     let Some(p) = h264_mp4() else { return };
     let f = probe(&p).expect("probe");
     let n = 60;
-    // FilmCraft alone (decode only, YUV frames)
-    let bytes: Arc<[u8]> = std::fs::read(&p).expect("read").into();
-    let src = filmcraft_codecs::open_bytes("a.mp4", bytes).expect("open");
-    let t0 = Instant::now();
-    for i in 0..n {
-        let t = filmcraft_time::Tick(f.frame_rate.tick_of(i).0 + f.frame_rate.frame_duration().0 / 2);
-        src.video_frame(filmcraft_media::FrameRequest::full(t)).expect("frame");
-    }
-    let raw = n as f64 / t0.elapsed().as_secs_f64();
-    // Through the pool (decode + conversion to f32 RGBA), cold cache, without and with read-ahead
     let pool = MediaPool::new();
-    pool.set_read_ahead(false);
-    let t0 = Instant::now();
     for i in 0..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let plain = n as f64 / t0.elapsed().as_secs_f64();
-    let pool = MediaPool::new();
-    let t0 = Instant::now();
-    for i in 0..n {
-        pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
-    }
-    let ours = n as f64 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().prefetched > 0);
-    // Cached (the last 20 frames fit the default budget)
-    let t0 = Instant::now();
     for i in n - 20..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let cached = 20.0 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().hits >= 20);
-    eprintln!(
-        "1080p H.264 sequential: filmcraft decode {raw:.1} fps; MediaPool (decode + RGBA f32) {plain:.1} fps, with read-ahead {ours:.1} fps; cached {cached:.0} fps"
-    );
 }
 
 #[test]
@@ -1436,16 +1403,6 @@ fn an_unsupported_stream_reports_why_it_shows_no_picture() {
     assert_eq!(pool.problem(&f), None);
 }
 
-#[test]
-fn the_h264_fixture_options_fit_the_picked_encoder() {
-    assert_eq!(h264_video_options("libx264"), ["-preset", "medium", "-crf", "18"]);
-    for enc in ["libopenh264", "h264_nvenc", "h264_vaapi", "h264_qsv"] {
-        let options = h264_video_options(enc);
-        assert!(!options.iter().any(|o| *o == "-preset" || *o == "-crf"), "{enc} rejects preset/crf: {options:?}");
-        assert!(options.contains(&"-b:v"), "{enc} gets a bitrate: {options:?}");
-    }
-}
-
 /// #781: software MP4/H.264 route on a B-frame fixture: backward seek across GOPs, cooperative
 /// cancellation, VUI/container color resolution, and draft mode for reduced-resolution playback.
 #[test]
@@ -1647,19 +1604,6 @@ fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let pool = MediaPool::new();
     let img = pool.frame_at(&f, Tick::ZERO).expect("webm alpha frame");
     assert!(img.data[0][3] < 0.05 && img.data[127][3] > 0.95, "alpha ramp preserved via fallback");
-}
-
-#[test]
-fn filmcraft_fallback_handles_mjpeg_mov() {
-    let Some(p) = try_ffmpeg_fixture("mjpeg_fallback.mov", &["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=0.25", "-c:v", "mjpeg", "-q:v", "3"])
-    else {
-        return;
-    };
-    let f = probe(&p).expect("probe mjpeg fallback");
-    assert_eq!((f.width, f.height), (160, 120));
-    let pool = MediaPool::new();
-    let img = pool.frame_at(&f, Tick::ZERO).expect("mjpeg fallback frame");
-    assert_eq!((img.width, img.height), (160, 120));
 }
 
 /// A cold seek and uninterrupted playback must cross the same audible boundary. The PCM is

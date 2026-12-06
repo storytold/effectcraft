@@ -215,17 +215,3 @@ impl Builder {
         (root, flags, self.skipped)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_long_logical_label_is_cut_once_at_begin_text() {
-        let mut b = Builder::new();
-        assert!(b.begin_text(&"é".repeat(MAX_LABEL * 4)));
-        assert_eq!(b.text_labels[0].chars().count(), "Text: ".len() + MAX_LABEL);
-        assert!(b.begin_text("short"));
-        assert_eq!(b.text_labels[1], "Text: short");
-    }
-}

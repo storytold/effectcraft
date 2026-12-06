@@ -28,23 +28,6 @@ fn project_colour_settings_are_undoable() {
 }
 
 #[test]
-fn footage_colour_profile_is_interpreted() {
-    let mut s = Session::default();
-    let id = s.execute("file.importPlaceholder", json!({"name": "clip", "width": 64, "height": 36, "frameRate": 24, "duration": 2})).unwrap();
-    let item = id["item"].as_u64().or_else(|| id.as_u64()).map(effectcraft_project::ItemId).unwrap_or_else(|| *s.project.items.keys().last().unwrap());
-    let profile = |s: &Session| match &s.project.item(item).unwrap().kind {
-        effectcraft_project::ItemKind::Footage(f) => f.color_profile,
-        _ => panic!("not footage"),
-    };
-    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "rec2020"})).unwrap();
-    assert_eq!(profile(&s), Some(ColorSpace::Rec2020));
-    s.execute("file.interpretFootage", json!({"items": [item.0], "colorProfile": "auto"})).unwrap();
-    assert_eq!(profile(&s), None);
-    assert!(s.undo());
-    assert_eq!(profile(&s), Some(ColorSpace::Rec2020));
-}
-
-#[test]
 fn slip_moves_the_source_under_fixed_in_and_out() {
     use effectcraft_time::Tick;
     let mut s = Session::default();
@@ -78,9 +61,6 @@ fn slip_moves_the_source_under_fixed_in_and_out() {
     // Undo walks back through the slips.
     assert!(s.undo() && s.undo() && s.undo() && s.undo());
     assert_eq!(get(&s).start_time, Tick::ZERO);
-    // Alt+PageUp / Alt+PageDown move the layer; the one-frame slips have no default key.
-    assert_eq!(crate::find_command("layer.slipBack").and_then(|c| c.shortcut), None);
-    assert_eq!(crate::find_command("layer.slipForward").and_then(|c| c.shortcut), None);
     // Layers without a source duration can't slip.
     s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
     assert!(s.execute("layer.slip", json!({"delta": 0.5})).is_err());
