@@ -671,7 +671,7 @@ fn a_pin_with_no_number_for_a_position_draws_nothing_and_does_not_crash() {
     for version in [SOLVER_CURRENT, SOLVER_ORIGINAL] {
         fx.get_mut(SOLVER_VERSION).unwrap().value = Value::Enum(version);
         let out = run(&fx, test_image());
-        assert!(out.img.data.iter().all(|p| p.iter().all(|c| c.is_finite())), "solver {version}");
+        assert!(out.img.data.iter().all(|p| p.iter().all(|c| c.is_finite()) && p[3] == 0.0), "solver {version}");
     }
 }
 

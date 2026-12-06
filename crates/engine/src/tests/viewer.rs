@@ -987,6 +987,25 @@ fn graph_transform_box_scales_key_times_and_values() {
     assert!(s.execute("keys.transform", json!({"timeScale": 0})).is_err());
 }
 
+#[test]
+fn a_graph_value_drag_moves_only_its_dimension() {
+    let mut s = comp_640x360();
+    let lid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(0.0, json!([100, 50])), (1.0, json!([200, 80]))] {
+        s.execute("prop.addKey", json!({"layer": lid, "path": "transform/position", "time": t, "value": v})).unwrap();
+    }
+    let before = layer(&s, lid).props.prop("transform/position").unwrap().clone();
+    let keys: Vec<_> = [0.0, 1.0].iter().map(|t| json!({"layer": lid, "prop": before.uid, "time": t})).collect();
+    s.execute("keys.select", json!({"keys": keys})).unwrap();
+    s.execute("keys.transform", json!({"valueOffset": 10.0, "dim": 1})).unwrap();
+    let after = layer(&s, lid).props.prop("transform/position").unwrap().clone();
+    assert_eq!(after.keys.len(), before.keys.len());
+    for (b, a) in before.keys.iter().zip(&after.keys) {
+        let want: Vec<f64> = b.value.components().iter().enumerate().map(|(d, v)| if d == 1 { v + 10.0 } else { *v }).collect();
+        assert_eq!(a.value.components(), want);
+    }
+}
+
 // ---------------------------------------------------------------- resolution
 
 #[test]

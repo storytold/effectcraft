@@ -696,6 +696,21 @@ mod tests {
     }
 
     #[test]
+    fn every_legacy_default_is_what_an_old_save_gets() {
+        let mut next = 1;
+        for spec in crate::registry() {
+            for ps in &spec.params {
+                let Some(old) = legacy_default(spec.id, ps.id) else { continue };
+                let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, SIZE);
+                let fresh = take_at(&mut g, ps.id).map(|p| p.value).unwrap_or_else(|| panic!("{} {}", spec.id, ps.id));
+                assert_eq!(std::mem::discriminant(&fresh), std::mem::discriminant(&old), "{} {}", spec.id, ps.id);
+                upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE);
+                assert_eq!(prop_at(&mut g, ps.id).map(|p| p.value.clone()), Some(old), "{} {}", spec.id, ps.id);
+            }
+        }
+    }
+
+    #[test]
     fn upgrade_adds_missing_params_refreshes_names_and_remaps_popups() {
         let spec = find("ec.blur.gaussian").unwrap();
         let mut next = 1;

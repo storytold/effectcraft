@@ -345,6 +345,18 @@ fn graph_editor_key_and_handle_edits() {
 }
 
 #[test]
+fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/scale", &[(0.0, json!([100, 100])), (1.0, json!([150, 120]))]);
+    for (dim, speed) in [(0, 80), (1, 20)] {
+        s.execute("keys.setEase", json!({"layer": l, "path": "transform/scale", "time": 0.0, "side": "out", "speed": speed, "influence": 50, "dim": dim}))
+            .unwrap();
+    }
+    let k = &prop(&s, l, "transform/scale").keys[0];
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (80.0, 20.0));
+}
+
+#[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);

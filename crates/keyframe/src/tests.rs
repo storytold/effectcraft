@@ -539,6 +539,46 @@ fn roving_keys_never_share_a_time_with_a_fixed_key() {
 }
 
 #[test]
+fn roving_keys_of_a_non_spatial_property_go_by_value_distance_and_turn_linear() {
+    let mut keys = vec![
+        Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])),
+        Keyframe::new(s(0.2), Value::Vec2([100.0, 0.0])),
+        Keyframe::new(s(2.0), Value::Vec2([100.0, 300.0])),
+    ];
+    keys[1].roving = true;
+    keys[1].in_interp = Interp::Hold;
+    keys[1].out_interp = Interp::Hold;
+    assert!(retime_roving(&mut keys, false));
+    assert!((keys[1].time.seconds() - 0.5).abs() < 1e-6, "{}", keys[1].time.seconds());
+    assert_eq!((keys[1].in_interp, keys[1].out_interp), (Interp::Linear, Interp::Linear));
+}
+
+#[test]
+fn a_straight_sides_handle_aims_at_the_neighbours_control_point() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(1.0), Value::Vec2([300.0, 0.0]));
+    a.spatial_auto = false;
+    b.spatial_auto = false;
+    b.spatial_in = [0.0, 30.0, 0.0];
+    b.spatial_out = [0.0, -30.0, 0.0];
+    let (_, tout) = spatial_handles(&[a, b], 0);
+    let d = 300.0f64.hypot(30.0);
+    let want = [300.0 * 100.0 / d, 30.0 * 100.0 / d, 0.0];
+    assert!(tout.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{tout:?}");
+}
+
+#[test]
+fn splitting_a_segment_keeps_its_feather_points_in_place() {
+    let mut p = ShapePath::polygon(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], true);
+    let f = |segment, t| FeatherPoint { segment, t, radius: 10.0, tension: 0.0 };
+    p.feather = vec![f(0, 0.2), f(0, 0.8), f(1, 0.5)];
+    p.feather_after_insert(1, Some(0.4));
+    let got: Vec<(usize, f64)> = p.feather.iter().map(|f| (f.segment, f.t)).collect();
+    let want = [(0, 0.5), (1, 2.0 / 3.0), (2, 0.5)];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-9), "{got:?}");
+}
+
+#[test]
 fn side_ease_reports_linear_and_eased_sides() {
     let keys = vec![Keyframe::new(s(0.0), Value::Scalar(0.0)), Keyframe::new(s(2.0), Value::Scalar(100.0)).eased()];
     let out = side_ease(&keys, 0, 0, false, true).unwrap();

@@ -148,6 +148,11 @@ mod tests {
         }
         let f = probe("a.dpx", &a).expect("probe").expect("dpx");
         assert_eq!(f.codec, "DPX 10-bit RGB, log");
+        let mut b = a.clone();
+        b[768..770].copy_from_slice(&1u16.to_be_bytes());
+        let fwd = decode("a.dpx", &a).expect("decode").expect("dpx").to_rgb16();
+        let rev = decode("b.dpx", &b).expect("decode").expect("dpx").to_rgb16();
+        assert_eq!((rev.get_pixel(0, 0), rev.get_pixel(1, 0)), (fwd.get_pixel(1, 0), fwd.get_pixel(0, 0)));
         // orientation 2: bottom-to-top lines
         let mut c = dpx_header(1, 2, 6, 8, 0, 2);
         c.extend_from_slice(&[10, 0, 0, 0, 200, 0, 0, 0]);
