@@ -298,6 +298,17 @@ pub(crate) fn edit_doc(
     lid: LayerId,
     f: impl FnOnce(&mut TextDoc, &mut EditorState) -> Result<()>,
 ) -> Result<()> {
+    let mut f = Some(f);
+    edit_doc_inner(s, label, merge, lid, &mut |doc, st| f.take().map_or(Ok(()), |f| f(doc, st)))
+}
+
+fn edit_doc_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    lid: LayerId,
+    f: &mut dyn FnMut(&mut TextDoc, &mut EditorState) -> Result<()>,
+) -> Result<()> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let t = s.time();
     let revision = s.revision;

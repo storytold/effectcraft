@@ -595,6 +595,15 @@ fn edit_masks(
     label: &str,
     mut f: impl FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
 ) -> Result<Value> {
+    edit_masks_inner(s, p, label, &mut f)
+}
+
+fn edit_masks_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    f: &mut dyn FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
+) -> Result<Value> {
     let (cid, targets) = target_masks(s, p)?;
     if targets.is_empty() {
         return Err(EngineError::Other(format!(

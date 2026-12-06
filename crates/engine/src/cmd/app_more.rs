@@ -18,6 +18,18 @@ use crate::{EngineError, Event, Result, Session, cmd, query};
 /// Front-end events emitted by a failed `f` are discarded with the state. Pending-analysis
 /// queues and the journal are not part of this rollback and keep their existing behaviour.
 pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    grouped_inner(s, label, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<()> {
     // The steps `f` records go to an empty stack (so the undo limit can't drop the snapshot
     // taken before them), then become one step on the real one. Keep the complete pre-`f`
     // history and editor state for a failure: rollback must not leave a partially retargeted
@@ -33,7 +45,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
     s.history.undo = saved;
     s.history.merge_key = None;
     match r {
-        Ok(v) => {
+        Ok(()) => {
             if changed {
                 s.history.undo.push((label.to_string(), before));
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
@@ -42,7 +54,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
                     s.history.undo.drain(..extra);
                 }
             }
-            Ok(v)
+            Ok(())
         }
         Err(e) => {
             // Snapshot the failing editor before restoring the pre-`f` state: an intermediate
