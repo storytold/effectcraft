@@ -10,6 +10,7 @@ use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::state::Tool;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2};
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const HELD: &str = "heldKeys";
@@ -333,6 +334,34 @@ fn a_stale_z_tap_never_runs_a_later_press_s_shortcut_twice() {
     assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
 }
 
+/// A Z press and release that an open menu takes are no tap, also when a tap was armed before the
+/// menu opened and its own release went to the menu: the release after the menu closes picks no
+/// tool. Breaks if a tap stays armed while a menu (or a text field) has the keys.
+#[test]
+fn a_z_press_taken_by_an_open_menu_never_completes_an_earlier_tap() {
+    let (mut h, _) = harness(HELD);
+    key(&h, Key::Z, true, Modifiers::NONE);
+    h.run_steps(2);
+    let edit = centre(&h, "menu.Edit");
+    h.input_mut().events.push(Event::PointerMoved(edit));
+    h.input_mut().events.push(Event::PointerButton { pos: edit, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: edit, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Keyboard Shortcuts").is_some(), "the Edit menu is open");
+    key(&h, Key::Z, false, Modifiers::NONE);
+    h.run_steps(2);
+    key(&h, Key::Z, true, Modifiers::NONE);
+    h.run_steps(2);
+    key(&h, Key::Escape, true, Modifiers::NONE);
+    key(&h, Key::Escape, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("Keyboard Shortcuts").is_none(), "Escape closed the menu");
+    key(&h, Key::Z, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(h.state().ui.tool, Tool::Selection);
+}
+
 /// A Z tap completed on its release still knows which key it was, so a shortcut bound to the
 /// key's position (`Physical+Z`, with none bound to its name) runs on the tap as it ran on the
 /// press before. Breaks if the release that completes the tap reaches the shortcuts without its
@@ -542,6 +571,29 @@ fn on_the_active_camera_view_the_wheel_magnifies_and_a_swipe_makes_a_custom_view
     wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::NONE);
     assert_eq!(views(&h).current, View3D::Custom1);
     assert_eq!(pos3(&mut h, camera, "position"), p0, "the camera layer never moved");
+}
+
+/// On the Active Camera view a pinch is the picture's, also in a frame where a swipe's momentum is
+/// still arriving: the momentum moves nothing and the pinch magnifies the picture. Breaks if
+/// `navigate::scroll_nav` using up the momentum also keeps the pinch from the picture.
+#[test]
+fn on_the_active_camera_view_a_pinch_during_a_swipe_s_momentum_magnifies_the_picture() {
+    let (mut h, _) = harness(HELD);
+    let over = centre(&h, "viewer.comp");
+    h.event(Event::PointerMoved(over));
+    h.step();
+    let before = views(&h);
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(40.0, 0.0),
+        modifiers: Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Momentum,
+    });
+    h.input_mut().events.push(Event::Zoom(1.25));
+    h.run_steps(3);
+    assert!(h.state().ui.viewer.zoom.is_some(), "the pinch magnified the picture");
+    assert_eq!(views(&h), before, "the momentum moved no 3D view");
 }
 
 /// An orbit of the Active Camera view never overwrites a custom view the user changed: it takes

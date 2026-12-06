@@ -164,6 +164,44 @@ fn z_held_with_held_key_navigation_is_the_zoom_tool_in_the_layer_panel() {
     assert_eq!(h.state().session.history.undo.len(), undo, "no paint stroke");
 }
 
+/// A drag started with Z held stays the Zoom tool's when Z comes up before the button does: with
+/// the Hand tool selected the picture doesn't start to pan in the middle of the drag (Z used to
+/// pick the Zoom tool going down, so the selected tool was the Zoom tool until the drag ended).
+#[test]
+fn z_released_during_a_layer_panel_drag_leaves_the_drag_to_the_zoom_tool() {
+    let mut h = harness();
+    let null_layer = h.state_mut().session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    h.state_mut().session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    h.state_mut().ui.tool = Tool::Hand;
+    h.run_steps(2);
+    let c = rect(&h, "layerPanel.canvas").center();
+    let before = rect(&h, "layerPanel.canvas").min;
+    let z = |h: &mut Harness<'_, EffectcraftApp>, pressed: bool| {
+        h.input_mut().events.push(Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        h.step();
+    };
+    let drag_to = |h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2| {
+        for i in 1..=4 {
+            h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 4.0)));
+            h.step();
+        }
+    };
+    z(&mut h, true);
+    h.input_mut().events.push(Event::PointerMoved(c));
+    press(&mut h, c, egui::PointerButton::Primary, true);
+    h.step();
+    let (mid, end) = (c + vec2(30.0, 15.0), c + vec2(60.0, 30.0));
+    drag_to(&mut h, c, mid);
+    assert_eq!(rect(&h, "layerPanel.canvas").min, before, "the Zoom tool's drag pans nothing");
+    z(&mut h, false);
+    drag_to(&mut h, mid, end);
+    press(&mut h, end, egui::PointerButton::Primary, false);
+    h.run_steps(2);
+    assert_eq!(rect(&h, "layerPanel.canvas").min, before, "nor after Z came up");
+    assert_eq!(h.state().ui.layer_zoom, None, "and a drag is no click: nothing zoomed");
+}
+
 #[test]
 fn zoom_tool_click_zooms_in_the_layer_panel() {
     let mut h = harness();

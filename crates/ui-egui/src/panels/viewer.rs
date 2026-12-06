@@ -1062,7 +1062,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
         let scroll = super::viewer_scroll(&ctx);
         let scrub = wheel_scrub_frames(&ctx, app.session.prefs.general.viewer_wheel_scrubbing, &scroll);
         // With held-key navigation the scroll moves the 3D view (never the camera layer).
-        let navigated = scrub.is_none() && area.contains(hp) && navigate::scroll_nav(app, v.cid, &scroll, zoom);
+        let (nav_pan, nav_zoom) = if scrub.is_none() && area.contains(hp) { navigate::scroll_nav(app, v.cid, &scroll, zoom) } else { (false, false) };
         if let Some(frames) = scrub {
             if frames != 0 && area.contains(hp) {
                 if app.playback.playing {
@@ -1070,10 +1070,10 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 }
                 let _ = app.session.execute("time.step", json!({"frames": frames}));
             }
-        } else if !navigated && scroll.pan != egui::Vec2::ZERO && area.contains(hp) {
+        } else if !nav_pan && scroll.pan != egui::Vec2::ZERO && area.contains(hp) {
             app.ui.viewer.pan = [app.ui.viewer.pan[0] + scroll.pan.x, app.ui.viewer.pan[1] + scroll.pan.y];
         }
-        if scrub.is_none() && !navigated && (scroll.zoom - 1.0).abs() > 3e-4 && area.contains(hp) {
+        if scrub.is_none() && !nav_zoom && (scroll.zoom - 1.0).abs() > 3e-4 && area.contains(hp) {
             let nz = (zoom * scroll.zoom).clamp(0.01, 32.0);
             let before = map.to_comp(hp);
             let new_origin = hp - vec2(before[0] as f32 * nz, before[1] as f32 * nz);

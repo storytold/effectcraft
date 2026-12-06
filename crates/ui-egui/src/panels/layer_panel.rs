@@ -452,8 +452,9 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     let space = super::space_hand(&ctx);
     // With held-key navigation Z picks the Zoom tool on its release (held, it dollies 3D views):
-    // held, it is the Zoom tool held here, as when Z picked the tool going down.
-    let tool = super::viewer::navigate::tool_for_press(app, &ctx);
+    // held, it is the Zoom tool held here, as when Z picked the tool going down, and a drag keeps
+    // the tool it started with.
+    let tool = super::viewer::navigate::tool_for_gesture(app, ui);
     if space || matches!(tool, Tool::Hand | Tool::Zoom) {
         let resp = ui.interact(area, egui::Id::unique("layer-panel-nav"), Sense::click_and_drag());
         let alt = ui.input(|i| i.modifiers.alt);

@@ -514,12 +514,18 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
     // it, and its keys stay in egui's input for it. Space ran Play Current Preview behind it while
     // the Mini-Flowchart's pill had the focus (`widget_has_keyboard` leaves the pill out).
     if crate::panels::scriptui_view::modal_window_open(app) {
-        ctx.data_mut(|d| d.remove::<bool>(space_tap_id()));
+        ctx.data_mut(|d| {
+            d.remove::<bool>(space_tap_id());
+            d.remove::<bool>(z_tap_id());
+        });
         return;
     }
     // While a menu or popup list is open, keys go to it, not to the app (Space must not start a
     // preview behind the menu, #279).
     if crate::framework::widget_has_keyboard(ctx) || crate::widgets::any_menu_open(ctx) {
+        // A Z tap armed before is over: its release may go to the menu or the text field, and a Z
+        // press and release they take must not complete it afterwards.
+        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
         return;
     }
     // Text editing in the viewer takes the clipboard events itself.

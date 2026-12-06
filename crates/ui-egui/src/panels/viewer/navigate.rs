@@ -102,6 +102,16 @@ pub(crate) fn tool_for_press(app: &EffectcraftApp, ctx: &egui::Context) -> Tool 
     if zoom_key_held(app, ctx) { Tool::Zoom } else { app.ui.tool }
 }
 
+/// The tool a panel's press, drag and click act with: while a pointer button is down, and in the
+/// frame it comes up, the tool as the button went down ([`note_press`], [`tool_for_click`]), so
+/// that Z coming up or going down in the middle of a drag doesn't change the drag's tool (Z used
+/// to pick the Zoom tool going down, which then stayed selected). With no button down, the tool a
+/// press would act with now ([`tool_for_press`]), for the cursor.
+pub(crate) fn tool_for_gesture(app: &EffectcraftApp, ui: &egui::Ui) -> Tool {
+    note_press(ui);
+    if ui.input(|i| i.pointer.any_down() || i.pointer.any_released()) { tool_for_click(app, ui.ctx()) } else { tool_for_press(app, ui.ctx()) }
+}
+
 /// Spacebar (the Hand tool) or Z ([`zoom_key_held`], the Zoom tool) is held: a press is
 /// navigation's, so the press-time tool actions (the Pen's vertex, the Type tool's text) and the
 /// overlays that take presses (track points, eyedroppers) step aside for it.
@@ -315,14 +325,16 @@ fn zoom_about(viewer: &mut crate::state::ViewerState, at: Pos2, comp_at: [f64; 2
 /// with a swipe too. On the Active Camera view a swipe orbits into the first custom view the user
 /// has not changed while the wheel, a pinch and Shift + swipe are left to the picture. Momentum
 /// after the fingers lift moves nothing, whether it would orbit, pan or (with Alt, Cmd or Ctrl
-/// held) dolly. True when the scroll is used; false leaves it to today's picture zoom and pan.
-pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::panels::ViewerScroll, mag: f32) -> bool {
-    let Some(view) = nav_view(app, cid) else { return false };
+/// held) dolly. Returns whether the scroll's pan and whether its zoom are used; one that is not is
+/// left to today's picture pan or zoom (on the Active Camera view a pinch still magnifies the
+/// picture in a frame whose pan, a swipe's tail, is used up).
+pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::panels::ViewerScroll, mag: f32) -> (bool, bool) {
+    let Some(view) = nav_view(app, cid) else { return (false, false) };
     let on_camera = view == View3D::ActiveCamera;
     let zooming = scroll.zoom.is_finite() && (scroll.zoom - 1.0).abs() > 3e-4;
     let moving = scroll.pan.x.is_finite() && scroll.pan.y.is_finite() && scroll.pan != Vec2::ZERO;
     let swipe = scroll.trackpad && !scroll.shift && !view.is_ortho();
-    let mut used = false;
+    let (mut used, mut zoom_used) = (false, false);
     let mut sent: Vec<(&str, serde_json::Value)> = vec![];
     if moving {
         if scroll.momentum {
@@ -348,9 +360,9 @@ pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::
     // used up and dollies nothing. A pinch is never a tail.
     let tail = scroll.momentum && !scroll.pinch;
     if zooming && !on_camera && tail {
-        used = true;
+        zoom_used = true;
     } else if zooming && !on_camera {
-        used = true;
+        zoom_used = true;
         let comp = app.session.project.comp(cid);
         let (w, h) = comp.map_or((640.0, 360.0), |c| (c.width as f64, c.height as f64));
         let cam = app.session.state.views3d.get(&cid).cloned().unwrap_or_default().cam(view, w, h);
@@ -369,7 +381,7 @@ pub(super) fn scroll_nav(app: &mut EffectcraftApp, cid: ItemId, scroll: &crate::
             app.ui.status = e.to_string();
         }
     }
-    used
+    (used, zoom_used)
 }
 
 /// This frame's movement `d` of a navigation drag with Shift (`shift`) kept on one direction:
