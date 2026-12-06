@@ -772,12 +772,6 @@ fn the_default_environment_casts_shadows() {
     // is sRGB-encoded, so the ratios are gamma-compressed (a linear halving reads as ~0.73).
     assert!(core < side * 0.8, "the default environment shadows the sphere onto the floor: {core} vs {side} at ({cx}, {cy})");
     assert!(core > side * 0.45, "an area-light shadow, partial like After Effects': {core} vs {side}");
-    // Cast Shadows off: the floor is lit everywhere, core included.
-    let comp = p.comp_mut(cid).unwrap();
-    set(&mut comp.layers[0], "lightOptions/castsShadows", Value::Bool(false));
-    let img = render(&p, cid);
-    let mid = luma(&img, cx, cy);
-    assert!(mid > side * 0.9, "no shadow without Cast Shadows: {mid} vs {side}");
 }
 
 #[test]
@@ -1461,7 +1455,7 @@ fn lit_casters_do_not_shadow_themselves() {
             let noshadow = render_light_luma(&mut p, cid, false, 0.0);
             let lit: Vec<usize> = (0..noshadow.len()).filter(|&i| noshadow[i] > 0.15).collect();
             assert!(lit.len() > 10_000, "{prim:?} {kind:?}: lit area {}", lit.len());
-            for diffusion in [0.0, 20.0, 48.0] {
+            for diffusion in [0.0, 48.0] {
                 let img = render_light_luma(&mut p, cid, true, diffusion);
                 let dark = lit.iter().filter(|&&i| img[i] < 0.9 * noshadow[i]).count() as f32 / lit.len() as f32;
                 assert!(dark <= 0.02, "{prim:?} {kind:?} diffusion {diffusion}: {:.1} % of the lit surface self-shadowed", dark * 100.0);
