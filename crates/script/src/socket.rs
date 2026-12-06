@@ -36,7 +36,7 @@ fn err(e: impl std::fmt::Display) -> J {
 
 #[cfg(target_arch = "wasm32")]
 mod imp {
-    use super::*;
+    use super::{J, err, json};
     pub(super) fn run(op: &str, _: u32, _: &J) -> J {
         match op {
             "connected" | "eof" => json!({"value": op == "eof"}),
