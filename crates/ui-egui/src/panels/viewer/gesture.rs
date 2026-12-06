@@ -10,12 +10,21 @@ pub(super) enum Gesture {
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
     },
+    /// A camera drag: the toolbar's Orbit / Pan / Dolly Camera tools (`navigate` false: on the
+    /// Active Camera view they move the camera layer) or held-key and mouse-button navigation
+    /// (`navigate` true, `navigate.rs`).
     Camera {
         tool: Tool,
         /// Where the drag began (comp pixels): the cursor variants' point is under it.
         cursor: [f64; 2],
         /// The world point the tool turns about / pans at / dollies towards, once resolved.
         pivot: Option<[f64; 3]>,
+        /// The one direction Shift keeps a navigation drag on, picked once it has moved a few
+        /// points with Shift held: `Some(true)` = horizontal only.
+        shift_axis: Option<bool>,
+        /// The movement since Shift went down, until the direction is picked.
+        total: egui::Vec2,
+        navigate: bool,
     },
     /// A bounding-box handle: scales about the anchor point so the grabbed point follows the
     /// pointer (corners both axes, edges one, Shift keeps the proportions), relative to the layer

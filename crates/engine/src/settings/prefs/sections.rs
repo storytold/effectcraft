@@ -246,6 +246,9 @@ page!(ThreeD {
     show_reference_axes: bool = true,
     extended_viewer: bool = false,
     realtime_shadows: bool = true,
+    /// How the viewer navigates a 3D view: `effectcraft` (the toolbar's camera tools only) or
+    /// `heldKeys` (held keys and mouse buttons too, with any tool).
+    navigation: String = "effectcraft".into(),
 });
 
 page!(
