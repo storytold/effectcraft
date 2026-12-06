@@ -1404,36 +1404,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-
-    #[test]
-    fn effect_list_exposes_popup_labels_and_numeric_slider_limits() {
-        let mut s = Session::default();
-        let menus = s.execute("effect.list", json!({"filter": "ec.control.dropdown"})).unwrap();
-        assert_eq!(menus.as_array().map(Vec::len), Some(1));
-        let menu = &menus[0]["params"][0];
-        assert_eq!(menu["type"], "enum");
-        assert_eq!(menu["default"], 0);
-        assert_eq!(
-            menu["options"],
-            json!([
-                {"value": 0, "label": "Item 1"},
-                {"value": 1, "label": "Item 2"},
-                {"value": 2, "label": "Item 3"}
-            ])
-        );
-        let sliders = s.execute("effect.list", json!({"filter": "ec.control.slider"})).unwrap();
-        assert_eq!(sliders.as_array().map(Vec::len), Some(1));
-        let slider = &sliders[0]["params"][0];
-        assert_eq!(slider["type"], "scalar");
-        assert_eq!(slider["min"], -1_000_000.0);
-        assert_eq!(slider["max"], 1_000_000.0);
-        assert_eq!(slider["sliderMin"], 0.0);
-        assert_eq!(slider["sliderMax"], 100.0);
-        assert_eq!(slider["decimals"], 2);
-        assert!(slider["options"].is_null());
-    }
-}

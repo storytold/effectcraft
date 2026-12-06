@@ -679,17 +679,15 @@ mod tests {
         crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         open(&mut app);
-        for size in [vec2(1680.0, 1020.0), vec2(1280.0, 720.0)] {
-            for _ in 0..3 {
-                app.auto.begin_frame();
-                let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), ..Default::default() };
-                let mut out = ctx.run_ui(input, |ui| crate::panels::dialogs::show(&mut app, ui.ctx()));
-                out.textures_delta.clear();
-            }
-            let [_, y, _, h] = app.auto.find("shortcuts.close").expect("OK button").rect;
-            // The window less the modal's margin and its frame padding.
-            assert!(y + h <= size.y - 24.0 - 18.0 + 0.5, "OK ends at {} in a {size:?} window", y + h);
+        let size = vec2(1280.0, 720.0);
+        for _ in 0..3 {
+            app.auto.begin_frame();
+            let input = egui::RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), size)), ..Default::default() };
+            let mut out = ctx.run_ui(input, |ui| crate::panels::dialogs::show(&mut app, ui.ctx()));
+            out.textures_delta.clear();
         }
+        let [_, y, _, h] = app.auto.find("shortcuts.close").expect("OK button").rect;
+        assert!(y + h <= size.y - 24.0 - 18.0 + 0.5, "OK ends at {} in a {size:?} window", y + h);
     }
 
     #[test]

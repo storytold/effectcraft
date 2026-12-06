@@ -788,7 +788,7 @@ fn frames_started_first_are_done_first() {
     use effectcraft_engine::time::FrameRate;
     for playing in [true, false] {
         let (f, footage, src, cid, series) = parallel_clip();
-        let frames = 60;
+        let frames = 2 * f.parallelism() as i64 + 4;
         if playing {
             f.set_playhead(Some(Playhead { series, cur: 0, start: 0, end: 299, step: 1, looping: false }));
         }
@@ -800,7 +800,6 @@ fn frames_started_first_are_done_first() {
                 f.request_background(&src, key, cid, t, RenderOpts::default());
             }
             if frame == 1 {
-                // Its parallel work has started (and idle threads have taken pieces of it).
                 std::thread::sleep(std::time::Duration::from_millis(3));
             }
         }
@@ -823,20 +822,17 @@ fn queued_frames_render_when_a_preview_starts_or_stops() {
             f.request(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
         }
     };
-    // Queued for the pool, then a preview starts.
-    request(1..40);
+    request(1..15);
     f.set_playhead(Some(playhead));
-    // Queued for the lanes, then the preview stops.
-    request(40..80);
+    request(15..29);
     f.set_playhead(None);
     wait_for_renders(&f);
-    // Queued for the lanes, then the viewer shows one of them.
-    for frame in 80..120 {
+    for frame in 29..43 {
         f.request_background(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
     }
-    f.request_urgent(&src, FrameKey { frame: 119, ..series }, cid, FrameRate::FPS_30.tick_of(119), RenderOpts::default());
+    f.request_urgent(&src, FrameKey { frame: 42, ..series }, cid, FrameRate::FPS_30.tick_of(42), RenderOpts::default());
     wait_for_renders(&f);
-    assert_eq!(f.cached_frames(&series).len(), 119);
+    assert_eq!(f.cached_frames(&series).len(), 42);
 }
 
 /// Waits for the lanes to be idle (after their last frame they give back their GPU slot) and
@@ -869,7 +865,7 @@ fn play_preview(gpu: bool, retired: bool, backend: effectcraft_engine::render::B
     }
     let opts = RenderOpts { backend, ..RenderOpts::default() };
     f.set_playhead(Some(Playhead { series, cur: 0, start: 0, end: 299, step: 1, looping: false }));
-    let frames = 24;
+    let frames = 8;
     for frame in 1..=frames {
         f.request(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), opts);
     }

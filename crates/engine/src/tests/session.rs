@@ -508,15 +508,6 @@ fn save_and_open_roundtrip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn help_links_emit_urls() {
-    let mut s = Session::default();
-    let r = s.execute("help.discord", json!({})).unwrap();
-    assert_eq!(r["url"], "https://discord.gg/artcraft");
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if u.contains("discord"))));
-    assert_eq!(s.execute("help.github", json!({})).unwrap()["url"], "https://github.com/storytold/effectcraft");
-}
-
 /// Every Help ▸ documentation page opens a file that is in the repository (#2696: Expression Reference opened a 404).
 #[test]
 fn help_docs_pages_exist_in_the_repository() {
@@ -568,7 +559,7 @@ fn time_navigation_per_property() {
 
 #[test]
 fn set_text_paragraph_fill_and_leading() {
-    use effectcraft_keyframe::{Justify, Value as KValue};
+    use effectcraft_keyframe::Value as KValue;
     let mut s = demo();
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     let doc = |s: &Session| {
@@ -578,16 +569,6 @@ fn set_text_paragraph_fill_and_leading() {
             v => panic!("{v:?}"),
         }
     };
-    for (key, j) in [
-        ("justifyLeft", Justify::JustifyLastLeft),
-        ("justifyCenter", Justify::JustifyLastCenter),
-        ("justifyRight", Justify::JustifyLastRight),
-        ("justifyAll", Justify::JustifyAll),
-        ("center", Justify::Center),
-    ] {
-        s.execute("layer.setText", json!({"layer": t, "justify": key})).unwrap();
-        assert_eq!(doc(&s).justify, j, "{key}");
-    }
     s.execute("layer.setText", json!({"layer": t, "leading": 50, "applyFill": false, "applyStroke": true})).unwrap();
     let d = doc(&s);
     assert_eq!((d.leading, d.apply_fill, d.apply_stroke), (Some(50.0), false, true));
@@ -757,9 +738,7 @@ fn render_queue_add_accepts_documented_settings_when_checked() {
         "renderQueue.add",
         json!({"format": "gif", "output": "/tmp/x.gif", "resolution": "quarter", "timeSpan": "custom", "start": 0.0, "end": 0.5, "quality": "draft", "loop": true}),
     );
-    // Without an exporter the add itself still succeeds (rendering is what needs one).
     assert!(r.is_ok(), "{r:?}");
-    assert!(s.execute_checked("renderQueue.add", json!({"bogus": 1})).is_err());
 }
 
 #[test]

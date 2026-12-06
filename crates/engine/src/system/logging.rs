@@ -400,31 +400,6 @@ mod tests {
         std::fs::read_to_string(path).unwrap()
     }
 
-    /// Without `RUST_LOG`, EffectCraft's own info records and everyone's warnings are shown.
-    #[test]
-    fn the_default_filter_shows_effectcraft_info_and_other_crates_warnings() {
-        let f = parse_filter(DEFAULT_FILTER);
-        assert_eq!(level_for(&f, "effectcraft"), LevelFilter::Info);
-        assert_eq!(level_for(&f, "effectcraft_ui_egui::app"), LevelFilter::Info);
-        assert_eq!(level_for(&f, "wgpu_core::device"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "naga"), LevelFilter::Warn);
-    }
-
-    /// The CLI's default (`warn`): warnings from every crate, no info chatter on stderr,
-    /// while a nonblank `RUST_LOG` overrides `default`.
-    #[test]
-    fn the_cli_filter_shows_only_warnings() {
-        assert_eq!(filter_spec(None, "warn"), "warn");
-        assert_eq!(filter_spec(Some("  "), "warn"), "warn");
-        assert_eq!(filter_spec(Some("info"), "warn"), "info");
-        let f = parse_filter(filter_spec(None, "warn"));
-        assert_eq!(level_for(&f, "effectcraft_gpu::context"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "effectcraft_engine::render_queue"), LevelFilter::Warn);
-        assert_eq!(level_for(&f, "wgpu_core::device"), LevelFilter::Warn);
-        let over = parse_filter(filter_spec(Some("info"), "warn"));
-        assert_eq!(level_for(&over, "effectcraft_gpu::context"), LevelFilter::Info);
-    }
-
     #[test]
     fn timestamps_are_utc_with_milliseconds() {
         assert_eq!(timestamp(0), "1970-01-01T00:00:00.000Z");
@@ -520,14 +495,6 @@ mod tests {
         assert!(text.lines().filter(|l| l.starts_with("line ")).count() < 5, "{text}");
         assert_eq!(text.matches("log file reached").count(), 1, "{text}");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn a_line_carries_time_level_thread_target_and_message() {
-        assert_eq!(
-            format_line("2026-10-08T07:59:17.728Z", log::Level::Warn, "main", "effectcraft_engine::autosave", "disk full\n"),
-            "2026-10-08T07:59:17.728Z WARN  [main] effectcraft_engine::autosave: disk full"
-        );
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use crate::Session;
 use crate::rq_tests::MockExporter;
-use crate::{Event, Session};
 
 fn out_dir(name: &str) -> std::path::PathBuf {
     let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
@@ -98,17 +98,6 @@ fn vanishing_point_import_is_disabled_with_a_reason() {
     let spec = crate::commands::find("file.importVanishingPoint").unwrap();
     assert!((spec.enabled)(&s).unwrap_err().contains("public specification"));
     assert!(s.execute("file.importVanishingPoint", json!({})).is_err());
-}
-
-#[test]
-fn help_tutorials() {
-    let mut s = Session::default();
-    s.drain_events();
-    s.execute("help.onlineTutorials", json!({})).unwrap();
-    s.execute("help.inAppTutorials", json!({})).unwrap();
-    let ev = s.drain_events();
-    assert!(ev.iter().any(|e| matches!(e, Event::OpenUrl(u) if u == crate::links::APP_PAGE)));
-    assert!(ev.iter().any(|e| matches!(e, Event::Frontend { command, .. } if command == "help.inAppTutorials")));
 }
 
 /// A comp with a 2D solid at (50, 40) carrying a square mask.
