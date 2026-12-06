@@ -308,6 +308,31 @@ fn a_stale_z_tap_never_picks_the_zoom_tool_later() {
     assert_eq!(h.state().ui.tool, Tool::Selection);
 }
 
+/// A plain Z press that is no tap (here: the default setting) runs its shortcut as it goes down and
+/// its release runs nothing, also when an earlier tap's release never arrived (lost to a
+/// window-focus change): a binding that does something each time it runs, runs once. Breaks if a
+/// tap armed by an earlier press stays armed through a later plain press.
+#[test]
+fn a_stale_z_tap_never_runs_a_later_press_s_shortcut_twice() {
+    let (mut h, _) = harness(HELD);
+    h.key_down(Key::Z);
+    h.run_steps(2);
+    h.event(Event::WindowFocused(false));
+    h.run_steps(2);
+    h.event(Event::WindowFocused(true));
+    h.state_mut().session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "effectcraft"})).unwrap();
+    // Duplicate makes one more layer each time it runs.
+    h.state_mut().session.execute("shortcuts.set", json!({"command": "edit.duplicate", "keys": "Z"})).unwrap();
+    h.run_steps(2);
+    let n = layer_count(&h);
+    key(&h, Key::Z, true, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the press runs the shortcut");
+    key(&h, Key::Z, false, Modifiers::NONE);
+    h.run_steps(2);
+    assert_eq!(layer_count(&h), n + 1, "the release runs nothing more");
+}
+
 /// A Z tap completed on its release still knows which key it was, so a shortcut bound to the
 /// key's position (`Physical+Z`, with none bound to its name) runs on the tap as it ran on the
 /// press before. Breaks if the release that completes the tap reaches the shortcuts without its
@@ -384,6 +409,58 @@ fn a_click_with_z_held_is_the_zoom_tool_s_click() {
         click(&mut h, &[Key::Z]);
         assert!(h.state().session.state.selected_layers.is_empty(), "{nav}: with Z held the click is not the Selection tool's");
         assert!(h.state().ui.viewer.zoom.is_some_and(|z| z > 0.5), "{nav}: it magnifies the picture: {:?}", h.state().ui.viewer.zoom);
+    }
+}
+
+/// Z held is the Zoom tool held for a double-click too, so it does what the Zoom tool's
+/// double-click does: on a precomp layer it opens the precomp, also when the selected tool is a
+/// pen tool (whose own double-click opens nothing). With the default setting the same keys do the
+/// same, since Z picks the Zoom tool as it goes down. Breaks if the two settings come apart for a
+/// double-click with Z held.
+#[test]
+fn a_double_click_with_z_held_opens_a_precomp_with_both_settings() {
+    for nav in [HELD, "effectcraft"] {
+        let mut s = Session::default();
+        let inner = s.execute("comp.new", json!({"name": "Inner", "width": 80, "height": 80, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+        let solid = s.execute("layer.newSolid", json!({"color": "#ff0000", "width": 200, "height": 200})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": true})).unwrap();
+        s.execute("layer.addItem", json!({"item": "Inner"})).unwrap();
+        s.execute("prefs.set", json!({"key": "threeD.navigation", "value": nav})).unwrap();
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(|_| EffectcraftApp::new(s));
+        settle(&mut h);
+        let main = h.state().session.active_comp_id();
+        let at = rect(&h, "viewer.comp").center();
+        let double_click = |h: &mut Harness<'_, EffectcraftApp>, keys: &[Key]| {
+            h.state_mut().ui.tool = Tool::PenDelete;
+            h.run_steps(2);
+            h.event(Event::PointerMoved(at));
+            h.step();
+            for k in keys {
+                key(h, *k, true, Modifiers::NONE);
+            }
+            h.step();
+            // Two clicks a frame apart: the second double-clicks.
+            for _ in 0..2 {
+                for pressed in [true, false] {
+                    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+                }
+                h.step();
+            }
+            // The second release arrives a frame after its press: the keys are still down then.
+            h.step();
+            for k in keys {
+                key(h, *k, false, Modifiers::NONE);
+            }
+            h.run_steps(3);
+        };
+        double_click(&mut h, &[]);
+        assert_eq!(h.state().session.active_comp_id(), main, "{nav}: a pen tool's own double-click opens nothing");
+        double_click(&mut h, &[Key::Z]);
+        assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(inner), "{nav}: with Z held the precomp opens");
     }
 }
 

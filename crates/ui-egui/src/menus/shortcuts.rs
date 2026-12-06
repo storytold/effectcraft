@@ -176,16 +176,15 @@ fn z_tap_swallows(app: &EffectcraftApp, ctx: &egui::Context, key: egui::Key, mod
     if key != egui::Key::Z {
         return false;
     }
-    if pressed && mods.any() {
-        // Cmd+Z and the like: no tap, so its release won't pick the Zoom tool, even when an
-        // earlier Z release never arrived (lost to a window-focus change or swallowed by a menu).
-        ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
-        return false;
-    }
     if !pressed {
         return !ctx.data_mut(|d| d.remove_temp::<bool>(z_tap_id())).unwrap_or(false);
     }
-    if !crate::panels::viewer::navigate::z_taps(app) {
+    // Every press starts afresh: a tap armed by an earlier press whose release never arrived (lost
+    // to a window-focus change or swallowed by a menu) is over, so this press's release can't
+    // complete it and run the shortcut a second time.
+    ctx.data_mut(|d| d.remove::<bool>(z_tap_id()));
+    if mods.any() || !crate::panels::viewer::navigate::z_taps(app) {
+        // Cmd+Z and the like, a 2D comp or the default setting: no tap. Z runs as it goes down.
         return false;
     }
     if app.dialog.is_none() {
