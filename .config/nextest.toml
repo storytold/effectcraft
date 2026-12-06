@@ -9,11 +9,14 @@ gpu = { max-threads = 1 }
 # in-process GPU locks cannot keep software adapters from competing and timing out on readback.
 # In ui-egui that is the display-pass and GPU-worker unit tests and the `it` modules that use
 # `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`); plain harnesses stay on the CPU.
+# `ui_crypto_pick` and `ui_viewer` are mostly plain harnesses, so only their device-making tests are named.
+# `gpu_test::lock` fails a test that takes it outside this group, so a missed one fails at once.
 [[profile.default.overrides]]
 filter = '''
 package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))
 | (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu::tests::|frames::tests::(the_accountant_trims_only_frames_in_ram|gpu_worker_routes_admit_display_readback_and_auto_effects)$)/))
-| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_3d|ui_blank_context_menus|ui_camera_tracker|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_crypto_pick|ui_env_light_gpu|ui_font_search|ui_gpu|ui_graph_theme|ui_guide_layers|ui_layer_source_picker|ui_marker_names|ui_media_browser_cache|ui_media_browser_copy_path|ui_menus|ui_panels|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_script_console|ui_script_render|ui_scriptui|ui_tabs|ui_theme_favorites|ui_viewer|ui_viewers|ui_visual_review|ui_web_gpu_storage|ui_web_job_gpu|ui_workflow_selection|viewer_geometry)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_3d|ui_blank_context_menus|ui_camera_tracker|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_font_search|ui_gpu|ui_graph_theme|ui_guide_layers|ui_layer_source_picker|ui_marker_names|ui_media_browser_cache|ui_media_browser_copy_path|ui_menus|ui_panels|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_script_console|ui_script_render|ui_scriptui|ui_tabs|ui_theme_favorites|ui_viewers|ui_visual_review|ui_web_gpu_storage|ui_web_job_gpu|ui_workflow_selection|viewer_geometry)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(ui_crypto_pick::picks_on_the_gpu_viewer|ui_viewer::(shape_drag_ghost_|a_layer_drag_moves_the_picture_while_the_button_is_down))/))
 '''
 test-group = 'gpu'
 
