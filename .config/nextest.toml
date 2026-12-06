@@ -5,12 +5,16 @@ nextest-version = "0.9.150"
 [test-groups]
 gpu = { max-threads = 1 }
 
-# Coverage runs each test in a separate process, so the GPU suite's in-process lock
-# cannot protect software adapters from competing devices and readback timeouts.
-# UI harnesses can create a device lazily when rendering a screenshot, so include
-# the whole UI package instead of an incomplete list of GPU-named tests.
+# Tests that make a wgpu device share one slot: nextest runs each test in its own process, so the
+# in-process GPU locks cannot keep software adapters from competing and timing out on readback.
+# In ui-egui that is the display-pass and GPU-worker unit tests and the `it` modules that use
+# `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`); plain harnesses stay on the CPU.
 [[profile.default.overrides]]
-filter = 'package(effectcraft-gpu) | package(effectcraft-ui-egui) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))'
+filter = '''
+package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))
+| (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu::tests::|frames::tests::(the_accountant_trims_only_frames_in_ram|gpu_worker_routes_admit_display_readback_and_auto_effects)$)/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_3d|ui_blank_context_menus|ui_camera_tracker|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_crypto_pick|ui_env_light_gpu|ui_font_search|ui_gpu|ui_graph_theme|ui_guide_layers|ui_layer_source_picker|ui_marker_names|ui_media_browser_cache|ui_media_browser_copy_path|ui_menus|ui_panels|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_script_console|ui_script_render|ui_scriptui|ui_tabs|ui_theme_favorites|ui_viewer|ui_viewers|ui_visual_review|ui_web_gpu_storage|ui_web_job_gpu|ui_workflow_selection|viewer_geometry)::/))
+'''
 test-group = 'gpu'
 
 # This sub-second test can stall indefinitely. Keep its assertions and surface the last
