@@ -343,7 +343,7 @@ fn merge_paths_saved_before_2175_keeps_the_group_paint() {
 /// A Merge Paths made now isn't upgraded: the saved-project
 /// compatibility above leaves new merges alone (#2175).
 #[test]
-fn new_merge_paths_has_keep_group_paint_off() {
+fn a_new_merge_paths_needs_no_upgrade() {
     let mut next = 1;
     let mut ids = Ids(&mut next);
     let merge = build::shape_simple_op(&mut ids, "merge").unwrap();

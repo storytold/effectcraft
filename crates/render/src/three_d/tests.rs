@@ -808,7 +808,7 @@ fn orbit_around_a_pivot_keeps_it_on_screen_and_turns_the_whole_camera() {
 
 /// Checks that Pan Under Cursor, unlike Pan Camera POI, falls back to the POI depth behind the camera.
 #[test]
-fn pan_under_cursor_keeps_the_grabbed_point_under_the_pointer() {
+fn pan_under_cursor_keeps_the_aim_and_scales_by_depth() {
     // A point nearer than the point of interest: Pan Camera POI moves it by less than the drag.
     let r0 = custom_rig();
     let at = r0.eye + (r0.poi - r0.eye) * 0.3 + vec3(40.0, 25.0, 0.0);

@@ -1793,7 +1793,7 @@ mod tests {
     }
 
     #[test]
-    fn sphere_to_plane_survives_tiny_cube_faces_and_empty_images() {
+    fn sphere_to_plane_keeps_the_size_of_tiny_images() {
         for (w, h) in [(2u32, 2u32), (1, 1), (3, 2)] {
             let img = sphere_img(w, h);
             for fmt in 0..PROJECTIONS.len() as u32 {

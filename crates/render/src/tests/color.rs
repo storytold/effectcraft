@@ -32,7 +32,7 @@ fn px(p: &Project, cid: ItemId) -> [f32; 4] {
 }
 
 #[test]
-fn add_clamps_in_8_and_16_but_not_32_bpc() {
+fn add_clamps_in_8_bpc_but_not_32() {
     for (depth, want) in [(BitDepth::Bpc8, 1.0), (BitDepth::Bpc32, 1.6)] {
         let (mut p, cid, _) = setup(depth);
         add_solid(&mut p, cid, [0.8, 0.8, 0.8], BlendMode::Normal, 100.0);
