@@ -3029,6 +3029,7 @@ name = "effectcraft-script"
 version = "0.26.0"
 dependencies = [
  "boa_engine",
+ "effectcraft-aep",
  "effectcraft-engine",
  "effectcraft-expr",
  "effectcraft-keyframe",

@@ -665,6 +665,15 @@ mod tests {
     }
 
     #[test]
+    fn effect_names_agree_with_the_aep_effect_map() {
+        for m in effectcraft_aep::container::effect_map::EFFECTS {
+            if let Some((_, name)) = EFFECTS.iter().find(|(id, _)| *id == m.effect) {
+                assert_eq!(*name, m.match_name, "{}", m.effect);
+            }
+        }
+    }
+
+    #[test]
     fn effect_names_round_trip() {
         for (id, m) in EFFECTS {
             assert_eq!(effect(id), *m);
