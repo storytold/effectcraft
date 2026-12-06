@@ -36,14 +36,17 @@ there have no names; reproduce locally for a readable backtrace.
 runs `missing_translations_report` with `--nocapture`, which prints the interface strings each
 language has no translation for. Those strings show in English; the report always passes.
 
-Direct nextest runs, including archived coverage shards, serialise `effectcraft-gpu`,
-`effectcraft-ui-egui`, `effectcraft-sam2` and the CLI adapter tests through the `gpu` test group
-in `.config/nextest.toml`. Their process-local mutexes cannot coordinate nextest's separate
-processes; competing software devices can time out during readback. UI harnesses can also
-create a device lazily when rendering a screenshot. This also reduces UI and SAM2 test
-parallelism in the normal gate. `cargo xtask ci` still runs the GPU library suite in one
-process to reuse its device. Group limits apply within one nextest invocation, not across
-separate invocations, and cannot prevent timeouts from other host workloads.
+Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu
+device through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`,
+`effectcraft-sam2`, the CLI adapter tests, and the ui-egui tests that use `gpu_test`
+(`.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`). Their process-local mutexes
+cannot coordinate nextest's separate processes; competing software devices can time out during
+readback. A ui-egui `it` test that can make a device (even only when a snapshot variable is set,
+or `#[ignore]`d) goes in that filter: by module when most of its tests do, by name otherwise.
+`gpu_test::lock` fails a test that takes it
+outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU library suite in one process to reuse its
+device. Group limits apply within one nextest invocation, not across separate invocations, and
+cannot prevent timeouts from other host workloads.
 
 Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
 modules are the files in `tests/it/`. Run one file with `cargo test -p <crate> --test it <module>::`
