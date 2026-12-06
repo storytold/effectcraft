@@ -126,25 +126,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// A vertical gradient fill (`top` → `bottom`) over `rect`.
-pub fn gradient_rect(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(rect.left_top(), top);
-    m.colored_vertex(rect.right_top(), top);
-    m.colored_vertex(rect.right_bottom(), bottom);
-    m.colored_vertex(rect.left_bottom(), bottom);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(m));
-}
-
 impl Tokens {
-    /// The gradient top colour for a fill (a little lighter), or the fill itself when gradients
-    /// are off.
-    pub fn grad_top(&self, c: Color32) -> Color32 {
-        if self.gradients { c.lerp_to_gamma(Color32::WHITE, 0.06) } else { c }
-    }
-
     /// The tokens a property's value fields use (#1306): with an expression driving the property
     /// (`expression`, [`Property::has_expression`]) its values show in the expression colour, red
     /// as in After Effects, hovered and dragged too; otherwise these tokens. For the values only:

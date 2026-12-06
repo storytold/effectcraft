@@ -23,14 +23,6 @@ pub fn is_video_program(path: &Path) -> bool {
     if cfg!(windows) { name.eq_ignore_ascii_case(&want) } else { name == want }
 }
 
-/// Only `helpers/` next to the executable (`Contents/Helpers` in a macOS bundle), never the
-/// settings folder, `EFFECTCRAFT_HELPER_PATH`, `PATH` or the current folder: a user-writable
-/// folder must not be able to supply the program that gets the GPU.
-pub fn find_video_helper() -> Option<PathBuf> {
-    let exe = std::env::current_exe().ok()?;
-    find_video_helper_in(exe.parent()?)
-}
-
 pub fn find_video_helper_in(exe_dir: &Path) -> Option<PathBuf> {
     let name = program_file_name();
     let mut dirs = vec![exe_dir.join("helpers")];
