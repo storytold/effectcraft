@@ -198,6 +198,20 @@ fn only_comp(p: &Value) -> Option<effectcraft_engine::project::ItemId> {
     m.get("comp")?.as_u64().map(effectcraft_engine::project::ItemId)
 }
 
+/// `agents.settings`: the agent settings and the link's state, or with params, saves them. Only the
+/// person may change them: an agent's request or input (`Session::command_gate`) is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
+    let changes = params.as_object().is_some_and(|p| !p.is_empty());
+    if changes && app.session.command_gate.is_some() {
+        return Err("Agents can't change the agent settings: only the person can, in Settings › AI Agents.".into());
+    }
+    match app.agents.as_mut() {
+        Some(agents) => agents.command(params),
+        None => Err("This window doesn't take agents (a Nightly session, or one without a settings folder).".into()),
+    }
+}
+
 /// Whether [`invoke`]'s result says the command waits on a dialog (a guard or a form deferred it
 /// until the user answers, `{"dialog": …}`).
 pub fn waits_on_dialog(result: &Value) -> bool {
@@ -207,6 +221,15 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == crate::agents::SETTINGS_COMMAND {
+        return agent_settings(app, &params);
+    }
+    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+    // check, so it is checked here; engine ids are checked when they run.
+    if effectcraft_engine::find_command(id).is_none() {
+        app.session.check_gate(id, &params)?;
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }

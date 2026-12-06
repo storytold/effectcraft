@@ -7,6 +7,7 @@ use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
 use crate::generate::value_noise;
+use crate::grain_shared::sampling_boxes;
 use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, premul, smoothstep, split, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
@@ -61,6 +62,9 @@ pub struct GrainLook {
     pub seed: u32,
     /// Color ▸ Red / Green / Blue Balance.
     pub balance: [f32; 3],
+    /// Application ▸ Channel Balance: `[channel][shadows, midtones, highlights]` multipliers of
+    /// the tonal weights.
+    pub channel_balance: [[f32; 3]; 3],
 }
 
 impl GrainLook {
@@ -87,6 +91,7 @@ impl GrainLook {
             frame: if smooth && ft.fract() != 0.0 { ft as f32 } else { ft.floor() as f32 },
             seed: (pr.f("animation/randomSeed") as i64 as u32) ^ ctx.seed.wrapping_mul(0x9e37),
             balance: ch("color/", "redBalance", "greenBalance", "blueBalance"),
+            channel_balance: crate::grain_shared::channel_balance(ctx),
         }
         .with_preset(pr.e("preset"))
     }
@@ -133,13 +138,14 @@ impl GrainLook {
         planes
     }
 
-    /// Tonal weight of the grain at straight colour `c` (Shadows / Midtones / Highlights around
-    /// the Midpoint).
-    pub(crate) fn weight(&self, c: [f32; 3]) -> f32 {
+    /// Tonal weight of the grain per channel at straight colour `c`: Shadows / Midtones /
+    /// Highlights around the Midpoint, each scaled by the channel's Application ▸ Channel
+    /// Balance (the same weight in every channel at the default balance of 1).
+    pub(crate) fn weights(&self, c: [f32; 3]) -> [f32; 3] {
         let l = luminance(c[0], c[1], c[2]).clamp(0.0, 1.0);
         let s = 1.0 - smoothstep(0.0, self.midpoint, l);
         let hi = smoothstep(self.midpoint, 1.0, l);
-        self.tones[0] * s + self.tones[1] * (1.0 - s - hi) + self.tones[2] * hi
+        self.channel_balance.map(|cb| (self.tones[0] * cb[0]) * s + (self.tones[1] * cb[1]) * (1.0 - s - hi) + (self.tones[2] * cb[2]) * hi)
     }
 
     /// Per-channel grain from the raw plane values `g` (Saturation, Tint).
@@ -174,20 +180,21 @@ impl GrainLook {
 }
 
 /// Grain control parameters shared by Add Grain and Match Grain, in Effect Controls order:
-/// (Tweaking, Color, Application, Animation).
+/// (Tweaking, Color, Application with its Channel Balance, Animation). Saved instances keep
+/// the order they were created with (properties are addressed by path, not position).
 pub(crate) fn grain_params() -> (Vec<crate::ParamSpec>, Vec<crate::ParamSpec>, Vec<crate::ParamSpec>, Vec<crate::ParamSpec>) {
     let mult = || slider(0.0, 10.0, 0.0, 2.0, 2);
     let tweaking = vec![
         p("tweaking/intensity", "Intensity", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
+        p("tweaking/size", "Size", num(1.0), slider(0.05, 100.0, 0.1, 10.0, 2)),
+        p("tweaking/softness", "Softness", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
+        p("tweaking/aspectRatio", "Aspect Ratio", num(1.0), slider(0.05, 20.0, 0.25, 4.0, 2)),
         p("tweaking/channelIntensities/redIntensity", "Red Intensity", num(1.0), mult()),
         p("tweaking/channelIntensities/greenIntensity", "Green Intensity", num(1.0), mult()),
         p("tweaking/channelIntensities/blueIntensity", "Blue Intensity", num(1.0), mult()),
-        p("tweaking/size", "Size", num(1.0), slider(0.05, 100.0, 0.1, 10.0, 2)),
         p("tweaking/channelSize/redSize", "Red Size", num(1.0), mult()),
         p("tweaking/channelSize/greenSize", "Green Size", num(1.0), mult()),
         p("tweaking/channelSize/blueSize", "Blue Size", num(1.0), mult()),
-        p("tweaking/softness", "Softness", num(0.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
-        p("tweaking/aspectRatio", "Aspect Ratio", num(1.0), slider(0.05, 20.0, 0.25, 4.0, 2)),
     ];
     let color = vec![
         p("color/monochromatic", "Monochromatic", Value::Bool(false), ParamUi::Checkbox),
@@ -198,13 +205,14 @@ pub(crate) fn grain_params() -> (Vec<crate::ParamSpec>, Vec<crate::ParamSpec>, V
         p("color/greenBalance", "Green Balance", num(1.0), mult()),
         p("color/blueBalance", "Blue Balance", num(1.0), mult()),
     ];
-    let application = vec![
+    let mut application = vec![
         p("application/blendingMode", "Blending Mode", Value::Enum(0), popup(&GRAIN_BLEND_MODES)),
         p("application/shadows", "Shadows", num(1.0), mult()),
         p("application/midtones", "Midtones", num(1.0), mult()),
         p("application/highlights", "Highlights", num(1.0), mult()),
         p("application/midpoint", "Midpoint", num(0.5), slider(0.0, 1.0, 0.0, 1.0, 2)),
     ];
+    application.extend(crate::grain_shared::channel_balance_params());
     let animation = vec![
         p("animation/animationSpeed", "Animation Speed", num(1.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
         p("animation/animateSmoothly", "Animate Smoothly", Value::Bool(true), ParamUi::Checkbox),
@@ -256,7 +264,7 @@ pub(crate) fn preview_compose(ctx: &EffectCtx, b: &mut Buf, orig: &Image) {
 
 /// How far the grain statistics read around a sample box: their high-pass subtracts a Gaussian
 /// of sigma 1.5, three box passes of radius 1 (`noise2::grain_stats_boxes`).
-const SAMPLE_REACH: usize = 3;
+pub(crate) const SAMPLE_REACH: usize = 3;
 
 /// Boxes (x, y, size in buffer px) where grain is sampled: the flattest of a grid of
 /// candidate boxes (real grain shows best where the picture has no detail). A box and the
@@ -338,23 +346,30 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let planes = look.planes(w, h, look.size * b.scale as f32, b.scale, 101);
     let amp = look.intensity * 0.25;
+    // Blend with Original: how much of the original each pixel takes back.
+    let back = crate::grain_shared::original_weight(ctx, &b, &orig);
     b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
         let (c, a) = unpremul(*px);
-        let weight = look.weight(c);
+        let weight = look.weights(c);
         if view == 1 {
-            // Blending Matte: where (and how strongly) the grain applies.
-            let v = weight.clamp(0.0, 1.0);
-            *px = [v, v, v, 1.0];
+            // Blending Matte: where (and how strongly, per channel) the grain applies.
+            let keep = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
+            let v = weight.map(|w| w.clamp(0.0, 1.0) * keep);
+            *px = [v[0], v[1], v[2], 1.0];
             return;
         }
         if a <= 0.0 {
             return;
         }
-        let raw = if look.mono { [planes[0].data[i]; 3] } else { [planes[0].data[i], planes[1].data[i], planes[2].data[i]] };
+        let at = |k: usize| planes.get(k).and_then(|pl| pl.data.get(i)).copied().unwrap_or(0.0);
+        let raw = if look.mono { [at(0); 3] } else { [at(0), at(1), at(2)] };
         let g = look.color(raw);
-        let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight));
+        let o = [0, 1, 2].map(|k| look.blend(c[k], g[k] * amp * look.channel_intensity[k] * weight[k]));
         *px = premul(o, a);
     });
+    if view != 1 {
+        crate::grain_shared::blend_back(&mut b, &orig, back.as_ref());
+    }
     if view == 0 {
         preview_compose(ctx, &mut b, &orig);
     }
@@ -493,24 +508,6 @@ fn dust_scratches(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// Remove Grain's Viewing Mode options.
 pub(crate) const REMOVE_GRAIN_VIEWS: [&str; 4] = ["Preview", "Noise Samples", "Blending Matte", "Final Output"];
 
-/// Grain sampling controls (Match Grain, Remove Grain): how many flat boxes of what size the
-/// grain is measured in.
-pub(crate) fn sampling_params() -> Vec<crate::ParamSpec> {
-    vec![
-        p("sampling/samplingProcess", "Sampling Process", Value::Enum(0), popup(&["Automatic"])),
-        p("sampling/numberOfSamples", "Number of Samples", num(80.0), slider(1.0, 500.0, 1.0, 200.0, 0)),
-        p("sampling/sampleSize", "Sample Size", num(9.0), slider(3.0, 64.0, 3.0, 32.0, 0)),
-        p("sampling/sampleBoxColor", "Sample Box Color", crate::col(1.0, 1.0, 0.0), ParamUi::Color),
-    ]
-}
-
-/// The sample boxes for the effect's Sampling settings.
-pub(crate) fn sampling_boxes(ctx: &EffectCtx, img: &Image, scale: f64) -> Vec<(usize, usize, usize)> {
-    let n = ctx.params.get("sampling/numberOfSamples").map(Value::as_f64).unwrap_or(80.0).clamp(1.0, 500.0) as usize;
-    let s = (ctx.params.get("sampling/sampleSize").map(Value::as_f64).unwrap_or(9.0) * scale).round().max(3.0) as usize;
-    sample_boxes(img, n, s)
-}
-
 /// The grain level (0.5..2) measured in the sample boxes of `img`.
 fn grain_level(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
     let st = crate::noise2::grain_stats_boxes(img, boxes);
@@ -519,9 +516,52 @@ fn grain_level(img: &Image, boxes: &[(usize, usize, usize)]) -> f32 {
 }
 
 /// Remove Grain's measured grain level for buffer `b` without Temporal Filtering (the GPU
-/// kernels' spatial pass, effectcraft-gpu `fx_noise`).
+/// kernels' spatial pass, effectcraft-gpu `fx_noise`), sampled at Sampling ▸ Source Frame.
 pub fn remove_grain_level(ctx: &EffectCtx, b: &Buf) -> f32 {
-    grain_level(&b.img, &sampling_boxes(ctx, &b.img, b.scale))
+    let other = crate::grain_shared::own_sample_frame(ctx, b);
+    let img = other.as_ref().unwrap_or(&b.img);
+    grain_level(img, &sampling_boxes(ctx, img, b.scale, b.offset))
+}
+
+/// Remove Grain's Channel Noise Reduction multipliers (1 for projects saved before them).
+const CHANNEL_NOISE_REDUCTION: [&str; 3] = [
+    "noiseReductionSettings/channelNoiseReduction/redNoiseReduction",
+    "noiseReductionSettings/channelNoiseReduction/greenNoiseReduction",
+    "noiseReductionSettings/channelNoiseReduction/blueNoiseReduction",
+];
+
+/// Fine Tuning ▸ Chroma Suppression: smooth the colour-difference planes (each channel minus
+/// the luminance) of `ch` by `amount` (0..5; above 1 the blur widens), luminance kept.
+fn suppress_chroma(ch: &mut [Plane; 4], amount: f32, r: usize) {
+    if amount <= 0.0 {
+        return;
+    }
+    let y = ch[0].zip_map(&ch[1], |r, g| r * 0.2126 + g * 0.7152).zip_map(&ch[2], |rg, b| rg + b * 0.0722);
+    let sigma = r as f64 * (1.0 + amount.max(1.0) as f64);
+    let t = amount.min(1.0);
+    for c in ch.iter_mut().take(3) {
+        let diff = c.zip_map(&y, |v, l| v - l);
+        let smooth = gauss_plane(&diff, sigma, sigma);
+        let mixed = diff.zip_map(&smooth, |d, s| d + (s - d) * t);
+        *c = y.zip_map(&mixed, |l, d| l + d);
+    }
+}
+
+/// Fine Tuning ▸ Clean Solid Areas: pull flat regions (little local deviation from a wide
+/// blur) further towards that blur, by `amount` (0..1).
+fn clean_solid_areas(ch: &mut [Plane; 4], amount: f32, r: usize) {
+    if amount <= 0.0 {
+        return;
+    }
+    let sigma = (3 * r) as f64;
+    let t = amount.min(1.0);
+    for c in ch.iter_mut().take(3) {
+        let wide = gauss_plane(c, sigma, sigma);
+        let dev = gauss_plane(&c.zip_map(&wide, |v, l| (v - l).abs()), sigma, sigma);
+        let pulled = c.zip_map(&wide, |v, l| l - v);
+        let flat = dev.zip_map(&pulled, |d, toward| toward * (1.0 - smoothstep(0.0, 0.03, d)) * t);
+        *c = c.zip_map(&flat, |v, k| v + k);
+    }
 }
 
 fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -529,14 +569,25 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = pr.f("noiseReductionSettings/noiseReduction") as f32;
     let um_amount = pr.f("unsharpMask/amount") as f32 / 100.0;
     let view = pr.get("viewingMode").map(|v| v.as_enum()).unwrap_or(3);
-    let boxes = sampling_boxes(ctx, &b.img, b.scale);
+    // Sampling ▸ Source Frame: the frame the grain is measured in (`None`: this one).
+    let sample = crate::grain_shared::own_sample_frame(ctx, &b);
+    let boxes = sampling_boxes(ctx, sample.as_ref().unwrap_or(&b.img), b.scale, b.offset);
     if view == 1 {
         let c = pr.get("sampling/sampleBoxColor").map(|v| v.as_color()).unwrap_or([1.0, 1.0, 0.0, 1.0]);
+        if let Some(img) = sample {
+            b.img = img;
+        }
         draw_boxes(&mut b.img, &boxes, c);
         return b;
     }
     if view == 2 {
-        b.img.data.iter_mut().for_each(|p| *p = [1.0, 1.0, 1.0, 1.0]);
+        // Blending Matte: where the noise reduction applies (white), less where Blend with
+        // Original brings the original back.
+        let back = crate::grain_shared::original_weight(ctx, &b, &b.img);
+        b.img.data.iter_mut().enumerate().for_each(|(i, p)| {
+            let v = 1.0 - back.as_ref().and_then(|k| k.data.get(i)).copied().unwrap_or(0.0);
+            *p = [v, v, v, 1.0];
+        });
         return b;
     }
     let temporal = pr.b("temporalFiltering/enabled");
@@ -575,19 +626,24 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
             });
         }
         if amt <= 0.0 && um_amount <= 0.0 {
-            if view == 0 {
-                preview_compose(ctx, &mut b, &before);
-            }
+            finish_remove_grain(ctx, &mut b, &before, view);
             return b;
         }
     }
-    // The grain level measured in the sample boxes scales the smoothing.
-    let level = grain_level(&b.img, &boxes);
+    // The grain level measured in the sample boxes scales the smoothing. A fixed Source Frame
+    // that is this frame is measured before Temporal Filtering, as it is from other frames
+    // (`self_at` gives the effect's input); Source Frame −1 (older projects) after it.
+    let fixed_now = crate::grain_shared::fixed_source_frame(ctx).then_some(&before);
+    let level = grain_level(sample.as_ref().or(fixed_now).unwrap_or(&b.img), &boxes);
     let passes = pr.f("noiseReductionSettings/passes").round().clamp(1.0, 8.0) as usize;
     let multichannel = pr.e("noiseReductionSettings/mode") == 0;
     let texture = (pr.f("fineTuning/texture") as f32).clamp(0.0, 1.0);
-    let r = (2.0 * b.scale).round().max(1.0) as usize;
-    let eps = (0.02 * amt * level).powi(2);
+    let fine = |id: &str, d: f64| pr.get(id).map(Value::as_f64).filter(|v| v.is_finite()).unwrap_or(d);
+    // Fine Tuning ▸ Noise Size Bias: −1..1 halves..doubles the filter radius.
+    let bias = fine("fineTuning/noiseSizeBias", 0.0).clamp(-1.0, 1.0);
+    let r = (2.0 * b.scale * bias.exp2()).round().clamp(1.0, 4096.0) as usize;
+    // Channel Noise Reduction scales each channel's smoothing.
+    let eps = CHANNEL_NOISE_REDUCTION.map(|id| (0.02 * amt * level * fine(id, 1.0).max(0.0) as f32).powi(2));
     let orig = split(&b.img);
     let mut ch = orig.clone();
     if amt > 0.0 {
@@ -598,13 +654,19 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let (w, h) = (ch[0].w, ch[0].h);
                 Plane { w, h, data: (0..w * h).map(|i| luminance(ch[0].data[i], ch[1].data[i], ch[2].data[i])).collect() }
             });
-            for c in ch.iter_mut().take(3) {
+            for (c, &e) in ch.iter_mut().take(3).zip(eps.iter()) {
+                // A channel with no noise reduction is left as it is.
+                if e <= 0.0 {
+                    continue;
+                }
                 *c = match &guide {
-                    Some(g) => guided_filter(g, c, r, eps),
-                    None => guided_filter(c, c, r, eps),
+                    Some(g) => guided_filter(g, c, r, e),
+                    None => guided_filter(c, c, r, e),
                 };
             }
         }
+        suppress_chroma(&mut ch, fine("fineTuning/chromaSuppression", 0.0).max(0.0) as f32, r);
+        clean_solid_areas(&mut ch, fine("fineTuning/cleanSolidAreas", 0.0).max(0.0) as f32, r);
         // Texture: let some of the removed fine detail back through.
         if texture > 0.0 {
             for k in 0..3 {
@@ -630,10 +692,17 @@ fn remove_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
         p[3] = a;
     });
     b.img = out;
-    if view == 0 {
-        preview_compose(ctx, &mut b, &before);
-    }
+    finish_remove_grain(ctx, &mut b, &before, view);
     b
+}
+
+/// Remove Grain's last steps: Blend with Original, then the Preview Region (Preview mode).
+fn finish_remove_grain(ctx: &EffectCtx, b: &mut Buf, before: &Image, view: u32) {
+    let back = crate::grain_shared::original_weight(ctx, b, before);
+    crate::grain_shared::blend_back(b, before, back.as_ref());
+    if view == 0 {
+        preview_compose(ctx, b, before);
+    }
 }
 
 // ---- Noise Alpha / Noise HLS ----
@@ -783,7 +852,12 @@ pub fn specs() -> Vec<EffectSpec> {
             let (tweaking, color, application, animation) = grain_params();
             let head =
                 vec![p("viewingMode", "Viewing Mode", Value::Enum(2), popup(&ADD_GRAIN_VIEWS)), p("preset", "Preset", Value::Enum(0), popup(&GRAIN_PRESETS))];
-            spec("ec.noise.addgrain", "Add Grain", [head, preview_params(), tweaking, color, application, animation].into_iter().flatten().collect(), add_grain)
+            spec(
+                "ec.noise.addgrain",
+                "Add Grain",
+                [head, preview_params(), tweaking, color, application, animation, crate::grain_shared::blend_params()].into_iter().flatten().collect(),
+                add_grain,
+            )
         },
         spec(
             "ec.noise.median",
@@ -814,15 +888,22 @@ pub fn specs() -> Vec<EffectSpec> {
                     p("noiseReductionSettings/noiseReduction", "Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 5.0, 2)),
                     p("noiseReductionSettings/passes", "Passes", num(1.0), slider(1.0, 8.0, 1.0, 4.0, 0)),
                     p("noiseReductionSettings/mode", "Mode", Value::Enum(0), popup(&["Multichannel", "Single Channel"])),
+                    p(CHANNEL_NOISE_REDUCTION[0], "Red Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
+                    p(CHANNEL_NOISE_REDUCTION[1], "Green Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
+                    p(CHANNEL_NOISE_REDUCTION[2], "Blue Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
+                    p("fineTuning/chromaSuppression", "Chroma Suppression", num(0.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
                     p("fineTuning/texture", "Texture", num(0.0), slider(0.0, 1.0, 0.0, 1.0, 2)),
-                    p("unsharpMask/amount", "Amount", num(0.0), slider(0.0, 500.0, 0.0, 200.0, 1)),
-                    p("unsharpMask/radius", "Radius", num(1.0), slider(0.1, 100.0, 0.1, 10.0, 1)),
-                    p("unsharpMask/threshold", "Threshold", num(0.0), slider(0.0, 255.0, 0.0, 255.0, 0)),
+                    p("fineTuning/noiseSizeBias", "Noise Size Bias", num(0.0), slider(-1.0, 1.0, -1.0, 1.0, 2)),
+                    p("fineTuning/cleanSolidAreas", "Clean Solid Areas", num(0.0), slider(0.0, 1.0, 0.0, 1.0, 2)),
                     p("temporalFiltering/enabled", "Enabled", Value::Bool(false), ParamUi::Checkbox),
                     p("temporalFiltering/amount", "Amount", num(100.0), pct()),
                     p("temporalFiltering/motionSensitivity", "Motion Sensitivity", num(0.5), slider(0.0, 1.0, 0.0, 1.0, 2)),
+                    p("unsharpMask/amount", "Amount", num(0.0), slider(0.0, 500.0, 0.0, 200.0, 1)),
+                    p("unsharpMask/radius", "Radius", num(1.0), slider(0.1, 100.0, 0.1, 10.0, 1)),
+                    p("unsharpMask/threshold", "Threshold", num(0.0), slider(0.0, 255.0, 0.0, 255.0, 0)),
                 ],
-                sampling_params(),
+                crate::grain_shared::sampling_params(false),
+                crate::grain_shared::blend_params(),
             ]
             .into_iter()
             .flatten()

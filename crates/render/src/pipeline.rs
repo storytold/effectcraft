@@ -1565,6 +1565,19 @@ impl<'a> Renderer<'a> {
         Some((buf, key, files))
     }
 
+    /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
+    /// layer cache, so asking again for an unchanged input is a lookup. `false` for inputs it
+    /// renders every time: precomps (a whole nested composition), adjustment layers, layers whose
+    /// effects read other times, and any input when the renderer has no cache.
+    ///
+    /// Callers that render an uncacheable input off the UI thread (the Puppet overlay, the Layer
+    /// panel) decide by this, so it asks [`Self::whole_layer_input_key`] — the key
+    /// [`Self::layer_input`] itself goes on to use — rather than deriving the answer a second
+    /// time alongside it.
+    pub fn layer_input_cacheable(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> bool {
+        Renderer { whole_raster: true, ..*self }.whole_layer_input_key(ctx, layer, effects).is_some()
+    }
+
     /// A layer's input at the context time: source → masks → its first `effects` effects
     /// (what Time effects read at neighbouring times), in effect space (see [`effect_bounds`]):
     /// what effect `effects` sees. Served from / stored in the layer cache under its own key,
@@ -1574,11 +1587,21 @@ impl<'a> Renderer<'a> {
         Renderer { whole_raster: true, ..*self }.whole_layer_input(ctx, layer, effects)
     }
 
-    fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
+    /// The layer cache key [`Self::whole_layer_input`] keeps its buffer under, `None` when the
+    /// input is not kept and so renders every time. The one place that question is answered:
+    /// [`Self::layer_input_cacheable`] asks it instead of deriving the key a second time, which
+    /// had already fallen behind this one (the part-read footage filter of #3271 and the content
+    /// key were added here only — today neither changes the answer, since `whole_raster` turns
+    /// the footage filter off and the content key keeps every key `input_key` gives).
+    fn whole_layer_input_key(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<u64> {
         let key = self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects));
         // (a footage layer read in part is never kept under a whole layer's key, #3271)
         let key = key.filter(|_| !self.reads_footage_rows(ctx, layer));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+    }
+
+    fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
+        let key = self.whole_layer_input_key(ctx, layer, effects);
         if let Some((b, _)) = self.cached(key) {
             return Some(b);
         }
