@@ -245,6 +245,12 @@ pub(crate) fn analysis_times(comp: &effectcraft_project::Comp, layer: &Layer, li
 
 /// Whether `times` (from [`analysis_times`]) stopped at the cap with layer frames left over, so
 /// the analysis would cover only the start of the layer.
+/// Why an analysis of a layer past [`MAX_ANALYSIS_FRAMES`] does not start: a queued automatic
+/// re-analysis reports it too (see `poll_warp`).
+pub(crate) fn too_long_error() -> String {
+    format!("the layer is longer than {MAX_ANALYSIS_FRAMES} frames: trim it before analysing")
+}
+
 pub(crate) fn analysis_truncated(comp: &effectcraft_project::Comp, layer: &Layer, times: &[Tick]) -> bool {
     times.len() >= MAX_ANALYSIS_FRAMES && times.last().is_some_and(|&t| t + comp.frame_duration() < layer.out_point.min(comp.duration))
 }
@@ -304,7 +310,7 @@ impl Session {
             return Err("the layer must be at least two frames long".into());
         }
         if analysis_truncated(c, l, &times) {
-            return Err(format!("the layer is longer than {MAX_ANALYSIS_FRAMES} frames: trim it before analysing"));
+            return Err(too_long_error());
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
         let detailed = g.prop("advanced/detailedAnalysis").is_some_and(|p| p.value.as_bool());
@@ -406,8 +412,13 @@ impl Session {
         if auto && self.warp_job.is_none() && self.offloaded(JobKind::Warp).is_none() {
             while let Some((c, l, e)) = self.warp_pending.first().copied() {
                 self.warp_pending.remove(0);
-                if self.start_warp(c, l, e, false).is_ok() {
-                    return true;
+                match self.start_warp(c, l, e, false) {
+                    Ok(_) => return true,
+                    // A layer gone or changed since it was queued has nothing to say; one too long does.
+                    Err(err) if err == crate::warp::too_long_error() => {
+                        self.events.push(Event::Toast { message: format!("Warp Stabilizer: {err}"), error: true });
+                    }
+                    Err(_) => {}
                 }
             }
         }

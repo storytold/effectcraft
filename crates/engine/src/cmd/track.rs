@@ -459,6 +459,10 @@ fn analyze(s: &mut Session, p: &V) -> Result<V> {
     s.state.current_track = Some((lid, uid));
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_track(work, uid, dir, wait).map_err(EngineError::Other)?;
+    if truncated {
+        let message = format!("Tracking stops after {} frames: track again from the last tracked frame to go further", crate::warp::MAX_ANALYSIS_FRAMES);
+        s.events.push(crate::Event::Toast { message, error: false });
+    }
     let prog = s.track_progress();
     Ok(json!({
         "frames": times.len() - 1,

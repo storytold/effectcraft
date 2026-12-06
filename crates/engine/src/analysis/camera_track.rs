@@ -333,7 +333,7 @@ impl Session {
             return Err("the layer must be at least two frames long".into());
         }
         if analysis_truncated(c, l, &times) {
-            return Err(format!("the layer is longer than {} frames: trim it before analysing", crate::warp::MAX_ANALYSIS_FRAMES));
+            return Err(crate::warp::too_long_error());
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
         let params = static_params(g);
@@ -469,8 +469,13 @@ impl Session {
         if auto && self.camera_job.is_none() && self.offloaded(JobKind::Camera).is_none() {
             while let Some((c, l, e)) = self.camera_pending.first().copied() {
                 self.camera_pending.remove(0);
-                if self.start_camera(c, l, e, false).is_ok() {
-                    return true;
+                match self.start_camera(c, l, e, false) {
+                    Ok(_) => return true,
+                    // A layer gone or changed since it was queued has nothing to say; one too long does.
+                    Err(err) if err == crate::warp::too_long_error() => {
+                        self.events.push(Event::Toast { message: format!("3D Camera Tracker: {err}"), error: true });
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -528,7 +533,9 @@ pub fn placed(project: &Project, cid: ItemId, lid: LayerId, uid: Uid) -> Option<
     let comp = project.comp(cid)?;
     let layer = comp.layer(lid)?;
     let g = layer.props.find_group(uid).filter(|g| is_tracker(g))?;
-    let solve = ct::solve(&static_params(g))?;
+    // A stored solve longer than any analysis makes (an older or edited project) is not placed
+    // cut short: its later frames would be dropped without a word.
+    let solve = ct::solve(&static_params(g)).filter(|s| s.frames.len() <= crate::warp::MAX_ANALYSIS_FRAMES)?;
     let scale = layer_scale(project, cid, layer);
     let k0 = solve.first_solved()?;
     let comp_size = [comp.width as f64, comp.height as f64];

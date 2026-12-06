@@ -193,6 +193,10 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.mask_track_method = method;
     let wait = b_p(p, "wait").unwrap_or(false);
     s.start_mask_track(work, uid, dir, wait).map_err(EngineError::Other)?;
+    if truncated {
+        let message = format!("Tracking stops after {} frames: track again from the last tracked frame to go further", crate::warp::MAX_ANALYSIS_FRAMES);
+        s.events.push(crate::Event::Toast { message, error: false });
+    }
     let prog = s.mask_track_progress();
     Ok(json!({
         "mask": uid,
