@@ -133,15 +133,16 @@ fn fxw_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
     let distorted = fxw_centre(p) - c;
     let h = P.f[0].zw;
     // Undo the perspective scales in reverse order, as in the CPU inverse. Squeeze
-    // ends at the zero-width tip. Only the centre can sample the collapsed edge.
+    // ends at the zero-width tip (vd / layer y when the axis is horizontal, hd / layer x
+    // when it is vertical). Only the centre can sample the collapsed edge.
     let x_scale = 1.0 + P.f[1].z * (distorted.y / h.y);
-    if ((P.u[0].y == 13u && x_scale < 0.0) || (x_scale == 0.0 && distorted.x != 0.0)) {
+    if ((P.u[0].y == 13u && P.u[0].z == 0u && x_scale < 0.0) || (x_scale == 0.0 && distorted.x != 0.0)) {
         textureStore(out, p, vec4<f32>(0.0));
         return;
     }
     let x = distorted.x / select(x_scale, 1.0, x_scale == 0.0);
     let y_scale = 1.0 + P.f[1].y * (x / h.x);
-    if (y_scale == 0.0 && distorted.y != 0.0) {
+    if ((P.u[0].y == 13u && P.u[0].z != 0u && y_scale < 0.0) || (y_scale == 0.0 && distorted.y != 0.0)) {
         textureStore(out, p, vec4<f32>(0.0));
         return;
     }

@@ -250,6 +250,23 @@ fn warp_squeeze_ends_in_a_centred_tip() {
 }
 
 #[test]
+fn warp_squeeze_vertical_axis_tip_uses_horizontal_distortion() {
+    let im = Image::filled(64, 65, [1.0; 4]);
+    for (distortion, tip_x) in [(-100.0, 64.0), (-80.0, 72.0)] {
+        let settings = [("warpStyle", Value::Enum(13)), ("warpAxis", Value::Enum(1)), ("bend", num(100.0)), ("horizontalDistortion", num(distortion))];
+        let out = run("ec.distort.warp", &settings, im.clone(), &[]);
+        assert!(alpha_at(&out, [tip_x - 7.5, 31.5]) > 0.99, "the shape should be wider before the tip");
+        assert!(alpha_at(&out, [tip_x - 0.5, 32.5]) > 0.99, "the tip should be visible at the centre");
+        let (col, _) = out.to_px([tip_x - 0.5, 0.0]);
+        let w = out.img.width as usize;
+        let col = col as usize;
+        let tip = (0..out.img.height as usize).filter(|&row| out.img.data[row * w + col][3] > 0.0).count();
+        assert_eq!(tip, 1, "the tip should be one pixel tall at {distortion}");
+        assert!(out.img.data.chunks_exact(w).all(|row| row[col + 1..].iter().all(|px| px[3] == 0.0)), "content folded beyond the tip at {distortion}");
+    }
+}
+
+#[test]
 fn warp_strength_zero_is_identity() {
     let im = img(32, 24);
     let settings = [("warpStyle", Value::Enum(13)), ("bend", num(0.0)), ("horizontalDistortion", num(0.0)), ("verticalDistortion", num(0.0))];

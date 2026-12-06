@@ -814,12 +814,18 @@ fn warp_inverse(ctx: &EffectCtx, b: &Buf, [w, h]: [u32; 2]) -> impl Fn(f64, f64)
         // Undo the vertical and horizontal perspective scales in reverse order. Solving
         // them directly keeps the bend's Newton iterations away from the perspective folds.
         let dy = y - c.1;
-        let taper = 1.0 + vd * (dy / hy);
-        if style == 13 && taper < 0.0 {
-            return None; // Squeeze ends at the tip, before the scale would mirror the image.
+        let x_scale = 1.0 + vd * (dy / hy);
+        // Squeeze ends at the tip (the style's v-end): the vd scale when the warp axis is horizontal,
+        // the hd scale when it is vertical, before the scale would mirror the image.
+        if style == 13 && !vertical && x_scale < 0.0 {
+            return None;
         }
-        let dx = warp_unscale(x - c.0, taper)?;
-        let dy = warp_unscale(dy, 1.0 + hd * (dx / hx))?;
+        let dx = warp_unscale(x - c.0, x_scale)?;
+        let y_scale = 1.0 + hd * (dx / hx);
+        if style == 13 && vertical && y_scale < 0.0 {
+            return None;
+        }
+        let dy = warp_unscale(dy, y_scale)?;
         let (x, y) = (c.0 + dx, c.1 + dy);
         if k == 0.0 {
             return source_point(x, y);
