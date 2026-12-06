@@ -175,15 +175,17 @@ need the running app's frontend dispatcher: complete menu access requires the ap
 channel or an attached MCP bridge. Headless MCP sessions expose supported engine commands,
 but not UI-only commands or bridge-only `ui_*` tools.
 
-- **MCP server:** `effectcraft-cli mcp` speaks the Model Context Protocol over stdio, headless
-  or bridged to the running app (`--bridge 9877`). Tools cover commands, the project and property
+- **MCP server:** `effectcraft-cli mcp` speaks the Model Context Protocol over stdio. It drives
+  the open window while the ArtCraft Launcher's Settings › AI agents switch lets agents use
+  EffectCraft, runs headless while it doesn't, and follows the closed-app choice while EffectCraft is closed ([docs/agents.md](docs/agents.md#agents-in-the-open-window)). Tools cover commands, the project and property
   tree, keyframes and rendered frames. This repository ships a ready [`.mcp.json`](.mcp.json).
 - **Command line:** one-shot calls with JSON output, for example
   `effectcraft-cli set Main '#1' transform/position '[100,360]' --time 0 main.ecproj --save`
   or `effectcraft-cli render --comp Main --out main.mp4`, or
   `effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json"}' main.ecproj`.
 - **Control channel:** `effectcraft --control 9877` accepts JSON lines to run commands, inspect
-  and click any widget by its automation id, and take screenshots.
+  and click any widget by its automation id, and take screenshots. Each connection signs in with a
+  per-launch token the app keeps in its settings folder; `effectcraft-cli --bridge 9877` reads it.
 
 See [docs/agents.md](docs/agents.md) and [docs/control-protocol.md](docs/control-protocol.md).
 
@@ -217,10 +219,11 @@ cargo run --release -p effectcraft-cli -- render --out intro.mp4    # render the
 cargo xtask web --serve 8765                # the browser build on http://127.0.0.1:8765/ (docs/web.md)
 ```
 
-New to it? [docs/footage.md](docs/footage.md) covers importing footage and image sequences and
+New to it? [docs/photocraft-import.md](docs/photocraft-import.md) describes PhotoCraft composites and saved layer pixels.
+[docs/footage.md](docs/footage.md) covers importing footage and image sequences and
 Interpret Footage.
 
-To work on it: `cargo test --workspace`, and `cargo xtask ci` before every commit (format, lints,
+To work on it: `cargo test --workspace`, and the checks for the crates you changed (`cargo xtask ci --affected`; the full `cargo xtask ci` covers format, lints,
 tests, layering, asset attribution and the WebAssembly build). See [CONTRIBUTING.md](CONTRIBUTING.md),
 [docs/architecture.md](docs/architecture.md) and [docs/testing.md](docs/testing.md).
 

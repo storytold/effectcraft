@@ -586,15 +586,41 @@ fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let kind = ctx.params.e("type");
     let off = ctx.params.f("angleOffset").to_radians();
     let soft = ctx.params.f("mapSoftness").max(0.0) * 0.5 * b.scale;
-    let map = gauss_plane(&Plane::from_image(&b.img, plum), soft, soft);
+    // Vector Map: the layer whose Property drives the blur (none: this layer; Luminance as it
+    // always was, from the premultiplied pixels).
+    let prop = crate::util::src_at(ctx.params.e("property"));
+    let map_img = crate::util::layer_or_self(ctx, &b, "vectorMap", true, true);
+    let raw = Plane::from_image(&map_img, |px| {
+        if matches!(prop, crate::util::Src::Luminance) {
+            return plum(px);
+        }
+        let (c, a) = unpremul(px);
+        crate::util::pick(prop, c, a) * if matches!(prop, crate::util::Src::Alpha) { 1.0 } else { a }
+    });
+    let map = gauss_plane(&raw, soft, soft);
     let src = b.img.clone();
     let (w, h) = (map.w as i64, map.h as i64);
+    // The map's slope; Ridge Smoothness softens it so the blur direction changes gradually.
+    let mut gxp = Plane::new(map.w, map.h);
+    let mut gyp = Plane::new(map.w, map.h);
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) as usize;
+            gxp.data[i] = (map.get_clamped((x + 1).min(w - 1), y) - map.get_clamped((x - 1).max(0), y)) * 0.5;
+            gyp.data[i] = (map.get_clamped(x, (y + 1).min(h - 1)) - map.get_clamped(x, (y - 1).max(0))) * 0.5;
+        }
+    }
+    let ridge = ctx.params.f("ridgeSmoothness").max(0.0) * 0.5 * b.scale;
+    if ridge > 0.05 {
+        gxp = gauss_plane(&gxp, ridge, ridge);
+        gyp = gauss_plane(&gyp, ridge, ridge);
+    }
     b.img.rows_mut().for_each(|(y, row)| {
         let y = y as i64;
         for (x, o) in row.iter_mut().enumerate() {
             let x = x as i64;
-            let gx = (map.get_clamped((x + 1).min(w - 1), y) - map.get_clamped((x - 1).max(0), y)) * 0.5;
-            let gy = (map.get_clamped(x, (y + 1).min(h - 1)) - map.get_clamped(x, (y - 1).max(0))) * 0.5;
+            let gx = gxp.get_clamped(x, y);
+            let gy = gyp.get_clamped(x, y);
             let mag = (gx * gx + gy * gy).sqrt() as f64;
             let m = map.get_clamped(x, y) as f64;
             let (ang, len) = match kind {
@@ -647,10 +673,13 @@ fn cross_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if rx == 0 && ry == 0 {
         return b;
     }
-    if !ctx.adjustment {
+    // Repeat Edge Pixels extends the layer's edge pixels instead of letting the blur fade out
+    // (and so does not grow the layer).
+    let repeat_edge = ctx.params.b("repeatEdge");
+    if !ctx.adjustment && !repeat_edge {
         b.pad((rx.max(ry) * 3) as u32 + 1);
     }
-    let repeat = ctx.adjustment;
+    let repeat = ctx.adjustment || repeat_edge;
     let hz = effectcraft_raster::box_blur(&b.img, rx, 0, 3, repeat);
     let vt = effectcraft_raster::box_blur(&b.img, 0, ry, 3, repeat);
     let mode = ctx.params.e("transferMode");
@@ -764,6 +793,9 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("type", "Type", Value::Enum(0), popup(&["Natural", "Constant Length", "Perpendicular", "Direction Center", "Direction Fading"])),
                 p("amount", "Amount", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("angleOffset", "Angle Offset", num(0.0), ParamUi::Angle),
+                p("ridgeSmoothness", "Ridge Smoothness", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
+                p("vectorMap", "Vector Map", Value::Layer(None), ParamUi::Layer),
+                p("property", "Property", Value::Enum(4), popup(&crate::util::SRC_NAMES[..8])),
                 p("mapSoftness", "Map Softness", num(15.0), slider(0.0, 100.0, 0.0, 100.0, 1)),
             ],
             vector_blur,
@@ -784,6 +816,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("radiusX", "Radius X", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("radiusY", "Radius Y", num(10.0), slider(0.0, 500.0, 0.0, 100.0, 1)),
                 p("transferMode", "Transfer Mode", Value::Enum(0), popup(&["Blend", "Add", "Screen", "Lighten"])),
+                p("repeatEdge", "Repeat Edge Pixels", Value::Bool(false), ParamUi::Checkbox),
             ],
             cross_blur,
         ),

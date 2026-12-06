@@ -325,9 +325,27 @@ fn expr_focus_id() -> egui::Id {
     egui::Id::unique("tl-expr-focus")
 }
 
+/// Asks the expression editor of property `prop` to take the keyboard when the Timeline next
+/// draws it, selecting `select` (counts of characters before the end).
 fn focus_expression(ctx: &egui::Context, prop: u64, select: [usize; 2]) {
     let pass = ctx.cumulative_pass_nr();
     ctx.data_mut(|d| d.insert_temp(expr_focus_id(), ExprFocus { prop, select, pass }));
+    // The editor takes it in a later pass: make sure one comes without waiting for input.
+    ctx.request_repaint();
+}
+
+/// After a `prop.setExpression` toggle of `prop` was queued (an Alt-click on its stopwatch, in the
+/// Timeline or in Effect Controls): adding one, its editor opens, comes into view and takes the
+/// keyboard with the new expression selected (#1072, #1460); removing it, a pending request for
+/// its editor goes, as nothing is left to take the keyboard.
+pub(crate) fn expression_toggled(app: &mut EffectcraftApp, ctx: &egui::Context, prop: &Property) {
+    let uid = prop.uid;
+    if prop.expr.is_none() {
+        app.ui.timeline.expr_closed.remove(&uid);
+        focus_expression(ctx, uid, [usize::MAX, 0]);
+    } else if ctx.data(|d| d.get_temp::<ExprFocus>(expr_focus_id())).is_some_and(|f| f.prop == uid) {
+        ctx.data_mut(|d| d.remove::<ExprFocus>(expr_focus_id()));
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1732,8 +1750,10 @@ struct Rw {
     empty_rect: Rect,
     empty: egui::Response,
     outline_empty: egui::Response,
+    /// The selection the rows show: the engine's, or a box's preview while one is dragged.
     selected: Vec<LayerId>,
     sel_keys: Vec<effectcraft_engine::KeyRef>,
+    sel_props: Vec<(LayerId, u64)>,
     ui_actions: Vec<UiAct>,
     hit_rows: Vec<(Rect, Row)>,
     dim_hits: Vec<(u64, Vec<Rect>)>,
@@ -1941,6 +1961,7 @@ fn begin_rows(app: &mut EffectcraftApp, ui: &mut egui::Ui, tl: Tl) -> Rw {
         outline_empty,
         selected: app.session.state.selected_layers.clone(),
         sel_keys: app.session.state.selected_keys.clone(),
+        sel_props: app.session.state.selected_props.clone(),
         ui_actions: Vec::new(),
         hit_rows: Vec::new(),
         dim_hits: Vec::new(),
@@ -1963,6 +1984,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         return;
     };
     let Some(comp) = app.session.project.comp_arc(cid) else { return };
+    let watch = super::drag_preview::DragWatch::begin(app);
     let mut tl = layout(app, ui, rect, cid, &comp);
     let g = &mut tl;
     if !ui.input(|i| i.pointer.primary_down()) {
@@ -2022,7 +2044,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     drop_targets(app, ui, g);
     let Rw { tl, ui_actions, .. } = rw;
     apply_ui_acts(app, &tl.comp, ui_actions);
-    apply_actions(app, ui, &tl.ctx, tl.actions);
+    apply_actions(app, &tl.ctx, tl.actions);
+    watch.end(app, &tl.ctx);
 }
 
 /// Applies the UI-only changes the frame collected (twirls, time, ending an undo merge).
@@ -2081,11 +2104,7 @@ fn apply_ui_acts(app: &mut EffectcraftApp, comp: &Comp, ui_actions: Vec<UiAct>) 
 }
 
 /// Runs the commands the frame collected through [`crate::menus::invoke`].
-fn apply_actions(app: &mut EffectcraftApp, ui: &mut egui::Ui, ctx: &egui::Context, actions: Vec<(String, serde_json::Value)>) {
-    if ui.input(|i| i.pointer.primary_down()) && actions.iter().any(|(id, _)| id == "prop.set") {
-        app.ui.viewer.property_interacting = true;
-        ctx.request_repaint();
-    }
+fn apply_actions(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Vec<(String, serde_json::Value)>) {
     for (id, params) in actions {
         if id == "__endMerge" {
             app.session.history.merge_key = None;
@@ -3600,7 +3619,7 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> String
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected
     // property rows.
-    let sel_group = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_group = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -3755,10 +3774,10 @@ fn group_mask_mode(ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
             actions.push(("layer.setMask".into(), json!({"layer": layer.id.0, "mask": uid, "mode": opts[i]})));
         }
         let ir = Rect::from_min_size(pos2(mr.max.x + 8.0, cy - 8.0), vec2(16.0, 16.0));
-        if widgets::checkbox(ui, ir, inverted, &t, egui::Id::unique(("minv", uid))).changed() {
+        let label = lp.text(pos2(ir.max.x + 4.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Inverted"), Tokens::ui(11.0), t.text_dim);
+        if widgets::checkbox_labelled(ui, ir, label, inverted, &t, egui::Id::unique(("minv", uid))).changed() {
             actions.push(("layer.setMask".into(), json!({"layer": layer.id.0, "mask": uid, "inverted": !inverted})));
         }
-        lp.text(pos2(ir.max.x + 4.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Inverted"), Tokens::ui(11.0), t.text_dim);
     }
 }
 
@@ -3921,7 +3940,7 @@ fn expr_controls(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &R
     let cy = rc.cy;
     let ri = rc.ri;
     let RowKind::Expr { uid, .. } = &rc.row.kind else { return };
-    let sel_prop = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_prop = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -4054,7 +4073,10 @@ fn expr_editor_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc:
     gp.rect_filled(Rect::from_min_max(pos2(graph_x0, r.min.y), r.max), 0.0, t.expr_bg);
     let er = Rect::from_min_max(pos2(graph_x0 + 8.0, r.min.y + 3.0), pos2(rect.max.x - 14.0, r.max.y - 3.0));
     let mut buf: String = ctx.data(|d| d.get_temp(buf_id)).unwrap_or_else(|| ex.text.clone());
-    if let Some(f) = ctx.data(|d| d.get_temp::<ExprFocus>(expr_focus_id())).filter(|f| f.prop == *uid) {
+    // Not in the pass it was asked for in: a click that asked for it from another panel (an
+    // Alt-click on a stopwatch in Effect Controls, drawn before the Timeline) would take the
+    // keyboard straight back as a click elsewhere (#1460).
+    if let Some(f) = ctx.data(|d| d.get_temp::<ExprFocus>(expr_focus_id())).filter(|f| f.prop == *uid && ctx.cumulative_pass_nr() > f.pass) {
         // Asked for once (a pick whip put a reference in, or an Alt-click added the
         // expression): editing starts in the expression as it is now.
         ctx.data_mut(|d| d.remove::<ExprFocus>(expr_focus_id()));
@@ -4114,7 +4136,7 @@ fn prop_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>, prop: &Pro
     let uid = &prop.uid;
 
     app.auto.add(&format!("timeline.prop.{uid}.row"), r, &prop.name);
-    let sel_prop = app.session.state.selected_props.contains(&(layer.id, *uid));
+    let sel_prop = g.sel_props.contains(&(layer.id, *uid));
     lp.rect_filled(
         left,
         0.0,
@@ -4277,19 +4299,6 @@ fn prop_context_menu(
     }
 }
 
-/// An expression was just added to `prop` (it had none) or removed: adding one opens its
-/// editor, which comes into view and takes the keyboard with the new expression selected
-/// (#1072); removing it leaves nothing to take the keyboard.
-fn expression_toggled(app: &mut EffectcraftApp, ctx: &egui::Context, prop: &Property) {
-    let uid = prop.uid;
-    if prop.expr.is_none() {
-        app.ui.timeline.expr_closed.remove(&uid);
-        focus_expression(ctx, uid, [usize::MAX, 0]);
-    } else if ctx.data(|d| d.get_temp::<ExprFocus>(expr_focus_id())).is_some_and(|f| f.prop == uid) {
-        ctx.data_mut(|d| d.remove::<ExprFocus>(expr_focus_id()));
-    }
-}
-
 /// The value editors and the property pick whip.
 fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, ectx: &EvalCtx<'_>, prop: &Property, name_x: f32) {
     let vis = g.tl.vis;
@@ -4303,7 +4312,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
 
     let value = ectx.value(layer, prop);
     let vx = (cw.switches + 4.0).max(name_x + 120.0);
-    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy));
+    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
@@ -4796,6 +4805,57 @@ fn layer_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
     // Quick Offset of layer bars: the last selected layer moves by whole frames with the pointer
 }
 
+/// A shape item can cross Contents boundaries. Inner Contents rows are elided, so the middle
+/// of a group header drops into that group; the header edges retain sibling insertion.
+/// Its fixed Transform row is an end-of-Contents target, not a reparentable container.
+fn shape_group_drop_target(layer: &Layer, moving: u64, rows: &[(Rect, Row)], py: f32) -> Option<(u64, usize, f32)> {
+    if layer.switches.locked || !matches!(layer.source, LayerSource::Shape) {
+        return None;
+    }
+    let root = layer.props.sub("contents")?;
+    let source = root.find_group(moving).filter(|g| g.is_instance())?;
+    let source_parent = root.parent_of(moving)?;
+    if source_parent.match_id != "contents" {
+        return None;
+    }
+    let (rect, row) = rows.iter().find(|(r, row)| row.layer == layer.id && py >= r.min.y && py <= r.max.y)?;
+    let RowKind::Group { uid, .. } = row.kind else { return None };
+    let anchor = root.find_group(uid)?;
+    let into = if anchor.uid == root.uid {
+        Some(root)
+    } else if anchor.match_id == "group" && (py - rect.center().y).abs() < rect.height() / 6.0 {
+        anchor.sub("contents")
+    } else if anchor.match_id == "transform" {
+        root.parent_of(uid).filter(|g| g.match_id == "group")?.sub("contents")
+    } else {
+        None
+    };
+    let (target, index, line_y) = if let Some(contents) = into {
+        let end = rows
+            .iter()
+            .filter(|(_, row)| row.layer == layer.id)
+            .filter_map(|(r, row)| {
+                let contained = match row.kind {
+                    RowKind::Group { uid, .. } => contents.find_group(uid).is_some(),
+                    RowKind::Prop { uid } => contents.find(uid).is_some(),
+                    _ => false,
+                };
+                contained.then_some(r.max.y)
+            })
+            .fold(rect.max.y, f32::max);
+        (contents, contents.children.iter().filter(|n| n.uid() != moving).count(), end)
+    } else {
+        let parent = root.parent_of(uid).filter(|g| g.match_id == "contents")?;
+        let after = py >= rect.center().y;
+        let index = parent.children.iter().filter(|n| n.uid() != moving).position(|n| n.uid() == uid)? + usize::from(after);
+        (parent, index, if after { rect.max.y } else { rect.min.y })
+    };
+    if source.find_group(target.uid).is_some() {
+        return None;
+    }
+    Some((target.uid, index, line_y))
+}
+
 /// Group reorder drag (#2210): a line where the dragged effect, mask or shape item lands among
 /// its siblings; the drop moves it there (`prop.moveGroup`). Escape cancels.
 fn group_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
@@ -4811,6 +4871,25 @@ fn group_reorder_drag(ui: &mut egui::Ui, g: &mut Rw) {
         ctx.data_mut(|d| d.remove::<GroupDrag>(group_drag_id()));
     }
     let Some(parent) = parent.filter(|_| valid) else { return };
+    if let Some((target, to, line_y)) = comp.layer(drag.layer).and_then(|layer| {
+        shape_group_drop_target(layer, drag.uid, &g.hit_rows, ui.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos())).map(|p| p.y)?)
+    }) {
+        if dropped {
+            let same_parent = target == parent.uid;
+            let from = parent.children.iter().position(|node| node.uid() == drag.uid);
+            if !same_parent || Some(to) != from {
+                let mut args = json!({"layer": drag.layer.0, "prop": drag.uid, "index": to + 1});
+                if !same_parent {
+                    args["parent"] = json!(target);
+                }
+                g.tl.actions.push(("prop.moveGroup".into(), args));
+            }
+        } else {
+            ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            g.tl.p.with_clip_rect(g.tl.rows_rect).line_segment([pos2(g.tl.rect.min.x, line_y), pos2(g.tl.graph_x0, line_y)], Stroke::new(2.0, g.tl.t.accent));
+        }
+        return;
+    }
     let siblings: Vec<u64> = parent.children.iter().map(Node::uid).collect();
     let rows: Vec<(Rect, u64)> = g
         .hit_rows
@@ -5442,6 +5521,9 @@ fn shape_add_popup(
         && let Some((kind, _)) = SHAPE_ADD_ITEMS.get(i).filter(|(k, _)| *k != "-")
     {
         let mut params = json!({"layer": layer.id.0, "kind": kind});
+        if *kind == "merge" {
+            params["paint"] = json!(true);
+        }
         // Into the selected shape group, as After Effects does.
         let group = app.session.state.selected_props.iter().filter(|(l, _)| *l == layer.id).find_map(|(_, u)| {
             let g = layer.props.find_group(*u)?;
@@ -5844,11 +5926,13 @@ struct ValueEdit<'a> {
     merge: String,
     scrub: bool,
     proportional: bool,
+    /// The composition time of the value shown.
+    time: Tick,
 }
 
 impl<'a> ValueEdit<'a> {
     /// The editor of `prop` on `layer` at `at`; `ui` says whether a scrub is under way.
-    fn new(ui: &egui::Ui, p: &'a egui::Painter, layer: &'a Layer, prop: &'a Property, at: Pos2) -> Self {
+    fn new(ui: &egui::Ui, p: &'a egui::Painter, layer: &'a Layer, prop: &'a Property, at: Pos2, time: Tick) -> Self {
         let uid = prop.uid;
         // With several layers selected the edit applies to all of them (#491): a scrub by the same
         // change, a typed value as it is.
@@ -5856,7 +5940,7 @@ impl<'a> ValueEdit<'a> {
         // Proportional Scrubbing (After Effects 26.2): Ctrl+Alt (Cmd+Opt) spreads the change over the
         // selected layers by selection order, the first unchanged and the last by all of it.
         let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional }
+        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, time }
     }
 
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
@@ -5954,13 +6038,14 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     // Mask Feather: two linked values, never negative (as in After Effects, #203).
     let feather = prop.match_id == "feather" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.kind, GroupKind::Mask { .. }));
     let range = if feather { (0.0, 1e9) } else { (-1e9, 1e9) };
-    // Audio Levels link their two channels too, off by default, by the same dB change (#2485).
+    // Audio Levels link their two channels too, on by default as in After Effects, by the same dB
+    // change (#2485, #4077).
     let levels = prop.match_id == "levels" && layer.props.parent_of(uid).is_some_and(|g| g.match_id == "audio");
-    // Scale and Mask Feather: the chain link (Constrain Proportions, on by default).
+    // Scale, Mask Feather and Audio Levels: the chain link (Constrain Proportions, on by default).
     // Rectangle and Ellipse Path Size have it too, off by default (#2489).
     let size = prop.match_id == "size" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.match_id.as_str(), "rect" | "ellipse"));
     let linkable = feather || size || levels || (pct && prop.match_id == "scale");
-    let linked = linkable && app.ui.timeline.is_linked(uid, !(size || levels));
+    let linked = linkable && app.ui.timeline.is_linked(uid, !size);
     if linkable {
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
@@ -5968,7 +6053,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
         if resp.clicked() {
-            app.ui.timeline.toggle_link(uid, !(size || levels));
+            app.ui.timeline.toggle_link(uid, !size);
         }
         x += 18.0;
     }
@@ -5993,6 +6078,28 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
             for (e, v) in link(c.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
                 if let Some(slot) = nc.get_mut(from + e) {
                     *slot = v;
+                }
+            }
+            // The fields show the value after an expression, but `prop.set` writes the keyframed value
+            // under it. Linked or not, each Audio Levels channel is that value moved by the change the
+            // edit makes to what is shown, except a typed one, which is set as typed, and its linked
+            // partner, which follows by the typed channel's change to the keyframed value (as on the
+            // other selected layers).
+            if levels {
+                let raw = prop.value_at(layer.layer_time(ve.time)).components();
+                if raw.len() == nc.len() {
+                    let typed = !ve.scrub;
+                    nc = (0..nc.len())
+                        .map(|e| {
+                            if typed && e == d {
+                                nv
+                            } else if typed && shown > 1 {
+                                raw[e] + (nv - raw[d])
+                            } else {
+                                raw[e] + (nc[e] - c[e])
+                            }
+                        })
+                        .collect();
                 }
             }
             ve.set(actions, json!(nc));

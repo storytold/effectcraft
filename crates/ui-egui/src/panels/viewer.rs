@@ -547,7 +547,7 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
     let sel_vertices = app.session.state.selected_vertices.clone();
     // Pen path in progress ends when the tool changes or its mask is gone; Esc / Enter also end
     // free transform.
-    let finish = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) && !ctx.egui_wants_keyboard_input();
+    let finish = ui.input(|i| i.key_pressed(egui::Key::Escape) || i.key_pressed(egui::Key::Enter)) && !crate::framework::widget_has_keyboard(&ctx);
     if app.ui.tool != Tool::Pen || finish {
         ui.data_mut(|d| d.remove::<(LayerId, u64)>(pen_id()));
     }
@@ -884,7 +884,8 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     super::viewer_drop::show(app, ui, &painter, &map, ectx);
 
     // Interaction.
-    let resp = ui.interact(area, egui::Id::unique("viewer-interact"), Sense::click_and_drag());
+    let resp = ui.interact(area, crate::framework::viewer_id(), Sense::click_and_drag());
+    crate::framework::host_canvas(ui.ctx());
     let menu_hits_id = egui::Id::unique(("viewer-menu-hits", cid.0));
     // A right-click an overlay took (the Cryptomatte eyedropper's) opens the menu too.
     let forwarded = ui.data_mut(|d| d.remove_temp::<egui::Pos2>(egui::Id::unique(FORWARDED_SECONDARY)));
@@ -974,6 +975,7 @@ fn wheel_scrub_frames(ctx: &egui::Context, pref: bool, scroll: &super::ViewerScr
     scrub.then_some((scroll.wheel_lines.round() as i64).clamp(-30, 30))
 }
 
+/// Handles the pointer moving over the viewer without a drag: hover feedback, cursors and tool hints.
 fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let area = v.area;
     let zoom = v.zoom;
@@ -1008,9 +1010,9 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
             Tool::Hand => egui::CursorIcon::Grab,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
             Tool::Type | Tool::TypeVertical => egui::CursorIcon::Text,
-            Tool::Orbit => egui::CursorIcon::Alias,
-            Tool::PanCamera => egui::CursorIcon::Move,
-            Tool::Dolly => egui::CursorIcon::ResizeVertical,
+            Tool::Orbit | Tool::OrbitScene | Tool::OrbitTarget => egui::CursorIcon::Alias,
+            Tool::PanCamera | Tool::PanTarget => egui::CursorIcon::Move,
+            Tool::Dolly | Tool::DollyToCursor | Tool::DollyTarget => egui::CursorIcon::ResizeVertical,
             t if t.is_pen() => {
                 pen_cursor(
                     &ctx,
@@ -1188,6 +1190,13 @@ fn led_by_a_moved_ancestor(comp: &Comp, layers: &[MoveLayer]) -> Vec<bool> {
 
 /// Starts the gesture a new primary drag begins (pan, move, scale, a handle, a vertex, a marquee),
 /// unless an overlay claimed the press.
+/// The Puppet layer a pin tool's click at comp point `cpt` puts a pin on: the one whose mesh is
+/// under it, else one whose art is under it and takes a pin there. A press, a click and the end of
+/// a drag that placed a pin all ask this, so they agree on where a pin goes.
+fn puppet_click_layer(app: &EffectcraftApp, ectx: &EvalCtx, layers: &[(&Layer, super::puppet_tool::Overlay)], cpt: [f64; 2]) -> Option<LayerId> {
+    super::puppet_tool::target(ectx, layers, cpt, |l| layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt))
+}
+
 fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let comp_rect = v.comp_rect;
     let zoom = v.zoom;
@@ -1216,9 +1225,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| {
-            layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt)
-        })
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
     if resp.drag_started()
         && !text_owns
@@ -1252,16 +1259,23 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 })
             }
             Tool::MaskFeather => ov::begin_feather(app, ectx, &paths, &map, press).map(Gesture::Overlay),
-            Tool::Rotate => pick(app, ectx, cpt, mods.shift).map(|l| {
+            // The layer under the press is the one that turns.
+            Tool::Rotate => pick(app, ectx, map.to_comp(press), mods.shift).map(|l| {
                 let layer = comp.layer(l).cloned();
                 let sign = layer.as_ref().map_or(1.0, |l| rotation_sign(ectx, l));
                 let others = selected_others(app, comp, l)
                     .into_iter()
                     .filter_map(|o| Some((o.id, ectx.f(o, o.transform()?, "rotation", 0.0), rotation_sign(ectx, o) * sign)))
                     .collect();
-                let pivot = layer.as_ref().and_then(|l| anchor_in_comp(ectx, l)).unwrap_or(cpt);
+                let anchor = layer.as_ref().and_then(|l| anchor_in_comp(ectx, l));
+                let pivot = anchor.unwrap_or(cpt);
                 let rot = layer.as_ref().and_then(|l| l.transform().map(|tr| ectx.f(l, tr, "rotation", 0.0))).unwrap_or(0.0);
-                let last_angle = (cpt[1] - pivot[1]).atan2(cpt[0] - pivot[0]).to_degrees();
+                // The turn counts from where the button went down, as in After Effects: by the
+                // time the drag registers the pointer has already swept some way round the anchor.
+                // A press on the anchor (or with no anchor to turn about) has no direction, so
+                // the turn then counts from where the drag registered.
+                let seed = if anchor.is_some() && press.distance(map.to_screen(pivot)) > 3.0 { map.to_comp(press) } else { cpt };
+                let last_angle = (seed[1] - pivot[1]).atan2(seed[0] - pivot[0]).to_degrees();
                 Gesture::Rotate { layer: l, pivot, sign, last_angle, turned: 0.0, start_rot: rot, others }
             }),
             Tool::PanBehind => pick(app, ectx, cpt, false).and_then(|l| {
@@ -1289,16 +1303,38 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             t if t.puppet_kind().is_some() && super::puppet_tool::hit(&pin_hits, press).is_none() => {
                 // Off the pins: Alt or a press outside the art drags a marquee that selects pins. Asked
                 // of where the button went down: the pointer may be over the art by the time this is a drag.
-                (mods.alt || puppet_layer(app, map.to_comp(press)).is_none()).then_some(Gesture::PinMarquee { start: press })
+                let at = map.to_comp(press);
+                match if mods.alt { None } else { puppet_layer(app, at) } {
+                    None => Some(Gesture::PinMarquee { start: press }),
+                    // ⌘/Ctrl records an existing pin; on the art it places nothing.
+                    Some(_) if mods.command => None,
+                    // On the art (After Effects): the pin goes down where the button did and follows
+                    // the pointer while it is held, so placing and moving it is one gesture and one
+                    // undo step (`merge`). Starch and Overlap pins are placed where the drag ends, on the
+                    // mesh there; a Bend pin has no position to drag and stays where it was placed.
+                    Some(l) => comp.layer(l).zip(t.puppet_kind()).and_then(|(l, kind)| {
+                        // A key left over from the previous drag would fold this pin into that drag's undo step.
+                        app.session.history.merge_key = None;
+                        let merge = drag_merge_key(ui);
+                        let (pin, made_mesh) = super::puppet_tool::add_pin(app, ectx, l, kind, at, Some(&merge))?;
+                        let inv = fx2c(ectx, l).inverse()?;
+                        (kind != "bend").then_some(Gesture::PuppetPin { layer: l.id, pin, inv, place: matches!(kind, "starch" | "overlap"), made_mesh })
+                    }),
+                }
             }
             t if t.puppet_kind().is_some() => super::puppet_tool::hit(&pin_hits, press).and_then(|(h, part)| {
                 use super::puppet_tool::PinPart;
                 let angle = (press - h.pos).angle();
+                // The drawn overlay may be one a worker rendered for an earlier revision or time,
+                // so the pin's turn and scale are read from the project, not from the hit: both
+                // gestures write an absolute value and would otherwise undo the current one.
+                let now = comp.layer(h.layer).and_then(|l| super::puppet_tool::pin_now(app, ectx.comp_id, l, h.pin, ectx.time));
+                let (rotation, scale) = now.unwrap_or((h.rotation, h.scale));
                 match part {
-                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation: h.rotation }),
+                    PinPart::Ring => return Some(Gesture::PuppetRotate { layer: h.layer, pin: h.pin, center: h.pos, last: angle, rotation }),
                     PinPart::Scale => {
                         let start = h.pos.distance(press).max(1.0);
-                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale: h.scale });
+                        return Some(Gesture::PuppetScale { layer: h.layer, pin: h.pin, center: h.pos, start, scale });
                     }
                     // A Bend pin has no position: it turns and scales by its ring only.
                     PinPart::Center if h.kind == PinKind::Bend => return None,
@@ -1318,9 +1354,11 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     };
                     return Some(Gesture::PuppetRecord { layer: h.layer, pin: h.pin, others, inv, began, cti: time, samples: vec![(0.0, [lp.x, lp.y])] });
                 }
-                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv })
+                Some(Gesture::PuppetPin { layer: h.layer, pin: h.pin, inv, place: false, made_mesh: None })
             }),
-            Tool::Orbit | Tool::PanCamera | Tool::Dolly => Some(Gesture::Camera { tool }),
+            // The cursor variants turn about / pan at / dolly towards the point under the press;
+            // the engine resolves it on the first step and the drag keeps it (`pivot`).
+            t if t.is_camera() => Some(Gesture::Camera { tool, cursor: map.to_comp(press), pivot: None }),
             Tool::Selection if super::tracker::hit_at(&track_hits, press).is_some() => {
                 let hit = super::tracker::hit_at(&track_hits, press);
                 track_cur.zip(hit).and_then(|((tl, tu), hit)| {
@@ -1485,6 +1523,37 @@ fn edge_pan_speed(area: Rect, pos: Pos2) -> egui::Vec2 {
     vec2(axis(pos.x, area.min.x, area.max.x), axis(pos.y, area.min.y, area.max.y))
 }
 
+/// One step of a camera tool's drag: the tool's command with its `mode`, the press point and, once
+/// known, the point it works about. Returns the point the first step found, for the drag to keep.
+fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Option<[f64; 3]>, d: egui::Vec2, zoom: f32, merge: String) -> Option<[f64; 3]> {
+    let (id, mode) = tool.camera_command()?;
+    if d == egui::Vec2::ZERO {
+        return None;
+    }
+    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
+    let mut params = match id {
+        "camera.orbit" => json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4}),
+        "camera.pan" => json!({"dx": dx, "dy": dy}),
+        _ => json!({"amount": -dy * 2.0}),
+    };
+    params["mode"] = json!(mode);
+    params["merge"] = json!(merge);
+    params["cursor"] = json!(cursor);
+    if let Some(pv) = pivot {
+        params["point"] = json!(pv);
+    }
+    match app.session.execute(id, params) {
+        // Keep the point the first step found for the rest of the drag.
+        Ok(r) if pivot.is_none() => r["pivot"].as_array().and_then(|a| Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?, a.get(2)?.as_f64()?])),
+        Ok(_) => None,
+        Err(e) => {
+            app.ui.status = e.to_string();
+            None
+        }
+    }
+}
+
+/// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let t = v.t;
     let zoom = v.zoom;
@@ -1526,11 +1595,15 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                let uniform = mods.shift && axes == [true, true];
+                let uniform = mods.shift;
                 let f = drag_ratio(start_local, [lp.x - anchor[0], lp.y - anchor[1]], axes, uniform);
                 // The handle snaps (to the comp's and other layers' edges, corners and centres),
                 // so a layer scales exactly to them, e.g. to the comp's size.
-                let f = snap_handle(f, handle, anchor, &l2c, axes, uniform, |p| vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods));
+                let f = snap_handle(f, &HandleDrag::new(handle, anchor, &l2c, axes, uniform), vt::SNAP_PX / map.zoom.max(1e-3) as f64, |p| {
+                    vt::snap(app, &ctx, ectx, &map, &[layer], &[p], mods)
+                });
+                let landed = l2c.apply(gv2(anchor[0] + f[0] * handle[0], anchor[1] + f[1] * handle[1]));
+                vt::snap_landed(&ctx, [landed.x, landed.y]);
                 for (lid, s0) in std::iter::once((layer, start_scale)).chain(others) {
                     let v = [s0[0] * f[0], s0[1] * f[1], s0[2]];
                     let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/scale", "value": v, "merge": merge}));
@@ -1571,18 +1644,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     let _ = app.session.execute("prop.set", json!({"layer": layer.0, "path": "transform/position", "value": np, "merge": merge}));
                 }
             }
-            Gesture::Camera { tool } => {
-                let d = resp.drag_delta();
-                if d != egui::Vec2::ZERO {
-                    let (dx, dy) = ((d.x / zoom) as f64, (d.y / zoom) as f64);
-                    let (id, params) = match tool {
-                        Tool::Orbit => ("camera.orbit", json!({"yaw": -d.x as f64 * 0.4, "pitch": d.y as f64 * 0.4, "merge": merge})),
-                        Tool::PanCamera => ("camera.pan", json!({"dx": dx, "dy": dy, "merge": merge})),
-                        _ => ("camera.dolly", json!({"amount": -dy * 2.0, "merge": merge})),
-                    };
-                    if let Err(e) = app.session.execute(id, params) {
-                        app.ui.status = e.to_string();
-                    }
+            Gesture::Camera { tool, cursor, pivot } => {
+                if let Some(found) = camera_drag(app, tool, cursor, pivot, resp.drag_delta(), zoom, merge) {
+                    ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Camera { tool, cursor, pivot: Some(found) }));
                 }
             }
             Gesture::Create { tool, start } => {
@@ -1667,7 +1731,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.status = e.to_string();
                 }
             }
-            Gesture::PuppetPin { layer, pin, inv } => {
+            Gesture::PuppetPin { layer, pin, inv, .. } => {
                 let lp = inv.apply(gv2(cpt[0], cpt[1]));
                 if let Err(e) = app.session.execute("puppet.movePin", json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "merge": merge})) {
                     app.ui.status = e.to_string();
@@ -1709,6 +1773,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     let gid = v.gid;
     let vertex_hits = std::mem::take(&mut v.vertex_hits);
     let pin_hits = std::mem::take(&mut v.pin_hits);
+    let puppet_layers = std::mem::take(&mut v.puppet_layers);
     let gesture = v.gesture.clone();
     let comp = v.comp;
     if resp.drag_stopped() {
@@ -1743,7 +1808,23 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
                         Err(e) => app.ui.status = e.to_string(),
                     }
                 }
-                Gesture::PuppetPin { layer, pin, .. } => super::puppet_tool::reveal_pin(app, layer, pin),
+                Gesture::PuppetPin { layer, pin, inv, place, made_mesh } => {
+                    let c = map.to_comp(pos);
+                    // The new pin goes where a click at the release point would put one (the mesh
+                    // there, or a new mesh on unmeshed art), in the gesture's undo step. Where a click
+                    // would place nothing on this layer (off the art, on another layer), the pin
+                    // stays on its mesh. A mesh the press made for the pin goes if the pin leaves it
+                    // empty (`madeMesh`): a click at the release point would not have made it.
+                    if place && puppet_click_layer(app, ectx, &puppet_layers, c) == Some(layer) {
+                        let lp = inv.apply(gv2(c[0], c[1]));
+                        let q =
+                            json!({"layer": layer.0, "pin": pin, "position": [lp.x, lp.y], "place": true, "madeMesh": made_mesh, "merge": drag_merge_key(ui)});
+                        if let Err(e) = app.session.execute("puppet.movePin", q) {
+                            app.ui.status = e.to_string();
+                        }
+                    }
+                    super::puppet_tool::reveal_pin(app, layer, pin)
+                }
                 Gesture::ObjectMatteBox { start } => super::object_matte_tool::apply(app, ectx, &map, start, Some(pos), mods.shift),
                 Gesture::Create { tool, start } => {
                     let end = map.to_comp(pos);
@@ -1794,6 +1875,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
     }
     v.vertex_hits = vertex_hits;
     v.pin_hits = pin_hits;
+    v.puppet_layers = puppet_layers;
 }
 
 /// Acts on a click in the viewer for the active tool (select, zoom, add or delete vertices),
@@ -1824,9 +1906,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
         }
-        super::puppet_tool::target(ectx, &puppet_layers, cpt, |l| {
-            layers_at(ectx, cpt).any(|h| h.id == l.id) && super::puppet_tool::takes_pin(app, ectx, l, cpt)
-        })
+        puppet_click_layer(app, ectx, &puppet_layers, cpt)
     };
     // A press an overlay passed on in the pass before (FORWARDED_PRIMARY) is a click here.
     let pass = ctx.cumulative_pass_nr();
@@ -1897,17 +1977,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     // Click selects the pin; Shift-click adds or removes it.
                     let _ = app.session.execute("puppet.selectPins", json!({"layer": h.layer.0, "pins": [h.pin], "toggle": mods.shift}));
                 } else if let Some(l) = puppet_layer(app, cpt).and_then(|l| comp.layer(l))
-                    && let Some(inv) = fx2c(ectx, l).inverse()
+                    && let Some(kind) = t.puppet_kind()
                 {
-                    let lp = inv.apply(gv2(cpt[0], cpt[1]));
-                    match app.session.execute("puppet.addPin", json!({"layer": l.id.0, "kind": t.puppet_kind(), "position": [lp.x, lp.y]})) {
-                        Ok(r) => {
-                            if let Some(pin) = r["pin"].as_u64() {
-                                super::puppet_tool::reveal_pin(app, l.id, pin);
-                            }
-                        }
-                        Err(e) => app.ui.status = e.to_string(),
-                    }
+                    super::puppet_tool::add_pin(app, ectx, l, kind, cpt, None);
                 }
             }
             Tool::Selection if vertex_at(pos, false).is_some() => {
@@ -2109,8 +2181,8 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box, rotate_value,
-    rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
+    rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};

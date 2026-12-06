@@ -253,6 +253,11 @@ fn on_chord(a: [f64; 3], c: [f64; 3], b: [f64; 3]) -> bool {
     (0.0..=1.0).contains(&t) && off[0] * off[0] + off[1] * off[1] + off[2] * off[2] <= dd * 1e-18
 }
 
+/// The point a fraction `f` of the way along the straight line from `a` to `b`.
+fn chord_at(a: [f64; 3], b: [f64; 3], f: f64) -> [f64; 3] {
+    [a[0] + (b[0] - a[0]) * f, a[1] + (b[1] - a[1]) * f, a[2] + (b[2] - a[2]) * f]
+}
+
 /// Spatial cubic segment with an arc-length table.
 struct SpatialSeg {
     p: [[f64; 3]; 4],
@@ -261,6 +266,12 @@ struct SpatialSeg {
 }
 
 const ARC_N: usize = 96;
+
+#[cfg(test)]
+thread_local! {
+    /// Arc-length tables built on this thread, so tests can tell a chord shortcut from a table walk.
+    static TABLES_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
 /// 5-point Gauss-Legendre nodes and weights on -1..1.
 const GAUSS: [(f64, f64); 5] = [
@@ -273,6 +284,8 @@ const GAUSS: [(f64, f64); 5] = [
 
 impl SpatialSeg {
     fn new(p: [[f64; 3]; 4]) -> SpatialSeg {
+        #[cfg(test)]
+        TABLES_BUILT.with(|n| n.set(n.get() + 1));
         let mut table = Vec::with_capacity(ARC_N + 1);
         table.push(0.0);
         let mut acc = 0.0;
@@ -513,18 +526,46 @@ pub fn retime_roving(keys: &mut [Keyframe], spatial: bool) -> bool {
 }
 
 /// Reverse a run of keys in time within `[first, last]` (Time-Reverse Keyframes): key `i` moves
-/// to `first + last - t` and in/out sides swap.
-pub fn time_reverse(keys: &mut [Keyframe]) {
+/// to `first + last - t` and in/out sides swap (see [`mirror_key_sides`] for `arc_speed`).
+pub fn time_reverse(keys: &mut [Keyframe], arc_speed: bool) {
     let (Some(first), Some(last)) = (keys.first().map(|k| k.time), keys.last().map(|k| k.time)) else { return };
     for k in keys.iter_mut() {
         // Imported Tick values may span i64's full range; keep the intermediate exact.
         let reversed = i128::from(first.0) + i128::from(last.0) - i128::from(k.time.0);
         k.time = Tick(reversed.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
-        std::mem::swap(&mut k.in_interp, &mut k.out_interp);
-        std::mem::swap(&mut k.in_ease, &mut k.out_ease);
-        std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+        mirror_key_sides(k, arc_speed);
     }
     keys.reverse();
+}
+
+/// Swap a key's incoming and outgoing sides for playing it backwards in time. Numeric component
+/// eases are signed value derivatives, so their speeds change sign and the mirrored curve keeps its
+/// shape. `arc_speed` marks a property whose 2D/3D eases are speeds along a motion path or a
+/// rotation arc (spatial properties, 3D Orientation); those, like the progress eases of paths and
+/// gradients, stay positive.
+pub fn mirror_key_sides(k: &mut Keyframe, arc_speed: bool) {
+    swap_key_sides(k);
+    flip_ease_speeds(k, arc_speed);
+}
+
+/// Swap a key's incoming and outgoing interpolation, eases and spatial tangents.
+pub fn swap_key_sides(k: &mut Keyframe) {
+    std::mem::swap(&mut k.in_interp, &mut k.out_interp);
+    std::mem::swap(&mut k.in_ease, &mut k.out_ease);
+    std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+}
+
+/// The sign change of [`mirror_key_sides`] on its own: negate the speeds of a key's numeric
+/// component eases unless `arc_speed` applies to its 2D/3D value (or the value has no numeric
+/// components).
+pub fn flip_ease_speeds(k: &mut Keyframe, arc_speed: bool) {
+    let along_arc = arc_speed && matches!(k.value, Value::Vec2(_) | Value::Vec3(_));
+    if !along_arc && k.value.dims() > 0 {
+        // A zero speed stays 0.0 rather than becoming -0.0 in saved projects.
+        for e in k.in_ease.iter_mut().chain(&mut k.out_ease).filter(|e| e.speed != 0.0) {
+            e.speed = -e.speed;
+        }
+    }
 }
 
 /// Evaluate a keyframed property at `t`. `spatial` selects motion-path semantics for 2D/3D values.
@@ -557,17 +598,25 @@ fn evaluate_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick, spatial: bool) -> O
 /// keys ([`effectcraft_geom::orientation_slerp`]) instead of blending each angle. Speeds are
 /// degrees per second along that arc. Values other than 3D vectors evaluate as [`evaluate`].
 pub fn evaluate_orientation(keys: &[Keyframe], t: Tick) -> Option<Value> {
-    let first = keys.first()?;
+    if !keys.iter().any(|k| k.muted) {
+        return evaluate_orientation_active(keys, t);
+    }
+    let active: Vec<_> = keys.iter().filter(|k| !k.muted).collect();
+    evaluate_orientation_active(&active, t)
+}
+
+fn evaluate_orientation_active<K: Borrow<Keyframe>>(keys: &[K], t: Tick) -> Option<Value> {
+    let first = keys.first()?.borrow();
     if keys.len() == 1 || t <= first.time {
         return Some(first.value.clone());
     }
-    let last = keys.last()?;
+    let last = keys.last()?.borrow();
     if t >= last.time {
         return Some(last.value.clone());
     }
-    let i = keys.partition_point(|k| k.time <= t).checked_sub(1)?;
-    let (a, b) = (keys.get(i)?, keys.get(i + 1)?);
-    let (Value::Vec3(va), Value::Vec3(vb)) = (&a.value, &b.value) else { return Some(segment_value(keys, i, t, false)) };
+    let i = keys.partition_point(|k| k.borrow().time <= t).checked_sub(1)?;
+    let (a, b) = (keys.get(i)?.borrow(), keys.get(i + 1)?.borrow());
+    let (Value::Vec3(va), Value::Vec3(vb)) = (&a.value, &b.value) else { return Some(segment_value_of(keys, i, t, false)) };
     if a.out_interp == Interp::Hold {
         return Some(a.value.clone());
     }
@@ -588,14 +637,16 @@ pub fn evaluate_orientation(keys: &[Keyframe], t: Tick) -> Option<Value> {
         let side = |j: usize, out: bool| -> Ease {
             // A linear side keeps the segment's average speed at the same influence as in
             // `segment_value` (and a missing key, unreachable here, is treated as one).
-            let Some(k) = keys.get(j) else { return Ease { speed: arc / dur, influence: LINEAR_SIDE_INFLUENCE } };
+            let Some(k) = keys.get(j).map(Borrow::borrow) else { return Ease { speed: arc / dur, influence: LINEAR_SIDE_INFLUENCE } };
             let linear = if out { lin_out } else { lin_in };
             if linear {
                 return Ease { speed: arc / dur, influence: LINEAR_SIDE_INFLUENCE };
             }
             if k.auto_bezier && j > 0 && j + 1 < keys.len() {
-                let span = (secs(keys[j + 1].time) - secs(keys[j - 1].time)).max(1e-12);
-                let (Value::Vec3(p), Value::Vec3(n)) = (&keys[j - 1].value, &keys[j + 1].value) else { return Ease { speed: arc / dur, influence: 1.0 / 6.0 } };
+                let span = (secs(keys[j + 1].borrow().time) - secs(keys[j - 1].borrow().time)).max(1e-12);
+                let (Value::Vec3(p), Value::Vec3(n)) = (&keys[j - 1].borrow().value, &keys[j + 1].borrow().value) else {
+                    return Ease { speed: arc / dur, influence: 1.0 / 6.0 };
+                };
                 return Ease { speed: effectcraft_geom::orientation_arc_deg((*p).into(), (*n).into()) / span, influence: 1.0 / 6.0 };
             }
             let list = if out { &k.out_ease } else { &k.in_ease };
@@ -634,7 +685,15 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
         let p3 = v3(&b.value);
         let (_, out_t) = tangents_of(keys, i);
         let (in_t, _) = tangents_of(keys, i + 1);
-        let seg = SpatialSeg::new([p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3]);
+        let ctrl = [p0, [p0[0] + out_t[0], p0[1] + out_t[1], p0[2] + out_t[2]], [p3[0] + in_t[0], p3[1] + in_t[1], p3[2] + in_t[2]], p3];
+        // A straight path (both handles on the chord, as auto-Bezier keys on a line have) is the
+        // chord itself: interpolate it exactly instead of through the arc-length table. With
+        // linear timing the progress is the time fraction, so the path length is not needed.
+        let straight = on_chord(p0, ctrl[1], p3) && on_chord(p0, ctrl[2], p3);
+        if straight && lin_out && lin_in {
+            return a.value.with_components(&chord_at(p0, p3, x));
+        }
+        let seg = SpatialSeg::new(ctrl);
         let len = seg.length();
         let f = if lin_out && lin_in || len <= 1e-12 {
             x
@@ -643,13 +702,7 @@ fn segment_value_of<K: Borrow<Keyframe>>(keys: &[K], i: usize, t: Tick, spatial:
             let ei = if lin_in { Ease { speed: len / dur, influence: LINEAR_SIDE_INFLUENCE } } else { effective_ease(keys, i + 1, 0, true, false) };
             ease_progress(eo.speed * dur / len, eo.influence, ei.speed * dur / len, ei.influence, x)
         };
-        // A straight path (both handles on the chord, as auto-Bezier keys on a line have) is the
-        // chord itself: interpolate it exactly instead of through the arc-length table.
-        let p = if on_chord(p0, seg.p[1], p3) && on_chord(p0, seg.p[2], p3) {
-            [p0[0] + (p3[0] - p0[0]) * f, p0[1] + (p3[1] - p0[1]) * f, p0[2] + (p3[2] - p0[2]) * f]
-        } else {
-            seg.at_length(f * len)
-        };
+        let p = if straight { chord_at(p0, p3, f) } else { seg.at_length(f * len) };
         return a.value.with_components(&p);
     }
     if lin_out && lin_in {

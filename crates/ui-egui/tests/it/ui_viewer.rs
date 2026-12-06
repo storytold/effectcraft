@@ -23,7 +23,8 @@ fn app() -> EffectcraftApp {
 }
 
 fn harness() -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| app());
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app());
     h.run_steps(3);
     h
 }
@@ -127,7 +128,10 @@ fn selection_harness() -> Harness<'static, EffectcraftApp> {
         s.execute("layer.newSolid", json!({"name": name, "color": "#406080", "width": 80, "height": 80})).unwrap();
     }
     s.execute("edit.deselectAll", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(move |_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -274,6 +278,40 @@ fn viewer_double_click_on_a_covered_path_of_the_selected_layer_free_transforms_i
     assert!(h.state().auto.find("viewer.freeTransform.handle.0").is_some(), "the free-transform box is up");
 }
 
+/// The Composition viewer as the focused Tab stop leaves the keys to the app, and keeps its focus.
+#[test]
+fn the_focused_viewer_leaves_the_keys_to_the_app() {
+    use craft_ui::runtime::focus::{FocusTarget, request};
+    let viewer = egui::Id::unique("viewer-interact");
+    let mut h = selection_harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id;
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [layer.0]})).unwrap();
+    s.execute("mask.new", json!({"layer": layer.0, "vertices": [[10, 10], [70, 10], [70, 70], [10, 70]], "closed": true})).unwrap();
+    h.run_steps(40);
+    let at = screen(&h, [320.0, 150.0]);
+    h.input_mut().events.push(Event::PointerMoved(at));
+    h.step();
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        }
+        h.step();
+    }
+    h.run_steps(3);
+    assert!(h.state().auto.find("viewer.freeTransform.handle.0").is_some(), "the free-transform box is up");
+    request(&h.ctx, FocusTarget::Id(viewer));
+    h.run_steps(2);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(viewer));
+    assert_eq!(effectcraft_ui_egui::native_menu::text_field_window(&h.ctx), None, "the Edit menu's commands are the app's");
+    key(&mut h, egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(h.state().auto.find("viewer.freeTransform.handle.0").is_none(), "Escape ends the free transform");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(viewer), "and the viewer keeps its focus");
+    key(&mut h, egui::Key::H, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.tool, Tool::Hand, "a tool shortcut runs");
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(viewer));
+}
+
 /// A double-click where a precomp layer covers the selected layer opens the precomp: like a single
 /// click, it acts on the topmost layer, which its first click selects (#1535).
 #[test]
@@ -285,7 +323,10 @@ fn viewer_double_click_opens_the_topmost_layer_over_a_selected_one() {
     s.execute("layer.addItem", json!({"item": "Inner"})).unwrap();
     let back = s.active_comp().unwrap().layers[1].id;
     s.execute("layer.select", json!({"layers": [back.0]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(move |_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
     h.run_steps(40);
     let at = screen(&h, [320.0, 180.0]);
     h.input_mut().events.push(Event::PointerMoved(at));
@@ -1234,16 +1275,24 @@ fn pen_draws_on_a_layer_fitted_to_the_work_area_past_the_playhead() {
     assert!(sp.closed, "the click on the first vertex closes the path");
 }
 
-#[test]
-fn motion_path_key_drag_edits_that_key() {
+/// The harness with the Box layer selected and its Position keyed from (100, 100) at 0 s to `end`
+/// at 2 s, so its motion path shows, and the playhead at `at` s. Snapping is off so a keyframe drag
+/// ends where the pointer does, not on a nearby edge or centre.
+fn box_with_motion_path(end: [f64; 2], at: f64) -> (Harness<'static, EffectcraftApp>, LayerId) {
     let mut h = harness();
     let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
     let s = &mut h.state_mut().session;
     s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
     s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [500, 100, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [end[0], end[1], 0.0]})).unwrap();
     s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(1.0));
+    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(at));
+    (h, box_id)
+}
+
+#[test]
+fn motion_path_key_drag_edits_that_key() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
     h.run_steps(3);
     assert!(h.state().auto.find(&format!("viewer.motionPath.{}.1", box_id.0)).is_some());
     let from = screen(&h, [500.0, 100.0]);
@@ -1339,8 +1388,12 @@ fn pen_mask_undoes_step_by_step_and_double_click_moves_the_whole_mask() {
     let at = screen(&h, [100.0, 300.0]);
     h.input_mut().events.push(Event::PointerMoved(at));
     h.step();
+    // One press per step, as the runtime takes them.
     for pressed in [true, false, true, false] {
         h.input_mut().events.push(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
+        if pressed {
+            h.step();
+        }
     }
     h.run_steps(3);
     assert_eq!(h.state().session.state.selected_vertices.len(), 4);
@@ -1385,14 +1438,7 @@ fn clicking_off_a_mask_deselects_its_points() {
 /// path into a curve (#290).
 #[test]
 fn a_straight_motion_path_has_handles_to_curve_it() {
-    let mut h = harness();
-    let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
-    let s = &mut h.state_mut().session;
-    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [400, 100, 0]})).unwrap();
-    s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(1.0));
+    let (mut h, box_id) = box_with_motion_path([400.0, 100.0], 1.0);
     h.run_steps(3);
     let (out0, in1) = (format!("viewer.motionPath.{}.0.out", box_id.0), format!("viewer.motionPath.{}.1.in", box_id.0));
     assert!(h.state().auto.find(&in1).is_some(), "the second key has a handle");
@@ -1910,7 +1956,9 @@ fn puppet_press_where_the_deformed_layer_is_empty_is_a_marquee_not_a_copy() {
         let meshes = info["meshes"].as_array().unwrap().clone();
         (meshes.len(), meshes.iter().map(|m| m["pins"].as_array().unwrap().len()).sum::<usize>())
     };
-    let at = screen(&h, [285.0, 180.0]);
+    // Above the pins' row (comp y 180): a marquee whose edge runs through the pins leaves them to
+    // rounding.
+    let at = screen(&h, [285.0, 170.0]);
     click(&mut h, at);
     assert_eq!(rig(&mut h), (1, 2), "the click made nothing");
     let comp = rect(&h, "viewer.comp");
@@ -1923,6 +1971,277 @@ fn puppet_press_where_the_deformed_layer_is_empty_is_a_marquee_not_a_copy() {
     let at = screen(&h, [380.0, 180.0]);
     click(&mut h, at);
     assert_eq!(rig(&mut h), (1, 3));
+}
+
+/// A Box with no Plate behind it, the given Puppet tool active: (harness, the Box's layer id).
+fn puppet_tool_harness(tool: Tool) -> (Harness<'static, EffectcraftApp>, u64) {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    s.execute("edit.clear", json!({"layers": ["Plate"]})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Box"]})).unwrap();
+    let id = s.state.selected_layers[0].0;
+    h.state_mut().ui.tool = tool;
+    h.run_steps(2);
+    (h, id)
+}
+
+/// The Box's pins (puppet.info): (kind, rest, position) each.
+fn puppet_pins(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> Vec<(String, [f64; 2], [f64; 2])> {
+    let info = h.state_mut().session.execute("puppet.info", json!({"layer": layer})).unwrap();
+    let xy = |v: &serde_json::Value| [v[0].as_f64().unwrap_or(f64::NAN), v[1].as_f64().unwrap_or(f64::NAN)];
+    info["meshes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|m| m["pins"].as_array().unwrap().clone())
+        .map(|p| (p["kind"].as_str().unwrap().to_owned(), xy(&p["rest"]), xy(&p["position"])))
+        .collect()
+}
+
+/// A press on the art with a Puppet pin tool places the pin and, while the button stays down,
+/// drags it (After Effects): one gesture, one undo step. It used to take a click to place the
+/// pin and a second press to move it. Position and Advanced pins carry the mesh to the release
+/// point; Starch and Overlap pins are placed there; a Bend pin (no position) stays where the
+/// button went down.
+#[test]
+fn puppet_press_drag_on_the_art_places_and_drags_one_pin() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    for (tool, kind, label) in [
+        (Tool::Puppet, "position", "Add Puppet Pin"),
+        (Tool::PuppetAdvanced, "advanced", "Add Puppet Pin"),
+        (Tool::PuppetStarch, "starch", "Add Starch Pin"),
+        (Tool::PuppetOverlap, "overlap", "Add Overlap Pin"),
+        (Tool::PuppetBend, "bend", "Add Puppet Pin"),
+    ] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let undo = h.state().session.history.undo.len();
+        // The Box's layer (20, 20) is comp (300, 160); the drag ends on layer (60, 60).
+        let (from, to) = (screen(&h, [300.0, 160.0]), screen(&h, [340.0, 200.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let pins = puppet_pins(&mut h, id);
+        assert_eq!(pins.len(), 1, "{kind}: one pin, placed on the press: {pins:?}");
+        let (k, rest, position) = pins[0].clone();
+        assert_eq!(k, kind);
+        match kind {
+            "position" | "advanced" => {
+                assert!(near(rest, [20.0, 20.0]), "{kind}: the pin holds the pressed point: {rest:?}");
+                assert!(near(position, [60.0, 60.0]), "{kind}: and carried it to the release point: {position:?}");
+            }
+            "bend" => assert!(near(rest, [20.0, 20.0]), "{kind}: stays where it was placed: {rest:?}"),
+            _ => assert!(near(rest, [60.0, 60.0]) && near(position, [60.0, 60.0]), "{kind}: placed at the release point: {rest:?} {position:?}"),
+        }
+        let pin = placed_pin(&h);
+        assert_eq!(h.state().session.state.selected_props, vec![(LayerId(id), pin)], "{kind}: the new pin is selected");
+        let hist = &h.state().session.history;
+        assert_eq!(hist.undo.len(), undo + 1, "{kind}: placing and dragging is one undo step");
+        assert_eq!(hist.undo.last().map(|(l, _)| l.as_str()), Some(label));
+        // Undo takes the whole gesture back.
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert!(puppet_pins(&mut h, id).is_empty(), "{kind}: undo removes the pin");
+    }
+}
+
+/// A plain click with a Puppet pin tool still just adds a pin where it is clicked (one undo step),
+/// and a second press-drag is its own undo step.
+#[test]
+fn puppet_click_adds_a_pin_at_the_click_and_the_next_drag_is_its_own_step() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    let (mut h, id) = puppet_tool_harness(Tool::Puppet);
+    let undo = h.state().session.history.undo.len();
+    let at = screen(&h, [300.0, 160.0]);
+    click(&mut h, at);
+    let pins = puppet_pins(&mut h, id);
+    assert_eq!(pins.len(), 1, "{pins:?}");
+    assert!(near(pins[0].1, [20.0, 20.0]) && near(pins[0].2, [20.0, 20.0]), "at the click, nothing moved: {pins:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 1);
+    // A press-drag elsewhere on the art: a second pin, a second step; the first pin stays put.
+    let (from, to) = (screen(&h, [350.0, 200.0]), screen(&h, [330.0, 180.0]));
+    hold_drag(&mut h, from, to, Default::default());
+    let pins = puppet_pins(&mut h, id);
+    assert_eq!(pins.len(), 2, "{pins:?}");
+    assert!(near(pins[0].2, [20.0, 20.0]), "the first pin stays: {pins:?}");
+    assert!(near(pins[1].1, [70.0, 60.0]) && near(pins[1].2, [50.0, 40.0]), "the second followed the drag: {pins:?}");
+    assert_eq!(h.state().session.history.undo.len(), undo + 2);
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(puppet_pins(&mut h, id).len(), 1, "undo takes back the drag's pin only");
+}
+
+/// On a deformed mesh a press-drag that places a Starch or Overlap pin stores the same rest point
+/// as a click at its release point: the point of the rest mesh under the pointer. The drag used to
+/// store the release point itself (deformed space), off the art's own point by the deformation.
+#[test]
+fn puppet_starch_drag_on_a_deformed_mesh_rests_where_a_click_would() {
+    let near = |a: [f64; 2], b: [f64; 2], tol: f64| (a[0] - b[0]).abs() < tol && (a[1] - b[1]).abs() < tol;
+    for tool in [Tool::PuppetStarch, Tool::PuppetOverlap] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        s.execute("puppet.addPin", json!({"layer": id, "position": [10, 40]})).unwrap();
+        let b = s.execute("puppet.addPin", json!({"layer": id, "position": [70, 40]})).unwrap()["pin"].as_u64().unwrap();
+        // Stretch the Box to the right (not a plain shift, so a Starch pin's stiffness changes the
+        // deformation): comp (380, 180), layer (100, 40), is on the stretched art.
+        s.execute("puppet.movePin", json!({"layer": id, "pin": b, "position": [130, 40]})).unwrap();
+        h.run_steps(3);
+        let rest_of_new = |h: &mut Harness<'_, EffectcraftApp>| {
+            let pins = puppet_pins(h, id);
+            assert_eq!(pins.len(), 3, "{tool:?}: one new pin: {pins:?}");
+            pins[2].1
+        };
+        let release = screen(&h, [380.0, 180.0]);
+        click(&mut h, release);
+        let clicked = rest_of_new(&mut h);
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        h.run_steps(2);
+        let press = screen(&h, [360.0, 180.0]);
+        hold_drag(&mut h, press, release, Default::default());
+        let dragged = rest_of_new(&mut h);
+        assert!(near(dragged, clicked, 0.25), "{tool:?}: the drag rests where the click does: {dragged:?} vs {clicked:?}");
+        assert!(!near(dragged, [100.0, 40.0], 1.5), "{tool:?}: not at the deformed release point: {dragged:?}");
+    }
+}
+
+/// On a layer cut into two pieces, each with its own mesh, a press-drag with the Starch or Overlap
+/// tool from the first piece to the second puts the new pin on the second piece's mesh, where a
+/// click at the release point would. It used to stay in the first mesh, which is not under it, so
+/// it acted on nothing there. Placing it is still one undo step.
+#[test]
+fn puppet_starch_drag_onto_another_mesh_places_the_pin_on_that_mesh() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        for x in [[0, 25], [55, 80]] {
+            s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+        }
+        s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap();
+        s.execute("puppet.addPin", json!({"layer": id, "position": [68, 40]})).unwrap();
+        h.run_steps(3);
+        let undo = h.state().session.history.undo.len();
+        // The Box's layer (0, 0) is comp (280, 140): press on the left piece, release on the right
+        // one, beyond the left mesh's reach.
+        let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [348.0, 205.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        let pins = |m: usize| info["meshes"][m]["pins"].as_array().unwrap().clone();
+        let kinds = |m: usize| pins(m).iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(kinds(0), ["position"], "{kind}: nothing added to the pressed piece's mesh");
+        assert_eq!(kinds(1), ["position", kind], "{kind}: the pin is on the released-on piece's mesh");
+        let rest = &pins(1)[1]["rest"];
+        let rest = [rest[0].as_f64().unwrap(), rest[1].as_f64().unwrap()];
+        assert!(near(rest, [68.0, 65.0]), "{kind}: at the release point: {rest:?}");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        assert_eq!(puppet_pins(&mut h, id).len(), 2, "{kind}: undo takes the whole gesture back");
+    }
+}
+
+/// A press-drag with the Starch or Overlap tool from a meshed piece that ends on a piece with no
+/// mesh does what a click there does: the piece gets its own mesh, and the pin rests on it at the
+/// release point. The pin used to stay on the pressed piece's mesh, acting on nothing under it.
+/// Still one undo step, which takes the new mesh back too.
+#[test]
+fn puppet_starch_drag_onto_unmeshed_art_meshes_it() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
+    for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        for x in [[0, 25], [55, 80]] {
+            s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+        }
+        // Only the left piece has a mesh.
+        s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap();
+        h.run_steps(3);
+        let undo = h.state().session.history.undo.len();
+        let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [348.0, 205.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        let meshes = info["meshes"].as_array().unwrap().clone();
+        assert_eq!(meshes.len(), 2, "{kind}: the released-on piece gets a mesh: {info}");
+        let kinds = |m: usize| meshes[m]["pins"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+        assert_eq!(kinds(0), ["position"], "{kind}: nothing added to the pressed piece's mesh");
+        assert_eq!(kinds(1), [kind], "{kind}: the pin is on the new mesh");
+        let rest = &meshes[1]["pins"][0]["rest"];
+        let rest = [rest[0].as_f64().unwrap(), rest[1].as_f64().unwrap()];
+        assert!(near(rest, [68.0, 65.0]), "{kind}: at the release point: {rest:?}");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        assert_eq!(info["meshes"].as_array().unwrap().len(), 1, "{kind}: undo takes the new mesh back");
+        assert_eq!(puppet_pins(&mut h, id).len(), 1, "{kind}: and the pin");
+    }
+}
+
+/// A press-drag with the Starch or Overlap tool that ends off the art, where a click places
+/// nothing, adds no mesh: the pin stays on the pressed piece's mesh. The release used to mesh the
+/// unmeshed art nearest the pointer, which a click there never does. Still one undo step.
+#[test]
+fn puppet_starch_drag_released_off_the_art_adds_no_mesh() {
+    for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+        let (mut h, id) = puppet_tool_harness(tool);
+        let s = &mut h.state_mut().session;
+        for x in [[0, 25], [55, 80]] {
+            s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+        }
+        // Only the left piece has a mesh; the right piece is the unmeshed art nearest the release.
+        s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap();
+        h.run_steps(3);
+        let undo = h.state().session.history.undo.len();
+        // Released right of the Box (layer (130, 40)), on empty canvas.
+        let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [410.0, 180.0]));
+        hold_drag(&mut h, from, to, Default::default());
+        let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+        let meshes = info["meshes"].as_array().unwrap().clone();
+        assert_eq!(meshes.len(), 1, "{kind}: a release off the art makes no mesh: {info}");
+        let kinds: Vec<String> = meshes[0]["pins"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect();
+        assert_eq!(kinds, ["position", kind], "{kind}: the pin stays on the pressed piece's mesh");
+        assert_eq!(h.state().session.history.undo.len(), undo + 1, "{kind}: one undo step");
+    }
+}
+
+/// The first Starch or Overlap press-drag on a piece with no mesh makes a mesh there for the pin;
+/// when the release puts the pin on another piece, that mesh is removed in the same undo step, as a
+/// click at the release point never makes it. It used to stay behind, empty: Show Mesh outlined
+/// it and the renderer kept rasterizing it. Two islands, with the release piece meshed and with no
+/// Puppet effect at all; a mesh that was there before the gesture stays, even when left empty.
+#[test]
+fn puppet_starch_drag_off_unmeshed_art_leaves_no_mesh_behind() {
+    // (only the right piece meshed, a pinless mesh on the left before the gesture)
+    for (right_meshed, left_empty_mesh) in [(true, false), (false, false), (true, true)] {
+        for (tool, kind) in [(Tool::PuppetStarch, "starch"), (Tool::PuppetOverlap, "overlap")] {
+            let case = format!("{kind}, right meshed {right_meshed}, empty left mesh {left_empty_mesh}");
+            let (mut h, id) = puppet_tool_harness(tool);
+            let s = &mut h.state_mut().session;
+            for x in [[0, 25], [55, 80]] {
+                s.execute("mask.new", json!({"layer": id, "vertices": [[x[0], 0], [x[1], 0], [x[1], 80], [x[0], 80]], "closed": true})).unwrap();
+            }
+            if left_empty_mesh {
+                let pin = s.execute("puppet.addPin", json!({"layer": id, "position": [12, 40]})).unwrap()["pin"].as_u64().unwrap();
+                s.execute("puppet.removePin", json!({"layer": id, "pins": [pin]})).unwrap();
+            }
+            if right_meshed {
+                s.execute("puppet.addPin", json!({"layer": id, "position": [68, 40]})).unwrap();
+            }
+            h.run_steps(3);
+            let meshes_before = if left_empty_mesh { 2 } else { 1 };
+            let undo = h.state().session.history.undo.len();
+            // Press on the left piece, release on the right one.
+            let (from, to) = (screen(&h, [292.0, 155.0]), screen(&h, [348.0, 205.0]));
+            hold_drag(&mut h, from, to, Default::default());
+            let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+            let meshes = info["meshes"].as_array().unwrap().clone();
+            assert_eq!(meshes.len(), meshes_before, "{case}: no mesh left behind on the pressed piece: {info}");
+            let kinds = |m: &serde_json::Value| m["pins"].as_array().unwrap().iter().map(|p| p["kind"].as_str().unwrap().to_owned()).collect::<Vec<_>>();
+            let want: Vec<&str> = if right_meshed { vec!["position", kind] } else { vec![kind] };
+            assert_eq!(kinds(meshes.last().unwrap()), want, "{case}: the pin is on the released-on piece's mesh");
+            if left_empty_mesh {
+                assert!(kinds(&meshes[0]).is_empty(), "{case}: the earlier mesh stays, as it was: {info}");
+            }
+            assert_eq!(h.state().session.history.undo.len(), undo + 1, "{case}: one undo step");
+            h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+            let info = h.state_mut().session.execute("puppet.info", json!({"layer": id})).unwrap();
+            let after = info["meshes"].as_array().unwrap().len();
+            assert_eq!(after, usize::from(right_meshed) + usize::from(left_empty_mesh), "{case}: undo takes the whole gesture back: {info}");
+        }
+    }
 }
 
 /// Filled circles painted this frame (flattening nested shape lists).
@@ -2836,6 +3155,78 @@ fn handle_drags_scale_about_the_anchor_and_follow_the_pointer() {
     assert!(close(scale(&h), [162.5, 162.5]), "{:?}", scale(&h));
 }
 
+/// #2860: Shift on an edge handle keeps the proportions as it does on a corner: the ratio comes
+/// from the pointer along the handle's own axis and applies to both, about the anchor point
+/// wherever that is, to every selected layer; the handle still snaps.
+#[test]
+fn shift_on_an_edge_handle_keeps_the_proportions() {
+    let mut h = harness();
+    let layers = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id).collect::<Vec<_>>();
+    let (box_id, plate) = (layers[0], layers[1]);
+    let scale = |h: &Harness<'_, EffectcraftApp>, id: LayerId| {
+        let l = h.state().session.active_comp().unwrap().layer(id).unwrap().clone();
+        l.props.prop("transform/scale").unwrap().value.as_vec3()
+    };
+    let set = |h: &mut Harness<'_, EffectcraftApp>, id: LayerId, path: &str, v: serde_json::Value| {
+        h.state_mut().session.execute("prop.set", json!({"layer": id.0, "path": path, "value": v})).unwrap();
+    };
+    // Shift-drag the box's `handle` to `to` (comp pixels), from the scale `from`.
+    let drag = |h: &mut Harness<'_, EffectcraftApp>, handle: usize, from: [f64; 2], to: [f32; 2]| {
+        set(h, box_id, "transform/scale", json!([from[0], from[1], 100]));
+        h.run_steps(2);
+        let edge = rect(h, &format!("viewer.handle.{}.{handle}", box_id.0)).center();
+        let to = screen(h, to);
+        drag_path(h, &[edge, to], egui::Modifiers::SHIFT);
+        scale(h, box_id)
+    };
+    let close = |a: [f64; 3], b: [f64; 2]| (a[0] - b[0]).abs() < 1.0 && (a[1] - b[1]).abs() < 1.0;
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+    // The 80×80 box spans (280, 140)–(360, 220), its anchor in the middle at (320, 180). Each
+    // edge counts along its own axis: the pointer's other coordinate doesn't matter.
+    for (handle, to, want) in [
+        (5, [380.0, 200.0], 150.0), // the right edge, 40 px from the anchor, to 60
+        (7, [260.0, 170.0], 150.0), // the left
+        (6, [300.0, 240.0], 150.0), // the bottom
+        (4, [340.0, 100.0], 200.0), // the top, to 80
+    ] {
+        let s = drag(&mut h, handle, [100.0, 100.0], to);
+        assert!(close(s, [want, want]), "handle {handle}: {s:?}");
+    }
+    // A layer that isn't square keeps its own proportions.
+    let s = drag(&mut h, 5, [200.0, 100.0], [440.0, 180.0]);
+    assert!(close(s, [300.0, 150.0]), "{s:?}");
+    // Past the anchor both axes flip, as a corner's do.
+    let s = drag(&mut h, 5, [100.0, 100.0], [280.0, 180.0]);
+    assert!(close(s, [-100.0, -100.0]), "{s:?}");
+
+    // The right edge snaps to the comp's, with the anchor off centre too (20 px left of the right
+    // edge): x reaches 640.
+    set(&mut h, box_id, "transform/anchor", json!([60, 50, 0]));
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let s = drag(&mut h, 5, [100.0, 100.0], [637.0, 180.0]);
+    assert!((s[0] - 1600.0).abs() < 0.01 && (s[1] - 1600.0).abs() < 0.01, "{s:?}");
+    set(&mut h, box_id, "transform/anchor", json!([40, 40, 0]));
+    let s = drag(&mut h, 5, [100.0, 100.0], [637.0, 200.0]);
+    assert!((s[0] - 800.0).abs() < 0.01 && (s[1] - 800.0).abs() < 0.01, "{s:?}");
+    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
+
+    // The other selected layers scale by the same ratio, keeping their own proportions, in one
+    // undo step.
+    set(&mut h, plate, "transform/scale", json!([50, 80, 100]));
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0, plate.0]})).unwrap();
+    set(&mut h, box_id, "transform/scale", json!([100, 100, 100]));
+    h.run_steps(2);
+    let edge = rect(&h, &format!("viewer.handle.{}.5", box_id.0)).center();
+    let to = screen(&h, [380.0, 180.0]);
+    drag_path(&mut h, &[edge, to], egui::Modifiers::SHIFT);
+    assert!(close(scale(&h, box_id), [150.0, 150.0]), "{:?}", scale(&h, box_id));
+    assert!(close(scale(&h, plate), [75.0, 120.0]), "{:?}", scale(&h, plate));
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert!(close(scale(&h, box_id), [100.0, 100.0]), "one undo step: {:?}", scale(&h, box_id));
+    assert!(close(scale(&h, plate), [50.0, 80.0]), "one undo step: {:?}", scale(&h, plate));
+}
+
 /// #491: with several layers selected, a handle drag scales all of them by the same ratio, each
 /// about its own anchor point, in one undo step.
 #[test]
@@ -3008,7 +3399,10 @@ fn full_resolution_frames_wider_than_the_texture_limit_fit() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Wide", "width": 2400, "height": 400, "duration": 1})).unwrap();
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     // (egui's font atlas needs 1024.)
     h.input_mut().max_texture_side = Some(1024);
     h.state_mut().session.execute("view.res.full", json!({})).unwrap();
@@ -3066,14 +3460,7 @@ fn roto_brush_ctrl_drag_resizes_the_brush() {
 /// Linear and Auto Bezier, Delete Vertex removes it; the pointer is the tool's pen.
 #[test]
 fn vertex_tools_edit_motion_path_keyframes() {
-    let mut h = harness();
-    let box_id: LayerId = h.state().session.active_comp().unwrap().layers[0].id;
-    let s = &mut h.state_mut().session;
-    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 0.0, "value": [100, 100, 0]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 2.0, "value": [500, 100, 0]})).unwrap();
-    s.execute("view.snapping", json!({"value": false})).unwrap();
-    s.set_time(effectcraft_engine::time::Tick::from_seconds_f64(3.0));
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
     let keys = |h: &Harness<'_, EffectcraftApp>| {
         h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().keys.clone()
     };
@@ -3108,6 +3495,63 @@ fn vertex_tools_edit_motion_path_keyframes() {
     assert_eq!(keys(&h).len(), 3);
 }
 
+/// With Separate Dimensions on, X and Y Position move the layer, while the combined Position keeps
+/// the keys it had before separating, so the motion path has to follow X and Y. Each gets a key the
+/// other lacks, and X's lies past the combined Position's last key: a square shows on the X/Y route
+/// at every key time of either axis only when the path spans and samples both. A frame dot between
+/// keys lies on that route too, and Add Vertex there keys both X and Y. A layer separated before it
+/// is animated has a path too.
+#[test]
+fn separated_motion_path_follows_x_and_y_position() {
+    use effectcraft_engine::time::Tick;
+    // The playhead past the last key keeps the layer itself away from the dot Add Vertex clicks.
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/positionY", "time": 1.0, "value": 250})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/positionX", "time": 2.5, "value": 450})).unwrap();
+    h.run_steps(3);
+    let comp = h.state().session.active_comp().unwrap().clone();
+    let props = &comp.layer(box_id).unwrap().props;
+    let prop = |path: &str| props.prop(path).unwrap_or_else(|| panic!("no {path}")).clone();
+    let (x, y, combined) = (prop("transform/positionX"), prop("transform/positionY"), prop("transform/position"));
+    let route = |t: Tick| [x.value_at(t).as_f64() as f32, y.value_at(t).as_f64() as f32];
+    // Keys land on the nearest frame (2 s is 2.002 s at 29.97 fps): compare at the keys' own times.
+    let key_times = [0.0, 1.0, 2.0, 2.5].map(|s| comp.frame_rate.snap_nearest(Tick::from_seconds_f64(s)));
+    for (i, t) in key_times.into_iter().enumerate() {
+        let at = rect(&h, &format!("viewer.motionPath.{}.{i}", box_id.0)).center();
+        assert!(at.distance(screen(&h, route(t))) < 1.0, "key square {i} at {at:?} is off the X/Y route at {}s", t.seconds());
+    }
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{}.4", box_id.0)).is_none(), "one square per X or Y key time");
+    // The viewer puts a frame dot every comp frame from the first key; this one is 15 frames in.
+    // The combined Position runs straight along y 100 there, well away from the X/Y route.
+    let t = Tick(comp.frame_duration().0 * 15);
+    let on_route = route(t);
+    let stale = combined.value_at(t).as_vec3();
+    assert!((stale[1] - f64::from(on_route[1])).abs() > 50.0, "the routes must differ here: {stale:?} vs {on_route:?}");
+    h.state_mut().ui.tool = Tool::PenAdd;
+    h.run_steps(2);
+    let at = screen(&h, on_route);
+    click(&mut h, at);
+    let props = &h.state().session.active_comp().unwrap().layer(box_id).unwrap().props;
+    for path in ["transform/positionX", "transform/positionY"] {
+        let times: Vec<f64> = props.prop(path).unwrap().keys.iter().map(|k| k.time.seconds()).collect();
+        assert!(times.iter().any(|s| (s - t.seconds()).abs() < 1e-6), "Add Vertex on the X/Y route keys {path} at {}s: {times:?}", t.seconds());
+    }
+    assert_eq!(props.prop("transform/position").unwrap().keys.len(), 2, "the unused combined Position gets no key");
+    // Separated before it is animated, the Plate's combined Position has no keys at all: whether it
+    // has a motion path has to depend on X and Y Position's keys alone.
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": plate, "value": true})).unwrap();
+    for (time, value) in [(0.0, 100), (2.0, 500)] {
+        s.execute("prop.addKey", json!({"layer": plate, "path": "transform/positionX", "time": time, "value": value})).unwrap();
+    }
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{plate}.1")).is_some(), "X Position's second key has its square");
+}
+
 /// #882: at 100 % (and 200 %) on a scaled display the frame's corner sits on a physical pixel, so
 /// every comp pixel covers whole screen pixels instead of being blended with its neighbour.
 #[test]
@@ -3115,7 +3559,11 @@ fn frame_sits_on_the_physical_pixel_grid() {
     for ppp in [1.0f32, 1.25, 1.5] {
         let mut s = Session::default();
         s.execute("comp.new", json!({"name": "Grid", "width": 301, "height": 201, "duration": 1})).unwrap();
-        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_pixels_per_point(ppp).build_eframe(move |_| EffectcraftApp::new(s));
+        let mut h = Harness::builder()
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .with_pixels_per_point(ppp)
+            .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+            .build_eframe(move |_| EffectcraftApp::new(s));
         h.run_steps(3);
         for (mag, pan) in [(1.0f32, [0.3f32, 0.37]), (2.0, [-0.45, 0.2])] {
             h.state_mut().ui.viewer.zoom = Some(mag / ppp);
@@ -3145,11 +3593,12 @@ fn fit_up_to_100_follows_the_maximized_panel() {
         h.run_steps(2);
     };
     // A comp larger than the panel: it fills the docked panel, then the maximized one.
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| {
-        let mut s = Session::default();
-        s.execute("comp.new", json!({"name": "Big", "width": 3840, "height": 2160, "duration": 4})).unwrap();
-        EffectcraftApp::new(s)
-    });
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| {
+            let mut s = Session::default();
+            s.execute("comp.new", json!({"name": "Big", "width": 3840, "height": 2160, "duration": 4})).unwrap();
+            EffectcraftApp::new(s)
+        });
     h.run_steps(3);
     pick(&mut h);
     let docked = rect(&h, "viewer.comp").width();
@@ -3216,6 +3665,67 @@ fn rotate_tool_counts_revolutions_both_ways() {
     assert!((ccw + 180.0).abs() < 1.0, "back two turns: {ccw}");
     assert!(seen.windows(2).all(|w| (w[1] - w[0]).abs() <= 20.0), "no jump: {seen:?}");
     assert_eq!(h.state().session.history.undo.len(), undo_before + 1, "one drag, one undo step");
+}
+
+/// #2769: the Rotation tool counts the turn from where the button went down, as in After Effects,
+/// not from where the drag registered: a first move that sweeps 60° round the anchor turns the
+/// layer 60° (it used to drop that sweep, so near the anchor the tool lagged behind the pointer).
+#[test]
+fn rotate_tool_counts_the_turn_from_the_press() {
+    let mut h = harness();
+    let box_id = h.state().session.active_comp().unwrap().layers[0].id;
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.state_mut().ui.tool = Tool::Rotate;
+    h.run_steps(2);
+    let center = screen(&h, [320.0, 180.0]);
+    let r = (screen(&h, [350.0, 180.0]) - center).x;
+    // Press on the box right of its anchor (0°), then one move to 60° clockwise, still on the box.
+    let press = center + vec2(r * 0.3, 0.0);
+    let to = center + vec2(r * 60f32.to_radians().cos(), r * 60f32.to_radians().sin());
+    h.input_mut().events.push(Event::PointerMoved(press));
+    h.input_mut().events.push(Event::PointerButton { pos: press, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.input_mut().events.push(Event::PointerMoved(to));
+    h.step();
+    // The gesture applies the previous frame's pointer: hold a frame.
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    let rot = h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/rotation").unwrap().value.as_f64();
+    assert!((rot - 60.0).abs() < 1.0, "the whole sweep from the press turns the layer: {rot}");
+}
+
+/// #2769: a press right on the anchor point has no direction to count the turn from, so the layer
+/// doesn't jump on the first move; the turn counts from where the drag registered.
+#[test]
+fn rotate_tool_pressed_on_the_anchor_does_not_jump() {
+    let mut h = harness();
+    let box_id = h.state().session.active_comp().unwrap().layers[0].id;
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.state_mut().ui.tool = Tool::Rotate;
+    h.run_steps(2);
+    let rotation = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/rotation").unwrap().value.as_f64()
+    };
+    let center = screen(&h, [320.0, 180.0]);
+    let r = (screen(&h, [350.0, 180.0]) - center).x;
+    let at = |deg: f32| center + vec2(r * deg.to_radians().cos(), r * deg.to_radians().sin());
+    h.input_mut().events.push(Event::PointerMoved(center));
+    h.input_mut().events.push(Event::PointerButton { pos: center, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.input_mut().events.push(Event::PointerMoved(at(60.0)));
+    h.step();
+    // The gesture applies the previous frame's pointer: hold a frame.
+    h.step();
+    let first = rotation(&h);
+    assert!(first.abs() < 1.0, "no jump on the first move: {first}");
+    h.input_mut().events.push(Event::PointerMoved(at(90.0)));
+    h.step();
+    h.step();
+    let next = rotation(&h);
+    assert!((next - 30.0).abs() < 1.0, "then turns with the pointer: {next}");
+    h.input_mut().events.push(Event::PointerButton { pos: at(90.0), button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
 }
 
 /// A harness whose Box is a child of Plate (anchor 320,180) with `plate` set on Plate first, at
@@ -3444,7 +3954,10 @@ fn null_eye_hides_it_in_the_viewer() {
     s.execute("comp.new", json!({"name": "Nulls", "width": 640, "height": 360, "duration": 4})).unwrap();
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [n]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(move |_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
     h.run_steps(3);
     let handle = format!("viewer.handle.{n}.0");
     let eye = format!("timeline.layer.{n}.video");
@@ -3480,7 +3993,10 @@ fn unselected_null_keeps_its_outline() {
     s.execute("comp.new", json!({"name": "Nulls", "width": 640, "height": 360, "duration": 4})).unwrap();
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [n]})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(move |_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
     h.run_steps(3);
     // Use the selected box's actual geometry, so transformed nulls use the same outline.
     let corners: Vec<Pos2> = (0..4).map(|i| rect(&h, &format!("viewer.handle.{n}.{i}")).center()).collect();
@@ -3524,4 +4040,69 @@ fn unselected_null_keeps_its_outline() {
     h.state_mut().session.execute("layer.setSwitch", json!({"layers": [n], "switch": "solo", "value": true})).unwrap();
     h.run_steps(2);
     assert_eq!(outlines(&h), 1, "a soloed null keeps its outline");
+}
+
+/// #2860: the snap feedback of a Shift-dragged handle shows what the handle took: nothing for a
+/// correction out of its reach, only the line it reached when two are near. A plain drag still
+/// shows its snap.
+#[test]
+fn a_handle_drag_only_shows_the_snap_it_took() {
+    let mut h = harness();
+    let box_id = h.state().session.active_comp().unwrap().layers[0].id;
+    // The handle's lever from the anchor point: 2 px in x, 70 px in y, with its corner at (320, 100).
+    for (path, value) in [("transform/anchor", json!([78, 10, 0])), ("transform/position", json!([318, 30, 0]))] {
+        h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": path, "value": value})).unwrap();
+    }
+    h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.run_steps(2);
+    // The feedback's line segments: the cross where the handle landed, and any snapped line.
+    fn segments(h: &Harness<'_, EffectcraftApp>) -> Vec<[Pos2; 2]> {
+        fn walk(s: &egui::Shape, out: &mut Vec<[Pos2; 2]>) {
+            match s {
+                egui::Shape::Vec(v) => v.iter().for_each(|s| walk(s, out)),
+                egui::Shape::LineSegment { points, stroke } if stroke.color == egui::Color32::from_rgb(0xff, 0xd2, 0x3c) => out.push(*points),
+                _ => {}
+            }
+        }
+        let mut out = vec![];
+        h.output().shapes.iter().for_each(|c| walk(&c.shape, &mut out));
+        out
+    }
+    let move_to = |h: &mut Harness<'_, EffectcraftApp>, p: Pos2| {
+        h.input_mut().events.push(Event::PointerMoved(p));
+        h.step();
+    };
+    let shift = egui::Modifiers::SHIFT;
+    let corner = rect(&h, &format!("viewer.handle.{}.2", box_id.0)).center();
+    h.input_mut().events.push(Event::ModifiersChanged(shift));
+    h.input_mut().events.push(Event::PointerMoved(corner));
+    h.input_mut().events.push(Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    // Near the comp's centre line in x, whose correction would throw the handle along y.
+    let p = screen(&h, [320.0, 115.0]);
+    move_to(&mut h, p);
+    assert!(segments(&h).is_empty(), "the handle didn't snap: {:?}", segments(&h));
+    // Near the centre line in y too, which it can reach: that line shows, the other doesn't.
+    let p = screen(&h, [320.0, 178.0]);
+    move_to(&mut h, p);
+    let shown = segments(&h);
+    let y = screen(&h, [0.0, 180.0]).y;
+    let x = screen(&h, [320.0, 0.0]).x;
+    assert!(shown.iter().any(|[a, b]| (a.y - y).abs() < 0.5 && (b.y - y).abs() < 0.5), "the line it reached: {shown:?}");
+    assert!(!shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "not the other: {shown:?}");
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: shift });
+    h.run_steps(2);
+    h.input_mut().events.push(Event::ModifiersChanged(Default::default()));
+    h.step();
+    // Without Shift the handle takes the correction, and the feedback stays.
+    let corner = rect(&h, &format!("viewer.handle.{}.2", box_id.0)).center();
+    h.input_mut().events.push(Event::PointerMoved(corner));
+    h.input_mut().events.push(Event::PointerButton { pos: corner, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    let p = screen(&h, [321.0, 250.0]);
+    move_to(&mut h, p);
+    let shown = segments(&h);
+    assert!(shown.iter().any(|[a, b]| (a.x - x).abs() < 0.5 && (b.x - x).abs() < 0.5), "{shown:?}");
+    h.input_mut().events.push(Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
 }
