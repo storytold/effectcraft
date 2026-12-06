@@ -356,7 +356,7 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
             };
             (18 + w as u64 * h as u64 * bpp) as f64
         }
-        OutputFormat::WebM => mbps(8.0) * px / fps,
+        OutputFormat::WebM | OutputFormat::Mkv => mbps(8.0) * px / fps,
         OutputFormat::Gif => w as f64 * h as f64 * 0.5,
         OutputFormat::Wav | OutputFormat::Aiff => om.audio_sample_rate as f64 * 4.0 / fps,
         _ => w as f64 * h as f64 * 3.0,

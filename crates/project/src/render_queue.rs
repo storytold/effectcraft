@@ -658,7 +658,7 @@ impl OutputFormat {
             "h264" | "mp4" | "avc" => OutputFormat::H264,
             "hevc" | "h265" | "hevch265" | "hvc1" | "x265" => OutputFormat::Hevc,
             "av1" | "av01" | "mp4av1" => OutputFormat::Av1,
-            "mkv" | "matroska" | "mkvav1" => OutputFormat::Mkv,
+            "mkv" | "matroska" | "mkvav1" | "mkv(av1)" => OutputFormat::Mkv,
             "prores" | "mov" | "quicktime" | "quicktimeprores" => OutputFormat::ProRes,
             "uncompressed" | "quicktimeuncompressed" | "rawvideo" => OutputFormat::Uncompressed,
             "png" | "pngsequence" => OutputFormat::PngSequence,
