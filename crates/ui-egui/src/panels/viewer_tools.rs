@@ -676,6 +676,60 @@ fn popup(app: &mut EffectcraftApp, ui: &mut egui::Ui, id: &str, anchor: Rect, it
     })
 }
 
+/// The 3D View popup above `anchor`: views by their translated names, camera layers by their own
+/// names, which are neither translated nor read as separators. Rows register
+/// `viewer.view3dItem.<n>`; returns the row chosen this frame.
+fn view3d_popup(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    anchor: Rect,
+    choices: &[effectcraft_engine::render::three_d::ViewChoice],
+    views: &effectcraft_engine::render::three_d::Views3D,
+    comp: &Comp,
+) -> Option<usize> {
+    let pid = egui::Id::unique("vw-cam-pop");
+    if !widgets::popup_is_open(ui, pid) {
+        return None;
+    }
+    let h = choices.len() as f32 * 21.0 + 14.0;
+    widgets::popup_list(ui, pid, anchor.left_top() - vec2(0.0, h + 4.0), anchor, choices.len(), 0, |ui| {
+        ui.set_min_width(170.0);
+        let mut chosen = None;
+        for (i, c) in choices.iter().enumerate() {
+            let label = crate::panels::viewer::choice_label(c);
+            let r = ui.selectable_label(views.is_chosen(comp, 0, c), label.as_str());
+            app.auto.add(&format!("viewer.view3dItem.{i}"), r.rect, &label);
+            if r.clicked() {
+                chosen = Some(i);
+            }
+        }
+        chosen
+    })
+}
+
+/// The 3D View dropdown at `x` on the bar row `cy`: label of the pane's current view, popup of
+/// Active Camera, the comp's camera layers and the other views. Returns its rect.
+fn view3d_dropdown(app: &mut EffectcraftApp, ui: &mut egui::Ui, x: f32, cy: f32, comp: &Comp) -> Rect {
+    let t = app.tokens;
+    let cid = app.session.active_comp_id();
+    let views = cid.and_then(|c| app.session.state.views3d.get(&c)).cloned().unwrap_or_default();
+    let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
+    let response = widgets::dropdown(ui, r, &crate::panels::viewer::pane_view_label(&views, comp, 0), &t, egui::Id::unique("vw-cam"));
+    if response.clicked() {
+        toggle_popup(ui, "vw-cam-pop");
+    }
+    app.auto.add_response("viewer.view3d", &response, "3D View");
+    let choices = effectcraft_engine::render::three_d::view_choices(comp);
+    if let Some(c) = view3d_popup(app, ui, r, &choices, &views, comp).and_then(|i| choices.get(i)) {
+        let mut params = json!({"view": c.view.id()});
+        if let Some((id, _)) = &c.camera {
+            params["layer"] = json!(id.0);
+        }
+        let _ = app.session.execute("view.set3DView", params);
+    }
+    r
+}
+
 /// Flip the open flag of the popup with `id`; the caller that owns the popup reads the same flag.
 fn toggle_popup(ui: &egui::Ui, id: &str) {
     let pid = egui::Id::unique(id).with("open");
@@ -981,19 +1035,7 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             app.ui.status = e.to_string();
         }
         x = r.max.x + 4.0;
-        let cid = app.session.active_comp_id();
-        let cur = cid.and_then(|c| app.session.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
-        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(118.0, 20.0));
-        let response = widgets::dropdown(ui, r, crate::panels::viewer::view3d_label(cur), &t, egui::Id::unique("vw-cam"));
-        if response.clicked() {
-            toggle_popup(ui, "vw-cam-pop");
-        }
-        app.auto.add_response("viewer.view3d", &response, "3D View");
-        use effectcraft_engine::render::three_d::View3D;
-        let items: Vec<(String, bool)> = View3D::ALL.iter().map(|v| (crate::panels::viewer::view3d_label(*v).to_string(), *v == cur)).collect();
-        if let Some(i) = popup(app, ui, "vw-cam-pop", r, &items, "view3dItem") {
-            let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
-        }
+        let r = view3d_dropdown(app, ui, x, cy, comp);
         x = r.max.x + 4.0;
         x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.

@@ -300,8 +300,10 @@ impl Session {
             let Some(parent) = a.parent.get(common).copied().flatten() else { break };
             common = parent;
         }
+        // The same goes for the layer ids of cameras picked in a 3D View menu.
         if let Some(project) = a.state.get(common) {
             self.retain_mask_reveals_in(project);
+            self.retain_camera_picks_in(project);
         }
         // Continue past the target: the working line where it runs on, else each branch's own
         // continuation (its first child).

@@ -292,6 +292,100 @@ fn views_switch_and_override_camera() {
     assert!(s.execute("view.set3DView", json!({"view": "sideways"})).is_err());
 }
 
+/// #3273: the 3D View menus list the comp's camera layers by name under Active Camera, and
+/// picking one looks through that camera (and the camera tools edit it) instead of the topmost one.
+#[test]
+fn camera_layers_are_listed_and_picked_by_name() {
+    let mut s = session();
+    let solid = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+    let mut camera = |name: &str, at: [i32; 3]| {
+        let p = json!({"name": name, "position": at, "poi": [at[0], at[1], 0]});
+        s.execute("layer.newCamera", p).unwrap()["layer"].as_u64().unwrap()
+    };
+    let wide = camera("Wide", [100, 100, -500]);
+    let tele = camera("Tele", [300, 200, -800]);
+    let cid = s.active_comp_id().unwrap();
+    // Active Camera, then the cameras by name (top of the stack first), then the other views.
+    let rows = effectcraft_render::three_d::view_choices(s.active_comp().unwrap());
+    let cameras: Vec<_> = rows.iter().map(|c| c.camera.as_ref().map(|(_, n)| n.as_str())).collect();
+    assert_eq!(cameras[..3], [None, Some("Tele"), Some("Wide")]);
+    assert_eq!(rows.len(), View3D::ALL.len() + 2);
+    let (menu, _) = crate::menus::dynamic(&s, "view3dCameras", &Default::default());
+    assert_eq!(menu.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Tele", "Wide"]);
+    // The topmost camera is the active one, so it needs no override.
+    assert!(s.view_camera(cid).is_none());
+    // The menu entry of the lower camera looks through it.
+    s.execute(&menu[1].command, menu[1].params.clone()).unwrap();
+    assert!((s.view_camera(cid).unwrap().eye - effectcraft_geom::vec3(100.0, 100.0, -500.0)).length() < 1e-6);
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Wide");
+    // The camera tools edit the camera the view looks through.
+    let (wide_pos, tele_pos) = (prop(&s, wide, "transform/position").as_vec3(), prop(&s, tele, "transform/position").as_vec3());
+    s.execute("camera.orbit", json!({"yaw": 20})).unwrap();
+    assert_ne!(prop(&s, wide, "transform/position").as_vec3(), wide_pos);
+    assert_eq!(prop(&s, tele, "transform/position").as_vec3(), tele_pos);
+    // A pane of a multi-view layout picks its own camera.
+    s.execute("view.setPaneView", json!({"pane": 1, "view": "activeCamera", "layer": "Wide"})).unwrap();
+    let comp = s.active_comp().unwrap();
+    let views = &s.state.views3d[&cid];
+    assert_eq!(views.through_camera(comp, s.time_of(cid), 1).map(|l| l.id.0), Some(wide));
+    // A picked camera that is deleted falls back to the active camera.
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    s.execute("edit.clear", json!({"layers": [wide]})).unwrap();
+    assert!(s.view_camera(cid).is_none());
+    let q = s.execute("view.get3D", json!({})).unwrap();
+    assert_eq!(q["label"], "Active Camera");
+    let rows = effectcraft_render::three_d::view_choices(s.active_comp().unwrap());
+    assert!(s.state.views3d[&cid].is_chosen(s.active_comp().unwrap(), 0, &rows[0]));
+    // Active Camera goes back to the topmost camera; `layer` names cameras only, for Active Camera.
+    s.execute("view.3d.activeCamera", json!({})).unwrap();
+    assert!(s.view_camera(cid).is_none());
+    assert!(s.execute("view.set3DView", json!({"view": "activeCamera", "layer": solid})).is_err());
+    assert!(s.execute("view.set3DView", json!({"view": "front", "layer": wide})).is_err());
+}
+
+/// #3273: undoing a picked camera's creation lets go of the pick, so the next camera, which gets
+/// the same layer id, is not looked through as if it had been picked; and a history jump to the
+/// other branch, where that id is the first camera again, lets go of the second one's pick.
+#[test]
+fn undoing_a_picked_camera_lets_go_of_the_pick() {
+    let mut s = session();
+    let picked = s.execute("layer.newCamera", json!({"name": "Wide"})).unwrap()["layer"].as_u64().unwrap();
+    let wide_state = crate::history::state_id(&s.project);
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Wide");
+    assert!(s.undo());
+    let next = s.execute("layer.newCamera", json!({"name": "Tele"})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(next, picked, "the new camera reuses the undone one's id");
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Tele"})).unwrap();
+    assert!(s.goto_history(&wide_state));
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Active Camera");
+}
+
+/// #3273: Create Camera from 3D View switches back to Active Camera looking through the new
+/// camera, even when the main view had picked another camera by name before and when an enabled
+/// camera sits above the selected layer, where the new camera is inserted.
+#[test]
+fn camera_from_view_looks_through_the_new_camera() {
+    let mut s = session();
+    s.execute("layer.newCamera", json!({"name": "Wide", "position": [100, 100, -500], "poi": [100, 100, 0]})).unwrap();
+    let low = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let tele = s.execute("layer.newCamera", json!({"name": "Tele", "position": [300, 200, -800], "poi": [300, 200, 0]})).unwrap()["layer"].as_u64().unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("view.set3DView", json!({"view": "activeCamera", "layer": "Wide"})).unwrap();
+    s.execute("view.3d.custom2", json!({})).unwrap();
+    // The solid sits below Tele, so the new camera goes in between and Tele stays the comp's active camera.
+    s.execute("layer.select", json!({"layers": [low]})).unwrap();
+    let new = s.execute("camera.fromView", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let comp = s.active_comp().unwrap();
+    let at = |name: &str| comp.layers.iter().position(|l| l.name == name).unwrap();
+    assert!(at("Tele") < at("Camera 1"), "an enabled camera is above the new one");
+    assert_eq!(comp.active_camera(s.time_of(cid)).map(|l| l.id.0), Some(tele));
+    let views = &s.state.views3d[&cid];
+    assert_eq!(views.through_camera(comp, s.time_of(cid), 0).map(|l| l.id.0), Some(new));
+    assert_eq!(s.execute("view.get3D", json!({})).unwrap()["label"], "Camera 1");
+}
+
 #[test]
 fn camera_tools_edit_active_camera_with_undo() {
     let mut s = session();

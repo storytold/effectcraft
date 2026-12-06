@@ -325,9 +325,25 @@ fn switch_view(s: &mut Session, cid: ItemId, v: View3D) -> Value {
     json!({"view": v.id()})
 }
 
+/// The camera layer a view command names with `layer` (an id or a name): the Active Camera view
+/// then looks through that layer instead of the comp's active camera. `None` without `layer`.
+fn camera_layer_p(s: &Session, cid: ItemId, p: &Value, v: View3D, cmd: &str) -> Result<Option<LayerId>> {
+    let Some(l) = p.get("layer").filter(|l| !l.is_null()) else { return Ok(None) };
+    if v != View3D::ActiveCamera {
+        return Err(bad(cmd, "`layer` picks a camera layer for the activeCamera view"));
+    }
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    let id = super::resolve_layer(comp, l).filter(|id| comp.layer(*id).is_some_and(Layer::is_camera));
+    id.map(Some).ok_or_else(|| bad(cmd, format!("`{l}` is not a camera layer of the comp")))
+}
+
 fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let v = view_p(p, "view.set3DView")?;
+    let cam = camera_layer_p(s, cid, p, v, "view.set3DView")?;
+    if v == View3D::ActiveCamera {
+        views(s, cid).pick_camera(0, cam);
+    }
     Ok(switch_view(s, cid, v))
 }
 
@@ -336,7 +352,11 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let v = view_p(p, "view.setPaneView")?;
+    let cam = camera_layer_p(s, cid, p, v, "view.setPaneView")?;
     let pane = p.get("pane").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
+    if v == View3D::ActiveCamera {
+        views(s, cid).pick_camera(pane, cam);
+    }
     if pane == 0 {
         switch_view(s, cid, v);
     } else {
@@ -354,7 +374,7 @@ macro_rules! view_cmd {
         }
     };
 }
-view_cmd!(view_active, View3D::ActiveCamera);
+view_cmd!(view_active_plain, View3D::ActiveCamera);
 view_cmd!(view_front, View3D::Front);
 view_cmd!(view_left, View3D::Left);
 view_cmd!(view_top, View3D::Top);
@@ -365,6 +385,13 @@ view_cmd!(view_custom1, View3D::Custom1);
 view_cmd!(view_custom2, View3D::Custom2);
 view_cmd!(view_custom3, View3D::Custom3);
 view_cmd!(view_default, View3D::Default);
+
+/// View ▸ Switch 3D View ▸ Active Camera: the comp's active camera, not a camera picked by name.
+fn view_active(s: &mut Session, p: &Value) -> Result<Value> {
+    let cid = comp_id(s, p)?;
+    views(s, cid).pick_camera(0, None);
+    view_active_plain(s, p)
+}
 
 fn last_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
@@ -382,7 +409,7 @@ fn reset_view(s: &mut Session, p: &Value) -> Result<Value> {
     // Active camera: back to the default framing (50 mm-style distance, looking at the centre).
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
-    let cam = comp.active_camera(t).map(|l| l.id).ok_or_else(|| bad("view.reset3DView", "the comp has no camera layer"))?;
+    let cam = views(s, cid).through_camera(&comp, t, 0).map(|l| l.id).ok_or_else(|| bad("view.reset3DView", "the comp has no camera layer"))?;
     let (w, h) = (comp.width as f64, comp.height as f64);
     s.edit("Reset 3D View", None, |proj, _| {
         let l = layer_mut(proj, cid, cam)?;
@@ -436,7 +463,11 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
         media_overrides: &[],
         reads: None,
     };
-    let cam = vs.override_camera(w, h).unwrap_or_else(|| camera::active_camera(&ctx));
+    let through = vs.through_camera(comp, t, 0);
+    let cam = match through.filter(|l| comp.active_camera(t).map(|a| a.id) != Some(l.id)) {
+        Some(l) => camera::layer_camera(&ctx, l),
+        None => vs.override_camera(w, h).unwrap_or_else(|| camera::active_camera(&ctx)),
+    };
     let f = cam.forward();
     let lights: Vec<Value> = comp
         .layers
@@ -449,7 +480,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     let active = comp.active_camera(t).map(|l| json!({"id": l.id.0, "name": l.name, "twoNode": camera::is_two_node(l)}));
     Ok(json!({
         "view": vs.current.id(),
-        "label": vs.current.label(),
+        "label": vs.pane_label(comp, 0),
         "views": View3D::ALL.iter().map(|v| v.id()).collect::<Vec<_>>(),
         "camera": {"eye": [cam.eye.x, cam.eye.y, cam.eye.z], "forward": [f.x, f.y, f.z], "zoom": cam.zoom, "ortho": cam.ortho},
         "activeCameraLayer": active,
@@ -610,7 +641,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
     }
     let cam = match p.get("layer") {
         Some(v) => super::resolve_layer(&comp, v).filter(|id| comp.layer(*id).is_some_and(|l| l.is_camera())),
-        None => comp.active_camera(t).map(|l| l.id),
+        None => s.state.views3d.get(&cid).cloned().unwrap_or_default().through_camera(&comp, t, 0).map(|l| l.id),
     }
     .ok_or_else(|| bad(cmd, "the comp has no active camera layer (Layer ▸ New ▸ Camera), or switch to a custom 3D view"))?;
     // The point under the cursor as the camera layer shows it, in world space (returned, and
@@ -804,7 +835,8 @@ fn look_at(s: &mut Session, p: &Value, all: bool) -> Result<Value> {
         vs.cams.insert(cur, vc);
         return Ok(json!({"view": cur.id(), "eye": vc.eye, "poi": vc.poi, "zoom": vc.zoom}));
     }
-    let cam = comp.active_camera(t).map(|l| l.id).ok_or_else(|| bad(cmd, "the comp has no camera layer: switch to a 3D view (View ▸ Switch 3D View)"))?;
+    let cam = views(s, cid).through_camera(&comp, t, 0).map(|l| l.id);
+    let cam = cam.ok_or_else(|| bad(cmd, "the comp has no camera layer: switch to a 3D view (View ▸ Switch 3D View)"))?;
     s.edit(if all { "Look at All Layers" } else { "Look at Selected Layers" }, None, |proj, _| {
         let l = layer_mut(proj, cid, cam)?;
         let lt = l.layer_time(t);
@@ -849,6 +881,10 @@ fn camera_from_view(s: &mut Session, p: &Value) -> Result<Value> {
         apply_camera(&mut l, &comp, &params, t, "camera.fromView")?;
         insert_layer(proj, st, cid, l)
     })?;
+    // Look through the new camera by picking it, as `view.set3DView` with `layer` does. It is
+    // inserted above the selected layer, so an enabled camera higher in the stack would stay the
+    // comp's active camera and the main view would keep looking through that one.
+    views(s, cid).pick_camera(0, Some(id));
     switch_view(s, cid, View3D::ActiveCamera);
     Ok(json!({"layer": id.0, "from": cur.id()}))
 }
@@ -906,7 +942,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Switch 3D View",
             [],
             None,
-            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, layer? (camera layer for activeCamera), comp?}",
             has_comp,
             set_3d_view
         ),
@@ -915,7 +951,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set View of Pane",
             [],
             None,
-            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, comp?}",
+            "{pane: 0 (main) | 1 | 2 | 3, view: activeCamera|default|front|left|top|back|right|bottom|custom1|custom2|custom3, layer? (camera layer for activeCamera), comp?}",
             has_comp,
             set_pane_view
         ),
