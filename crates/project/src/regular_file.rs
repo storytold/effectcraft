@@ -6,8 +6,26 @@ use std::path::Path;
 
 /// `O_NONBLOCK` per OS: opening a FIFO read-only with it returns at once instead of waiting for a writer.
 /// shortcut: other Unixes keep a blocking open, the `metadata` check before it still covers the common case.
-#[cfg(any(target_os = "linux", target_os = "android"))]
+/// Linux's value differs by architecture: MIPS and SPARC have their own.
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    not(any(
+        target_arch = "mips",
+        target_arch = "mips64",
+        target_arch = "mips32r6",
+        target_arch = "mips64r6",
+        target_arch = "sparc",
+        target_arch = "sparc64"
+    ))
+))]
 const O_NONBLOCK: i32 = 0o4000;
+#[cfg(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips64", target_arch = "mips32r6", target_arch = "mips64r6")
+))]
+const O_NONBLOCK: i32 = 0x80;
+#[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64")))]
+const O_NONBLOCK: i32 = 0x4000;
 #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
 const O_NONBLOCK: i32 = 0x4;
 
