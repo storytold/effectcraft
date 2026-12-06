@@ -1,5 +1,5 @@
-//! Stylize effects, batch 3: CC Block Load, CC Burn Film, CC Glass, CC HexTile, CC Mr. Smoothie
-//! and CC Plastic.
+//! Stylize effects, batch 3: Block Reveal, Film Burn, Glass Relief, Hexagonal Tiles, Palette Map
+//! and Plastic Shading.
 //!
 //! Written from the public descriptions of what these effects do (progressive block loading,
 //! burning film, bump-mapped glass / plastic surfaces lit by an effect light, hexagonal tiling,
@@ -27,7 +27,7 @@ fn pt(x: f64, y: f64) -> Value {
     Value::Vec2([x, y])
 }
 
-// ------------------------------------------------------------------ CC Block Load
+// ------------------------------------------------------------------ Block Reveal
 
 /// Mean colour of every `s`×`s` block (grid of `ceil(w/s)`×`ceil(h/s)`).
 fn block_means(img: &Image, s: usize) -> (usize, usize, Vec<Px>) {
@@ -76,6 +76,20 @@ fn block_at(g: &(usize, usize, Vec<Px>), s: usize, x: usize, y: usize, bilinear:
     lerp4(lerp4(a, b, tx), lerp4(c, e, tx), ty)
 }
 
+/// Block Reveal's number of passes for Scans `scans` on a picture of `nlev` block-size levels.
+pub fn block_reveal_passes(scans: f64, nlev: u32) -> u32 {
+    (scans.round().max(1.0) as u32).min(nlev + 1)
+}
+
+/// Block size (pixels) of Block Reveal pass `k` of `passes`: 2^nlev for the first pass down to 1.
+pub fn block_reveal_size(passes: u32, nlev: u32, k: u32) -> usize {
+    if passes <= 1 {
+        return 1;
+    }
+    let k = k.min(passes - 1);
+    1usize << ((nlev as f64 * (passes - 1 - k) as f64 / (passes - 1) as f64).round() as u32).min(30)
+}
+
 fn block_load(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0);
     if c >= 1.0 {
@@ -87,11 +101,15 @@ fn block_load(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let bilinear = ctx.params.b("bilinear");
     let (w, h) = (b.img.width as usize, b.img.height as usize);
     let nlev = (w.max(h).max(2) as f64).log2().ceil() as u32;
-    // Levels 0..=nlev with block sizes 2^(nlev-k); level k is "loading" while p is in [k, k+1).
-    let p = c * (nlev + 1) as f64;
+    // Scans: how many passes the picture is revealed in (at most one per block size). Fewer
+    // passes skip block sizes, spacing the rest evenly in size.
+    let passes = block_reveal_passes(ctx.params.get("scans").map_or(32.0, Value::as_f64), nlev);
+    // Passes 0..passes with block sizes 2^(nlev * (passes-1-k) / (passes-1)); pass k is
+    // "loading" while p is in [k, k+1).
+    let p = c * passes as f64;
     let done = p.floor() as u32;
     let frac = (p - done as f64) as f32;
-    let size = |k: u32| 1usize << (nlev - k.min(nlev));
+    let size = |k: u32| block_reveal_size(passes, nlev, k);
     let s_new = size(done);
     let new = block_means(&b.img, s_new);
     let old = if done > 0 { Some((size(done - 1), block_means(&b.img, size(done - 1)))) } else { None };
@@ -135,7 +153,7 @@ fn block_load(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Burn Film
+// ------------------------------------------------------------------ Film Burn
 
 fn burn_film(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let burn = (ctx.params.f("burn") / 100.0).clamp(0.0, 1.0) as f32;
@@ -180,7 +198,7 @@ fn burn_film(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 const BUMP_PROPS: [&str; 6] = ["Red", "Green", "Blue", "Alpha", "Luminance", "Lightness"];
 
-/// The bump-map layer parameter: CC Glass's Bump Map, CC Plastic's Bump Layer.
+/// The bump-map layer parameter: Glass Relief's Bump Map, Plastic Shading's Bump Layer.
 pub fn bump_layer_id(ctx: &EffectCtx) -> &'static str {
     if ctx.params.get("bumpLayer").is_some() { "bumpLayer" } else { "bumpMap" }
 }
@@ -208,7 +226,7 @@ fn height_field(ctx: &EffectCtx, b: &Buf) -> Plane {
     pl
 }
 
-/// The effect light and surface of CC Glass / CC Plastic (shared with the GPU compositor).
+/// The effect light and surface of Glass Relief / Plastic Shading (shared with the GPU compositor).
 pub struct BumpLight {
     pub intensity: f32,
     pub color: [f32; 3],
@@ -260,10 +278,18 @@ impl BumpLight {
     /// Lit straight colour for surface normal `n`. Diffuse is normalised so that a flat surface
     /// keeps its colour; highlights add on top.
     fn shade(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3]) -> [f32; 3] {
+        self.shade_ambient(c, n, l, None)
+    }
+
+    /// [`Self::shade`] with the ambient term coloured by `ambient_color` (Ambient Light Color):
+    /// only the ambient share of the lighting changes; diffuse and highlights keep their colour.
+    pub(crate) fn shade_ambient(&self, c: [f32; 3], n: [f32; 3], l: [f32; 3], ambient_color: Option<[f32; 3]>) -> [f32; 3] {
         let ndl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
         let flat = l[2].max(0.0);
         let base = self.ambient + self.diffuse * flat;
         let lit = if base > 1e-4 { (self.ambient + self.diffuse * ndl) / base } else { 1.0 };
+        // The ambient term's share of the normalised lighting (none when there is no light).
+        let ambient_share = if base > 1e-4 { self.ambient / base } else { 0.0 };
         let lit = 1.0 + (lit - 1.0) * self.intensity;
         // Blinn half vector with the viewer straight above.
         let hv = [l[0], l[1], l[2] + 1.0];
@@ -273,7 +299,16 @@ impl BumpLight {
         let mut o = [0.0f32; 3];
         for i in 0..3 {
             let hl_col = self.color[i] * (1.0 - self.metal) + c[i] * self.color[i] * self.metal;
-            o[i] = c[i] * lit * (1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0)) + spec * hl_col;
+            let light_col = 1.0 + (self.color[i] - 1.0) * self.intensity.min(1.0);
+            // Ambient Light Color recolours the ambient contribution as it was lit (with the
+            // light's colour, at the light's intensity: none at intensity 0). The tint never
+            // takes the lighting below zero, and leaves lighting that already is (no ambient
+            // share, or strong diffuse) as it is.
+            let lit = match ambient_color {
+                Some(ac) => (lit + ambient_share * (ac[i] - 1.0) * self.intensity.min(1.0)).max(lit.min(0.0)),
+                None => lit,
+            };
+            o[i] = c[i] * lit * light_col + spec * hl_col;
         }
         o
     }
@@ -328,6 +363,12 @@ fn plastic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     }
     let k = ctx.params.f("height") as f32 / 100.0 * 25.0;
     let light = BumpLight::from(ctx, &b);
+    // Ambient Light Color tints only the ambient term of the lighting.
+    let alc = ctx.params.color("ambientLightColor");
+    let ambient_color = (alc[..3] != [1.0, 1.0, 1.0]).then_some([alc[0], alc[1], alc[2]]);
+    // Dust: specks of dirt that darken a share of the pixels.
+    let dust = (ctx.params.f("dust") / 100.0).clamp(0.0, 1.0) as f32 * 0.25;
+    let seed = ctx.seed;
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             if px[3] <= 0.0 {
@@ -335,14 +376,22 @@ fn plastic(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             let (c, a) = unpremul(*px);
             let n = normal(&hf, x, y, k);
-            let o = light.shade(c, n, light.to_light(x as f64 + 0.5, y as f64 + 0.5));
+            let l = light.to_light(x as f64 + 0.5, y as f64 + 0.5);
+            let mut o = light.shade_ambient(c, n, l, ambient_color);
+            if dust > 0.0 {
+                let h = crate::util::hash1(x as u32, y as u32, seed);
+                if h < dust {
+                    let k = 0.5 + 0.5 * h / dust;
+                    o = o.map(|v| v * k);
+                }
+            }
             *px = premul(o, a);
         }
     });
     b
 }
 
-// ------------------------------------------------------------------ CC HexTile
+// ------------------------------------------------------------------ Hexagonal Tiles
 
 /// Axial hex cell (pointy-top) containing (x, y) for circumradius `r`; returns the cell centre
 /// and integer cell coordinates.
@@ -364,39 +413,68 @@ fn hex_cell(x: f64, y: f64, r: f64) -> ((f64, f64), (i64, i64)) {
     ((px, py), (rx as i64, rz as i64))
 }
 
+/// Stable f64 hex-cell selection and source geometry for CPU and GPU renders.
+pub struct HexTile {
+    r: f64,
+    /// Center: the point whose surrounding hexagon every tile shows.
+    c: (f64, f64),
+    /// Where the tile grid is anchored (a tile is centred here): Center, or the layer's
+    /// centre with Lock Center Tile on.
+    g: (f64, f64),
+    sn: f64,
+    cs: f64,
+    smear: f64,
+    mode: u32,
+}
+impl HexTile {
+    /// No image pixels are read; only buffer geometry and parameters are used.
+    pub fn new(ctx: &EffectCtx, b: &Buf) -> Self {
+        let r = (ctx.params.f("radius") * b.scale).max(0.5);
+        let c = b.to_px(ctx.params.v2("center"));
+        let rot = ctx.params.f("rotate").to_radians();
+        let (sn, cs) = rot.sin_cos();
+        let smear = (ctx.params.f("smearing") / 100.0).clamp(0.0, 1.0);
+        let mode = ctx.params.e("render");
+        // Lock Center Tile: the tile grid stays where it is (centred on the layer) and moving
+        // Center slides the picture inside the tiles; off, the grid moves with Center.
+        let g = if ctx.params.b("lockCenterTile") { b.to_px([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]) } else { c };
+        Self { r, c, g, sn, cs, smear, mode }
+    }
+    /// Bilinear source position at a buffer pixel centre.
+    pub fn source_at(&self, x: u32, y: u32) -> (f64, f64) {
+        let Self { r, c: (cx, cy), g: (gx, gy), sn, cs, smear, mode } = *self;
+        let (dx, dy) = (x as f64 + 0.5 - gx, y as f64 + 0.5 - gy);
+        // Into the rotated tiling frame.
+        let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
+        let ((hx, hy), (qi, ri)) = hex_cell(u, v, r);
+        let (mut lu, lv) = (u - hx, v - hy);
+        let odd = (qi + ri).rem_euclid(2) == 1;
+        match mode {
+            1 if odd => lu = -lu,
+            2 if odd => lu = -lu,
+            _ => {}
+        }
+        let lv = if mode == 2 && odd { -lv } else { lv };
+        // Every tile shows the hexagon around the centre point.
+        let (ox, oy) = (lu * cs - lv * sn, lu * sn + lv * cs);
+        let (tx, ty) = (cx + ox, cy + oy);
+        let (sx, sy) = (tx + (x as f64 + 0.5 - tx) * smear, ty + (y as f64 + 0.5 - ty) * smear);
+        (sx, sy)
+    }
+}
 fn hextile(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = (ctx.params.f("radius") * b.scale).max(0.5);
-    let (cx, cy) = b.to_px(ctx.params.v2("center"));
-    let rot = ctx.params.f("rotate").to_radians();
-    let (sn, cs) = rot.sin_cos();
-    let smear = (ctx.params.f("smearing") / 100.0).clamp(0.0, 1.0);
-    let mode = ctx.params.e("render");
+    let geometry = HexTile::new(ctx, &b);
     let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (dx, dy) = (x as f64 + 0.5 - cx, y as f64 + 0.5 - cy);
-            // Into the rotated tiling frame.
-            let (u, v) = (dx * cs + dy * sn, -dx * sn + dy * cs);
-            let ((hx, hy), (qi, ri)) = hex_cell(u, v, r);
-            let (mut lu, lv) = (u - hx, v - hy);
-            let odd = (qi + ri).rem_euclid(2) == 1;
-            match mode {
-                1 if odd => lu = -lu,
-                2 if odd => lu = -lu,
-                _ => {}
-            }
-            let lv = if mode == 2 && odd { -lv } else { lv };
-            // Every tile shows the hexagon around the centre point.
-            let (ox, oy) = (lu * cs - lv * sn, lu * sn + lv * cs);
-            let (tx, ty) = (cx + ox, cy + oy);
-            let (sx, sy) = (tx + (x as f64 + 0.5 - tx) * smear, ty + (y as f64 + 0.5 - ty) * smear);
+            let (sx, sy) = geometry.source_at(x as u32, y as u32);
             *px = src.sample_bilinear_clamped(sx, sy);
         }
     });
     b
 }
 
-// ------------------------------------------------------------------ CC Mr. Smoothie
+// ------------------------------------------------------------------ Palette Map
 
 const SMOOTHIE_PROPS: [&str; 8] = ["Red", "Green", "Blue", "Alpha", "Luminance", "Lightness", "Hue", "Saturation"];
 
@@ -492,13 +570,17 @@ pub fn specs() -> Vec<EffectSpec> {
         p("cutMax", "Cut Max", num(100.0), pct()),
     ];
     plastic_p.extend(light_params());
-    plastic_p.extend(shading_params(100.0, 70.0, 50.0, 0.05, 50.0));
+    plastic_p.push(p("ambientLightColor", "Ambient Light Color", col(1.0, 1.0, 1.0), ParamUi::Color));
+    let mut plastic_shading = shading_params(100.0, 70.0, 50.0, 0.05, 50.0);
+    plastic_shading.insert(2, p("dust", "Dust", num(0.0), pct()));
+    plastic_p.extend(plastic_shading);
     vec![
         spec(
             "ec.stylize.ccblockload",
-            "CC Block Load",
+            "Block Reveal",
             vec![
                 p("completion", "Completion", num(0.0), pct()),
+                p("scans", "Scans", num(32.0), slider(1.0, 32.0, 1.0, 32.0, 0)),
                 p("scanlines", "Scanlines", Value::Bool(true), ParamUi::Checkbox),
                 p("smoothing", "Smoothing", Value::Bool(true), ParamUi::Checkbox),
                 p("startCleared", "Start Cleared", Value::Bool(true), ParamUi::Checkbox),
@@ -508,7 +590,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.ccburnfilm",
-            "CC Burn Film",
+            "Film Burn",
             vec![
                 p("burn", "Burn", num(0.0), pct()),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
@@ -516,14 +598,15 @@ pub fn specs() -> Vec<EffectSpec> {
             ],
             burn_film,
         ),
-        spec("ec.stylize.ccglass", "CC Glass", glass_p, glass),
+        spec("ec.stylize.ccglass", "Glass Relief", glass_p, glass),
         spec(
             "ec.stylize.cchextile",
-            "CC HexTile",
+            "Hexagonal Tiles",
             vec![
                 p("render", "Render", Value::Enum(0), popup(&["Normal", "Mirrored", "Rotated"])),
                 p("radius", "Radius", num(50.0), slider(1.0, 4000.0, 2.0, 500.0, 1)),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
+                p("lockCenterTile", "Lock Center Tile", Value::Bool(false), ParamUi::Checkbox),
                 p("rotate", "Rotate", num(0.0), ParamUi::Angle),
                 p("smearing", "Smearing", num(0.0), pct()),
             ],
@@ -531,7 +614,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.ccmrsmoothie",
-            "CC Mr. Smoothie",
+            "Palette Map",
             vec![
                 p("flowLayer", "Flow Layer", Value::Layer(None), ParamUi::Layer),
                 p("property", "Property", Value::Enum(4), popup(&SMOOTHIE_PROPS)),
@@ -543,7 +626,7 @@ pub fn specs() -> Vec<EffectSpec> {
             ],
             smoothie,
         ),
-        spec("ec.stylize.ccplastic", "CC Plastic", plastic_p, plastic),
+        spec("ec.stylize.ccplastic", "Plastic Shading", plastic_p, plastic),
     ]
 }
 

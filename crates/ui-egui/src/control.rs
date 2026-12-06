@@ -15,12 +15,14 @@
 //! - `ui.viewer.locate {x, y}`: screen point of a comp pixel; `ui.viewer.hit {x, y}`: comp pixel at a screen point
 //! - `ui.timeline.locate {layer, time?}`: screen point of a layer bar (at a comp time)
 //! - `ui.playback {action: play|stop|toggle}`
-//! - `ui.screenshot {path?, panel?, id?}`: PNG of the window (or one panel / element, resolved when the capture is issued)
+//! - `ui.screenshot {path?, base64?, panel?, id?}`: PNG of the window (or one panel / element, resolved when the capture is issued)
+//! - `agent.folders`: the folders an agent's requests may open and save files in (`crate::agents`)
 //! - `render.frame {comp?, time?, max_side?, path?, base64?}`: PNG of a comp frame rendered by the session
 //! - `ui.resize {width, height}` / `ui.focus` / `app.quit {force?}` (a modified project asks to save first unless `force`)
 //!
 //! The full reference with examples is `docs/control-protocol.md`.
 
+use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
 use serde_json::{Value, json};
@@ -36,6 +38,41 @@ pub struct ControlRequest {
     pub method: String,
     pub params: Value,
     pub reply: Sender<Value>,
+    /// Set by whoever sent it once nobody waits for the reply any more (the control server's
+    /// timeout): a request not begun by then is not run (#3328: requests that had timed out ran
+    /// later, one after another, and a client that went on sending kept the window busy).
+    pub abandoned: Arc<std::sync::atomic::AtomicBool>,
+    /// An agent's request through the ArtCraft Launcher's switch (`crate::agents`): what it may
+    /// do. `None` for the person's own channel (`--control`).
+    pub agent: Option<Arc<AgentScope>>,
+    /// When the sender stops waiting (the agents channel's reply deadline): a request not begun by
+    /// then is not run, as with [`ControlRequest::abandoned`].
+    pub deadline: Option<web_time::Instant>,
+}
+
+/// The control method `effectcraft-cli mcp`'s `agent_folders` tool calls.
+pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
+
+/// The `agent_folders` answer on the person's own channel (`--control`), which isn't confined.
+fn unrestricted_folders() -> Value {
+    json!({
+        "read_folder": null,
+        "write_folder": null,
+        "unrestricted": true,
+        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+    })
+}
+
+/// What an agent's requests may do in the open window: the commands they run, and the input they
+/// queue while it is applied, pass `gate` (the agent folders, as a headless agent session checks
+/// them); files they name to write must pass `check_write`.
+pub struct AgentScope {
+    pub gate: effectcraft_engine::CommandGate,
+    pub check_write: Box<dyn Fn(&str) -> Result<(), String> + Send + Sync>,
+    /// The `agent_folders` answer: the folders the requests may use.
+    pub folders: Value,
+    /// The footage a project they open reads: only inside the agent folders (#4387).
+    pub footage: effectcraft_engine::FootageWrap,
 }
 
 impl ControlRequest {
@@ -43,7 +80,18 @@ impl ControlRequest {
     /// receive the UI thread's reply.
     pub fn new(method: impl Into<String>, params: Value) -> (Self, std::sync::mpsc::Receiver<Value>) {
         let (tx, rx) = std::sync::mpsc::channel();
-        (Self { method: method.into(), params, reply: tx }, rx)
+        (Self { method: method.into(), params, reply: tx, abandoned: Default::default(), agent: None, deadline: None }, rx)
+    }
+
+    /// An agent's request answered on `reply`, which may do what `scope` allows; its sender stops
+    /// waiting at `deadline`.
+    pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>, deadline: Option<web_time::Instant>) -> Self {
+        Self { method, params, reply, abandoned: Default::default(), agent: Some(scope), deadline }
+    }
+
+    /// Whether the sender stopped waiting for the reply ([`ControlRequest::abandoned`]).
+    pub fn is_abandoned(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::SeqCst) || self.deadline.is_some_and(|d| craft_ui::runtime::motion::now() >= d)
     }
 }
 
@@ -60,6 +108,8 @@ pub enum Outcome {
     },
     /// Reply once background jobs end (a `wait: true` command whose job runs in a worker).
     AwaitJobs(JobWaiter),
+    /// A script yielded its session for rendering; reply after its continuation returns.
+    AwaitScript(u32),
 }
 
 /// A `wait: true` engine command whose job was sent to the session's offload (the browser's
@@ -73,6 +123,8 @@ pub struct JobWaiter {
     pub jobs: Vec<String>,
     /// Absolute completion-log position when it started (including evicted entries).
     pub log_cursor: usize,
+    /// The exact native render, not the reusable `jobs.list` identifier.
+    pub render: Option<Arc<effectcraft_engine::render_queue::JobShared>>,
 }
 
 /// Commands that block with `wait` (and its default).
@@ -81,34 +133,74 @@ fn waits(command: &str, params: &Value) -> bool {
     params.get("wait").and_then(Value::as_bool).unwrap_or(default)
 }
 
-/// Run an engine command. A waiting command (`wait: true`) whose job the session offloads
-/// runs with `wait: false` instead, and the reply waits for the job ([`Outcome::AwaitJobs`]),
-/// so the browser's UI keeps drawing while it runs.
+/// Run an engine command. A waiting offloaded command or native render runs with `wait: false`
+/// instead, and the reply waits for the job ([`Outcome::AwaitJobs`]), keeping the UI responsive.
 fn execute_engine(app: &mut EffectcraftApp, id: &str, params: Value) -> Result<Outcome, String> {
-    if !app.session.offloads() || !waits(id, &params) {
-        return app.session.execute_checked(id, params).map(ok).map_err(|e| e.to_string());
+    if !(app.session.offloads() || (cfg!(not(target_arch = "wasm32")) && id == "renderQueue.render")) || !waits(id, &params) {
+        let result = app.session.execute_checked(id, params);
+        return result.map(script_outcome).map_err(|e| e.to_string());
     }
     let before: Vec<String> = app.session.jobs().into_iter().map(|j| j.id).collect();
     let log_cursor = app.session.offload_log_start.saturating_add(app.session.offload_log.len());
     let mut p = params.clone();
-    p["wait"] = json!(false);
+    p.as_object_mut().ok_or("command params must be an object")?.insert("wait".into(), json!(false));
     let result = app.session.execute_checked(id, p).map_err(|e| e.to_string())?;
     let jobs: Vec<String> = app.session.jobs().into_iter().map(|j| j.id).filter(|j| !before.contains(j)).collect();
-    if jobs.is_empty() {
-        return Ok(ok(result));
+    let render = if cfg!(not(target_arch = "wasm32")) && id == "renderQueue.render" && !app.session.offloads() {
+        app.session.render_job.as_ref().map(|job| {
+            job.shared.retain_reply_items(result["items"].as_array().cloned().unwrap_or_default());
+            job.shared.clone()
+        })
+    } else {
+        None
+    };
+    Ok(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor, render }.into_outcome())
+}
+
+fn script_outcome(result: Value) -> Outcome {
+    match result.get("renderHost").and_then(Value::as_u64).and_then(|id| u32::try_from(id).ok()) {
+        Some(host) => Outcome::AwaitScript(host),
+        None => ok(result),
     }
-    Ok(Outcome::AwaitJobs(JobWaiter { command: id.to_string(), params, result, jobs, log_cursor }))
+}
+
+/// Suspended scripts retain open undo groups. Let the UI inspect and stop the render, but
+/// never fold an unrelated edit, another script or a project replacement into that group.
+pub(crate) fn check_script_render(app: &EffectcraftApp, id: &str) -> Result<(), String> {
+    if app.session.script_ui.render_host.is_some() && !effectcraft_engine::scriptui::allowed_during_render(id) {
+        Err(effectcraft_engine::scriptui::RENDER_WAIT_MESSAGE.into())
+    } else {
+        Ok(())
+    }
 }
 
 impl JobWaiter {
+    fn into_outcome(self) -> Outcome {
+        // A finished but unpolled native worker still needs its completion boundary even
+        // when jobs() no longer lists it. Already-polled commands have their final result.
+        if self.jobs.is_empty() && self.render.is_none() { ok(self.result) } else { Outcome::AwaitJobs(self) }
+    }
+
     /// Whether its jobs are still running.
     pub fn pending(&self, app: &EffectcraftApp) -> bool {
+        if let Some(render) = &self.render {
+            return !render.reply_finished() && app.session.render_job.as_ref().is_some_and(|job| Arc::ptr_eq(render, &job.shared));
+        }
         app.session.jobs().iter().any(|j| self.jobs.contains(&j.id))
     }
 
     /// The reply: what the blocking command would have returned (`running: false`, the final
     /// progress, render items and analysis status), or the job's error.
     pub fn finish(self, app: &mut EffectcraftApp) -> Value {
+        if let Some(render) = self.render {
+            let Some(items) = render.completed_items() else {
+                return json!({"ok": false, "error": "render result unavailable: the project or render job was replaced before completion"});
+            };
+            let mut result = self.result;
+            result["items"] = json!(items);
+            result["rendering"] = json!(false);
+            return json!({"ok": true, "result": result});
+        }
         let s = &mut app.session;
         s.poll_render();
         let error = s
@@ -178,15 +270,62 @@ fn point(app: &EffectcraftApp, p: &Value) -> Result<egui::Pos2, String> {
 /// [`Outcome::AwaitJobs`] instead of replying in this call.
 pub fn handle(app: &mut EffectcraftApp, ctx: &egui::Context, req: &ControlRequest, now: f64) -> Outcome {
     let p = &req.params;
-    match req.method.as_str() {
-        "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, &req.method, p),
+    if app.session.script_ui.render_host.is_some()
+        && !matches!(
+            req.method.as_str(),
+            "engine.execute" | "ui.menu.invoke" | "engine.commands" | "ui.menu.list" | "ui.inspect" | "ui.elements" | "ui.resize" | "ui.focus"
+        )
+    {
+        return err(effectcraft_engine::scriptui::RENDER_WAIT_MESSAGE);
+    }
+    if req.method == AGENT_FOLDERS_METHOD {
+        return ok(req.agent.as_ref().map_or_else(unrestricted_folders, |scope| scope.folders.clone()));
+    }
+    if let Some(scope) = &req.agent {
+        let empty = json!({});
+        let p = match p {
+            Value::Null => &empty,
+            Value::Object(_) => p,
+            _ => return err("params must be an object"),
+        };
+        match agent_paths(&req.method, p, scope) {
+            Ok(Some(p)) => return handle_method(app, ctx, &req.method, &p, now),
+            Ok(None) => {}
+            Err(e) => return err(e),
+        }
+    }
+    handle_method(app, ctx, &req.method, p, now)
+}
+
+/// An agent's request that names a file to write: `Err` outside the agent folders. A screenshot
+/// or frame that names no file comes back inline (`Some` params) instead of going to a temporary
+/// file, which is outside them.
+fn agent_paths(method: &str, p: &Value, scope: &AgentScope) -> Result<Option<Value>, String> {
+    if !matches!(method, "ui.screenshot" | "render.frame") {
+        return Ok(None);
+    }
+    if let Some(path) = p.get("path").and_then(Value::as_str) {
+        (scope.check_write)(path)?;
+        return Ok(None);
+    }
+    let mut inline = p.clone();
+    if let Some(o) = inline.as_object_mut() {
+        o.insert("base64".into(), json!(true));
+        o.remove("write");
+    }
+    Ok(Some(inline))
+}
+
+fn handle_method(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p: &Value, now: f64) -> Outcome {
+    match method {
+        "engine.execute" | "ui.menu.invoke" => execute_command(app, ctx, method, p),
         "engine.commands" => engine_commands(app, p),
         "ui.menu.list" => ok(serde_json::to_value(crate::menus::menu_items(app)).unwrap_or_default()),
         "ui.inspect" => ok(inspect(app, ctx)),
         "ui.elements" => elements(app, p),
         "ui.set" => set_ui(app, ctx, p),
-        "ui.panel.show" | "ui.panel.close" => panel(app, &req.method, p),
-        "ui.click" | "ui.move" => click_or_move(app, &req.method, p),
+        "ui.panel.show" | "ui.panel.close" => panel(app, method, p),
+        "ui.click" | "ui.move" => click_or_move(app, method, p),
         "ui.drag" => drag(app, p),
         "ui.scroll" => scroll(app, p),
         "ui.key" => key(app, p),
@@ -211,15 +350,25 @@ pub fn handle(app: &mut EffectcraftApp, ctx: &egui::Context, req: &ControlReques
 fn execute_command(app: &mut EffectcraftApp, ctx: &egui::Context, method: &str, p: &Value) -> Outcome {
     let s = |k: &str| p.get(k).and_then(Value::as_str);
     let Some(id) = s("command").or(s("id")) else { return err("missing `command`") };
+    if let Err(e) = check_script_render(app, id) {
+        return err(e);
+    }
     let params = p.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}));
+    // Only this invocation opts in: CLI, lifecycle scripts and the inline console retain
+    // their synchronous contract. Its host remembers the opt-in across successive renders.
+    let previous = app.session.script_ui.yield_renders;
+    app.session.script_ui.yield_renders = cfg!(not(target_arch = "wasm32")) && id == "script.run";
     // `engine.execute` runs engine commands exactly as headless (never opens a dialog, e.g.
     // `comp.new {}` creates a default comp); UI-only ids (`tool.*`, `view.*`, `window.*`,
     // `playback.*` …) and `ui.menu.invoke` go through the menu dispatcher like a click.
-    let r = if method == "engine.execute" && effectcraft_engine::find_command(id).is_some() {
+    let r = if (method == "engine.execute" && effectcraft_engine::find_command(id).is_some())
+        || (id == "renderQueue.render" && params.get("wait").and_then(Value::as_bool) == Some(true))
+    {
         execute_engine(app, id, params)
     } else {
-        crate::menus::invoke(app, ctx, id, params).map(ok)
+        crate::menus::invoke(app, ctx, id, params).map(script_outcome)
     };
+    app.session.script_ui.yield_renders = previous;
     match r {
         Ok(o) => o,
         Err(e) => {
@@ -280,6 +429,21 @@ fn set_ui(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
         && let Err(e) = apply_viewer(app, v)
     {
         return err(e);
+    }
+    // Effect Controls' tab lock: on locks it to the layer it shows. With no layer shown (the
+    // lock kept for a layer of another comp, nothing selected here) a lock request is an error
+    // and the kept lock stays.
+    if let Some(on) = p.get("effectControlsLocked").and_then(Value::as_bool) {
+        crate::panels::effect_controls::scope_lock(app);
+        let shown = crate::panels::effect_controls::shown_layer_id(app).is_some();
+        if (on && !shown) || crate::panels::effect_controls::set_lock(app, on) != on {
+            return err("effectControlsLocked: Effect Controls shows no layer to lock");
+        }
+        // Locked to a layer of another comp, the panel shows this comp's selection: the tab's
+        // lock reads locked and a click unlocks, so a lock request does not lock what is shown.
+        if on && app.ui.effect_controls_lock.is_some_and(|k| app.session.active_comp_id().is_none_or(|c| c.0 != k.comp)) {
+            return err("effectControlsLocked: Effect Controls is locked to a layer of another composition; unlock it first");
+        }
     }
     set_ui_layout(app, p)
 }
@@ -651,7 +815,13 @@ fn screenshot(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outco
     }
     // Request a repaint without raising the window or taking keyboard focus.
     app.raise_for_control(ctx);
-    Outcome::Screenshot { path: s("path").map(str::to_string), target }
+    let inline = cfg!(target_arch = "wasm32") || p.get("base64").and_then(Value::as_bool).unwrap_or(false);
+    let path = match s("path") {
+        Some(path) => Some(path.to_string()),
+        None if inline => None,
+        None => Some(std::env::temp_dir().join("effectcraft-screenshot.png").to_string_lossy().to_string()),
+    };
+    Outcome::Screenshot { path, target }
 }
 
 /// Asks the viewport for an inner size of `width`×`height` pixels (default 1600×1000).
@@ -678,9 +848,11 @@ fn quit(app: &mut EffectcraftApp, ctx: &egui::Context, p: &Value) -> Outcome {
 /// temp file) or inline as base64 when `base64: true`. `write: true` with `base64: true` does both.
 fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
     let s = &app.session;
-    // A file the project reads is never the output (checked before rendering).
+    // A file the project reads is never the output (checked before rendering, and the write
+    // after it uses the same guard: it looks at the project's files once, #3328).
+    let guard = s.output_guard();
     if let Some(path) = p.get("path").and_then(Value::as_str)
-        && let Err(e) = s.refuse_export(path)
+        && let Err(e) = guard.refuse(path)
     {
         return err(e);
     }
@@ -695,15 +867,22 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         Ok(r) => r,
         Err(e) => return err(e),
     };
-    let png = match encode_png(&rgba, w, h) {
-        Ok(p) => p,
-        Err(e) => return err(e),
-    };
     let mut out = json!({"comp": cid.0, "time": t.seconds(), "width": w, "height": h});
     // (the web has no file system: inline unless a path is given)
     let inline = p.get("base64").and_then(Value::as_bool).unwrap_or(cfg!(target_arch = "wasm32") && p.get("path").is_none());
+    // Inline, the PNG is compressed to fit in a reply; written and inline, the file holds the
+    // same compressed bytes the reply carries.
+    let png = match if inline { compressed_png(&rgba, w, h) } else { encode_png(&rgba, w, h) } {
+        Ok(p) => p,
+        Err(e) => return err(e),
+    };
+    if inline {
+        out["png"] = match inline_base64(&png, FRAME_TOO_LARGE) {
+            Ok(png) => json!(png),
+            Err(e) => return err(e),
+        };
+    }
     if inline && !p.get("write").and_then(Value::as_bool).unwrap_or(false) {
-        out["png"] = json!(base64(&png));
         return ok(out);
     }
     let path = p
@@ -711,10 +890,7 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
         .and_then(Value::as_str)
         .map(str::to_string)
         .unwrap_or_else(|| std::env::temp_dir().join(format!("effectcraft-frame-{}.png", std::process::id())).to_string_lossy().to_string());
-    if inline {
-        out["png"] = json!(base64(&png));
-    }
-    match s.write_output(&path, &png) {
+    match s.write_output_guarded(&guard, &path, &png) {
         Ok(()) => {
             out["path"] = json!(path);
             ok(out)
@@ -725,19 +901,7 @@ fn render_frame(app: &EffectcraftApp, p: &Value) -> Outcome {
 
 /// Standard base64 (RFC 4648, padded).
 pub fn base64(data: &[u8]) -> String {
-    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut s = String::with_capacity(data.len().div_ceil(3) * 4);
-    for c in data.chunks(3) {
-        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
-        for i in 0..4 {
-            if i <= c.len() {
-                s.push(A[(n >> (18 - 6 * i) & 63) as usize] as char);
-            } else {
-                s.push('=');
-            }
-        }
-    }
-    s
+    craft_mime::base64::STANDARD.encode(data)
 }
 
 /// Builds the `ui.inspect` reply: window size and pixels per point, fps, UI state with the
@@ -747,9 +911,9 @@ pub fn base64(data: &[u8]) -> String {
 pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
     // A logic-only tick refreshes the viewport information but not `InputState`'s screen rect.
     let size = ctx.input(|i| i.viewport().inner_rect).map_or_else(|| ctx.content_rect().size(), |r| r.size());
-    let keyboard_focus = ctx.memory(|m| m.focused()).map(|id| {
-        let response = ctx.read_response(id);
-        let rect = response.as_ref().map(|r| [r.rect.min.x, r.rect.min.y, r.rect.width(), r.rect.height()]);
+    let keyboard_focus = craft_ui::runtime::access::focused_node(ctx).or_else(|| ctx.memory(|m| m.focused())).map(|id| {
+        let automation = app.auto.elements.iter().chain(app.auto.previous.iter()).find(|e| e.response_id == Some(id));
+        let rect = ctx.read_response(id).map(|r| [r.rect.min.x, r.rect.min.y, r.rect.width(), r.rect.height()]).or_else(|| automation.map(|e| e.rect));
         // The registry names screen elements independently of egui's internal ids. Report
         // exact rectangle matches rather than guessing which enclosing panel owns focus.
         let candidates: Vec<&str> = app
@@ -759,7 +923,7 @@ pub fn inspect(app: &EffectcraftApp, ctx: &egui::Context) -> Value {
             .filter(|e| rect.is_some_and(|r| e.rect.iter().zip(r).all(|(a, b)| (*a - b).abs() < 0.01)))
             .map(|e| e.id.as_str())
             .collect();
-        let automation_id = app.auto.elements.iter().chain(app.auto.previous.iter()).find(|e| e.response_id == Some(id)).map(|e| e.id.as_str());
+        let automation_id = automation.map(|e| e.id.as_str());
         json!({"id": format!("{:016x}", id.value()), "rect": rect, "automationId": automation_id, "registryCandidates": candidates})
     });
     let mut ui = json!(app.ui);
@@ -823,21 +987,61 @@ pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>, crop: Optio
             rgba.extend_from_slice(&[c.r(), c.g(), c.b(), 255]);
         }
     }
-    if path.is_none() && cfg!(target_arch = "wasm32") {
-        // no file system on the web: inline PNG
-        return match encode_png(&rgba, cw as u32, ch as u32) {
-            Ok(png) => json!({"ok": true, "result": {"png": base64(&png), "width": cw, "height": ch}}),
+    let Some(path) = path else {
+        // Inline: the web has no file system, and an agent's screenshot stays out of other folders.
+        return match compressed_png(&rgba, cw as u32, ch as u32).and_then(|png| inline_base64(&png, SCREENSHOT_TOO_LARGE)) {
+            Ok(png) => json!({"ok": true, "result": {"png": png, "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e}),
         };
-    }
-    let path = path.map(str::to_string).unwrap_or_else(|| std::env::temp_dir().join("effectcraft-screenshot.png").to_string_lossy().to_string());
+    };
     match encode_png(&rgba, cw as u32, ch as u32) {
-        Ok(png) => match std::fs::write(&path, png) {
+        Ok(png) => match std::fs::write(path, png) {
             Ok(()) => json!({"ok": true, "result": {"path": path, "width": cw, "height": ch}}),
             Err(e) => json!({"ok": false, "error": e.to_string()}),
         },
         Err(e) => json!({"ok": false, "error": e}),
     }
+}
+
+/// The longest reply line: the agents channel's on desktop. The web hands replies to the page,
+/// which has no such limit.
+#[cfg(not(target_arch = "wasm32"))]
+const REPLY_LIMIT: Option<usize> = Some(craft_automation::protocol::MAX_RESPONSE_BYTES);
+#[cfg(target_arch = "wasm32")]
+const REPLY_LIMIT: Option<usize> = None;
+
+/// A compressed PNG, for a reply: a reply line has a limit ([`REPLY_LIMIT`]), which an
+/// uncompressed window or frame passes.
+fn compressed_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
+    use image::ImageEncoder;
+    use image::codecs::png::{CompressionType, FilterType, PngEncoder};
+    let mut png = Vec::new();
+    PngEncoder::new_with_quality(&mut png, CompressionType::Fast, FilterType::Adaptive)
+        .write_image(rgba, w, h, image::ExtendedColorType::Rgba8)
+        .map_err(|e| format!("png: {e}"))?;
+    Ok(png)
+}
+
+/// What a frame too large for a reply can do instead.
+const FRAME_TOO_LARGE: &str = "pass `path` to write it to a file, or `max_side` for a smaller frame";
+/// What a screenshot too large for a reply can do instead.
+const SCREENSHOT_TOO_LARGE: &str = "pass `path` to write it to a file, or `panel` or `id` to capture part of the window";
+
+/// `png` in base64 for a reply, or an error that says what to do (`instead`) when it wouldn't fit
+/// in one ([`REPLY_LIMIT`], with room for the rest of the reply).
+fn inline_base64(png: &[u8], instead: &str) -> Result<String, String> {
+    const REST_OF_REPLY: usize = 4 << 10;
+    let encoded = base64(png);
+    if let Some(limit) = REPLY_LIMIT
+        && encoded.len().saturating_add(REST_OF_REPLY) > limit
+    {
+        return Err(format!(
+            "the image is too large to return inline ({} MiB in base64, a reply holds at most {} MiB): {instead}",
+            encoded.len().div_ceil(1 << 20),
+            limit >> 20
+        ));
+    }
+    Ok(encoded)
 }
 
 /// Minimal PNG encoder (stored deflate blocks, no compression dependency).
@@ -893,6 +1097,26 @@ pub fn encode_png(rgba: &[u8], w: u32, h: u32) -> Result<Vec<u8>, String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn a_native_render_with_no_running_jobs_still_checks_its_own_completion() {
+        let waiter = super::JobWaiter {
+            command: "renderQueue.render".into(),
+            params: serde_json::json!({}),
+            result: serde_json::json!({"rendering": true, "items": []}),
+            jobs: vec![],
+            log_cursor: 0,
+            render: Some(std::sync::Arc::new(effectcraft_engine::render_queue::JobShared::default())),
+        };
+        let super::Outcome::AwaitJobs(waiter) = waiter.into_outcome() else {
+            panic!("a finished native render must still pass through completion polling");
+        };
+        let mut app = crate::EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert!(!waiter.pending(&app));
+        let reply = waiter.finish(&mut app);
+        assert_eq!(reply["ok"], false, "an abandoned render cannot silently report a replacement project's queue");
+        assert!(reply["error"].as_str().unwrap().contains("replaced before completion"));
+    }
+
     #[test]
     fn base64_rfc4648_vectors() {
         for (i, o) in [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")] {

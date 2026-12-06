@@ -6,6 +6,8 @@
 
 use effectcraft_engine::Session;
 use effectcraft_engine::project::LayerId;
+use effectcraft_engine::render::RenderOpts;
+use effectcraft_time::Tick;
 use effectcraft_ui_egui::{Dialog, EffectcraftApp};
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, pos2};
 use egui_kittest::Harness;
@@ -13,7 +15,10 @@ use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 fn harness(s: Session) -> Harness<'static, EffectcraftApp> {
-    let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -90,6 +95,38 @@ fn shape_contents_add_menu_adds_wiggle_transform() {
     let layer = h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().clone();
     let items: Vec<&str> = layer.props.sub("contents").unwrap().groups().map(|g| g.match_id.as_str()).collect();
     assert_eq!(items, ["group", "wiggler"]);
+}
+
+/// #2175: two shapes drawn with the tool, Add ▸ Merge Paths on the layer's Contents and Mode
+/// Subtract: the layer's list merges them, with a paint, and the top shape gets a hole.
+#[test]
+fn shape_contents_add_menu_merges_two_tool_shapes() {
+    let mut s = session();
+    let l =
+        s.execute("shape.newShape", json!({"kind": "rect", "size": [40, 40], "position": [160, 90], "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    // The newest shape goes on top of the list.
+    s.execute("shape.newShape", json!({"kind": "rect", "size": [100, 100], "position": [160, 90], "fill": "#ff0000"})).unwrap();
+    let contents = s.active_comp().unwrap().layer(LayerId(l)).unwrap().props.sub("contents").unwrap().uid;
+    let mut h = harness(s);
+    open_layer(&mut h, l);
+    click(&mut h, &format!("timeline.group.{contents}.add"));
+    let entry = h.get_by_label("Merge Paths").rect();
+    click_at(&mut h, entry.center());
+    let s = &mut h.state_mut().session;
+    let layer = s.active_comp().unwrap().layer(LayerId(l)).unwrap().clone();
+    let c = layer.props.sub("contents").unwrap();
+    let items: Vec<&str> = c.groups().map(|g| g.match_id.as_str()).collect();
+    assert_eq!(items, ["group", "group", "merge", "fill"]);
+    let cid = s.active_comp_id().unwrap();
+    let frame = |s: &Session| s.render(cid, Tick::ZERO, RenderOpts::default());
+    // Mode Add: the new fill alone paints the union.
+    s.execute("prop.set", json!({"layer": l, "path": "contents/fill/color", "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
+    let added = frame(s).get(160, 90);
+    assert!(added[2] > added[0] && added[3] > 0.99, "the merged path takes the new blue fill, not the groups' red: {added:?}");
+    s.execute("prop.set", json!({"layer": l, "path": "contents/merge/mode", "value": 2})).unwrap();
+    let img = frame(s);
+    assert!(img.get(160, 90)[3] < 0.01, "Subtract cuts a hole: {:?}", img.get(160, 90));
+    assert!(img.get(120, 90)[3] > 0.99, "and keeps the rest: {:?}", img.get(120, 90));
 }
 
 /// A shape group's inner Contents is elided in After Effects: opening the group lists its items
@@ -525,4 +562,32 @@ fn text_animate_menu_adds_an_animator_with_the_property() {
     click_at(&mut h, entry.center());
     let a = animators(&h).unwrap().groups().next().unwrap().clone();
     assert!(has(&a, "opacity"), "Opacity was added: {:?}", a.sub("properties"));
+}
+
+/// Both creation commands must expose editable widgets while preserving Position and the drawing panel's focus.
+#[test]
+fn mask_reveal_created_controls_are_editable_without_leaving_the_viewer() {
+    for command in ["layer.addMask", "mask.new"] {
+        let mut s = session();
+        let layer = s.execute("layer.newSolid", json!({"name": "Plate"})).unwrap()["layer"].as_u64().unwrap();
+        let position = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("transform/position").unwrap().uid;
+        let mut h = harness(s);
+        h.state_mut().ui.timeline.layer_reveal.insert(layer, vec!["position".into()]);
+        h.state_mut().ui.focused = effectcraft_ui_egui::dock::PanelKind::Composition;
+        let ctx = h.ctx.clone();
+        let result =
+            effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, command, json!({"layer": layer, "vertices": [[10, 10], [50, 10], [50, 40]]})).unwrap();
+        let mask = result["mask"].as_u64().unwrap();
+        h.run_steps(3);
+        let feather = h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("masks/#1/feather").unwrap().uid;
+        assert!(h.state().auto.find(&format!("timeline.group.{mask}.name")).is_some());
+        assert!(h.state().auto.find(&format!("timeline.prop.{position}.value.0")).is_some());
+        assert_eq!(h.state().ui.focused, effectcraft_ui_egui::dock::PanelKind::Composition);
+        click(&mut h, &format!("timeline.prop.{feather}.value.0"));
+        h.input_mut().events.push(Event::Text("12".into()));
+        h.step();
+        h.input_mut().events.push(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(3);
+        assert_eq!(h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.find(feather).unwrap().value.components(), [12.0, 12.0]);
+    }
 }

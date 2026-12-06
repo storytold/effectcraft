@@ -1417,3 +1417,224 @@ fn duplicate_of_an_empty_type_tool_layer_ends_the_edit_and_copies_it() {
     assert_eq!(layer_count(&s), before + 1, "the empty layer is kept, as text.endEdit keeps it, and copied");
     assert_eq!(s.state.selected_layers, vec![LayerId(copy)], "and the copy is selected");
 }
+
+/// Two text layers and a solid, all selected, for `layer.setText {selected}` (#2862).
+fn two_selected() -> (Session, u64, u64, u64) {
+    let (mut s, a) = session("One");
+    let b = s.execute("layer.newText", json!({"text": "Two", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, solid, b]})).unwrap();
+    (s, a, b, solid)
+}
+
+#[test]
+fn set_text_selected_reaches_every_selected_text_layer_in_one_undo_step() {
+    let (mut s, a, b, _) = two_selected();
+    let steps = undo_steps(&s);
+    // (the solid among them is left out, not an error)
+    s.execute_checked("layer.setText", json!({"layer": a, "selected": true, "size": 24, "justify": "center", "font": "Inter"})).unwrap();
+    for t in [a, b] {
+        assert_eq!((doc(&s, t).size, doc(&s, t).justify, doc(&s, t).font.as_str()), (24.0, Justify::Center, "Inter"));
+    }
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 40.0));
+    // Without `selected` only the named layer changes; a layer outside the selection stays alone.
+    s.execute("layer.setText", json!({"layer": b, "size": 30})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 30.0));
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    s.execute("layer.setText", json!({"layer": b, "selected": true, "size": 20})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 20.0));
+}
+
+#[test]
+fn set_text_selected_skips_locked_layers_and_changes_nothing_on_an_error() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [c, a, b]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [c], "switch": "lock", "value": true})).unwrap();
+    // A locked layer named as the panels' target is left alone like the others.
+    s.execute("layer.setText", json!({"layer": c, "selected": true, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size, doc(&s, c).size), (24.0, 24.0, 33.0));
+    // A bad value changes nothing on any layer.
+    assert!(s.execute("layer.setText", json!({"layer": a, "selected": true, "size": "big"})).is_err());
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0));
+}
+
+/// `selected` with nothing to change is a no-op, not a write to the named layer (#2862).
+#[test]
+fn set_text_selected_changes_nothing_when_no_selected_layer_qualifies() {
+    let (mut s, a, _, solid) = two_selected();
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "lock", "value": true})).unwrap();
+    let recent = s.prefs.recent_fonts.clone();
+    let steps = undo_steps(&s);
+    // A lone locked layer, named or not, and a selection without text.
+    for (select, mut p) in [(a, json!({"layer": a})), (a, json!({})), (solid, json!({"layer": solid}))] {
+        s.execute("layer.select", json!({"layers": [select]})).unwrap();
+        p["selected"] = json!(true);
+        p["size"] = json!(24);
+        p["font"] = json!("No Such Font");
+        assert_eq!(s.execute_checked("layer.setText", p).unwrap(), serde_json::Value::Null);
+        assert_eq!(doc(&s, a).size, 60.0);
+        assert_eq!(undo_steps(&s), steps, "no undo step");
+        assert_eq!(s.prefs.recent_fonts, recent);
+    }
+}
+
+/// An explicit `layers` list reaches those layers, not the selection, and skips locked and
+/// non-text ones (the Character eyedropper's armed layers, #2862).
+#[test]
+fn set_text_layers_reach_the_listed_text_layers_whatever_is_selected() {
+    let (mut s, a, b, solid) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    let d = s.execute("layer.newText", json!({"text": "Four", "size": 44})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [d], "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, c]})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute_checked("layer.setText", json!({"layers": [a, b, solid, d], "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0), "the listed text layers change");
+    assert_ne!(doc(&s, c).size, 24.0, "a selected layer that is not listed stays");
+    assert_ne!(doc(&s, d).size, 24.0, "a listed locked layer stays");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+}
+
+/// An explicit target that `layer.setText` can't honour, a `layers` value that isn't a list or a
+/// list with a `range`, is refused before anything changes instead of falling back to the
+/// selection (#2862).
+#[test]
+fn set_text_refuses_an_explicit_target_it_cannot_honour_and_changes_nothing() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let before = [a, b, c].map(|t| doc(&s, t));
+    let steps = undo_steps(&s);
+    for p in [
+        json!({"layer": a, "selected": true, "layers": c, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": {"id": c}, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": "all", "size": 24}),
+        json!({"layer": a, "selected": true, "layers": null, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": [c], "range": [0, 1], "size": 24}),
+        json!({"layers": [a, b], "range": [0, 1], "size": 24}),
+    ] {
+        assert!(s.execute("layer.setText", p.clone()).is_err(), "{p} is refused");
+        assert_eq!([a, b, c].map(|t| doc(&s, t)), before, "{p} changes no layer");
+        assert_eq!(undo_steps(&s), steps, "{p} adds no undo step");
+    }
+    // Without `layers`, the current default still applies: the named layer alone.
+    s.execute("layer.setText", json!({"layer": c, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a), doc(&s, b), doc(&s, c).size), (before[0].clone(), before[1].clone(), 24.0));
+}
+
+#[test]
+fn set_text_with_a_range_stays_on_the_edited_layer() {
+    let (mut s, a, b, _) = two_selected();
+    s.execute("layer.setText", json!({"layer": a, "selected": true, "range": [0, 1], "size": 24})).unwrap();
+    assert_eq!(doc(&s, a).style_at(0).size, 24.0);
+    assert_eq!(doc(&s, a).style_at(1).size, 60.0);
+    assert!(doc(&s, b).is_uniform());
+    assert_eq!(doc(&s, b).size, 40.0);
+}
+
+fn layer_name(s: &Session, t: u64) -> String {
+    s.active_comp().unwrap().layer(effectcraft_project::LayerId(t)).unwrap().name.clone()
+}
+
+/// Replace the text with `text` in the on-canvas editor (everything selected, typed, committed).
+fn retype(s: &mut Session, t: u64, text: &str) {
+    begin_edit(s, t);
+    s.execute("text.insert", json!({"text": text})).unwrap();
+    s.execute("text.endEdit", json!({})).unwrap();
+}
+
+/// #3233: a text layer's name follows its Source Text, edited on canvas or by `layer.setText`,
+/// until the user renames it (After Effects). A user name stays, even one that starts with
+/// "Text", and so does a copy's; renaming to an empty name follows the text again.
+#[test]
+fn a_text_layer_name_follows_its_text_until_renamed() {
+    let (mut s, t) = session("Hello");
+    assert_eq!(layer_name(&s, t), "Hello");
+    retype(&mut s, t, "World");
+    assert_eq!(layer_name(&s, t), "World", "a new text layer follows its text");
+    s.execute("layer.setText", json!({"layer": t, "text": "Again"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Again");
+    s.execute("layer.rename", json!({"layer": t, "name": "Text Title"})).unwrap();
+    s.execute("layer.setText", json!({"layer": t, "text": "Changed"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Text Title", "layer.setText keeps the user's name");
+    retype(&mut s, t, "Typed");
+    assert_eq!(layer_name(&s, t), "Text Title", "typing keeps the user's name");
+    s.execute("layer.select", json!({"layers": [t]})).unwrap();
+    let copy = s.execute("edit.duplicate", json!({})).unwrap()[0].as_u64().unwrap();
+    let copy_name = layer_name(&s, copy);
+    s.execute("layer.setText", json!({"layer": copy, "text": "Copied"})).unwrap();
+    assert_eq!(layer_name(&s, copy), copy_name, "a copy keeps the user's name too");
+    // Renaming to an empty name: the name is the text's again, and follows it.
+    s.execute("layer.rename", json!({"layer": t, "name": ""})).unwrap();
+    assert_eq!(layer_name(&s, t), "Typed", "an empty name shows the text");
+    retype(&mut s, t, "Followed");
+    assert_eq!(layer_name(&s, t), "Followed", "and follows it again");
+    // Committing the unchanged name (Enter, Enter) does not stop the following.
+    s.execute("layer.rename", json!({"layer": t, "name": "Followed"})).unwrap();
+    s.execute("layer.setText", json!({"layer": t, "text": "Still"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Still");
+    // A name given in Layer Settings is the user's too. The UI offers Layer Settings only for
+    // solids, nulls, cameras and lights (as After Effects does); this guards the command, which
+    // agents can call on any layer.
+    s.execute("layer.settings", json!({"layer": t, "name": "Settings Name"})).unwrap();
+    s.execute("layer.setText", json!({"layer": t, "text": "Later"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Settings Name", "Layer Settings names it for good");
+    // An empty Layer Settings name follows the text again, as `layer.rename` does.
+    s.execute("layer.settings", json!({"layer": t, "name": ""})).unwrap();
+    assert_eq!(layer_name(&s, t), "Later", "an empty Layer Settings name shows the text");
+    s.execute("layer.setText", json!({"layer": t, "text": "Follows"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Follows", "and follows it again");
+    // A layer given a name when it is made does not follow.
+    let named = s.execute("layer.newText", json!({"text": "Body", "name": "Caption"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setText", json!({"layer": named, "text": "Other"})).unwrap();
+    assert_eq!(layer_name(&s, named), "Caption");
+}
+
+/// #3233: After Effects breaks paragraphs with a bare carriage return; the name is the first
+/// paragraph, without the break, and an older layer named after it counts as following.
+#[test]
+fn a_text_layer_name_ends_at_a_bare_carriage_return() {
+    let (mut s, t) = session("A\rB");
+    assert_eq!(layer_name(&s, t), "A");
+    s.execute("layer.setText", json!({"layer": t, "text": "C\rD"})).unwrap();
+    assert_eq!(layer_name(&s, t), "C");
+    retype(&mut s, t, "E\rF");
+    assert_eq!(layer_name(&s, t), "E");
+    let cid = s.active_comp_id().unwrap();
+    let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(t)).unwrap();
+    l.name = "Para1".into();
+    l.name_follows_text = None;
+    l.props.prop_mut("text/sourceText").unwrap().value = effectcraft_keyframe::Value::Text(Box::new(TextDoc::plain("Para1\rPara2")));
+    s.execute("layer.setText", json!({"layer": t, "text": "Next\rLine"})).unwrap();
+    assert_eq!(layer_name(&s, t), "Next", "an older layer named after its first paragraph follows");
+}
+
+/// #3233: projects saved before the state was recorded load without it; there a name that is
+/// the text's, empty, or the default "Text"/"Text 2"… follows the text, any other name stays.
+#[test]
+fn older_text_layers_without_the_name_state_follow_as_before() {
+    let (mut s, t) = session("Hello");
+    let mut v = serde_json::to_value(s.active_comp().unwrap().layer(effectcraft_project::LayerId(t)).unwrap()).unwrap();
+    v.as_object_mut().unwrap().remove("name_follows_text");
+    let old: effectcraft_project::Layer = serde_json::from_value(v).unwrap();
+    assert_eq!(old.name_follows_text, None, "an older project has no state");
+    for (name, follows) in [("Hello", true), ("", true), ("Text", true), ("Text 3", true), ("Text Title", false), ("Text 3b", false), ("Title", false)] {
+        let l = effectcraft_project::Layer { name: name.into(), ..old.clone() };
+        assert_eq!(l.name_follows_text("Hello"), follows, "{name:?}");
+    }
+    let legacy = |s: &mut Session, name: &str| {
+        let cid = s.active_comp_id().unwrap();
+        let l = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(effectcraft_project::LayerId(t)).unwrap();
+        l.name = name.into();
+        l.name_follows_text = None;
+    };
+    legacy(&mut s, "Hello");
+    s.execute("layer.setText", json!({"layer": t, "text": "World"})).unwrap();
+    assert_eq!(layer_name(&s, t), "World", "a name equal to the text follows it");
+    legacy(&mut s, "Title");
+    retype(&mut s, t, "Typed");
+    assert_eq!(layer_name(&s, t), "Title", "another name stays");
+}

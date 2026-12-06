@@ -1,5 +1,5 @@
-//! Distort effects, batch 3: CC Bender, CC Blobbylize, CC Power Pin, CC Ripple Pulse, CC Slant,
-//! CC Smear, CC Split, CC Split 2, Smear and Reshape (mask driven), Twirl (Legacy), Warp (the
+//! Distort effects, batch 3: Flexible Bend, Organic Displacement, Perspective Pin, Pulsed Ripple, Slant,
+//! Directional Smear, Split Warp, Dual Split Warp, Smear and Reshape (mask driven), Twirl (Legacy), Warp (the
 //! fifteen warp styles) and Detail-preserving Upscale.
 //!
 //! All warps are inverse mapped: every output pixel finds the source point that lands on it.
@@ -59,7 +59,7 @@ fn elastic_exp(i: u32) -> f64 {
     [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.5][(i as usize).min(7)]
 }
 
-// ---------------------------------------------------------------- CC Bender
+// ---------------------------------------------------------------- Flexible Bend
 
 fn cc_bender(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount") / 100.0;
@@ -107,7 +107,7 @@ fn norm3(v: [f64; 3]) -> [f64; 3] {
     [v[0] / l, v[1] / l, v[2] / l]
 }
 
-/// f32 normal/dot helpers for the CC Blobbylize lighting pass. The GPU kernel runs in f32;
+/// f32 normal/dot helpers for the Organic Displacement lighting pass. The GPU kernel runs in f32;
 /// matching its precision here keeps specular highlights within the CPU/GPU parity tolerance.
 fn norm3f(v: [f32; 3]) -> [f32; 3] {
     let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
@@ -118,7 +118,7 @@ fn dot3f(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-// ---------------------------------------------------------------- CC Blobbylize
+// ---------------------------------------------------------------- Organic Displacement
 
 fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let soft = ctx.params.f("softness").max(0.0) * b.scale;
@@ -154,6 +154,12 @@ fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let src = b.img.clone();
     let (w, hh) = (b.img.width as usize, b.img.height as usize);
     let span = (w.max(hh) as f64).max(1.0);
+    // Using: AE Lights replaces the effect's light with the comp's first light (none: unlit).
+    let (intensity, lc, point, lpos, lheight, ldir) = match crate::util::light_source(ctx, &b, "using") {
+        crate::util::LightSource::Effect => (intensity, lc, point, lpos, lheight, ldir),
+        crate::util::LightSource::Comp(Some(l)) => (1.0, [l.color[0], l.color[1], l.color[2], 1.0], l.point, l.pos, l.height_px / span * 100.0, l.to_light),
+        crate::util::LightSource::Comp(None) => (0.0, lc, false, lpos, lheight, ldir),
+    };
 
     // The source matte and the RGB refraction are separate in the oracle:
     // - the matte edge of a self step moves 5/9/14/18 px at Softness 5/10/20/40. A normal
@@ -221,7 +227,7 @@ fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Power Pin
+// ---------------------------------------------------------------- Perspective Pin
 
 fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (lw, lh) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
@@ -304,7 +310,7 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Ripple Pulse
+// ---------------------------------------------------------------- Pulsed Ripple
 
 fn cc_ripple_pulse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let level = ctx.params.f("pulseLevel") / 100.0;
@@ -350,7 +356,7 @@ fn cc_ripple_pulse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Slant
+// ---------------------------------------------------------------- Slant
 
 fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let k = ctx.params.f("slant") / 100.0;
@@ -367,15 +373,33 @@ fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
         b.pad(grow.ceil().min(4096.0) as u32);
     }
     let floor = b.to_px(ctx.params.v2("floor"));
-    b.img = remap(&b.img, false, |x, y| {
-        let sy = floor.1 + (y - floor.1) * hinv;
-        let sx = floor.0 + (x - floor.0 - (floor.1 - y) * k) / xs;
-        Some((sx, sy))
-    });
+    let to_src = |x: f64, y: f64| (floor.0 + (x - floor.0 - (floor.1 - y) * k) / xs, floor.1 + (y - floor.1) * hinv);
+    b.img = remap(&b.img, false, |x, y| Some(to_src(x, y)));
+    // Set Color: the part of the layer rectangle the slant uncovers is filled with Color.
+    if ctx.params.b("setColor") {
+        let c = ctx.params.color("color");
+        let (lx, ly, lw, lh) = crate::util::layer_rect(ctx, &b);
+        for (y, row) in b.img.rows_mut().collect::<Vec<_>>() {
+            for (x, px) in row.iter_mut().enumerate() {
+                let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+                if fx < lx || fy < ly || fx > lx + lw || fy > ly + lh {
+                    continue;
+                }
+                let (sx, sy) = to_src(fx, fy);
+                if sx < lx || sy < ly || sx > lx + lw || sy > ly + lh {
+                    let under = premul([c[0], c[1], c[2]], c[3]);
+                    let k = 1.0 - px[3];
+                    for i in 0..4 {
+                        px[i] += under[i] * k;
+                    }
+                }
+            }
+        }
+    }
     b
 }
 
-// ---------------------------------------------------------------- CC Smear
+// ---------------------------------------------------------------- Directional Smear
 
 fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let reach = ctx.params.f("reach") / 100.0;
@@ -390,8 +414,14 @@ fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     if l2 < 1e-12 || reach == 0.0 {
         return b;
     }
+    // Tip Type: Rounded smears beyond the end points (round caps); Flat stops at them.
+    let flat = ctx.params.e("tipType") == 1;
     b.img = remap(&b.img, false, |x, y| {
-        let t = (((x - from.0) * dx + (y - from.1) * dy) / l2).clamp(0.0, 1.0);
+        let raw = ((x - from.0) * dx + (y - from.1) * dy) / l2;
+        if flat && !(0.0..=1.0).contains(&raw) {
+            return Some((x, y));
+        }
+        let t = raw.clamp(0.0, 1.0);
         let (px, py) = (from.0 + dx * t, from.1 + dy * t);
         let d = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
         let w = (1.0 - d / radius).max(0.0);
@@ -403,7 +433,7 @@ fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
 }
 
 /// The transparent pixels to add on every side of a buffer `size` pixels big (with `offset` and
-/// `scale`) for CC Smear: it moves pixels by up to Reach × From→To, and they may move out to the
+/// `scale`) for Directional Smear: it moves pixels by up to Reach × From→To, and they may move out to the
 /// layer bounds. A text or shape layer's buffer ends at its content while its bounds are
 /// comp-sized, so the smear was cut off at the content's box (#659).
 pub fn cc_smear_pad(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f64) -> u32 {
@@ -417,7 +447,7 @@ pub fn cc_smear_pad(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f6
     (moved.min(4096.0) as u32).min(crate::util::layer_cover_pad(ctx, size, offset, scale))
 }
 
-// ---------------------------------------------------------------- CC Split / CC Split 2
+// ---------------------------------------------------------------- Split Warp / Dual Split Warp
 
 fn split_impl(ctx: &EffectCtx, mut b: Buf, s1: f64, s2: f64) -> Buf {
     if s1 == 0.0 && s2 == 0.0 {
@@ -913,7 +943,7 @@ pub fn specs() -> Vec<EffectSpec> {
     vec![
         spec(
             "ec.distort.ccbender",
-            "CC Bender",
+            "Flexible Bend",
             vec![
                 p("amount", "Amount", num(0.0), slider(-200.0, 200.0, -100.0, 100.0, 1)),
                 p("style", "Style", Value::Enum(0), popup(&["Bend", "Marilyn", "Sharp", "Boxer"])),
@@ -925,12 +955,13 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.distort.ccblobbylize",
-            "CC Blobbylize",
+            "Organic Displacement",
             vec![
                 p("blobLayer", "Blob Layer", Value::Layer(None), ParamUi::Layer),
                 p("property", "Property", Value::Enum(0), popup(&crate::util::SRC_NAMES[..8])),
                 p("softness", "Softness", num(20.0), slider(0.0, 500.0, 0.0, 50.0, 1)),
                 p("cutAway", "Cut Away", num(25.0), pct()),
+                p("using", "Using", Value::Enum(0), popup(&["Effect Light", "AE Lights"])),
                 p("lightIntensity", "Light Intensity", num(100.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
                 p("lightColor", "Light Color", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("lightType", "Light Type", Value::Enum(0), popup(&["Distant Light", "Point Light"])),
@@ -947,7 +978,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.distort.ccpowerpin",
-            "CC Power Pin",
+            "Perspective Pin",
             vec![
                 p("topLeft", "Top Left", pt(0.0, 0.0), ParamUi::Point),
                 p("topRight", "Top Right", pt(1.0, 0.0), ParamUi::Point),
@@ -955,16 +986,18 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("bottomRight", "Bottom Right", pt(1.0, 1.0), ParamUi::Point),
                 p("perspective", "Perspective", num(100.0), pct()),
                 p("unstretch", "Unstretch", Value::Bool(false), ParamUi::Checkbox),
-                p("expandTop", "Top", num(0.0), slider(-100.0, 1000.0, 0.0, 100.0, 1)),
-                p("expandLeft", "Left", num(0.0), slider(-100.0, 1000.0, 0.0, 100.0, 1)),
-                p("expandRight", "Right", num(0.0), slider(-100.0, 1000.0, 0.0, 100.0, 1)),
-                p("expandBottom", "Bottom", num(0.0), slider(-100.0, 1000.0, 0.0, 100.0, 1)),
+                // Expansion: percent of the layer size each source edge moves out (After Effects'
+                // valid range is -200..200; the maximum stays at 1000 so existing values are kept).
+                p("expandTop", "Top", num(0.0), slider(-200.0, 1000.0, 0.0, 100.0, 1)),
+                p("expandLeft", "Left", num(0.0), slider(-200.0, 1000.0, 0.0, 100.0, 1)),
+                p("expandRight", "Right", num(0.0), slider(-200.0, 1000.0, 0.0, 100.0, 1)),
+                p("expandBottom", "Bottom", num(0.0), slider(-200.0, 1000.0, 0.0, 100.0, 1)),
             ],
             cc_power_pin,
         ),
         spec(
             "ec.distort.ccripplepulse",
-            "CC Ripple Pulse",
+            "Pulsed Ripple",
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("pulseLevel", "Pulse Level (animate)", num(0.0), slider(-1000.0, 1000.0, -100.0, 100.0, 1)),
@@ -976,29 +1009,32 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.distort.ccslant",
-            "CC Slant",
+            "Slant",
             vec![
                 p("slant", "Slant", num(0.0), slider(-1000.0, 1000.0, -100.0, 100.0, 1)),
                 p("stretching", "Stretching", Value::Bool(false), ParamUi::Checkbox),
                 p("height", "Height", num(100.0), slider(-1000.0, 1000.0, 0.0, 200.0, 1)),
                 p("floor", "Floor", pt(0.5, 1.0), ParamUi::Point),
+                p("setColor", "Set Color", Value::Bool(false), ParamUi::Checkbox),
+                p("color", "Color", col(0.0, 0.0, 0.0), ParamUi::Color),
             ],
             cc_slant,
         ),
         spec(
             "ec.distort.ccsmear",
-            "CC Smear",
+            "Directional Smear",
             vec![
                 p("from", "From", pt(0.35, 0.5), ParamUi::Point),
                 p("to", "To", pt(0.65, 0.5), ParamUi::Point),
                 p("reach", "Reach", num(50.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("radius", "Radius", num(50.0), slider(0.0, 4000.0, 0.0, 400.0, 1)),
+                p("tipType", "Tip Type", Value::Enum(0), popup(&["Rounded", "Flat"])),
             ],
             cc_smear,
         ),
         spec(
             "ec.distort.ccsplit",
-            "CC Split",
+            "Split Warp",
             vec![
                 p("pointA", "Point A", pt(0.25, 0.5), ParamUi::Point),
                 p("pointB", "Point B", pt(0.75, 0.5), ParamUi::Point),
@@ -1008,7 +1044,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.distort.ccsplit2",
-            "CC Split 2",
+            "Dual Split Warp",
             vec![
                 p("pointA", "Point A", pt(0.25, 0.5), ParamUi::Point),
                 p("pointB", "Point B", pt(0.75, 0.5), ParamUi::Point),

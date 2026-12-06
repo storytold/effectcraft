@@ -218,6 +218,109 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(layer(&s, a).auto_orient, effectcraft_project::AutoOrient::AlongPath);
 }
 
+/// The corners of layer `a` (a 200×100 solid) in the comp at each of `frames`.
+fn corners(s: &Session, a: u64, frames: &[i64]) -> Vec<[f64; 2]> {
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let l = comp.layer(effectcraft_project::LayerId(a)).unwrap();
+    frames
+        .iter()
+        .flat_map(|&f| {
+            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, comp.frame_rate.tick_of(f));
+            let m = ctx.layer_to_comp(l).0;
+            [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|p| {
+                let q = m.apply(effectcraft_geom::vec2(p[0], p[1]));
+                [q.x, q.y]
+            })
+        })
+        .collect()
+}
+
+/// Every corner within the 0.01 px Position tolerance (plus rounding) of where it was.
+fn same_corners(before: &[[f64; 2]], after: &[[f64; 2]]) {
+    for (b, n) in before.iter().zip(after) {
+        assert!((b[0] - n[0]).hypot(b[1] - n[1]) < 0.02, "a corner moved, {b:?} → {n:?}");
+    }
+}
+
+/// Center Anchor Point on a layer whose Rotation and Scale are keyed keeps every corner where it
+/// was on every frame, not only at the current time (#3835), and undoes in one step.
+#[test]
+fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("prop.set", json!({"layer": a, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    for (time, rotation, scale) in [(0.0, 0, [100, 100]), (2.0, 90, [50, 150])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/scale", "time": time, "value": scale})).unwrap();
+    }
+    // Before, between and after the keys; the command runs at another frame.
+    let frames = [0, 11, 30, 47, 60, 75];
+    let before = corners(&s, a, &frames);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let undo = s.history.undo.len();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    assert_eq!(layer(&s, a).props.prop("transform/anchor").unwrap().value.as_vec2(), [100.0, 50.0]);
+    same_corners(&before, &corners(&s, a, &frames));
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    let l = layer(&s, a);
+    assert_eq!(l.props.prop("transform/anchor").unwrap().value.as_vec2(), [0.0, 0.0]);
+    assert!(!l.props.prop("transform/position").unwrap().is_animated(), "undo removes the Position keys");
+}
+
+/// With a keyed Anchor Point and an eased Position key as well, the layer still stays put, and
+/// where the shift no longer changes (after the Rotation keys, on a straight Position run) no
+/// frame gets a key. A layer that auto-orients along its path is refused.
+#[test]
+fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    for (time, anchor, rotation) in [(0.0, [0, 0], 0), (1.0, [50, 20], 60)] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/anchor", "time": time, "value": anchor})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+    }
+    // On one line, so the run after 1 s is straight; the key at 1 s eases in.
+    for (time, position) in [(0.0, [100, 100]), (1.0, [200, 150]), (10.0, [1100, 600])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": time, "value": position})).unwrap();
+    }
+    s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/position", "time": 1.0}]})).unwrap();
+    s.execute("keys.easyEaseIn", json!({})).unwrap();
+    let frames = [0, 9, 20, 30, 31, 45, 150, 280, 300];
+    let before = corners(&s, a, &frames);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    same_corners(&before, &corners(&s, a, &frames));
+    let keys = layer(&s, a).props.prop("transform/position").unwrap().keys.len();
+    assert!(keys < 60, "{keys} Position keys for the 301 frames from 0 to 10 s");
+
+    s.execute("layer.autoOrient", json!({"layers": [a], "mode": "alongPath"})).unwrap();
+    assert!(s.execute("layer.centerAnchor", json!({"layers": [a]})).is_err());
+}
+
+/// An expression on Position would override the moved Position, and a 3D layer that faces the
+/// camera turns with the shifted Position: Center Anchor Point skips both and moves the plain layer.
+#[test]
+fn center_anchor_skips_position_expressions_and_camera_facing_3d_layers() {
+    for case in ["position", "towardsCamera"] {
+        let mut s = comp();
+        let plain = solid(&mut s, "#00ff00");
+        let other = solid(&mut s, "#0000ff");
+        if case == "position" {
+            s.execute("prop.setExpression", json!({"layer": other, "path": "transform/position", "expression": "[100, 50]"})).unwrap();
+        } else {
+            s.execute("layer.setSwitch", json!({"layers": [other], "switch": "threeD", "value": true})).unwrap();
+            s.execute("layer.autoOrient", json!({"layers": [other], "mode": "towardsCamera"})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": other, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+        let before = layer(&s, other);
+        let r = s.execute("layer.centerAnchor", json!({"layers": [plain, other]})).unwrap();
+        assert_eq!(r["layers"], 1, "{case}: only the plain layer changed");
+        assert_eq!(layer(&s, other), before, "{case}: the layer is untouched");
+        assert!(s.execute("layer.centerAnchor", json!({"layers": [other]})).is_err(), "{case}: nothing to do");
+    }
+}
+
 /// Inclusive bounds of samples whose alpha is above one half, plus the frame size and the count.
 fn opaque_bounds(s: &Session, t: Tick) -> (u32, u32, i64, i64, i64, i64, u32) {
     let img = s.render(s.active_comp_id().unwrap(), t, Default::default());
@@ -1805,6 +1908,200 @@ fn pasted_merge_paths_keeps_the_targets_paint() {
     assert_eq!(opaque_centroid(&s).2, before);
 }
 
+/// A new shape layer's Contents names after adding `items` and then Add ▸ Merge Paths.
+fn with_added_merge(s: &mut Session, items: &[&str]) -> (u64, Vec<String>) {
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in items {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true})).unwrap();
+    (l, contents_names(s, l))
+}
+
+/// Add ▸ Merge Paths takes in every path and group above it, whatever stands around them, and
+/// paints the result: Mode Add, the paint below it kept, or the Tools bar's added in one undo step
+/// (#2175).
+#[test]
+fn add_merge_paths_goes_below_the_paths_and_paints_the_result() {
+    let mut s = comp();
+    // No paint: the Tools bar's Fill follows it (Stroke Width is 0 by default, so no Stroke).
+    let (l, names) = with_added_merge(&mut s, &["rect", "ellipse"]);
+    assert_eq!(names, ["Rectangle Path 1", "Ellipse Path 1", "Merge Paths 1", "Fill 1"]);
+    let contents = layer(&s, l).props.sub("contents").unwrap().clone();
+    let merge = contents.groups().find(|g| g.match_id == "merge").unwrap();
+    assert_eq!(merge.get("mode").unwrap().value, KV::Enum(1), "Mode Add");
+    let fill = contents.groups().find(|g| g.match_id == "fill").unwrap();
+    let [r, g, b] = s.state.shape_tool.fill.color;
+    assert_eq!(fill.get("color").unwrap().value.as_color(), [r, g, b, 1.0]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(contents_names(&s, l), ["Rectangle Path 1", "Ellipse Path 1"], "one undo step");
+    // Groups count as paths, and a paint below them is kept, with nothing added.
+    let (_, names) = with_added_merge(&mut s, &["rect", "group", "fill"]);
+    assert_eq!(names, ["Rectangle Path 1", "Group 1", "Merge Paths 1", "Fill 1"]);
+    // A paint between the paths stays above the merge and goes with them; a new one is added.
+    let (_, names) = with_added_merge(&mut s, &["rect", "fill", "ellipse"]);
+    assert_eq!(names, ["Rectangle Path 1", "Fill 1", "Ellipse Path 1", "Merge Paths 1", "Fill 1"]);
+    // Both of the Tools bar's paints, Stroke first as on a drawn shape.
+    s.execute("shape.toolOptions", json!({"strokeWidth": 3, "stroke": "#00ff00"})).unwrap();
+    let (_, names) = with_added_merge(&mut s, &["rect"]);
+    assert_eq!(names, ["Rectangle Path 1", "Merge Paths 1", "Stroke 1", "Fill 1"]);
+    // Scripts build the list themselves, and keep Merge.
+    let a = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "rect"})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "fill"})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap();
+    assert_eq!(contents_names(&s, a), ["Rectangle Path 1", "Fill 1", "Merge Paths 1"]);
+    let contents = layer(&s, a).props.sub("contents").unwrap().clone();
+    assert_eq!(contents.groups().find(|g| g.match_id == "merge").unwrap().get("mode").unwrap().value, KV::Enum(0), "Mode Merge");
+}
+
+/// Opaque pixels of the active comp's first frame.
+fn opaque_pixels(s: &Session) -> u32 {
+    let img = s.render(s.active_comp_id().unwrap(), Tick::ZERO, Default::default());
+    let mut n = 0u32;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            n += u32::from(img.get(x as i64, y as i64)[3] > 0.5);
+        }
+    }
+    n
+}
+
+/// Removes every property `id` from a project file's property trees; returns how many it removed.
+fn strip_prop(v: &mut Value, id: &str) -> usize {
+    let mut removed = 0;
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Array(a) => {
+                let before = a.len();
+                a.retain(|c| c.get("match").and_then(Value::as_str) != Some(id));
+                removed += before - a.len();
+                todo.extend(a.iter_mut());
+            }
+            Value::Object(o) => todo.extend(o.values_mut()),
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// A project saved before #2175 with two groups and then Merge Paths in a shape layer's
+/// Contents, each group a rectangle with its own Fill and no paint below the merge: Merge Paths had
+/// Mode alone then, and the renderer kept the groups' paint. Reopened, and saved and reopened
+/// again, it renders that artwork still; a Merge Paths made now renders the AE way, nothing without
+/// a paint below it (#2175).
+#[test]
+fn saved_merge_paths_below_painted_groups_keeps_its_artwork() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for x in [-30, 30] {
+        let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+        let uid = group["uid"].as_u64().unwrap();
+        let rect = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect", "group": uid})).unwrap()["path"].as_str().unwrap().to_string();
+        s.execute("prop.set", json!({"layer": l, "path": format!("{rect}/position"), "value": [x, 0]})).unwrap();
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": "fill", "group": uid})).unwrap();
+    }
+    let painted = opaque_pixels(&s);
+    assert!(painted > 0, "the groups render");
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge"})).unwrap();
+    assert_eq!(contents_names(&s, l), ["Group 1", "Group 1", "Merge Paths 1"]);
+    assert_eq!(opaque_pixels(&s), 0, "a new Merge Paths takes the groups' paint in with their paths");
+
+    // The file as the version before #2175 wrote it.
+    let mut old: Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    assert_eq!(strip_prop(&mut old, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT), 1);
+    let dir = std::env::temp_dir().join(format!("ec-saved-merge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.ecproj").to_string_lossy().to_string();
+    std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(opaque_pixels(&s2), painted, "the saved artwork still renders");
+    let again = dir.join("again.ecproj").to_string_lossy().to_string();
+    s2.execute("file.save", json!({"path": again})).unwrap();
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": again})).unwrap();
+    assert_eq!(opaque_pixels(&s3), painted, "and still does once saved again");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The gradient Add ▸ Merge Paths brings runs across what the merge takes in, in the space of the
+/// group it goes into, painted or not (#2175).
+#[test]
+fn add_merge_paths_gradient_runs_across_its_inputs() {
+    let mut s = comp();
+    s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
+    let ends = |s: &Session, l: u64, group: Option<u64>| {
+        let l = layer(s, l);
+        let contents = l.props.sub("contents").unwrap();
+        let contents = group.map_or(contents, |g| contents.find_group(g).unwrap().sub("contents").unwrap());
+        let fill = contents.groups().filter(|g| g.match_id == "gfill").last().unwrap();
+        (fill.get("start").unwrap().value.components(), fill.get("end").unwrap().value.components())
+    };
+    // Into a moved, scaled group: its own space, not the layer's.
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let (uid, path) = (group["uid"].as_u64().unwrap(), group["path"].as_str().unwrap().to_string());
+    s.execute("prop.set", json!({"layer": l, "path": format!("{path}/transform/position"), "value": [500, 0]})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": format!("{path}/transform/scale"), "value": [50, 50]})).unwrap();
+    for kind in ["rect", "fill", "rect"] {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": kind, "group": uid})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true, "group": uid})).unwrap();
+    assert_eq!(ends(&s, l, Some(uid)), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // Paths with no paint yet.
+    let (l, _) = with_added_merge(&mut s, &["rect"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // A Repeater below the merge repeats the gradient with each copy: it spans one.
+    let (l, _) = with_added_merge(&mut s, &["rect", "repeater"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // A Stroke among the paths goes with them: its width doesn't widen the gradient.
+    let (l, _) = with_added_merge(&mut s, &["rect", "stroke", "rect"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+}
+
+/// The gradient is measured with the same Mode Add the inserted merge has: an open line apart from
+/// the shapes adds no area under Add, so it doesn't stretch the gradient (#2175).
+#[test]
+fn add_merge_paths_gradient_ignores_an_open_line_apart() {
+    use effectcraft_keyframe::{ShapePath, Value};
+    let mut s = comp();
+    s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect"})).unwrap();
+    let line = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path"})).unwrap()["path"].as_str().unwrap().to_string();
+    let open = ShapePath {
+        vertices: vec![[800.0, 0.0], [900.0, 0.0]],
+        in_tangents: vec![[0.0; 2]; 2],
+        out_tangents: vec![[0.0; 2]; 2],
+        closed: false,
+        feather: Vec::new(),
+    };
+    s.execute("prop.set", json!({"layer": l, "path": format!("{line}/path"), "value": Value::Path(open).to_json()})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true})).unwrap();
+    let l = layer(&s, l);
+    let fill = l.props.sub("contents").unwrap().groups().filter(|g| g.match_id == "gfill").last().unwrap().clone();
+    assert_eq!((fill.get("start").unwrap().value.components(), fill.get("end").unwrap().value.components()), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+}
+
+/// Pasted with nothing selected, Merge Paths goes below the groups too, not above them where it
+/// would take in nothing (#2175).
+#[test]
+fn pasted_merge_paths_goes_below_the_targets_groups() {
+    let mut s = comp();
+    let a = s.execute("layer.newShape", json!({"kind": "none", "name": "A"})).unwrap()["layer"].as_u64().unwrap();
+    let merge = s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap()["uid"].as_u64().unwrap();
+    let b = s.execute("layer.newShape", json!({"kind": "none", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": b, "kind": "group"})).unwrap();
+    s.execute("prop.select", json!({"layer": a, "prop": merge})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(contents_names(&s, b), ["Group 1", "Merge Paths 1"]);
+}
+
 /// Edit ▸ Duplicate with shape items selected duplicates them in their layer, above the
 /// original and named "Rectangle 2", not the layer (#227).
 #[test]
@@ -2034,4 +2331,694 @@ fn pasting_a_mask_onto_its_own_layer_drops_the_source_vertex_selection() {
     assert!(s.state.selected_vertices.is_empty());
     s.execute("edit.clear", json!({})).unwrap();
     assert_eq!(layer(&s, a).masks().unwrap().groups().count(), 1, "the pasted mask goes, the source stays");
+}
+
+#[test]
+fn precompose_unlinks_layers_left_behind_and_numbers_default_names() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap();
+    let mk = |s: &mut Session, name: &str| {
+        s.execute("layer.newSolid", json!({"name": name, "color": "#fff", "width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap()
+    };
+    let (a, b, c, d) = (mk(&mut s, "A"), mk(&mut s, "B"), mk(&mut s, "C"), mk(&mut s, "D"));
+    s.execute("layer.setParent", json!({"layers": [c], "parent": a})).unwrap();
+    s.execute("layer.setTrackMatte", json!({"layers": [d], "matte": b, "kind": "alpha"})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    s.execute("layer.precompose", json!({"layers": [a, b]})).unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    assert_eq!(comp.layers.len(), 3);
+    for l in &comp.layers {
+        assert!(l.parent.is_none_or(|p| comp.layer(p).is_some()), "{} has a dangling parent", l.name);
+        assert!(l.track_matte.as_ref().is_none_or(|m| comp.layer(m.layer).is_some()), "{} has a dangling matte", l.name);
+    }
+    s.execute("layer.precompose", json!({"layers": [c, d]})).unwrap();
+    let mut names: Vec<String> = s
+        .project
+        .items
+        .values()
+        .filter(|i| matches!(i.kind, effectcraft_project::ItemKind::Comp(_)) && i.name.starts_with("Pre-comp"))
+        .map(|i| i.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["Pre-comp 1", "Pre-comp 2"]);
+}
+
+fn id_named(s: &Session, name: &str) -> u64 {
+    s.active_comp().unwrap().layers.iter().find(|l| l.name == name).unwrap_or_else(|| panic!("no layer {name}")).id.0
+}
+
+/// A comp with solids A (keyed Position, parent of B), B and C.
+fn precomp_scene() -> Session {
+    let mut s = comp();
+    for (name, color, pos) in [("A", "#ff0000", [150.0, 100.0]), ("B", "#00ff00", [350.0, 220.0]), ("C", "#0000ff", [500.0, 100.0])] {
+        let l = solid(&mut s, color);
+        s.execute("layer.rename", json!({"layers": [l], "name": name})).unwrap();
+        s.execute("prop.set", json!({"layer": l, "path": "transform/position", "value": pos})).unwrap();
+    }
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": 0, "value": [150, 100]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": 1, "value": [300, 200]})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [b], "parent": a})).unwrap();
+    s
+}
+
+/// Where A, B and C are drawn at a few times.
+fn scene_look(s: &mut Session) -> Vec<[f64; 4]> {
+    let mut out = vec![];
+    for t in [0.0, 0.5, 1.0, 2.0] {
+        s.execute("time.set", json!({"time": t})).unwrap();
+        for n in ["A", "B", "C"] {
+            let id = id_named(s, n);
+            out.push(seen_bounds(s, id));
+        }
+    }
+    out
+}
+
+/// Un-precompose (#2918) gives the picture back: precompose A and B, expand the pre-comp layer
+/// again, and every layer is drawn where it was at every time, parenting and stacking order are
+/// kept, as one undo step.
+#[test]
+fn unprecompose_restores_what_precompose_nested() {
+    let mut s = precomp_scene();
+    let before = scene_look(&mut s);
+    let order: Vec<String> = s.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect();
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    let r = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap();
+    let pre = r["layer"].as_u64().unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 2);
+    let undo = s.history.undo.len();
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap();
+    assert_eq!(r["layers"].as_array().unwrap().len(), 2);
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    let after: Vec<String> = s.active_comp().unwrap().layers.iter().map(|l| l.name.clone()).collect();
+    assert_eq!(after, order, "the layers are back in their order");
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    assert_eq!(layer(&s, b).parent, Some(effectcraft_project::LayerId(a)), "B is still A's child");
+    for (w, g) in before.iter().zip(scene_look(&mut s)) {
+        assert!(w.iter().zip(g).all(|(x, y)| (x - y).abs() < 1e-6), "a layer moved: {w:?} → {g:?}");
+    }
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.active_comp().unwrap().layers.len(), 2, "undo brings the pre-comp layer back");
+}
+
+/// A pre-comp layer that was moved or started later places the nested layers the same way after it
+/// is expanded: its Position (against the Anchor Point) and its Start carry over.
+#[test]
+fn unprecompose_carries_the_precomp_layers_position_and_start() {
+    let mut s = precomp_scene();
+    let before = scene_look(&mut s);
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    let pre = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/position", "value": [360, 160]})).unwrap();
+    s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap();
+    // The pre-comp's Anchor Point sat at the comp centre (320, 180): everything moved by (+40, −20).
+    let after = scene_look(&mut s);
+    for (i, (w, g)) in before.iter().zip(after).enumerate() {
+        let n = i % 3;
+        let (dx, dy) = if n < 2 { (40.0, -20.0) } else { (0.0, 0.0) };
+        let want = [w[0] + dx, w[1] + dy, w[2] + dx, w[3] + dy];
+        assert!(want.iter().zip(g).all(|(x, y)| (x - y).abs() < 1e-6), "layer {n}: wanted {want:?}, drawn {g:?}");
+    }
+
+    // Starting later: the nested layers start later by as much, and are trimmed to the span shown.
+    let mut s = precomp_scene();
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    let pre = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.timing", json!({"layers": [pre], "op": "set", "start": 2.0})).unwrap();
+    let start = layer(&s, pre).start_time;
+    s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap();
+    let a = layer(&s, id_named(&s, "A"));
+    assert_eq!(a.start_time, start, "the nested layer's time 0 sits at the pre-comp layer's Start");
+    assert!(a.in_point >= start, "and it doesn't show before it");
+}
+
+/// A pre-comp scene: the outer comp, the nested comp and the pre-comp layer (A and B nested).
+fn unprecompose_scene() -> (Session, effectcraft_project::ItemId, u64, u64) {
+    let mut s = precomp_scene();
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    let outer = s.active_comp_id().unwrap();
+    let r = s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap();
+    (s, outer, r["comp"].as_u64().unwrap(), r["layer"].as_u64().unwrap())
+}
+
+/// Everything un-precompose could change: every comp (layers and markers) and the item count.
+fn whole_project(s: &Session) -> (Vec<effectcraft_project::Comp>, usize) {
+    (s.project.comps().map(|(_, c)| c.clone()).collect(), s.project.items.len())
+}
+
+/// Without `force`, a reason is an error naming it that changes nothing (no undo step), and the
+/// dry run lists it; with `force` the layer is unpacked anyway in one undo step, the result lists
+/// the reason as a warning, and undo restores the exact project.
+fn warned_then_forced(s: &mut Session, pre: u64, what: &str) {
+    let undo = s.history.undo.len();
+    let before = whole_project(s);
+    let e = s.execute("layer.unprecompose", json!({"layers": [pre]})).expect_err(what).to_string();
+    assert!(e.contains(what) && e.contains("force"), "{what}: {e}");
+    assert!(whole_project(s) == before, "{what}: nothing changed");
+    assert_eq!(s.history.undo.len(), undo, "{what}: no undo step");
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert!(dry["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what)), "{what}: {dry}");
+    assert!(whole_project(s) == before, "{what}: the dry run changed nothing");
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre], "force": true})).expect(what);
+    assert!(r["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(what)), "{what}: {r}");
+    assert!(r["layers"].as_array().unwrap().len() >= 2, "{what}: A and B are back");
+    assert_eq!(s.history.undo.len(), undo + 1, "{what}: one undo step");
+    let comp = s.active_comp().unwrap();
+    assert!(comp.layers.iter().all(|l| l.id.0 != pre), "{what}: the pre-comp layer is gone");
+    for l in &comp.layers {
+        assert!(l.parent.is_none_or(|p| comp.layer(p).is_some()), "{what}: {} has a dangling parent", l.name);
+        assert!(l.track_matte.is_none_or(|m| comp.layer(m.layer).is_some()), "{what}: {} has a dangling matte", l.name);
+    }
+    scene_look(s);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(whole_project(s) == before, "{what}: undo restores the exact project");
+}
+
+/// What the pre-comp layer itself adds to the look is a warning (#2918): an error listing it
+/// without `force`, unpacked anyway with it.
+#[test]
+fn unprecompose_warns_about_what_the_precomp_layer_itself_adds() {
+    let fresh = unprecompose_scene;
+    let (mut s, _, _, pre) = fresh();
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
+    warned_then_forced(&mut s, pre, "Opacity");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/rotation", "value": 10})).unwrap();
+    warned_then_forced(&mut s, pre, "Rotation");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("prop.addKey", json!({"layer": pre, "path": "transform/scale", "time": 0, "value": [100, 100]})).unwrap();
+    warned_then_forced(&mut s, pre, "animated");
+    for switch in ["solo", "guide"] {
+        let (mut s, _, _, pre) = fresh();
+        s.execute("layer.setSwitch", json!({"layers": [pre], "switch": switch, "value": true})).unwrap();
+        warned_then_forced(&mut s, pre, "Solo or Guide");
+    }
+    for switch in ["video", "audio"] {
+        let (mut s, _, _, pre) = fresh();
+        s.execute("layer.setSwitch", json!({"layers": [pre], "switch": switch, "value": false})).unwrap();
+        warned_then_forced(&mut s, pre, "Video or Audio");
+    }
+    for switch in ["threeD", "collapse", "adjustment", "preserveTransparency"] {
+        let (mut s, _, _, pre) = fresh();
+        s.execute("layer.setSwitch", json!({"layers": [pre], "switch": switch, "value": true})).unwrap();
+        warned_then_forced(&mut s, pre, "3D, collapses");
+    }
+    let (mut s, _, _, pre) = fresh();
+    let c = id_named(&s, "C");
+    s.execute("layer.setParent", json!({"layers": [pre], "parent": c})).unwrap();
+    warned_then_forced(&mut s, pre, "has a parent");
+    let (mut s, _, _, pre) = fresh();
+    let c = id_named(&s, "C");
+    s.execute("layer.setTrackMatte", json!({"layer": pre, "matte": c})).unwrap();
+    warned_then_forced(&mut s, pre, "has a track matte");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("effect.apply", json!({"layers": [pre], "effect": "Gaussian Blur"})).unwrap();
+    warned_then_forced(&mut s, pre, "effects");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("layer.addMask", json!({"layer": pre})).unwrap();
+    warned_then_forced(&mut s, pre, "masks");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("layer.style.add", json!({"layers": [pre], "style": "dropShadow"})).unwrap();
+    warned_then_forced(&mut s, pre, "layer styles");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("layer.setBlendMode", json!({"layers": [pre], "mode": "Multiply"})).unwrap();
+    warned_then_forced(&mut s, pre, "blending mode");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("layer.timeStretch", json!({"layers": [pre], "percent": 200.0})).unwrap();
+    warned_then_forced(&mut s, pre, "time-stretched");
+    let (mut s, _, _, pre) = fresh();
+    s.execute("layer.enableTimeRemap", json!({"layers": [pre], "value": true})).unwrap();
+    warned_then_forced(&mut s, pre, "time-remapped");
+    // A layer that is not a pre-comp, and a selection of several, are refused, even forced.
+    let (mut s, _, _, pre) = fresh();
+    let c = id_named(&s, "C");
+    assert!(s.execute("layer.unprecompose", json!({"layers": [c], "force": true})).is_err());
+    assert!(s.execute("layer.unprecompose", json!({"layers": [pre, c], "force": true})).is_err());
+}
+
+/// What only holds inside the nested comp (a camera or light, a soloed, 3D, adjustment or
+/// Preserve Transparency layer) is a warning too.
+#[test]
+fn unprecompose_warns_about_what_only_holds_inside_the_nested_comp() {
+    let inside = |switch: &str, what: &str| {
+        let (mut s, outer, inner, pre) = unprecompose_scene();
+        s.execute("comp.open", json!({"comp": inner})).unwrap();
+        let a = id_named(&s, "A");
+        s.execute("layer.setSwitch", json!({"layers": [a], "switch": switch, "value": true})).unwrap();
+        s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+        warned_then_forced(&mut s, pre, what);
+    };
+    inside("solo", "soloed layer");
+    inside("preserveTransparency", "Preserve Transparency");
+    inside("adjustment", "adjustment, 3D");
+    inside("threeD", "adjustment, 3D");
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    s.execute("layer.newLight", json!({})).unwrap();
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    warned_then_forced(&mut s, pre, "camera or light");
+}
+
+/// A locked pre-comp layer is the one hard stop: refused with and without `force`, and by the dry
+/// run, changing nothing.
+#[test]
+fn unprecompose_refuses_a_locked_layer_even_forced() {
+    let (mut s, _, _, pre) = unprecompose_scene();
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 50})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [pre], "switch": "lock", "value": true})).unwrap();
+    let undo = s.history.undo.len();
+    let before = whole_project(&s);
+    for p in [json!({"layers": [pre]}), json!({"layers": [pre], "force": true}), json!({"layers": [pre], "dryRun": true})] {
+        let e = s.execute("layer.unprecompose", p.clone()).expect_err("locked").to_string();
+        assert!(e.contains("locked"), "{p}: {e}");
+        assert!(whole_project(&s) == before, "{p}: nothing changed");
+        assert_eq!(s.history.undo.len(), undo, "{p}: no undo step");
+    }
+    // A clean, locked pre-comp layer is refused too.
+    let (mut s, _, _, pre) = unprecompose_scene();
+    s.execute("layer.setSwitch", json!({"layers": [pre], "switch": "lock", "value": true})).unwrap();
+    assert!(s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap_err().to_string().contains("locked"));
+}
+
+/// Layers that use the pre-comp layer as parent, track matte or in a property lose that link when
+/// it is unpacked by force; links to other layers stay, and nothing dangles or crashes.
+#[test]
+fn unprecompose_forced_drops_the_links_other_layers_had_to_it() {
+    let (mut s, outer, _, pre) = unprecompose_scene();
+    let c = id_named(&s, "C");
+    let d = solid(&mut s, "#ffff00");
+    s.execute("layer.rename", json!({"layers": [d], "name": "D"})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [c], "parent": pre})).unwrap();
+    s.execute("layer.setTrackMatte", json!({"layer": d, "matte": pre})).unwrap();
+    s.execute("effect.apply", json!({"layers": [c], "effect": "Set Matte"})).unwrap();
+    s.execute("effect.apply", json!({"layers": [d], "effect": "Set Matte"})).unwrap();
+    {
+        let proj = std::sync::Arc::make_mut(&mut s.project);
+        let comp = proj.comp_mut(outer).unwrap();
+        let set = |comp: &mut effectcraft_project::Comp, on: u64, to: u64| {
+            let l = comp.layer_mut(effectcraft_project::LayerId(on)).unwrap();
+            l.props.walk_mut(&mut |p| {
+                if matches!(p.value, KV::Layer(_)) {
+                    p.value = KV::Layer(Some(to));
+                }
+            });
+        };
+        set(comp, c, pre);
+        set(comp, d, c);
+    }
+    let refs = |s: &Session, on: u64| {
+        let mut out = vec![];
+        layer(s, on).props.walk("", &mut |_, p| {
+            if let KV::Layer(v) = p.value {
+                out.push(v);
+            }
+        });
+        out
+    };
+    assert_eq!(refs(&s, c), vec![Some(pre)], "the test set C's reference");
+    let e = s.execute("layer.unprecompose", json!({"layers": [pre]})).expect_err("used by others").to_string();
+    assert!(e.contains("parent or track matte") && e.contains("refers to it"), "{e}");
+    let undo = s.history.undo.len();
+    let before = whole_project(&s);
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre], "force": true})).unwrap();
+    let w = r["warnings"].to_string();
+    assert!(w.contains("link is removed") && w.contains("reference is cleared"), "{w}");
+    assert_eq!(layer(&s, c).parent, None, "C lost its parent");
+    assert!(layer(&s, d).track_matte.is_none(), "D lost its matte");
+    assert_eq!(refs(&s, c), vec![None], "C's reference to the pre-comp layer is cleared");
+    assert_eq!(refs(&s, d), vec![Some(c)], "D's reference to C stays");
+    scene_look(&mut s);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(whole_project(&s) == before, "undo restores the links");
+    assert_eq!(s.history.undo.len(), undo);
+}
+
+/// Expressions of other layers that name the pre-comp layer (in quotes, or by its index) would no
+/// longer find it: one warning per property; an expression naming another layer is not one. Forced,
+/// the expressions stay as they are and the comp still renders.
+#[test]
+fn unprecompose_warns_about_expressions_that_refer_to_it() {
+    let (mut s, _, _, pre) = unprecompose_scene();
+    let c = id_named(&s, "C");
+    let d = solid(&mut s, "#ffff00");
+    s.execute("layer.rename", json!({"layers": [d], "name": "D"})).unwrap();
+    let index = s.active_comp().unwrap().layers.iter().position(|l| l.id.0 == pre).unwrap() + 1;
+    let set = |s: &mut Session, on: u64, path: &str, text: &str| {
+        s.execute("prop.setExpression", json!({"layer": on, "path": path, "expression": text})).unwrap();
+    };
+    set(&mut s, c, "transform/position", "thisComp.layer(\"Inner\").transform.position");
+    set(&mut s, c, "transform/rotation", &format!("thisComp.layer( {index} ).transform.rotation"));
+    // Naming another layer, or another comp's layer at the same index, is no reference to it.
+    set(&mut s, d, "transform/position", "thisComp.layer(\"C\").transform.position");
+    set(&mut s, d, "transform/rotation", &format!("comp(\"Other\").layer({index}).transform.rotation"));
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    let exprs: Vec<String> =
+        dry["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.contains("expression")).map(str::to_string).collect();
+    assert_eq!(exprs.len(), 2, "{exprs:?}");
+    assert!(exprs.iter().all(|w| w.contains("layer “C”") && w.contains("“Inner”") && w.contains("no longer find it")), "{exprs:?}");
+    assert!(exprs.iter().any(|w| w.contains("Position")) && exprs.iter().any(|w| w.contains("Rotation")), "{exprs:?}");
+    warned_then_forced(&mut s, pre, "has an expression that refers to “Inner”");
+    // Forced, the expressions are left as written.
+    s.execute("layer.unprecompose", json!({"layers": [pre], "force": true})).unwrap();
+    let text = layer(&s, c).transform().unwrap().get("position").unwrap().expr.clone().unwrap().text;
+    assert_eq!(text, "thisComp.layer(\"Inner\").transform.position");
+    scene_look(&mut s);
+}
+
+/// An expression naming a layer by a number below the pre-comp layer points at another layer once
+/// the nested comp's two layers replace it: a warning. One naming a number above it does not move.
+#[test]
+fn unprecompose_warns_when_it_renumbers_the_layers_an_expression_names() {
+    let (mut s, _, _, pre) = unprecompose_scene();
+    let c = id_named(&s, "C");
+    let index = s.active_comp().unwrap().layers.iter().position(|l| l.id.0 == pre).unwrap() + 1;
+    let warned = |s: &mut Session, number: usize| {
+        let text = format!("thisComp.layer({number}).transform.rotation");
+        s.execute("prop.setExpression", json!({"layer": c, "path": "transform/rotation", "expression": text})).unwrap();
+        let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+        dry["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).any(|w| w.contains("by number"))
+    };
+    assert!(warned(&mut s, index + 1), "a number below it");
+    assert!(!warned(&mut s, index - 1), "a number above it");
+}
+
+/// A nested comp that preserves its own frame rate (10 fps in a 30 fps comp) samples its layers on
+/// its own frames; expanded, they would change on every frame of the parent: a warning. Without
+/// Preserve Frame Rate the nested layers are sampled at the parent's times already: no warning.
+#[test]
+fn unprecompose_warns_when_the_nested_comp_preserves_another_frame_rate() {
+    let (mut s, _, inner, pre) = unprecompose_scene();
+    s.execute("comp.settings", json!({"comp": inner, "frameRate": 10})).unwrap();
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert_eq!(dry["warnings"], json!([]), "a different rate alone samples at the parent's times");
+    s.execute("comp.settings", json!({"comp": inner, "preserveFrameRate": true})).unwrap();
+    warned_then_forced(&mut s, pre, "preserves a frame rate");
+
+    // A motion-blurred nested layer under another shutter would be blurred with the parent's.
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    s.execute("comp.settings", json!({"comp": inner, "shutterAngle": 90})).unwrap();
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert_eq!(dry["warnings"], json!([]), "no layer uses motion blur");
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    let a = id_named(&s, "A");
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "motionBlur", "value": true})).unwrap();
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    warned_then_forced(&mut s, pre, "motion blur shutter");
+}
+
+/// The pre-comp layer's move (Position against Anchor Point) is added to the stored Position of
+/// unparented nested layers; one whose Position has an expression may ignore it: a warning, only
+/// when there is a move.
+#[test]
+fn unprecompose_warns_about_position_expressions_it_cannot_move() {
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    let a = id_named(&s, "A");
+    s.execute("prop.setExpression", json!({"layer": a, "path": "transform/position", "expression": "[100, 100]"})).unwrap();
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    let dry = s.execute("layer.unprecompose", json!({"layers": [pre], "dryRun": true})).unwrap();
+    assert_eq!(dry["warnings"], json!([]), "no move, nothing to lose");
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/position", "value": [360, 160]})).unwrap();
+    warned_then_forced(&mut s, pre, "layer “A” has a Position expression");
+}
+
+/// Expanded copies keep pointing at each other: a track matte and a layer-valued effect property
+/// on a nested layer follow the copy of the layer they named, and the nested comp's markers are
+/// moved by the pre-comp layer's Start and merged in time order with the comp's own.
+#[test]
+fn unprecompose_remaps_mattes_layer_values_and_merges_markers_in_order() {
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    let (a, b) = (id_named(&s, "A"), id_named(&s, "B"));
+    s.execute("layer.setParent", json!({"layers": [b], "parent": null})).unwrap();
+    s.execute("layer.setTrackMatte", json!({"layer": b, "matte": a})).unwrap();
+    s.execute("effect.apply", json!({"layers": [b], "effect": "Set Matte"})).unwrap();
+    {
+        let proj = std::sync::Arc::make_mut(&mut s.project);
+        let l = proj.comp_mut(effectcraft_project::ItemId(inner)).unwrap().layer_mut(effectcraft_project::LayerId(b)).unwrap();
+        l.props.walk_mut(&mut |p| {
+            if matches!(p.value, KV::Layer(_)) {
+                p.value = KV::Layer(Some(a));
+            }
+        });
+    }
+    for t in [2.5, 0.5] {
+        s.execute("comp.addMarker", json!({"time": t, "comment": format!("in {t}")})).unwrap();
+    }
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    s.execute("comp.addMarker", json!({"time": 2.0, "comment": "out"})).unwrap();
+    s.execute("layer.timing", json!({"layers": [pre], "op": "set", "start": 1.0})).unwrap();
+    s.execute("layer.unprecompose", json!({"layers": [pre]})).unwrap();
+    let (a, b) = (layer(&s, id_named(&s, "A")), layer(&s, id_named(&s, "B")));
+    assert_eq!(b.track_matte.map(|m| m.layer), Some(a.id), "B's matte is the copy of A");
+    let mut refs = vec![];
+    b.props.walk("", &mut |_, p| {
+        if let KV::Layer(v) = p.value {
+            refs.push(v);
+        }
+    });
+    assert_eq!(refs, vec![Some(a.id.0)], "Set Matte names the copy of A");
+    let markers: Vec<(f64, String)> = s.active_comp().unwrap().markers.iter().map(|m| (m.time.seconds(), m.comment.clone())).collect();
+    let want = [(1.5, "in 0.5"), (2.0, "out"), (3.5, "in 2.5")];
+    assert_eq!(markers.len(), 3, "{markers:?}");
+    for ((t, c), (wt, wc)) in markers.iter().zip(want) {
+        assert!((t - wt).abs() < 1e-9 && c == wc, "{markers:?}");
+    }
+    scene_look(&mut s);
+}
+
+/// Every reason at once, forced: unpacked without a crash, one undo step, undone exactly.
+#[test]
+fn unprecompose_forced_with_everything_at_once() {
+    let (mut s, outer, inner, pre) = unprecompose_scene();
+    let c = id_named(&s, "C");
+    s.execute("comp.open", json!({"comp": inner})).unwrap();
+    let a = id_named(&s, "A");
+    for sw in ["solo", "threeD", "adjustment", "preserveTransparency"] {
+        s.execute("layer.setSwitch", json!({"layers": [a], "switch": sw, "value": true})).unwrap();
+    }
+    s.execute("layer.newCamera", json!({})).unwrap();
+    s.execute("comp.open", json!({"comp": outer.0})).unwrap();
+    s.execute("prop.set", json!({"layer": pre, "path": "transform/opacity", "value": 20})).unwrap();
+    s.execute("prop.addKey", json!({"layer": pre, "path": "transform/rotation", "time": 0, "value": 30})).unwrap();
+    s.execute("effect.apply", json!({"layers": [pre], "effect": "Gaussian Blur"})).unwrap();
+    s.execute("layer.addMask", json!({"layer": pre})).unwrap();
+    s.execute("layer.style.add", json!({"layers": [pre], "style": "dropShadow"})).unwrap();
+    s.execute("layer.setBlendMode", json!({"layers": [pre], "mode": "Screen"})).unwrap();
+    s.execute("layer.enableTimeRemap", json!({"layers": [pre], "value": true})).unwrap();
+    s.execute("layer.timeStretch", json!({"layers": [pre], "percent": -50.0})).unwrap();
+    for sw in ["solo", "guide", "threeD", "collapse", "adjustment", "preserveTransparency"] {
+        s.execute("layer.setSwitch", json!({"layers": [pre], "switch": sw, "value": true})).unwrap();
+    }
+    s.execute("layer.setSwitch", json!({"layers": [pre], "switch": "video", "value": false})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [pre], "parent": c})).unwrap();
+    s.execute("layer.setTrackMatte", json!({"layer": pre, "matte": c})).unwrap();
+    let undo = s.history.undo.len();
+    let before = whole_project(&s);
+    let r = s.execute("layer.unprecompose", json!({"layers": [pre], "force": true})).unwrap();
+    assert!(r["warnings"].as_array().unwrap().len() >= 10, "{r}");
+    // The undo history is capped (32 levels by default), so its length may stay; one undo is what
+    // takes the whole unpack back.
+    assert!(s.history.undo.len() == undo + 1 || s.history.undo.len() == undo, "one undo step");
+    assert!(whole_project(&s) != before, "it unpacked");
+    scene_look(&mut s);
+    assert!(s.history.redo.is_empty());
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.history.redo.len(), 1, "one undo step took it all back");
+    assert!(whole_project(&s) == before, "undo restores the exact project");
+}
+
+/// Quick Set Anchor (#2967): every one of the nine points moves the Anchor Point of a rotated,
+/// scaled layer with keyed Position to that point of its content, and the layer looks the same
+/// on every frame (Position and its keys are compensated), in one undo step.
+#[test]
+fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
+    let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
+    // (name, anchor in the 200×100 solid's layer space)
+    let points = [
+        ("topLeft", [0.0, 0.0]),
+        ("top", [100.0, 0.0]),
+        ("topRight", [200.0, 0.0]),
+        ("left", [0.0, 50.0]),
+        ("center", [100.0, 50.0]),
+        ("right", [200.0, 50.0]),
+        ("bottomLeft", [0.0, 100.0]),
+        ("bottom", [100.0, 100.0]),
+        ("bottomRight", [200.0, 100.0]),
+    ];
+    for (name, want) in points {
+        let mut s = comp();
+        let a = solid(&mut s, "#ff0000");
+        s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [150, 80]})).unwrap();
+        s.execute("prop.set", json!({"layer": a, "path": "transform/rotation", "value": 30})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": 0, "value": [100, 80]})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": 1, "value": [400, 250]})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": 2, "value": [300, 60]})).unwrap();
+        let look = |s: &mut Session| {
+            [0.0, 0.4, 1.0, 1.5, 2.0]
+                .map(|t| {
+                    s.execute("time.set", json!({"time": t})).unwrap();
+                    seen_bounds(s, a)
+                })
+                .to_vec()
+        };
+        let before = look(&mut s);
+        let undo = s.history.undo.len();
+        s.execute("layer.quickSetAnchor", json!({"layers": [a], "point": name})).unwrap();
+        let anchor = layer(&s, a).transform().unwrap().get("anchor").unwrap().value.as_vec3();
+        assert!(anchor[0] == want[0] && anchor[1] == want[1], "{name}: anchor {anchor:?}, wanted {want:?}");
+        for (b, n) in before.iter().zip(look(&mut s)) {
+            assert!(near(*b, n), "{name}: the layer moved, {b:?} → {n:?}");
+        }
+        // The centre is where the anchor already is: nothing changes, so there's no undo step.
+        assert_eq!(s.history.undo.len(), undo + usize::from(name != "center"), "{name}: one undo step");
+        if name == "center" {
+            continue;
+        }
+        s.execute("edit.undo", json!({})).unwrap();
+        let back = layer(&s, a).transform().unwrap().get("anchor").unwrap().value.as_vec3();
+        assert_eq!(back[..2], [100.0, 50.0], "{name}: undo restores the anchor");
+    }
+}
+
+/// Same as above with Position split into X and Y, each with its own keys: both channels get the
+/// shift, so the layer still looks the same on every frame.
+#[test]
+fn quick_set_anchor_keeps_a_layer_with_separated_keyed_position_in_place() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [150, 80]})).unwrap();
+    s.execute("prop.set", json!({"layer": a, "path": "transform/rotation", "value": 30})).unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": a, "value": true})).unwrap();
+    for (path, values) in [("transform/positionX", [100.0, 400.0, 300.0]), ("transform/positionY", [80.0, 250.0, 60.0])] {
+        for (time, value) in [0.0, 1.0, 2.0].into_iter().zip(values) {
+            s.execute("prop.addKey", json!({"layer": a, "path": path, "time": time, "value": value})).unwrap();
+        }
+    }
+    let look = |s: &mut Session| {
+        [0.0, 0.4, 1.0, 1.5, 2.0]
+            .map(|t| {
+                s.execute("time.set", json!({"time": t})).unwrap();
+                seen_bounds(s, a)
+            })
+            .to_vec()
+    };
+    let before = look(&mut s);
+    s.execute("layer.quickSetAnchor", json!({"layers": [a], "point": "topLeft"})).unwrap();
+    let anchor = layer(&s, a).transform().unwrap().get("anchor").unwrap().value.as_vec3();
+    assert_eq!(anchor[..2], [0.0, 0.0], "the anchor moved to the top left");
+    for (b, n) in before.iter().zip(look(&mut s)) {
+        assert!(b.iter().zip(n).all(|(x, y)| (x - y).abs() < 1e-6), "the layer moved, {b:?} → {n:?}");
+    }
+}
+
+#[test]
+fn quick_set_anchor_skips_locked_and_3d_layers_and_checks_its_point() {
+    let mut s = comp();
+    let flat = solid(&mut s, "#00ff00");
+    let deep = solid(&mut s, "#0000ff");
+    let locked = solid(&mut s, "#ffffff");
+    s.execute("layer.setSwitch", json!({"layers": [deep], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [locked], "switch": "lock", "value": true})).unwrap();
+    let anchor_of = |s: &Session, l: u64| layer(s, l).transform().unwrap().get("anchor").unwrap().value.as_vec3();
+    let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, deep, locked], "point": "topLeft"})).unwrap();
+    assert_eq!(r["layers"], 1, "only the unlocked 2D layer changed");
+    assert_eq!(anchor_of(&s, flat)[..2], [0.0, 0.0]);
+    assert_eq!(anchor_of(&s, deep)[..2], [100.0, 50.0]);
+    assert_eq!(anchor_of(&s, locked)[..2], [100.0, 50.0]);
+    assert!(s.execute("layer.quickSetAnchor", json!({"layers": [deep], "point": "top"})).is_err(), "3D only: nothing to do");
+    assert!(s.execute("layer.quickSetAnchor", json!({"layers": [flat], "point": "middle"})).is_err());
+    assert!(s.execute("layer.quickSetAnchor", json!({"layers": [flat]})).is_err());
+}
+
+/// The anchor is set at the current time and the Position shift comes from the current Anchor
+/// Point, Scale and Rotation, so a layer where one of them is keyed would move at other frames:
+/// it is skipped, and alone it is an error.
+#[test]
+fn quick_set_anchor_skips_layers_whose_anchor_scale_or_rotation_is_keyed() {
+    for path in ["transform/anchor", "transform/scale", "transform/rotation"] {
+        let mut s = comp();
+        let flat = solid(&mut s, "#00ff00");
+        let keyed = solid(&mut s, "#0000ff");
+        let value = if path.ends_with("rotation") {
+            json!(0)
+        } else if path.ends_with("scale") {
+            json!([100, 100])
+        } else {
+            json!([100, 50])
+        };
+        let later = if path.ends_with("rotation") {
+            json!(90)
+        } else if path.ends_with("scale") {
+            json!([50, 50])
+        } else {
+            json!([20, 10])
+        };
+        s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 0, "value": value})).unwrap();
+        s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 2, "value": later})).unwrap();
+        let before = layer(&s, keyed);
+        let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, keyed], "point": "topLeft"})).unwrap();
+        assert_eq!(r["layers"], 1, "{path}: only the layer without keys changed");
+        assert_eq!(layer(&s, keyed), before, "{path}: the keyed layer is untouched");
+        assert!(s.execute("layer.quickSetAnchor", json!({"layers": [keyed], "point": "top"})).is_err(), "{path}: nothing to do");
+    }
+}
+
+/// An expression on Position (or on the separated X / Y) would override the shifted value, and
+/// Auto-Orient along the path adds a rotation the shift does not know: those layers are skipped.
+#[test]
+fn quick_set_anchor_skips_position_expressions_and_along_path_layers() {
+    for case in ["position", "positionX", "alongPath"] {
+        let mut s = comp();
+        let flat = solid(&mut s, "#00ff00");
+        let other = solid(&mut s, "#0000ff");
+        match case {
+            "alongPath" => {
+                s.execute("layer.autoOrient", json!({"layers": [other], "mode": "alongPath"})).unwrap();
+            }
+            "position" => {
+                s.execute("prop.setExpression", json!({"layer": other, "path": "transform/position", "expression": "[100, 50]"})).unwrap();
+            }
+            _ => {
+                s.execute("prop.separateDimensions", json!({"layer": other, "value": true})).unwrap();
+                s.execute("prop.setExpression", json!({"layer": other, "path": "transform/positionX", "expression": "100"})).unwrap();
+            }
+        }
+        let before = layer(&s, other);
+        let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, other], "point": "topLeft"})).unwrap();
+        assert_eq!(r["layers"], 1, "{case}: only the plain layer changed");
+        assert_eq!(layer(&s, other), before, "{case}: the layer is untouched");
+        assert!(s.execute("layer.quickSetAnchor", json!({"layers": [other], "point": "top"})).is_err(), "{case}: nothing to do");
+    }
+}
+
+/// A selection of only empty text layers (no content bounds) is an error, not a silent `{layers: 0}`;
+/// `layer.centerAnchor` keeps reporting 0 for it.
+#[test]
+fn quick_set_anchor_errors_when_no_layer_has_content_bounds() {
+    let mut s = comp();
+    let t = s.execute("layer.newText", json!({"text": ""})).unwrap()["layer"].as_u64().unwrap();
+    assert!(s.execute("layer.quickSetAnchor", json!({"layers": [t], "point": "center"})).is_err());
+    let r = s.execute("layer.centerAnchor", json!({"layers": [t]})).unwrap();
+    assert_eq!(r["layers"], 0);
+}
+
+/// A child of a rotated, scaled parent keeps its place when its anchor moves (Position is in the
+/// parent's space).
+#[test]
+fn quick_set_anchor_keeps_a_parented_layer_in_place() {
+    let mut s = comp();
+    let parent = solid(&mut s, "#ff0000");
+    let child = solid(&mut s, "#00ff00");
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/rotation", "value": 25})).unwrap();
+    s.execute("prop.set", json!({"layer": parent, "path": "transform/scale", "value": [120, 70]})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [child], "parent": parent})).unwrap();
+    s.execute("prop.set", json!({"layer": child, "path": "transform/rotation", "value": -40})).unwrap();
+    s.execute("prop.set", json!({"layer": child, "path": "transform/scale", "value": [60, 90]})).unwrap();
+    let before = seen_bounds(&s, child);
+    s.execute("layer.quickSetAnchor", json!({"layers": [child], "point": "bottomRight"})).unwrap();
+    let after = seen_bounds(&s, child);
+    assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-6), "{before:?} → {after:?}");
+    assert_eq!(layer(&s, child).transform().unwrap().get("anchor").unwrap().value.as_vec3()[..2], [200.0, 100.0]);
 }

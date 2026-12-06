@@ -30,6 +30,7 @@ impl Session {
         self.apply_cache_budgets();
         self.configure_disk_cache();
         self.footage.set_conform_folder(self.conformed_audio_folder());
+        self.footage.set_localizer(self.localize_settings());
         // Switches Affect Nested Comps changes what precomp layers render: drop cached pixels.
         let nested = self.prefs.general.switches_affect_nested_comps;
         if self.applied_nested_switches.replace(nested).is_some_and(|was| was != nested) {
@@ -65,30 +66,116 @@ impl Session {
         self.cache_folder(&self.prefs.disk.media_cache_folder, "Media Cache")
     }
 
+    /// Settings ▸ Disk ▸ Localize Network Footage (#3271): the local copies' folder and size
+    /// limit, `None` when off (or there is no folder for them).
+    pub fn localize_settings(&self) -> Option<effectcraft_render::LocalizeConfig> {
+        let d = &self.prefs.disk;
+        if !d.localize_footage || cfg!(target_arch = "wasm32") {
+            return None;
+        }
+        // Without a folder of their own, the copies go beside the disk cache's folder (a disk
+        // the user chose for caches), else beside the platform cache folder.
+        let folder = if d.localize_folder.trim().is_empty() && !d.disk_cache_folder.trim().is_empty() {
+            let dc = std::path::PathBuf::from(d.disk_cache_folder.trim());
+            dc.parent().map_or_else(|| dc.join("Local Footage Copies"), |p| p.join("Local Footage Copies"))
+        } else {
+            self.cache_folder(&d.localize_folder, "Local Footage Copies")?
+        };
+        let space_of = folder.clone();
+        Some(effectcraft_render::LocalizeConfig {
+            folder,
+            max_bytes: u64::from(d.localize_max_gb.max(1)) << 30,
+            network: network_locations(&d.network_footage_locations),
+            disk_space: Some(std::sync::Arc::new(move || {
+                // (the folder may not exist yet: its nearest existing parent's disk)
+                let mut at = space_of.as_path();
+                while !at.exists() {
+                    at = at.parent()?;
+                }
+                crate::sysinfo::disk_space(at)
+            })),
+        })
+    }
+
+    /// What the footage localizer is doing, for Settings ▸ Disk (`None`: off).
+    pub fn localize_status(&self) -> Option<effectcraft_render::LocalizeReport> {
+        self.footage.localize_status()
+    }
+
     /// Settings ▸ Disk ▸ Conformed Audio Folder (decoded footage audio, see
     /// `MediaPool::set_conform_folder`).
     pub fn conformed_audio_folder(&self) -> Option<std::path::PathBuf> {
         self.cache_folder(&self.prefs.disk.conformed_media_folder, "Conformed Audio")
     }
 
-    /// Apply the Memory & CPU cache budgets, limited by RAM Reserved for Other Applications and
-    /// reduced while the system is low on memory (see [`crate::prefs::Prefs::cache_budgets`]).
+    /// Apply the Memory & CPU budget ([`Session::memory_budget`]): one budget the big caches share
+    /// (the layer cache, the footage frames and decoded planes, the preview frames), kept by the
+    /// memory accountant, which frees the least valuable data first whichever cache holds it. No
+    /// cache has a limit of its own below that budget, except the browser's caps
+    /// ([`crate::prefs::MemoryBudget::caps`]; frontends apply the preview frames' cap) and a
+    /// headless session's footage cap ([`Session::footage_cap`]).
     pub fn apply_cache_budgets(&mut self) {
-        let b = self.prefs.cache_budgets(self.sys_memory);
-        self.layer_cache.set_budget(b.layer);
-        self.footage.set_cache_budget(b.media);
+        let b = self.memory_budget();
+        let caps = b.caps(cfg!(target_arch = "wasm32"));
+        self.layer_cache.set_budget(caps.layer);
+        self.footage.set_cache_budget(self.footage_cap.map_or(caps.footage, |cap| cap.min(caps.footage)));
+        let accountant = effectcraft_render::memory::Accountant::global();
+        let layers: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = self.layer_cache.clone();
+        accountant.register(&layers);
+        accountant.set_budget(b.bytes);
+        // (what one file's decoded planes may take follows it once the RAM is read, at least the
+        // fixed limit; until then the host's reader asks when a request is over that, #3749)
+        if b.installed.is_some() {
+            effectcraft_render::memory::set_decode_limit(Some(b.bytes));
+        }
+        // The process's measured memory as well (#3301: memory nobody accounts for, such as GPU
+        // staging, effect buffers and the allocator's fragmentation): over the purge limit the
+        // caches give way by what it is over, over the hard limit also the frames a playing
+        // preview shows next.
+        if let Some((purge_at, hard_at)) = self.prefs.process_limits(self.sys_memory) {
+            accountant.set_process_memory(crate::sysinfo::process_memory, purge_at, hard_at);
+        }
+    }
+
+    /// What each of an export's two layer caches (one per compositor) may hold (#3941): the
+    /// session's layer cache budget. On the desktop that is the whole common budget, and both are
+    /// in the memory accountant, which keeps them within it together with the session's caches.
+    /// In the browser each gets half the layer cache's cap, so the two together keep it.
+    pub fn export_cache_budget(&self) -> usize {
+        let web = cfg!(target_arch = "wasm32");
+        let layer = self.memory_budget().caps(web).layer;
+        if web { layer / 2 } else { layer }
+    }
+
+    /// The memory the caches share for the last memory reading ([`Prefs::memory_budget`]), kept
+    /// reduced through a low-memory episode until the system has recovered
+    /// ([`crate::sysinfo::SysMemory::still_low`]), so the budget (and the toast) doesn't flip
+    /// with every reading.
+    pub fn memory_budget(&self) -> crate::prefs::MemoryBudget {
+        let low = self.sys_memory.is_some_and(|m| m.still_low(self.memory_low));
+        self.prefs.memory_budget(self.sys_memory, low)
     }
 
     /// Take the latest reading of the system's memory and start the next one in the background
     /// (desktop frontends call this every few seconds; it never waits for the system), then
-    /// re-apply the cache budgets when the reading changes them. Returns the effective budgets.
+    /// re-apply the memory budget when the reading changes it. Returns the budget in effect.
     /// The disk cache's free disk space is read the same way (it keeps a reserve free).
-    pub fn memory_tick(&mut self) -> crate::prefs::CacheBudgets {
+    pub fn memory_tick(&mut self) -> crate::prefs::MemoryBudget {
         self.poll_disk_space();
-        let before = self.prefs.cache_budgets(self.sys_memory);
-        self.sys_memory = self.memory_watch.latest().or(self.sys_memory);
+        let reading = self.memory_watch.latest();
         self.memory_watch.poll();
-        let after = self.prefs.cache_budgets(self.sys_memory);
+        self.take_memory_reading(reading)
+    }
+
+    /// [`Session::memory_tick`] with the memory reading taken (`None`: no new one).
+    pub fn take_memory_reading(&mut self, reading: Option<crate::sysinfo::SysMemory>) -> crate::prefs::MemoryBudget {
+        let before = self.memory_budget();
+        self.sys_memory = reading.or(self.sys_memory);
+        self.memory_low = self.sys_memory.is_some_and(|m| m.still_low(self.memory_low));
+        let after = self.memory_budget();
+        // (the process's memory is checked with each balance; a reading now and then also
+        // when the caches don't grow)
+        effectcraft_render::memory::Accountant::global().balance();
         if after != before {
             self.apply_cache_budgets();
             // Frontends re-apply their preview cache budget.
@@ -130,6 +217,7 @@ impl Session {
             self.disk_cache = None;
             self.disk_watch = Default::default();
             self.layer_cache.set_disk(None);
+            self.footage.set_disk_cache(None);
             return;
         };
         // Tests: the Roto/Object Matte segment store below is one per process, so a test that
@@ -154,15 +242,27 @@ impl Session {
                     self.disk_cache = None;
                     self.disk_watch = Default::default();
                     self.layer_cache.set_disk(None);
+                    self.footage.set_disk_cache(None);
                     return;
                 }
             },
         };
+        // Files reloaded while the cache was off: their entries go before anything is read from
+        // it (until the writer has deleted them they are misses, and no frame is linked).
+        if !self.pending_disk_drops.is_empty() {
+            dc.drop_files(std::mem::take(&mut self.pending_disk_drops));
+        }
         self.disk_cache = Some(dc.clone());
         // The reserve applies from the start (a new folder's watcher is idle).
         self.poll_disk_space();
-        let salt = self.refresh_disk_salt(true).unwrap_or_default();
-        self.layer_cache.set_disk(Some((dc.clone(), salt)));
+        // Used at once (no file is looked at first: each entry checks the source files it lists
+        // when it is read, #3184).
+        self.layer_cache.set_disk(Some(dc.clone()));
+        // Decoded footage channels (OpenEXR planes) persist there too (#3271).
+        self.footage.set_disk_cache(Some(dc.clone()));
+        // Its write queue counts in the common memory budget.
+        let queue: std::sync::Arc<dyn effectcraft_render::memory::MemoryHolder> = dc.clone();
+        effectcraft_render::memory::Accountant::global().register(&queue);
         // Roto Brush / Object Matte segmentations persist there too (held weakly: switching the
         // disk cache off drops it).
         let store: std::sync::Arc<dyn effectcraft_effects::roto::SegStore> = dc.clone();
@@ -260,12 +360,22 @@ impl Session {
     /// background thread (the path is returned at once; [`Session::autosave_wait`] waits).
     /// Auto-saves are compact JSON (opened like any project); File ▸ Save writes pretty JSON.
     pub fn autosave_now(&mut self) -> Result<String> {
+        self.autosave_write(false)?.ok_or_else(|| EngineError::Other("auto-save skipped".into()))
+    }
+
+    /// [`Session::autosave_now`]; with `guard_project`, a planned target that aliases the open
+    /// project file is skipped (`Ok(None)`) instead of written, so recovery never overwrites
+    /// it. The check runs on the final [`autosave::WritePlan`], only when a write is due.
+    fn autosave_write(&mut self, guard_project: bool) -> Result<Option<String>> {
         // One write at a time: the previous one must land before its slot rotates.
         self.autosave_wait()?;
         let root = self.default_autosave_root();
         let prefs = self.autosave_prefs();
         let fail = |e: std::io::Error| EngineError::Other(format!("auto-save failed: {e}"));
         let plan = autosave::plan_in(self.file_ops(), &prefs, self.path.as_deref(), root.as_deref(), self.autosave.last_slot).map_err(fail)?;
+        if guard_project && self.path.as_deref().is_some_and(|p| autosave::paths_alias(&plan.path, Path::new(p))) {
+            return Ok(None);
+        }
         let path = plan.path.to_string_lossy().into_owned();
         if self.autosave.background && !cfg!(target_arch = "wasm32") {
             let project = self.project.clone();
@@ -286,7 +396,7 @@ impl Session {
             plan.write(self.file_ops(), json.as_bytes()).map_err(fail)?;
             self.commit_autosave(path.clone(), plan.slot, self.revision);
         }
-        Ok(path)
+        Ok(Some(path))
     }
 
     /// Advance recovery bookkeeping only for a successfully written snapshot.
@@ -317,6 +427,14 @@ impl Session {
     /// Call periodically with wall-clock seconds: auto-saves a dirty project once the interval
     /// has passed since the last auto-save (or since the first call). Returns the written path.
     pub fn autosave_tick(&mut self, now: f64) -> Option<Result<String>> {
+        self.autosave_tick_guarded(now, false)
+    }
+
+    /// [`Session::autosave_tick`]; with `guard_project` a due write whose planned target aliases
+    /// the open project file is skipped. The desktop app sets it while an external edit of the
+    /// project is pending: recovery copies keep being written, the project file never is. No
+    /// file-system check runs unless auto-save is enabled and a write is actually due.
+    pub fn autosave_tick_guarded(&mut self, now: f64, guard_project: bool) -> Option<Result<String>> {
         if self.autosave.pending.as_ref().is_some_and(autosave::PendingWrite::is_finished)
             && let Err(e) = self.autosave_wait()
         {
@@ -340,7 +458,11 @@ impl Session {
         {
             return None;
         }
-        let r = self.autosave_now();
+        let r = match self.autosave_write(guard_project) {
+            Ok(Some(p)) => Ok(p),
+            Ok(None) => return None,
+            Err(e) => Err(e),
+        };
         if let Ok(p) = &r {
             self.toast(format!("Auto-saved {}", Path::new(p).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
         }
@@ -366,4 +488,10 @@ impl Session {
             self.autosave.sentinel = false;
         }
     }
+}
+
+/// Settings ▸ Disk ▸ Network Footage Locations: path prefixes separated by `;` or new lines
+/// (`P:\; Q:\renders`), each counted as network footage (#3271).
+pub fn network_locations(setting: &str) -> Vec<std::path::PathBuf> {
+    setting.split([';', '\n']).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).collect()
 }
