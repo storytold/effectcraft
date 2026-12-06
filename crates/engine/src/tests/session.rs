@@ -984,6 +984,42 @@ fn opening_drops_views_of_missing_comps_and_view_cameras_that_cant_be_drawn() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A view camera with no direction of its own (the eye on the point of interest, or a screen-down
+/// hint of zero length) can be drawn: the camera built from it looks along a default direction
+/// with a default up, and `view.set3DViewCamera` can write one. So opening keeps one read from a
+/// file, and what the view shows has three unit axes. Breaks if `basis_view` loses its fallback
+/// for a zero forward or a zero down while opening still keeps these cameras.
+#[test]
+fn opening_keeps_a_view_camera_with_no_direction_and_it_can_be_drawn() {
+    use effectcraft_render::three_d::View3D;
+    let (mut s, cid, dir, path) = comp_with_3d_layer("nodirection");
+    s.execute("view.set3DView", json!({"view": "custom1"})).unwrap();
+    s.execute("camera.orbit", json!({"yaw": 40.0})).unwrap();
+    let orbited = s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+    s.execute("file.saveAs", json!({"path": path})).unwrap();
+
+    let mut file: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    let odd = [(View3D::Custom2, "poi", json!(orbited.eye)), (View3D::Custom3, "down", json!([0.0, 0.0, 0.0]))];
+    for (view, key, value) in &odd {
+        let mut cam = serde_json::to_value(orbited).unwrap();
+        cam[*key] = value.clone();
+        let view = serde_json::to_value(view).unwrap();
+        file["views3d"][cid.0.to_string()]["cams"][view.as_str().unwrap()] = cam;
+    }
+    std::fs::write(&path, file.to_string()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    for (view, key, _) in odd {
+        let cam = s2.state.views3d[&cid].cams.get(&view).copied().unwrap_or_else(|| panic!("{view:?} with that {key} is kept"));
+        let shown = cam.state();
+        for (name, axis) in [("forward", shown.forward()), ("right", shown.right()), ("down", shown.down())] {
+            assert!((axis.length() - 1.0).abs() < 1e-9, "{view:?} with that {key}: {name} is a unit vector: {axis:?}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Undoing a comp's creation rewinds the ids, so the next new comp can get the undone comp's id:
 /// it starts at the default views, not the undone comp's, and the project file keeps none for it.
 #[test]
