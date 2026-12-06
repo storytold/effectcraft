@@ -697,6 +697,17 @@ fn scripts_cannot_write_into_the_apps_settings_folder() {
     let e = o.error.expect("refused");
     assert!(e.message.contains("settings folder"), "{e:?}");
     assert!(!target.exists());
+    // A settings folder reached through a symlink is still refused under a missing subfolder.
+    #[cfg(unix)]
+    {
+        let link = dir.join("link");
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&settings, &link).unwrap();
+        s.config = Some(Arc::new(DirConfig::new(link.clone())));
+        let o = run_code(&mut s, &format!("var f = new File({}); f.open('w'); f.write('x'); f.close();", q(&link.join("Scripts/New/x.jsx"))), "settings.jsx");
+        assert!(o.error.expect("refused").message.contains("settings folder"));
+        s.config = Some(Arc::new(DirConfig::new(settings.clone())));
+    }
     // The preference still allows writes outside the settings folder.
     let outside = dir.join("ok.txt");
     ok(&mut s, &format!("var f = new File({}); f.open('w'); f.write('x'); f.close();", q(&outside)));

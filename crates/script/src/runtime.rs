@@ -374,11 +374,15 @@ pub(crate) fn normalize(p: &str) -> std::path::PathBuf {
             c => out.push(c),
         }
     }
-    // Resolve symlinks where the file (or its folder) exists, so links can't escape the project.
-    std::fs::canonicalize(&out)
-        .or_else(|_| out.parent().map(std::fs::canonicalize).unwrap_or(Ok(out.clone())).map(|d| d.join(out.file_name().unwrap_or_default())))
-        .map(without_verbatim_prefix)
-        .unwrap_or(out)
+    // Resolve symlinks in the deepest part of the path that exists, so links can't escape the
+    // project and a path under missing folders still compares in canonical form.
+    for dir in out.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            let rest = out.strip_prefix(dir).unwrap_or(Path::new(""));
+            return without_verbatim_prefix(if rest.as_os_str().is_empty() { real } else { real.join(rest) });
+        }
+    }
+    out
 }
 
 /// A canonical Windows drive path without its `\\?\` prefix, so it compares with a lexical one
@@ -400,6 +404,10 @@ pub(crate) const GATE: &str = "Preferences ▸ Scripting & Expressions ▸ Allow
 fn refuse_settings_write(s: &Session, p: &std::path::Path, path: &str) -> Result<(), String> {
     let Some(root) = s.config.as_ref().and_then(|c| c.dir()) else { return Ok(()) };
     let root = normalize(&root.to_string_lossy());
+    // A root with no parent is a filesystem root (the web build's file table), not a settings folder.
+    if root.parent().is_none() {
+        return Ok(());
+    }
     if p.starts_with(&root) {
         return Err(format!(
             "Unable to write {path}: scripts can't write into EffectCraft's settings folder, where a file would run or load without asking"
