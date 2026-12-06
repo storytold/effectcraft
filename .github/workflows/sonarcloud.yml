@@ -5,6 +5,8 @@ on:
     branches: [main]
   pull_request:
     types: [opened, synchronize, reopened]
+    # Docs-only changes have no coverage to report.
+    paths-ignore: ['**/*.md', 'docs/**']
 
 permissions:
   contents: read
