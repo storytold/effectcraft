@@ -2,6 +2,7 @@
 //! as its own Timeline tab (not a rename, and not in place of the comp shown), the tabs switch and
 //! close comps, and a dragged tab lands where its insertion mark shows.
 
+use crate::support::click_n;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;
 use effectcraft_ui_egui::EffectcraftApp;
@@ -33,24 +34,6 @@ fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
         panic!("no element {id}; have {have:?}")
     });
     egui::Rect::from_min_size(pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3]))
-}
-
-/// `n` clicks at `p`, one press per step as the runtime takes them (each press is its step's last
-/// pointer event): the releases are one step apart, within egui's double-click interval.
-fn click_n(h: &mut Harness<'_, EffectcraftApp>, p: Pos2, n: u32) {
-    h.event(Event::PointerMoved(p));
-    h.step();
-    let button = |pressed| Event::PointerButton { pos: p, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-    for i in 0..n {
-        if i > 0 {
-            h.input_mut().events.push(button(false));
-        }
-        h.input_mut().events.push(button(true));
-        h.step();
-    }
-    h.input_mut().events.push(button(false));
-    h.step();
-    h.run_steps(2);
 }
 
 /// The rect of the accessibility node named `label`, such as a tab's close button ("Close Main")

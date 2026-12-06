@@ -5,7 +5,6 @@
 
 use crate::export::helpers::*;
 use effectcraft_aep::export::LossCategory;
-use effectcraft_aep::import::{ImportOptions, import};
 use effectcraft_aep::{Caps, Justification, TextDocument, parse};
 use effectcraft_keyframe::Value;
 use effectcraft_keyframe::text_doc::{BaselineOption, CharStyle, Justify, ParaStyle, StyleRun, TextDoc};
@@ -18,14 +17,6 @@ fn text_fixtures() -> Option<Vec<String>> {
         v.sort();
         v
     })
-}
-
-fn reimport(bytes: &[u8]) -> Project {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
-    import(&mut p, bytes, &opts).expect("import");
-    p
 }
 
 /// The text documents of all text layers, by composition name and layer index.

@@ -27,13 +27,13 @@ mod ui;
 mod ui_more;
 mod ui_mouse;
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session { expr: Some(Arc::new(effectcraft_expr::Expressions)), expr_check: Some(effectcraft_expr::check_syntax), ..Default::default() };
     crate::install(&mut s);
     s
 }
 
-fn ok(s: &mut Session, code: &str) -> Outcome {
+pub(super) fn ok(s: &mut Session, code: &str) -> Outcome {
     let o = run_code(s, code, "test.jsx");
     assert!(o.error.is_none(), "script failed: {:?}\noutput: {:?}", o.error, o.output);
     o

@@ -2,7 +2,7 @@
 //! MANIFEST), style runs, a parented text layer with Opacity keys, the font report and hostile
 //! text documents.
 
-use crate::import::helpers::comp;
+use crate::import::helpers::{comp, visit};
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_keyframe::Value;
@@ -266,13 +266,6 @@ fn missing_fonts_are_listed_not_lost() {
 }
 
 // ---------------------------------------------------------------- built cases
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 fn utf8_name(c: &Chunk<'_>) -> Option<String> {
     c.children().iter().find(|k| k.is(b"Utf8")).and_then(Chunk::bytes).map(|b| String::from_utf8_lossy(b).to_string())

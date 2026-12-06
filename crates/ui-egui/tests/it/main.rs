@@ -5,6 +5,7 @@ mod gpu_test;
 mod native_menu_text_keys;
 mod roto_model_guard;
 mod shared_docking_ui;
+mod support;
 mod ui_3d;
 mod ui_accessibility;
 mod ui_accessibility_audit;

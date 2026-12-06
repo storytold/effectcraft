@@ -5,9 +5,10 @@
 //! The comp is 33×20 so 24-bit rows (99 bytes) need their padding byte, and a 16-px solid centred
 //! in it sits on a half pixel, so its edges carry partial alpha.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+use crate::support::out_dir;
 use crate::support::write_tone;
 use craft_media::isobmff::TrackKind;
 use effectcraft_color::Label;
@@ -21,13 +22,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 33;
 const H: u32 = 20;
 const FRAMES: u64 = 6;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 fn project(audio: Option<&Path>) -> (Project, ItemId) {
     let mut p = Project::default();

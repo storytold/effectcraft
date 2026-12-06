@@ -8,18 +8,12 @@
 //! change made to what After Effects wrote is that the one `Utf8` chunk holding an embedded
 //! colour profile was replaced by `{}`.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_project::{FootageKind, ItemKind, Project};
 
 const SYNTHETIC: &[u8] = include_bytes!("../../fixtures/synthetic.aep");
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 /// The project with `edit` applied to every chunk.
 fn mutate(edit: &mut dyn FnMut(&mut Chunk<'_>)) -> Vec<u8> {

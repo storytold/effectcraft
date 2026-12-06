@@ -1,4 +1,5 @@
 //! Native MediaPool decoding and native WAV export preserve selected sample positions.
+use crate::support::native_wav;
 use effectcraft_export::render_queue::{AudioFormat, OutputFormat, OutputModule, RenderSettings};
 use effectcraft_export::{Job, JobOptions, Sink, export};
 use effectcraft_media::{MediaPool, probe_bytes};
@@ -20,38 +21,6 @@ impl FootageSource for RecordingNative {
         self.calls.lock().unwrap().push((start, start.to_units_floor(i64::from(rate)), frames, rate));
         Some(self.pool.audio_samples(footage, start, frames, rate))
     }
-}
-fn native_wav(native_rate: u32, first: i64, last: i64, impulses: bool) -> Arc<[u8]> {
-    let mut pcm = Vec::with_capacity(native_rate as usize * 8);
-    for index in 0..i64::from(native_rate) {
-        let pair = if impulses {
-            let value: f32 = if index == first {
-                0.75
-            } else if index == last {
-                0.25
-            } else {
-                0.0
-            };
-            [value, -value]
-        } else {
-            [(index % 97) as f32 / 128.0, -((index % 53) as f32) / 128.0]
-        };
-        pcm.extend(pair.into_iter().flat_map(f32::to_le_bytes));
-    }
-    let mut wav = b"RIFF".to_vec();
-    wav.extend((36 + pcm.len() as u32).to_le_bytes());
-    wav.extend(b"WAVEfmt ");
-    wav.extend(16u32.to_le_bytes());
-    wav.extend(3u16.to_le_bytes());
-    wav.extend(2u16.to_le_bytes());
-    wav.extend(native_rate.to_le_bytes());
-    wav.extend((native_rate * 8).to_le_bytes());
-    wav.extend(8u16.to_le_bytes());
-    wav.extend(32u16.to_le_bytes());
-    wav.extend(b"data");
-    wav.extend((pcm.len() as u32).to_le_bytes());
-    wav.extend(pcm);
-    wav.into()
 }
 fn chunk<'a>(bytes: &'a [u8], name: &[u8; 4]) -> &'a [u8] {
     let mut offset = 12;

@@ -6,9 +6,10 @@
 //! The fixtures are written here with FilmCraft's own encoder and muxer: 128×32 frames showing
 //! their index in binary (eight bars, white for a set bit).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::support::out_dir;
 use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderSettings, TimeSpan};
@@ -21,13 +22,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 128;
 const H: u32 = 32;
 const BARS: u32 = 8;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 /// Durations of `n` frames at `rate` with their times rounded to whole milliseconds.
 fn ms_rounded(rate: FrameRate, n: i64) -> Vec<u32> {

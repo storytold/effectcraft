@@ -4,6 +4,7 @@
 //! and Escape change nothing; on an animated gradient only the keyframe at that time changes, with
 //! a warning when its stop counts no longer match a neighbour's.
 
+use crate::support::click_at;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::{Gradient, Value};
 use effectcraft_engine::project::{LayerId, PropGroup};
@@ -68,15 +69,6 @@ fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
 fn along(h: &Harness<'_, EffectcraftApp>, row: &str, f: f32) -> Pos2 {
     let bar = rect(h, "dialog.gradient.bar");
     pos2(bar[0] + bar[2] * f, center(h, row).y)
-}
-
-fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {

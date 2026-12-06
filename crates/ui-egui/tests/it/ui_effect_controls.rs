@@ -2,6 +2,7 @@
 //! automation ids, the on-viewer effect point control appears for the selected effect, and the
 //! crosshair / eyedropper picks set parameters from a viewer click.
 
+use crate::support::settle;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::{Layer, LayerId};
@@ -61,19 +62,6 @@ fn app() -> (EffectcraftApp, Ids) {
     let mut app = EffectcraftApp::new(s);
     app.show_panel(PanelKind::EffectControls);
     (app, ids)
-}
-
-fn settle(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..600 {
-        h.step();
-        if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    for _ in 0..4 {
-        h.step();
-    }
 }
 
 fn ids(h: &Harness<'_, EffectcraftApp>) -> Vec<String> {

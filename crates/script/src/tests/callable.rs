@@ -1,25 +1,11 @@
 //! Layers, property groups and properties are callable like After Effects (#758):
 //! `layer("ADBE Effect Parade")`, `fxGroup(1)` and `fx("Slider")` are `.property(...)`.
 
-use std::sync::Arc;
-
-use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value as KV;
 use serde_json::json;
 
-use crate::{Outcome, run_code};
-
-fn session() -> Session {
-    let mut s = Session { expr: Some(Arc::new(effectcraft_expr::Expressions)), expr_check: Some(effectcraft_expr::check_syntax), ..Default::default() };
-    crate::install(&mut s);
-    s
-}
-
-fn ok(s: &mut Session, code: &str) -> Outcome {
-    let o = run_code(s, code, "test.jsx");
-    assert!(o.error.is_none(), "script failed: {:?}\noutput: {:?}", o.error, o.output);
-    o
-}
+use super::{ok, session};
+use crate::run_code;
 
 #[test]
 fn layers_groups_and_properties_are_callable() {

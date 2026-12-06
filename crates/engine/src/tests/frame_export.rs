@@ -2,14 +2,8 @@
 
 use serde_json::json;
 
+use super::out_dir;
 use crate::Session;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A 32×32 comp: a red full-frame solid under a 16×16 blue Multiply solid at 50%.
 fn frame() -> Session {

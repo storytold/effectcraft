@@ -35,14 +35,6 @@ fn add_footage(p: &mut Project, comp: ItemId, name: &str, f: Footage) -> ItemId 
     id
 }
 
-fn reimport(bytes: &[u8]) -> Project {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let opts = ImportOptions { allow_losses: true, ..ImportOptions::new(&none) };
-    import(&mut p, bytes, &opts).expect("import");
-    p
-}
-
 /// One of every kind in a composition.
 fn all_kinds() -> Project {
     let mut p = Project::default();

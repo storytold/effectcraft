@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crate::support::write_tone;
+use crate::support::{H, W, check_frame, out_dir, project, px};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{AlphaMode, AudioOutput, Channels, OutputFormat, OutputModule, ProResProfile, RenderSettings, TimeSpan, sequence_path};
 use effectcraft_export::{Job, Progress, export};
@@ -19,9 +20,6 @@ use effectcraft_raster::Image;
 use effectcraft_render::{FootageSource, NoFootage};
 use effectcraft_time::{FrameRate, Tick};
 
-const W: u32 = 64;
-const H: u32 = 48;
-const BG: [f32; 3] = [0.1, 0.1, 0.4];
 const FRAMES: u64 = 12;
 
 /// An H.264 encoder this ffmpeg build actually ships, or `None` when it has none. Distro "free"
@@ -40,31 +38,6 @@ fn h264_encoder() -> Option<&'static str> {
             .into_iter()
             .find(|name| text.lines().any(|l| l.split_whitespace().any(|tok| tok == *name)))
     })
-}
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
-
-fn project(audio: Option<&Path>) -> (Project, ItemId) {
-    let mut p = Project::default();
-    let mut comp = Comp::new(W, H, FrameRate::new(10, 1), Tick::from_seconds_f64(1.2));
-    comp.background = BG;
-    let sid = p.add_item("Red", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 32, height: H, pixel_aspect: 1.0 }));
-    let mut l = build::layer(&mut p, &comp, "Red", LayerSource::Solid { item: sid }, (32, H), None);
-    l.in_point = comp.frame_rate.tick_of(5);
-    comp.layers.push(l);
-    if let Some(path) = audio {
-        let f = effectcraft_media::probe(path).expect("probe wav");
-        let fid = p.add_item("tone.wav", Label::SeaFoam, None, ItemKind::Footage(f));
-        let l = build::layer(&mut p, &comp, "tone", LayerSource::Footage { item: fid }, (0, 0), None);
-        comp.layers.push(l);
-    }
-    let cid = p.add_item("Comp 1", Label::Sandstone, None, ItemKind::Comp(comp.into()));
-    (p, cid)
 }
 
 fn settings() -> RenderSettings {
@@ -107,23 +80,6 @@ fn run_frames(p: &Project, cid: ItemId, footage: &dyn FootageSource, om: &Output
     assert!(calls >= 2);
     assert_eq!(r.frames, frames);
     r
-}
-
-fn px(img: &Image, x: u32, y: u32) -> [f32; 4] {
-    img.data[img.idx(x, y)]
-}
-
-fn near(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
-    a.iter().zip(b).all(|(x, y)| (x - y).abs() <= tol)
-}
-
-/// Check a decoded (premultiplied, opaque) frame `k`.
-fn check_frame(img: &Image, k: u64, tol: f32) {
-    let corner = px(img, 2, 2);
-    assert!(near([corner[0], corner[1], corner[2]], BG, tol), "frame {k} corner {corner:?}");
-    let c = px(img, img.width / 2, img.height / 2);
-    let want = if k >= 5 { [1.0, 0.0, 0.0] } else { BG };
-    assert!(near([c[0], c[1], c[2]], want, tol), "frame {k} centre {c:?} want {want:?}");
 }
 
 /// Write to the test process's stderr, not libtest's buffered per-test capture: nextest can

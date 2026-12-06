@@ -5,15 +5,9 @@ use std::sync::Arc;
 
 use serde_json::json;
 
+use super::out_dir;
 use crate::Session;
 use crate::rq_tests::MockExporter;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 #[test]
 fn watch_folder_renders_queued_projects_and_writes_status() {

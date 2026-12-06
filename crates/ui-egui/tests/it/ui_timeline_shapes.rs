@@ -4,6 +4,7 @@
 //! (#2489), copying shape items between shape layers (#227), and Ctrl+V of SVG markup making a shape
 //! layer (#738).
 
+use crate::support::click_at;
 use effectcraft_engine::Session;
 use effectcraft_engine::project::LayerId;
 use effectcraft_engine::render::RenderOpts;
@@ -32,15 +33,6 @@ fn session() -> Session {
 fn center(h: &Harness<'_, EffectcraftApp>, id: &str) -> Pos2 {
     let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}"));
     pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0)
-}
-
-fn click_at(h: &mut Harness<'_, EffectcraftApp>, p: Pos2) {
-    h.input_mut().events.push(Event::PointerMoved(p));
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: p, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, id: &str) {

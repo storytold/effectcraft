@@ -2,6 +2,7 @@
 //! the empty space past the label does nothing, and a drag across checkboxes still takes in the
 //! ones whose label it crosses.
 
+use crate::support::pointer;
 use effectcraft_engine::Session;
 use effectcraft_engine::keyframe::Value as KV;
 use effectcraft_engine::project::LayerId;
@@ -22,16 +23,6 @@ fn harness(app: EffectcraftApp) -> Harness<'static, EffectcraftApp> {
 fn rect_of(h: &Harness<'_, EffectcraftApp>, id: &str) -> Rect {
     let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).clone();
     Rect::from_min_size(pos2(e.rect[0], e.rect[1]), vec2(e.rect[2], e.rect[3]))
-}
-
-fn pointer(h: &mut Harness<'_, EffectcraftApp>, at: Pos2, pressed: Option<bool>) {
-    h.event(Event::PointerMoved(at));
-    h.step();
-    if let Some(pressed) = pressed {
-        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
-        h.step();
-    }
-    h.run_steps(2);
 }
 
 fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
