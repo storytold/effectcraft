@@ -1,10 +1,9 @@
 name: Cache prune
 
-# Keeps one rolling gate entry on main, so the repository stays within its 10 GB Actions cache
-# budget, where GitHub evicts entries a run still needs. Each main CI attempt's `cache warm` leg
-# saves a new rolling entry; this deletes the entry it replaced once the attempt ends. It runs once
-# after every attempt, re-runs of failed jobs and canceled runs included (craft-common-actions
-# actions/cache-prune).
+# Prunes stale plain Rust-cache entries after main CI runs finish so the repository stays within
+# its 10 GB Actions cache budget. EffectCraft's main CI call to the shared gate uses neither
+# `warm-command` nor `cache-workspace-crates`, so there is no `cache warm` rolling entry; this
+# cleans up older Rust-cache entries according to the action's last-access rule once each run ends.
 on:
   workflow_run:
     workflows: [CI]
@@ -18,7 +17,11 @@ jobs:
   cache-prune:
     name: cache prune
     # A fork's pull request from a branch named main also matches `branches`.
-    if: github.event.workflow_run.event != 'pull_request'
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'schedule' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:
@@ -29,6 +32,6 @@ jobs:
         with:
           egress-policy: audit
       # A failed pass warns; the next run's prune deletes what it missed.
-      - name: Prune replaced cache entries
-        uses: storytold/craft-common-actions/actions/cache-prune@main
+      - name: Prune stale cache entries
+        uses: storytold/craft-common-actions/actions/cache-prune@b2726eb1defb6eccdfad920cc6988e1e3ec1c3c9 # main
         continue-on-error: true
