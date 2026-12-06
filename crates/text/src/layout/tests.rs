@@ -120,6 +120,35 @@ fn wraps_area_text_and_justifies() {
 }
 
 #[test]
+fn thai_area_text_wraps_between_words() {
+    // Thai is written without spaces: area text breaks between its words, never inside one, and
+    // never before a vowel or tone mark.
+    let text = "ภาษาไทยเป็นภาษาที่เขียนติดกันโดยไม่เว้นวรรคระหว่างคำ";
+    let breaks = break_offsets(text);
+    assert!(breaks.contains(&"ภาษา".len()) && breaks.contains(&"ภาษาไทย".len()), "{breaks:?}");
+    let whole = layout(text, &st(40.0), &ParagraphStyle::default()).lines[0].width;
+    let l = layout(text, &st(40.0), &ParagraphStyle { width: Some(whole / 3.0), ..Default::default() });
+    assert!(l.lines.len() >= 3, "{}", l.lines.len());
+    for w in l.lines.windows(2) {
+        let at = w[0].range.end;
+        assert_eq!(at, w[1].range.start);
+        assert!(breaks.contains(&at), "a line ends inside a word at {at}");
+        let next = text[at..].chars().next().unwrap();
+        assert!(!matches!(u32::from(next), 0x0E31 | 0x0E34..=0x0E3A | 0x0E47..=0x0E4E), "a line starts with a mark at {at}");
+    }
+    // Latin breaks after spaces, as before.
+    assert_eq!(break_offsets("one two"), [4, 7]);
+    // A line wrapped between Thai words has no space to stop before: its end caret is its last.
+    for l in &l.lines[..l.lines.len() - 1] {
+        assert_eq!(l.carets.last().map(|c| c.0), Some(l.range.end));
+        assert_eq!(l.wrap_end, l.range.end, "the content-end caret is kept");
+    }
+    let latin = layout("one two three", &st(40.0), &ParagraphStyle { width: Some(60.0), ..Default::default() });
+    assert!(latin.lines.len() > 1);
+    assert!(latin.lines[0].wrap_end < latin.lines[0].range.end, "a Latin line stops before its space");
+}
+
+#[test]
 fn newlines_make_paragraphs_and_leading_adds() {
     let l = layout("one\ntwo\n\nfour", &st(30.0), &ParagraphStyle::default());
     assert_eq!(l.lines.len(), 4);
