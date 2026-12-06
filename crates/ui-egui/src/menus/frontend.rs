@@ -157,7 +157,11 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         "app.settings" => {
             let page = p.get("page").and_then(Value::as_str).unwrap_or("general");
-            crate::panels::settings::open(app, effectcraft_engine::prefs::page_id(page).unwrap_or("general"));
+            let agents = [crate::panels::settings::AGENTS_PAGE, "AI Agents"].iter().any(|p| p.eq_ignore_ascii_case(page));
+            crate::panels::settings::open(
+                app,
+                if agents { crate::panels::settings::AGENTS_PAGE } else { effectcraft_engine::prefs::page_id(page).unwrap_or("general") },
+            );
             Value::Null
         }
         "app.gpuInfo" => {
@@ -363,7 +367,6 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             Value::Null
         }
         "window.saveWorkspace" => {
-            crate::workspace_state::ensure_positions_ready(&app.ui)?;
             let name = app.ui.workspace.clone();
             app.ui.saved_workspaces.insert(name.clone(), app.ui.dock.clone());
             app.store_saved_workspaces()?;
@@ -380,7 +383,6 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
                 );
                 return Ok(Value::Null);
             };
-            crate::workspace_state::ensure_positions_ready(&app.ui)?;
             app.ui.saved_workspaces.insert(name.clone(), app.ui.dock.clone());
             app.ui.workspace = name.clone();
             app.store_saved_workspaces()?;
@@ -404,7 +406,6 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             };
             let builtin = crate::dock::WORKSPACES.contains(&name.as_str());
             if p.get("delete").and_then(Value::as_bool) == Some(true) {
-                crate::workspace_state::ensure_positions_ready(&app.ui)?;
                 if app.ui.saved_workspaces.remove(&name).is_none() && !builtin {
                     return Err(format!("no workspace `{name}`"));
                 }
@@ -419,7 +420,6 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
                 if builtin {
                     return Err(format!("`{name}` is a built-in workspace: save it as a new workspace instead"));
                 }
-                crate::workspace_state::ensure_positions_ready(&app.ui)?;
                 let dock = app.ui.saved_workspaces.remove(&name).ok_or_else(|| format!("no workspace `{name}`"))?;
                 app.ui.saved_workspaces.insert(new.to_string(), dock);
                 if app.ui.workspace == name {
@@ -457,8 +457,20 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
             Value::Null
         }
         "comp.miniFlowchart" => {
-            let at = ctx.input(|i| i.pointer.hover_pos()).unwrap_or_else(|| ctx.content_rect().center());
-            app.ui.mini_flowchart = Some([at.x, at.y]);
+            // Tab toggles it (After Effects), centred on the pointer over the active panel, else
+            // on that panel.
+            if app.ui.mini_flowchart.is_some() {
+                crate::panels::precomp::close_mini(app, ctx);
+            } else {
+                let panel = app.dock_rects.iter().rev().find(|(k, _)| *k == app.ui.focused).map(|(_, r)| *r);
+                let at = match (ctx.input(|i| i.pointer.hover_pos()), panel) {
+                    (Some(p), Some(r)) if r.contains(p) => p,
+                    (_, Some(r)) => r.center(),
+                    (Some(p), None) => p,
+                    (None, None) => ctx.content_rect().center(),
+                };
+                crate::panels::precomp::open_mini(app, [at.x, at.y], false);
+            }
             Value::Null
         }
         "track.editTargetDialog" => {
@@ -684,7 +696,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     // Importable files besides movies.
     const MEDIA: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
-        "eps", "psd", "psb", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
+        "eps", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
     ];
     // VectorCraft documents, read through the PDF they carry.
     let media = [MEDIA, &["vectorcraft"]].concat();
