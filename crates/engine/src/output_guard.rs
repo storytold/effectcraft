@@ -451,6 +451,19 @@ fn lexical(path: &Path) -> PathBuf {
     out
 }
 
+/// [`lexical`] `path` with links resolved in its deepest folder that exists, so a path under
+/// missing folders, or reached through a link, compares with a canonical one.
+#[cfg(not(target_arch = "wasm32"))]
+fn resolved(path: &Path) -> PathBuf {
+    let out = lexical(path);
+    for dir in out.ancestors() {
+        if let Ok(real) = std::fs::canonicalize(dir) {
+            return real.join(out.strip_prefix(dir).unwrap_or(Path::new("")));
+        }
+    }
+    out
+}
+
 /// The name a path is compared by: absolute, resolved by name, with `/` between its parts, a
 /// Windows verbatim prefix (`\\?\C:`, `\\?\UNC\server\share`) as the plain one, and without case
 /// where volumes ignore it. No file is looked at.
@@ -881,6 +894,19 @@ impl Session {
     /// so the commands that write a path they are given check here, through
     /// [`Session::refuse_export`] and [`Session::write_output`].
     pub fn refuse_script_write(&self, path: &str) -> crate::Result<()> {
+        // Files in the settings folder run or load without asking (startup scripts, panels,
+        // helpers), so no script writes there, whatever the preference says.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.running_for_script()
+            && let Some(root) = self.config.as_ref().and_then(|c| c.dir()).map(|d| resolved(&d))
+            // A root with no parent is a filesystem root, not a settings folder.
+            && root.parent().is_some()
+            && resolved(Path::new(path)).starts_with(&root)
+        {
+            return Err(crate::EngineError::Other(format!(
+                "Unable to write {path}: scripts can't write into EffectCraft's settings folder, where a file would run or load without asking"
+            )));
+        }
         if self.running_for_script() && !self.prefs.scripting.allow_scripts_write_files {
             return Err(crate::EngineError::Other(format!(
                 "Unable to write {path}: scripts can't write files unless Settings ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network is on"
