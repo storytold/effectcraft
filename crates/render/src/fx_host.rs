@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use super::frames::frame_blend_mode;
 use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
 
@@ -14,6 +16,8 @@ pub(crate) struct FxHost<'r, 'a, 'c> {
     /// Index of the effect being rendered (bounds `self_at` to effects before it).
     pub(crate) index: usize,
     pub(crate) original: Option<&'c Buf>,
+    /// All effects in this layer stack read the same channels at the same source time.
+    pub(crate) aux: &'c OnceLock<Option<Arc<effectcraft_raster::AuxChannels>>>,
 }
 
 impl FxHost<'_, '_, '_> {
@@ -120,7 +124,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn aux(&self) -> Option<Arc<effectcraft_raster::AuxChannels>> {
-        self.r.layer_aux(self.ctx, self.layer)
+        self.aux.get_or_init(|| self.r.layer_aux(self.ctx, self.layer)).clone()
     }
 
     fn params_at(&self, layer_time: f64) -> Option<Params> {
