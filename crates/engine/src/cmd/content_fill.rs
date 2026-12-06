@@ -708,7 +708,7 @@ mod tests {
     use super::scratch_need;
     #[cfg(not(target_arch = "wasm32"))]
     use super::scratch_shortfall;
-    use super::{filling_status, memory_shortfall, memory_shortfall_with};
+    use super::{memory_shortfall, memory_shortfall_with};
 
     /// #1789 / #2570: a range that cannot fit is refused up front instead of OOM-ing. The
     /// scratch term scales with the workers and Lighting Correction, not a fixed frame count.

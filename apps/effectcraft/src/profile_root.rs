@@ -95,12 +95,11 @@ mod tests {
     use std::ffi::OsString;
 
     use craft_nightly::{ProfileError, validate_and_prepare_root};
-    use effectcraft_host::app_dirs::PORTABLE_MARKERS;
 
-    use super::{APP_ID, FOLDER_ONLY_ENTRIES, FORBIDDEN_ENV_VARS, NIGHTLY_PACKAGE_ID, STABLE_DIR_NAMES, STABLE_PACKAGE_ID, spec_with_env};
+    use super::{FOLDER_ONLY_ENTRIES, spec_with_env};
 
     #[test]
-    fn spec_preserves_effectcraft_constants_and_extra_forbidden_roots() {
+    fn spec_adds_the_extra_forbidden_roots() {
         let temp = tempfile::tempdir().unwrap();
         let base = std::fs::canonicalize(temp.path()).unwrap();
         let home = base.join("home");

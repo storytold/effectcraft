@@ -1347,22 +1347,15 @@ fn held_session(tag: &str) -> (Harness<'static, EffectcraftApp>, Ids, std::sync:
     (h, ids, hold)
 }
 
-/// Lets the held builds go and runs passes until the IDs are read, then five more, then returns whether one said a pick
+/// Lets the held builds go and runs passes for a second, then returns whether one said a pick
 /// wasn't made, and the undo labels.
 fn let_go(h: &mut Harness<'static, EffectcraftApp>, hold: &std::sync::atomic::AtomicBool) -> (bool, Vec<String>) {
     hold.store(false, std::sync::atomic::Ordering::Release);
     let mut said = false;
-    for i in 0..3000 {
+    for _ in 0..200 {
         h.step();
         said |= h.state().ui.status.starts_with("Pick not made");
-        if i >= 5 && chip(h).as_deref() != Some(READING) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(2));
-    }
-    for _ in 0..5 {
-        h.step();
-        said |= h.state().ui.status.starts_with("Pick not made");
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
     (said, h.state().session.history.undo.iter().map(|(l, _)| l.clone()).collect())
 }

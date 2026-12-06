@@ -23,7 +23,7 @@ pub fn version_line(flavor: BuildFlavor, version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{BuildFlavor, needs_native_error, version, version_line};
+    use super::{BuildFlavor, version, version_line};
 
     #[test]
     fn nightly_version_line_is_unambiguous() {

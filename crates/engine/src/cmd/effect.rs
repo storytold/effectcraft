@@ -1404,8 +1404,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-}

@@ -52,6 +52,7 @@ fn open_popup(h: &Harness<'_, EffectcraftApp>) -> Rect {
 #[test]
 fn a_menu_taller_than_the_window_scrolls() {
     let mut h = harness(1200.0, 520.0);
+    assert!(!h.ctx.global_style().spacing.scroll.floating, "scroll bars show without hovering the list");
     let edit = rect(&h, "menu.Edit");
     click_at(&mut h, edit.center());
     let last = h.query_by_label_contains("Keyboard Shortcuts").expect("the Edit menu is open").rect();
@@ -304,18 +305,18 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         (PanelKind::Paragraph, "paragraph.scroll", 240.0),
         (PanelKind::Info, "info.scroll", 240.0),
     ] {
-        let mut h = if height > 300.0 { &mut tall } else { &mut short };
+        let h = if height > 300.0 { &mut tall } else { &mut short };
         let app = h.state_mut();
         app.show_panel(panel);
         app.ui.maximized = Some(panel);
         h.run_steps(3);
-        let (_, max) = scrolled(&h, id);
+        let (_, max) = scrolled(h, id);
         assert!(max > 0.0, "{id}: the rows overflow");
-        let bar = rect(&h, id);
-        click_at(&mut h, pos2(bar.center().x, bar.min.y + 2.0));
-        assert_eq!(scrolled(&h, id).0, 0.0, "{id}: at the top");
-        drag(&mut h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
-        let end = scrolled(&h, id).0;
+        let bar = rect(h, id);
+        click_at(h, pos2(bar.center().x, bar.min.y + 2.0));
+        assert_eq!(scrolled(h, id).0, 0.0, "{id}: at the top");
+        drag(h, pos2(bar.center().x, bar.min.y + 6.0), pos2(bar.center().x, bar.max.y + 40.0));
+        let end = scrolled(h, id).0;
         assert!((end - max).abs() < 0.01, "{id}: dragged to the end: {end} of {max}");
     }
 }
@@ -412,15 +413,15 @@ fn panel_rows_stop_before_their_scroll_bar() {
         app.show_panel(panel);
         app.ui.maximized = Some(panel);
         h.run_steps(4);
-        assert!(scrolled(&h, bar).1 > 0.0, "{bar}: the rows overflow");
-        let track = rect(&h, bar);
-        if let Some(right) = rightmost(&h, prefix, bar, Some(track)) {
+        assert!(scrolled(h, bar).1 > 0.0, "{bar}: the rows overflow");
+        let track = rect(h, bar);
+        if let Some(right) = rightmost(h, prefix, bar, Some(track)) {
             assert!(right <= track.min.x, "{bar}: the rows end at {right}, on the track {track:?}");
         } else {
             assert!(matches!(bar, "info.scroll" | "markers.scroll"), "{bar}: no rows beside the track");
         }
         let lane = Rect::from_x_y_ranges(track.min.x..=track.max.x, track.y_range());
-        for (text, at) in painted_text(&h) {
+        for (text, at) in painted_text(h) {
             assert!(!at.intersects(lane), "{bar}: {text:?} shows at {at:?}, on the track {track:?}");
         }
     }

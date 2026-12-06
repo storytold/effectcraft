@@ -1020,6 +1020,7 @@ mod tests {
     #[test]
     fn control_needs_a_port_from_1_to_65535() {
         let need = "--control needs a port number from 1 to 65535";
+        assert_eq!(fails(&["--control"]), need);
         assert_eq!(fails(&["--control", "--version"]), format!("{need}, not `--version`"));
         for bad in ["70000", "-1", ""] {
             assert_eq!(fails(&["--control", bad]), format!("{need}, not `{bad}`"));

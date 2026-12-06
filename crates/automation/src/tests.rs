@@ -1304,7 +1304,7 @@ fn render_without_token_finishes_after_stdin_closes() {
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("complete.mp4");
     let mut s =
-        McpServer::new(Backend::headless(Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 25, gate: None })), ..Default::default() }));
+        McpServer::new(Backend::headless(Session { exporter: Some(std::sync::Arc::new(SlowExporter { steps: 2000, gate: None })), ..Default::default() }));
     let mut input = String::new();
     for (id, command, params) in
         [(1, "comp.new", json!({"width":16,"height":16})), (2, "renderQueue.add", json!({"output":path})), (3, "renderQueue.render", json!({}))]

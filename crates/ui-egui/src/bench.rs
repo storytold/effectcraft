@@ -110,8 +110,3 @@ pub fn ui_ops(open: impl FnOnce() -> Session) -> Vec<Measure> {
     d.app.ui.maximized = None;
     out
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-}

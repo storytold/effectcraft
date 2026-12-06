@@ -411,12 +411,6 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
 }
 
 #[cfg(test)]
-mod preset_drop_tests {
-    use super::PresetRef;
-    use serde_json::json;
-}
-
-#[cfg(test)]
 mod panel_menu_viewport_tests {
     use super::*;
     use effectcraft_engine::Session;
