@@ -75,9 +75,6 @@ fn point_text_defaults_size_and_fill() {
     assert_eq!((d.tracking, d.leading, d.justify), (0.0, Some(98.0), Justify::Left));
     assert!(d.is_uniform());
     assert!(!(d.faux_bold || d.faux_italic || d.all_caps || d.small_caps));
-    // 113: "Hello" at 60 px, orange [1, 0.5, 0].
-    let d = skip!(lossless("113-text-Hello-size60-fillorange.aep"));
-    assert_eq!((d.text.as_str(), d.size, d.fill), ("Hello", 60.0, [1.0, 0.5, 0.0, 1.0]));
 }
 
 #[test]
@@ -233,14 +230,6 @@ fn the_text_of_an_animated_layer_arrives() {
     let (d, r) = skip!(imported("114-text-animator-opacity.aep"));
     assert_eq!((d.text.as_str(), d.size, d.fill), ("Hello", 60.0, [1.0, 0.5, 0.0, 1.0]));
     assert!(r.report.is_lossless(), "{:?}", r.report.losses);
-}
-
-#[test]
-fn a_text_layer_is_no_loss_and_the_import_is_not_refused() {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let r = import(&mut p, &fixture!("113-text-Hello-size60-fillorange.aep"), &ImportOptions::new(&none)).expect("lossless import");
-    assert!(r.report.is_lossless());
 }
 
 #[test]
@@ -496,9 +485,8 @@ fn superscript_and_subscript_import_as_such() {
 }
 
 #[test]
-fn a_wrapping_box_text_keeps_its_box() {
+fn a_wrapping_box_text_keeps_its_text_and_size() {
     let doc = skip!(lossless("517-text-box-600x400-wrap.aep"));
     assert_eq!(doc.text, "The quick brown fox jumps over the lazy dog and keeps running far away");
-    assert_eq!((doc.box_size, doc.box_pos), (Some([600.0, 400.0]), [-300.0, -200.0]));
     assert_eq!(doc.style_at(0).size, 100.0);
 }

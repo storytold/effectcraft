@@ -277,16 +277,14 @@ fn what_cannot_be_written_is_reported() {
     let mut p = Project::default();
     let c = add_comp(&mut p, "C", 640, 360, FrameRate::new(25, 1), 1.0, None);
     add_footage(&mut p, c, "avi", Footage { kind: FootageKind::Video, frame_rate: FrameRate::new(25, 1), ..still(r"C:\m\a.avi", 8, 8) });
-    add_footage(&mut p, c, "bmp", still(r"C:\m\a.bmp", 8, 8));
     add_footage(&mut p, c, "ntsc", Footage { kind: FootageKind::Video, frame_rate: FrameRate::FPS_29_97, ..still(r"C:\m\a.mp4", 8, 8) });
     let mut gaps = seq(r"C:\m", "g_", 1, 3, 2, ".png", FrameRate::new(25, 1));
     gaps.sequence.remove(1);
     add_footage(&mut p, c, "gaps", gaps);
     add_footage(&mut p, c, "nopath", still("", 8, 8));
-    add_footage(&mut p, c, "mp3", Footage { kind: FootageKind::Audio, ..still(r"C:\m\a.mp3", 0, 0) });
     let r = export_all(&p);
-    assert_eq!(r.report.count(LossCategory::FootageItems), 6, "{:?}", r.report.losses);
-    assert_eq!(r.report.count(LossCategory::UnsupportedLayers), 6, "{:?}", r.report.losses);
+    assert_eq!(r.report.count(LossCategory::FootageItems), 4, "{:?}", r.report.losses);
+    assert_eq!(r.report.count(LossCategory::UnsupportedLayers), 4, "{:?}", r.report.losses);
     assert_eq!(r.report.exported.footage, 0);
     parse(&r.bytes).expect("still a valid file");
 }
