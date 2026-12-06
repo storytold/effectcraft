@@ -1215,26 +1215,11 @@ impl GpuContext {
         if !ticket.active() {
             return;
         }
-        let mapping = Arc::new(crate::readback::Mapping::new());
-        let b = buffer.clone();
-        let callback_mapping = Arc::clone(&mapping);
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            if let Err(e) = r {
-                callback_mapping.failed();
-                ticket.complete(Err(format!("GPU buffer mapping: {e}")));
-                return;
-            }
-            if !callback_mapping.mapped() {
-                return;
-            }
-            if !ticket.active() {
-                callback_mapping.unmap(|| b.unmap());
-                return;
-            }
+        map_for_read(buffer, ticket, move |b, mapping| {
             let result =
                 b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| crate::readback::packed(&view, row, stride, height));
-            callback_mapping.unmap(|| b.unmap());
-            ticket.complete(result);
+            mapping.unmap(|| b.unmap());
+            result
         });
     }
 
@@ -1280,26 +1265,8 @@ impl GpuContext {
         if !ticket.active() {
             return Err("GPU readback cancelled".into());
         }
-        let mapping = Arc::new(crate::readback::Mapping::new());
-        let b = buffer.clone();
-        let callback_mapping = Arc::clone(&mapping);
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            if let Err(e) = r {
-                callback_mapping.failed();
-                ticket.complete(Err(format!("GPU buffer mapping: {e}")));
-                return;
-            }
-            if !callback_mapping.mapped() {
-                return;
-            }
-            // Timed out or cancelled: nobody reads the mapping.
-            if !ticket.active() {
-                callback_mapping.unmap(|| b.unmap());
-                return;
-            }
-            // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
-            ticket.complete(Ok(Vec::new()));
-        });
+        // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
+        let mapping = map_for_read(buffer, ticket, |_, _| Ok(Vec::new()));
         // A timeout can cancel a pending map while its callback is being dispatched. The shared
         // guard makes sure the callback and waiter cannot both unmap the same buffer.
         let fail = |e: String| {
@@ -1717,6 +1684,11 @@ impl GpuContext {
         self.pool.lock().map(|p| p.retained()).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_open_encoders(&self) -> usize {
+        self.pool.lock().unwrap().open.len()
+    }
+
     /// Drop the working textures kept for reuse (a render is done). Textures still waiting for
     /// an open encoder and those of live `Enc`s are unaffected.
     pub fn trim_pool(&self) {
@@ -2020,8 +1992,11 @@ impl<'g> Enc<'g> {
         &mut self
             .enc
             .get_or_insert_with(|| {
+                // Register only after creation succeeds: a driver panic must not leave an
+                // open pool id without an encoder that can close it.
+                let enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") });
                 let id = g.pool.lock().map(|mut p| p.open()).unwrap_or(0);
-                (g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") }), id)
+                (enc, id)
             })
             .0
     }
@@ -2170,8 +2145,15 @@ impl<'g> Enc<'g> {
 
     /// Submit recorded work.
     pub fn submit(&mut self) {
+        let queue = &self.g.queue;
+        self.submit_with(|enc| queue.submit([enc.finish()]));
+    }
+
+    /// Closing the pool record must also happen when finishing or submitting commands panics.
+    /// Otherwise the removed encoder can never release the textures waiting behind its id.
+    pub(crate) fn submit_with(&mut self, submit: impl FnOnce(wgpu::CommandEncoder) -> wgpu::SubmissionIndex) {
         if let Some((enc, id)) = self.enc.take() {
-            self.last_submit = Some(self.g.queue.submit([enc.finish()]));
+            self.last_submit = self.g.readbacks.run_device(|| submit(enc)).ok();
             if let Ok(mut p) = self.g.pool.lock() {
                 p.close(id);
             }
@@ -2200,7 +2182,13 @@ impl<'g> Enc<'g> {
         if let Ok(mut p) = self.g.pool.lock() {
             p.flush_owned(self.owner);
         }
-        let idx = self.last_submit.take().unwrap_or_else(|| self.g.queue.submit([]));
+        let idx = match self.last_submit.take() {
+            Some(idx) => idx,
+            None => {
+                let Ok(idx) = self.g.readbacks.run_device(|| self.g.queue.submit([])) else { return };
+                idx
+            }
+        };
         self.g.poll_wait(idx, self.g.memcap.wait_timeout());
         self.g.memcap.record_wait(self.g.allocated_bytes(), self.g.kept_bytes(self.owner, None));
     }
@@ -2435,6 +2423,25 @@ impl<'g> Enc<'g> {
 /// Mip levels of a full chain for a `w × h` texture (down to 1 × 1).
 pub(crate) fn mip_levels(w: u32, h: u32) -> u32 {
     u32::BITS - w.max(h).max(1).leading_zeros()
+}
+
+/// Map `buffer` for reading under `ticket`, sharing one [`crate::readback::Mapping`] guard
+/// between the callback and the caller. The callback completes the ticket with a failed map,
+/// gives up when a timeout already cancelled the map, unmaps when nobody waits any more, and
+/// otherwise completes the ticket with `on_mapped` (which owns unmapping from then on, through
+/// the guard it is given).
+fn map_for_read(
+    buffer: &wgpu::Buffer,
+    ticket: crate::readback::Ticket,
+    on_mapped: impl FnOnce(&wgpu::Buffer, &crate::readback::Mapping) -> Result<Vec<u8>, String> + wgpu::WasmNotSend + 'static,
+) -> Arc<crate::readback::Mapping> {
+    let mapping = Arc::new(crate::readback::Mapping::new());
+    let b = buffer.clone();
+    let callback_mapping = Arc::clone(&mapping);
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+        crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
+    });
+    mapping
 }
 
 #[cfg(test)]

@@ -18,8 +18,8 @@ pub(super) enum Gesture {
         pivot: Option<[f64; 3]>,
     },
     /// A bounding-box handle: scales about the anchor point so the grabbed point follows the
-    /// pointer (corners both axes, edges one), relative to the layer as the drag began; the
-    /// handle snaps.
+    /// pointer (corners both axes, edges one, Shift keeps the proportions), relative to the layer
+    /// as the drag began; the handle snaps.
     Scale {
         layer: LayerId,
         start_scale: [f64; 3],
@@ -93,11 +93,15 @@ pub(super) enum Gesture {
         vertex: [f64; 2],
         inv: Mat3,
     },
-    /// Dragging a Puppet pin (comp → layer matrix inverse).
+    /// Dragging a Puppet pin (comp → layer matrix inverse). `place`: a Starch or Overlap pin this
+    /// drag placed, which goes on the mesh under the release point (as a click there would).
+    /// `made_mesh`: the mesh the press made for that pin, removed if the pin leaves it empty.
     PuppetPin {
         layer: LayerId,
         pin: u64,
         inv: Mat3,
+        place: bool,
+        made_mesh: Option<u64>,
     },
     /// Rotating an Advanced / Bend pin by its ring: the pin's screen centre, the pointer's last
     /// angle (radians) and the rotation so far (°, accumulated so it can pass a full turn).

@@ -218,6 +218,109 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(layer(&s, a).auto_orient, effectcraft_project::AutoOrient::AlongPath);
 }
 
+/// The corners of layer `a` (a 200×100 solid) in the comp at each of `frames`.
+fn corners(s: &Session, a: u64, frames: &[i64]) -> Vec<[f64; 2]> {
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let l = comp.layer(effectcraft_project::LayerId(a)).unwrap();
+    frames
+        .iter()
+        .flat_map(|&f| {
+            let ctx = effectcraft_render::EvalCtx::new(&s.project, cid, comp, comp.frame_rate.tick_of(f));
+            let m = ctx.layer_to_comp(l).0;
+            [[0.0, 0.0], [200.0, 0.0], [200.0, 100.0], [0.0, 100.0]].map(|p| {
+                let q = m.apply(effectcraft_geom::vec2(p[0], p[1]));
+                [q.x, q.y]
+            })
+        })
+        .collect()
+}
+
+/// Every corner within the 0.01 px Position tolerance (plus rounding) of where it was.
+fn same_corners(before: &[[f64; 2]], after: &[[f64; 2]]) {
+    for (b, n) in before.iter().zip(after) {
+        assert!((b[0] - n[0]).hypot(b[1] - n[1]) < 0.02, "a corner moved, {b:?} → {n:?}");
+    }
+}
+
+/// Center Anchor Point on a layer whose Rotation and Scale are keyed keeps every corner where it
+/// was on every frame, not only at the current time (#3835), and undoes in one step.
+#[test]
+fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    s.execute("prop.set", json!({"layer": a, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+    for (time, rotation, scale) in [(0.0, 0, [100, 100]), (2.0, 90, [50, 150])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/scale", "time": time, "value": scale})).unwrap();
+    }
+    // Before, between and after the keys; the command runs at another frame.
+    let frames = [0, 11, 30, 47, 60, 75];
+    let before = corners(&s, a, &frames);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    let undo = s.history.undo.len();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    assert_eq!(layer(&s, a).props.prop("transform/anchor").unwrap().value.as_vec2(), [100.0, 50.0]);
+    same_corners(&before, &corners(&s, a, &frames));
+    assert_eq!(s.history.undo.len(), undo + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    let l = layer(&s, a);
+    assert_eq!(l.props.prop("transform/anchor").unwrap().value.as_vec2(), [0.0, 0.0]);
+    assert!(!l.props.prop("transform/position").unwrap().is_animated(), "undo removes the Position keys");
+}
+
+/// With a keyed Anchor Point and an eased Position key as well, the layer still stays put, and
+/// where the shift no longer changes (after the Rotation keys, on a straight Position run) no
+/// frame gets a key. A layer that auto-orients along its path is refused.
+#[test]
+fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
+    let mut s = comp();
+    let a = solid(&mut s, "#ff0000");
+    for (time, anchor, rotation) in [(0.0, [0, 0], 0), (1.0, [50, 20], 60)] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/anchor", "time": time, "value": anchor})).unwrap();
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": time, "value": rotation})).unwrap();
+    }
+    // On one line, so the run after 1 s is straight; the key at 1 s eases in.
+    for (time, position) in [(0.0, [100, 100]), (1.0, [200, 150]), (10.0, [1100, 600])] {
+        s.execute("prop.addKey", json!({"layer": a, "path": "transform/position", "time": time, "value": position})).unwrap();
+    }
+    s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/position", "time": 1.0}]})).unwrap();
+    s.execute("keys.easyEaseIn", json!({})).unwrap();
+    let frames = [0, 9, 20, 30, 31, 45, 150, 280, 300];
+    let before = corners(&s, a, &frames);
+    s.execute("time.set", json!({"time": 0.5})).unwrap();
+    s.execute("layer.centerAnchor", json!({"layers": [a]})).unwrap();
+    same_corners(&before, &corners(&s, a, &frames));
+    let keys = layer(&s, a).props.prop("transform/position").unwrap().keys.len();
+    assert!(keys < 60, "{keys} Position keys for the 301 frames from 0 to 10 s");
+
+    s.execute("layer.autoOrient", json!({"layers": [a], "mode": "alongPath"})).unwrap();
+    assert!(s.execute("layer.centerAnchor", json!({"layers": [a]})).is_err());
+}
+
+/// An expression on Position would override the moved Position, and a 3D layer that faces the
+/// camera turns with the shifted Position: Center Anchor Point skips both and moves the plain layer.
+#[test]
+fn center_anchor_skips_position_expressions_and_camera_facing_3d_layers() {
+    for case in ["position", "towardsCamera"] {
+        let mut s = comp();
+        let plain = solid(&mut s, "#00ff00");
+        let other = solid(&mut s, "#0000ff");
+        if case == "position" {
+            s.execute("prop.setExpression", json!({"layer": other, "path": "transform/position", "expression": "[100, 50]"})).unwrap();
+        } else {
+            s.execute("layer.setSwitch", json!({"layers": [other], "switch": "threeD", "value": true})).unwrap();
+            s.execute("layer.autoOrient", json!({"layers": [other], "mode": "towardsCamera"})).unwrap();
+        }
+        s.execute("prop.set", json!({"layer": other, "path": "transform/anchor", "value": [0, 0]})).unwrap();
+        let before = layer(&s, other);
+        let r = s.execute("layer.centerAnchor", json!({"layers": [plain, other]})).unwrap();
+        assert_eq!(r["layers"], 1, "{case}: only the plain layer changed");
+        assert_eq!(layer(&s, other), before, "{case}: the layer is untouched");
+        assert!(s.execute("layer.centerAnchor", json!({"layers": [other]})).is_err(), "{case}: nothing to do");
+    }
+}
+
 /// Inclusive bounds of samples whose alpha is above one half, plus the frame size and the count.
 fn opaque_bounds(s: &Session, t: Tick) -> (u32, u32, i64, i64, i64, i64, u32) {
     let img = s.render(s.active_comp_id().unwrap(), t, Default::default());
@@ -1803,6 +1906,200 @@ fn pasted_merge_paths_keeps_the_targets_paint() {
     s.execute("edit.paste", json!({})).unwrap();
     assert_eq!(contents_names(&s, b), ["Rectangle Path 1", "Merge Paths 1", "Fill 1"]);
     assert_eq!(opaque_centroid(&s).2, before);
+}
+
+/// A new shape layer's Contents names after adding `items` and then Add ▸ Merge Paths.
+fn with_added_merge(s: &mut Session, items: &[&str]) -> (u64, Vec<String>) {
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for kind in items {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": kind})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true})).unwrap();
+    (l, contents_names(s, l))
+}
+
+/// Add ▸ Merge Paths takes in every path and group above it, whatever stands around them, and
+/// paints the result: Mode Add, the paint below it kept, or the Tools bar's added in one undo step
+/// (#2175).
+#[test]
+fn add_merge_paths_goes_below_the_paths_and_paints_the_result() {
+    let mut s = comp();
+    // No paint: the Tools bar's Fill follows it (Stroke Width is 0 by default, so no Stroke).
+    let (l, names) = with_added_merge(&mut s, &["rect", "ellipse"]);
+    assert_eq!(names, ["Rectangle Path 1", "Ellipse Path 1", "Merge Paths 1", "Fill 1"]);
+    let contents = layer(&s, l).props.sub("contents").unwrap().clone();
+    let merge = contents.groups().find(|g| g.match_id == "merge").unwrap();
+    assert_eq!(merge.get("mode").unwrap().value, KV::Enum(1), "Mode Add");
+    let fill = contents.groups().find(|g| g.match_id == "fill").unwrap();
+    let [r, g, b] = s.state.shape_tool.fill.color;
+    assert_eq!(fill.get("color").unwrap().value.as_color(), [r, g, b, 1.0]);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(contents_names(&s, l), ["Rectangle Path 1", "Ellipse Path 1"], "one undo step");
+    // Groups count as paths, and a paint below them is kept, with nothing added.
+    let (_, names) = with_added_merge(&mut s, &["rect", "group", "fill"]);
+    assert_eq!(names, ["Rectangle Path 1", "Group 1", "Merge Paths 1", "Fill 1"]);
+    // A paint between the paths stays above the merge and goes with them; a new one is added.
+    let (_, names) = with_added_merge(&mut s, &["rect", "fill", "ellipse"]);
+    assert_eq!(names, ["Rectangle Path 1", "Fill 1", "Ellipse Path 1", "Merge Paths 1", "Fill 1"]);
+    // Both of the Tools bar's paints, Stroke first as on a drawn shape.
+    s.execute("shape.toolOptions", json!({"strokeWidth": 3, "stroke": "#00ff00"})).unwrap();
+    let (_, names) = with_added_merge(&mut s, &["rect"]);
+    assert_eq!(names, ["Rectangle Path 1", "Merge Paths 1", "Stroke 1", "Fill 1"]);
+    // Scripts build the list themselves, and keep Merge.
+    let a = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "rect"})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "fill"})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap();
+    assert_eq!(contents_names(&s, a), ["Rectangle Path 1", "Fill 1", "Merge Paths 1"]);
+    let contents = layer(&s, a).props.sub("contents").unwrap().clone();
+    assert_eq!(contents.groups().find(|g| g.match_id == "merge").unwrap().get("mode").unwrap().value, KV::Enum(0), "Mode Merge");
+}
+
+/// Opaque pixels of the active comp's first frame.
+fn opaque_pixels(s: &Session) -> u32 {
+    let img = s.render(s.active_comp_id().unwrap(), Tick::ZERO, Default::default());
+    let mut n = 0u32;
+    for y in 0..img.height {
+        for x in 0..img.width {
+            n += u32::from(img.get(x as i64, y as i64)[3] > 0.5);
+        }
+    }
+    n
+}
+
+/// Removes every property `id` from a project file's property trees; returns how many it removed.
+fn strip_prop(v: &mut Value, id: &str) -> usize {
+    let mut removed = 0;
+    let mut todo = vec![v];
+    while let Some(v) = todo.pop() {
+        match v {
+            Value::Array(a) => {
+                let before = a.len();
+                a.retain(|c| c.get("match").and_then(Value::as_str) != Some(id));
+                removed += before - a.len();
+                todo.extend(a.iter_mut());
+            }
+            Value::Object(o) => todo.extend(o.values_mut()),
+            _ => {}
+        }
+    }
+    removed
+}
+
+/// A project saved before #2175 with two groups and then Merge Paths in a shape layer's
+/// Contents, each group a rectangle with its own Fill and no paint below the merge: Merge Paths had
+/// Mode alone then, and the renderer kept the groups' paint. Reopened, and saved and reopened
+/// again, it renders that artwork still; a Merge Paths made now renders the AE way, nothing without
+/// a paint below it (#2175).
+#[test]
+fn saved_merge_paths_below_painted_groups_keeps_its_artwork() {
+    let mut s = comp();
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    for x in [-30, 30] {
+        let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+        let uid = group["uid"].as_u64().unwrap();
+        let rect = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect", "group": uid})).unwrap()["path"].as_str().unwrap().to_string();
+        s.execute("prop.set", json!({"layer": l, "path": format!("{rect}/position"), "value": [x, 0]})).unwrap();
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": "fill", "group": uid})).unwrap();
+    }
+    let painted = opaque_pixels(&s);
+    assert!(painted > 0, "the groups render");
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge"})).unwrap();
+    assert_eq!(contents_names(&s, l), ["Group 1", "Group 1", "Merge Paths 1"]);
+    assert_eq!(opaque_pixels(&s), 0, "a new Merge Paths takes the groups' paint in with their paths");
+
+    // The file as the version before #2175 wrote it.
+    let mut old: Value = serde_json::from_str(&s.project.to_file_json().unwrap()).unwrap();
+    assert_eq!(strip_prop(&mut old, effectcraft_project::build::MERGE_KEEP_GROUP_PAINT), 1);
+    let dir = std::env::temp_dir().join(format!("ec-saved-merge-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("old.ecproj").to_string_lossy().to_string();
+    std::fs::write(&path, serde_json::to_string_pretty(&old).unwrap()).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute("file.open", json!({"path": path})).unwrap();
+    assert_eq!(opaque_pixels(&s2), painted, "the saved artwork still renders");
+    let again = dir.join("again.ecproj").to_string_lossy().to_string();
+    s2.execute("file.save", json!({"path": again})).unwrap();
+    let mut s3 = Session::default();
+    s3.execute("file.open", json!({"path": again})).unwrap();
+    assert_eq!(opaque_pixels(&s3), painted, "and still does once saved again");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The gradient Add ▸ Merge Paths brings runs across what the merge takes in, in the space of the
+/// group it goes into, painted or not (#2175).
+#[test]
+fn add_merge_paths_gradient_runs_across_its_inputs() {
+    let mut s = comp();
+    s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
+    let ends = |s: &Session, l: u64, group: Option<u64>| {
+        let l = layer(s, l);
+        let contents = l.props.sub("contents").unwrap();
+        let contents = group.map_or(contents, |g| contents.find_group(g).unwrap().sub("contents").unwrap());
+        let fill = contents.groups().filter(|g| g.match_id == "gfill").last().unwrap();
+        (fill.get("start").unwrap().value.components(), fill.get("end").unwrap().value.components())
+    };
+    // Into a moved, scaled group: its own space, not the layer's.
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
+    let (uid, path) = (group["uid"].as_u64().unwrap(), group["path"].as_str().unwrap().to_string());
+    s.execute("prop.set", json!({"layer": l, "path": format!("{path}/transform/position"), "value": [500, 0]})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": format!("{path}/transform/scale"), "value": [50, 50]})).unwrap();
+    for kind in ["rect", "fill", "rect"] {
+        s.execute("layer.addShapeItem", json!({"layer": l, "kind": kind, "group": uid})).unwrap();
+    }
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true, "group": uid})).unwrap();
+    assert_eq!(ends(&s, l, Some(uid)), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // Paths with no paint yet.
+    let (l, _) = with_added_merge(&mut s, &["rect"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // A Repeater below the merge repeats the gradient with each copy: it spans one.
+    let (l, _) = with_added_merge(&mut s, &["rect", "repeater"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+    // A Stroke among the paths goes with them: its width doesn't widen the gradient.
+    let (l, _) = with_added_merge(&mut s, &["rect", "stroke", "rect"]);
+    assert_eq!(ends(&s, l, None), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+}
+
+/// The gradient is measured with the same Mode Add the inserted merge has: an open line apart from
+/// the shapes adds no area under Add, so it doesn't stretch the gradient (#2175).
+#[test]
+fn add_merge_paths_gradient_ignores_an_open_line_apart() {
+    use effectcraft_keyframe::{ShapePath, Value};
+    let mut s = comp();
+    s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
+    let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect"})).unwrap();
+    let line = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "path"})).unwrap()["path"].as_str().unwrap().to_string();
+    let open = ShapePath {
+        vertices: vec![[800.0, 0.0], [900.0, 0.0]],
+        in_tangents: vec![[0.0; 2]; 2],
+        out_tangents: vec![[0.0; 2]; 2],
+        closed: false,
+        feather: Vec::new(),
+    };
+    s.execute("prop.set", json!({"layer": l, "path": format!("{line}/path"), "value": Value::Path(open).to_json()})).unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": l, "kind": "merge", "paint": true})).unwrap();
+    let l = layer(&s, l);
+    let fill = l.props.sub("contents").unwrap().groups().filter(|g| g.match_id == "gfill").last().unwrap().clone();
+    assert_eq!((fill.get("start").unwrap().value.components(), fill.get("end").unwrap().value.components()), (vec![-100.0, 0.0], vec![100.0, 0.0]));
+}
+
+/// Pasted with nothing selected, Merge Paths goes below the groups too, not above them where it
+/// would take in nothing (#2175).
+#[test]
+fn pasted_merge_paths_goes_below_the_targets_groups() {
+    let mut s = comp();
+    let a = s.execute("layer.newShape", json!({"kind": "none", "name": "A"})).unwrap()["layer"].as_u64().unwrap();
+    let merge = s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap()["uid"].as_u64().unwrap();
+    let b = s.execute("layer.newShape", json!({"kind": "none", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addShapeItem", json!({"layer": b, "kind": "group"})).unwrap();
+    s.execute("prop.select", json!({"layer": a, "prop": merge})).unwrap();
+    s.execute("edit.copy", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [b]})).unwrap();
+    s.execute("edit.paste", json!({})).unwrap();
+    assert_eq!(contents_names(&s, b), ["Group 1", "Merge Paths 1"]);
 }
 
 /// Edit ▸ Duplicate with shape items selected duplicates them in their layer, above the

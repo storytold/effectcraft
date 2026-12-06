@@ -336,7 +336,15 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     s.state.clip_is_keys = false;
     let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
-    let layers: Vec<Layer> = comp.layers.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
+    // In selection order, not stack order: After Effects pastes the first layer selected on top.
+    let mut layers: Vec<Layer> = vec![];
+    for id in &ids {
+        if !layers.iter().any(|l| l.id == *id)
+            && let Some(l) = comp.layer(*id)
+        {
+            layers.push(l.clone());
+        }
+    }
     clear_clipboards(s);
     s.state.clipboard = layers;
     Ok(json!(s.state.clipboard.len()))
@@ -619,7 +627,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
-        let at = st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0);
+        // Above the topmost selected layer (the top of the stack without one), in copy order, as
+        // After Effects pastes: with layer 2 selected, three pasted layers become 2, 3 and 4.
+        let at = comp.layers.iter().position(|l| st.selected_layers.contains(&l.id)).unwrap_or(0);
         let mut created = vec![];
         let mut map = vec![];
         for (k, mut l) in clip.into_iter().enumerate() {
@@ -731,8 +741,10 @@ fn label(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Edit ▸ Paste Reversed Keyframes: the copied keys mirrored in time over their whole span (the
-/// last key first, incoming and outgoing eases swapped), pasted like Edit ▸ Paste
-/// (`keys.paste`: at the current time, into the selected or the same properties).
+/// last key first, incoming and outgoing eases swapped), pasted like Edit ▸ Paste (`keys.paste`:
+/// at the current time, into the selected or the same properties). The ease speeds change sign in
+/// `keys.paste`, by the kind of each property the keys land in (a source that no longer exists
+/// does not matter).
 fn paste_reversed(s: &mut Session, p: &Value) -> Result<Value> {
     let original = s.state.key_clipboard.clone();
     let span = original.iter().flat_map(|c| c.keys.iter().map(|k| k.time)).max().unwrap_or(Tick::ZERO);
@@ -746,12 +758,11 @@ fn paste_reversed(s: &mut Session, p: &Value) -> Result<Value> {
                 .map(|k| {
                     let mut k = k.clone();
                     k.time = span - k.time;
-                    std::mem::swap(&mut k.in_interp, &mut k.out_interp);
-                    std::mem::swap(&mut k.in_ease, &mut k.out_ease);
-                    std::mem::swap(&mut k.spatial_in, &mut k.spatial_out);
+                    effectcraft_keyframe::swap_key_sides(&mut k);
                     k
                 })
                 .collect(),
+            mirrored: true,
             ..c.clone()
         })
         .collect();
@@ -955,8 +966,24 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
         cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
-        cmd!("edit.cut", "Cut", ["Edit"], Some("Cmd+X"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, cut),
-        cmd!("edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, copy),
+        cmd!(
+            "edit.cut",
+            "Cut",
+            ["Edit"],
+            Some("Cmd+X"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            cut
+        ),
+        cmd!(
+            "edit.copy",
+            "Copy",
+            ["Edit"],
+            Some("Cmd+C"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            copy
+        ),
         cmd!(
             "edit.copyWithPropertyLinks",
             "Copy with Property Links",
@@ -981,7 +1008,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers, keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
             has_clip,
             paste
         ),

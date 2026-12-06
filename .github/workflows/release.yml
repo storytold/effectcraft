@@ -36,6 +36,7 @@ jobs:
       dry-run: ${{ github.event_name == 'schedule' }}
       app-name: effectcraft
       app-title: EffectCraft
+      macos-runner: macos-15
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
     secrets:
