@@ -2235,7 +2235,8 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         let holder = sc.spawn(|| {
             let _guard = ctx.lock_poll_for_test();
             locked_tx.send(()).unwrap();
-            let released = release_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
+            let rx = release_rx;
+            let released = rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
             std::thread::sleep(std::time::Duration::from_millis(60));
             released
         });
