@@ -453,8 +453,6 @@ enum Step {
     ApplyCrypto(u64),
     DeleteLayer(u64),
     AddPrecompLayer,
-    /// The plate's blur (before the Cryptomatte effect): drops the probe, slow to rebuild.
-    Blur(u64, f64),
 }
 
 /// Performs one model step (a pick, an edit, undo or redo, applying or removing the effect) and
@@ -555,10 +553,6 @@ fn run_step(h: &mut Harness<'_, EffectcraftApp>, f: &Fix, m: &mut Model, size: [
             h.state_mut().session.execute_checked("edit.clear", json!({"comp": f.comp, "layers": [layer]})).unwrap();
             o.retain(|l| l.id != *layer);
             (format!("#{n} delete layer {layer}"), true)
-        }
-        Step::Blur(layer, v) => {
-            h.state_mut().session.execute_checked("prop.set", json!({"comp": f.comp, "layer": layer, "path": "effects/#1/blurriness", "value": v})).unwrap();
-            (format!("#{n} blur {v}"), true)
         }
         Step::AddPrecompLayer => {
             let r = h.state_mut().session.execute_checked("layer.addItem", json!({"comp": f.comp, "item": f.inner})).unwrap();

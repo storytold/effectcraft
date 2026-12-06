@@ -241,8 +241,11 @@ fn views_switch_and_override_camera() {
     let cam = s.view_camera(cid).unwrap();
     assert!(cam.ortho);
     assert!((cam.forward().y - 1.0).abs() < 1e-9);
+    s.execute("view.set3DView", json!({"view": "Custom View 2"})).unwrap();
+    assert!(!s.view_camera(cid).unwrap().ortho);
     s.execute("view.3d.last", json!({})).unwrap();
     assert_eq!(s.state.views3d[&cid].current, View3D::Top);
+    // Orbit a custom view: edits the view camera, not the project.
     s.execute("view.3d.custom1", json!({})).unwrap();
     let rev = s.revision;
     let before = s.view_camera(cid).unwrap().eye;
@@ -253,6 +256,8 @@ fn views_switch_and_override_camera() {
     assert!((s.view_camera(cid).unwrap().eye - before).length() < 1e-9);
     s.execute("view.3d.activeCamera", json!({})).unwrap();
     assert!(s.view_camera(cid).is_none());
+    let q = s.execute("view.get3D", json!({})).unwrap();
+    assert_eq!(q["view"], "activeCamera");
     assert!(s.execute("view.set3DView", json!({"view": "sideways"})).is_err());
 }
 

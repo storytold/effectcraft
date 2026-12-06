@@ -5,7 +5,6 @@
 //! with no such gradient selected the swatch opens the options as before.
 
 use effectcraft_engine::Session;
-use effectcraft_engine::keyframe::Value;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::state::Tool;
 use effectcraft_ui_egui::{Dialog, EffectcraftApp};
