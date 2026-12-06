@@ -65,6 +65,9 @@ pub fn migrate(mut v: Value) -> Value {
             m.remove(key);
         }
     }
+    if let Some(a) = obj.get_mut("appearance").and_then(Value::as_object_mut) {
+        a.remove("useGradients");
+    }
     if version < 6
         && let Some(p) = obj.get_mut("previews").and_then(Value::as_object_mut)
         && p.get("cacheFramesWhenIdle") == Some(&json!(false))

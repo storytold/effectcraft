@@ -1473,3 +1473,13 @@ fn gpu_summary_names_the_adapter_or_says_why_there_is_none() {
     assert!(on.starts_with("Compositing: GPU, NVIDIA GeForce RTX 4070 (Vulkan)."), "{on}");
     assert!(!on.contains("compositing is off"), "{on}");
 }
+
+#[test]
+fn settings_saved_with_use_gradients_load_and_drop_it() {
+    let old = r#"{"version": 6, "appearance": {"useGradients": false, "cycleMaskColors": false, "brightness": 0.5}}"#;
+    let p = Prefs::from_json(old);
+    assert!(!p.appearance.cycle_mask_colors);
+    assert!(p.appearance.brightness > 0.0);
+    let saved: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+    assert!(saved["appearance"].get("useGradients").is_none());
+}
