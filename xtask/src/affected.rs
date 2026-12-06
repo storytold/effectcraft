@@ -1,4 +1,4 @@
-//! `cargo xtask ci --affected [--base REV] [--dry-run]`: the CI gates, run only for the crates a
+//! `cargo xtask ci --affected [--lint|--tests] [--base REV] [--dry-run]`: the CI gates, run only for the crates a
 //! change can affect (docs/testing.md).
 //!
 //! 1. Changed files: everything that differs from the base (default: the merge-base with `main`),
@@ -339,7 +339,7 @@ fn summary(times: &[(String, Duration, bool)]) {
     eprintln!("  {:<16} {:>8}", "total", fmt_dur(total));
 }
 
-pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let rev = match args.iter().position(|a| a == "--base") {
         Some(i) => Some(args.get(i + 1).map(String::as_str).ok_or("--base needs a revision")?),
@@ -358,7 +358,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         let t = Instant::now();
-        let r = crate::ci();
+        let r = crate::ci(part);
         summary(&[("full ci".into(), t.elapsed(), r.is_ok())]);
         return r;
     }
@@ -368,7 +368,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
     let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    let steps = steps(&plan, &pkgs, nextest);
+    let steps: Vec<Step> = steps(&plan, &pkgs, nextest).into_iter().filter(|s| part.runs(&s.label)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
     println!("  steps: {}{}", labels.join(", "), if plan.assets { "" } else { " (assets skipped: no asset changes)" });
     if dry {
@@ -762,5 +762,10 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // without nextest: one cargo test step; an asset change adds the assets check
         let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
+        // --lint and --tests split the steps between them; together they are every step
+        let lint: Vec<String> = labels(&s).into_iter().filter(|l| crate::Part::Lint.runs(l)).collect();
+        let tests: Vec<String> = labels(&s).into_iter().filter(|l| crate::Part::Tests.runs(l)).collect();
+        assert_eq!(tests, ["audio backend", "tests (7)"]);
+        assert!(lint.iter().all(|l| !tests.contains(l)) && lint.len() + tests.len() == s.len());
     }
 }
