@@ -132,13 +132,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("keys.paste", "no compatible unlocked property to paste into (unlock the target or select a property of the same type)"));
     }
     s.edit("Paste Keyframes", merge_p(p), |proj, st| {
+        // An overridden Source Text: a pasted key replaces the key at its time and drops that
+        // key's style base.
+        let owners: Vec<Option<Uid>> =
+            plan.iter().map(|(lid, uid, _)| proj.comp(cid)?.layer(*lid).and_then(|l| effectcraft_project::essential::text_base_owner(proj, l, *uid))).collect();
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut sel = locked_selection(comp, &st.selected_keys);
         let retained = sel.len();
-        for (lid, uid, ci) in &plan {
+        for ((lid, uid, ci), owner) in plan.iter().zip(owners) {
             let Some(l) = comp.layer_mut(*lid) else { continue };
             let times: Vec<Tick> = clip[*ci].keys.iter().map(|k| l.layer_time(t + k.time)).collect();
             let Some(pr) = l.props.find_mut(*uid) else { continue };
+            let mut replaced = std::collections::HashMap::new();
             for (k, lt) in clip[*ci].keys.iter().zip(times) {
                 let mut k = k.clone();
                 k.time = lt;
@@ -153,12 +158,18 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
                     k = k.hold();
                 }
                 match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
-                    Ok(i) => pr.keys[i] = k,
+                    Ok(i) => {
+                        replaced.insert(lt, None);
+                        pr.keys[i] = k;
+                    }
                     Err(i) => pr.keys.insert(i, k),
                 }
                 sel.push(KeyRef { layer: *lid, prop: *uid, time: lt });
             }
             retime_roving(&mut pr.keys, pr.spatial);
+            if let Some(owner) = owner.filter(|_| !replaced.is_empty()) {
+                effectcraft_project::essential::carry_text_key_bases(l, owner, &replaced);
+            }
         }
         let pasted = sel.len().saturating_sub(retained);
         st.selected_keys = sel;
@@ -533,13 +544,18 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let sel = s.state.selected_keys.clone();
     s.edit("Time-Reverse Keyframes", None, |proj, st| {
+        let owners = super::prop::text_base_owners(proj, cid, &sel);
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut groups: std::collections::BTreeMap<(LayerId, Uid), Vec<Tick>> = Default::default();
         for k in &sel {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
         let mut new_sel = vec![];
-        for ((lid, uid), times) in groups {
+        // A mirror and its source control share one set of style bases of an overridden Source
+        // Text: they are carried once, with the source's keys when those are reversed too.
+        let carries = super::prop::carrying_owners(&owners, &groups.keys().copied().collect::<Vec<_>>());
+        let mut carried_owners = std::collections::HashSet::new();
+        for (((lid, uid), times), owner) in groups.into_iter().zip(carries) {
             let Some(layer) = comp.layer_mut(lid) else { continue };
             // A locked layer's keys stay as they are, and stay selected.
             if layer.switches.locked {
@@ -548,14 +564,23 @@ fn time_reverse(s: &mut Session, _: &Value) -> Result<Value> {
             }
             let Some(pr) = layer.props.find_mut(uid) else { continue };
             let (mut picked, rest): (Vec<Keyframe>, Vec<Keyframe>) = pr.keys.drain(..).partition(|k| times.contains(&k.time));
+            let before: Vec<Tick> = picked.iter().map(|k| k.time).collect();
             effectcraft_keyframe::time_reverse(&mut picked, eases_along_arc(pr));
             new_sel.extend(picked.iter().map(|k| KeyRef { layer: lid, prop: uid, time: k.time }));
+            // The run is reversed: the key now at index `i` was at `before[len - 1 - i]`.
+            let carried: std::collections::HashMap<Tick, Option<Tick>> = before.iter().rev().zip(&picked).map(|(old, k)| (*old, Some(k.time))).collect();
             pr.keys = rest;
             for k in picked {
                 match pr.keys.binary_search_by(|x| x.time.cmp(&k.time)) {
                     Ok(i) => pr.keys[i] = k,
                     Err(i) => pr.keys.insert(i, k),
                 }
+            }
+            // Each key takes its style base along: identical keys can differ in what they own.
+            if let Some(owner) = owner
+                && carried_owners.insert((lid, owner))
+            {
+                effectcraft_project::essential::carry_text_key_bases(layer, owner, &carried);
             }
         }
         st.selected_keys = new_sel;
