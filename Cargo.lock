@@ -5117,7 +5117,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 [[package]]
 name = "linesweeper"
 version = "0.5.0"
-source = "git+https://github.com/storytold/craft-libs?rev=058b047760dfe5ba51f6f526faa3b0c833552dfa#058b047760dfe5ba51f6f526faa3b0c833552dfa"
+source = "git+https://github.com/storytold/craft-libs?rev=98583a57b50716aad72aa03b3088c079f8971a6b#98583a57b50716aad72aa03b3088c079f8971a6b"
 dependencies = [
  "arrayvec",
  "kurbo",
