@@ -10,16 +10,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, layer_rect, premul, smoothstep, unpremul};
+use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-fn norm3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {

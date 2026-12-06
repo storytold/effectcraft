@@ -17,8 +17,6 @@ fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, ren
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
 }
 
-// ---------------------------------------------------------------- Environment Map
-
 /// Environment direction (x right, y down, z towards the viewer) → normalised map coordinates.
 fn env_uv(mapping: u32, r: [f64; 3]) -> (f64, f64) {
     match mapping {
@@ -102,7 +100,7 @@ fn cc_environment(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- 3D Glasses
+// 3D Glasses
 
 const VIEWS: [&str; 9] = [
     "Stereo Pair (Side by Side)",

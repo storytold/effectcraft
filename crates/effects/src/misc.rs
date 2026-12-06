@@ -6,23 +6,13 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, gaussian_blur, gaussian_blur_unbounded_at, hash_noise};
 use rayon::prelude::*;
 
+use crate::keying::spec;
+use crate::util::dims_xy;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
 
 /// AE's Blurriness is roughly a radius; our Gaussian uses sigma = blurriness / 2.
 fn blur_sigma(blurriness: f64) -> f64 {
     blurriness.max(0.0) * 0.5
-}
-
-fn dims_xy(dim: u32) -> (f64, f64) {
-    match dim {
-        1 => (1.0, 0.0),
-        2 => (0.0, 1.0),
-        _ => (1.0, 1.0),
-    }
 }
 
 fn gaussian(ctx: &EffectCtx, mut b: Buf) -> Buf {

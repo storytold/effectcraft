@@ -10,19 +10,11 @@ use rayon::prelude::*;
 use crate::grain_shared::{
     blend_back, blend_params, layer_sample_frame, original_weight, own_sample_frame, sample_intensities, sampling, sampling_boxes, sampling_params,
 };
-use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params};
+use crate::noise::{GrainLook, draw_boxes, fbm, grain_params, median_image, preview_params, spec};
 use crate::util::{Plane, gauss_plane, layer_or_self, premul, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Noise & Grain", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- Match Grain
+// Match Grain
 
 /// Grain statistics of an image: per-channel standard deviation of the high-pass residual
 /// (over opaque pixels) and a grain size from the lag-1 autocorrelation.
@@ -295,8 +287,6 @@ fn weighted_stats(img: &Image, boxes: &[(usize, usize, usize)], weights: &[f32])
     GrainStats { std: sq.map(|v| (v / n).sqrt()), size: if wsum > 0.0 { size / wsum } else { 0.6 } }
 }
 
-// ---------------------------------------------------------------- Median (Legacy)
-
 fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
     if r == 0 {
@@ -318,8 +308,6 @@ fn median_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Curl Noise
 
 fn curl_noise(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("displacementAmount") * b.scale;

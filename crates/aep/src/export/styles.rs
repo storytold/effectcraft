@@ -258,7 +258,6 @@ pub(crate) fn plan_styles(layer: &Layer, comp: &Comp, cp: &CompPlan, what: &str,
     Some(plan)
 }
 
-// ---------------------------------------------------------------------------------------------
 // Emit.
 
 /// The style record prototypes, built in code: full match name -> (`tdmn`, `tdbs`), and

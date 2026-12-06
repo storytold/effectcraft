@@ -96,7 +96,7 @@ fn deform(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64], h: &Handles, 
     let w = |k: usize| weights.get(k).copied().unwrap_or(1.0);
     let scale2 = arap::mean_edge2(rest, tris).max(1e-12);
 
-    // ---- Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
+    // Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
     let mut a = Sparse::new(2 * n);
     let mut b = vec![0.0; 2 * n];
     for (k, t) in tris.iter().enumerate() {
@@ -159,7 +159,7 @@ fn deform(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64], h: &Handles, 
     arap::solve(&a, &b, &mut x, &free2);
     let mut cur: Vec<[f64; 2]> = (0..n).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
 
-    // ---- Step 2: fit rigid triangles, then match edge vectors (x and y separately).
+    // Step 2: fit rigid triangles, then match edge vectors (x and y separately).
     let mut l = Sparse::new(n);
     for (k, t) in tris.iter().enumerate() {
         let wk = w(k);

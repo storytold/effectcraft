@@ -26,6 +26,7 @@ use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
 use serde::Serialize;
 
 use crate::analysis::frames_key;
+use crate::analysis::roto::str_of;
 use crate::tracking::lock;
 use crate::{Event, Session};
 
@@ -104,13 +105,6 @@ pub(crate) struct WarpWork {
 
 fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
-}
-
-fn str_of(g: &PropGroup, m: &str) -> String {
-    match g.get(m).map(|p| &p.value) {
-        Some(Value::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
 }
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp

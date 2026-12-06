@@ -35,7 +35,7 @@ fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, ren
     EffectSpec { id, name, category: "Simulation", params, render, gpu: false, float: true }
 }
 
-// ---------------------------------------------------------------- Particle Playground
+// Particle Playground
 
 /// Which producer made a particle (Affects ▸ Particles From).
 pub const SRC_CANNON: u8 = 0;
@@ -987,7 +987,7 @@ impl PgPlan {
     }
 }
 
-// ---------------------------------------------------------------- Surface Fibers
+// Surface Fibers
 
 fn cc_hair(ctx: &EffectCtx, b: Buf) -> Buf {
     let Some(mut plan) = hair_plan(ctx, &b) else { return b };

@@ -294,7 +294,7 @@ fn draw_feather_points(painter: &egui::Painter, map: &ViewerMap, sp: &ShapePath,
     out
 }
 
-// ---------------------------------------------------------------- motion paths
+// motion paths
 
 /// A keyframe dot or spatial tangent handle on a motion path.
 #[derive(Clone, Copy)]
@@ -480,8 +480,6 @@ pub(crate) fn motion_path(
     }
 }
 
-// ---------------------------------------------------------------- free transform
-
 /// The `egui::Id` under which the free-transform target (layer and mask or path id) is stored.
 fn ft_id() -> egui::Id {
     egui::Id::unique("viewer-free-transform")
@@ -586,8 +584,6 @@ fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     }
     true
 }
-
-// ---------------------------------------------------------------- drags
 
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]

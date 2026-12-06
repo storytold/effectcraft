@@ -275,7 +275,7 @@ pub(crate) fn cut_name(name: &str, max: usize, what: &str, col: &mut Collector) 
 }
 
 /// A number that can be written, or `None`.
-fn sane(v: f64) -> Option<f64> {
+pub(crate) fn sane(v: f64) -> Option<f64> {
     (v.is_finite() && v.abs() <= LIMIT).then_some(v)
 }
 

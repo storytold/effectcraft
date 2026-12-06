@@ -453,7 +453,7 @@ fn units(pr: &Property) -> &'static str {
     }
 }
 
-fn interp_name(i: Interp) -> &'static str {
+pub(crate) fn interp_name(i: Interp) -> &'static str {
     match i {
         Interp::Linear => "linear",
         Interp::Bezier => "bezier",

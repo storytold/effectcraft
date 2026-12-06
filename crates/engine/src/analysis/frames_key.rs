@@ -22,13 +22,15 @@ use std::collections::HashSet;
 use std::fmt::Write as _;
 
 use effectcraft_color::ColorSpace;
-use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Interp, Keyframe, ShapePath, Value};
+use effectcraft_keyframe::{Ease, FeatherPoint, Gradient, Keyframe, ShapePath, Value};
 use effectcraft_project::{
     AlphaMode, CineonSettings, CineonUnits, Comp, Expression, FeatherFalloff, FieldOrder, Footage, FootageKind, GroupKind, ItemId, ItemKind, Layer,
     LayerSource, LightKind, Marker, MaskMode, MaskMotionBlur, Node, PrimitiveKind, Project, PropGroup, Property, Solid, SourceLayer, Switches, TrackMatte, Uid,
     essential, styles::GlobalLight,
 };
 use effectcraft_time::{FrameRate, Tick};
+
+use crate::cmd::anim::interp_name;
 
 pub(crate) mod legacy;
 
@@ -692,7 +694,7 @@ impl Text {
         } = k;
         self.tick("key", *time);
         self.value(value);
-        self.field("interp", format_args!("{}/{}", interp(*in_interp), interp(*out_interp)));
+        self.field("interp", format_args!("{}/{}", interp_name(*in_interp), interp_name(*out_interp)));
         for (side, eases) in [("inEase", in_ease), ("outEase", out_ease)] {
             for e in eases {
                 let Ease { speed, influence } = e;
@@ -752,14 +754,6 @@ impl Text {
             self.field("featherSegment", segment);
             self.nums("feather", &[*t, *radius, *tension]);
         }
-    }
-}
-
-fn interp(i: Interp) -> &'static str {
-    match i {
-        Interp::Linear => "linear",
-        Interp::Bezier => "bezier",
-        Interp::Hold => "hold",
     }
 }
 

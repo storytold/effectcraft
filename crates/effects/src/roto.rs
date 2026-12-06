@@ -36,7 +36,7 @@ use effectcraft_track::roto::{self as rb, Gmm, RotoData, SegOpts, rle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::warp_stab::param;
+use crate::util::{b, e, f, fnv, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 pub use effectcraft_track::roto::{FrameSeg, Stroke, StrokeKind};
@@ -107,29 +107,6 @@ pub fn specs() -> Vec<EffectSpec> {
         gpu: false,
         float: true,
     }]
-}
-
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
-}
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
 }
 
 /// The instance's strokes (parsed once per content).
@@ -253,7 +230,7 @@ pub fn frame_of(t: f64, fps: f64) -> i64 {
     (t * fps + 1e-6).floor() as i64
 }
 
-// ------------------------------------------------------------------ derived-data cache
+// derived-data cache
 
 struct SegCache {
     map: HashMap<(u64, u64), Arc<FrameSeg>>,
@@ -944,8 +921,6 @@ fn needs_neighbours(mp: &MatteParams) -> bool {
     mp.rb_chatter > 0.0 || mp.chatter > 0.0 || mp.motion_blur
 }
 
-// ------------------------------------------------------------------ Freeze
-
 /// Frozen mattes (Freeze): the final 8-bit alpha and the Refine Edge band of every frame of
 /// the span at full resolution, valid while `key` matches [`frozen_key`] under the session's model or
 /// any other Roto Brush model.
@@ -1038,7 +1013,7 @@ fn frozen(params: &Params) -> Option<Arc<FrozenCache>> {
     Some(d)
 }
 
-// ------------------------------------------------------------------ saved tracking
+// saved tracking
 
 /// The tracker's frames of an instance, saved with the project (the hidden [`TRACKED`] parameter,
 /// as [`FrozenCache`] is). They apply while `key` matches the instance's inputs ([`tracks_key`]),
@@ -1221,7 +1196,7 @@ pub fn freeze_frame(alpha: &[f32], band: &[u8]) -> FrozenFrame {
     FrozenFrame { a: rle::encode(&a), b: rle::encode(band) }
 }
 
-// ------------------------------------------------------------------ render
+// render
 
 /// A frame's matte (alpha and band) on the layer grid of `img` at `scale`.
 fn matte_for(ctx: &EffectCtx, f: i64, img: &Arc<Image>, scale: f64) -> Option<(Vec<f32>, Vec<u8>, f64)> {

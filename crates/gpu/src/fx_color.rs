@@ -12,7 +12,7 @@ use effectcraft_color::{luminance, rgb_to_hsl};
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, rgb};
 
 /// Compute entry points in `fx_color.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -51,10 +51,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.keying.keylight" => key_light(e, ctx, b),
         _ => point(e, id, ctx, b),
     }
-}
-
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
 }
 
 /// Same selective colour ids as `color2::SC_IDS`.
@@ -224,7 +220,7 @@ fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: sharp, ..b })
 }
 
-// ---------------------------------------------------------------- planes
+// planes
 
 /// util::morph_plane with the same radius on both axes; `modes` = per-channel operation
 /// (0 erode, 1 dilate, 2 keep).
@@ -266,7 +262,7 @@ pub(crate) fn morph_frac(e: &mut Enc, img: &GpuImage, radius: f64, modes: [u32; 
 pub(crate) const ERODE_X: [u32; 4] = [0, 2, 2, 2];
 pub(crate) const DILATE_X: [u32; 4] = [1, 2, 2, 2];
 
-// ---------------------------------------------------------------- Key Light
+// Key Light
 
 /// keylight::primary.
 fn primary(s: [f32; 3]) -> [u32; 3] {

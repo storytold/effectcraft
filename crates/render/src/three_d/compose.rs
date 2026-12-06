@@ -805,7 +805,7 @@ fn occlusion(c: &Item, p: Vec3, l: &LightState) -> [f32; 3] {
     out
 }
 
-// ------------------------------------------------------------------ accelerator export
+// accelerator export
 
 /// A Classic 3D run prepared for an accelerator ([`Renderer::prepare_3d_run`]): every plane
 /// with its geometry, material and buffer, ready for the per-pixel depth sort, lighting and
@@ -887,7 +887,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
     Some(Run3d { planes, casters, lights: g.lights, seed: run[0].id.0 as u32 })
 }
 
-// ------------------------------------------------------------------ auxiliary render pass
+// auxiliary render pass
 
 /// One surface seen through an output pixel (aux pass).
 #[derive(Clone, Copy)]

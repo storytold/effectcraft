@@ -46,7 +46,6 @@ pub struct PaintPlan {
     pub style: u32,
 }
 
-/// Draw a [`PaintPlan`].
 fn draw_paint(b: &mut Buf, plan: &PaintPlan) {
     let cov = plan.cov.raster(b.img.width as usize, b.img.height as usize);
     if plan.style == 3 {
@@ -242,8 +241,6 @@ fn scribble_plan(ctx: &EffectCtx, b: &Buf) -> Option<PaintPlan> {
     Some(PaintPlan { cov, color: pr.color("color"), opacity: (pr.f("opacity") / 100.0) as f32, style })
 }
 
-// ---------------------------------------------------------------- Stroke
-
 pub(super) fn stroke(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let plan = stroke_plan(ctx, &b);
     draw_paint(&mut b, &plan);
@@ -293,7 +290,7 @@ fn stroke_plan(ctx: &EffectCtx, b: &Buf) -> PaintPlan {
     PaintPlan { cov: Coverage::Segs { segs, hardness: hard }, color: pr.color("color"), opacity: (pr.f("opacity") / 100.0) as f32, style }
 }
 
-// ---------------------------------------------------------------- Vegas
+// Vegas
 
 /// Marching-squares iso-contours of `pl` at `thr`, chained into polylines (closed flag).
 pub(super) fn contours(pl: &Plane, thr: f32) -> Vec<(Vec<[f64; 2]>, bool)> {
@@ -498,7 +495,7 @@ fn vegas_plan(ctx: &EffectCtx, b: &Buf) -> PaintPlan {
     PaintPlan { cov: Coverage::Segs { segs, hardness: hard }, color: pr.color("color"), opacity: 1.0, style }
 }
 
-// ---------------------------------------------------------------- Write-on / Glue Gun
+// Write-on / Glue Gun
 
 /// Write-on draws a stroke along the animated Brush Position, as in After Effects: a dab every
 /// Brush Spacing seconds from the layer's start up to now, each one lasting Stroke Length

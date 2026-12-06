@@ -7,24 +7,15 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
+use crate::channel::spec;
 use crate::util::{layer_or_self, lerp4, premul, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Channel", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup};
 
 fn layer_param(id: &'static str, name: &'static str) -> crate::ParamSpec {
     p(id, name, Value::Layer(None), ParamUi::Layer)
 }
 
 const SIZE_DIFF: [&str; 2] = ["Center", "Stretch to Fit"];
-
-// ---------------------------------------------------------------- Blend
 
 fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mode = ctx.params.e("mode");
@@ -66,8 +57,6 @@ fn blend(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Calculations
 
 /// Blending modes offered by Calculations / Source Composite (menu order).
 const CALC_MODES: [BlendMode; 22] = [
@@ -150,7 +139,7 @@ fn calculations(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Source Composite
+// Source Composite
 
 const CC_COMPOSITE_MODES: [&str; 16] = [
     "In Front",
@@ -210,7 +199,7 @@ fn cc_composite(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Compound Arithmetic
+// Compound Arithmetic
 
 const OPERATORS: [&str; 15] =
     ["Copy", "Add", "Subtract", "Multiply", "Difference", "And", "Or", "Xor", "Lighten", "Darken", "Minimum", "Maximum", "Screen", "Overlay", "Hard Light"];

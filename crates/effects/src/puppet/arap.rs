@@ -436,7 +436,7 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
     let w = |k: usize| weights.get(k).copied().unwrap_or(1.0);
     let scale2 = mean_edge2(rest, tris).max(1e-12);
 
-    // ---- Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
+    // Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
     let mut a = Sparse::new(2 * n);
     let mut b = vec![0.0; 2 * n];
     for (k, t) in tris.iter().enumerate() {
@@ -509,7 +509,7 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
     System::new(a, free2, limits.max_factor).solve(&b, &mut x);
     let mut cur: Vec<[f64; 2]> = (0..n).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
 
-    // ---- Step 2: fit rotations, then match edge vectors (x and y separately).
+    // Step 2: fit rotations, then match edge vectors (x and y separately).
     let cots: Vec<[f64; 3]> = tris.iter().map(|t| cot_weights(rest[t[0]], rest[t[1]], rest[t[2]])).collect();
     // Corners of an edge of a triangle, and the corner opposite it.
     const EDGES: [(usize, usize, usize); 3] = [(1, 2, 0), (2, 0, 1), (0, 1, 2)];

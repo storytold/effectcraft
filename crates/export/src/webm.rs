@@ -328,7 +328,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
 
-// ---------------------------------------------------------------- audio-only outputs
+// audio-only outputs
 
 fn ieee_extended(v: f64) -> [u8; 10] {
     // 80-bit IEEE 754 extended precision (AIFF COMM sample rate).

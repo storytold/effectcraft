@@ -4,7 +4,7 @@
 mod aep;
 mod align;
 mod align_data;
-mod anim;
+pub(crate) mod anim;
 mod anim_presets;
 pub mod anim_tools;
 mod animation;
