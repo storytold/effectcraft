@@ -1,4 +1,4 @@
-//! Agents in the open window: Allow Agent Control (Settings › AI Agents) lets agents into this
+//! Agents in the open window: Let AI agents use this window (Settings › AI Agents) lets agents into this
 //! window; with the suite's `AI-MCP` flag the ArtCraft Launcher's switch decides instead.
 //!
 //! The switch, the control server, its token and the connection file `effectcraft-cli mcp` finds
@@ -111,7 +111,7 @@ impl Agents {
     }
 
     /// Whether agents may use EffectCraft now: with the `AI-MCP` flag the launcher's switch,
-    /// without it EffectCraft's own consent (Allow Agent Control).
+    /// without it EffectCraft's own consent (Let AI agents use this window).
     pub fn allowed(&self) -> bool {
         self.switch.allows(self.consent)
     }
@@ -249,7 +249,7 @@ mod tests {
         assert!(!dir.path().join(CONNECTION_FILE).exists(), "a closed window leaves no connection file");
     }
 
-    /// Without the suite's `AI-MCP` flag, the window serves agents while Allow Agent Control (the
+    /// Without the suite's `AI-MCP` flag, the window serves agents while Let AI agents use this window (the
     /// app's own consent) is on; with the flag that consent alone doesn't let agents in.
     #[test]
     fn without_the_flag_the_apps_own_consent_lets_agents_into_the_window() {

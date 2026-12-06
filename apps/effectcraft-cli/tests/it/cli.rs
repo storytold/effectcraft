@@ -7,7 +7,7 @@ use std::process::{Command, Stdio};
 use serde_json::{Value, json};
 
 /// The CLI with the suite's `AI-MCP` flag off and an empty settings folder of its own, so plain
-/// `mcp` runs headless whatever this machine's ArtCraft Launcher or Allow Agent Control
+/// `mcp` runs headless whatever this machine's ArtCraft Launcher or Let AI agents use this window
 /// (`agents.json` in the real settings folder) allows; a test that wants either sets it itself.
 fn bin() -> Command {
     let mut command = Command::new(crate::binary());

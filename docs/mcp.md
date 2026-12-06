@@ -20,7 +20,7 @@ client may not search `PATH`. There are two setups.
 ### In the open window
 
 The agent works in the EffectCraft window you have open, and you see every change live. In
-EffectCraft, open **Settings › AI Agents** and turn on **Allow Agent Control** (off by default).
+EffectCraft, open **Settings › AI Agents** and turn on **Let AI agents use this window** (off by default).
 Then register plain `mcp`:
 
 ```json
@@ -37,7 +37,7 @@ Then register plain `mcp`:
 The server finds the window by itself on every tool call, so the configuration holds no port and
 no token ([agents.md](agents.md#agents-in-the-open-window)). The agent opens and saves files only
 in the agent folders of that page (`Documents/ArtCraft/Agents/EffectCraft` while they are empty).
-While Allow Agent Control is off the session runs without a window, with no file access.
+While Let AI agents use this window is off the session runs without a window, with no file access.
 
 ### Without a window
 

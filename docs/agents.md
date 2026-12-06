@@ -10,7 +10,7 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | MCP clients | the open window while Allow Agent Control is on; `--headless` never |
+| **MCP** (`effectcraft-cli mcp`) | MCP clients | the open window while Let AI agents use this window is on; `--headless` never |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
 
@@ -22,7 +22,7 @@ so they apply directly to the live session instead of going through a file round
 
 ## Agents in the open window
 
-Turn on **Settings › AI Agents › Allow Agent Control** (off by default) and register plain
+Turn on **Settings › AI Agents › Let AI agents use this window** (off by default) and register plain
 `effectcraft-cli mcp`, by its absolute path, in your MCP client ([mcp.md](mcp.md#in-the-open-window)).
 While it is on:
 
@@ -49,10 +49,11 @@ While it is on:
   that can't be used means no file access, never unrestricted access. The `agent_folders` tool
   names the folders the session really uses. Only you can change the agent settings, by hand in
   the window: a request over the agent link or the `--control` channel, or input either of them
-  queued, can't turn on Allow Agent Control or change the Control Port.
+  queued, can't turn on Let AI agents use this window or change the Control Port.
   `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
   they must pass both those and the window's agent folders.
-- **Settings › AI Agents** has Allow Agent Control and Control Port (0 picks a free port). These
+- **Settings › AI Agents** has Let AI agents use this window, Allow Agent Control (on by
+  default; off refuses every control server, `--control` too) and Control Port (0 picks a free port). These
   settings are saved as you change them, in `agents.json` in the settings folder, where
   `effectcraft-cli mcp` reads them.
 

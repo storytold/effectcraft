@@ -3,7 +3,7 @@
 //! While the person lets agents use EffectCraft, the desktop app serves agents on loopback and
 //! publishes where in its settings folder (`craft_automation::agents::AgentLink`). Who decides
 //! ([`allowed_in`]): with the suite's `AI-MCP` flag the ArtCraft Launcher's *Settings › AI agents*
-//! switch; without it EffectCraft's own consent, *Allow Agent Control* on the AI Agents page of
+//! switch; without it EffectCraft's own consent, *Let AI agents use this window* on the AI Agents page of
 //! Settings (`connectAgents` in [`SETTINGS_FILE`], off by default). Plain `effectcraft-cli mcp` reads that file on
 //! every tool call ([`live`], over the shared `craft_control::agents::Live`), so an MCP client's
 //! configuration holds no port and no token, and the app may start, quit or move to another port
@@ -107,7 +107,7 @@ pub fn write_settings(dir: &Path, settings: &AgentSettings, consent: bool) -> st
 
 /// Whether the person lets agents use EffectCraft now, with the settings saved in `dir` (`None`:
 /// no settings folder, so no consent of EffectCraft's own): with the suite's `AI-MCP` flag, the
-/// launcher's switch; without it, Allow Agent Control ([`read_consent`]).
+/// launcher's switch; without it, Let AI agents use this window ([`read_consent`]).
 pub fn allowed_in(dir: Option<&Path>) -> bool {
     shared::agents_allowed(shared::mcp_flag(), shared::launcher_allows(LAUNCHER_APP_ID), dir.is_some_and(read_consent))
 }

@@ -192,7 +192,7 @@ fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
 }
 
-/// The window's agents link: the launcher's switch, EffectCraft's own consent (Allow Agent Control,
+/// The window's agents link: the launcher's switch, EffectCraft's own consent (Let AI agents use this window,
 /// which decides without the `AI-MCP` flag), the agent settings saved in the settings
 /// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
 fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
@@ -681,7 +681,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
             }
-            // Agents in the open window: while Allow Agent Control (Settings › AI Agents) is on, or
+            // Agents in the open window: while Let AI agents use this window (Settings › AI Agents) is on, or
             // with the `AI-MCP` flag while the ArtCraft Launcher's switch names EffectCraft, the
             // window serves agents and publishes where. Not in a
             // Nightly session, which the launcher doesn't list. With `--control` the launch options
