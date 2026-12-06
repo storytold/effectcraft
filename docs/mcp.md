@@ -2,7 +2,7 @@
 
 ## Setup
 
-Install the CLI once from the repository root:
+Clone the repository, then install the CLI once from its root:
 
 ```sh
 cargo install --path apps/effectcraft-cli --locked
@@ -15,7 +15,8 @@ cargo install --path apps/effectcraft-cli --locked
 
 You don't run the server in a terminal: your MCP client starts it and talks to it over stdio. Add
 it to the client's MCP configuration with the absolute path of the binary as `command`, since a
-client may not search `PATH`. Most clients take a configuration like this one:
+client may not search `PATH`. Create both root folders
+first: the server refuses to start with a root that doesn't exist. Most clients take a configuration like this one:
 
 ```json
 {
@@ -33,8 +34,10 @@ client may not search `PATH`. Most clients take a configuration like this one:
 The session has no window and holds its project in memory. The agent reads files only under a read
 or write root and writes only under a write root ([Confining file access](#confining-file-access));
 without roots the server starts but opens and saves no file. Add `--demo` or
-`--project file.ecproj` (inside a root) to start with content, `--autosave` to keep unsaved work
-([agents.md](agents.md#keeping-headless-work-across-restarts)) and `--gpu` to render on the GPU.
+`--project /absolute/path/file.ecproj` (inside a root) to start with content, and `--gpu` to render
+on the GPU. `--autosave` keeps unsaved work in checkpoints under the settings folder's auto-save folder;
+the server writes them there even outside the write roots, and the agent may also read that
+folder to recover them ([agents.md](agents.md#keeping-headless-work-across-restarts)).
 The arguments `mcp --bridge 9877` (deprecated) drive a desktop app started with `--control 9877`.
 
 `agent_folders` (no arguments) names the folders the session's file commands may use:

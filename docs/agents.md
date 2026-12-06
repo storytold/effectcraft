@@ -21,8 +21,8 @@ is held and the status line asks for File ▸ Revert.
 
 ## MCP setup
 
-Install the CLI once with `cargo install --path apps/effectcraft-cli --locked` (it prints where it
-put the binary), or build it with `cargo build --release -p effectcraft-cli`
+Clone the repository and, from its root, install the CLI once with
+`cargo install --path apps/effectcraft-cli --locked` (it prints where it put the binary), or build it with `cargo build --release -p effectcraft-cli`
 (`target/release/effectcraft-cli`). Then add it to your MCP client's configuration: the client
 starts the server and talks to it over stdio, so `command` is the absolute path of the binary
 ([mcp.md](mcp.md#setup)):
@@ -40,8 +40,10 @@ starts the server and talks to it over stdio, so `command` is the absolute path 
 }
 ```
 
-The agent reads files only under a read or write root and writes only under a write root
-([MCP conventions](mcp.md#confining-file-access)).
+Create both root folders first: the server refuses to start with a root that doesn't exist. The
+agent reads files only under a read or write root and writes only under a write root
+([MCP conventions](mcp.md#confining-file-access)); with `--autosave`, the auto-save folder is an
+exception (see [below](#keeping-headless-work-across-restarts)).
 
 This repository ships a ready-made [`.mcp.json`](../.mcp.json): `effectcraft` (headless, demo
 project loaded, no automation roots, so it opens and saves no file) and `effectcraft-app` (bridged
@@ -50,8 +52,8 @@ first start compiles; run `cargo build --release -p effectcraft-cli` once before
 MCP startup timeout.
 
 - **Headless** (`["mcp", "--headless", ...]` with the roots): an in-process session with no window. Add `"--demo"` or
-  `"--project", "file.ecproj"` to start with content. Startup is instant. It renders on the CPU
-  unless you add `"--gpu"` (`["mcp", "--gpu"]`), which attaches the GPU compositor on a device of
+  `"--project", "/absolute/path/file.ecproj"` (inside a root) to start with content. Startup is instant. It renders on the CPU
+  unless you add `"--gpu"` (`["mcp", "--headless", "--gpu", ...]` with the roots), which attaches the GPU compositor on a device of
   its own; if no adapter is usable the server says why and exits. `get_project`'s `renderer`
   (`render.backend`) reports `active` (`gpu` / `cpu`) and, on the CPU, `why`.
 - **Bridge** (`["mcp", "--bridge", "9877"]`, deprecated): drives a running `effectcraft --control 9877`,
@@ -84,7 +86,7 @@ The server speaks JSON-RPC 2.0 over stdio, one message per line, and supports MC
 
 ### Keeping headless work across restarts
 
-Start `effectcraft-cli mcp --autosave` (MCP args `["mcp", "--autosave"]`) to preserve
+Add `--autosave` to the MCP args (`["mcp", "--headless", "--autosave", ...]` with the roots) to preserve
 unsaved headless work. Each tool call that changes a dirty project writes a checkpoint before
 its reply is sent, so even killing the server after that reply leaves the work on disk. EOF
 and transport errors also flush outstanding changes. Queries do not rotate the saved versions.
@@ -92,7 +94,9 @@ A failed checkpoint adds a warning to the tool reply; the edit remains in memory
 call retries. Use `save_project {path}` to a writable location before disconnecting if warned.
 
 Each server has its own folder under `<config directory>/EffectCraft Auto-Save/MCP/` (or
-`<custom Auto-Save folder>/MCP/`). The maximum-version setting applies within that folder.
+`<custom Auto-Save folder>/MCP/`). This folder is an exception to the automation roots: the
+server writes checkpoints there even outside the write roots, and the agent may read it to recover
+them. The maximum-version setting applies within that folder.
 `--autosave` enables these checkpoints regardless of the desktop's Auto-Save toggle and interval;
 it reads settings without writing desktop preferences, shortcuts or crash-recovery state.
 `EFFECTCRAFT_CONFIG_DIR` overrides the platform config directory. Session folders are retained
