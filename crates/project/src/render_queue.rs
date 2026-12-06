@@ -623,7 +623,7 @@ impl OutputFormat {
     }
     /// Formats whose video codec options live in [`OutputModule::codec`] (HEVC, AV1).
     pub fn has_codec_options(self) -> bool {
-        matches!(self, OutputFormat::Hevc | OutputFormat::Av1)
+        matches!(self, OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::Mkv)
     }
     /// Audio-only outputs (no video is rendered).
     pub fn is_audio_only(self) -> bool {
