@@ -37,6 +37,8 @@ struct Calls {
     cancelled: AtomicUsize,
     finished: AtomicUsize,
     part_only_at_finish: AtomicBool,
+    /// Set by `finish` when the stand-in asks for a stop while it drains.
+    stop: AtomicBool,
 }
 
 struct Stand {
@@ -51,6 +53,8 @@ struct Stand {
     delay_late: bool,
     /// Drops the last packet `finish` drains, as a helper that loses its tail would.
     drop_tail: bool,
+    /// Asks for a stop from inside `finish`, as a user stopping the queue while the helper drains.
+    stop_in_finish: bool,
     target: PathBuf,
     calls: Arc<Calls>,
 }
@@ -65,6 +69,7 @@ impl Stand {
             delay_error: 0,
             delay_late: false,
             drop_tail: false,
+            stop_in_finish: false,
             target: target.to_owned(),
             calls: Arc::default(),
         }
@@ -78,6 +83,7 @@ struct StandJob {
     delay_error: u32,
     delay_late: bool,
     drop_tail: bool,
+    stop_in_finish: bool,
     closing: bool,
     frame: u64,
     ready: Vec<HardwarePacket>,
@@ -107,6 +113,7 @@ impl HardwareVideo for Stand {
             delay_error: self.delay_error,
             delay_late: self.delay_late,
             drop_tail: self.drop_tail,
+            stop_in_finish: self.stop_in_finish,
             closing: false,
             frame: 0,
             ready: vec![],
@@ -155,6 +162,9 @@ impl HardwareJob for StandJob {
         self.calls.part_only_at_finish.store(!staged(&self.target).is_empty() && !self.target.exists(), Ordering::SeqCst);
         self.calls.finished.fetch_add(1, Ordering::SeqCst);
         self.closing = true;
+        if self.stop_in_finish {
+            self.calls.stop.store(true, Ordering::SeqCst);
+        }
         let mut ps = std::mem::take(&mut self.ready);
         let tail = self.enc.flush();
         ps.extend(self.packets(tail));
@@ -377,5 +387,21 @@ fn a_hardware_job_that_drops_its_last_frame_on_finish_fails_and_keeps_the_earlie
         other => panic!("expected a missing-frame error, got {other:?}"),
     }
     assert_eq!(std::fs::read(&path).expect("earlier render stays"), b"an earlier render", "a short movie is not renamed over the target");
+    assert!(staged(&path).is_empty());
+}
+
+#[test]
+fn a_stop_while_the_hardware_job_drains_keeps_the_earlier_render() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hw.mp4");
+    std::fs::write(&path, b"an earlier render").expect("earlier render");
+    let mut stand = Stand::new(&path);
+    stand.stop_in_finish = true;
+    let calls = stand.calls.clone();
+    let r = run(12, &h264(), Some(&stand), &path, |_| !calls.stop.load(Ordering::SeqCst));
+
+    assert!(calls.finished.load(Ordering::SeqCst) > 0, "the stop came while the job drained");
+    assert!(matches!(r, Err(ExportError::Cancelled)), "{r:?}");
+    assert_eq!(std::fs::read(&path).expect("earlier render stays"), b"an earlier render", "a stopped movie is not renamed over the target");
     assert!(staged(&path).is_empty());
 }
