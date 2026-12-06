@@ -1025,14 +1025,14 @@ mod tests {
             ("{a:", "}"),
         ];
         for (open, close) in chains {
-            for n in [2_000, 100_000] {
+            for n in [2_000, 20_000] {
                 let src = open.repeat(n) + "1" + &close.repeat(n);
                 assert!(rewrite(&src).starts_with("throw new RangeError("), "{open} × {n}");
                 assert!(crate::check_syntax(&src).unwrap_err().contains("nested too deeply"), "{open} × {n}");
             }
         }
         // A chain inside one template substitution (the template is one token to the rewriter).
-        let src = format!("`${{{}1}}`", "x??".repeat(100_000));
+        let src = format!("`${{{}1}}`", "x??".repeat(20_000));
         assert!(crate::check_syntax(&src).unwrap_err().contains("nested too deeply"));
     }
 

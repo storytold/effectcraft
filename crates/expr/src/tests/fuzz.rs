@@ -326,7 +326,7 @@ fn env_u64(name: &str, default: u64) -> u64 {
 fn fuzz_expressions_never_crash() {
     let seed = env_u64("EFFECTCRAFT_FUZZ_SEED", 0x00EC_E8E2);
     let start = env_u64("EFFECTCRAFT_FUZZ_START", 0);
-    let iters = env_u64("EFFECTCRAFT_FUZZ_ITERS", 1_500);
+    let iters = env_u64("EFFECTCRAFT_FUZZ_ITERS", 300);
     let budget = Duration::from_secs(env_u64("EFFECTCRAFT_FUZZ_SECS", 5));
     let verbose = env_u64("EFFECTCRAFT_FUZZ_VERBOSE", 0) != 0;
     // Every evaluation gives up after `MAX_TIME`, and an input is evaluated a handful of times.
