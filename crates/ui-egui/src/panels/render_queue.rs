@@ -364,8 +364,9 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
             };
             v.push((mark(o.audio == a, label), json!({"audio": l})));
         }
-        for sr in [44_100u32, 48_000, 96_000] {
-            v.push((mark(o.audio_sample_rate == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
+        let rates: &[u32] = if o.format == OutputFormat::Mkv { &[48_000] } else { &[44_100, 48_000, 96_000] };
+        for &sr in rates {
+            v.push((mark(o.effective_audio_sample_rate() == sr, &format!("Sample Rate: {:.1} kHz", sr as f64 / 1000.0)), json!({"sampleRate": sr})));
         }
         v.push((mark(o.audio_channels == 1, "Audio Channels: Mono"), json!({"audioChannels": "mono"})));
         v.push((mark(o.audio_channels != 1, "Audio Channels: Stereo"), json!({"audioChannels": "stereo"})));

@@ -455,6 +455,11 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
         // The format's extension exactly once (`Comp 2.mov.mov` → `Comp 2.mov`).
         om.output = om.format.with_extension(&om.output);
     }
+    // Matroska's Opus is mixed at 48 kHz: store the rate actually used, so automation responses
+    // never show a rate this output cannot honour.
+    if om.format == OutputFormat::Mkv {
+        om.audio_sample_rate = 48_000;
+    }
     if *om != before {
         // Output To alone doesn't make the module custom.
         let mut o = om.clone();

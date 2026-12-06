@@ -1339,6 +1339,11 @@ impl OutputModule {
         let (w, h) = self.frame_size(w, h, settings.effective_scale(comp));
         self.format.coded_size(w, h)
     }
+    /// The audio sample rate the output is actually mixed and encoded at: Matroska's audio is
+    /// Opus, which is mixed at 48 kHz whatever rate the module stores.
+    pub fn effective_audio_sample_rate(&self) -> u32 {
+        if self.format == OutputFormat::Mkv { 48_000 } else { self.audio_sample_rate }
+    }
     /// Every setting as `(label, value)` lines (render logs).
     pub fn describe(&self) -> Vec<(&'static str, String)> {
         let mut v = vec![
@@ -1378,7 +1383,7 @@ impl OutputModule {
                 format!(
                     "{:?} · {} Hz · {} · {}",
                     self.audio,
-                    self.audio_sample_rate,
+                    self.effective_audio_sample_rate(),
                     if self.audio_channels == 1 { "Mono" } else { "Stereo" },
                     self.audio_format.label()
                 ),
@@ -2312,5 +2317,17 @@ mod tests {
         assert_eq!(m.exr_compression_label(), "B44A (lossy)");
         let old: OutputModule = serde_json::from_str(r#"{"format":"ExrSequence","channels":"Rgba"}"#).unwrap();
         assert_eq!((old.exr_compression, old.exr_bit_depth), (ExrCompression::Zip, ExrBitDepth::Float));
+    }
+
+    /// Matroska audio is Opus, mixed at 48 kHz: the effective rate and the summary say 48 kHz even
+    /// when an old module stores 96 kHz, and another format keeps its stored rate.
+    #[test]
+    fn mkv_audio_reports_its_48_khz_mix_rate() {
+        let mut m = OutputModule::for_format(OutputFormat::Mkv);
+        m.audio_sample_rate = 96_000;
+        assert_eq!(m.effective_audio_sample_rate(), 48_000);
+        assert!(m.describe().iter().any(|(k, v)| *k == "Audio Output" && v.contains("48000 Hz")), "{:?}", m.describe());
+        m.format = OutputFormat::H264;
+        assert_eq!(m.effective_audio_sample_rate(), 96_000);
     }
 }
