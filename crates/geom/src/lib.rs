@@ -58,9 +58,6 @@ impl Vec2 {
         let (s, c) = deg.to_radians().sin_cos();
         vec2(self.x * c - self.y * s, self.x * s + self.y * c)
     }
-    pub fn mul_elem(self, o: Vec2) -> Vec2 {
-        vec2(self.x * o.x, self.y * o.y)
-    }
 }
 
 impl Vec3 {
@@ -84,9 +81,6 @@ impl Vec3 {
     }
     pub fn xy(self) -> Vec2 {
         vec2(self.x, self.y)
-    }
-    pub fn mul_elem(self, o: Vec3) -> Vec3 {
-        vec3(self.x * o.x, self.y * o.y, self.z * o.z)
     }
 }
 

@@ -1000,8 +1000,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-/// Whether a layer is being edited (for the Character / Paragraph panels).
-pub fn editing_layer(s: &Session) -> Option<LayerId> {
-    s.state.text_edit.as_ref().map(|e| e.layer)
-}

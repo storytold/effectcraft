@@ -791,12 +791,6 @@ fn reveal(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"props": out}))
 }
 
-/// Is `g` an effect/mask group kind (used by tests).
-#[allow(dead_code)]
-pub(crate) fn is_indexed(g: &PropGroup) -> bool {
-    matches!(g.kind, GroupKind::Indexed | GroupKind::Mask { .. } | GroupKind::Effect { .. })
-}
-
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
