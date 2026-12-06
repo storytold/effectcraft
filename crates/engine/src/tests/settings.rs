@@ -1184,23 +1184,29 @@ fn open_recent_increment_and_revert() {
 #[test]
 fn memory_tick_never_waits_for_the_system() {
     let mut s = Session::default();
-    let t0 = std::time::Instant::now();
-    s.memory_tick();
-    s.memory_tick();
+    let reading = crate::sysinfo::SysMemory { total: 8 << 30, available: 6 << 30 };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    s.memory_watch.poll_with("ec-test", move || {
+        let _ = held.recv();
+        Some(reading)
+    });
     // Reading the system's memory starts PowerShell on Windows (about a second): the UI thread
     // only takes the last reading.
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200), "{:?}", t0.elapsed());
-    if crate::sysinfo::memory().is_some() {
-        let mut got = None;
-        for _ in 0..200 {
-            got = s.memory_watch.latest();
-            if got.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    s.memory_tick();
+    s.memory_tick();
+    assert_eq!(s.sys_memory, None, "a reading still running is not waited for");
+    release.send(()).unwrap();
+    let mut got = None;
+    for _ in 0..200 {
+        got = s.memory_watch.latest();
+        if got.is_some() {
+            break;
         }
-        assert!(got.is_some_and(|m| m.total > 0), "the reading arrives in the background");
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert_eq!(got, Some(reading), "the reading arrives in the background");
+    s.memory_tick();
+    assert_eq!(s.sys_memory, Some(reading));
 }
 
 /// Settings ▸ Startup & Repair ▸ Window Graphics takes `auto` or `gl` (#243).

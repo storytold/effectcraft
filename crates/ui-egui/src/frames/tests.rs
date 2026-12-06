@@ -800,7 +800,13 @@ fn frames_started_first_are_done_first() {
                 f.request_background(&src, key, cid, t, RenderOpts::default());
             }
             if frame == 1 {
-                std::thread::sleep(std::time::Duration::from_millis(3));
+                for _ in 0..5000 {
+                    if footage.started.load(Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(footage.started.load(Ordering::SeqCst) > 0, "frame 1 started first");
             }
         }
         wait_for_renders(&f);

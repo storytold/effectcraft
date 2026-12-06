@@ -2230,17 +2230,20 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
     ctx.set_memcap_wait_timeout(crate::readback::TIMEOUT);
     ctx.pool_frame_end();
     let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     std::thread::scope(|sc| {
-        sc.spawn(|| {
+        let holder = sc.spawn(|| {
             let _guard = ctx.lock_poll_for_test();
             locked_tx.send(()).unwrap();
+            let released = release_rx.recv_timeout(std::time::Duration::from_secs(10)).is_ok();
             std::thread::sleep(std::time::Duration::from_millis(60));
+            released
         });
         locked_rx.recv().unwrap();
-        let t0 = std::time::Instant::now();
         g.poll();
         ctx.pool_frame_end();
-        assert!(t0.elapsed() < std::time::Duration::from_millis(30), "non-blocking polls must not wait on a contended poll_lock (took {:?})", t0.elapsed());
+        let _ = release_tx.send(());
         assert!(g.render(&r, s.cid, Tick::ZERO).is_some(), "readback waits for poll_lock and succeeds without retiring the context");
+        assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
