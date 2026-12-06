@@ -1348,7 +1348,7 @@ fn adding_a_source_does_not_hide_changes_to_existing_dependencies() {
 
 /// Adding, moving or deleting a marker (Num* while a preview plays) keeps the cached frames:
 /// the sound would otherwise stop at the next frame that has to be rendered again (#1083).
-/// Only expressions that read markers make them part of the pixels.
+/// Any expression can read markers, so with one in the project they count again.
 #[test]
 fn markers_keep_the_frames_unless_an_expression_reads_them() {
     use effectcraft_engine::Session;
@@ -1368,7 +1368,7 @@ fn markers_keep_the_frames_unless_an_expression_reads_them() {
     assert_eq!((at(&s, outer), at(&s, inner)), (o0, i0), "comp markers");
     s.execute("markers.set", json!({"comp": inner.0, "layer": solid, "new": true, "time": 0.25})).unwrap();
     assert_eq!((at(&s, outer), at(&s, inner)), (o0, i0), "layer marker");
-    // An expression reading markers makes them count again.
+    // An expression makes them count again.
     s.execute("prop.setExpression", json!({"comp": inner.0, "layer": solid, "path": "transform/opacity", "expression": "thisComp.marker.numKeys"})).unwrap();
     let (o1, i1) = (at(&s, outer), at(&s, inner));
     assert_ne!(o1, o0);

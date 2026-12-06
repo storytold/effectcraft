@@ -10862,7 +10862,7 @@ mod tests {
                     && text.chars().count() >= 2
                     && !VERBATIM.contains(&text.as_str())
                 {
-                    panic!("{path}:{}: the interface text {arg} that {what} draws is not in the catalog", line_of(at));
+                    panic!("{path}:{}: the interface text {arg} that {what} draws without asking the catalog (wrap it in tr(…))", line_of(at));
                 }
             };
             for (call, index) in HELPER_LABELS {

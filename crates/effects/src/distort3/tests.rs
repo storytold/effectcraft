@@ -198,7 +198,7 @@ fn every_warp_style_runs_and_bends() {
             assert!(o.img.width > im.width);
         }
     }
-    // Arc with positive bend raises the middle of the layer: the top edge in the middle
+    // Arch with positive bend raises the middle of the layer: the top edge in the middle
     // moves up (opaque pixels above the original top).
     let o = run("ec.distort.warp", &[("warpStyle", Value::Enum(3)), ("bend", num(50.0))], im.clone(), &[]);
     let pad = o.offset[1] as i64;

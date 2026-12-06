@@ -729,8 +729,8 @@ fn a_constant_birth_rate_is_unchanged() {
     assert_eq!(crate::psim::births_at(78, 40_000, |_| phys.rate), crate::psim::births(phys.rate, 78, 40_000));
 }
 
-/// The GPU's birth schedule for a rate history is the CPU's: the ids born are the ids the
-/// CPU simulation numbers.
+/// The CPU simulation births as many particles as births_at schedules for the rate history, and
+/// none once the ramp reaches 0.
 #[test]
 fn the_birth_schedule_follows_the_rate_history() {
     let host = Rate { index: 0, rate: falling };
