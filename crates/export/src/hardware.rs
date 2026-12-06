@@ -101,6 +101,9 @@ pub(crate) struct HardwareH264 {
     delay: u32,
     finished: bool,
     checked: bool,
+    /// Frames the job accepted and samples it gave back; a whole movie has one per frame.
+    submitted: u64,
+    emitted: u64,
 }
 
 impl HardwareH264 {
@@ -113,7 +116,7 @@ impl HardwareH264 {
             }
         };
         let delay = job.delay();
-        Ok(HardwareH264 { job, config, w, h, rate, codes, delay, finished: false, checked: false })
+        Ok(HardwareH264 { job, config, w, h, rate, codes, delay, finished: false, checked: false, submitted: 0, emitted: 0 })
     }
 
     fn packets(&mut self, ps: Vec<HardwarePacket>) -> Result<Vec<Packet>> {
@@ -129,6 +132,7 @@ impl HardwareH264 {
                 )));
             }
             self.checked = true;
+            self.emitted = self.emitted.saturating_add(1);
             out.push(Packet { data: p.data, key: p.key, cto });
         }
         Ok(out)
@@ -150,13 +154,18 @@ impl VideoEncoder for HardwareH264 {
     fn encode_yuv420(&mut self, p: &Yuv420, _index: u64) -> Result<Vec<Packet>> {
         let (y, u, v) = p.slices(self.w as usize, self.h as usize);
         self.job.submit(y, u, v)?;
+        self.submitted = self.submitted.saturating_add(1);
         let ps = self.job.take_packets()?;
         self.packets(ps)
     }
     fn flush(&mut self) -> Result<Vec<Packet>> {
         let ps = self.job.finish()?;
         self.finished = true;
-        self.packets(ps)
+        let out = self.packets(ps)?;
+        if self.emitted != self.submitted {
+            return Err(ExportError::Encode(format!("the hardware encoder took {} frames but gave back {} samples", self.submitted, self.emitted)));
+        }
+        Ok(out)
     }
     fn media_start(&self) -> Option<i64> {
         (self.delay > 0).then(|| i64::from(self.delay) * self.rate.den)

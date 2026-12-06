@@ -49,13 +49,25 @@ struct Stand {
     delay_error: u32,
     /// Holds every packet back and reports its delay only once `finish` is called.
     delay_late: bool,
+    /// Drops the last packet `finish` drains, as a helper that loses its tail would.
+    drop_tail: bool,
     target: PathBuf,
     calls: Arc<Calls>,
 }
 
 impl Stand {
     fn new(target: &Path) -> Stand {
-        Stand { lead: 0, fail_at: None, bad_config: false, declines: None, delay_error: 0, delay_late: false, target: target.to_owned(), calls: Arc::default() }
+        Stand {
+            lead: 0,
+            fail_at: None,
+            bad_config: false,
+            declines: None,
+            delay_error: 0,
+            delay_late: false,
+            drop_tail: false,
+            target: target.to_owned(),
+            calls: Arc::default(),
+        }
     }
 }
 
@@ -65,6 +77,7 @@ struct StandJob {
     lead: u32,
     delay_error: u32,
     delay_late: bool,
+    drop_tail: bool,
     closing: bool,
     frame: u64,
     ready: Vec<HardwarePacket>,
@@ -93,6 +106,7 @@ impl HardwareVideo for Stand {
             lead: self.lead,
             delay_error: self.delay_error,
             delay_late: self.delay_late,
+            drop_tail: self.drop_tail,
             closing: false,
             frame: 0,
             ready: vec![],
@@ -144,6 +158,9 @@ impl HardwareJob for StandJob {
         let mut ps = std::mem::take(&mut self.ready);
         let tail = self.enc.flush();
         ps.extend(self.packets(tail));
+        if self.drop_tail {
+            ps.pop();
+        }
         Ok(ps)
     }
     fn cancel(&mut self) {
@@ -343,4 +360,22 @@ fn a_delay_that_changes_after_the_job_opened_fails_the_export() {
         other => panic!("expected an error, got {other:?}"),
     }
     assert!(!path.exists() && staged(&path).is_empty());
+}
+
+#[test]
+fn a_hardware_job_that_drops_its_last_frame_on_finish_fails_and_keeps_the_earlier_render() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("hw.mp4");
+    std::fs::write(&path, b"an earlier render").expect("earlier render");
+    let mut stand = Stand::new(&path);
+    stand.lead = 2;
+    stand.drop_tail = true;
+    let r = run(12, &h264(), Some(&stand), &path, |_| true);
+
+    match r {
+        Err(ExportError::Encode(why)) => assert!(why.contains("frames") && why.contains("samples"), "{why}"),
+        other => panic!("expected a missing-frame error, got {other:?}"),
+    }
+    assert_eq!(std::fs::read(&path).expect("earlier render stays"), b"an earlier render", "a short movie is not renamed over the target");
+    assert!(staged(&path).is_empty());
 }
