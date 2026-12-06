@@ -1242,6 +1242,12 @@ mod tests {
     use rayon::prelude::*;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+    fn overridden(vars: &[&str]) -> bool {
+        let Some(var) = vars.iter().find(|v| std::env::var_os(v).is_some()) else { return false };
+        println!("SKIPPED: {var} is set, so the job's renderer or frame count is not its own");
+        true
+    }
+
     /// #3724 review: the log names the profile and codec that are written: alpha promotes ProRes
     /// to 4444, and WebM with AV1 says AV1 (not VP9).
     #[test]
@@ -1470,7 +1476,7 @@ mod tests {
     /// With an accelerator the log names the adapter.
     #[test]
     fn the_log_says_why_a_gpu_project_renders_on_the_cpu_and_on_which_adapter() {
-        if std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[RENDERER_ENV]) {
             return;
         }
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
@@ -1637,7 +1643,7 @@ mod tests {
     /// compositor must also be used by every later batch and the item's other output modules.
     #[test]
     fn a_small_first_batch_settles_the_renderer_before_emitting_frames() {
-        if std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[RENDERER_ENV]) {
             return;
         }
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
@@ -1730,7 +1736,7 @@ mod tests {
         // once, so a heavy comp ran out of RAM (an exit without an error, 0.23.1 on Windows).
         // Its frames now fit half the free memory at the GPU's measured size per frame.
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
-        if std::env::var_os(CPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[CPU_INFLIGHT_ENV, RENDERER_ENV]) {
             return;
         }
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
@@ -1955,7 +1961,7 @@ mod tests {
         // #3335: one GPU frame at a time until a frame measured the memory, then Auto's count
         // for the rest of the job; the setting skips the measurement.
         use effectcraft_project::render_queue::{OutputFormat, OutputModule, RenderSettings};
-        if std::env::var_os(GPU_INFLIGHT_ENV).is_some() || std::env::var_os(RENDERER_ENV).is_some() {
+        if overridden(&[GPU_INFLIGHT_ENV, RENDERER_ENV]) {
             return;
         }
         let (settings, output) = (RenderSettings::default(), OutputModule::for_format(OutputFormat::PngSequence));
