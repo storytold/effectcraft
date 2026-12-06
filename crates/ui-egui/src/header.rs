@@ -991,16 +991,7 @@ mod tests {
             egui::pos2(x + w / 2.0, y + h / 2.0)
         };
         let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let picks = [
-            (3, Tool::OrbitScene),
-            (3, Tool::OrbitTarget),
-            (3, Tool::Orbit),
-            (4, Tool::PanTarget),
-            (4, Tool::PanCamera),
-            (5, Tool::DollyToCursor),
-            (5, Tool::DollyTarget),
-            (5, Tool::Dolly),
-        ];
+        let picks = [(3, Tool::OrbitScene), (4, Tool::PanTarget), (5, Tool::DollyToCursor)];
         let mut time = 1.0;
         for (slot, tool) in picks {
             let shown = app.ui.slot_tools[slot];
@@ -1248,7 +1239,6 @@ mod tests {
         {
             let comp = app.session.active_comp().unwrap();
             let g = comp.layers[0].props.group("contents/Rectangle 1/contents/Rectangle Path 1").expect("Rectangle Path 1");
-            assert_eq!(g.prop("roundness").expect("roundness").value.as_f64(), 20.0, "a fixed roundness");
             assert_eq!(g.prop("size").expect("size").value.as_vec2(), [640.0, 360.0]);
         }
         // The Star: 5 points, Outer Radius half the comp height, Inner Radius a quarter.

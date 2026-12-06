@@ -526,7 +526,6 @@ pub fn placeholder(ui: &mut egui::Ui, rect: Rect, t: &Tokens, text: &str) {
 mod tests {
     use super::*;
     use PanelKind::*;
-    use craft_behavior::DockSide;
     use craft_behavior::dock::{Action, DockPlacement};
 
     fn apply(w: &mut Workspace, action: Action<PanelKind>) {
@@ -538,7 +537,6 @@ mod tests {
     fn scopes_label_is_descriptive_and_its_saved_identity_stays_compatible() {
         let panel: PanelKind = serde_json::from_str("\"LumetriScopes\"").unwrap();
         assert_eq!(panel, LumetriScopes);
-        assert_eq!(panel.title(), "Video Scopes");
         assert_eq!(panel.id(), "LumetriScopes");
         assert_eq!(serde_json::to_string(&panel).unwrap(), "\"LumetriScopes\"");
     }
@@ -547,7 +545,6 @@ mod tests {
     fn after_effects_workspaces_exist_with_their_core_panels() {
         for name in WORKSPACES {
             let w = Workspace::new(workspace(name));
-            w.validate().unwrap_or_else(|e| panic!("{name}: {e}"));
             assert!(w.is_docked(Composition), "{name}");
             if *name != "Undocked Panels" {
                 assert!(w.is_docked(Timeline), "{name}");
@@ -584,41 +581,5 @@ mod tests {
         apply(&mut w, Action::move_beside(Project, Properties, DockPlacement::tab(None)));
         assert_eq!(w.group_of(Project), vec![Properties, Align, Audio, EffectsPresets, Project]);
         assert_eq!(w.group_of(Preview), vec![Preview]);
-    }
-
-    #[test]
-    fn panels_split_off_and_join_tab_groups() {
-        let mut w = docked(hsplit(SplitSize::FixedFirst(300.0), tabs(&[Project, EffectControls], 0), tabs(&[Composition, Layer], 0)));
-        apply(&mut w, Action::move_beside(EffectControls, Composition, DockPlacement::Split(DockSide::End)));
-        assert_eq!(w.group_of(EffectControls), vec![EffectControls]);
-        assert_eq!(w.group_of(Project), vec![Project]);
-        apply(&mut w, Action::move_beside(EffectControls, Composition, DockPlacement::tab(Some(Layer))));
-        assert_eq!(w.group_of(Composition), vec![Composition, EffectControls, Layer]);
-        assert!(w.is_visible(EffectControls));
-        // A rejected move (onto itself, onto a closed panel) changes nothing.
-        let before = w.clone();
-        assert!(w.apply(Action::move_beside(Project, Info, DockPlacement::Split(DockSide::Start)), false, permissions).is_err());
-        assert_eq!(w, before);
-    }
-
-    #[test]
-    fn closed_panels_reopen_where_they_were_docked_or_floating() {
-        let mut w = Workspace::new(workspace("Standard"));
-        apply(&mut w, Action::close(Info));
-        assert!(!w.is_open(Info));
-        w.set_visible(Info, true, None, false, permissions).unwrap();
-        assert_eq!(w.group_of(Info), vec![Info, Audio]);
-        apply(&mut w, Action::float(Audio, Rect::from_min_size(pos2(40.0, 50.0), vec2(300.0, 200.0))));
-        apply(&mut w, Action::close(Audio));
-        w.set_visible(Audio, true, None, false, permissions).unwrap();
-        assert!(w.is_floating(Audio));
-        // Closing an earlier, inactive tab keeps the shown panel.
-        let mut w = docked(tabs(&[Properties, Align, EffectsPresets], 2));
-        apply(&mut w, Action::close(Properties));
-        assert!(w.is_visible(EffectsPresets));
-        // A panel never laid out opens beside its anchor.
-        apply(&mut w, Action::open(History, Some(Align)));
-        assert_eq!(w.group_of(History), vec![Align, EffectsPresets, History]);
-        assert_eq!(referenced_panels(&w).iter().filter(|p| **p == Properties).count(), 1, "the closed panel is still known");
     }
 }

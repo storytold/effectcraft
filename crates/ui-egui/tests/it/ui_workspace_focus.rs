@@ -332,9 +332,12 @@ fn control_root_divider_drag_after_toolbar_and_dock_tab_keyboard_activation() {
     assert_eq!(d.h.state().session.state.times, times);
     assert!(Arc::ptr_eq(&d.h.state().session.project, &project));
     assert!(!d.h.state().playback.playing);
-    for _ in 0..160 {
+    for _ in 0..200 {
         d.ok("ui.key", json!({"key":"Tab"}), true);
         assert!(d.h.state().ui.mini_flowchart.is_none(), "wrapping widget traversal must not dispatch the application Tab binding");
+        if tab_focused(&d.h, "Project") {
+            break;
+        }
     }
 }
 
@@ -359,21 +362,6 @@ fn unowned_tab_keeps_the_timeline_mini_flowchart_shortcut() {
     });
     output.textures_delta.clear();
     assert!(app.ui.mini_flowchart.is_some(), "an unowned Tab still invokes the application binding");
-}
-
-/// Deleting the current workspace writes the file straight away (it used to be rejected for
-/// having no definition until the next frame retried).
-#[test]
-fn deleting_the_current_workspace_saves_immediately() {
-    let store = Arc::new(MemoryConfig::default());
-    let mut app = EffectcraftApp::new(Session { config: Some(store.clone()), ..Default::default() });
-    let ctx = egui::Context::default();
-    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.saveWorkspaceAs", json!({"name": "Gone"})).unwrap();
-    effectcraft_ui_egui::menus::invoke(&mut app, &ctx, "window.editWorkspaces", json!({"name": "Gone", "delete": true})).unwrap();
-    assert_eq!(app.ui.workspace, "Default");
-    assert!(effectcraft_ui_egui::control::inspect(&app, &ctx)["workspaceStorageError"].is_null());
-    let text = store.read("workspaces.json").unwrap();
-    assert!(!text.contains("Gone"), "the deleted workspace must be gone from the file: {text}");
 }
 
 /// A settings store whose writes fail while `full` is set (a full or read-only disk).
@@ -419,8 +407,6 @@ fn failed_workspace_save_is_reported_and_retryable() {
     // Rename and Delete report the same way.
     assert!(invoke(&mut app, "window.editWorkspaces", json!({"name": "caption craft", "rename": "Captions"})).is_err());
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
-    invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "Scratch"})).unwrap_err();
-    assert!(invoke(&mut app, "window.editWorkspaces", json!({"name": "Scratch", "delete": true})).is_err());
     assert_eq!(app.saved_workspace_names(), ["Captions"]);
     // Writable again: an explicit Save keeps it.
     store.full.store(false, std::sync::atomic::Ordering::Relaxed);

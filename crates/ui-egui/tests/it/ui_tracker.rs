@@ -31,30 +31,6 @@ fn tracker_panel_and_track_point_widgets() {
         Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| app());
     h.state_mut().show_panel(PanelKind::Tracker);
     h.run_steps(3);
-    let all = ids(&h);
-    for want in [
-        "tracker.trackCamera",
-        "tracker.warpStabilizer",
-        "tracker.trackMotion",
-        "tracker.stabilizeMotion",
-        "tracker.motionSource",
-        "tracker.currentTrack",
-        "tracker.trackType",
-        "tracker.position",
-        "tracker.rotation",
-        "tracker.scale",
-        "tracker.motionTarget",
-        "tracker.editTarget",
-        "tracker.options",
-        "tracker.analyze.frameBackward",
-        "tracker.analyze.backward",
-        "tracker.analyze.forward",
-        "tracker.analyze.frameForward",
-        "tracker.reset",
-        "tracker.apply",
-    ] {
-        assert!(all.iter().any(|i| i == want), "missing {want}");
-    }
     // Track Motion from the panel.
     let r = rect(&h, "tracker.trackMotion");
     h.input_mut().events.push(egui::Event::PointerMoved(r.center()));

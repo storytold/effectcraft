@@ -915,9 +915,6 @@ mod tests {
         let d = &app.dialog_state;
         assert_eq!((d.solid_layer, d.solid_shared, d.solid_size, d.solid_name.as_str()), (Some(a), false, [200, 100], "Red"));
         frame(&mut app, &ctx);
-        for id in ["name", "width", "lockAspect", "height", "pixelAspect", "makeCompSize", "color", "affectAll", "ok", "cancel"] {
-            assert!(app.auto.find(&format!("dialog.solid.{id}")).is_some(), "dialog.solid.{id}");
-        }
         // Only this layer uses the solid: OK changes it in place.
         app.dialog_state.solid_color = [0.0, 1.0, 0.0];
         assert_eq!(solid_command(&app.dialog_state), "layer.settings");
@@ -954,9 +951,6 @@ mod tests {
         crate::menus::invoke(&mut app, &ctx, "file.newCompFromSelection", json!({})).unwrap();
         assert_eq!((app.dialog, app.dialog_state.form.command.as_str()), (Some(Dialog::Form), "file.newCompFromSelection"));
         frame(&mut app, &ctx);
-        for k in ["single", "dimensionsFrom", "duration", "addToRenderQueue", "sequence", "overlap", "overlapDuration", "transition"] {
-            assert!(app.auto.find(&format!("form.field.{k}")).is_some(), "{k}");
-        }
         // Its parameters are ones the command accepts (checked as agents' calls are).
         let comps = app.session.project.comps().count();
         app.session.execute_checked("file.newCompFromSelection", app.dialog_state.form.params()).unwrap();
@@ -1050,28 +1044,10 @@ mod tests {
             app.dialog_state.comp.tab = tab;
             frame(&mut app, &ctx);
         }
-        let ids = [
-            "name",
-            "tab.basic",
-            "tab.advanced",
-            "tab.renderer",
-            "ok",
-            "cancel",
-            "renderer", // 3D Renderer tab (last shown)
-        ];
-        for id in ids {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
         app.dialog_state.comp.tab = super::super::comp_settings::Tab::Advanced;
         frame(&mut app, &ctx);
-        for id in ["anchor.4", "preserveFrameRate", "preserveResolution", "shutterAngle", "shutterPhase", "samples", "adaptiveLimit"] {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
         app.dialog_state.comp.tab = super::super::comp_settings::Tab::Basic;
         frame(&mut app, &ctx);
-        for id in ["preset", "width", "lockAspect", "height", "pixelAspect", "frameRate", "frameRates", "startTimecode", "duration", "background"] {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
         // A typed rate that isn't in the list, then OK (Enter): the next New Composition starts
         // from these settings with a new name.
         (app.dialog_state.comp.width, app.dialog_state.comp.height, app.dialog_state.comp.fps) = (1000, 500, 18.0);

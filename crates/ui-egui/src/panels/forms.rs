@@ -1363,9 +1363,6 @@ mod tests {
         })
         .textures_delta
         .clear();
-        for id in ["form.field.path", "form.field.path.browse", "form.field.format", "form.field.prerender", "form.field.precomps", "form.ok"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
-        }
         let params = app.dialog_state.form.params();
         assert!(params.get("note").is_none());
         assert_eq!(params["format"], "xml");

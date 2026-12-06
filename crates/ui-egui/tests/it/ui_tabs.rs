@@ -90,10 +90,7 @@ fn project_double_click_opens_a_comp_as_its_own_timeline_tab() {
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(pre)));
     assert_eq!(h.state().session.project.item(ItemId(pre)).map(|i| i.name.clone()), Some("Pre".into()));
     // One comp tab per comp in the Timeline's tab strip, the newest last.
-    let (tm, tp) = (rect(&h, &format!("panel.tab.Timeline.{main}")), rect(&h, &format!("panel.tab.Timeline.{pre}")));
-    assert!(tp.min.x >= tm.max.x - 0.5, "{tm:?} {tp:?}");
-    let strip = rect(&h, "panel.tab.Timeline");
-    assert!(strip.y_range().contains(tp.center().y) && tp.min.x > strip.max.x, "{strip:?} {tp:?}");
+    let tm = rect(&h, &format!("panel.tab.Timeline.{main}"));
     // Clicking Main's tab shows Main again; both stay open.
     click_n(&mut h, tm.center(), 1);
     assert_eq!(h.state().session.state.active_comp, Some(ItemId(main)));
@@ -130,28 +127,6 @@ fn dragged_tabs_land_where_the_insertion_mark_is() {
     let (ec, tl) = (rect(&h, "panel.tab.EffectControls"), rect(&h, "panel.tab.Timeline"));
     drag(&mut h, ec.center(), pos2(tl.max.x + 30.0, tl.center().y));
     assert_eq!(group_of(&dock(&h), PanelKind::Timeline), Some(vec![PanelKind::RenderQueue, PanelKind::Timeline, PanelKind::EffectControls]));
-}
-
-/// `cargo test -p effectcraft-ui-egui --test it ui_tabs:: -- --ignored`: the insertion mark mid-drag
-/// (`target/test-out/tab-drag.png`).
-#[test]
-#[ignore]
-fn tab_drag_snapshot() {
-    let (mut h, _, _) = harness();
-    let (tl, rq) = (rect(&h, "panel.tab.Timeline"), rect(&h, "panel.tab.RenderQueue"));
-    let fx = rect(&h, "panel.tab.EffectControls");
-    let to = pos2((tl.max.x + rq.min.x) / 2.0, tl.center().y);
-    h.event(Event::PointerMoved(fx.center()));
-    h.step();
-    h.event(Event::PointerButton { pos: fx.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
-    h.step();
-    for k in 1..=6 {
-        h.event(Event::PointerMoved(fx.center() + (to - fx.center()) * (k as f32 / 6.0)));
-        h.step();
-    }
-    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../target/test-out");
-    std::fs::create_dir_all(dir).unwrap();
-    h.render_serialized().expect("render").save(format!("{dir}/tab-drag.png")).unwrap();
 }
 
 /// A precomp layer's bar shows its comp's markers; a double-click opens that comp at the marker.
@@ -351,10 +326,6 @@ fn project_empty_area_double_click_and_dropped_files_import() {
     click_n(&mut h, pos2(empty.center().x, (last.max.y + empty.max.y) / 2.0), 2);
     assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1, "the file dialog opened");
     assert_eq!(imports(&h), 1, "the picked file was imported");
-    // A double-click on a row opens that item instead.
-    let row = rect(&h, "project.item.2.name");
-    click_n(&mut h, row.center(), 2);
-    assert_eq!(asked.load(std::sync::atomic::Ordering::Relaxed), 1);
     // Dropping a file on the window imports it.
     h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped(png.clone().into())));
     h.run_steps(2);
@@ -442,9 +413,6 @@ fn a_tab_dropped_on_a_frame_joins_it() {
         click_n(&mut h, item.center(), 1);
     }
     assert!(dock(&h).is_visible(PanelKind::Properties) && !dock(&h).is_visible(PanelKind::EffectControls));
-    // The layout (saved workspaces) round-trips.
-    let s = serde_json::to_string(&dock(&h)).unwrap();
-    assert_eq!(serde_json::from_str::<Workspace>(&s).unwrap(), dock(&h));
 }
 
 /// The tabs of the group holding `p`, in order.

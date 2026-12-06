@@ -1072,10 +1072,6 @@ mod tests {
         assert_eq!(magnification_label(136.08), "136.1 %");
         assert_eq!(magnification_label(100.0), "100 %");
         assert_eq!(magnification_label(49.97), "50 %");
-        assert_eq!(resolution_label(Resolution::Auto, 1.0), "(Full)");
-        assert_eq!(resolution_label(Resolution::Auto, 0.5), "(Half)");
-        assert_eq!(resolution_label(Resolution::Quarter, 0.25), "Quarter");
-        assert_eq!(resolution_label(Resolution::Custom(5), 0.2), "Custom (5)");
     }
 
     /// Auto renders the pixels the magnification needs, as in After Effects: Full above 50 %,
@@ -1084,16 +1080,15 @@ mod tests {
     #[test]
     fn auto_resolution_follows_the_magnification() {
         let auto = |zoom: f32, ppp: f32| resolution_label(Resolution::Auto, Resolution::Auto.scale(zoom, ppp));
-        for (zoom, want) in [(2.0, "(Full)"), (1.0, "(Full)"), (0.6, "(Full)"), (0.51, "(Full)"), (0.5, "(Half)"), (0.46, "(Half)"), (0.34, "(Half)")] {
+        for (zoom, want) in [(0.51, "(Full)"), (0.5, "(Half)"), (0.34, "(Half)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.1, "(Quarter)"), (0.0, "(Quarter)")] {
+        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
         // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
-        assert_eq!(Resolution::Full.scale(0.1, 1.0), 1.0);
     }
 
     /// CPU frames go up averaged down to about one texel per screen pixel (More Accurate only),

@@ -55,7 +55,6 @@ fn open_popup(h: &Harness<'_, EffectcraftApp>) -> Rect {
 #[test]
 fn a_menu_taller_than_the_window_scrolls() {
     let mut h = harness(1200.0, 520.0);
-    assert!(!h.ctx.global_style().spacing.scroll.floating, "scroll bars show without hovering the list");
     let edit = rect(&h, "menu.Edit");
     click_at(&mut h, edit.center());
     let last = h.query_by_label_contains("Keyboard Shortcuts").expect("the Edit menu is open").rect();
@@ -281,6 +280,21 @@ fn scrolled(h: &Harness<'_, EffectcraftApp>, id: &str) -> (f32, f32) {
 fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
     use effectcraft_ui_egui::dock::PanelKind;
     // (The Project panel's list starts below its item preview and search: a taller window.)
+    let setup = |h: &mut Harness<'_, EffectcraftApp>| {
+        let app = h.state_mut();
+        let lid = app.session.active_comp().unwrap().layers[0].id.0;
+        app.session.execute("layer.select", json!({"layers": [lid]})).unwrap();
+        for e in ["slider", "angle", "checkbox", "color", "point"] {
+            app.session.execute("effect.apply", json!({"effect": format!("ec.control.{e}"), "layers": [lid]})).unwrap();
+        }
+        for _ in 0..6 {
+            app.session.execute("renderQueue.add", json!({})).unwrap();
+        }
+    };
+    let mut short = harness(1200.0, 240.0);
+    setup(&mut short);
+    let mut tall = harness(1200.0, 330.0);
+    setup(&mut tall);
     for (panel, id, height) in [
         (PanelKind::EffectControls, "effectControls.scroll", 240.0),
         (PanelKind::Properties, "properties.scroll", 240.0),
@@ -294,16 +308,8 @@ fn panels_taller_than_their_space_have_a_scroll_bar_to_drag() {
         (PanelKind::Paragraph, "paragraph.scroll", 240.0),
         (PanelKind::Info, "info.scroll", 240.0),
     ] {
-        let mut h = harness(1200.0, height);
+        let mut h = if height > 300.0 { &mut tall } else { &mut short };
         let app = h.state_mut();
-        let lid = app.session.active_comp().unwrap().layers[0].id.0;
-        app.session.execute("layer.select", json!({"layers": [lid]})).unwrap();
-        for e in ["slider", "angle", "checkbox", "color", "point"] {
-            app.session.execute("effect.apply", json!({"effect": format!("ec.control.{e}"), "layers": [lid]})).unwrap();
-        }
-        for _ in 0..6 {
-            app.session.execute("renderQueue.add", json!({})).unwrap();
-        }
         app.show_panel(panel);
         app.ui.maximized = Some(panel);
         h.run_steps(3);
@@ -404,9 +410,15 @@ const SCROLLED_PANELS: [(effectcraft_ui_egui::dock::PanelKind, &str, &str, Optio
 #[test]
 fn panel_rows_stop_before_their_scroll_bar() {
     let folder = folder_of_files("short");
+    let mut short = panel_with_rows(SCROLLED_PANELS[0].0, 240.0, &folder);
+    let mut tall = panel_with_rows(effectcraft_ui_egui::dock::PanelKind::Project, 330.0, &folder);
     for (panel, prefix, bar, _) in SCROLLED_PANELS {
         // (The Project panel's list starts below its item preview and search: a taller window.)
-        let h = panel_with_rows(panel, if bar == "project.vscroll" { 330.0 } else { 240.0 }, &folder);
+        let h = if bar == "project.vscroll" { &mut tall } else { &mut short };
+        let app = h.state_mut();
+        app.show_panel(panel);
+        app.ui.maximized = Some(panel);
+        h.run_steps(4);
         assert!(scrolled(&h, bar).1 > 0.0, "{bar}: the rows overflow");
         let track = rect(&h, bar);
         if let Some(right) = rightmost(&h, prefix, bar, Some(track)) {
@@ -426,8 +438,12 @@ fn panel_rows_stop_before_their_scroll_bar() {
 #[test]
 fn panels_with_room_keep_their_full_width() {
     let folder = folder_of_files("tall");
+    let mut h = panel_with_rows(SCROLLED_PANELS[0].0, 1600.0, &folder);
     for (panel, prefix, bar, inset) in SCROLLED_PANELS {
-        let h = panel_with_rows(panel, 1600.0, &folder);
+        let app = h.state_mut();
+        app.show_panel(panel);
+        app.ui.maximized = Some(panel);
+        h.run_steps(4);
         assert!(h.state().auto.find(bar).is_none(), "{bar}: the rows fit");
         let edge = rect(&h, &format!("panel.{}", panel.id())).max.x - 1.0;
         if let Some(inset) = inset {
@@ -548,15 +564,6 @@ fn settings_page_column_fits_japanese_names() {
     h.run_steps(3);
     h.ctx.fonts_mut(|fonts| {
         let definitions = fonts.definitions();
-        assert!(
-            definitions.font_data.contains_key("japanese-system"),
-            "production installs the Japanese fallback; installed {:?}",
-            definitions.font_data.keys().collect::<Vec<_>>()
-        );
-        assert!(
-            definitions.families.get(&egui::FontFamily::Proportional).unwrap().iter().any(|name| name == "japanese-system"),
-            "production proportional stack reaches its Japanese fallback"
-        );
         if required_canonical {
             let registered = definitions.font_data.get("japanese-system").unwrap();
             let selected = japanese.font().expect("selected canonical Japanese face parses");

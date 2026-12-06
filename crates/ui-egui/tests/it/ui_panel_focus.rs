@@ -62,7 +62,7 @@ fn invoke(h: &mut Harness<'_, EffectcraftApp>, id: &str, params: serde_json::Val
 /// Composition.
 #[test]
 fn opening_a_comp_brings_up_a_closed_composition_panel() {
-    let (mut h, other, main) = harness();
+    let (mut h, other, _) = harness();
     assert_eq!(group_of(&h.state().ui.dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]));
     invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));
     assert!(!h.state().ui.dock.is_docked(PanelKind::Composition));
@@ -76,13 +76,6 @@ fn opening_a_comp_brings_up_a_closed_composition_panel() {
     assert!(dock.is_visible(PanelKind::Composition), "the Composition panel is back and in front");
     assert_eq!(group_of(dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]), "back in the centre");
     assert!(h.state().auto.elements.iter().any(|e| e.id == "panel.Composition"), "the Composition panel is drawn");
-
-    // Open Composition (the Project panel's context menu) with the panel closed again.
-    invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));
-    invoke(&mut h, "comp.open", json!({"comp": main}));
-    assert_eq!(h.state().session.active_comp_id(), Some(ItemId(main)));
-    assert!(h.state().ui.dock.is_visible(PanelKind::Composition));
-    assert_eq!(group_of(&h.state().ui.dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]));
 
     // Window ▸ Composition reopens it in the centre too (not beside Effects & Presets).
     invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));

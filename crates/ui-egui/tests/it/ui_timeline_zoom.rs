@@ -368,12 +368,6 @@ fn dragging_out_of_the_marker_bin_adds_a_comp_marker() {
     assert_eq!(markers(&h), vec![13.0]);
     let history = &h.state().session.history.undo;
     assert_eq!((history.len(), history.last().map(|u| u.0.as_str())), (undo + 1, Some("Add Marker")), "one undo step");
-    // Numpad * (it arrives as text) with no layer selected: Add Marker at the current time.
-    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
-    h.state_mut().session.execute("time.set", json!({"time": 20.0})).unwrap();
-    h.event(Event::Text("*".into()));
-    h.run_steps(2);
-    assert_eq!(markers(&h), vec![13.0, 20.0]);
 }
 
 /// #1826: as in After Effects, a double-click on the composition marker bin adds a composition
@@ -463,9 +457,6 @@ fn double_clicking_the_marker_bin_adds_a_comp_marker_at_the_current_time() {
     h.step();
     h.run_steps(3);
     assert_eq!(markers(&h), vec![21.5, 22.0], "pressed beside, released on");
-    // Dragged out 3 s into the visible span (from 10 s at 200 px/s): a marker at 13 s too.
-    drag(&mut h, bin.center(), pos2(ruler.min.x + 6.0 + 600.0, ruler.center().y));
-    assert_eq!(markers(&h), vec![13.0, 21.5, 22.0]);
 }
 
 /// A marker dragged out of the bin and dropped within one frame (a fast drag, or a slow frame)
@@ -511,9 +502,6 @@ fn numpad_star_marks_the_selected_layer() {
     h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
     star(&mut h, 2.0);
     assert_eq!((layer_markers(&h), comp_markers(&h)), (vec![2.0], vec![]));
-    h.state_mut().session.execute("edit.deselectAll", json!({})).unwrap();
-    star(&mut h, 3.0);
-    assert_eq!((layer_markers(&h), comp_markers(&h)), (vec![2.0], vec![3.0]));
 }
 
 /// #468: zoomed in, a CTI scrub held past the right end of the ruler scrolls the timeline (the

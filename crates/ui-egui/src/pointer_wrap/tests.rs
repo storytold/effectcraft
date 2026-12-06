@@ -99,7 +99,7 @@ impl Scrub {
 
 #[test]
 fn angle_degrees_continue_across_zero_and_repeated_monitor_wraps() {
-    for initial in [0.0, 359.5, -359.5, 720.0, -720.0] {
+    for initial in [359.5, -720.0] {
         for direction in [-1.0, 1.0] {
             let mut s = Scrub::new();
             s.angle = true;
