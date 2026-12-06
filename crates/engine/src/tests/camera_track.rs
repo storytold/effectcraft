@@ -302,7 +302,7 @@ fn invalidation_resolve_cancel_and_undo() {
     if s.is_camera_analyzing() {
         assert!(banner.unwrap().starts_with("Analyzing in background (step 1 of 2)"));
     }
-    s.execute("camera.cancel", json!({})).ok();
+    s.execute("camera.cancel", json!({})).unwrap();
     let t0 = std::time::Instant::now();
     while s.camera_job.is_some() {
         assert!(t0.elapsed().as_secs() < 120);

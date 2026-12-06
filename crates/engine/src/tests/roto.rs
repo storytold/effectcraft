@@ -561,7 +561,7 @@ fn object_matte_background_job_cancel_and_freeze() {
     let r = s.execute_checked("objectMatte.propagate", json!({"layer": clip.0, "effect": uid})).unwrap();
     assert_eq!(r["frames"], 25);
     assert!(!s.roto_pending.contains(&(cid, clip, uid)));
-    let _ = s.execute("roto.cancel", json!({}));
+    s.execute("roto.cancel", json!({})).unwrap();
     wait_done(&mut s);
     assert!(toast(&s, "Object Matte: stopped"), "{:?}", s.events);
     let st = status(&mut s);
