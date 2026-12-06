@@ -58,9 +58,15 @@ fn read_saved(dir: &Path) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
-/// EffectCraft's own consent saved in `dir` ([`CONSENT_KEY`]): only a saved `true` lets agents in.
+/// EffectCraft's own consent saved in `dir` ([`CONSENT_KEY`]), off when nothing is saved. As in
+/// PhotoCraft, settings saved before the key existed with a usable Control Port (1 to 65535) read
+/// as on; a saved value always wins.
 pub fn read_consent(dir: &Path) -> bool {
-    read_saved(dir).and_then(|saved| saved.get(CONSENT_KEY).and_then(Value::as_bool)).unwrap_or(false)
+    let Some(saved) = read_saved(dir) else { return false };
+    match saved.get(CONSENT_KEY) {
+        Some(value) => value.as_bool().unwrap_or(false),
+        None => saved.get("controlPort").and_then(Value::as_u64).is_some_and(|p| (1..=65535).contains(&p)),
+    }
 }
 
 /// The agent settings saved in `dir`; the defaults when nothing is saved or the file can't be

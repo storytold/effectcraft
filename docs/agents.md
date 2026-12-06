@@ -47,7 +47,9 @@ While it is on:
   without a file comes back inline. A project an agent opens reads its footage only inside the
   agent folders: footage outside them shows as missing until you open a project yourself. A folder
   that can't be used means no file access, never unrestricted access. The `agent_folders` tool
-  names the folders the session really uses. Agents can't change the agent settings; only you can.
+  names the folders the session really uses. Only you can change the agent settings, by hand in
+  the window: a request over the agent link or the `--control` channel, or input either of them
+  queued, can't turn on Allow Agent Control or change the Control Port.
   `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
   they must pass both those and the window's agent folders.
 - **Settings › AI Agents** has Allow Agent Control and Control Port (0 picks a free port). These
