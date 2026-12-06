@@ -298,7 +298,9 @@ mod tests {
         paths.sort();
         for path in paths {
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let _ = both_aepx(&bytes, &path.display().to_string());
+            if let Err(e) = both_aepx(&bytes, &path.display().to_string()) {
+                panic!("{}: {e}", path.display());
+            }
         }
     }
 }
