@@ -59,6 +59,187 @@ const RED: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
 const GREEN: [f64; 4] = [0.0, 1.0, 0.0, 1.0];
 
 #[test]
+fn stroke_composite_changes_the_render_with_fixed_contents_order() {
+    let draw = |composite: Option<u32>, move_stroke: bool| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let mut stroke = build::shape_stroke(ids, RED, 16.0);
+            if let Some(value) = composite {
+                set(&mut stroke, "composite", Value::Enum(value));
+            }
+            if move_stroke { vec![rect, stroke, fill] } else { vec![rect, fill, stroke] }
+        });
+        frame(&p, cid)
+    };
+    let default = draw(None, false);
+    let below = draw(Some(0), false);
+    let above = draw(Some(1), false);
+    assert!(default.data == below.data, "the default remains Below Previous");
+    assert!(below.get(24, 50)[2] > 0.99, "Fill covers the inner half of a Below stroke");
+    assert!(above.get(24, 50)[0] > 0.99, "Above puts the stroke over the fill: {:?}", above.get(24, 50));
+    assert!(above.data == draw(None, true).data, "Composite is the paint-order override, without moving Contents");
+    for img in [&below, &above] {
+        assert!(img.get(50, 50)[2] > 0.99, "the centre stays filled");
+        assert!(img.get(16, 50)[0] > 0.99, "the outer half stays stroked");
+    }
+}
+
+#[test]
+fn composite_is_shared_by_fill_and_gradient_stroke_paint() {
+    for gradient in [false, true] {
+        let draw = |above: bool, moved: bool| {
+            let (p, cid) = shape_comp_sized(100, 100, |ids| {
+                let rect = build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0);
+                let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+                let stroke = if gradient {
+                    let colors =
+                        Gradient { colors: vec![(0.0, RED.map(|v| v as f32)), (1.0, GREEN.map(|v| v as f32))], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+                    build::shape_gradient_stroke(ids, false, [-30.0, 0.0], [30.0, 0.0], colors, 16.0)
+                } else {
+                    build::shape_stroke(ids, RED, 16.0)
+                };
+                let (previous, mut paint) = if gradient { (fill, stroke) } else { (stroke, fill) };
+                set(&mut paint, "composite", Value::Enum(u32::from(above)));
+                if moved { vec![rect, paint, previous] } else { vec![rect, previous, paint] }
+            });
+            frame(&p, cid)
+        };
+        let (below, above) = (draw(false, false), draw(true, false));
+        assert!(below.data != above.data, "gradient stroke={gradient}: Composite must change the frame");
+        assert!(above.data == draw(false, true).data, "the same override applies to the exposed paint property");
+    }
+}
+
+#[test]
+fn composite_does_not_promote_parent_paint_over_a_nested_group() {
+    for own_fill in [false, true] {
+        let draw = |above: bool| {
+            let (p, cid) = shape_comp_sized(100, 100, |ids| {
+                let rect = build::shape_rect(ids, if own_fill { [12.0, 12.0] } else { [60.0, 60.0] }, if own_fill { [-26.0, 0.0] } else { [0.0; 2] }, 0.0);
+                let fill = build::shape_fill(ids, GREEN);
+                let mut items = vec![build::shape_group(ids, "Nested paint", vec![rect, fill])];
+                if own_fill {
+                    items.push(build::shape_rect(ids, [60.0, 60.0], [0.0; 2], 0.0));
+                    items.push(build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]));
+                }
+                let mut stroke = build::shape_stroke(ids, RED, 16.0);
+                set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+                items.push(stroke);
+                items
+            });
+            frame(&p, cid)
+        };
+        let (below, above) = (draw(false), draw(true));
+        assert!(above.get(24, 50)[1] > 0.99, "nested paint retains its stacking position");
+        assert_eq!(below.get(24, 50), above.get(24, 50));
+        if own_fill {
+            assert!(below.get(76, 50)[2] > 0.99 && above.get(76, 50)[0] > 0.99, "only the parent's previous paint is overridden");
+        } else {
+            assert!(below.data == above.data, "there is no previous paint in the parent group");
+        }
+    }
+}
+
+#[test]
+fn stroke_composite_finds_noncontiguous_previous_paint_in_its_group() {
+    let draw = |above: bool| {
+        let (p, cid) = shape_comp(|ids| {
+            let rect = build::shape_rect(ids, [40.0, 40.0], [-40.0, 0.0], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let other_rect = build::shape_rect(ids, [20.0, 20.0], [50.0, 0.0], 0.0);
+            let other_fill = build::shape_fill(ids, GREEN);
+            let group = build::shape_group(ids, "Disjoint nested group", vec![other_rect, other_fill]);
+            let mut stroke = build::shape_stroke(ids, RED, 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            vec![rect, fill, group, stroke]
+        });
+        frame(&p, cid)
+    };
+    let (below, above) = (draw(false), draw(true));
+    assert!(below.get(42, 50)[2] > 0.99 && above.get(42, 50)[0] > 0.99, "the earlier local Fill remains Previous across a nested group");
+    assert_eq!(below.get(150, 50), above.get(150, 50));
+    assert!(above.get(150, 50)[1] > 0.99, "the nested group's disjoint interior stays painted");
+}
+
+#[test]
+fn stroke_composite_changes_paint_inside_and_after_repeaters() {
+    let draw = |above: bool, stroke_first: bool, copy_composite: u32| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let mut items = vec![build::shape_rect(ids, [20.0, 40.0], [-15.0, 0.0], 0.0), build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0])];
+            let mut stroke = build::shape_stroke(ids, RED, 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            let mut repeater = build::shape_repeater(ids, 2.0, [30.0, 0.0]);
+            set(&mut repeater, "composite", Value::Enum(copy_composite));
+            if stroke_first {
+                items.extend([stroke, repeater]);
+            } else {
+                items.extend([repeater, stroke]);
+            }
+            items
+        });
+        frame(&p, cid)
+    };
+    for copies in [0, 1] {
+        for before in [false, true] {
+            let (below, above) = (draw(false, before, copies), draw(true, before, copies));
+            for x in [27, 57] {
+                assert!(below.get(x, 50)[2] > 0.99 && above.get(x, 50)[0] > 0.99, "stroke before repeater={before}, copy Composite={copies}, x={x}");
+            }
+            assert!(below.data.iter().zip(&above.data).all(|(a, b)| (a[3] - b[3]).abs() < 1e-6), "paint order preserves the repeated geometry");
+        }
+    }
+}
+
+#[test]
+fn stroke_composite_preserves_existing_repeater_copy_order() {
+    let draw = |copies: u32, stroke_above: bool| {
+        let (p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [40.0, 40.0], [-10.0, 0.0], 0.0);
+            let colors = Gradient { colors: vec![(0.0, RED.map(|v| v as f32)), (1.0, GREEN.map(|v| v as f32))], opacities: vec![(0.0, 1.0), (1.0, 1.0)] };
+            let fill = build::shape_gradient_fill(ids, false, [-30.0, 0.0], [10.0, 0.0], colors);
+            let mut stroke = build::shape_stroke(ids, [0.0, 0.0, 1.0, 1.0], 8.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(stroke_above)));
+            let mut repeater = build::shape_repeater(ids, 2.0, [20.0, 0.0]);
+            set(&mut repeater, "composite", Value::Enum(copies));
+            vec![rect, fill, stroke, repeater]
+        });
+        frame(&p, cid).get(50, 50)
+    };
+    let first = draw(0, false);
+    let second = draw(1, false);
+    // This point lies inside both copies, away from either stroke. The shifted
+    // gradient makes their order visible independently of Stroke Composite.
+    assert!((first[0] - second[0]).abs() > 0.2);
+    assert_eq!(first, draw(0, true));
+    assert_eq!(second, draw(1, true));
+}
+
+#[test]
+fn stroke_composite_keeps_group_and_layer_transforms() {
+    let draw = |above: bool, moved: bool| {
+        let (mut p, cid) = shape_comp_sized(100, 100, |ids| {
+            let rect = build::shape_rect(ids, [60.0, 40.0], [0.0; 2], 0.0);
+            let fill = build::shape_fill(ids, [0.0, 0.0, 1.0, 1.0]);
+            let mut stroke = build::shape_stroke(ids, RED, 12.0);
+            set(&mut stroke, "composite", Value::Enum(u32::from(above)));
+            let mut group = build::shape_group(ids, "Transformed", if moved { vec![rect, stroke, fill] } else { vec![rect, fill, stroke] });
+            set(&mut group, "transform/position", Value::Vec2([12.0, -3.0]));
+            set(&mut group, "transform/scale", Value::Vec2([120.0, 80.0]));
+            set(&mut group, "transform/rotation", Value::Scalar(19.0));
+            vec![group]
+        });
+        let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+        set(&mut layer.props, "transform/position", Value::Vec2([45.0, 55.0]));
+        set(&mut layer.props, "transform/rotation", Value::Scalar(-7.0));
+        frame(&p, cid)
+    };
+    let above = draw(true, false);
+    assert!(above.data != draw(false, false).data, "Composite changes the transformed paint overlap");
+    assert!(above.data == draw(false, true).data, "only stacking changes in the transformed group");
+}
+
+#[test]
 fn merge_add_feeds_fill_below_and_drops_paint_above() {
     let (p, cid) = shape_comp(|ids| {
         vec![
@@ -76,22 +257,101 @@ fn merge_add_feeds_fill_below_and_drops_paint_above() {
     assert!((coverage(&img) - 80.0 * 40.0).abs() < 20.0, "{}", coverage(&img));
 }
 
-/// #1174: Adding Merge Paths to a shape layer's Contents, after the group that holds the
-/// shape and its paint, erased the render. The merge drops paints above it *in its group* —
-/// not paint that belongs to a group above it.
+/// A shape layer's Contents of two whole groups, each with its own red fill, and a Merge Paths in
+/// `mode`, with a green fill below it if `fill`. The rectangles span x 70..110 (on top) and 90..130.
+fn merged_groups(mode: u32, fill: bool) -> Image {
+    let (p, cid) = shape_comp(|ids| {
+        let (r1, f1) = (build::shape_rect(ids, [40.0, 40.0], [-10.0, 0.0], 0.0), build::shape_fill(ids, RED));
+        let (r2, f2) = (build::shape_rect(ids, [40.0, 40.0], [10.0, 0.0], 0.0), build::shape_fill(ids, RED));
+        let mut items = vec![
+            build::shape_group(ids, "Group 1", vec![r1, f1]),
+            build::shape_group(ids, "Group 2", vec![r2, f2]),
+            op(ids, "merge", &[("mode", Value::Enum(mode))]),
+        ];
+        if fill {
+            items.push(build::shape_fill(ids, GREEN));
+        }
+        items
+    });
+    frame(&p, cid)
+}
+
+/// #2175: Merge Paths below whole groups merges them. Their paths go into the merge and their own
+/// paints stop rendering, so the paint below it alone paints the result, in every mode.
 #[test]
-fn merge_paths_below_a_group_keeps_the_group_paint() {
-    for mode in [0u32, 1] {
+fn merge_paths_below_groups_merges_them_in_every_mode() {
+    // Mode, area, and whether the top rectangle's own part, the overlap and the other's own part
+    // are covered.
+    let cases = [
+        (0, 60.0 * 40.0, [true, true, true]),
+        (1, 60.0 * 40.0, [true, true, true]),
+        (2, 20.0 * 40.0, [true, false, false]),
+        (3, 20.0 * 40.0, [false, true, false]),
+        (4, 40.0 * 40.0, [true, false, true]),
+    ];
+    for (mode, area, covered) in cases {
+        let img = merged_groups(mode, true);
+        assert!((coverage(&img) - area).abs() < 20.0, "mode {mode}: {}", coverage(&img));
+        for (x, inside) in [80, 100, 120].into_iter().zip(covered) {
+            let c = img.get(x, 50);
+            assert_eq!(c[3] > 0.99, inside, "mode {mode} at x {x}: {c:?}");
+            assert!(c[0] < 0.01, "mode {mode} at x {x}: the groups' red does not render: {c:?}");
+        }
+    }
+}
+
+/// A Merge Paths with no paint below it paints nothing: the paint above it, in the groups too, has
+/// gone with its paths into the merge. Add ▸ Merge Paths adds the paint (#2175).
+#[test]
+fn merge_paths_with_no_paint_below_renders_nothing() {
+    for mode in 0..5 {
+        assert_eq!(coverage(&merged_groups(mode, false)), 0.0, "mode {mode}");
+    }
+}
+
+/// #1174, for projects saved before #2175: a Merge Paths below a group that holds the shape and its
+/// paint kept the group's paint rendering. Saved that way (Mode alone, no Keep Group Paint), and
+/// opened (Keep Group Paint added on), the group rectangle still renders, also with a paint above
+/// the merge in its own group, which it drops as it did.
+#[test]
+fn merge_paths_saved_before_2175_keeps_the_group_paint() {
+    for (mode, opened) in [(0u32, false), (1, false), (0, true), (1, true)] {
         let (p, cid) = shape_comp(|ids| {
             let rect = build::shape_rect(ids, [40.0, 40.0], [0.0, 0.0], 0.0);
             let fill = build::shape_fill(ids, RED);
-            vec![build::shape_group(ids, "Group 1", vec![rect, fill]), op(ids, "merge", &[("mode", Value::Enum(mode))])]
+            let mut contents = ids.group("contents", "Contents");
+            contents.children.push(build::shape_group(ids, "Group 1", vec![rect, fill]).into());
+            contents.children.push(build::shape_rect(ids, [20.0, 20.0], [60.0, 0.0], 0.0).into());
+            contents.children.push(build::shape_fill(ids, GREEN).into());
+            let mut merge = op(ids, "merge", &[("mode", Value::Enum(mode))]);
+            merge.children.retain(|c| c.match_id() != build::MERGE_KEEP_GROUP_PAINT);
+            contents.children.push(merge.into());
+            if opened {
+                assert!(build::upgrade_shape_contents(ids, &mut contents));
+                let merge = contents.groups().find(|g| g.match_id == "merge").unwrap();
+                assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(true));
+                assert!(!build::upgrade_shape_contents(ids, &mut contents), "once");
+            }
+            contents.groups().cloned().collect()
         });
         let img = frame(&p, cid);
         let c = img.get(100, 50);
-        assert!(c[0] > 0.99 && c[1] < 0.01 && c[3] > 0.99, "mode {mode}: group rectangle must still render, got {c:?}");
-        assert!((coverage(&img) - 40.0 * 40.0).abs() < 20.0, "mode {mode}: {}", coverage(&img));
+        assert!(c[0] > 0.99 && c[1] < 0.01 && c[3] > 0.99, "mode {mode}, opened {opened}: group rectangle must still render, got {c:?}");
+        assert!((coverage(&img) - 40.0 * 40.0).abs() < 20.0, "mode {mode}, opened {opened}: {}", coverage(&img));
+        assert!(alpha(&img, 160, 50) < 0.01, "mode {mode}, opened {opened}: the Fill above the merge in its own group is dropped");
     }
+}
+
+/// A Merge Paths made now has Keep Group Paint off and isn't upgraded: the saved-project
+/// compatibility above leaves new merges alone (#2175).
+#[test]
+fn new_merge_paths_has_keep_group_paint_off() {
+    let mut next = 1;
+    let mut ids = Ids(&mut next);
+    let merge = build::shape_simple_op(&mut ids, "merge").unwrap();
+    assert_eq!(merge.get(build::MERGE_KEEP_GROUP_PAINT).unwrap().value, Value::Bool(false));
+    let mut contents = ids.group("contents", "Contents").with(merge);
+    assert!(!build::upgrade_shape_contents(&mut ids, &mut contents));
 }
 
 #[test]

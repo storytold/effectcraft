@@ -16,6 +16,7 @@ fn zoom_steps_land_on_whole_screen_magnifications() {
 #[test]
 fn shortcut_passes_share_frame_start_modifiers() {
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let mut starts = Vec::new();
     let mut output = ctx.run_ui(egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::SHIFT)], ..Default::default() }, |ui| {
         let ctx = ui.ctx();
@@ -84,6 +85,7 @@ fn ctrl_backslash_maximizes_or_restores_the_window() {
     assert!(m.command && k == egui::Key::Backslash, "{m:?} {k:?}");
     assert!(bindings(&app.session).iter().any(|b| (b.0, b.1) == (m, k) && b.2 == "window.maximizeApp"));
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let run = |app: &mut EffectcraftApp, maximized: bool| {
         let input = egui::RawInput {
             viewports: std::iter::once((egui::ViewportId::ROOT, egui::ViewportInfo { maximized: Some(maximized), ..Default::default() })).collect(),
@@ -226,6 +228,100 @@ fn c_cycles_the_camera_tools() {
         seen.push(app.ui.tool);
     }
     assert_eq!(seen, [Tool::Orbit, Tool::PanCamera, Tool::Dolly, Tool::Orbit]);
+}
+
+/// Each camera tool's command and `mode` (what the viewer sends while dragging) run in the
+/// engine and move a 3D view as the tool's name says (#2586).
+#[test]
+fn every_camera_tool_runs_its_engine_variant() {
+    use effectcraft_render::three_d::View3D;
+    let d = |a: [f64; 3], b: [f64; 3]| ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+    let tools: Vec<Tool> = Tool::ALL.into_iter().filter(|t| t.is_camera()).collect();
+    assert_eq!(tools.len(), 8);
+    for tool in tools {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
+        let cid = s.active_comp_id().unwrap();
+        let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
+        s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [400, 120, 200]})).unwrap();
+        s.execute("view.3d.custom1", json!({})).unwrap();
+        let cam = |s: &effectcraft_engine::Session| s.state.views3d[&cid].cam(View3D::Custom1, 640.0, 360.0);
+        let c0 = cam(&s);
+        let (id, mode) = tool.camera_command().unwrap();
+        let mut p = match id {
+            "camera.orbit" => json!({"yaw": 20, "pitch": -5}),
+            "camera.pan" => json!({"dx": 30, "dy": 10}),
+            _ => json!({"amount": 1.0e7}),
+        };
+        p["mode"] = json!(mode);
+        p["cursor"] = json!([400.0, 120.0]);
+        let r = s.execute(id, p).unwrap_or_else(|e| panic!("{tool:?}: {e}"));
+        let c1 = cam(&s);
+        let pivot = r["pivot"].as_array().map(|a| [a[0].as_f64().unwrap(), a[1].as_f64().unwrap(), a[2].as_f64().unwrap()]);
+        match tool {
+            Tool::OrbitTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && d(c1.eye, c0.eye) > 1.0, "{tool:?}");
+            }
+            Tool::PanTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::DollyTarget => {
+                assert!(pivot.is_none(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) < 1e-9 && (d(c1.eye, c1.poi) - 1.0).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::Orbit | Tool::OrbitScene => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                if tool == Tool::OrbitScene {
+                    assert!(d(pv, [400.0, 120.0, 200.0]) < 1e-6, "{pv:?}");
+                }
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+                assert!((d(c1.eye, pv) - d(c0.eye, pv)).abs() < 1e-6, "{tool:?}");
+            }
+            Tool::PanCamera => {
+                assert!(pivot.is_some(), "{tool:?}");
+                assert!(d(c1.poi, c0.poi) > 1.0, "{tool:?}");
+            }
+            Tool::Dolly => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!(d(c1.eye, pv) > 1.0e6, "Dolly Towards Cursor goes on past the point");
+            }
+            Tool::DollyToCursor => {
+                let pv = pivot.unwrap_or_else(|| panic!("{tool:?}: no pivot"));
+                assert!((d(c1.eye, pv) - 1.0).abs() < 1e-6, "Dolly to Cursor stops short of the point");
+            }
+            other => panic!("not a camera tool: {other:?}"),
+        }
+    }
+}
+
+/// C and 1 / 2 / 3 pick each camera slot's variant as its flyout last left it (#2586).
+#[test]
+fn camera_keys_keep_each_slots_variant() {
+    let ctx = egui::Context::default();
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.ui.tool = Tool::Selection;
+    app.ui.slot_tools[3] = Tool::OrbitScene;
+    app.ui.slot_tools[4] = Tool::PanTarget;
+    app.ui.slot_tools[5] = Tool::DollyToCursor;
+    let mut seen = vec![];
+    for _ in 0..4 {
+        invoke(&mut app, &ctx, "tool.camera", json!({})).unwrap();
+        seen.push(app.ui.tool);
+    }
+    assert_eq!(seen, [Tool::OrbitScene, Tool::PanTarget, Tool::DollyToCursor, Tool::OrbitScene]);
+    app.ui.slot_tools[5] = Tool::DollyTarget;
+    for (id, tool) in [("tool.dolly", Tool::DollyTarget), ("tool.panCamera", Tool::PanTarget), ("tool.orbit", Tool::OrbitScene)] {
+        invoke(&mut app, &ctx, id, json!({})).unwrap();
+        assert_eq!(app.ui.tool, tool, "{id}");
+    }
+    // Every variant is reachable by name, as the control channel selects tools.
+    for tool in [Tool::OrbitScene, Tool::OrbitTarget, Tool::PanTarget, Tool::DollyToCursor, Tool::DollyTarget] {
+        invoke(&mut app, &ctx, &format!("tool.{tool:?}"), json!({})).unwrap();
+        assert_eq!(app.ui.tool, tool);
+    }
 }
 
 #[test]
@@ -408,6 +504,7 @@ fn file_dialogs_block_floating_windows_only_while_up() {
     use std::sync::{Arc, Mutex};
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
     let queue = pending.clone();
     app.hooks.file_dialog_async = Some(Box::new(move |_dialog, done| queue.lock().unwrap().push(done)));
@@ -448,6 +545,41 @@ fn file_dialogs_block_floating_windows_only_while_up() {
     assert!(blocked(&mut app, false, 13.1), "a later dialog blocks again");
 }
 
+/// While a native file dialog is up, the Edit menu is disabled on macOS so the OS hands Cmd+A
+/// to the dialog instead of selecting in the Project panel behind it (#1986). Elsewhere the
+/// menu stays as it was.
+#[test]
+fn edit_menu_is_disabled_while_a_file_dialog_is_open() {
+    use std::sync::{Arc, Mutex};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    app.session.execute("file.openDemoProject", json!({})).unwrap();
+    app.ui.focused = PanelKind::Project;
+    let ctx = egui::Context::default();
+    let entries = effectcraft_engine::menus::entries();
+    let select_all = entries.iter().map(|(_, e)| e).find(|e| e.command == "edit.selectAll").expect("Select All is in the menu");
+    let import = entries.iter().map(|(_, e)| e).find(|e| e.command == "file.import").expect("Import is in the menu");
+    assert!(entry_enabled(&app, select_all));
+    let steps_aside = cfg!(target_os = "macos");
+    let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
+    let queue = pending.clone();
+    app.hooks.file_dialog_async = Some(Box::new(move |_, done| queue.lock().unwrap().push(done)));
+    invoke(&mut app, &ctx, "file.importMultiple", json!({})).unwrap();
+    assert_eq!(!entry_enabled(&app, select_all), steps_aside, "Cmd+A must reach the dialog on macOS only");
+    assert!(entry_enabled(&app, import), "only the Edit menu steps aside");
+    // Cancelled: the menu is back.
+    let done = pending.lock().unwrap().pop().expect("a dialog was shown");
+    done(Ok(Vec::new()));
+    app.run_dialog_answers();
+    assert!(entry_enabled(&app, select_all));
+    // Ended without answering: the menu is back once the dialog is taken for gone.
+    invoke(&mut app, &ctx, "file.importMultiple", json!({})).unwrap();
+    assert_eq!(!entry_enabled(&app, select_all), steps_aside);
+    let _ = app.file_dialogs.up(true, 0.0);
+    let _ = app.file_dialogs.up(false, 0.1);
+    let _ = app.file_dialogs.up(true, 0.2);
+    assert!(entry_enabled(&app, select_all));
+}
+
 /// #3084: a host whose dialog couldn't open (macOS: `+[NSOpenPanel openPanel]` returned nil)
 /// answers with the error. The status line says why, the command doesn't run and the dialog
 /// no longer blocks floating windows; the next dialog opens as usual.
@@ -456,6 +588,7 @@ fn a_dialog_that_cannot_open_reports_an_error() {
     use std::sync::{Arc, Mutex};
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
     let pending: Arc<Mutex<Vec<crate::DialogDone>>> = Arc::default();
     let queue = pending.clone();
     app.hooks.file_dialog_async = Some(Box::new(move |_dialog, done| queue.lock().unwrap().push(done)));
@@ -514,7 +647,7 @@ fn every_import_item_asks_through_the_shared_dialog_path() {
 }
 
 #[test]
-fn tga_is_available_in_import_replace_and_proxy_dialogs() {
+fn tga_is_available_in_import_replace_and_proxy_and_pcraft_in_import_replace() {
     use std::sync::{Arc, Mutex};
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     let ctx = egui::Context::default();
@@ -525,7 +658,85 @@ fn tga_is_available_in_import_replace_and_proxy_dialogs() {
         assert_eq!(invoke(&mut app, &ctx, command, json!({})).unwrap(), json!({"dialog": command}));
         let crate::FileDialog::Open { exts, .. } = pending.lock().unwrap().pop().unwrap() else { panic!("not an open dialog") };
         assert!(exts.iter().any(|ext| ext == "tga"), "{command}: {exts:?}");
+        if command != "file.setProxy" {
+            assert!(exts.iter().any(|ext| ext == "pcraft"), "{command}: {exts:?}");
+        }
     }
+}
+
+#[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn dropped_files_keep_import_errors_alongside_local_drop_errors() {
+    #[derive(Debug)]
+    struct Drop(std::path::PathBuf);
+    impl egui::DroppedFile for Drop {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            std::fs::read(&self.0).map_err(|e| e.to_string())
+        }
+    }
+    let folder = std::env::temp_dir().join(format!("effectcraft-mixed-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("no-pdf.vectorcraft");
+    std::fs::write(&path, br#"{"format":"vectorcraft","version":4,"document":{"artboards":[],"layers":[]}}"#).unwrap();
+    let second = folder.join("also-no-pdf.vectorcraft");
+    std::fs::copy(&path, &second).unwrap();
+    let footage = folder.join("pending.png");
+    std::fs::write(&footage, b"not a PNG").unwrap();
+    for (bad_import, background) in [(false, false), (true, false), (true, true)] {
+        let mut app = EffectcraftApp::new(effectcraft_host::session());
+        app.session.prefs.import.drag_import_as = "comp".into();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut dropped_files: Vec<egui::DroppedFileHandle> = vec![std::sync::Arc::new(Drop("no-local-path".into()))];
+        if bad_import {
+            dropped_files.push(std::sync::Arc::new(Drop(path.clone())));
+            dropped_files.push(std::sync::Arc::new(Drop(second.clone())));
+        }
+        if background {
+            dropped_files.push(std::sync::Arc::new(Drop(footage.clone())));
+        }
+        ctx.run_ui(egui::RawInput { dropped_files, ..Default::default() }, |ui| {
+            crate::prefs_live::dropped_files(&mut app, ui, ui.max_rect());
+        })
+        .textures_delta
+        .clear();
+        assert!(app.ui.status.contains("without a local path"), "{}", app.ui.status);
+        if bad_import {
+            assert!(app.ui.status.contains("no-pdf.vectorcraft") && app.ui.status.contains("Create PDF-Compatible File"), "{}", app.ui.status);
+            let details = &app.error_toasts.back().expect("all import errors remain available").message;
+            assert!(details.contains("also-no-pdf.vectorcraft"), "{details}");
+            if background {
+                app.session.execute("jobs.wait", json!({})).unwrap();
+                app.handle_events(&ctx);
+                let details = &app.error_toasts.back().unwrap().message;
+                for name in ["no-pdf.vectorcraft", "also-no-pdf.vectorcraft", "pending.png"] {
+                    assert!(details.contains(name), "{details}");
+                }
+                assert!(app.ui.status.contains("without a local path"));
+            }
+        } else {
+            assert!(!app.ui.status.contains(";"), "{}", app.ui.status);
+        }
+    }
+    std::fs::remove_dir_all(folder).unwrap();
+}
+
+#[test]
+fn importing_without_a_form_shows_immediate_file_errors() {
+    let folder = std::env::temp_dir().join(format!("effectcraft-drop-import-{}", std::process::id()));
+    std::fs::create_dir_all(&folder).unwrap();
+    let path = folder.join("no-pdf.vectorcraft");
+    std::fs::write(&path, br#"{"format":"vectorcraft","version":4,"document":{"artboards":[],"layers":[]}}"#).unwrap();
+    let mut app = EffectcraftApp::new(effectcraft_host::session());
+    let ctx = egui::Context::default();
+    let r = invoke(&mut app, &ctx, "file.import", json!({"paths": [path], "importAs": "composition", "background": true, "drag": true})).unwrap();
+    assert!(app.dialog.is_none());
+    assert!(r["errors"][0].as_str().unwrap().contains("Create PDF-Compatible File"));
+    assert!(app.ui.status.contains("no-pdf.vectorcraft") && app.ui.status.contains("Create PDF-Compatible File"), "{}", app.ui.status);
+    std::fs::remove_dir_all(folder).unwrap();
 }
 
 /// Cmd+W with the Render Queue focused closes the queue; the composition next to it stays
@@ -571,7 +782,7 @@ fn closing_the_render_queue_reveals_the_panel_receiving_focus() {
         assert!(!app.ui.dock.is_visible(PanelKind::Project));
         app.show_panel(PanelKind::RenderQueue);
         if maximized {
-            app.apply_dock(craft_ui::docking::Action::Float { panel: PanelKind::RenderQueue, rect: [50.0, 60.0, 400.0, 200.0] }).unwrap();
+            app.apply_dock(craft_behavior::dock::Action::float(PanelKind::RenderQueue, crate::dock_command::rect_of([50.0, 60.0, 400.0, 200.0]))).unwrap();
             app.toggle_maximize(PanelKind::EffectControls);
             app.ui.focused = PanelKind::RenderQueue;
             assert!(app.ui.dock.is_floating(PanelKind::RenderQueue));
@@ -588,13 +799,16 @@ fn closing_the_render_queue_reveals_the_panel_receiving_focus() {
 fn closing_a_floating_queue_preserves_the_maximized_composition() {
     let mut session = effectcraft_engine::Session::default();
     session.execute("comp.new", json!({"name": "A", "width": 32, "height": 32, "duration": 2})).unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| EffectcraftApp::new(session));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     let app = h.state_mut();
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
-    app.apply_dock(craft_ui::docking::Action::Float { panel: PanelKind::RenderQueue, rect: [50.0, 60.0, 400.0, 200.0] }).unwrap();
+    app.apply_dock(craft_behavior::dock::Action::float(PanelKind::RenderQueue, crate::dock_command::rect_of([50.0, 60.0, 400.0, 200.0]))).unwrap();
     app.toggle_maximize(PanelKind::Composition);
     app.ui.focused = PanelKind::RenderQueue;
     assert!(app.ui.dock.is_visible(PanelKind::Timeline), "the hidden underlying tab triggers the regression");
@@ -613,7 +827,7 @@ fn queue_close_preserves_state_when_workspace_is_locked() {
     let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
     app.session.execute("comp.new", json!({"name": "A", "duration": 2})).unwrap();
     app.show_panel(PanelKind::RenderQueue);
-    app.ui.dock.locked = true;
+    app.ui.dock_locked = true;
     let workspace = app.ui.dock.clone();
     let comp = app.session.active_comp_id();
     for _ in 0..2 {
@@ -623,7 +837,7 @@ fn queue_close_preserves_state_when_workspace_is_locked() {
         assert_eq!(app.session.active_comp_id(), comp);
     }
     assert!(!menu_items(&app).iter().find(|item| item.id == "file.close").unwrap().enabled);
-    app.ui.dock.locked = false;
+    app.ui.dock_locked = false;
     invoke(&mut app, &ctx, "file.close", Value::Null).unwrap();
     assert!(!app.ui.dock.is_open(PanelKind::RenderQueue));
 }
@@ -638,12 +852,8 @@ fn queue_close_preserves_viewer_command_target() {
     app.ui.viewers.insert(0, Some(a));
     app.ui.viewers.insert(1, Some(b));
     app.ui.active_viewer = 1;
-    app.apply_dock(craft_ui::docking::Action::Move {
-        panel: PanelKind::Timeline,
-        anchor: PanelKind::Composition,
-        placement: craft_ui::docking::Placement::Tab { before: None },
-    })
-    .unwrap();
+    app.apply_dock(craft_behavior::dock::Action::move_beside(PanelKind::Timeline, PanelKind::Composition, craft_behavior::dock::DockPlacement::tab(None)))
+        .unwrap();
     app.close_panel(PanelKind::Timeline);
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
@@ -662,7 +872,10 @@ fn queue_close_keeps_passive_viewer_focus_across_frames() {
     let mut session = effectcraft_engine::Session::default();
     let a = session.execute("comp.new", json!({"name": "A", "width": 32, "height": 32, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
     let b = session.execute("comp.new", json!({"name": "B", "width": 32, "height": 32, "duration": 2})).unwrap()["comp"].as_u64().unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| EffectcraftApp::new(session));
+    let mut h = egui_kittest::Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(crate::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     let ctx = h.ctx.clone();
     let app = h.state_mut();
@@ -670,12 +883,8 @@ fn queue_close_keeps_passive_viewer_focus_across_frames() {
     app.ui.viewers.insert(0, Some(a));
     app.ui.viewers.insert(1, Some(b));
     app.ui.active_viewer = 1;
-    app.apply_dock(craft_ui::docking::Action::Move {
-        panel: PanelKind::Timeline,
-        anchor: PanelKind::Composition,
-        placement: craft_ui::docking::Placement::Tab { before: None },
-    })
-    .unwrap();
+    app.apply_dock(craft_behavior::dock::Action::move_beside(PanelKind::Timeline, PanelKind::Composition, craft_behavior::dock::DockPlacement::tab(None)))
+        .unwrap();
     app.close_panel(PanelKind::Timeline);
     app.show_panel(PanelKind::Composition);
     app.show_panel(PanelKind::RenderQueue);
@@ -769,6 +978,35 @@ fn bundle_result_errors_show_compactly_in_the_status_line() {
     assert_eq!(app.ui.status, "a.wasm: already installed; b.wasm: does not load; c.wasm: cannot read it; +1 more");
 }
 
+/// A picked or menu import reports its errors twice: `report_import_errors` queues the details
+/// with a short status, and the command's result then writes the longer status. Dismissing that
+/// status still acknowledges the queued details, also when After Effects project errors lead it.
+/// Another command's errors do not take over an import's details, even with the same text.
+#[test]
+fn an_import_status_rewritten_by_its_result_still_acknowledges_its_details() {
+    let long = format!("first failed file {}", "x".repeat(20_000));
+    for first in ["first failed file", "first failed file\nwith a second line", long.as_str()] {
+        let import = json!({"errors": [first, "second failed file"]});
+        let with_aep = json!({"errors": ["project.aep: cannot read it", first, "second failed file"]});
+        for result in [&import, &with_aep] {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            app.report_import_errors("file.import", &import);
+            super::frontend::show_command_result_errors(&mut app, "file.import", result);
+            assert!(app.ui.status.contains("first failed file"), "{}", app.ui.status);
+            assert_eq!(app.error_toasts.len(), 1);
+            assert!(app.error_toasts.back().unwrap().reported_by(&app.ui.status), "{first:.40}: {:.80}", app.ui.status);
+        }
+    }
+    let import = json!({"errors": ["first failed file", "second failed file"]});
+    for other in [json!({"errors": [{"file": "a.wasm", "error": "does not load"}]}), import.clone()] {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.report_import_errors("file.import", &import);
+        super::frontend::show_command_result_errors(&mut app, "effect.installBundle", &other);
+        assert!(!app.ui.status.contains("(and"), "{}", app.ui.status);
+        assert!(!app.error_toasts.back().unwrap().reported_by(&app.ui.status), "{}", app.ui.status);
+    }
+}
+
 /// Effect ▸ Install Effect Plug-in… picks its dialog by params: a bundle asks for a folder,
 /// a plain install asks for a `.wasm`, and with both given inline nothing asks at all.
 #[test]
@@ -850,6 +1088,47 @@ fn the_unlabeled_alpha_question_does_not_replace_an_open_dialog() {
     app.dialog = None;
     super::frontend(&mut app, &ctx, "file.interpretFootage", json!({"item": item, "reason": "unlabeledAlpha"})).unwrap();
     assert_eq!(app.dialog, Some(crate::Dialog::Form), "with no dialog open it asks");
+}
+
+/// The unlabeled alpha question opens Interpret Footage on the imported footage, not on the
+/// footage selected before, and OK interprets the imported footage only.
+#[test]
+fn the_unlabeled_alpha_question_opens_on_the_imported_footage() {
+    use effectcraft_engine::project::{AlphaMode, Footage, FootageKind, ItemKind};
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let ctx = egui::Context::default();
+    let still = |path: &str, loop_count: u32, alpha: AlphaMode| {
+        ItemKind::Footage(Footage {
+            path: path.into(),
+            kind: FootageKind::Still,
+            width: 4,
+            height: 4,
+            has_video: true,
+            loop_count,
+            alpha,
+            ..Default::default()
+        })
+    };
+    let project = std::sync::Arc::make_mut(&mut app.session.project);
+    let before = project.add_item("before.png", Default::default(), None, still("/m/before.png", 1, AlphaMode::Straight));
+    let matte = project.add_item("matte.tga", Default::default(), None, still("/m/matte.tga", 4, AlphaMode::Premultiplied));
+    app.session.state.project_selection = vec![before];
+    super::frontend(&mut app, &ctx, "file.interpretFootage", json!({"item": matte.0, "reason": "unlabeledAlpha"})).unwrap();
+    assert_eq!(app.dialog, Some(crate::Dialog::Form));
+    let params = app.dialog_state.form.params();
+    assert_eq!((params["loop"].clone(), params["alpha"].clone()), (json!(4.0), json!("premultiplied")), "{params}");
+    // OK with Alpha ▸ Ignore.
+    let alpha = app.dialog_state.form.fields.iter_mut().find(|f| f.key == "alpha").map(|f| &mut f.kind);
+    let Some(crate::panels::forms::FieldKind::Choice { options, sel }) = alpha else { panic!("no Alpha choice") };
+    *sel = options.iter().position(|(_, v)| v == "ignore").unwrap();
+    let form = app.dialog_state.form.clone();
+    app.session.execute(&form.command, form.params()).unwrap();
+    let alpha_of = |app: &EffectcraftApp, id| match app.session.project.item(id).map(|i| &i.kind) {
+        Some(ItemKind::Footage(f)) => (f.alpha, f.loop_count),
+        _ => panic!("not footage"),
+    };
+    assert_eq!(alpha_of(&app, matte), (AlphaMode::Ignore, 4));
+    assert_eq!(alpha_of(&app, before), (AlphaMode::Straight, 1));
 }
 
 /// File ▸ Import ▸ File… and Multiple Files… offer projects next to footage; File ▸ Replace

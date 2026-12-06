@@ -457,6 +457,84 @@ pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)
     out
 }
 
+/// [`remap`] with an optional Best Quality antialiasing pass: when `high`, every output pixel
+/// averages a 2x2 grid of sub-pixel samples (premultiplied), which smooths the jagged edges of
+/// steep warps. A pixel the warp leaves in place at its centre (a pinned edge, or outside the
+/// warp) keeps its exact value, as with `high` off. With `high` off this is exactly [`remap`].
+pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
+    if !high {
+        return remap(src, clamp, f);
+    }
+    let mut out = Image::new(src.width, src.height);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            if let Some((sx, sy)) = f(cx, cy)
+                && (sx - cx).abs() < 1e-9
+                && (sy - cy).abs() < 1e-9
+            {
+                *px = src.get(x as i64, y as i64);
+                continue;
+            }
+            let mut acc = [0.0f32; 4];
+            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                if let Some((sx, sy)) = f(x as f64 + ox, y as f64 + oy) {
+                    // Pixels the warp leaves alone keep their exact value.
+                    let (px_x, px_y) = (x as f64 + ox, y as f64 + oy);
+                    let (sx, sy) = if (sx - px_x).abs() < 1e-9 && (sy - px_y).abs() < 1e-9 { (x as f64 + 0.5, y as f64 + 0.5) } else { (sx, sy) };
+                    let s = sample(src, sx, sy, clamp);
+                    for (a, v) in acc.iter_mut().zip(s) {
+                        *a += v * 0.25;
+                    }
+                }
+            }
+            *px = acc;
+        }
+    });
+    out
+}
+
+/// The comp's first light as an effect with its own light settings uses it (buffer pixels).
+#[derive(Clone, Copy, Debug)]
+pub struct AeLight {
+    /// Colour x intensity.
+    pub color: [f32; 3],
+    /// A point or spot light (else parallel).
+    pub point: bool,
+    /// Position in buffer pixels.
+    pub pos: (f64, f64),
+    /// Height above the layer plane in buffer pixels.
+    pub height_px: f64,
+    /// Unit vector towards a parallel light (x, y in the image plane, z out of it).
+    pub to_light: [f64; 3],
+}
+
+/// Where an effect with a `Using` popup (Effect Light / AE Lights) takes its light from.
+pub enum LightSource {
+    /// The effect's own light controls.
+    Effect,
+    /// The comp's first light; `None` when the comp has none (the effect is unlit).
+    Comp(Option<AeLight>),
+}
+
+/// Resolve the light source selected by the popup `using_id` (1 = AE Lights).
+pub fn light_source(ctx: &crate::EffectCtx, b: &crate::Buf, using_id: &str) -> LightSource {
+    if ctx.params.e(using_id) != 1 {
+        return LightSource::Effect;
+    }
+    let light = ctx.env.host.and_then(|h| h.comp_scene()).and_then(|sc| sc.light).filter(|l| l.kind < 2);
+    LightSource::Comp(light.map(|l| {
+        let n = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]).sqrt().max(1e-9);
+        AeLight {
+            color: l.color,
+            point: l.kind == 1,
+            pos: (l.pos[0] * b.scale + b.offset[0], l.pos[1] * b.scale + b.offset[1]),
+            height_px: -l.pos[2] * b.scale,
+            to_light: [-l.dir[0] / n, -l.dir[1] / n, l.dir[2] / n],
+        }
+    }))
+}
+
 /// Layer rectangle in buffer pixels: (x0, y0, width, height).
 pub fn layer_rect(ctx: &crate::EffectCtx, b: &crate::Buf) -> (f64, f64, f64, f64) {
     layer_rect_at(ctx, b.offset, b.scale)
@@ -522,12 +600,44 @@ pub fn params_key(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64) -> u64 {
     params_key_except(ctx, b, salt, &[])
 }
 
+/// Whether a flattened parameter is one of the paths in `skip`.
+///
+/// [`crate::flatten_params`] gives a grouped parameter both its canonical path (for example
+/// `producer/position`) and a positional alias (for example `#1/position`). The aliases carry
+/// the same value, so skipping only the canonical path would still let the current producer
+/// position change a simulation key. Group metadata maps each alias back to its canonical path.
+fn skipped_param(ctx: &crate::EffectCtx, id: &str, skip: &[&str]) -> bool {
+    if skip.iter().any(|s| id.starts_with(s)) {
+        return true;
+    }
+    if !id.contains('#') {
+        return false;
+    }
+    let mut canonical = String::new();
+    let mut prefix = String::new();
+    for part in id.split('/') {
+        let group = part.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|_| {
+            let metadata = format!("{prefix}{part}/@match");
+            match ctx.params.values.get(&metadata) {
+                Some(crate::Value::Str(group)) => Some(group.as_str()),
+                _ => None,
+            }
+        });
+        canonical.push_str(group.unwrap_or(part));
+        canonical.push('/');
+        prefix.push_str(part);
+        prefix.push('/');
+    }
+    canonical.pop();
+    skip.iter().any(|s| canonical.starts_with(s))
+}
+
 /// [`params_key`] without the parameters whose ids start with one of `skip` (ones that only
 /// change how the simulation is viewed, so animating them doesn't restart it).
 pub fn params_key_except(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64, skip: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skip.iter().any(|s| k.starts_with(s))).collect();
+    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skipped_param(ctx, k, skip)).collect();
     keys.sort();
     for k in keys {
         k.hash(&mut h);
