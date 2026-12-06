@@ -42,6 +42,14 @@ fn cluster(blocks: &mut [Block]) -> Vec<u8> {
 }
 
 pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    matroska_av1(job, comp, w, h, st, "webm").await
+}
+
+pub(crate) async fn mkv_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    matroska_av1(job, comp, w, h, st, "matroska").await
+}
+
+async fn matroska_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>, doc_type: &str) -> Result<Report> {
     let rate = job.settings.rate(comp);
     let codes = crate::encode::output_codes(&job.project.settings, job.output.channels);
     let mut venc = crate::hevc_av1::Av1::new(w, h, rate, job.output, codes)?;
@@ -61,7 +69,7 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     el_uint(&mut eb, 0x42F7, 1);
     el_uint(&mut eb, 0x42F2, 4);
     el_uint(&mut eb, 0x42F3, 8);
-    el_str(&mut eb, 0x4282, "webm");
+    el_str(&mut eb, 0x4282, doc_type);
     el_uint(&mut eb, 0x4287, 4);
     el_uint(&mut eb, 0x4285, 2);
     el(&mut head, EBML, &eb);
@@ -181,4 +189,18 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
         file.finish()
     })?;
     Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
+}
+
+#[cfg(test)]
+mod tests {
+    use effectcraft_project::render_queue::OutputFormat;
+
+    #[test]
+    fn mkv_av1_format_metadata() {
+        assert_eq!(OutputFormat::Mkv.extension(), "mkv");
+        assert_eq!(OutputFormat::from_name("mkv"), Some(OutputFormat::Mkv));
+        assert!(OutputFormat::Mkv.is_movie());
+        assert!(OutputFormat::Mkv.supports_audio());
+        assert!(!OutputFormat::Mkv.supports_alpha());
+    }
 }
