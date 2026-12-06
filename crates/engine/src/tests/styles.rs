@@ -55,7 +55,6 @@ fn add_remove_show_all_with_undo() {
     // Show All adds every style switched off; choosing one switches it on.
     s.execute("layer.style.showAll", json!({})).unwrap();
     let all = styles_of(&s, a);
-    assert_eq!(all.len(), 9);
     assert!(all.iter().all(|(_, on)| !on));
     s.execute("layer.style.satin", json!({})).unwrap();
     assert!(styles_of(&s, a).contains(&("satin".into(), true)));

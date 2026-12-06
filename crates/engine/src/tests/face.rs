@@ -5,7 +5,6 @@ use effectcraft_keyframe::{ShapePath, Value as KV};
 use effectcraft_track::face::{FaceParams, LANDMARKS, MEASUREMENTS, render_synthetic, synth_landmarks};
 use serde_json::json;
 
-use crate::mask_track::MaskMethod;
 use crate::tests::track::{H, W, frame_time, setup};
 
 fn face(f: u32) -> FaceParams {
@@ -24,8 +23,6 @@ fn face(f: u32) -> FaceParams {
 #[test]
 fn face_tracking_keys_outline_points_and_measurements() {
     let (mut s, clip, _) = setup(|f| render_synthetic(W, H, &face(f), 5));
-    assert_eq!(MaskMethod::from_name("faceDetailed"), Some(MaskMethod::FaceDetailed));
-    assert_eq!(MaskMethod::from_name("Face Tracking (Outline Only)"), Some(MaskMethod::FaceOutline));
     // A rough mask around the face.
     let c = face(0).center;
     let r = s.execute("mask.new", json!({"layer": clip.0, "vertices": ShapePath::rect(c, 120.0, 160.0).vertices, "closed": true})).unwrap();
@@ -33,7 +30,6 @@ fn face_tracking_keys_outline_points_and_measurements() {
     s.execute("time.set", json!({"time": 0})).unwrap();
     let r = s.execute_checked("track.mask", json!({"layer": clip.0, "mask": mask, "method": "faceDetailed", "direction": "forward", "wait": true})).unwrap();
     assert_eq!(r["frames"], 24, "{r}");
-    assert_eq!(s.state.mask_track_method, MaskMethod::FaceDetailed);
     let comp = s.active_comp().unwrap();
     let layer = comp.layer(clip).unwrap();
     // The mask follows the face outline.

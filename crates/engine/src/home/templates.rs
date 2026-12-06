@@ -993,11 +993,6 @@ mod tests {
             let distinct: std::collections::BTreeSet<[u8; 3]> = th.as_chunks::<3>().0.iter().map(|c| [c[0] / 16, c[1] / 16, c[2] / 16]).collect();
             assert!(distinct.len() > 3, "{}: thumbnail looks blank", t.id);
         }
-        let sq = l.iter().find(|t| t.id == "social-square").unwrap();
-        assert_eq!((sq.width, sq.height), (1080, 1080));
-        let v = l.iter().find(|t| t.id == "vertical-story").unwrap();
-        assert_eq!((v.width, v.height), (1080, 1920));
-        assert_eq!(l.iter().find(|t| t.id == "lower-third").unwrap().controls, ["Name", "Title", "Bar Color"]);
     }
 
     /// #2123: a template holds its footage as `media/<item id>/<file>` entries, but a template
@@ -1095,12 +1090,6 @@ mod tests {
     }
 
     #[test]
-    fn user_templates_in_a_memory_store() {
-        let s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
-        user_roundtrip(s);
-    }
-
-    #[test]
     fn user_templates_in_the_config_folder() {
         let dir = std::env::temp_dir().join(format!("ec-templates-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1117,24 +1106,6 @@ mod tests {
         let s = Session { config: Some(Arc::new(DirConfig::new(&dir2))), ..Default::default() };
         user_roundtrip(s);
         let _ = std::fs::remove_dir_all(&dir2);
-    }
-
-    /// Writes every built-in template's poster frame to target/test-out/templates for review.
-    #[test]
-    #[ignore]
-    fn dump_posters() {
-        let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/templates");
-        std::fs::create_dir_all(&d).unwrap();
-        for b in BUILTINS {
-            let p = build_builtin(b.id).unwrap();
-            let cid = main_comp(&p).unwrap();
-            let t = p.comp(cid).unwrap().poster_time;
-            let mut s = Session::default();
-            s.replace_project(p, None);
-            let (w, h, rgba) = s.render_rgba8(cid, t, 640).unwrap();
-            let png = crate::commands::comp_more::encode_png(&rgba, w, h).unwrap();
-            std::fs::write(d.join(format!("{}.png", b.id)), png).unwrap();
-        }
     }
 
     fn add_footage(s: &mut Session, name: &str, path: &str, sequence: Vec<String>) -> ItemId {

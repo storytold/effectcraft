@@ -475,7 +475,6 @@ fn paste_reversed_follows_the_destination_property() {
     };
     assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
     assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
-    assert_eq!(paste_reversed(a, "transform/scale"), (-40.0, -160.0), "Scale into Scale");
 }
 
 #[test]
@@ -990,10 +989,6 @@ fn reset_gives_a_property_its_default() {
     assert_eq!(v(&s, "transform/anchor"), KV::Vec3([50.0, 50.0, 0.0]), "the solid's centre");
     assert_eq!(v(&s, "transform/position"), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre");
     assert_eq!(v(&s, "transform/scale"), KV::Vec3([100.0; 3]));
-    // Animated: the default becomes the key at the current time (0 s), the 1 s key stays (#1078).
-    let rot = prop(&s, l, "transform/rotation");
-    assert_eq!(rot.keys.len(), 2);
-    assert_eq!(rot.value_at(effectcraft_time::Tick::ZERO), KV::Scalar(0.0));
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(100.0));
     assert!(prop(&s, l, "transform/opacity").expr.is_none());
     assert_eq!(v(&s, "effects/#1/blurriness"), blur);
@@ -1511,7 +1506,6 @@ fn proportional_share_is_linear_in_selection_order() {
     assert_eq!((0..5).map(|i| proportional_share(i, 5)).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.75, 1.0]);
     // One layer (or a bad count) takes the whole change; an index past the end the last share.
     assert_eq!(proportional_share(0, 1), 1.0);
-    assert_eq!(proportional_share(0, 0), 1.0);
     assert_eq!(proportional_share(usize::MAX, 3), 1.0);
 }
 

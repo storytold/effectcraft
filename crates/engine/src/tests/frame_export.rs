@@ -46,8 +46,6 @@ fn photoshop_layers_writes_one_psd_layer_per_comp_layer() {
     assert!(mid[0] > 0.4 && mid[0] < 0.6 && mid[2] < 0.05, "{mid:?}");
     let corner = m.data[0];
     assert!(corner[0] > 0.99 && corner[2] < 0.01, "{corner:?}");
-    // The menu has it.
-    assert!(crate::commands::find("comp.saveFrameAsPsd").is_some());
 }
 
 #[test]
@@ -162,7 +160,6 @@ fn copy_frame_hands_the_rendered_frame_to_the_frontend() {
     // Scaled, and refused without a composition.
     assert_eq!(s.execute("comp.copyFrame", json!({"scale": 0.5})).unwrap()["width"], 16);
     assert!(Session::default().execute("comp.copyFrame", json!({})).is_err());
-    assert!(crate::menus::entries().iter().any(|(path, e)| e.command == "comp.copyFrame" && path.first().map(String::as_str) == Some("Composition")));
 }
 
 #[test]

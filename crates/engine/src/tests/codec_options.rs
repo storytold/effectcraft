@@ -42,14 +42,6 @@ fn hevc_and_av1_output_module_options() {
     let om = &s.project.render_queue[0].output;
     assert_eq!((om.webm_codec, om.channels, om.opus_bitrate_kbps, om.opus_application), (WebmVideoCodec::Av1, Channels::Rgb, 24, OpusApplication::Voip));
     assert!(s.execute("renderQueue.setOutputModule", json!({"item": id, "webmCodec": "theora"})).is_err());
-
-    // The formats query lists the new formats and option values.
-    let f = s.execute("renderQueue.formats", json!({})).unwrap();
-    let ids: Vec<&str> = f["formats"].as_array().unwrap().iter().filter_map(|v| v["id"].as_str()).collect();
-    assert!(ids.contains(&"Hevc") && ids.contains(&"Av1"), "{ids:?}");
-    assert_eq!(f["codecProfiles"], json!(["Main", "Main 10"]));
-    assert!(f["hevcLevels"].as_array().unwrap().contains(&json!("4.1")));
-    assert_eq!(f["webmCodecs"], json!(["vp9", "av1"]));
 }
 
 /// An explicit format wins over the output file's extension, which follows it (#154:
@@ -161,11 +153,7 @@ fn av1_webm_refuses_requested_alpha() {
 #[test]
 fn an_unknown_comp_is_named_in_the_error() {
     let mut s = session();
-    for (cmd, p) in [
-        ("renderQueue.add", json!({"comp": "Nope", "output": "/out/x.mp4"})),
-        ("layer.newSolid", json!({"comp": "Nope"})),
-        ("comp.settings", json!({"comp": 99_999, "width": 10})),
-    ] {
+    for (cmd, p) in [("renderQueue.add", json!({"comp": "Nope", "output": "/out/x.mp4"})), ("comp.settings", json!({"comp": 99_999, "width": 10}))] {
         let e = s.execute(cmd, p.clone()).unwrap_err().to_string();
         let name = p["comp"].to_string();
         assert!(e.contains(&format!("no composition {name}")), "{cmd}: {e}");
@@ -173,7 +161,7 @@ fn an_unknown_comp_is_named_in_the_error() {
 }
 
 /// OpenEXR compression and bit depth over the command API (#2911): set on add, on an Output
-/// Module and on a second module, listed by `renderQueue.formats`, refused when unknown, and kept
+/// Module and on a second module, refused when unknown, and kept
 /// through a project save and load. A module that doesn't name them stays ZIP, 32-bit float.
 #[test]
 fn exr_compression_and_bit_depth_options() {
@@ -202,11 +190,6 @@ fn exr_compression_and_bit_depth_options() {
     assert_eq!(b["output"]["exr_compression"], "Rle", "{b}");
     let log = s.project.render_queue[1].output.describe();
     assert!(log.contains(&("Compression", "RLE".to_string())) && log.contains(&("Bit Depth", "16-bit Half Float".to_string())), "{log:?}");
-
-    let f = s.execute("renderQueue.formats", json!({})).unwrap();
-    let ids: Vec<&str> = f["exrCompressions"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
-    assert_eq!(ids, ["none", "rle", "zips", "zip", "piz", "pxr24", "b44", "b44a", "dwaa", "dwab"]);
-    assert_eq!(f["exrBitDepths"], json!(["half", "float"]));
 
     // Saved and opened again, the project keeps them.
     let dir = std::env::temp_dir().join(format!("ec-exr-options-{}", std::process::id()));

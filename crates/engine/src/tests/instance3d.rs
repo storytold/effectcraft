@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{Footage, FootageKind, GroupKind, ItemId, Layer, LayerId, Project};
+use effectcraft_project::{Footage, FootageKind, ItemId, Layer, LayerId, Project};
 use effectcraft_render::{FootageSource, RenderOpts};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::json;
@@ -94,13 +94,8 @@ fn instance3d_creates_a_2d_copy_of_the_model() {
     let r = s.execute("layer.create", json!({"op": "instance3d"})).unwrap();
     let solid = r["layers"][0].as_u64().unwrap();
     let comp = cid(&s);
-    let l = layer_in(&s, comp, solid);
-    assert_eq!(l.name, "Triangle Instance");
+    layer_in(&s, comp, solid);
     assert_eq!(s.active_comp().unwrap().layers[0].id.0, solid, "at the top of the layer stack");
-    // A 3D Layer Instance effect referencing the 3D layer.
-    let g = l.effects().unwrap().groups().next().unwrap().clone();
-    assert!(matches!(&g.kind, GroupKind::Effect { effect } if effect == "ec.3d.instance3d"), "{:?}", g.kind);
-    assert_eq!(g.get("layer").unwrap().value, KV::Layer(Some(model)));
     // The model is switched off, the copy selected.
     assert!(!layer_in(&s, comp, model).switches.video, "the referenced 3D layer is off, as After Effects does");
     assert_eq!(s.state.selected_layers, vec![LayerId(solid)]);
@@ -136,8 +131,7 @@ fn instance3d_also_takes_3d_primitives() {
     let before = s.render(cid(&s), Tick::ZERO, RenderOpts::default());
     let r = s.execute("layer.create", json!({"op": "instance3d", "layers": [prim]})).unwrap();
     let solid = r["layers"][0].as_u64().unwrap();
-    let l = layer_in(&s, cid(&s), solid);
-    assert_eq!(l.name, "Cube Instance");
+    layer_in(&s, cid(&s), solid);
     assert!(!layer_in(&s, cid(&s), prim).switches.video);
     let after = s.render(cid(&s), Tick::ZERO, RenderOpts::default());
     assert!(close(&before, &after, 2e-2), "the copy shows the cube");

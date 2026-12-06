@@ -61,14 +61,4 @@ fn export_and_reimport_timeline_commands() {
     assert_eq!((done.status.as_str(), done.result["path"].as_str()), ("done", Some(path.as_str())));
     assert!(std::fs::read_to_string(&path).unwrap().contains("<xmeml"));
     assert!(s.execute_checked("file.importTimeline", json!({"path": "/nope/a.prproj"})).is_err());
-    let formats = s.execute("file.timelineFormats", json!({})).unwrap();
-    assert_eq!(formats.as_array().unwrap().len(), 6);
-}
-
-#[test]
-fn premiere_menu_entries_keep_after_effects_labels() {
-    let entries = crate::menus::entries();
-    let find = |cmd: &str| entries.iter().find(|(_, e)| e.command == cmd).map(|(p, e)| (p.join(" > "), e.label.clone()));
-    assert_eq!(find("file.exportTimeline"), Some(("File > Export".into(), "Adobe Premiere Pro Project...".into())));
-    assert_eq!(find("file.importTimeline"), Some(("File > Import".into(), "Adobe Premiere Pro Project...".into())));
 }

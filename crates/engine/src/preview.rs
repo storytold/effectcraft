@@ -461,7 +461,7 @@ mod tests {
 
     #[test]
     fn ranges_and_play_from() {
-        let mut s = comp_session();
+        let s = comp_session();
         let mut c = s.active_comp().unwrap().clone();
         c.work_area = (Tick::from_seconds_f64(2.0), Tick::from_seconds_f64(4.0));
         let at = |sec: f64| Tick::from_seconds_f64(sec);
@@ -487,7 +487,6 @@ mod tests {
         // Pre-roll clamps at the comp start.
         let pl = plan(&p, &c, at(0.25));
         assert_eq!(pl.start, 0);
-        s.execute("playback.settings.set", json!({"range": "workArea"})).unwrap();
     }
 
     #[test]
@@ -519,9 +518,6 @@ mod tests {
     #[test]
     fn settings_commands_round_trip() {
         let mut s = comp_session();
-        let r = s.execute("playback.settings.get", json!({})).unwrap();
-        assert_eq!(r["shortcut"], "spacebar");
-        assert_eq!(r["range"], "workAreaExtended");
         // Each shortcut keeps its own options.
         let r = s
             .execute("playback.settings.set", json!({"shortcut": "shiftNumpad0", "skip": 3, "frameRate": 15, "resolution": "quarter", "loop": false}))

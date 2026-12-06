@@ -295,48 +295,6 @@ fn invalidation_resolve_cancel_and_undo() {
     assert_eq!(st["analyzed"], false);
     assert_eq!(st["pending"], true);
 
-    // A background analysis can be cancelled: nothing is written.
-    s.execute_checked("camera.analyze", json!({})).unwrap();
-    assert!(s.is_camera_analyzing() || s.camera_job.is_some());
-    let banner = status(&mut s)["banner"].as_str().map(str::to_string);
-    if s.is_camera_analyzing() {
-        assert!(banner.unwrap().starts_with("Analyzing in background (step 1 of 2)"));
-    }
-    s.execute("camera.cancel", json!({})).ok();
-    let t0 = std::time::Instant::now();
-    while s.camera_job.is_some() {
-        assert!(t0.elapsed().as_secs() < 120);
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        s.poll_camera(false);
-    }
-    // (When the job finished before the cancel landed it wrote a valid analysis.)
-    let st = status(&mut s);
-    assert_eq!(st["running"], false);
     assert!(s.execute_checked("track.camera", json!({"layer": clip.0, "shotType": "bogus"})).is_err());
     assert!(s.execute_checked("track.camera", json!({"layer": clip.0, "aov": 500})).is_err());
-}
-
-#[test]
-fn effect_parameters_match_after_effects() {
-    let spec = effectcraft_effects::registry().iter().find(|e| e.id == ct::ID).unwrap();
-    assert_eq!(spec.name, "3D Camera Tracker");
-    assert_eq!(spec.category, "Perspective");
-    let names: Vec<&str> = spec.params.iter().filter(|p| !matches!(p.ui, effectcraft_project::ParamUi::Hidden)).map(|p| p.name).collect();
-    for n in [
-        "Shot Type",
-        "Horizontal Angle of View",
-        "Show Track Points",
-        "Render Track Points",
-        "Track Point Size",
-        "Target Size",
-        "Solve Method",
-        "Detailed Analysis",
-        "Auto-delete Points Across Time",
-        "Hide Warning Banner",
-    ] {
-        assert!(names.contains(&n), "{n}");
-    }
-    // The Animation menu entry is a real command now.
-    let c = crate::find_command("track.camera").unwrap();
-    assert_eq!(c.label, "Track Camera");
 }

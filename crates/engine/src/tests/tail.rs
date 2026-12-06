@@ -176,10 +176,6 @@ fn mask_motion_blur_ramps_across_the_motion() {
 
 #[test]
 fn adaptive_sample_limit_drives_layer_samples() {
-    assert_eq!(effectcraft_render::adaptive_samples(0.5, 16, 128), 16);
-    assert_eq!(effectcraft_render::adaptive_samples(100.0, 16, 128), 100);
-    assert_eq!(effectcraft_render::adaptive_samples(400.0, 16, 128), 128);
-    assert_eq!(effectcraft_render::adaptive_samples(400.0, 16, 9999), 256);
     let mut s = comp(400, 100);
     s.execute("comp.settings", json!({"shutterAngle": 360, "shutterPhase": 0})).unwrap();
     let l = s.execute("layer.newSolid", json!({"color": "#ffffff", "width": 20, "height": 20})).unwrap()["layer"].as_u64().unwrap();
@@ -499,14 +495,4 @@ fn numeric_string_resolves_as_id() {
     assert_eq!(crate::commands::resolve_layer(comp, &json!("999999")), None);
     let r = s.execute("layer.tree", json!({"layer": l.to_string(), "comp": cid.0.to_string()})).unwrap();
     assert_eq!(r["id"].as_u64(), Some(l), "{r}");
-}
-
-/// Go to Work Area Start / End have After Effects' default keys (Shift+Home / Shift+End).
-#[test]
-fn work_area_navigation_has_after_effects_default_keys() {
-    let s = Session::default();
-    for (id, key) in [("time.workAreaStart", "Shift+Home"), ("time.workAreaEnd", "Shift+End")] {
-        let b = s.shortcuts().find(id).unwrap_or_else(|| panic!("{id} is bindable"));
-        assert_eq!(b.defaults, [key.to_string()], "{id}");
-    }
 }

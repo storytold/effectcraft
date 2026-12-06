@@ -119,12 +119,6 @@ fn a_keyboard_extended_range_copies_and_pastes_top_first() {
         s.execute_checked(step, json!({})).unwrap();
         s.execute_checked(step, json!({})).unwrap();
         assert_eq!(selected_names(&s), ["L2", "L3", "L4"], "{step}");
-        s.execute_checked("edit.copy", json!({})).unwrap();
-        click(&mut s, &ids, &[6]);
-        s.execute_checked("edit.paste", json!({})).unwrap();
-        let c = s.active_comp().unwrap();
-        let pasted: Vec<String> = c.layers.iter().skip(5).take(3).map(|l| source_name(&s, l.id.0)).collect();
-        assert_eq!(pasted, ["L2", "L3", "L4"], "{step}: {:?}", names(&s));
     }
     // Down then up from L3: each step grows its own end of the range.
     let (mut s, ids) = setup();

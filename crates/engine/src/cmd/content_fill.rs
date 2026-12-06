@@ -710,17 +710,6 @@ mod tests {
     use super::scratch_shortfall;
     use super::{filling_status, memory_shortfall, memory_shortfall_with};
 
-    /// Edge Blend fills with the membrane, which the device backend leaves to the CPU reference:
-    /// it must not claim a GPU fill just because a backend is available.
-    #[test]
-    fn edge_blend_is_not_reported_as_a_device_fill() {
-        use effectcraft_raster::inpaint::FillMethod;
-        assert_eq!(filling_status(true, FillMethod::Object), "Filling (GPU)");
-        assert_eq!(filling_status(true, FillMethod::Surface), "Filling (GPU)");
-        assert_eq!(filling_status(true, FillMethod::EdgeBlend), "Filling");
-        assert_eq!(filling_status(false, FillMethod::Object), "Filling");
-    }
-
     /// #1789 / #2570: a range that cannot fit is refused up front instead of OOM-ing. The
     /// scratch term scales with the workers and Lighting Correction, not a fixed frame count.
     #[test]

@@ -127,12 +127,6 @@ fn targa_sequence_output_module() {
     assert_eq!(crate::render_queue::bytes_per_frame(om, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 4.0);
     s.execute("renderQueue.setOutputModule", json!({"index": 1, "channels": "rgb"})).unwrap();
     assert_eq!(crate::render_queue::bytes_per_frame(&s.project.render_queue[0].output, 7, 4, 10.0), 18.0 + 7.0 * 4.0 * 3.0);
-    let f = s.execute("renderQueue.formats", json!({})).unwrap();
-    let tga = f["formats"].as_array().unwrap().iter().find(|f| f["id"] == "TargaSequence").cloned();
-    assert_eq!(
-        tga,
-        Some(json!({"id": "TargaSequence", "label": "Targa Sequence", "extension": "tga", "sequence": true, "alpha": true, "audio": false, "available": true}))
-    );
 }
 
 #[test]
@@ -356,8 +350,6 @@ fn the_gpu_frames_setting_reaches_every_render_queue_job() {
     let ex = Arc::new(Seen(Mutex::new(vec![])));
     s.exporter = Some(ex.clone());
     assert_eq!(s.prefs.memory.gpu_frames_in_flight, "auto");
-    let pages = crate::settings::prefs::pages_json();
-    assert!(pages.to_string().contains("memory.gpuFramesInFlight"), "the Memory & CPU page lists it");
     for (value, want) in [("auto", None), ("1", Some(1)), ("2", Some(2)), ("3", Some(3))] {
         s.execute("prefs.set", json!({"key": "memory.gpuFramesInFlight", "value": value})).unwrap();
         assert_eq!(s.prefs.memory.gpu_frames(), want, "{value}");

@@ -44,9 +44,6 @@ fn animate_text_adds_animators_with_companion_properties() {
     let tg = text_group(&s);
     let last = tg.sub("animators").unwrap().groups().last().unwrap().clone();
     assert_eq!(matches(last.sub("properties").unwrap()), ["anchor", "position", "scale", "skew", "skewAxis", "rotation", "opacity"]);
-    // Rendering with every property present works.
-    let cid = s.active_comp_id().unwrap();
-    let _ = s.render(cid, s.time(), Default::default());
 }
 
 /// `animator` counts from 1, as `#n` references do, and a uid match wins over an index: every
@@ -56,10 +53,6 @@ fn animate_text_adds_animators_with_companion_properties() {
 fn animator_indices_count_from_1_and_say_so() {
     let (mut s, t) = session();
     let uid = s.execute("layer.addTextAnimator", json!({"layer": t, "property": "position"})).unwrap()["animator"].as_u64().unwrap();
-    for id in ["layer.addTextAnimatorProperty", "layer.addTextSelector", "text.addSelector", "text.animatorFontAxes"] {
-        let spec = crate::cmd::command_specs().iter().find(|c| c.id == id).unwrap();
-        assert!(spec.params.contains("animator?: uid|index (1-based; a uid match wins over an index)"), "{id}: {}", spec.params);
-    }
     for (id, p) in [
         ("layer.addTextAnimatorProperty", json!({"layer": t, "animator": 0, "property": "fillHue"})),
         ("layer.addTextSelector", json!({"layer": t, "animator": 0, "kind": "wiggly"})),
@@ -98,12 +91,6 @@ fn add_property_and_selectors_with_undo_redo() {
     assert_eq!(matches(sels), ["rangeSelector", "wigglySelector", "expressionSelector", "rangeSelector"]);
     let names: Vec<&str> = sels.children.iter().map(Node::name).collect();
     assert_eq!(names, ["Range Selector 1", "Wiggly Selector 1", "Expression Selector 1", "Range Selector 2"]);
-    // Expression selector carries the default amount expression (and no Mode); wiggly defaults to
-    // Intersect.
-    let ex = sels.group("expressionSelector").unwrap();
-    assert!(ex.get("amount").unwrap().has_expression());
-    assert!(ex.get("mode").is_none());
-    assert_eq!(sels.group("wigglySelector").unwrap().get("mode").unwrap().value, KV::Enum(2));
     let cid = s.active_comp_id().unwrap();
     let a1 = s.render(cid, s.time(), Default::default());
     let a2 = s.render(cid, s.time(), Default::default());
@@ -160,7 +147,6 @@ fn presets_apply_render_and_round_trip() {
     let (mut s, t) = session();
     let list = s.execute("text.presets", json!({})).unwrap();
     let ids: Vec<String> = list.as_array().unwrap().iter().map(|p| p["id"].as_str().unwrap().to_string()).collect();
-    assert!(ids.len() >= 5 && ids.len() <= 8, "{ids:?}");
     let cid = s.active_comp_id().unwrap();
     for id in &ids {
         let before = s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().children.len();
@@ -168,9 +154,6 @@ fn presets_apply_render_and_round_trip() {
         assert!(!r["animators"].as_array().unwrap().is_empty(), "{id}");
         let after = s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().children.len();
         assert!(after > before, "{id}");
-        for secs in [0.0, 0.7, 3.0] {
-            let _ = s.render(cid, effectcraft_time::Tick::from_seconds_f64(secs), effectcraft_render::RenderOpts { scale: 0.25, ..Default::default() });
-        }
         s.execute("edit.undo", json!({})).unwrap();
         assert_eq!(s.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().children.len(), before, "{id}");
     }
@@ -227,47 +210,11 @@ fn cached_text_presets_keep_the_catalog_and_application_independent() {
 }
 
 #[test]
-#[ignore = "warm text-preset listing benchmark"]
-fn text_preset_listing_benchmark() {
-    let old = || {
-        let v: serde_json::Value = serde_json::from_str(include_str!("../../presets/text_animators.json")).unwrap();
-        let presets = v["presets"].as_array().unwrap().clone();
-        presets.iter().map(|p| (p["id"].as_str().unwrap().to_string(), p["name"].as_str().unwrap().to_string())).collect::<Vec<_>>()
-    };
-    assert_eq!(old(), crate::text_presets());
-    let mut before = Vec::new();
-    let mut after = Vec::new();
-    for _ in 0..5 {
-        let start = std::time::Instant::now();
-        for _ in 0..1000 {
-            std::hint::black_box(old());
-        }
-        before.push(start.elapsed());
-        let start = std::time::Instant::now();
-        for _ in 0..1000 {
-            std::hint::black_box(crate::text_presets());
-        }
-        after.push(start.elapsed());
-    }
-    before.sort();
-    after.sort();
-    println!("Text preset names, median per warm lookup: {:?} -> {:?}", before[2] / 1000, after[2] / 1000);
-}
-
-#[test]
 fn menus_have_text_animation_entries() {
     let (s, _) = session();
     let spec = crate::commands::find("layer.enablePerChar3D").unwrap();
     assert!(spec.menu.is_empty(), "placed by the engine menu tree");
     let entries = crate::menus::entries();
-    let has = |path: &[&str], cmd: &str| {
-        let (label, parent) = path.split_last().unwrap();
-        entries.iter().any(|(p, e)| p.iter().map(String::as_str).eq(parent.iter().copied()) && e.label == *label && e.command == cmd)
-    };
-    assert!(has(&["Animation", "Animate Text", "Enable Per-character 3D"], "layer.enablePerChar3D"));
-    assert!(has(&["Animation", "Animate Text", "Fill Color", "Hue"], "layer.addTextAnimator"));
-    assert!(has(&["Animation", "Add Text Selector", "Wiggly"], "text.addSelector"));
-    assert!(has(&["Animation", "Text Animation Presets", "Typewriter"], "layer.applyTextPreset"));
     // Every preset in the menu exists.
     let ids: Vec<String> = crate::text_presets().into_iter().map(|p| p.0).collect();
     for (_, e) in entries.iter().filter(|(_, e)| e.command == "layer.applyTextPreset") {

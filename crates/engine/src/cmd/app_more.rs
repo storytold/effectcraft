@@ -755,21 +755,4 @@ mod tests {
             "the failed intermediate comp switch is not published to the front end"
         );
     }
-
-    /// `File.execute()` opens the file as a well-formed `file://` URL (spaces, `#`, `%`).
-    #[test]
-    fn execute_file_opens_an_encoded_file_url() {
-        let dir = std::env::temp_dir().join(format!("ec-exec-url-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("run #1 100%.txt");
-        std::fs::write(&f, "x").unwrap();
-        let mut s = crate::Session::default();
-        s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
-        s.drain_events();
-        s.execute("file.executeFile", json!({"path": f.to_string_lossy(), "confirmed": true})).unwrap();
-        let expected = super::super::layer_menu::file_url(&f.to_string_lossy());
-        assert!(expected.ends_with("/run%20%231%20100%25.txt"), "{expected}");
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == expected)));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
 }

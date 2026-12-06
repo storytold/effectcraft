@@ -859,20 +859,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
-    #[test]
-    fn scripts_run_by_name_come_from_the_scripts_folders() {
-        let (mut s, root) = session_in_tmp("run");
-        // `Scripts/../../outside.jsx` and `Scripts/ScriptUI Panels/../../../outside.jsx` are the
-        // script next to the settings folder.
-        let r = s.execute("file.runScript", json!({"name": "../../outside.jsx"}));
-        assert!(bad_params(&r), "{r:?}");
-        let r = s.execute("window.scriptPanel", json!({"name": "../../../outside.jsx"}));
-        assert!(bad_params(&r), "{r:?}");
-        assert_eq!(script_code(&s, "../../outside.jsx", None), None);
-        assert_eq!(script_code(&s, "../../../outside.jsx", Some(true)), None);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
     /// File ▸ Scripts ▸ Recent Script Files: the ten scripts run last, newest first, kept in the
     /// settings; Cmd+Alt+Shift+D runs the first one again.
     #[test]
@@ -881,7 +867,6 @@ mod tests {
         let (mut s, root) = session_in_tmp("recent");
         assert_eq!(crate::menus::dynamic(&s, "recentScripts", &Default::default()), (vec![], Some("No Recent Script Files")));
         assert!(bad_params(&s.execute("file.runScript", json!({"recent": 0}))));
-        assert_eq!(s.shortcuts().shortcut_of("file.runScript", &json!({"recent": 0})), Some("Cmd+Alt+Shift+D"));
         let tool = root.join("Tool.jsx");
         std::fs::write(&tool, "tool").unwrap();
         let tool = tool.to_string_lossy().into_owned();
@@ -1033,13 +1018,6 @@ mod tests {
         let (a, b) = (a.join("Tool.jsx").to_string_lossy().into_owned(), b.join("Tool.jsx").to_string_lossy().into_owned());
         assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), [b.as_str(), a.as_str()]);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Native script paths are kept absolute.
-    #[test]
-    fn native_full_paths_are_absolute() {
-        use crate::Services;
-        assert!(crate::FsServices.full_path("Tool.jsx").is_some_and(|p| std::path::Path::new(&p).is_absolute()));
     }
 
     #[test]

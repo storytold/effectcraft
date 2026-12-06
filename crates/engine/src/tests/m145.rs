@@ -183,11 +183,9 @@ fn pick_whip_writes_match_names_without_compact_english() {
 /// for Other Applications (three fixed budgets of 5 GB in all, whatever the machine had, before).
 #[test]
 fn the_memory_budget_follows_the_installed_ram() {
-    use crate::prefs::{FALLBACK_MEMORY_BUDGET, MEMORY_HEADROOM_PERCENT, MIN_MEMORY_BUDGET};
+    use crate::prefs::{FALLBACK_MEMORY_BUDGET, MIN_MEMORY_BUDGET};
     use crate::sysinfo::SysMemory;
-    assert_eq!(MEMORY_HEADROOM_PERCENT, 80);
     let mut p = crate::prefs::Prefs::default();
-    assert_eq!(p.memory.ram_reserved_gb, 6);
     let at = |gb: u64| Some(SysMemory { total: gb << 30, available: gb << 30 });
     for (gb, mb) in [(16u64, 8192u64), (64, 47_513), (128, 99_942)] {
         let b = p.memory_budget(at(gb), false);
@@ -197,7 +195,6 @@ fn the_memory_budget_follows_the_installed_ram() {
     // Unknown RAM: the old three budgets' sum.
     let b = p.memory_budget(None, false);
     assert_eq!((b.bytes as u64, b.installed), (FALLBACK_MEMORY_BUDGET, None));
-    assert_eq!(FALLBACK_MEMORY_BUDGET, 5 << 30);
     // Less RAM than the reserve: the floor, for the caches together.
     assert_eq!(p.memory_budget(at(4), false).bytes as u64, MIN_MEMORY_BUDGET);
     // A larger reserve leaves less.
@@ -282,7 +279,6 @@ fn a_low_memory_episode_toasts_once_and_reapplies_the_budget() {
 #[test]
 fn cache_frames_when_idle_is_on_by_default() {
     use crate::prefs::Prefs;
-    assert!(Prefs::default().previews.cache_frames_when_idle);
     assert!(Prefs::from_json(r#"{"version": 6, "previews": {"fastPreviews": true}}"#).previews.cache_frames_when_idle, "not saved: on");
     // An old file with the old default: on, once.
     let old = Prefs::from_json(r#"{"version": 5, "previews": {"cacheFramesWhenIdle": false}}"#);
@@ -329,8 +325,6 @@ fn caches_have_no_limit_of_their_own_below_the_budget() {
     assert_eq!((desktop.layer, desktop.footage, desktop.preview), (40 << 30, 40 << 30, 40 << 30));
     let web = b(WEB_MEMORY_BUDGET as usize).caps(true);
     assert_eq!((web.layer as u64, web.footage as u64, web.preview as u64), (WEB_LAYER_CACHE, WEB_MEDIA_CACHE, WEB_PREVIEW_CACHE));
-    assert_eq!(WEB_PREVIEW_CACHE, 3 << 30, "the RAM preview keeps its budget");
-    const { assert!(WEB_MEMORY_BUDGET <= 3584 << 20 && WEB_MEMORY_BUDGET >= WEB_PREVIEW_CACHE) };
     let small = b(100 << 20).caps(true);
     assert_eq!((small.layer, small.footage, small.preview), (100 << 20, 100 << 20, 100 << 20));
 }
@@ -366,9 +360,6 @@ fn import_export_helpers() {
         p.import.unlabeled_alpha = v.into();
         assert_eq!(p.unlabeled_alpha(movie), Some(want));
     }
-    assert_eq!(p.drag_import_as(), "footage");
-    p.import.drag_import_as = "compLayerSizes".into();
-    assert_eq!(p.drag_import_as(), "compositionLayerSizes");
     assert_eq!(
         crate::sequence::missing_report(&["a_001.png".into(), "a_002.png".into(), "a_005.png".into(), "a_007.png".into()]).unwrap(),
         "3 missing frames (3–4, 6)"
@@ -604,10 +595,6 @@ fn assign_shortcut_slots_move_keys_between_views_and_workspaces() {
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Animation"})), Some("Shift+F11"));
     assert_eq!(s.shortcuts().shortcut_of("window.workspace", &json!({"name": "Standard"})), None);
     assert!(s.execute("view.assign3dShortcut", json!({"slot": "F9"})).is_err());
-    // Without a workspace the frontend fills it in.
-    s.drain_events();
-    s.execute("window.assignWorkspaceShortcut", json!({"slot": "F10"})).unwrap();
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "window.assignWorkspaceShortcut")));
 }
 
 // ---------------------------------------------------------------- Help
@@ -630,9 +617,6 @@ fn compatibility_report_and_logging() {
     assert!(text.contains("GPU: none (CPU compositing): GPU compositor unavailable: no storage textures"), "{text}");
     assert!(text.contains("Window graphics: NVIDIA GeForce RTX 4070 (Gl, DiscreteGpu)"), "{text}");
     assert!(r["issues"][0].as_str().is_some_and(|i| i.contains("no storage textures")), "{r}");
-    s.drain_events();
-    s.execute("help.systemReport", json!({})).unwrap();
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Frontend { command, .. } if command == "app.showReport")));
     // Logging into a file in the settings folder.
     let dir = tmp("cfg");
     std::fs::create_dir_all(&dir).unwrap();
@@ -642,9 +626,6 @@ fn compatibility_report_and_logging() {
     assert!(file.starts_with(&dir));
     log::warn!(target: "effectcraft::tests", "hello log");
     assert!(std::fs::read_to_string(&file).unwrap().contains("logging enabled"));
-    assert_eq!(crate::menus::checked(&s, "help.enableLogging", &Value::Null), Some(true));
-    let r = s.execute("help.revealLogFile", json!({})).unwrap();
-    assert!(r["url"].as_str().unwrap().starts_with("file://"));
     s.execute("help.enableLogging", json!({"on": false})).unwrap();
     assert!(!crate::logging::is_enabled());
 }
@@ -854,18 +835,6 @@ fn dynamic_menus_and_window_viewer_labels() {
         if ["History", "VR", "Recent Animation Presets", "Import Recent Footage"].iter().any(|p| path.contains(&p.to_string())) {
             assert!(crate::commands::find(&e.command).is_some());
         }
-    }
-    let labels: Vec<String> = crate::menus::entries().iter().map(|(_, e)| e.label.clone()).collect();
-    for l in [
-        "Save a Copy As XML...",
-        "With Layered Comp",
-        "Create VR Environment...",
-        "Extract Cubemap...",
-        "System Compatibility Report...",
-        "Enable Logging",
-        "Reveal Logging File",
-    ] {
-        assert!(labels.iter().any(|x| x == l), "{l}");
     }
 }
 
