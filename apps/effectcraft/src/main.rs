@@ -206,8 +206,7 @@ fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui
         let ctx = ctx.clone();
         move || ctx.request_repaint()
     });
-    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
-    let consent = dir.as_deref().is_some_and(cli::read_consent);
+    let (consent, settings) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
     let save_dir = dir.clone();
     let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings, consent| match &save_dir {
         Some(dir) => cli::write_settings(dir, settings, consent).map_err(|e| format!("couldn't save the agent settings: {e}")),
