@@ -1434,7 +1434,7 @@ const HELD_WAITS: [std::time::Duration; 3] =
 /// pass and kept for the effects.
 pub(crate) fn picture(path: &str, source: &ExrSource, op: AlphaOp, extra: Option<&AuxNeed>) -> Picture {
     let mut extra = extra;
-    let mut waits = HELD_WAITS.iter();
+    let mut waits = HELD_WAITS.iter().take(if cfg!(target_arch = "wasm32") { 0 } else { HELD_WAITS.len() });
     for _ in 0..3 + HELD_WAITS.len() {
         // (before the file is opened: see `Flight::since`)
         let since = drop_generation();
