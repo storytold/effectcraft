@@ -147,7 +147,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            fails, an expectation is not met or a command panics
   mcp [--headless] [--when-closed launch|headless|error]
                                            MCP server (JSON-RPC over stdio): the open EffectCraft window while
-                                           Settings > AI Agents > Let AI agents use this window lets agents use it, else
+                                           Settings > AI Agents > Let AI agents use this window (with the AI-MCP flag,
+                                           the ArtCraft Launcher's Settings > AI agents switch) lets agents use it, else
                                            a session without a window; when EffectCraft is closed, the choice in
                                            Settings > AI Agents (or --when-closed); --headless never uses the window
       [--autosave]                         headless only: preserves unsaved headless work
@@ -913,7 +914,7 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
             return usage_err("--bridge drives one running app: it can't be combined with --headless or --when-closed");
         }
         note!(
-            "effectcraft-cli: `mcp --bridge` is deprecated and will be removed: plain `mcp` finds the open EffectCraft window by itself while Settings > AI Agents > Let AI agents use this window is on"
+            "effectcraft-cli: `mcp --bridge` is deprecated and will be removed: plain `mcp` finds the open EffectCraft window by itself while Settings > AI Agents > Let AI agents use this window (with the AI-MCP flag, the ArtCraft Launcher's Settings > AI agents switch) is on"
         );
     } else if headless && when_closed.is_some() {
         return usage_err("--when-closed is for a session that may use the open window: --headless, --autosave and the project options always run without it");

@@ -10,7 +10,7 @@ limits. This guard does not change ordinary-file overwrite defaults or add anoth
 
 | Interface | Best for | Needs a window |
 |---|---|---|
-| **MCP** (`effectcraft-cli mcp`) | MCP clients | the open window while Let AI agents use this window is on; `--headless` never |
+| **MCP** (`effectcraft-cli mcp`) | MCP clients | the open window while agents are let in (Let AI agents use this window; with the `AI-MCP` flag, the launcher's switch); `--headless` never |
 | **CLI** (`effectcraft-cli exec/get/set/...`) | one-shot scripting and CI; JSON output with `--json` | no |
 | **Control channel** (`effectcraft --control 9877`) | driving and seeing the live UI; see [control-protocol.md](control-protocol.md) | yes |
 
@@ -24,7 +24,8 @@ so they apply directly to the live session instead of going through a file round
 
 Turn on **Settings › AI Agents › Let AI agents use this window** (off by default) and register plain
 `effectcraft-cli mcp`, by its absolute path, in your MCP client ([mcp.md](mcp.md#in-the-open-window)).
-While it is on:
+With the suite's `AI-MCP` flag on, the ArtCraft Launcher's **Settings › AI agents** switch decides
+instead and the page doesn't show Let AI agents use this window. While agents are let in:
 
 - **The open window serves agents.** It listens on `127.0.0.1` with a per-launch token readable
   only by you, and publishes where in its settings folder (`agent-connection.json`, which holds the
@@ -34,7 +35,9 @@ While it is on:
 - **Plain `effectcraft-cli mcp` finds it** on every tool call, so the client's configuration holds no
   port and no token, and EffectCraft may start, quit or change port while the client stays
   connected. The CLI checks that the window holds the token before it sends anything (challenge
-  handshake). While agents aren't let in, the session runs without a window. While they are and
+  handshake). While agents aren't let in, the session runs without a window, and stays so once a
+  tool call ran there: to move to the window after letting agents in, save any work you want to
+  keep and restart the MCP server (in most clients, reconnect it). While they are and
   EffectCraft is closed, EffectCraft is started and the session waits for it;
   `--when-closed launch|headless|error` chooses otherwise for one session. `--headless` never uses
   the window, and neither do `--autosave` and the project options (`--project`, `--demo`,
@@ -52,8 +55,9 @@ While it is on:
   queued, can't turn on Let AI agents use this window or change the Control Port.
   `--automation-read-root` / `--automation-write-root` on plain `mcp` bind calls to the window too:
   they must pass both those and the window's agent folders.
-- **Settings › AI Agents** has Let AI agents use this window, Allow Agent Control (on by
-  default; off refuses every control server, `--control` too) and Control Port (0 picks a free port). These
+- **Settings › AI Agents** has Let AI agents use this window (without the `AI-MCP` flag) with
+  where the link stands, Allow Agent Control (on by default; off stops the agents' control server,
+  but not a `--control` port given at launch, see below) and Control Port (0 picks a free port). These
   settings are saved as you change them, in `agents.json` in the settings folder, where
   `effectcraft-cli mcp` reads them.
 
