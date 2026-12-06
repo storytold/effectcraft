@@ -1621,8 +1621,20 @@ fn rotated_mp4_matches_reference_orientation() {
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
-        "h264_rotate_90.mp4",
-        &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-metadata:s:v:0", "rotate=90"],
+        "h264_display_rotation_90.mp4",
+        &[
+            "-noautorotate",
+            "-display_rotation",
+            "90",
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=80x45:rate=24:duration=0.5,scale=320:180:flags=bicubic",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
     ) else {
         return;
     };
@@ -1638,7 +1650,18 @@ fn rotated_mp4_matches_reference_orientation() {
 fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let Some(p) = try_ffmpeg_fixture(
         "vp9_alpha_fallback.webm",
-        &["-f", "lavfi", "-i", "format=rgba,geq=r='255':g='0':b='0':a='255*X/W':s=128x64:r=24", "-t", "0.25", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"],
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=128x64:r=24,format=rgba,geq=r='255':g='0':b='0':a='255*X/W'",
+            "-t",
+            "0.25",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+        ],
     ) else {
         return;
     };
@@ -1754,6 +1777,8 @@ fn matroska_opus_audio_timing_and_seek() {
             "libvpx-vp9",
             "-c:a",
             "libopus",
+            "-ac",
+            "2",
         ],
     ) else {
         return;
@@ -1778,7 +1803,7 @@ fn audio_only_isobmff_and_matroska_route_through_craft_audio() {
         ("audio_only_alac.m4a", "alac", &["-c:a", "alac"][..]),
         ("audio_only_opus.webm", "libopus", &["-c:a", "libopus"][..]),
     ] {
-        let mut ffmpeg_args = vec!["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"];
+        let mut ffmpeg_args = vec!["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2"];
         ffmpeg_args.extend_from_slice(args);
         let Some(p) = try_ffmpeg_fixture(file, &ffmpeg_args) else {
             continue;
