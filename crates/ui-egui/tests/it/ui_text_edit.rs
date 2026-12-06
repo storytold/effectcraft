@@ -452,6 +452,146 @@ fn type_tool_drag_makes_paragraph_text_with_box_handles() {
     assert!(h.state().session.state.text_edit.is_some(), "still editing after resizing");
 }
 
+/// #4323: with the Type tool active, right-clicking text opens the text menu, not the layer menu.
+/// Convert to Point Text takes a paragraph box away and Convert to Paragraph Text puts the text in
+/// a box again, both without moving the text; the Horizontal / Vertical radios set the direction.
+#[test]
+fn type_tool_right_click_opens_the_text_menu_with_point_and_paragraph_conversion() {
+    use egui::accesskit::Role;
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    // Paragraph text, as a drag with the Type tool makes it.
+    let lid = s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "box": [20, 150, 600, 120]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(330.0, 180.0) * (comp.width() / 640.0);
+    let right_click = |h: &mut Harness<'_, EffectcraftApp>| {
+        for pressed in [true, false] {
+            h.input_mut().events.push(Event::PointerMoved(at));
+            h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+            h.step();
+        }
+        h.run_steps(3);
+    };
+    let doc = |h: &Harness<'_, EffectcraftApp>| layer_doc(&h.state().session, LayerId(lid)).unwrap();
+    // The first line's start relative to the anchor point: where the text sits on the comp, as the position does not change.
+    let first_line = |h: &Harness<'_, EffectcraftApp>| {
+        let line = effectcraft_engine::text::layout_doc(&doc(h)).line_boxes[0];
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(lid)).unwrap();
+        let anchor = layer.props.prop("transform/anchor").unwrap().value_at(layer.layer_time(h.state().session.time())).as_vec3();
+        (line[0] - anchor[0], line[1] - anchor[1])
+    };
+
+    // Away from the Timeline, so the reveal below has to bring it up.
+    h.state_mut().ui.focused = PanelKind::Project;
+    right_click(&mut h);
+    for label in [
+        "Edit Text...",
+        "Paste Text Formatting Only",
+        "Create Shapes from Text",
+        "Create Masks from Text",
+        "Animate Text",
+        "Add Text Selector",
+        "Remove All Text Animators",
+        "Convert to Point Text",
+        "Show Text Panels",
+        "Reveal Source Text In Timeline",
+    ] {
+        // The entries from the menu bar's tree start with their check-mark gutter, so match on the text.
+        assert!(h.query_by_label_contains(label).is_some(), "the text menu offers {label}");
+    }
+    assert!(h.query_by_label_contains("Copy Frame to Clipboard").is_none(), "not the layer menu");
+    assert!(h.query_by_role_and_label(Role::RadioButton, "Horizontal").is_some(), "Horizontal and Vertical are radios");
+
+    // Reveal Source Text In Timeline twirls the layer open on its Source Text and brings the
+    // Timeline up, and a second choice keeps it shown.
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.focused, PanelKind::Timeline, "the Timeline comes up");
+    right_click(&mut h);
+    h.get_by_label("Reveal Source Text In Timeline").click();
+    h.run_steps(3);
+    assert_eq!(h.state().ui.timeline.layer_reveal.get(&lid), Some(&vec!["sourceText".to_string()]), "the Timeline reveals Source Text");
+    right_click(&mut h);
+
+    // A keyed Anchor Point: the conversion moves every key by the same change, so the animation keeps its shape.
+    let anchor_keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<[f64; 3]> {
+        let comp = h.state().session.active_comp().unwrap();
+        comp.layer(LayerId(lid)).unwrap().props.prop("transform/anchor").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    h.state_mut().session.execute("prop.toggleAnimation", json!({"layer": lid, "path": "transform/anchor", "value": true})).unwrap();
+    let a0 = anchor_keys(&h)[0];
+    h.state_mut()
+        .session
+        .execute("prop.set", json!({"layer": lid, "path": "transform/anchor", "value": [a0[0] + 40.0, a0[1] + 10.0, 0.0], "time": 1.0}))
+        .unwrap();
+    let keys_before = anchor_keys(&h);
+    assert_eq!(keys_before.len(), 2, "the anchor has two keys");
+
+    // The box goes, the text stays where it was.
+    let before = first_line(&h);
+    h.get_by_label("Convert to Point Text").click();
+    h.run_steps(3);
+    let after = first_line(&h);
+    let keys_after = anchor_keys(&h);
+    assert_eq!(keys_after.len(), 2, "no key was added or lost");
+    let shift = [keys_after[0][0] - keys_before[0][0], keys_after[0][1] - keys_before[0][1]];
+    assert!(shift[0].abs() > 0.5 || shift[1].abs() > 0.5, "the first key moved: {keys_before:?} -> {keys_after:?}");
+    assert!(
+        (keys_after[1][0] - keys_before[1][0] - shift[0]).abs() < 1e-6 && (keys_after[1][1] - keys_before[1][1] - shift[1]).abs() < 1e-6,
+        "every anchor key moves by the same change: {keys_before:?} -> {keys_after:?}"
+    );
+    assert!(doc(&h).box_size.is_none(), "the text is point text now");
+    assert!((after.0 - before.0).abs() < 2.0 && (after.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {after:?}");
+
+    // ... and a box comes back around the lines without wrapping them or moving them.
+    right_click(&mut h);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let again = first_line(&h);
+    assert!(doc(&h).box_size.is_some(), "the text is paragraph text again");
+    assert_eq!(effectcraft_engine::text::layout_doc(&doc(&h)).lines, 1, "the box is wide enough for the line");
+    assert!((again.0 - before.0).abs() < 2.0 && (again.1 - before.1).abs() < 2.0, "the first line stays put: {before:?} -> {again:?}");
+
+    right_click(&mut h);
+    h.get_by_role_and_label(Role::RadioButton, "Vertical").click();
+    h.run_steps(3);
+    assert!(doc(&h).vertical, "the Vertical radio sets vertical text");
+}
+
+/// #4323: the text menu's label follows the first selected text layer, but its conversion is
+/// enabled when any of them converts: an empty point text layer first does not block boxing the
+/// point text next to it, and stays point text itself.
+#[test]
+fn type_tool_menu_converts_when_any_selected_layer_can() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+    let empty = s.execute("layer.newText", json!({"text": ""})).unwrap()["layer"].as_u64().unwrap();
+    let full =
+        s.execute("layer.newText", json!({"text": "alpha beta", "size": 80, "position": [100, 200], "justify": "left"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [empty, full]})).unwrap();
+    let mut h = harness(EffectcraftApp::new(s));
+    h.state_mut().ui.tool = effectcraft_ui_egui::state::Tool::Type;
+    h.run_steps(3);
+    // On the point text's first word: it is selected already, so the selection stays as it is.
+    let comp = rect(&h, "viewer.comp");
+    let at = comp.min + egui::vec2(180.0, 175.0) * (comp.width() / 640.0);
+    for pressed in [true, false] {
+        h.input_mut().events.push(Event::PointerMoved(at));
+        h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
+        h.step();
+    }
+    h.run_steps(3);
+    h.get_by_label("Convert to Paragraph Text").click();
+    h.run_steps(3);
+    let doc = |h: &Harness<'_, EffectcraftApp>, id: u64| layer_doc(&h.state().session, LayerId(id)).unwrap();
+    assert!(doc(&h, full).box_size.is_some(), "the point text with text becomes paragraph text");
+    assert!(doc(&h, empty).box_size.is_none(), "the empty one stays point text");
+}
+
 /// #866: Layer ▸ New ▸ Text (menu or its shortcut) puts an insertion point in the comp, as After
 /// Effects does, so typed keys reach Source Text (and the layer name follows) instead of running
 /// shortcuts while the layer keeps the placeholder "Text".
