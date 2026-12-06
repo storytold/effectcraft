@@ -14,7 +14,7 @@ use effectcraft_segment::{ClipFrame, ObjectTracker, TrackRequest, TrackedFrame};
 use crate::mask::{Sam2Mask, preprocess, validate_frame_size};
 use crate::prompt::{INPUT_SIZE, Prompt};
 use crate::resize::mask_to_model;
-use crate::session::{Cancel, Direction, FrameMask, FrameSource, ObjectId, VideoTracker};
+use crate::session::{Cancel, Direction, FrameMask, FrameSource, ObjectId, VideoModel, VideoTracker};
 use crate::{Error, Result};
 
 /// Most frames one tracking request may cover.
@@ -80,10 +80,9 @@ impl FrameSource for Source<'_> {
     }
 }
 
-fn to_frame(m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
+fn to_frame(model: &VideoModel, m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
     let (w, h) = size;
-    let logits = Tensor::from_slice(&m.logits, (1, 1, 256, 256), &candle_core::Device::Cpu)?;
-    let prob = candle_nn::ops::sigmoid(&logits.upsample_bilinear2d(h, w, false)?)?.flatten_all()?.to_vec1::<f32>()?;
+    let prob = model.probability(&m.logits, w, h)?;
     let presence = 1.0 / (1.0 + (-m.object_score).exp());
     Ok(TrackedFrame { prob, w, h, confidence: (presence * m.iou.clamp(0.0, 1.0)).clamp(0.0, 1.0), occluded: m.occluded })
 }
@@ -171,7 +170,7 @@ impl Sam2Mask {
                 flag.cancel();
             }
             let oi = (m.object.0 as usize).saturating_sub(1);
-            match to_frame(&m, sizes.borrow().get(&m.frame).copied().unwrap_or((0, 0))) {
+            match to_frame(self.video_model(), &m, sizes.borrow().get(&m.frame).copied().unwrap_or((0, 0))) {
                 Ok(t) => out(oi, req.first + m.frame as i64, t),
                 Err(e) => {
                     failure.get_or_insert(e);

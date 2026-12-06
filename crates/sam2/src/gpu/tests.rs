@@ -42,8 +42,18 @@ pub(crate) fn noise(n: usize, seed: u32) -> Vec<f32> {
 
 pub(crate) fn assert_close(got: &[f32], want: &[f32], tol: f32, what: &str) {
     assert_eq!(got.len(), want.len(), "{what}: length");
-    let worst = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+    let mut worst = 0f32;
+    for (i, (&a, &b)) in got.iter().zip(want).enumerate() {
+        assert!(a.is_finite() && b.is_finite(), "{what}: non-finite result at {i} (got {a}, expected {b})");
+        worst = worst.max((a - b).abs());
+    }
     assert!(worst <= tol, "{what}: max abs error {worst} (tolerance {tol})");
+}
+
+#[test]
+#[should_panic(expected = "non-finite result")]
+fn numerical_comparison_rejects_nan() {
+    assert_close(&[1.0, f32::NAN], &[1.0, 0.0], 0.01, "kernel output");
 }
 
 fn gelu(x: f32) -> f32 {
@@ -209,6 +219,36 @@ fn matmul_with_transposed_operands_bias_activation_and_residual() {
     g.flush().unwrap();
     let want: Vec<f32> = base.iter().map(|v| v.max(0.0)).collect();
     assert_close(&g.download(&c2).unwrap(), &want, 1e-3, "transposed A, relu");
+}
+
+#[test]
+fn matmul_split_over_k_matches_the_definition() {
+    // attention's `scores . v` against a full memory bank splits its k; so does this small product with a long k
+    assert!(split_k(4096, 256, 28736, 1) > 1 && split_k(65536, 288, 96, 1) == 1);
+    let Some(g) = gpu() else { return };
+    // k not a multiple of the 16-deep step nor of the split, two batches, B a weight stored [n, k], the epilogue, and
+    // C inside a wider buffer (an offset and a row stride wider than n, as the encoder's per-head attention output)
+    let (m, n, k, batch) = (70, 90, 3001, 2);
+    let (c_off, c_row) = (3, n + 7);
+    let splits = split_k(m, n, k, batch);
+    assert!(splits > 1 && k % k.div_ceil(splits).next_multiple_of(16) != 0, "{splits} splits");
+    let len = c_off + batch * m * c_row;
+    let (av, wv, bias, res) = (noise(batch * m * k, 7), noise(batch * n * k, 8), noise(n, 9), noise(len, 10));
+    let (a, w, bi, r) = (g.upload(&av), g.upload(&wv), g.upload(&bias), g.upload(&res));
+    let before = vec![7.0f32; len];
+    let c = g.upload(&before);
+    let sa = Strides { offset: 0, batch: m * k, row: k, col: 1 };
+    let sb = Strides { offset: 0, batch: n * k, row: 1, col: k };
+    let sc = Strides { offset: c_off, batch: m * c_row, row: c_row, col: 1 };
+    g.matmul(&Matmul { m, n, k, batch, a: (&a, sa), b: (&w, sb), bias: Some(&bi), c: (&c, sc), residual: Some(&r), alpha: 0.5, act: Act::Gelu }).unwrap();
+    g.flush().unwrap();
+    // the product where C's strides put it, the gaps between its rows untouched
+    let mut want = before;
+    for (i, v) in naive(&av, sa, &wv, sb, m, n, k, batch).iter().enumerate() {
+        let at = c_off + (i / n) * c_row + i % n;
+        want[at] = gelu(v * 0.5 + bias[i % n]) + res[at];
+    }
+    assert_close(&g.download(&c).unwrap(), &want, 2e-4 * (k as f32).sqrt(), "split k");
 }
 
 #[test]
@@ -423,8 +463,14 @@ fn convolutions_and_the_layernorm_gelu_epilogue_match_candle() {
 #[test]
 fn half_precision_weights_give_the_same_product_to_half_precision() {
     let Some(g) = gpu() else { return };
-    // odd sizes: the last word holds one value; the weight is a linear layer's [n, k]
-    let (m, n, k) = (70, 91, 41);
+    // odd sizes: the last word holds one value; the weight is a linear layer's [n, k]; the long k splits
+    assert!(split_k(70, 91, 41, 1) == 1 && split_k(70, 91, 1041, 1) > 1);
+    for k in [41, 1041] {
+        half_precision_case(&g, 70, 91, k);
+    }
+}
+
+fn half_precision_case(g: &Gpu, m: usize, n: usize, k: usize) {
     let (av, wv) = (noise(m * k, 3), noise(n * k, 4));
     let (a, w16, w32) = (g.upload(&av), g.upload_f16(&wv), g.upload(&wv));
     assert!(w16.f16 && w16.len == n * k);
@@ -449,6 +495,7 @@ fn half_precision_weights_give_the_same_product_to_half_precision() {
     g.flush().unwrap();
     let (got, want) = (g.download(&c16).unwrap(), g.download(&c32).unwrap());
     // f16 keeps 11 bits: each weight is off by at most 2^-11 relative
+    assert_close(&want, &naive(&av, Strides::row_major(k), &wv, sb, m, n, k, 1), 2e-4 * (k as f32).sqrt(), "f32 weights");
     assert_close(&got, &want, 2e-3 * (k as f32).sqrt(), "f16 vs f32 weights");
     assert!(got != want, "the weights really were rounded to half precision");
 }
@@ -486,4 +533,235 @@ fn adapters_without_compute_shaders_are_refused() {
     assert_eq!(gl.as_deref(), Some("the GPU adapter GPU (Gl) has no compute shaders"));
     let software = refusal("llvmpipe", Backend::Vulkan, DeviceType::Cpu, DownlevelFlags::all());
     assert_eq!(software.as_deref(), Some("only a software adapter (llvmpipe) is available"));
+}
+
+// ---------------------------------------------------------------- the decoder and the tracker's step on the GPU
+
+/// Weights for every tensor `load` asks for, found by loading until nothing is missing: deterministic noise of
+/// 0.05, layer norm scales 1.
+pub(crate) fn random_weights(load: impl Fn(&crate::weights::Weights) -> Result<()>) -> crate::weights::Weights {
+    crate::weights::Weights::from_map_unchecked(random_map(HashMap::new(), load))
+}
+
+/// The tensors of [`random_weights`], added to `map` (which can hold what the loader cannot ask for by name).
+pub(crate) fn random_map(
+    mut map: HashMap<String, candle_core::Tensor>,
+    load: impl Fn(&crate::weights::Weights) -> Result<()>,
+) -> HashMap<String, candle_core::Tensor> {
+    use candle_core::{Device, Tensor};
+    for seed in 0..5000u32 {
+        let w = crate::weights::Weights::from_map_unchecked(map.clone());
+        match load(&w) {
+            Ok(()) => return map,
+            Err(Error::Weights(m)) => {
+                let name = m.split('`').nth(1).unwrap().to_string();
+                let shape: Vec<usize> = match m.split("expected [").nth(1) {
+                    Some(e) => e.trim_end_matches(']').split(',').map(|s| s.trim().parse().unwrap()).collect(),
+                    None => vec![1],
+                };
+                let n = shape.iter().product();
+                let v = if name.contains("layer_norm") && name.ends_with("weight") {
+                    vec![1.0; n]
+                } else {
+                    noise(n, 100 + seed).iter().map(|x| x * 0.05).collect()
+                };
+                map.insert(name, Tensor::from_vec(v, shape, &Device::Cpu).unwrap());
+            }
+            Err(e) => panic!("{e}"),
+        }
+    }
+    panic!("the module kept asking for tensors");
+}
+
+pub(crate) fn values(t: &candle_core::Tensor) -> Vec<f32> {
+    t.contiguous().unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap()
+}
+
+/// `[1, C, H, W]` as channels-last tokens `[H * W, C]`.
+fn channels_last(t: &candle_core::Tensor) -> Vec<f32> {
+    values(&t.flatten_from(2).unwrap().squeeze(0).unwrap().t().unwrap())
+}
+
+/// The transposed convolution of the decoder's up-scaling, as one matrix product and the pixel shuffle, plus bias,
+/// skip features and GELU, against candle's `conv_transpose2d`.
+#[test]
+fn transposed_convolution_as_a_product_and_a_pixel_shuffle_matches_candle() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let (h, w, ci, co) = (5usize, 7usize, 24usize, 6usize);
+    let d = &Device::Cpu;
+    let x = Tensor::from_vec(noise(ci * h * w, 50), (1, ci, h, w), d).unwrap();
+    let k = Tensor::from_vec(noise(ci * co * 4, 51), (ci, co, 2, 2), d).unwrap();
+    let bias = noise(co, 52);
+    let skip = Tensor::from_vec(noise(co * 4 * h * w, 53), (1, co, 2 * h, 2 * w), d).unwrap();
+    let (gx, gk, gb, gs) = (g.upload(&channels_last(&x)), g.upload(&values(&k)), g.upload(&bias), g.upload(&channels_last(&skip)));
+    let y = g.zeros(h * w * co * 4).unwrap();
+    g.matmul(&Matmul {
+        m: h * w,
+        n: co * 4,
+        k: ci,
+        batch: 1,
+        a: (&gx, Strides::row_major(ci)),
+        b: (&gk, Strides::row_major(co * 4)),
+        bias: None,
+        c: (&y, Strides::row_major(co * 4)),
+        residual: None,
+        alpha: 1.0,
+        act: Act::None,
+    })
+    .unwrap();
+    let out = g.zeros(4 * h * w * co).unwrap();
+    g.shuffle2x2(&y, &gb, &gs, &out, (h, w, co), true).unwrap();
+    let want = x.conv_transpose2d(&k, 0, 0, 2, 1).unwrap().broadcast_add(&Tensor::from_vec(bias, (1, co, 1, 1), d).unwrap()).unwrap();
+    let want = (want + skip).unwrap().gelu_erf().unwrap();
+    assert_close(&run_and_read(&g, &out), &channels_last(&want), 1e-4, "transposed convolution");
+}
+
+/// The bilinear resize against candle's `upsample_bilinear2d`, up by 4 as the memory's mask (thresholded, scaled,
+/// from the second plane of a buffer) and to an odd frame size as the probability (sigmoid); and a constant plane.
+#[test]
+fn bilinear_resize_matches_candle() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let (h, w) = (16usize, 24usize);
+    let planes = noise(2 * h * w, 60).iter().map(|v| v * 8.0).collect::<Vec<_>>();
+    let src = g.upload(&planes);
+    let second = Tensor::from_slice(&planes[h * w..], (1, 1, h, w), &Device::Cpu).unwrap();
+    for (to, map, offset) in [((4 * h, 4 * w), Map::Positive, h * w), ((45, 37), Map::Sigmoid, h * w), ((h / 2, w), Map::Value, h * w)] {
+        let out = g.zeros(to.0 * to.1).unwrap();
+        let (scale, shift) = if map == Map::Positive { (20.0, -10.0) } else { (1.0, 0.0) };
+        g.resize_bilinear(&src, &Resize { from: (h, w), to, offset, map, scale, shift, constant: None }, &out).unwrap();
+        let up = second.upsample_bilinear2d(to.0, to.1, false).unwrap();
+        let mapped = match map {
+            Map::Positive => up.gt(0f32).unwrap().to_dtype(candle_core::DType::F32).unwrap(),
+            Map::Sigmoid => candle_nn::ops::sigmoid(&up).unwrap(),
+            Map::Value => up,
+        };
+        let want = ((mapped * f64::from(scale)).unwrap() + f64::from(shift)).unwrap();
+        assert_close(&run_and_read(&g, &out), &values(&want), 1e-5, &format!("resize to {to:?} ({map:?})"));
+    }
+    // an absent object: the plane is -1024 everywhere, without reading it
+    let out = g.zeros(64).unwrap();
+    g.resize_bilinear(&src, &Resize { from: (4, 4), to: (8, 8), offset: 0, map: Map::Sigmoid, scale: 20.0, shift: -10.0, constant: Some(-1024.0) }, &out)
+        .unwrap();
+    assert_close(&run_and_read(&g, &out), &[-10.0; 64], 0.0, "constant plane");
+}
+
+/// The sigmoid of the decoder's kernels holds at the extremes: a large negative value gives 0 and a large positive one 1.
+/// WGSL leaves the result of an overflowing `exp` indeterminate, so this guards the drivers where that gives a
+/// not-a-number or garbage; on a conformant GPU the plain formula passes it as well.
+#[test]
+fn the_gpu_sigmoid_holds_for_large_values() {
+    let Some(g) = gpu() else { return };
+    let x = [-3.0e38, -1000.0, -100.0, -30.0, -1.0, 0.0, 1.0, 30.0, 100.0, 1000.0, 3.0e38];
+    let (input, out) = (g.upload(&x), g.zeros(x.len()).unwrap());
+    g.ew((&input, 0), None, (&out, 0), x.len(), Post::Sigmoid).unwrap();
+    let want: Vec<f32> = x.iter().map(|v| (1.0 / (1.0 + (-f64::from(*v)).exp())) as f32).collect();
+    assert_close(&run_and_read(&g, &out), &want, 1e-6, "sigmoid of large values");
+}
+
+/// Whether the memory attention's score buffer for one frame's 4096 tokens against `memory_rows` memory rows (4096 of
+/// them against themselves at least) fits this adapter's buffer limits; says so when it does not, so the caller skips.
+pub(crate) fn attention_scores_fit(g: &Gpu, memory_rows: usize) -> bool {
+    let bytes = (4096 * memory_rows.max(4096) * 4) as u64;
+    let limits = g.device.limits();
+    let fits = bytes <= limits.max_storage_buffer_binding_size && bytes <= limits.max_buffer_size;
+    if !fits {
+        eprintln!("skipped: the {} MiB attention scores are over this GPU's buffer limits", bytes >> 20);
+    }
+    fits
+}
+
+/// A memory's occlusion embedding and bfloat16 rounding on the GPU equal [`crate::memory::MemoryEncoder::finish`]
+/// bit for bit, ties of the rounding included.
+#[test]
+fn the_memory_is_finished_on_the_gpu_bit_for_bit_as_on_the_cpu() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let w = random_weights(|w| crate::memory::MemoryEncoder::load(w).map(|_| ()));
+    let cpu = crate::memory::MemoryEncoder::load(&w).unwrap();
+    let enc = memenc::GpuMemoryEncoder::load(g.1.clone(), &w).unwrap();
+    let mut raw = noise(4096 * 64, 70).iter().map(|v| v * 30.0).collect::<Vec<_>>();
+    // exact ties and near-ties of bfloat16 (bit 15 set, lower bits clear or not), huge and tiny values
+    let edges = [f32::from_bits(0x3f80_8000), f32::from_bits(0x3f81_8000), f32::from_bits(0xbf80_8000), f32::from_bits(0x3f80_7fff), 3.0e38, -1.0e-30, 0.0];
+    raw[..edges.len()].copy_from_slice(&edges);
+    let t = Tensor::from_vec(raw.clone(), (4096, 64), &Device::Cpu).unwrap();
+    let buf = g.upload(&raw);
+    for present in [true, false] {
+        let got = enc.finish(&buf, present).unwrap();
+        let got = run_and_read(&g, &got);
+        let want = values(&cpu.finish(&t, present).unwrap().features);
+        let differ = got.iter().zip(&want).filter(|(a, b)| a.to_bits() != b.to_bits()).count();
+        assert_eq!(differ, 0, "present {present}: {differ} values differ");
+    }
+}
+
+/// The memory attention with its bank put together on the GPU (frames already there, their position encodings with
+/// the temporal row, the pointers appended) gives what it gives with the same bank assembled on the CPU.
+#[test]
+fn memory_attention_with_the_bank_assembled_on_the_gpu_matches_the_uploaded_bank() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let n = 4096;
+    if !attention_scores_fit(&g, 8200) {
+        return;
+    }
+    let w = random_weights(|w| crate::memattn::MemoryAttention::load(w).map(|_| ()));
+    let att = memattn::GpuMemoryAttention::load(g.1.clone(), &w).unwrap();
+    let d = &Device::Cpu;
+    let t = |rows: usize, cols: usize, seed: u32| Tensor::from_vec(noise(rows * cols, seed), (rows, cols), d).unwrap();
+    let (cur, cur_pos) = (t(n, 256, 80), t(n, 256, 81));
+    let (f1, f2, p1, p2) = (t(n, 64, 82), t(n, 64, 83), t(n, 64, 84), t(n, 64, 85));
+    let (ptr, pe) = (t(8, 64, 86), t(8, 64, 87));
+    let memory = Tensor::cat(&[&f1, &f2, &ptr], 0).unwrap();
+    let memory_pos = Tensor::cat(&[&p1, &p2, &pe], 0).unwrap();
+    let want = att.forward(&cur, &cur_pos, &memory, &memory_pos, 8).unwrap();
+    let up = |x: &Tensor| g.upload(&values(x));
+    let (gc, gp) = (up(&cur), up(&(&cur_pos * 0.1).unwrap()));
+    let (g1, g2, q1, q2) = (up(&f1), up(&f2), up(&p1), up(&p2));
+    let bank = [memattn::BankFrame { features: &g1, pos: &q1 }, memattn::BankFrame { features: &g2, pos: &q2 }];
+    let (tokens, keyed) = (values(&ptr), values(&(&ptr + &pe).unwrap()));
+    let got = att.forward_bank(&gc, &gp, &bank, Some((tokens.as_slice(), keyed.as_slice()))).unwrap();
+    assert_close(&run_and_read(&g, &got), &values(&want), 1e-5, "memory attention, bank on the GPU");
+}
+
+/// The whole mask decoder on the GPU against the CPU one, on random weights at a 16 x 16 grid: three prompt tokens,
+/// with the no-mask embedding and three masks, and with a dense mask prompt and the single-mask choice.
+#[test]
+fn the_gpu_decoder_matches_the_cpu_decoder() {
+    use candle_core::{Device, Tensor};
+    let Some(g) = gpu() else { return };
+    let w = random_weights(|w| {
+        crate::decoder::MaskDecoder::load(w)?;
+        w.get("prompt_encoder.no_mask_embed.weight", &[1, 256]).map(|_| ())
+    });
+    let cpu = crate::decoder::MaskDecoder::load(&w).unwrap();
+    let grid = 16;
+    let d = &Device::Cpu;
+    let r = |dims: &[usize], seed: u32| Tensor::from_vec(noise(dims.iter().product(), seed), dims, d).unwrap();
+    let (image, pos, dense) = (r(&[1, 256, grid, grid], 90), r(&[1, 256, grid, grid], 91), r(&[1, 256, grid, grid], 92));
+    let sparse = r(&[1, 3, 256], 93);
+    let high = (r(&[1, 32, 4 * grid, 4 * grid], 94), r(&[1, 64, 2 * grid, 2 * grid], 95));
+    let no_mask = w.get("prompt_encoder.no_mask_embed.weight", &[1, 256]).unwrap().reshape((1, 256, 1, 1)).unwrap();
+    let empty = no_mask.broadcast_as((1, 256, grid, grid)).unwrap().contiguous().unwrap();
+    let dec = decoder::GpuDecoder::load(g.1.clone(), &w, &pos).unwrap();
+    let (gi, gd) = (g.upload(&channels_last(&image)), g.upload(&channels_last(&dense)));
+    let (s0, s1) = (g.upload(&channels_last(&high.0)), g.upload(&channels_last(&high.1)));
+    for (map, multimask) in [(false, true), (true, false)] {
+        let want = cpu.forward(&image, &pos, &sparse, if map { &dense } else { &empty }, &high, multimask).unwrap();
+        let prompt = if map { decoder::Dense::Map(&gd) } else { decoder::Dense::Empty };
+        let got = dec.decode(&gi, prompt, &values(&sparse), &s0, &s1, multimask).unwrap();
+        let what = if multimask { "three masks" } else { "one mask, dense prompt" };
+        assert_close(&values(&got.out.masks), &values(&want.masks), 2e-3, &format!("{what}: masks"));
+        assert_close(&values(&got.out.iou), &values(&want.iou), 1e-4, &format!("{what}: IoU"));
+        assert_close(&values(&got.out.sam_tokens), &values(&want.sam_tokens), 1e-3, &format!("{what}: mask tokens"));
+        assert_close(&values(&got.out.object_score), &values(&want.object_score), 1e-4, &format!("{what}: object score"));
+        // each chosen mask is the plane the GPU buffer holds it in
+        let all = g.download(&got.masks).unwrap();
+        let side = 16 * grid * grid;
+        for (i, plane) in got.planes.iter().enumerate() {
+            let chosen = values(&got.out.masks.narrow(1, i, 1).unwrap());
+            assert_eq!(chosen.as_slice(), &all[plane * side..(plane + 1) * side], "{what}: mask {i} is plane {plane}");
+        }
+    }
 }
