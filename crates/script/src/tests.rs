@@ -708,6 +708,13 @@ fn scripts_cannot_write_into_the_apps_settings_folder() {
         assert!(o.error.expect("refused").message.contains("settings folder"));
         s.config = Some(Arc::new(DirConfig::new(settings.clone())));
     }
+    // An engine command a script runs itself is refused there too.
+    s.execute("comp.new", json!({"name": "Card", "width": 64, "height": 64, "duration": 1})).unwrap();
+    let comp = s.active_comp_id().unwrap().0;
+    let prefs = settings.join("prefs.json");
+    let o = run_code(&mut s, &format!("app.run('comp.saveFrameAs', {{comp: {comp}, path: {}}})", q(&prefs)), "settings.jsx");
+    assert!(o.error.expect("refused").message.contains("settings folder"));
+    assert!(!prefs.exists());
     // The preference still allows writes outside the settings folder.
     let outside = dir.join("ok.txt");
     ok(&mut s, &format!("var f = new File({}); f.open('w'); f.write('x'); f.close();", q(&outside)));
