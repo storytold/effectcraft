@@ -496,7 +496,13 @@ pub async fn worker_frame(json: String) {
 async fn prefetch_layers(keys: &[String]) {
     let Some(store) = SERVER.with(|c| c.borrow().as_ref().and_then(|s| s.layer_store().cloned())) else { return };
     for k in keys {
-        let Ok(key) = u128::from_str_radix(k, 16) else { continue };
+        let key = match u128::from_str_radix(k, 16) {
+            Ok(key) => key,
+            Err(e) => {
+                log::warn!("frame worker: bad layer key {k:?}: {e}");
+                continue;
+            }
+        };
         if store.has(key) {
             continue;
         }
