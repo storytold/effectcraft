@@ -284,40 +284,7 @@ pub(crate) fn label_index(l: Label) -> u8 {
 }
 
 fn blend_code(mode: BlendMode) -> Option<u8> {
-    Some(match mode {
-        BlendMode::Normal => 2,
-        BlendMode::Add => 4,
-        BlendMode::Multiply => 5,
-        BlendMode::Screen => 6,
-        BlendMode::Overlay => 7,
-        BlendMode::Difference => 26,
-        // The codes After Effects writes for the other modes (906, 907; the importer's table).
-        BlendMode::SoftLight => 8,
-        BlendMode::HardLight => 9,
-        BlendMode::Darken => 10,
-        BlendMode::Lighten => 11,
-        BlendMode::ClassicDifference => 12,
-        BlendMode::Hue => 13,
-        BlendMode::Saturation => 14,
-        BlendMode::Color => 15,
-        BlendMode::Luminosity => 16,
-        BlendMode::StencilAlpha => 17,
-        BlendMode::StencilLuma => 18,
-        BlendMode::SilhouetteAlpha => 19,
-        BlendMode::SilhouetteLuma => 20,
-        BlendMode::ClassicColorDodge => 23,
-        BlendMode::ClassicColorBurn => 24,
-        BlendMode::Exclusion => 25,
-        BlendMode::ColorDodge => 27,
-        BlendMode::ColorBurn => 28,
-        BlendMode::LinearDodge => 29,
-        BlendMode::LinearBurn => 30,
-        BlendMode::LinearLight => 31,
-        BlendMode::VividLight => 32,
-        BlendMode::PinLight => 33,
-        BlendMode::HardMix => 34,
-        _ => return None,
-    })
+    crate::import::build::BLEND_CODES.iter().find(|(_, m)| *m == mode).map(|(c, _)| *c)
 }
 
 /// Natural, case-insensitive order of names (digit runs compare as numbers), as After Effects
@@ -1449,6 +1416,15 @@ fn plan_remap(p: &Property, comp: &Comp, cp: &CompPlan, layer: &str, comp_name: 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_exported_blend_mode_imports_as_itself() {
+        for mode in BlendMode::ALL {
+            if let Some(code) = blend_code(mode) {
+                assert_eq!(crate::import::build::blend(crate::BlendMode::from_code(code)), Some(mode), "{mode:?}");
+            }
+        }
+    }
 
     /// The comparator as it was written before the keys were cached (the reference).
     fn old_cmp(a: &str, b: &str) -> std::cmp::Ordering {
