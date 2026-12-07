@@ -17,7 +17,7 @@ use std::io::{Seek, SeekFrom, Write};
 use craft_audio::opus::encoder as opus;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
-use effectcraft_time::{TICKS_PER_SECOND, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 use web_time::Instant;
 
 use crate::encode::{mix, pcm_bytes};
@@ -139,6 +139,37 @@ pub(crate) fn opus_encoder(job: &Cx) -> Result<opus::Encoder> {
 /// An Opus encoder error as an export error.
 pub(crate) fn opus_error(e: opus::Error) -> ExportError {
     ExportError::Encode(format!("Opus: {e}"))
+}
+
+/// Milliseconds from the start to frame `k` at `rate`, rounded to nearest.
+pub(crate) fn frame_ms(rate: FrameRate, k: u64) -> i64 {
+    ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64
+}
+
+/// The video TrackEntry body (track 1): codec id, optional CodecPrivate, default duration and
+/// size; `alpha` adds the alpha-mode flags.
+pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let mut v = vec![];
+    el_uint(&mut v, 0xD7, 1);
+    el_uint(&mut v, 0x73C5, 1);
+    el_uint(&mut v, 0x83, 1);
+    el_uint(&mut v, 0x9C, 0);
+    el_str(&mut v, 0x86, codec);
+    if let Some(p) = private {
+        el(&mut v, 0x63A2, p);
+    }
+    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
+    if alpha {
+        el_uint(&mut v, 0x55EE, 1);
+    }
+    let mut video = vec![];
+    el_uint(&mut video, 0xB0, w as u64);
+    el_uint(&mut video, 0xBA, h as u64);
+    if alpha {
+        el_uint(&mut video, 0x53C0, 1);
+    }
+    el(&mut v, 0xE0, &video);
+    v
 }
 
 pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
@@ -263,29 +294,13 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
     let total = st.total;
-    let frame_ms = |k: u64| -> i64 { ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64 };
+    let frame_ms = |k: u64| frame_ms(rate, k);
     let duration_ms = frame_ms(total) as f64;
 
     let path = job.place(job.path, 1);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let mut v = vec![];
-    el_uint(&mut v, 0xD7, 1);
-    el_uint(&mut v, 0x73C5, 1);
-    el_uint(&mut v, 0x83, 1);
-    el_uint(&mut v, 0x9C, 0);
-    el_str(&mut v, 0x86, "V_VP9");
-    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
-    if alpha {
-        el_uint(&mut v, 0x55EE, 1);
-    }
-    let mut video = vec![];
-    el_uint(&mut video, 0xB0, w as u64);
-    el_uint(&mut video, 0xBA, h as u64);
-    if alpha {
-        el_uint(&mut video, 0x53C0, 1);
-    }
-    el(&mut v, 0xE0, &video);
+    let v = video_track("V_VP9", None, rate, w, h, alpha);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
