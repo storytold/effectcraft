@@ -249,17 +249,26 @@ mod tests {
     /// it is not set or holds none, unless `EFFECTCRAFT_AEP_FIXTURES_REQUIRED` is set, which fails
     /// the test instead so a corpus run cannot pass by skipping.
     fn fixture_files(ext: &str) -> Vec<std::path::PathBuf> {
-        let dir = std::env::var_os("EFFECTCRAFT_AEP_FIXTURES").filter(|d| !d.is_empty());
-        let mut paths: Vec<std::path::PathBuf> = dir
-            .and_then(|d| std::fs::read_dir(d).ok())
-            .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
-            .unwrap_or_default();
+        let dir = std::env::var_os("EFFECTCRAFT_AEP_FIXTURES").filter(|d| !d.is_empty()).map(std::path::PathBuf::from);
+        // Only a missing folder counts as no fixture: any other I/O error fails the test.
+        let entries: Vec<std::fs::DirEntry> = match &dir {
+            None => Vec::new(),
+            Some(dir) => match std::fs::read_dir(dir) {
+                Ok(entries) => entries.map(|e| e.unwrap_or_else(|e| panic!("{}: {e}", dir.display()))).collect(),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                Err(e) => panic!("{}: {e}", dir.display()),
+            },
+        };
+        let mut paths: Vec<std::path::PathBuf> = entries.into_iter().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect();
         paths.sort();
-        assert!(
-            !paths.is_empty() || std::env::var_os("EFFECTCRAFT_AEP_FIXTURES_REQUIRED").is_none_or(|v| v.is_empty()),
-            "no .{ext} fixture (EFFECTCRAFT_AEP_FIXTURES_REQUIRED is set; EFFECTCRAFT_AEP_FIXTURES = {:?})",
-            std::env::var_os("EFFECTCRAFT_AEP_FIXTURES")
-        );
+        if paths.is_empty() {
+            assert!(
+                std::env::var_os("EFFECTCRAFT_AEP_FIXTURES_REQUIRED").is_none_or(|v| v.is_empty()),
+                "fixture *.{ext} missing (EFFECTCRAFT_AEP_FIXTURES_REQUIRED is set; EFFECTCRAFT_AEP_FIXTURES = {:?})",
+                std::env::var_os("EFFECTCRAFT_AEP_FIXTURES")
+            );
+            println!("SKIPPED: fixture *.{ext} missing");
+        }
         paths
     }
 

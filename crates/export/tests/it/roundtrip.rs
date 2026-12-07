@@ -701,6 +701,8 @@ fn movies_carry_audio() {
             let s = String::from_utf8_lossy(&out.stdout);
             let want = if fmt == OutputFormat::H264 { "aac|48000|2" } else { "pcm_s16le|48000|2" };
             assert!(s.trim() == want, "{name}: {s}");
+        } else {
+            crate::ffmpeg_skip("ffprobe not found: skipping the audio stream check");
         }
         // Audio off.
         let om = OutputModule { audio: AudioOutput::Off, ..om };
