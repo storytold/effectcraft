@@ -1891,6 +1891,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "craft-texture"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
+dependencies = [
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "craft-tga"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
@@ -2995,6 +3003,7 @@ dependencies = [
 name = "effectcraft-render"
 version = "0.26.0"
 dependencies = [
+ "craft-texture",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -5117,8 +5126,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 [[package]]
 name = "linesweeper"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a25df1b0c5432893f41bba817150e323703ee5f6d974f3a6808ac7fd7f046d18"
+source = "git+https://github.com/storytold/craft-libs?rev=98583a57b50716aad72aa03b3088c079f8971a6b#98583a57b50716aad72aa03b3088c079f8971a6b"
 dependencies = [
  "arrayvec",
  "kurbo",
