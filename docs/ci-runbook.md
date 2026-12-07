@@ -6,10 +6,12 @@ What each CI job runs is in [testing.md](testing.md).
 ## The check to read
 
 `ci / required` (in `.github/workflows/ci.yml`) is green only when every leg of the gate passed, or
-skipped on purpose (a Markdown-only change skips the test legs). A failed, cancelled or skipped gate
-reads red. No ruleset requires it, so it is the check people and AutoCraft read, not a lock.
+skipped on purpose (a Markdown-only change skips the test legs). A failed or cancelled leg reads red.
+When the whole run or the gate call is cancelled (a newer push superseded it, on a PR or through main's
+`main CI turn`) or skipped, `ci / required` does not run, so the run ends `cancelled`, not red. No ruleset
+requires it, so it is the check people and AutoCraft read, not a lock.
 
-- Drafts run the same gate. Do not cancel a draft's run: a cancelled run leaves `ci / required` red.
+- Drafts run the same gate. A cancelled run leaves no `ci / required` result: re-run it, or push.
   Marking a PR ready for review runs the gate again.
 - Adding the `full-ci` label does not start a run; re-run the workflow (or push) after adding it.
 
