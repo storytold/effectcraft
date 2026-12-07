@@ -674,7 +674,7 @@ fn tilted_layer_blurs_progressively_with_depth() {
 }
 
 #[test]
-fn fast_rectangle_bokeh_is_a_square_box() {
+fn fast_rectangle_bokeh_is_a_square_box_and_highlight_gain_brightens_it() {
     // A small bright square far out of focus: its blur takes the iris' shape.
     let spot = |shape: u32, gain: f64| {
         let (mut p, cid, comp) = setup();
