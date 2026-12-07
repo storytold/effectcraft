@@ -81,7 +81,7 @@ Read on 2026-11-24; re-read anything that may have moved  before `nightly-signer
 | `manual_actors` / `automatic_signer_actors` | the five release managers / `[]` | release-managers team (id 19837241) members who can push; equals the producer caller's `manual-actors` |
 | `max_age_seconds`, `max_artifact_bytes` | `86400`, `2147483648` | Go-live checklist |
 | `platforms` | three rows | Storytold stable signing identities (`Learning Machines Inc` Windows Authenticode, Linux OpenPGP `2B76741B414AAD6CD33E631213A005C0B9D7C3ED`, Apple Team `DJ6XS33FX8`) |
-| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135792`), `gate / gate (ubuntu-24.04)` | Workflow list API and recent main push run |
+| `candidate_policy.required_workflows` | CI (`ci.yml`, workflow `380135792`), `gate / gate (ubuntu-24.04)`, `gate / lint (ubuntu-24.04)` | Workflow list API and recent main push run |
 | `candidate_policy.sonar` | `storytold` / `storytold_effectcraft`, app `12526` | `sonar-project.properties`; SonarCloud check on main commits |
 | Sonar conditions | `new_security_rating` accepted (max 5); the other five required | Standard Storytold SonarCloud quality gate |
 | Sonar `issue_types` / `debt` | `VULNERABILITY`; `[]` | Refresh from `api/issues/search` on main before promoting to `release` |

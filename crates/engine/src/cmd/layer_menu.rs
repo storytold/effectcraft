@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, time_p};
 use crate::{EngineError, Result, Session, cmd};
 
-// ---------------------------------------------------------------- enablement
+// enablement
 
 fn has_masks(s: &Session) -> std::result::Result<(), String> {
     has_layers(s)?;
@@ -50,7 +50,7 @@ fn has_multiple_layers(s: &Session) -> std::result::Result<(), String> {
     if s.state.selected_layers.len() >= 2 { Ok(()) } else { Err("select two or more layers".into()) }
 }
 
-// ---------------------------------------------------------------- quality / sampling / blending
+// quality / sampling / blending
 
 fn quality(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -109,7 +109,7 @@ fn frame_blending(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- switches
+// switches
 
 fn hide_other_video(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -166,8 +166,6 @@ fn expressions(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     Ok(json!({"expressions": n}))
 }
-
-// ---------------------------------------------------------------- transform
 
 fn transform_member(prop: &str) -> Option<&'static str> {
     Some(match prop {
@@ -549,8 +547,6 @@ fn anchor_plan(ctx: &effectcraft_render::EvalCtx, l: &effectcraft_project::Layer
     out
 }
 
-// ---------------------------------------------------------------- masks
-
 /// Masks the command applies to: `mask` (index / uid / name) on `layer`, else selected masks,
 /// else every mask of the selected layers.
 pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(LayerId, Uid)>)> {
@@ -598,6 +594,15 @@ fn edit_masks(
     p: &Value,
     label: &str,
     mut f: impl FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
+) -> Result<Value> {
+    edit_masks_inner(s, p, label, &mut f)
+}
+
+fn edit_masks_inner(
+    s: &mut Session,
+    p: &Value,
+    label: &str,
+    f: &mut dyn FnMut(&mut effectcraft_project::PropGroup, (f64, f64), Tick) -> Result<()>,
 ) -> Result<Value> {
     let (cid, targets) = target_masks(s, p)?;
     if targets.is_empty() {
@@ -803,7 +808,7 @@ fn mask_lock_others(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- markers
+// markers
 
 fn add_marker(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
@@ -860,8 +865,6 @@ fn delete_all_markers(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- track matte
-
 fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = super::unlocked(s, cid, ids, "layer.trackMatte")?;
@@ -911,7 +914,7 @@ fn track_matte_op(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- open / reveal
+// open / reveal
 
 fn source_item(s: &Session, p: &Value, cmd: &str) -> Result<ItemId> {
     let (cid, lid) = layer_p(s, p, cmd)?;
@@ -1082,7 +1085,7 @@ fn reveal_expression_errors(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"errors": errors}))
 }
 
-// ---------------------------------------------------------------- sequence layers
+// sequence layers
 
 fn sequence(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;

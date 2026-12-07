@@ -13,15 +13,12 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_track::face::{LANDMARKS, MEASUREMENTS};
 
-use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, num, p, slider};
+use crate::util::passthrough;
+use crate::{EffectSpec, ParamSpec, num, p, slider};
 
 /// Effect ids.
 pub const POINTS_ID: &str = "ec.utility.facetrackpoints";
 pub const MEASUREMENTS_ID: &str = "ec.utility.facemeasurements";
-
-fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
-    b
-}
 
 fn measurement_ui(id: &str) -> ParamUi {
     match id {

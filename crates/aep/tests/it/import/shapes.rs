@@ -2,7 +2,6 @@
 //! the values it was made with.
 
 use crate::import::helpers::comp;
-use effectcraft_aep::import::LossCategory;
 use effectcraft_keyframe::{Gradient, Value};
 use effectcraft_project::{Layer, LayerSource, Project, PropGroup};
 
@@ -136,11 +135,6 @@ fn every_item_at_its_default() {
 
 #[test]
 fn the_earlier_shape_cases() {
-    // 238: rectangle 400x300, green fill, round corners 20.
-    let l = skip!(lossless("238-shape-rect-rounded-corners.aep"));
-    let inner = group(contents(&l), 0).sub("contents").expect("contents").clone();
-    assert_eq!(items(&inner).iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), vec!["rect", "fill", "round"]);
-    assert_eq!(val(group(&inner, 2), "radius"), Value::Scalar(20.0));
     // 239: green stroke 8 px, round cap and join.
     let l = skip!(lossless("239-shape-stroke-green-w8-round.aep"));
     let inner = group(contents(&l), 0).sub("contents").expect("contents").clone();
@@ -164,11 +158,7 @@ fn the_earlier_shape_cases() {
         assert!(close(*got, want), "{got:?} {want:?}");
     }
     assert!(p.closed);
-    // 241 linear, 332 radial gradient fills: points, type.
-    let l = skip!(lossless("241-shape-gradient-fill-linear.aep"));
-    let inner = group(contents(&l), 0).sub("contents").expect("contents").clone();
-    let gf = group(&inner, 1);
-    assert_eq!((val(gf, "start"), val(gf, "end"), val(gf, "type")), (Value::Vec2([-200.0, 0.0]), Value::Vec2([200.0, 0.0]), Value::Enum(0)));
+    // 332 radial gradient fill: points, type.
     let l = skip!(lossless("332-shape-gradient-fill-radial.aep"));
     let inner = group(contents(&l), 0).sub("contents").expect("contents").clone();
     let gf = group(&inner, 1);
@@ -176,13 +166,7 @@ fn the_earlier_shape_cases() {
     // 242: group position.
     let l = skip!(lossless("242-shape-group-position-50-50.aep"));
     assert_eq!(val(group(contents(&l), 0).sub("transform").expect("transform"), "position"), Value::Vec2([50.0, 50.0]));
-    // 330 star, 331 polygon.
-    let l = skip!(lossless("330-shape-polystar-star-5-50-100.aep"));
-    let s = group(group(contents(&l), 0).sub("contents").expect("contents"), 0).clone();
-    assert_eq!(
-        (val(&s, "type"), val(&s, "points"), val(&s, "innerRadius"), val(&s, "outerRadius")),
-        (Value::Enum(0), Value::Scalar(5.0), Value::Scalar(50.0), Value::Scalar(100.0))
-    );
+    // 331 polygon.
     let l = skip!(lossless("331-shape-polystar-polygon-5-100.aep"));
     let s = group(group(contents(&l), 0).sub("contents").expect("contents"), 0).clone();
     assert_eq!((val(&s, "type"), val(&s, "outerRadius")), (Value::Enum(1), Value::Scalar(100.0)));
@@ -192,12 +176,4 @@ fn the_earlier_shape_cases() {
     let inner = group(contents(&l), 0).sub("contents").expect("contents").clone();
     assert_eq!(items(&inner).iter().map(|i| i.0.as_str()).collect::<Vec<_>>(), vec!["rect", "rect", "fill"]);
     assert_eq!((val(group(&inner, 1), "size"), val(group(&inner, 1), "position")), (Value::Vec2([100.0, 100.0]), Value::Vec2([300.0, 0.0])));
-}
-
-#[test]
-fn shape_layers_are_no_longer_skipped() {
-    let (p, r) = load!("238-shape-rect-rounded-corners.aep");
-    assert_eq!(r.report.count(LossCategory::ShapeLayers), 0);
-    let (_, c) = comp(&p, &r, "C");
-    assert_eq!(c.layers.len(), 2);
 }

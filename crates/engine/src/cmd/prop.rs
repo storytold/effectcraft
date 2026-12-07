@@ -45,6 +45,26 @@ fn with_prop<T>(
     uid: Uid,
     f: impl FnOnce(&mut Property, Tick) -> Result<T>,
 ) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    with_prop_inner(s, label, merge, cid, lid, uid, &mut |pr, lt| {
+        if let Some(f) = f.take() {
+            out = Some(f(pr, lt)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn with_prop_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    cid: ItemId,
+    lid: LayerId,
+    uid: Uid,
+    f: &mut dyn FnMut(&mut Property, Tick) -> Result<()>,
+) -> Result<()> {
     let t = s.time_of(cid);
     let linear = s.prefs.general.default_spatial_linear;
     s.edit(label, merge, |proj, state| {
@@ -52,7 +72,7 @@ fn with_prop<T>(
         let lt = l.layer_time(t);
         let pr = l.props.find_mut(uid).ok_or_else(|| bad("prop", "property vanished"))?;
         let before: Vec<Tick> = pr.keys.iter().map(|k| k.time).collect();
-        let r = f(pr, lt)?;
+        f(pr, lt)?;
         // Settings ▸ General ▸ Default Spatial Interpolation to Linear: new keys of spatial
         // properties get straight motion paths instead of Auto Bezier.
         if linear && pr.spatial {
@@ -65,7 +85,7 @@ fn with_prop<T>(
         if pr.match_id == "type" {
             sync_polystar_property(proj, state, cid, lid, uid, t)?;
         }
-        Ok(r)
+        Ok(())
     })
 }
 
@@ -1058,6 +1078,10 @@ pub(crate) fn key_layer_editable(comp: &effectcraft_project::Comp, layer: LayerI
 
 /// Apply `f` to every selected key; keeps the selection pointing at moved keys.
 pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
+    edit_keys_inner(s, label, merge, &f)
+}
+
+fn edit_keys_inner(s: &mut Session, label: &str, merge: Option<&str>, f: &dyn Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
     let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
     let sel = s.state.selected_keys.clone();
     s.edit(label, merge, |proj, st| {
