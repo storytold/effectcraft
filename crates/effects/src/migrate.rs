@@ -302,9 +302,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
         // A plug-in parameter whose id is back with another kind (a slider dropped in one
         // version, a point added under its id in the next): the stale value is replaced by the
         // new kind's default.
-        if !spec.id.starts_with("ec.")
-            && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default))
-        {
+        if !spec.id.starts_with("ec.") && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default)) {
             take_at(g, ps.id);
         }
         let found = prop_at(g, ps.id).is_some();

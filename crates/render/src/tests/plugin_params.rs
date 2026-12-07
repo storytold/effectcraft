@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use effectcraft_color::Label;
-use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParam, PluginParamKind, PluginParams, register_plugin};
 use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, LayerSource, Project, Solid};
 use effectcraft_time::{FrameRate, Tick};
@@ -32,12 +32,13 @@ impl EffectPlugin for Painter {
 }
 
 fn manifest() -> PluginManifest {
-    let params = serde_json::json!([
-        {"id": "gain", "name": "Gain", "type": "slider", "default": 0.5, "min": 0.0, "max": 1.0},
-        {"id": "enabled", "name": "Enabled", "type": "checkbox", "default": true},
-        {"id": "tint", "name": "Tint", "type": "color", "default": [0.2, 0.4, 0.6, 1.0]},
-        {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]}
-    ]);
+    let param = |id: &str, name: &str, kind| PluginParam { id: id.into(), name: name.into(), group: String::new(), kind };
+    let params = vec![
+        param("gain", "Gain", PluginParamKind::Slider { default: 0.5, min: 0.0, max: 1.0, slider_min: None, slider_max: None, decimals: 2, integer: false }),
+        param("enabled", "Enabled", PluginParamKind::Checkbox { default: true }),
+        param("tint", "Tint", PluginParamKind::Color { default: [0.2, 0.4, 0.6, 1.0] }),
+        param("origin", "Origin", PluginParamKind::Point { default: [0.5, 0.5] }),
+    ];
     PluginManifest {
         api: 2,
         id: "org.test.render.new-params-4210".into(),
@@ -46,7 +47,7 @@ fn manifest() -> PluginManifest {
         version: "2".into(),
         author: String::new(),
         description: String::new(),
-        params: serde_json::from_value(params).unwrap(),
+        params,
     }
 }
 
@@ -72,7 +73,7 @@ fn scene(saved_before_the_parameters: bool) -> (Project, ItemId) {
 }
 
 fn centre(p: &Project, cid: ItemId) -> [f32; 4] {
-    let mut r = crate::Renderer::new(p, &crate::NoFootage, crate::RenderOpts::default());
+    let r = crate::Renderer::new(p, &crate::NoFootage, crate::RenderOpts::default());
     r.comp_frame(cid, Tick::ZERO).get(100, 50)
 }
 

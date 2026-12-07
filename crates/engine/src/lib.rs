@@ -225,7 +225,7 @@ pub struct Session {
     pub helpers: Option<HelperHooks>,
     /// How many plug-in effects were registered when the open project's plug-in instances were
     /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]).
-    plugins_seen: usize,
+    pub plugins_seen: usize,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
