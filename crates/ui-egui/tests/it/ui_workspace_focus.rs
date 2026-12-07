@@ -437,6 +437,7 @@ fn saved_workspaces_reach_the_settings_folder_and_reload() {
     invoke(&mut app, "window.saveWorkspaceAs", json!({"name": "Scratch"}));
     invoke(&mut app, "window.editWorkspaces", json!({"name": "caption craft", "rename": "Captions"}));
     invoke(&mut app, "window.editWorkspaces", json!({"name": "Scratch", "delete": true}));
+    assert_eq!(app.ui.workspace, "Default");
     drop(app);
     let mut app = launch();
     assert_eq!(app.saved_workspace_names(), ["Captions"]);

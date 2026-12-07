@@ -842,6 +842,13 @@ fn missing_effect_is_an_error() {
 }
 
 #[test]
+fn mask_properties() {
+    let f = fx();
+    assert_close!(f.num("mask('Mask 1').maskOpacity", 0.0), 100.0);
+    assert_close!(f.num("mask('Mask 1').maskExpansion + 1", 0.0), 1.0);
+}
+
+#[test]
 fn shape_content_paths() {
     let f = fx();
     let v = f.ev(f.shape, ROT, "content('Rectangle 1').content('Rectangle Path 1').size[0]", 0.0).unwrap();
