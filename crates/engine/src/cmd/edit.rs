@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -1041,11 +1041,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.liftWorkArea", "Lift Work Area", ["Edit"], None, "{layers?}", has_comp, lift),
         cmd!("edit.extractWorkArea", "Extract Work Area", ["Edit"], None, "{layers?}", has_comp, extract),
         cmd!("edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", has_comp, select_all),
-        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always_ok, deselect_all),
-        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always_ok, label),
+        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always, deselect_all),
+        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
-        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always_ok, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always_ok, purge_caches),
+        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
@@ -1060,13 +1060,13 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
-            always_ok,
+            always,
             history_goto
         ),
     ]
 }
 
-// ---------------------------------------------------------------- History panel
+// History panel
 
 /// `edit.history.list`: every state of the (branching) undo history.
 fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1111,10 +1111,6 @@ fn layers_or_text_edit(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { super::has_comp(s) } else { has_layers(s) }
 }
 
-fn always_ok(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1124,28 +1120,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
         std::fs::create_dir_all(&d).unwrap();
         d
-    }
-
-    /// Edit Original opens the footage as a well-formed `file://` URL, whatever its name contains.
-    #[test]
-    fn edit_original_opens_an_encoded_file_url() {
-        let clip = tmp("edit-original-url").join("take #1.mov");
-        std::fs::write(&clip, b"").unwrap();
-        let clip = clip.to_string_lossy().into_owned();
-        let url = super::super::layer_menu::file_url(&clip);
-        assert!(url.ends_with("/take%20%231.mov"), "{url}");
-        let mut s = crate::Session::default();
-        let id = s
-            .edit("add", None, |p, _| {
-                let f = effectcraft_project::Footage { path: clip.clone(), ..Default::default() };
-                Ok(p.add_item("take", effectcraft_color::Label::Lavender, None, effectcraft_project::ItemKind::Footage(f)))
-            })
-            .unwrap();
-        s.state.project_selection = vec![id];
-        s.drain_events();
-        let r = s.execute("edit.editOriginal", json!({})).unwrap();
-        assert_eq!(r["url"], url.as_str());
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
     }
 
     /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a

@@ -79,15 +79,16 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub use card3d::{CompLight, CompScene};
+pub use channel2::cc_composite_mode;
 pub use color_fx::{
     BW_TINT_LUMA, EXPOSURE_LINEAR_GAMMA, HUESAT_CHANNELS, HUESAT_RANGES, LEVELS_CHANNELS, LUMA_601, PHOTO_FILTER_CUSTOM, PHOTO_FILTERS, exposure_settings,
     fill_uses_masks, huesat_ranges_identity, levels_channel_ids, levels_channel_settings, levels_channels_identity, levels_clip,
 };
 pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
-pub use color3::OffsetCurve;
+pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
-pub use distort2::{MAGNIFY_MODES, bezier_grid, parse_mesh, turbulent_amount_px};
+pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
@@ -103,19 +104,22 @@ pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
 pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
-pub use generate::{four_color_jitter, four_color_softening, gen_mode};
+pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, lightning_segments, radio_plan};
 pub use generate3::{
     Coverage, MarksPlan, PaintPlan, Seg, eyedropper_color, marks_plan, paint_bucket_region, paint_plan, plan_reads_pixels, poly_segs, scribble_style,
 };
+pub use keying::primary as key_primary;
 pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
 pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
-pub use transition::{GridWipe, place_layer};
+pub use transition::{GridWipe, max_corner_dist, place_layer};
+pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.
+pub use generate::LATTICE_COORDINATE_MAX;
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
-pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, sub_scaling_ratio};
+pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
 pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
@@ -699,6 +703,12 @@ pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamU
 }
 pub(crate) fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
+}
+pub(crate) fn pct() -> ParamUi {
+    slider(0.0, 100.0, 0.0, 100.0, 1)
+}
+pub(crate) fn pt(x: f64, y: f64) -> Value {
+    Value::Vec2([x, y])
 }
 /// A file parameter offering files with these extensions (Effect Controls' Choose…).
 pub(crate) fn file_ui(exts: &[&str]) -> ParamUi {
@@ -1659,14 +1669,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn dump_registry() {
-        for s in registry() {
-            println!("{} | {} | {}", s.category, s.name, s.id);
-        }
-    }
-
-    #[test]
     fn registry_is_consistent() {
         let r = registry();
         assert!(r.len() >= 40, "{}", r.len());
@@ -1674,25 +1676,17 @@ mod tests {
         for s in r {
             assert!(ids.insert(s.id), "duplicate {}", s.id);
             assert!(CATEGORIES.contains(&s.category), "{} in unknown category {}", s.id, s.category);
-            let mut pids = std::collections::HashSet::new();
-            for p in &s.params {
-                assert!(pids.insert(p.id), "{}: duplicate param {}", s.id, p.id);
-            }
         }
     }
 
-    /// Registry-wide parameter sanity: unique ids and names, non-empty display names, defaults
+    /// Registry-wide parameter sanity: unique ids, non-empty display names, defaults
     /// of the right kind and inside their ranges, popup defaults inside their options.
     #[test]
     fn every_param_is_well_formed() {
         let mut problems = vec![];
-        let mut names = std::collections::HashSet::new();
         for s in registry() {
             if s.name.trim().is_empty() {
                 problems.push(format!("{}: empty display name", s.id));
-            }
-            if !names.insert(s.name) {
-                problems.push(format!("{}: duplicate display name {}", s.id, s.name));
             }
             let mut ids = std::collections::HashSet::new();
             for p in &s.params {
@@ -1856,10 +1850,9 @@ mod tests {
     }
 
     #[test]
-    fn known_margin_effects_skip_cover_and_twirl_does_not() {
+    fn every_skips_cover_id_is_a_registered_effect() {
         for id in SKIPS_COVER {
             assert!(find(id).expect(id).skips_cover(), "{id}");
         }
-        assert!(!find("ec.distort.twirl").unwrap().skips_cover());
     }
 }

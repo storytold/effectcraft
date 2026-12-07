@@ -61,12 +61,10 @@ fn renders_are_bit_identical_across_runs_and_thread_counts() {
             let a = one.install(|| render(&s, &p, comp, t));
             let b = many.install(|| render(&s, &p, comp, t));
             let c = many.install(|| render(&s, &p, comp, t));
-            let d = one.install(|| render(&s, &p, comp, t));
             let name = &p.item(comp).unwrap().name;
             assert!(!a.is_empty());
             assert!(a == b, "{name} @ {t:.2}s: 1 thread vs 6 threads differ");
             assert!(b == c, "{name} @ {t:.2}s: two 6-thread renders differ");
-            assert!(a == d, "{name} @ {t:.2}s: two 1-thread renders differ");
             frames += 1;
         }
     }

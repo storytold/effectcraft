@@ -13,16 +13,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, pick, point_in_poly, poly_length, poly_point_at, premul, remap, src_at, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
+use crate::distort::spec;
+use crate::util::{Plane, dist_to_poly, gauss_plane, layer_or_self, norm3, pick, point_in_poly, poly_length, poly_point_at, premul, remap, src_at, unpremul};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 /// Mask choices for mask popups ("None", "Mask 1" … "Mask 8").
 const MASK_CHOICES: [&str; 9] = ["None", "Mask 1", "Mask 2", "Mask 3", "Mask 4", "Mask 5", "Mask 6", "Mask 7", "Mask 8"];
@@ -59,7 +52,7 @@ fn elastic_exp(i: u32) -> f64 {
     [1.0, 1.25, 1.5, 2.0, 2.5, 3.0, 3.5, 4.5][(i as usize).min(7)]
 }
 
-// ---------------------------------------------------------------- Flexible Bend
+// Flexible Bend
 
 fn cc_bender(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount") / 100.0;
@@ -93,18 +86,13 @@ fn cc_bender(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- shading helpers
+// shading helpers
 
 /// Unit light vector from AE-style direction (0° = up, clockwise) and height (0–100 %).
 fn distant_light(dir_deg: f64, height_pct: f64) -> [f64; 3] {
     let el = (height_pct / 100.0).clamp(0.0, 1.0) * PI * 0.5;
     let d = dir_deg.to_radians();
     [d.sin() * el.cos(), -d.cos() * el.cos(), el.sin()]
-}
-
-fn norm3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 /// f32 normal/dot helpers for the Organic Displacement lighting pass. The GPU kernel runs in f32;
@@ -118,7 +106,7 @@ fn dot3f(a: [f32; 3], b: [f32; 3]) -> f32 {
     a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
 }
 
-// ---------------------------------------------------------------- Organic Displacement
+// Organic Displacement
 
 fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let soft = ctx.params.f("softness").max(0.0) * b.scale;
@@ -227,7 +215,7 @@ fn cc_blobbylize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Perspective Pin
+// Perspective Pin
 
 fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let (lw, lh) = (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0));
@@ -310,7 +298,7 @@ fn cc_power_pin(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Pulsed Ripple
+// Pulsed Ripple
 
 fn cc_ripple_pulse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let level = ctx.params.f("pulseLevel") / 100.0;
@@ -356,8 +344,6 @@ fn cc_ripple_pulse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Slant
-
 fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let k = ctx.params.f("slant") / 100.0;
     let height = ctx.params.f("height") / 100.0;
@@ -399,7 +385,7 @@ fn cc_slant(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Directional Smear
+// Directional Smear
 
 fn cc_smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let reach = ctx.params.f("reach") / 100.0;
@@ -447,7 +433,7 @@ pub fn cc_smear_pad(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale: f6
     (moved.min(4096.0) as u32).min(crate::util::layer_cover_pad(ctx, size, offset, scale))
 }
 
-// ---------------------------------------------------------------- Split Warp / Dual Split Warp
+// Split Warp / Dual Split Warp
 
 fn split_impl(ctx: &EffectCtx, mut b: Buf, s1: f64, s2: f64) -> Buf {
     if s1 == 0.0 && s2 == 0.0 {
@@ -493,7 +479,7 @@ fn cc_split2(ctx: &EffectCtx, b: Buf) -> Buf {
     split_impl(ctx, b, ctx.params.f("split1") / 100.0, ctx.params.f("split2") / 100.0)
 }
 
-// ---------------------------------------------------------------- Smear (mask based)
+// Smear (mask based)
 
 /// Smear's set-up in buffer pixels (shared with the GPU kernel).
 pub struct SmearSetup {
@@ -558,8 +544,6 @@ fn smear(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Reshape
 
 /// Reshape's correspondence points: "s,d s,d …" (outline fractions, sorted by destination).
 fn parse_correspondence(s: &str) -> Vec<(f64, f64)> {
@@ -694,8 +678,6 @@ fn reshape(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Twirl (Legacy)
-
 fn twirl_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("angle").to_radians();
     if ang == 0.0 {
@@ -717,8 +699,6 @@ fn twirl_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Warp
 
 const WARP_STYLES: [&str; 15] =
     ["Arc", "Arc Lower", "Arc Upper", "Arch", "Bulge", "Shell Lower", "Shell Upper", "Flag", "Wave", "Fish", "Rise", "Fisheye", "Inflate", "Squeeze", "Twist"];
@@ -841,7 +821,7 @@ pub fn warp_inverse_map(ctx: &EffectCtx, b: &Buf, w: u32, h: u32) -> Image {
     })
 }
 
-// ---------------------------------------------------------------- Detail-preserving Upscale
+// Detail-preserving Upscale
 
 /// Catmull-Rom weight.
 fn cubic_w(t: f64) -> f64 {
@@ -936,7 +916,7 @@ fn upscale(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- registry
+// registry
 
 pub fn specs() -> Vec<EffectSpec> {
     let pct = || slider(0.0, 100.0, 0.0, 100.0, 1);

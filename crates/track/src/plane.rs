@@ -5,37 +5,8 @@
 //! at `i + 0.5`. Downsampling by 2 keeps that convention (level-1 coordinate = level-0 / 2).
 
 use effectcraft_raster::Image;
-use serde::{Deserialize, Serialize};
 
-/// What the tracker compares (Motion Tracker Options ▸ Channel).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Channel {
-    /// All three colour channels.
-    Rgb,
-    /// Rec. 709 luma.
-    #[default]
-    Luminance,
-    /// HSV saturation.
-    Saturation,
-}
-
-impl Channel {
-    pub const ALL: [Channel; 3] = [Channel::Rgb, Channel::Luminance, Channel::Saturation];
-    pub fn label(self) -> &'static str {
-        match self {
-            Channel::Rgb => "RGB",
-            Channel::Luminance => "Luminance",
-            Channel::Saturation => "Saturation",
-        }
-    }
-    pub fn from_name(s: &str) -> Option<Channel> {
-        Channel::ALL.into_iter().find(|c| c.label().eq_ignore_ascii_case(s) || format!("{c:?}").eq_ignore_ascii_case(s))
-    }
-    pub fn channels(self) -> usize {
-        if self == Channel::Rgb { 3 } else { 1 }
-    }
-}
+pub use effectcraft_project::tracking::TrackChannel as Channel;
 
 /// An interleaved float plane.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -255,7 +226,6 @@ mod tests {
         assert_eq!(Plane::from_image(&img, Channel::Rgb, 0, 0, 2, 2).data[..3], [1.0, 0.5, 0.0]);
         assert!((Plane::from_image(&img, Channel::Luminance, 0, 0, 2, 2).data[0] - (0.2126 + 0.3576)).abs() < 1e-6);
         assert_eq!(Plane::from_image(&img, Channel::Saturation, 0, 0, 2, 2).data[0], 1.0);
-        assert_eq!(Channel::from_name("luminance"), Some(Channel::Luminance));
     }
 
     #[test]

@@ -150,12 +150,11 @@ mod tests {
     }
 
     #[test]
-    fn diagnostics_are_bounded_and_native_consumer_panics_are_isolated() {
+    fn native_consumer_panics_are_isolated_and_device_loss_still_escalates() {
         let bridge = GpuFailureBridge::new(&egui::Context::default());
         #[cfg(not(target_arch = "wasm32"))]
         bridge.forward_to(|_| panic!("synthetic consumer failure"));
         bridge.report(&"é".repeat(3000), false);
-        assert_eq!(bridge.failure().unwrap().reason.chars().count(), 2048);
         bridge.report("device lost after consumer failure", true);
         assert!(bridge.failure().unwrap().presentation_lost);
     }

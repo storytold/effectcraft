@@ -22,7 +22,7 @@ use effectcraft_effects::{Buf, Coverage, EffectCtx};
 use effectcraft_raster::Image;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::GBuf;
+use crate::effects::{GBuf, rgb, run};
 use crate::fx_pixel2::gauss_plane;
 
 /// Compute entry points in `fx_gen2.wgsl`.
@@ -91,14 +91,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// The buffer on the CPU for building a plan: its pixels when `pixels` (read back), else only
 /// its geometry.
 fn cpu_buf(e: &mut Enc, b: &GBuf, pixels: bool) -> Option<Buf> {
@@ -106,11 +98,7 @@ fn cpu_buf(e: &mut Enc, b: &GBuf, pixels: bool) -> Option<Buf> {
     Some(Buf { img, offset: b.offset, scale: b.scale })
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
-// ---------------------------------------------------------------- tiled item raster
+// tiled item raster
 
 /// Items with their integer pixel bounds, binned into 16 × 16 tiles.
 struct Items {
@@ -259,7 +247,7 @@ fn coverage(e: &mut Enc, w: u32, h: u32, cov: &Coverage) -> Option<GpuImage> {
     }
 }
 
-// ---------------------------------------------------------------- Stroke, Scribble, Vegas, Write-on
+// Stroke, Scribble, Vegas, Write-on
 
 fn paint(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, effectcraft_effects::plan_reads_pixels(id, ctx))?;
@@ -279,7 +267,7 @@ fn paint(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_paint", &p, b, Some(&cov), None)
 }
 
-// ---------------------------------------------------------------- Audio Spectrum / Waveform
+// Audio Spectrum / Waveform
 
 fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -294,7 +282,7 @@ fn marks(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_marks", &p, b, Some(&cov), None)
 }
 
-// ---------------------------------------------------------------- Lightning / Advanced Lightning
+// Lightning / Advanced Lightning
 
 fn lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -302,7 +290,7 @@ fn lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (w, h) = (b.img.width, b.img.height);
     let core = Variant { mul: plan.core, min: 0.3, ..Variant::plain(0.6) };
     let cov = raster_segs(e, w, h, plan.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[Variant::plain(0.0), core])?;
-    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5);
+    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5)?;
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &cov, Some(&glow), &m, None);
     let mut p = Params::default();
@@ -322,7 +310,7 @@ fn advanced_lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let linear = Variant { linear: true, ..Variant::plain(0.0) };
     let core = raster_segs(e, w, h, segs.iter().map(|(a, z, i)| ([a.0, a.1], [z.0, z.1], core_r, *i)), &[linear])?;
     let glow = glow_r > 0.5;
-    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0) } else { core.clone() };
+    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0)? } else { core.clone() };
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &core, Some(&blurred), &m, None);
     let mut p = Params::default();
@@ -333,7 +321,7 @@ fn advanced_lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_adv_bolt", &p, b, Some(&m), None)
 }
 
-// ---------------------------------------------------------------- Basic Text / Path Text
+// Basic Text / Path Text
 
 fn text(e: &mut Enc, id: &str, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -357,8 +345,6 @@ fn text(e: &mut Enc, id: &str, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     }
     Some(b)
 }
-
-// ---------------------------------------------------------------- Radio Waves
 
 fn radio_waves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cpu = cpu_buf(e, &b, false)?;
@@ -414,7 +400,7 @@ fn radio_waves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_radio", &p, b, sdf.as_ref(), Some(&buf))
 }
 
-// ---------------------------------------------------------------- Beam / Lens Flare
+// Beam / Lens Flare
 
 fn beam(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -457,7 +443,7 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_flare", &p, b, None, Some(&buf))
 }
 
-// ---------------------------------------------------------------- CC Glue Gun / CC Threads
+// CC Glue Gun / CC Threads
 
 fn glue_gun(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -514,7 +500,7 @@ fn threads(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fg2_threads", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Paint Bucket / Eyedropper Fill
+// Paint Bucket / Eyedropper Fill
 
 fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -542,7 +528,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cov = match pr.e("stroke") {
         1 => {
             let s = pr.f("featherSoftness") * sc * 0.5;
-            if s > 0.05 { gauss_plane(e, &region, s, s) } else { region }
+            if s > 0.05 { gauss_plane(e, &region, s, s)? } else { region }
         }
         2 => morph_frac(e, &region, pr.f("spreadRadius") * sc, DILATE_X),
         3 => morph_frac(e, &region, pr.f("spreadRadius") * sc, ERODE_X),
@@ -553,7 +539,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             cov_kernel(e, 2, &out, &inn)
         }
         _ => {
-            let blurred = gauss_plane(e, &region, 0.5, 0.5);
+            let blurred = gauss_plane(e, &region, 0.5, 0.5)?;
             cov_kernel(e, 0, &region, &blurred)
         }
     };

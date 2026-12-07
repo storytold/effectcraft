@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 mod display_pass;
 pub use display_pass::{DisplayPass, FrameEncoding, PassColor, PassConv, PassCurve, SHADER_EXPONENTS, hdr_step, lut_eval};
 
-// ---------------------------------------------------------------- snapping
+// snapping
 
 /// What a snap target is: a point (snaps both axes) or an axis-aligned line.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -516,7 +516,7 @@ fn collapsed_targets(
     out
 }
 
-// ---------------------------------------------------------------- channels and exposure
+// channels and exposure
 
 /// Show Channel and Color Management Settings.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -566,7 +566,7 @@ fn linear_to_srgb(v: f32) -> f32 {
     if v <= 0.003_130_8 { v * 12.92 } else { 1.055 * v.powf(1.0 / 2.4) - 0.055 }
 }
 
-// ---------------------------------------------------------------- display colour management
+// display colour management
 
 /// View ▸ Simulate Output: the output device a preview imitates.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -1101,8 +1101,6 @@ fn lut_simulation(custom: &CustomRgb, src: Prof, display: ColorSpace, preserve: 
     }
     Some(lut)
 }
-
-// ---------------------------------------------------------------- snapshot
 
 /// Take Snapshot (Shift+F5): a rendered frame kept for comparison (Show Snapshot, F5).
 #[derive(Clone, Debug)]
