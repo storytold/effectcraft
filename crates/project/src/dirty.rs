@@ -123,21 +123,24 @@ impl Project {
         let trim_start = if new_is_trimmed { Tick::ZERO } else { a };
         let trim_end = trim_start + trimmed.duration;
         for l in untrimmed.layers.iter().filter(|l| !silent.contains(&l.id)) {
-            let cut_in = l.in_point < a && l.out_point > a;
-            let cut_out = l.out_point > a + trimmed.duration && l.in_point < a + trimmed.duration;
+            let cut_in = l.in_point < l.out_point && l.in_point < a && l.out_point > a - after;
+            let cut_out = l.in_point < l.out_point && l.out_point > a + trimmed.duration && l.in_point < a + trimmed.duration + before;
             if !cut_in && !cut_out {
                 continue;
             }
-            if reads_itself_elsewhen(l) {
-                if let Some(new_l) = new_c.layer(l.id) {
-                    dirty.push((new_l.in_point, new_l.out_point));
-                }
-            } else if before > Tick::ZERO || after > Tick::ZERO {
+            if reads_itself_elsewhen(l)
+                && let Some(new_l) = new_c.layer(l.id)
+                && new_l.in_point < new_l.out_point
+            {
+                dirty.push((new_l.in_point - before, new_l.out_point + after));
+                continue;
+            }
+            if before > Tick::ZERO || after > Tick::ZERO {
                 if cut_in {
-                    dirty.push((trim_start - after, trim_start + before));
+                    dirty.push((trim_start - before, trim_start + after));
                 }
                 if cut_out {
-                    dirty.push((trim_end - after, trim_end + before));
+                    dirty.push((trim_end - before, trim_end + after));
                 }
             }
         }

@@ -991,3 +991,62 @@ fn a_trim_widens_comp_time_effect_spans_by_the_shutter_margin() {
     assert!(dirty(27) && dirty(30) && dirty(45), "the shutter reaches before the layer: {:?}", carry.dirty);
     assert!(!dirty(26), "the margin is bounded: {:?}", carry.dirty);
 }
+
+/// #3316 review: layers ending at or just before the work area's start (or starting at or just
+/// after its end) within the comp's shutter margin affect the edge frames through shutter
+/// sub-samples, and asymmetric shutter margins reach in the `(-before, +after)` direction.
+#[test]
+fn a_trim_marks_edge_layers_within_shutter_reach_dirty() {
+    use crate::build;
+    use effectcraft_color::Label;
+
+    let fr = FrameRate::FPS_30;
+    let mut p = Project::default();
+    // Forward-shifted shutter (`phase = 360°, angle = 360°`): a frame at `t` samples `[t + fd,
+    // t + 2*fd]`, so `before = 2*fd, after = 0`. A layer starting right at `b` (`out_edge`) is
+    // sampled by frames `b - 2*fd` and `b - fd`, while a layer ending at `a` (`in_edge`) is not
+    // sampled by any frame at `t >= a`.
+    let mut comp = Comp::new(64, 36, fr, Tick::from_seconds_f64(4.0));
+    (comp.shutter_angle, comp.shutter_phase) = (360.0, 360.0);
+    let cid = p.add_item("Main", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let mut cam_in = build::layer(&mut p, &comp, "CamIn", LayerSource::Camera, (64, 36), None);
+    (cam_in.start_time, cam_in.in_point, cam_in.out_point) = (Tick::ZERO, Tick::ZERO, fr.tick_of(30));
+    let mut cam_out = build::layer(&mut p, &comp, "CamOut", LayerSource::Camera, (64, 36), None);
+    (cam_out.start_time, cam_out.in_point, cam_out.out_point) = (fr.tick_of(90), fr.tick_of(90), fr.tick_of(120));
+    p.comp_mut(cid).unwrap().layers.extend([cam_in, cam_out]);
+
+    let (a, b) = (fr.tick_of(30), fr.tick_of(90));
+    let trim = |src: &Project| {
+        let mut q = src.clone();
+        let c = q.comp_mut(cid).unwrap();
+        for l in c.layers.iter_mut() {
+            l.start_time -= a;
+            l.in_point = (l.in_point - a).max(Tick::ZERO);
+            l.out_point = (l.out_point - a).min(b - a);
+        }
+        c.duration = b - a;
+        c.work_area = (Tick::ZERO, b - a);
+        q
+    };
+
+    let q = trim(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the forward shutter trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(58) && dirty(59), "forward shutter reaches CamOut at the trim end: {:?}", carry.dirty);
+    assert!(!dirty(0), "forward shutter does not sample CamIn before the trim start: {:?}", carry.dirty);
+
+    // Centered 360° shutter (`phase = -180°, angle = 360°`, `before = 0.5*fd, after = 0.5*fd`):
+    // a layer ending just before `a` (within `after`) still overlaps frame 0's shutter, while one
+    // ending further back does not.
+    {
+        let c = p.comp_mut(cid).unwrap();
+        (c.shutter_angle, c.shutter_phase) = (360.0, -180.0);
+        c.layers[0].out_point = fr.tick_of(30) - Tick(fr.frame_duration().0 / 4);
+        c.layers[1].in_point = fr.tick_of(91);
+    }
+    let q = trim(&p);
+    let carry = q.trim_carry(&p, cid, &p.heard_layers()).expect("the centered shutter trim");
+    let dirty = |f: i64| carry.dirty.iter().any(|(s, e)| fr.frame_at(*s) <= f && f <= fr.frame_at(*e));
+    assert!(dirty(0), "CamIn ending within after-shutter reach invalidates frame 0: {:?}", carry.dirty);
+    assert!(!dirty(59), "CamOut starting a full frame past the trim end is out of reach: {:?}", carry.dirty);
+}
