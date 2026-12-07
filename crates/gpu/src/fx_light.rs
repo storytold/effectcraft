@@ -13,7 +13,7 @@ use crate::effects::{GBuf, gaussian_blur, rgb};
 pub(crate) const KERNELS: &[&str] = &["flt_rays", "flt_burst", "flt_sweep", "flt_wipe"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &["ec.generate.cclightrays", "ec.generate.cclightburst", "ec.generate.cclightsweep", "ec.transition.cclightwipe"];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::LIGHT;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
