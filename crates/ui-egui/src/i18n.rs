@@ -22,6 +22,12 @@ std::thread_local! {
     static TEST_ARABIC_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
 }
 
+/// Registers an Arabic menu catalog. Returns whether registration succeeded.
+#[allow(dead_code)]
+pub(crate) fn set_arabic_catalog(catalog: &'static [(&'static str, &'static str, &'static str)]) -> bool {
+    ARABIC_CATALOG.set(catalog).is_ok()
+}
+
 /// Whether an Arabic catalog has been loaded into the runtime.
 pub(crate) fn has_arabic_catalog() -> bool {
     #[cfg(test)]
@@ -472,7 +478,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("", "Import", "导入"),
     ("file.import", "File...", "文件..."),
     ("file.importMultiple", "Multiple Files...", "多个文件..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro 项目..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects 项目..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects 项目..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft 项目..."),
@@ -1112,7 +1117,6 @@ const SWEDISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importera"),
     ("file.import", "File...", "Fil..."),
     ("file.importMultiple", "Multiple Files...", "Flera filer..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-projekt..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-projekt..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-projekt..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-projekt..."),
@@ -1754,7 +1758,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("", "Import", "匯入"),
     ("file.import", "File...", "檔案..."),
     ("file.importMultiple", "Multiple Files...", "多個檔案..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro 專案..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects 專案..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects 專案..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft 專案..."),
@@ -2393,7 +2396,6 @@ const JAPANESE: &[(&str, &str, &str)] = &[
     ("", "Import", "読み込み"),
     ("file.import", "File...", "ファイル..."),
     ("file.importMultiple", "Multiple Files...", "複数のファイル..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Proプロジェクト..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effectsプロジェクト..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effectsプロジェクト..."),
     ("file.importPlaceholder", "Placeholder...", "プレースホルダー..."),
@@ -3035,7 +3037,6 @@ const UKRAINIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Імпорт"),
     ("file.import", "File...", "Файл..."),
     ("file.importMultiple", "Multiple Files...", "Кілька файлів..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Проєкт Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Проєкт Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Проєкт Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Проєкт EffectCraft..."),
@@ -3678,7 +3679,6 @@ const SPANISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importar"),
     ("file.import", "File...", "Archivo..."),
     ("file.importMultiple", "Multiple Files...", "Varios archivos..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Proyecto de Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Proyecto de Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Proyecto de Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Proyecto de EffectCraft..."),
@@ -4319,7 +4319,6 @@ const PORTUGUESE: &[(&str, &str, &str)] = &[
     ("", "Import", "Importar"),
     ("file.import", "File...", "Arquivo..."),
     ("file.importMultiple", "Multiple Files...", "Vários arquivos..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projeto do Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projeto do Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projeto do Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projeto do EffectCraft..."),
@@ -4968,7 +4967,6 @@ const RUSSIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Импорт"),
     ("file.import", "File...", "Файл..."),
     ("file.importMultiple", "Multiple Files...", "Несколько файлов..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Проект Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Проект Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Проект Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Проект EffectCraft..."),
@@ -5609,7 +5607,6 @@ const FRENCH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importer"),
     ("file.import", "File...", "Fichier..."),
     ("file.importMultiple", "Multiple Files...", "Plusieurs fichiers..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projet Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projet Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projet Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projet EffectCraft..."),
@@ -6250,7 +6247,6 @@ const GERMAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Importieren"),
     ("file.import", "File...", "Datei..."),
     ("file.importMultiple", "Multiple Files...", "Mehrere Dateien..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-Projekt..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-Projekt..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-Projekt..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-Projekt..."),
@@ -6891,7 +6887,6 @@ const POLISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importuj"),
     ("file.import", "File...", "Plik..."),
     ("file.importMultiple", "Multiple Files...", "Wiele plików..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projekt Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projekt EffectCraft..."),
@@ -7529,7 +7524,6 @@ const CZECH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importovat"),
     ("file.import", "File...", "Soubor..."),
     ("file.importMultiple", "Multiple Files...", "Více souborů..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projekt Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projekt EffectCraft..."),
@@ -8167,7 +8161,6 @@ const GEORGIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "იმპორტი"),
     ("file.import", "File...", "ფაილი..."),
     ("file.importMultiple", "Multiple Files...", "რამდენიმე ფაილი..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-ს პროექტი..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-ის პროექტი..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-ის პროექტი..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-ის პროექტი..."),
