@@ -122,6 +122,18 @@ crates are fresh, so the wider build costs nothing. Clippy checks only the affec
 lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
 commands.
 
+`--tests --shard K/N` (or `--shard=K/N`, with or without `--affected`) runs leg K's share of N legs that
+together run the same tests, for CI runners that each build from the cache and run a part. Nextest
+splits its tests, after the package filter, by name hash (`--partition hash:K/N`). When the GPU library
+suite runs (the full gate, or a change that reaches `effectcraft-gpu`), leg N runs it with the
+translation report and the doctests, and nextest splits over legs 1 to N-1 instead
+(`--partition hash:K/(N-1)`), so leg N runs no nextest tests. Otherwise every leg runs a nextest share
+and leg N also runs the rest. With N=1 the only leg runs everything, as an unsharded gate does
+(`hash:1/1` is every nextest test). Every leg works the split out from the same plan, so each test runs
+on exactly one leg. It needs nextest: without it a shard fails, even for a change that selects no
+tests, and so does its dry run, with the same error. `cargo xtask ci --affected --tests --shard 2/4
+--dry-run` shows one leg's commands, also when the change runs the full CI.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -144,9 +156,10 @@ rebuild only the crates their changes reach; the `full-ci` label does not skip t
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
 On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
-appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
-binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
-build used.
+appends Cargo's JSON messages for every build that leg runs to that file (xtask and the tests; on
+a leg that runs them, also the GPU and translation binaries' lookups and the doctests), so
+actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
+1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
 
 ## Test budget
 
@@ -155,7 +168,9 @@ sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on
 main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
 the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
 `default` when unset) for the crates the run tested. When that report is missing the check prints a
-warning and checks nothing. The lint leg checks that the budget file parses:
+warning and checks nothing. One of several `--shard` legs skips the check with a notice: its report
+holds only its share of each crate's tests, so a rise would pass as under budget (an unsharded or
+`1/1` leg still checks). The lint leg checks that the budget file parses:
 
 - the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
   runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
