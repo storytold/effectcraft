@@ -321,7 +321,7 @@ fn ogg_opus(enc: &OpusEncoder, packets: &[Vec<u8>], len: usize) -> Vec<u8> {
 #[test]
 fn ffmpeg_oracle_decodes_ogg_opus() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
-        eprintln!("ffmpeg not installed; skipping the oracle test");
+        crate::ffmpeg_skip("ffmpeg not installed; skipping the oracle test");
         return;
     }
     for (channels, rate) in [(1u8, 96_000u32), (2, 192_000)] {
