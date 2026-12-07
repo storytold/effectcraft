@@ -29,7 +29,7 @@
 //!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
 //!   readers decline.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_audio::{AudioBuffer, TrackDecoder as AudioTrackDecoder};
 use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
@@ -2545,6 +2545,31 @@ mod rgb8_tests;
 #[cfg(test)]
 mod wide_rgb_tests;
 
+/// One immutable table per transfer and RGB depth (9 through 16 bits), shared by all sources.
+/// The hot path needs only a lookup. Build fallibly before publication so a failed allocation
+/// leaves the slot available for the next frame.
+fn wide_rgb_transfer_table(bit_depth: u8, curve: Transfer) -> Result<&'static [f32]> {
+    static TABLES: [[OnceLock<Vec<f32>>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+    let curve_index = match curve {
+        Transfer::Bt709 => 0,
+        Transfer::Srgb => 1,
+        Transfer::Linear => 2,
+        Transfer::Pq => 3,
+        Transfer::Hlg => 4,
+    };
+    // The wide RGB branch has already checked the depth.
+    let slot = &TABLES[curve_index][usize::from(bit_depth - 9)];
+    if let Some(table) = slot.get() {
+        return Ok(table);
+    }
+
+    let max_code = (1usize << bit_depth) - 1;
+    let mut table = Vec::new();
+    table.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
+    table.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, curve)));
+    Ok(slot.get_or_init(|| table))
+}
+
 fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
     let FramePresentation { container_color, par: default_par, rotation, aperture } = presentation;
     let (mut width, mut height) = (vf.width(), vf.height());
@@ -2599,12 +2624,8 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let b = plane_u16(b, luma)?;
             let alpha_max = alpha.as_ref().map_or(1, |a| ((1u32 << a.bit_depth()) - 1) as u16);
             let alpha = alpha.map(|a| plane_u16(a, luma)).transpose()?.into_iter().flatten().chain(std::iter::repeat(alpha_max));
-            // One transfer lookup per code avoids evaluating the curve per pixel and keeps
-            // every decoded code distinct, including at 16 bits.
-            let max_code = (1usize << bit_depth) - 1;
-            let mut transfer = Vec::new();
-            transfer.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
-            transfer.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, color.transfer)));
+            let transfer = wide_rgb_transfer_table(bit_depth, color.transfer)?;
+            let max_code = transfer.len() - 1;
             let linear = |value: u16| transfer[usize::from(value).min(max_code)];
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(samples).map_err(|_| MediaError::Decode("could not allocate the RGB picture".into()))?;

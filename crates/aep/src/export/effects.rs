@@ -341,7 +341,10 @@ pub(crate) fn plan_effects(layer: &Layer, size: (u32, u32), cp: &CompPlan, comp_
         let mut layers = Vec::new();
         for pm in spec.params {
             let Some(prop) = g.prop(pm.target) else { continue };
-            let Ok(index) = u16::try_from(pm.index) else { continue };
+            let Ok(index) = u16::try_from(pm.index) else {
+                col.lose(LossCategory::Effects, format!("{here}: parameter '{}' has an index beyond the format's range", prop.name));
+                continue;
+            };
             if let Conv::LayerRef { own } = pm.conv {
                 if let Some(pick) = plan_layer_param(layer, g, pm.target, own, prop, &here, col) {
                     layers.push((index, pick));

@@ -46,25 +46,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.obsolete.lightning",
-    "ec.generate.advancedlightning",
-    "ec.generate.beam",
-    "ec.generate.lensflare",
-    "ec.generate.radiowaves",
-    "ec.generate.vegas",
-    "ec.generate.stroke",
-    "ec.generate.scribble",
-    "ec.generate.writeon",
-    "ec.generate.paintbucket",
-    "ec.generate.eyedropperfill",
-    "ec.generate.ccgluegun",
-    "ec.generate.ccthreads",
-    "ec.generate.audiospectrum",
-    "ec.generate.audiowaveform",
-    "ec.obsolete.basictext",
-    "ec.obsolete.pathtext",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::GEN2;
 
 /// Largest item table (floats) the raster kernels take; bigger plans render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;
@@ -290,7 +272,7 @@ fn lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (w, h) = (b.img.width, b.img.height);
     let core = Variant { mul: plan.core, min: 0.3, ..Variant::plain(0.6) };
     let cov = raster_segs(e, w, h, plan.segs.iter().map(|s| (s.a, s.b, s.r, s.v)), &[Variant::plain(0.0), core])?;
-    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5);
+    let glow = gauss_plane(e, &cov, plan.width * 0.5, plan.width * 0.5)?;
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &cov, Some(&glow), &m, None);
     let mut p = Params::default();
@@ -310,7 +292,7 @@ fn advanced_lightning(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let linear = Variant { linear: true, ..Variant::plain(0.0) };
     let core = raster_segs(e, w, h, segs.iter().map(|(a, z, i)| ([a.0, a.1], [z.0, z.1], core_r, *i)), &[linear])?;
     let glow = glow_r > 0.5;
-    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0) } else { core.clone() };
+    let blurred = if glow { gauss_plane(e, &core, glow_r / 3.0, glow_r / 3.0)? } else { core.clone() };
     let m = e.scratch(w, h);
     e.pixels("fg2_pair", &Params::default(), &core, Some(&blurred), &m, None);
     let mut p = Params::default();
@@ -528,7 +510,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let cov = match pr.e("stroke") {
         1 => {
             let s = pr.f("featherSoftness") * sc * 0.5;
-            if s > 0.05 { gauss_plane(e, &region, s, s) } else { region }
+            if s > 0.05 { gauss_plane(e, &region, s, s)? } else { region }
         }
         2 => morph_frac(e, &region, pr.f("spreadRadius") * sc, DILATE_X),
         3 => morph_frac(e, &region, pr.f("spreadRadius") * sc, ERODE_X),
@@ -539,7 +521,7 @@ fn paint_bucket(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             cov_kernel(e, 2, &out, &inn)
         }
         _ => {
-            let blurred = gauss_plane(e, &region, 0.5, 0.5);
+            let blurred = gauss_plane(e, &region, 0.5, 0.5)?;
             cov_kernel(e, 0, &region, &blurred)
         }
     };

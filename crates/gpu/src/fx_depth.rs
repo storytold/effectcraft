@@ -28,16 +28,7 @@ pub(crate) mod matte_cache;
 pub(crate) const KERNELS: &[&str] = &["fxd_lookup", "fxd_point", "fxd_dof_f", "fxd_dof_level", "fxd_avg"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.3d.channelextract",
-    "ec.3d.cryptomatte",
-    "ec.3d.depthmatte",
-    "ec.3d.depthoffield",
-    "ec.3d.extractor",
-    "ec.3d.fog3d",
-    "ec.3d.idmatte",
-    "ec.3d.identifier",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::DEPTH;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

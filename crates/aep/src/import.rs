@@ -315,7 +315,9 @@ mod tests {
     fn every_fixture_aepx_imports_the_same_through_the_index() {
         for path in fixture_files("aepx") {
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
-            let _ = both_aepx(&bytes, &path.display().to_string());
+            if let Err(e) = both_aepx(&bytes, &path.display().to_string()) {
+                panic!("{}: {e}", path.display());
+            }
         }
     }
 }

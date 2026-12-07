@@ -958,6 +958,35 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     assert_eq!(ls, [layers[0], layers[1]]);
 }
 
+/// The footer's time scroll bar reads and writes the same `start` the wheel and the navigator
+/// do: pixels at the current zoom, never past the comp's end, never changing the zoom.
+#[test]
+fn the_time_scroll_bar_maps_the_visible_span() {
+    // Whole comp showing: nothing to scroll.
+    assert_eq!(hscroll_range(0.0, 60.0, 60.0, 10.0), (0.0, 0.0));
+    // 15 s of a 60 s comp at 20 px/s: 900 px of travel; the thumb is a quarter of the track.
+    let (offset, max) = hscroll_range(10.0, 15.0, 60.0, 20.0);
+    assert_eq!((offset, max), (200.0, 900.0));
+    assert_eq!(hscroll_start(offset, 15.0, 60.0, 20.0), 10.0, "round trip");
+    // Dragged past either end, or a stale start past the comp's end, stays inside.
+    assert_eq!(hscroll_start(5000.0, 15.0, 60.0, 20.0), 45.0);
+    assert_eq!(hscroll_start(-30.0, 15.0, 60.0, 20.0), 0.0);
+    assert_eq!(hscroll_range(55.0, 15.0, 60.0, 20.0).0, 900.0);
+    // Degenerate zoom or NaN never panics.
+    assert_eq!(hscroll_range(1.0, 1.0, 10.0, 0.0), (0.0, 0.0));
+    assert_eq!(hscroll_range(f64::NAN, 1.0, 10.0, 5.0), (0.0, 0.0));
+    assert_eq!(hscroll_start(f32::NAN, 1.0, 10.0, 5.0), 0.0);
+    assert_eq!(hscroll_start(10.0, 1.0, 10.0, 0.0), 0.0);
+}
+
+/// The render time is left out where it would sit on the zoom controls, never drawn over them.
+#[test]
+fn the_render_time_clears_the_zoom_controls() {
+    assert_eq!(render_time_x(432.0, 140.0, 412.0), None, "a narrow panel: no room");
+    assert_eq!(render_time_x(800.0, 140.0, 412.0), Some(660.0), "a wide one: right-aligned");
+    assert_eq!(render_time_x(552.0, 140.0, 412.0), Some(412.0), "exactly clear is enough");
+}
+
 /// A box selects its layers in stack order (top first) whichever way it was drawn, as After
 /// Effects orders a marquee selection (Adobe's Quick Offset notes, #1012); only Ctrl/Cmd-clicks
 /// give the selection another order.

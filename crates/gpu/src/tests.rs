@@ -28,6 +28,7 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
+mod command_budget;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
@@ -649,8 +650,22 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
 
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
-pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) {
-    let Some(g) = gpu() else { return };
+pub(crate) struct DirectRender {
+    pub(crate) scale: f64,
+    pub(crate) cpu: effectcraft_effects::Buf,
+    pub(crate) gpu: effectcraft_effects::Buf,
+}
+
+pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<Image> {
+    effect_direct_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+pub(crate) fn direct_renders(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<DirectRender> {
+    direct_renders_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+pub(crate) fn direct_renders_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<DirectRender> {
+    let Some(g) = gpu() else { return vec![] };
     let spec = effectcraft_effects::find(id).unwrap();
     let size = [70.0, 44.0];
     let mut params =
@@ -658,22 +673,32 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
     for (k, v) in vals {
         params.values.insert(k.to_string(), v.clone());
     }
+    [1.0, 0.5]
+        .into_iter()
+        .map(|scale| {
+            let img = source((size[0] * scale) as u32, (size[1] * scale) as u32);
+            let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            let started = std::time::Instant::now();
+            let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
+                panic!(
+                    "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
+                    started.elapsed(),
+                    g.ctx.check_health(),
+                    g.ctx.unavailable_kernels(),
+                    g.ctx.transfer_stats()
+                )
+            });
+            DirectRender { scale, cpu, gpu }
+        })
+        .collect()
+}
+
+pub(crate) fn effect_direct_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<Image> {
     let expect_empty = id == "ec.distort.ccblobbylize" && vals.iter().any(|(k, v)| *k == "cutAway" && matches!(v, Value::Scalar(x) if *x == 100.0));
-    for scale in [1.0, 0.5] {
-        let img = pattern(7, (size[0] * scale) as u32, (size[1] * scale) as u32);
-        let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
-        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
-        let cpu = (spec.render)(&ctx(), buf.clone());
-        let started = std::time::Instant::now();
-        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
-            panic!(
-                "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
-                started.elapsed(),
-                g.ctx.check_health(),
-                g.ctx.unavailable_kernels(),
-                g.ctx.transfer_stats()
-            )
-        });
+    let mut outputs = vec![];
+    for DirectRender { scale, cpu, gpu: out } in direct_renders_on(id, vals, adjustment, source) {
         if expect_empty {
             assert!(out.img.data.iter().all(|p| p[3] == 0.0), "{id} {vals:?} adj {adjustment} scale {scale}: Cut Away 100 produced non-zero alpha");
         }
@@ -688,7 +713,9 @@ pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) 
             d.max,
             d.worst
         );
+        outputs.push(out.img);
     }
+    outputs
 }
 
 /// Effects whose GPU kernel reads the effect host (the original layer, other frames), which only
@@ -830,6 +857,34 @@ fn box_passes_with_a_radius_far_past_the_image_match_cpu() {
     }
 }
 
+/// #3460: the vertical pass takes the whole column as one block only once the radius covers it
+/// (r + 1 >= height) without Repeat Edge Pixels; below that, and with repeated edges, it restarts
+/// its sum where the CPU's 256-row blocks do. 257 rows put a CPU block start on the last row, and
+/// a huge top row makes a single block's `sum - top row` there differ from the CPU's fresh sum by
+/// far more than the tolerance, so moving the switch below r = height - 1 fails here.
+#[test]
+fn box_blur_matches_cpu_where_one_vertical_block_takes_over() {
+    let Some(g) = gpu() else { return };
+    let mut img = pattern(9, 8, 257);
+    for x in 0..img.width {
+        img.set(x, 0, [1e8, 1e8, 1e8, 1e8]);
+    }
+    let up = g.ctx.upload_image(&img).expect("upload");
+    for repeat in [false, true] {
+        // (repeated edges add the edge row times a count; a fused multiply-add can differ in the last bit)
+        let tol = if on_llvmpipe() && !repeat { 0.0 } else { tolerance(BitDepth::Bpc32) };
+        for r in [img.height as usize - 2, img.height as usize - 1, img.height as usize] {
+            let mut e = crate::context::Enc::new(&g.ctx);
+            let out = crate::effects::box_passes(&mut e, &up, &[], &[r], repeat);
+            let got = e.download(&out).expect("download");
+            let want = effectcraft_raster::box_blur(&img, 0, r, 1, repeat);
+            assert_eq!((got.width, got.height), (want.width, want.height));
+            let d = diff(&want, &got, tol);
+            assert_eq!(d.over, 0, "r {r} repeat {repeat}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+        }
+    }
+}
+
 /// #3460: Gaussian Blur's highest Blurriness, 30000, renders the same on the GPU as on the CPU,
 /// with the padding cut to the effect pixel budget and with Repeat Edge Pixels.
 #[test]
@@ -837,6 +892,14 @@ fn gaussian_blur_at_the_highest_blurriness_matches_cpu() {
     effect_case("ec.blur.gaussian", &[("blurriness", n(30000.0))]);
     effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], false);
     effect_direct("ec.blur.gaussian", &[("blurriness", n(30000.0)), ("repeatEdge", Value::Bool(true))], true);
+}
+
+/// #3816: the GPU blur's box radii stay bounded for a sigma past what `i64` holds, as the CPU's do.
+#[test]
+fn gpu_box_radii_for_a_huge_sigma_match_cpu() {
+    for sigma in [10.0, 1e9, f64::INFINITY, f64::NAN] {
+        assert_eq!(effectcraft_raster::blur::box_radii(sigma, 3), effectcraft_effects::util::box_radii(sigma, 3), "sigma {sigma}");
+    }
 }
 
 #[test]
@@ -936,6 +999,9 @@ fn effect_chains_and_mixed_stacks() {
 
 #[test]
 fn registry_badges_match_the_gpu_implementation() {
+    for id in effectcraft_effects::gpu_ids::GROUPS.iter().copied().flatten() {
+        assert!(effectcraft_effects::registry().iter().any(|s| s.id == *id), "{id}: GPU id is not a registered effect");
+    }
     for s in effectcraft_effects::registry() {
         let implemented = crate::effects::supports(s.id);
         assert_eq!(s.gpu, implemented, "{}: registry gpu = {}, GPU implementation = {implemented}", s.id, s.gpu);
@@ -1398,6 +1464,8 @@ fn shader_constants_match_the_cpu() {
         kernels.contains(&format!("powz(abs(c[i]), {gamma})")) && kernels.contains(&format!("1.0 / {gamma})")),
         "Exposure's power in kernels.wgsl is not {gamma}"
     );
+    let lattice_max = kernels.lines().find_map(|line| line.strip_prefix("const LATTICE_COORDINATE_MAX: f32 = ")?.strip_suffix(';')?.parse::<f32>().ok());
+    assert_eq!(lattice_max, Some(effectcraft_effects::LATTICE_COORDINATE_MAX), "LATTICE_COORDINATE_MAX in kernels.wgsl is not the CPU bound");
 }
 
 /// A layer whose bounds change every frame reads back at a new size each time: the staging

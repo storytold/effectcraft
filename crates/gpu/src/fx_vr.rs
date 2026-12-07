@@ -22,20 +22,7 @@ use crate::effects::{GBuf, op};
 pub(crate) const KERNELS: &[&str] = &["fxv_convert", "fxv_box_h", "fxv_box_v", "fxv_point", "fxv_gen", "fxv_wrap_pad"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.vr.blur",
-    "ec.vr.chromaticaberrations",
-    "ec.vr.colorgradients",
-    "ec.vr.converter",
-    "ec.vr.denoise",
-    "ec.vr.digitalglitch",
-    "ec.vr.fractalnoise",
-    "ec.vr.glow",
-    "ec.vr.planetosphere",
-    "ec.vr.rotatesphere",
-    "ec.vr.sharpen",
-    "ec.vr.spheretoplane",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::VR;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -78,18 +65,9 @@ fn layout(ctx: &EffectCtx) -> u32 {
     ctx.params.e("frameLayout")
 }
 
-/// vr::eyes.
-fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
-    match layout {
-        1 if h >= 2 => vec![(0, 0, w, h / 2), (0, h / 2, w, h - h / 2)],
-        2 if w >= 2 => vec![(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)],
-        _ => vec![(0, 0, w, h)],
-    }
-}
-
 /// vr::per_eye: run `f` on each eye's own image and reassemble.
 fn per_eye(e: &mut Enc, img: &GpuImage, layout: u32, mut f: impl FnMut(&mut Enc, &GpuImage, usize) -> Option<GpuImage>) -> Option<GpuImage> {
-    let rects = eyes(img.width, img.height, layout);
+    let rects = effectcraft_effects::vr_eyes(img.width, img.height, layout);
     if rects.len() == 1 {
         return f(e, img, 0);
     }

@@ -1336,6 +1336,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Waveform", "波形"),
     ("steps", "ステップ"),
     ("GPU Acceleration (no GPU: software)", "GPUアクセラレーション（GPUなし：ソフトウェア）"),
+    ("Vertical scroll bar", "縦スクロールバー"),
+    ("Horizontal scroll bar", "横スクロールバー"),
+    ("Outline scroll bar", "アウトラインのスクロールバー"),
+    ("Time scroll bar", "時間のスクロールバー"),
+    ("Layers scroll bar", "レイヤーのスクロールバー"),
 ];
 
 const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
@@ -2464,6 +2469,11 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Show mesh", "显示网格"),
     ("Record Options...", "记录选项..."),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（无 GPU：软件）"),
+    ("Vertical scroll bar", "垂直滚动条"),
+    ("Horizontal scroll bar", "水平滚动条"),
+    ("Outline scroll bar", "大纲滚动条"),
+    ("Time scroll bar", "时间滚动条"),
+    ("Layers scroll bar", "图层滚动条"),
 ];
 
 /// Swedish (`sv`), written from the English source.
@@ -3755,6 +3765,11 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Object {} ({})", "Objekt {} ({})"),
     ("Source", "Källa"),
     ("Active Camera ({})", "Aktiv kamera ({})"),
+    ("Vertical scroll bar", "Lodrät rullningslist"),
+    ("Horizontal scroll bar", "Vågrät rullningslist"),
+    ("Outline scroll bar", "Rullningslist för översikt"),
+    ("Time scroll bar", "Rullningslist för tid"),
+    ("Layers scroll bar", "Rullningslist för lager"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
@@ -4831,6 +4846,11 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Software Rendering", "軟體算繪"),
     ("GPU Acceleration ({})", "GPU 加速（{}）"),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（無 GPU：軟體）"),
+    ("Vertical scroll bar", "垂直捲軸"),
+    ("Horizontal scroll bar", "水平捲軸"),
+    ("Outline scroll bar", "大綱捲軸"),
+    ("Time scroll bar", "時間捲軸"),
+    ("Layers scroll bar", "圖層捲軸"),
 ];
 
 /// Ukrainian (uk): original translations of the same interface rows as the Chinese catalogs.
@@ -5423,6 +5443,11 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Per Layer", "На шар"),
     ("Video Scopes", "Відеоскопи"),
     ("GPU Acceleration (no GPU: software)", "Прискорення GPU (без GPU: програмне)"),
+    ("Vertical scroll bar", "Вертикальна смуга прокручування"),
+    ("Horizontal scroll bar", "Горизонтальна смуга прокручування"),
+    ("Outline scroll bar", "Смуга прокручування структури"),
+    ("Time scroll bar", "Смуга прокручування часу"),
+    ("Layers scroll bar", "Смуга прокручування шарів"),
 ];
 
 // Brazilian Portuguese.
@@ -6200,6 +6225,11 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("files", "arquivos"),
     ("Video Scopes", "Escopos de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleração de GPU (sem GPU: software)"),
+    ("Vertical scroll bar", "Barra de rolagem vertical"),
+    ("Horizontal scroll bar", "Barra de rolagem horizontal"),
+    ("Outline scroll bar", "Barra de rolagem da estrutura"),
+    ("Time scroll bar", "Barra de rolagem do tempo"),
+    ("Layers scroll bar", "Barra de rolagem das camadas"),
 ];
 
 /// Polish (pl): original translations covering every row in the Chinese panel catalogs.
@@ -6970,6 +7000,11 @@ const POLISH: &[(&str, &str)] = &[
     ("Layer Styles", "Style warstwy"),
     ("Video Scopes", "Wskaźniki wideo"),
     ("GPU Acceleration (no GPU: software)", "Akceleracja GPU (bez GPU: programowa)"),
+    ("Vertical scroll bar", "Pionowy pasek przewijania"),
+    ("Horizontal scroll bar", "Poziomy pasek przewijania"),
+    ("Outline scroll bar", "Pasek przewijania konspektu"),
+    ("Time scroll bar", "Pasek przewijania czasu"),
+    ("Layers scroll bar", "Pasek przewijania warstw"),
 ];
 
 /// Czech (cs): original translations covering every row in the Chinese panel catalogs.
@@ -7539,6 +7574,11 @@ const CZECH: &[(&str, &str)] = &[
     ("Per Layer", "Na vrstvu"),
     ("Video Scopes", "Videoskopy"),
     ("GPU Acceleration (no GPU: software)", "Akcelerace GPU (bez GPU: software)"),
+    ("Vertical scroll bar", "Svislý posuvník"),
+    ("Horizontal scroll bar", "Vodorovný posuvník"),
+    ("Outline scroll bar", "Posuvník osnovy"),
+    ("Time scroll bar", "Posuvník času"),
+    ("Layers scroll bar", "Posuvník vrstev"),
 ];
 
 /// Spanish: neutral, tú, sentence case; the same source strings as the Chinese catalogs, in the same
@@ -8114,6 +8154,11 @@ const SPANISH: &[(&str, &str)] = &[
     ("Project", "Proyecto"),
     ("Video Scopes", "Monitores de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleración por GPU (sin GPU: software)"),
+    ("Vertical scroll bar", "Barra de desplazamiento vertical"),
+    ("Horizontal scroll bar", "Barra de desplazamiento horizontal"),
+    ("Outline scroll bar", "Barra de desplazamiento del esquema"),
+    ("Time scroll bar", "Barra de desplazamiento del tiempo"),
+    ("Layers scroll bar", "Barra de desplazamiento de las capas"),
 ];
 
 /// Georgian (ka): every row of the Chinese catalogs, in the same order (the tests keep them in step).
@@ -9091,6 +9136,11 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
     ("Open in Essential Graphics", "ძირითად გრაფიკაში გახსნა"),
     ("Video preview is off (Preview panel): audio only", "ვიდეოს წინასწარი ნახვა გამორთულია (წინასწარი ნახვის პანელი): მხოლოდ აუდიო"),
     ("Solid…", "სოლიდი…"),
+    ("Vertical scroll bar", "ვერტიკალური გადახვევის ზოლი"),
+    ("Horizontal scroll bar", "ჰორიზონტალური გადახვევის ზოლი"),
+    ("Outline scroll bar", "სტრუქტურის გადახვევის ზოლი"),
+    ("Time scroll bar", "დროის გადახვევის ზოლი"),
+    ("Layers scroll bar", "შრეების გადახვევის ზოლი"),
 ];
 
 /// French: vouvoiement, infinitive for commands, sentence case; the same source strings as the other
@@ -10406,6 +10456,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Label {} name", "Nom de l’étiquette {}"),
     ("Stroke width presets", "Préréglages d’épaisseur du contour"),
     ("Close font search", "Fermer la recherche de polices"),
+    ("Vertical scroll bar", "Barre de défilement verticale"),
+    ("Horizontal scroll bar", "Barre de défilement horizontale"),
+    ("Outline scroll bar", "Barre de défilement du plan"),
+    ("Time scroll bar", "Barre de défilement du temps"),
+    ("Layers scroll bar", "Barre de défilement des calques"),
 ];
 
 #[cfg(test)]
