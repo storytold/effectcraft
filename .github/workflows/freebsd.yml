@@ -5,6 +5,11 @@ name: FreeBSD
 # The VM build is slow, so it runs nightly on main and on pushes to `release`, not on every pull
 # request: a drifted dependency still shows up within a day, and always before a release ships.
 # PRs that change the FreeBSD workflow or packaging itself still run it.
+#
+# It stores no Cargo cache. Each entry was 2.3-3.3 GB per architecture, the repository's whole
+# Actions cache is 10 GB, and the entries the pull request gates restore every hour kept pushing
+# them out: 12 of the 14 FreeBSD jobs in the week to 2026-12-07 built cold anyway (44-110 minutes,
+# inside the 300-minute job limit). The VM image cache (about 1 GB) stays.
 on:
   push:
     branches: [release]
@@ -31,6 +36,11 @@ jobs:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
+      cargo-cache: false
+      # The aarch64 leg is cross-compiled and runs no tests: type-check every target without
+      # building and linking test binaries. release.yml's nightly dry run still builds and links
+      # the aarch64 release binaries.
+      aarch64-check-only: true
       # Serial libtest still accumulates UI process state until the VM runs out of RAM.
       # Keep every test, but release process-owned caches after each one, as the main gate does.
       custom-test-command: |
