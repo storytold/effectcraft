@@ -78,18 +78,9 @@ fn layout(ctx: &EffectCtx) -> u32 {
     ctx.params.e("frameLayout")
 }
 
-/// vr::eyes.
-fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
-    match layout {
-        1 if h >= 2 => vec![(0, 0, w, h / 2), (0, h / 2, w, h - h / 2)],
-        2 if w >= 2 => vec![(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)],
-        _ => vec![(0, 0, w, h)],
-    }
-}
-
 /// vr::per_eye: run `f` on each eye's own image and reassemble.
 fn per_eye(e: &mut Enc, img: &GpuImage, layout: u32, mut f: impl FnMut(&mut Enc, &GpuImage, usize) -> Option<GpuImage>) -> Option<GpuImage> {
-    let rects = eyes(img.width, img.height, layout);
+    let rects = effectcraft_effects::vr_eyes(img.width, img.height, layout);
     if rects.len() == 1 {
         return f(e, img, 0);
     }
