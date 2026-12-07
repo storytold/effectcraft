@@ -5,7 +5,8 @@ name: Red check
 # request's test code on the base tree (the fix left out), runs only the new or changed tests there,
 # and passes when at least one of them fails. A change to tests and docs alone is skipped. Tests
 # that do not build without the fix are reported for a reviewer to judge (exit 2), not counted as
-# proof. Advisory: not a required check.
+# proof. Advisory: not a required check. A maintainer adds the `red-check-exempt` label to a fix
+# whose test cannot fail on the base tree (a race forced N/N, a fix proven another way).
 on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, edited]
@@ -13,10 +14,11 @@ on:
 permissions:
   contents: read
 
-# Only adding the `bug` label or editing the title can change whether the check runs. Other label
-# and body edits get a group of their own, so they skip without cancelling a running check.
+# Only adding the `bug` or `red-check-exempt` label or editing the title can change whether the
+# check runs. Other label and body edits (bots edit bodies) get a group of their own, so they skip
+# without cancelling a running check. Adding `red-check-exempt` cancels one.
 concurrency:
-  group: red-check-${{ github.ref }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'bug') || (github.event.action == 'edited' && github.event.changes.title == null)) && format('-skip-{0}', github.run_id) || '' }}
+  group: red-check-${{ github.ref }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'bug' && github.event.label.name != 'red-check-exempt') || (github.event.action == 'edited' && github.event.changes.title == null)) && format('-skip-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
@@ -25,6 +27,7 @@ jobs:
       (contains(github.event.pull_request.labels.*.name, 'bug')
       || startsWith(github.event.pull_request.title, 'fix(')
       || startsWith(github.event.pull_request.title, 'fix:'))
+      && !contains(github.event.pull_request.labels.*.name, 'red-check-exempt')
       && (github.event.action != 'labeled' || github.event.label.name == 'bug')
       && (github.event.action != 'edited' || github.event.changes.title != null)
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
