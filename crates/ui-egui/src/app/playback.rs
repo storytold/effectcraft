@@ -122,6 +122,13 @@ impl EffectcraftApp {
     }
 
     pub fn stop(&mut self) {
+        let active = self.session.active_comp_id();
+        self.stop_comp(active);
+    }
+
+    /// Stop the running preview and move `comp`'s current time according to its preset (`comp`
+    /// may already be inactive after a tab switch).
+    pub(super) fn stop_comp(&mut self, comp: Option<ItemId>) {
         let was = std::mem::replace(&mut self.playback.playing, false);
         self.audio = None;
         self.playback.caching = false;
@@ -132,15 +139,15 @@ impl EffectcraftApp {
         if let Some(m) = self.playback.restore_max.take() {
             self.ui.maximized = m;
         }
-        let Some(pl) = self.playback.plan else { return };
+        let (Some(pl), Some(cid)) = (self.playback.plan, comp) else { return };
         let move_time = self.session.prefs.preview.get(self.playback.shortcut).move_time_to_preview_time;
         if !move_time {
-            self.session.set_time(pl.origin);
+            self.session.set_time_of(cid, pl.origin);
         } else if let Some(f) = self.playback.audio_frame
-            && let Some(c) = self.session.active_comp()
+            && let Some(c) = self.session.project.comp(cid)
         {
             let t = c.frame_rate.tick_of(f);
-            self.session.set_time(t);
+            self.session.set_time_of(cid, t);
         }
     }
 

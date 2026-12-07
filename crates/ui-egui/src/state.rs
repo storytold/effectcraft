@@ -824,8 +824,9 @@ pub struct UiState {
     pub align_to_selection: bool,
     /// Composition ▸ Preview ▸ Cache Frames When Idle.
     pub cache_when_idle: bool,
-    /// Composition ▸ Preview ▸ Only Cache Active Composition: only the active comp's frames
-    /// cache in the background; switching tabs keeps what is already cached.
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: non-urgent frames of inactive comps
+    /// are dropped and called off when switching tabs or playing; switching tabs keeps what is
+    /// already cached.
     pub only_cache_active_comp: bool,
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]

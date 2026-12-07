@@ -743,11 +743,11 @@ pub struct Frames {
     queue: Arc<Mutex<Queue>>,
     #[cfg(not(target_arch = "wasm32"))]
     /// None if the OS refused the threads: jobs then go to rayon's global pool.
-    pool: Option<rayon::ThreadPool>,
+    pool: Option<Arc<rayon::ThreadPool>>,
     #[cfg(not(target_arch = "wasm32"))]
     /// One thread each, for a playing preview's frames and idle caching (see [`Queue::idle_lanes`]). Empty if
     /// the OS refused the threads: those frames then render on `pool` too.
-    lanes: Vec<rayon::ThreadPool>,
+    lanes: Arc<[rayon::ThreadPool]>,
     ctx: Option<egui::Context>,
     /// Render time of the last viewer (urgent) frame in ms, for the Info panel / perf readout.
     pub last_ms: Arc<Mutex<f64>>,
@@ -774,6 +774,10 @@ pub struct Frames {
     keepers: Mutex<(u64, HashMap<u64, (u64, Arc<Project>)>)>,
     /// Where frames render instead of the UI thread (wasm32), and how many it is rendering.
     remote: Option<Arc<dyn RemoteFrames>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Mirrors `remote.is_some()` for [`Worker`] so released replacements skip native spawns under
+    /// remote/test renderers.
+    remote_set: Arc<AtomicBool>,
     remote_busy: Arc<Mutex<usize>>,
     /// Disk keys [`Frames::persist_missing`] is converting (the disk cache tracks them once
     /// queued, so an evicted or refused frame is written again).
@@ -877,9 +881,10 @@ impl Frames {
                 .thread_name(|i| format!("ec-frame-{i}"))
                 .panic_handler(|_| log::error!("a frame render panicked; that frame was skipped"))
                 .build()
-                .ok(),
+                .ok()
+                .map(Arc::new),
             #[cfg(not(target_arch = "wasm32"))]
-            lanes,
+            lanes: Arc::from(lanes),
             ctx: None,
             last_ms: Arc::new(Mutex::new(0.0)),
             content_keys: Arc::default(),
@@ -895,6 +900,8 @@ impl Frames {
             bases: Mutex::default(),
             keepers: Mutex::default(),
             remote: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_set: Arc::default(),
             remote_busy: Arc::default(),
             #[cfg(not(target_arch = "wasm32"))]
             persisted: Arc::default(),
@@ -1059,8 +1066,8 @@ impl Frames {
         }
     }
 
-    /// Stops the frame workers before the app exits: queued frames are dropped, the viewer's
-    /// running frames are called off, and this waits up to `limit` for the frames still
+    /// Stops the frame workers before the app exits: queued frames are dropped, running
+    /// frames are called off, and this waits up to `limit` for the frames still
     /// rendering. Rayon's pools don't join their threads, so without it `main` returned while a
     /// worker was still polling or reading back from the GPU, and the exit handlers that tear
     /// the driver's device down crashed it (SIGSEGV or abort at exit). `false` if workers were
@@ -1088,7 +1095,7 @@ impl Frames {
     /// Actual native frame-worker capacity, including the OS fallback pool.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn parallelism(&self) -> usize {
-        self.pool.as_ref().map_or_else(rayon::current_num_threads, rayon::ThreadPool::current_num_threads)
+        self.pool.as_deref().map_or_else(rayon::current_num_threads, rayon::ThreadPool::current_num_threads)
     }
     #[cfg(target_arch = "wasm32")]
     pub fn parallelism(&self) -> usize {
@@ -1588,9 +1595,9 @@ impl Frames {
     }
 
     /// The active composition changed: its frames come first (see [`Queue::best_of`]). With
-    /// Settings ▸ Previews ▸ Only Cache Active Composition on, the other comps' queued frames
-    /// are dropped and their running non-urgent local frames (background and prefetch) called
-    /// off; frames already cached stay.
+    /// Settings ▸ Previews ▸ Only Cache Active Composition on, the other comps' queued non-urgent
+    /// frames are dropped and their running non-urgent local frames (background and prefetch) called
+    /// off; queued urgent frames and frames already cached stay.
     pub fn focus_comp(&self, comp: Option<ItemId>) {
         let (Ok(mut q), Ok(mut inf)) = (self.queue.lock(), self.inflight.lock()) else { return };
         q.active_comp = comp.map(|c| c.0);
@@ -1600,7 +1607,7 @@ impl Frames {
     }
 
     /// Settings ▸ Previews ▸ Only Cache Active Composition: turning it on drops and calls off the
-    /// frames of the other comps that are queued or rendering now.
+    /// non-urgent frames of the other comps that are queued or rendering locally now.
     pub fn set_only_cache_active_comp(&self, enabled: bool) {
         let (Ok(mut q), Ok(mut inf)) = (self.queue.lock(), self.inflight.lock()) else { return };
         q.only_cache_active_comp = enabled;
@@ -1617,30 +1624,13 @@ impl Frames {
     /// Start up to `n` idle lanes on the queued jobs (see [`Queue::idle_lanes`]).
     #[cfg(not(target_arch = "wasm32"))]
     fn start_lanes(&self, q: &mut Queue, n: usize) {
-        if self.remote.is_some() {
-            return;
-        }
-        let jobs = q.jobs.iter().filter(|j| q.on_lane(j)).count();
-        for _ in 0..n.min(jobs) {
-            let Some(lane) = q.idle_lanes.pop() else { break };
-            let Some(pool) = self.lanes.get(lane) else { break };
-            let w = self.worker();
-            pool.spawn(move || w.drain(Some(lane)));
-        }
+        self.worker().start_lanes(q, n);
     }
 
     /// Have a pool thread render the queued jobs that are the pool's.
     #[cfg(not(target_arch = "wasm32"))]
     fn start_pool(&self) {
-        if self.remote.is_some() {
-            return;
-        }
-        let w = self.worker();
-        let job = move || w.drain(None);
-        match &self.pool {
-            Some(pool) => pool.spawn(job),
-            None => rayon::spawn(job),
-        }
+        self.worker().start_pool();
     }
 
     /// Queue a prefetch frame (no-op if cached or already queued/rendering).
@@ -1775,33 +1765,29 @@ impl Frames {
                 drop(q);
                 return;
             }
-            // The called-off render finished and left the replacement: start it now (the key
-            // stays in flight).
-            if let Some(job) = q.requeue.remove(&key) {
-                #[cfg(not(target_arch = "wasm32"))]
-                let on_lane = q.on_lane(&job);
-                q.jobs.push(job);
-                #[cfg(not(target_arch = "wasm32"))]
-                if on_lane {
-                    self.start_lanes(&mut q, 1);
+            // A queued or running idle-cache frame asked for as prefetch leaves the background
+            // (and moves to the pool when paused).
+            #[cfg(not(target_arch = "wasm32"))]
+            let mut wake_pool = urgent;
+            if want == Want::Prefetch {
+                if let Some(i) = q.jobs.iter().position(|j| j.key == key && j.background) {
+                    q.jobs[i].background = false;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    if !q.on_lane(&q.jobs[i]) {
+                        wake_pool = true;
+                    }
                 }
-                drop(inf);
-                drop(q);
-                #[cfg(not(target_arch = "wasm32"))]
-                if !on_lane {
-                    self.start_pool();
+                for r in &mut q.running_cancels {
+                    if r.key == key && (r.remote || !r.cancel.load(Ordering::Relaxed)) {
+                        r.background = false;
+                    }
                 }
-                #[cfg(target_arch = "wasm32")]
-                if let Some(ctx) = &self.ctx {
-                    ctx.request_repaint();
-                }
-                return;
             }
             drop(inf);
             drop(q);
-            // Queued for a lane and now the viewer's frame: it is the pool's.
+            // Queued for a lane and now the viewer's frame (or paused prefetch): it is the pool's.
             #[cfg(not(target_arch = "wasm32"))]
-            if urgent {
+            if wake_pool {
                 self.start_pool();
             }
             return;
@@ -1846,6 +1832,12 @@ impl Frames {
             closing: self.closing.clone(),
             #[cfg(not(target_arch = "wasm32"))]
             draining: self.draining.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            pool: self.pool.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            lanes: self.lanes.clone(),
+            #[cfg(not(target_arch = "wasm32"))]
+            remote_set: self.remote_set.clone(),
         }
     }
 
@@ -1857,6 +1849,8 @@ impl Frames {
 
     /// Render frames with `remote` from now on (`None`: on this thread again).
     pub fn set_remote(&mut self, remote: Option<Arc<dyn RemoteFrames>>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        self.remote_set.store(remote.is_some(), Ordering::Relaxed);
         self.remote = remote;
     }
 
@@ -1981,6 +1975,7 @@ impl Frames {
 }
 
 /// Renders queued jobs (on a pool thread, or the UI thread on wasm32).
+#[derive(Clone)]
 struct Worker {
     queue: Arc<Mutex<Queue>>,
     cache: Arc<Mutex<Cache>>,
@@ -1994,6 +1989,12 @@ struct Worker {
     closing: Arc<AtomicBool>,
     #[cfg(not(target_arch = "wasm32"))]
     draining: Arc<std::sync::atomic::AtomicUsize>,
+    #[cfg(not(target_arch = "wasm32"))]
+    pool: Option<Arc<rayon::ThreadPool>>,
+    #[cfg(not(target_arch = "wasm32"))]
+    lanes: Arc<[rayon::ThreadPool]>,
+    #[cfg(not(target_arch = "wasm32"))]
+    remote_set: Arc<AtomicBool>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2042,6 +2043,35 @@ impl Drop for GpuSlot<'_> {
 }
 
 impl Worker {
+    /// Start up to `n` idle lanes on the queued jobs (see [`Queue::idle_lanes`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_lanes(&self, q: &mut Queue, n: usize) {
+        if self.remote_set.load(Ordering::Relaxed) {
+            return;
+        }
+        let jobs = q.jobs.iter().filter(|j| q.on_lane(j)).count();
+        for _ in 0..n.min(jobs) {
+            let Some(lane) = q.idle_lanes.pop() else { break };
+            let Some(pool) = self.lanes.get(lane) else { break };
+            let w = self.clone();
+            pool.spawn(move || w.drain(Some(lane)));
+        }
+    }
+
+    /// Have a pool thread render the queued jobs that are the pool's.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn start_pool(&self) {
+        if self.remote_set.load(Ordering::Relaxed) {
+            return;
+        }
+        let w = self.clone();
+        let job = move || w.drain(None);
+        match self.pool.as_deref() {
+            Some(pool) => pool.spawn(job),
+            None => rayon::spawn(job),
+        }
+    }
+
     /// Render queued jobs, most important first, until the queue is empty.
     ///
     /// A pool thread waiting inside a render (on a parallel loop's join) runs other pool work
@@ -2181,6 +2211,8 @@ impl Worker {
     /// frame was stored, so a replacement waiting for this render is satisfied by it.
     fn release(&self, key: FrameKey, urgent: bool, published: bool) {
         let mut handled = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut wake_pool = false;
         if let Ok(mut q) = self.queue.lock() {
             q.running.remove(&key);
             if urgent {
@@ -2193,14 +2225,32 @@ impl Worker {
                 // The frame is cached: a replacement queued while this render read it has
                 // nothing left to render.
                 q.requeue.remove(&key);
-            }
-            if q.requeue.contains_key(&key) {
-                // A replacement waits for this render: the key stays in flight for it.
+            } else if let Some(job) = q.requeue.remove(&key)
+                && (job.urgent || !q.background_suspended)
+            {
+                // A replacement waits for this called-off render: schedule it now (the key stays
+                // in flight) without waiting for another request for the same frame.
+                #[cfg(not(target_arch = "wasm32"))]
+                let on_lane = q.on_lane(&job);
+                q.jobs.push(job);
+                #[cfg(not(target_arch = "wasm32"))]
+                if !self.closing.load(Ordering::SeqCst) {
+                    if on_lane {
+                        self.start_lanes(&mut q, 1);
+                    } else {
+                        wake_pool = true;
+                    }
+                }
                 handled = true;
-            } else if let Ok(mut inf) = self.inflight.lock() {
+            }
+            if !handled && let Ok(mut inf) = self.inflight.lock() {
                 inf.remove(&key);
                 handled = true;
             }
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        if wake_pool {
+            self.start_pool();
         }
         if !handled && let Ok(mut inf) = self.inflight.lock() {
             // (the queue was poisoned: still let the viewer ask again)
@@ -2434,14 +2484,14 @@ struct RunningCancel {
     urgent: bool,
     background: bool,
     /// Rendering elsewhere ([`Frames::dispatch_remote`]): it has no cancellation of its own, so
-    /// its token only tells the queue the comp became inactive; the frame it renders is still
-    /// good.
+    /// its record only tracks promotion and [`Frames::urgent_pending`]; the frame it renders is
+    /// never called off.
     remote: bool,
 }
 
 struct Queue {
     jobs: Vec<Job>,
-    /// Frames whose running render was called off, to render again once it finishes (see
+    /// Frames whose running render was called off, moved to `jobs` once it finishes (see
     /// [`Frames::request_urgent`]): a called-off render may have read only part of its footage.
     requeue: HashMap<FrameKey, Job>,
     background_suspended: bool,
@@ -2452,8 +2502,8 @@ struct Queue {
     seq: u64,
     /// The composition whose frames render first (see [`Frames::focus_comp`]).
     active_comp: Option<u64>,
-    /// Settings ▸ Previews ▸ Only Cache Active Composition: the other comps' queued frames are
-    /// dropped and their running non-urgent local frames called off.
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: the other comps' queued non-urgent
+    /// frames are dropped and their running non-urgent local frames called off.
     only_cache_active_comp: bool,
     /// The playing preview, if any: its prefetch renders nearest first.
     playhead: Option<Playhead>,
@@ -2535,8 +2585,8 @@ fn drop_superseded_requeues(q: &mut Queue, inflight: &mut HashSet<FrameKey>, key
 fn drop_inactive_comp_jobs(q: &mut Queue, inflight: &mut HashSet<FrameKey>) {
     let active = q.active_comp;
     drop_jobs(q, inflight, |j| !j.urgent && Some(j.key.comp) != active, |r| !r.urgent && !r.remote && Some(r.key.comp) != active);
-    // A replacement only starts on a request for its comp, and an inactive comp gets none: it
-    // would wait (and hold its key in flight) until the viewer comes back.
+    // Drop pending replacements for inactive comps so they do not start once their called-off
+    // renders finish.
     drop_requeues(q, inflight, active);
 }
 
@@ -2644,9 +2694,10 @@ impl Queue {
             }
     }
 
-    /// The job that matters most: urgent first (newest), then, while a preview plays, the
-    /// prefetch frame it reaches first, then the active comp's frames (an inactive tab must not
-    /// hold them up, #4185), then prefetch before Cache Frames When Idle, then request order. In
+    /// The job that matters most: urgent first (newest), then, while a preview plays, every frame
+    /// ahead of the playhead on its series by distance (nearest first, background caching from
+    /// before the preview included), then the active comp's frames (an inactive tab must not hold
+    /// them up, #4185), then prefetch before Cache Frames When Idle, then request order. In
     /// request order alone, frames asked for again after an eviction (the ones right ahead of the
     /// playhead) waited behind every frame further ahead (#595).
     fn best(&self) -> Option<usize> {
@@ -2666,9 +2717,9 @@ impl Queue {
                 (
                     j.urgent,
                     near.is_some(),
+                    near.map_or(0, |d| -d),
                     active == Some(j.key.comp),
                     !j.background,
-                    near.map_or(0, |d| -d),
                     if j.urgent { j.seq as i64 } else { -(j.seq as i64) },
                 )
             })

@@ -122,7 +122,7 @@ fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
     let cid = s.active_comp_id().unwrap();
     let opts = RenderOpts::default();
     let stored = disk_cache::frame_key(disk_cache::comp_content_key(&s.project, cid), 2, 1000, opts_hash(&opts));
-    let mut frames = Frames { pool: Some(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap()), ..Default::default() };
+    let mut frames = Frames { pool: Some(Arc::new(rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap())), ..Default::default() };
     frames.set_remote(Some(Arc::new(Disk(stored))));
     let (entered, started) = mpsc::channel();
     let (release, wait) = mpsc::channel();
@@ -937,18 +937,19 @@ fn a_viewer_request_requeues_a_called_off_render() {
         assert!(j.urgent && !j.background, "the replacement is the viewer's frame");
     }
     assert!(f.urgent_pending(), "the viewer waits for the replacement");
-    // The called-off render finishes: the key stays in flight for the replacement, which the
-    // next viewer request starts.
+    // The called-off render finishes: the replacement moves directly to the runnable queue without
+    // waiting for another request for the same frame (the key stays in flight).
     f.worker().release(k, false, false);
-    assert!(f.queue.lock().unwrap().requeue.contains_key(&k), "the replacement waits for the next request");
-    assert!(f.inflight.lock().unwrap().contains(&k), "still in flight for the replacement");
-    f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
     {
         let q = f.queue.lock().unwrap();
-        assert!(!q.requeue.contains_key(&k), "the replacement moved to the queue");
-        let j = q.jobs.iter().find(|j| j.key == k).expect("queued");
+        assert!(!q.requeue.contains_key(&k), "the replacement left requeue on release");
+        let j = q.jobs.iter().find(|j| j.key == k).expect("moved to the runnable queue");
         assert!(j.urgent, "the viewer's frame");
     }
+    assert!(f.urgent_pending(), "the queued replacement keeps urgent_pending true");
+    assert!(f.inflight.lock().unwrap().contains(&k), "still in flight for the replacement");
+    f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
+    assert_eq!(f.queue.lock().unwrap().jobs.iter().filter(|j| j.key == k).count(), 1, "one render for the key");
     assert!(f.inflight.lock().unwrap().contains(&k), "one render for the key");
 }
 
@@ -1004,21 +1005,24 @@ fn an_urgent_frame_forgets_a_finished_replacements_key() {
     f.focus_comp(Some(a));
     f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
     assert!(f.queue.lock().unwrap().requeue.contains_key(&k));
-    // The called-off render finishes before the viewer asks for another frame.
+    // The called-off render finishes before the viewer asks for another frame: the replacement
+    // moves to `jobs` and keeps the key in flight.
     f.worker().release(k, false, false);
+    assert!(!f.queue.lock().unwrap().requeue.contains_key(&k));
+    assert!(f.queue.lock().unwrap().jobs.iter().any(|j| j.key == k && j.urgent));
     assert!(f.inflight.lock().unwrap().contains(&k), "the replacement keeps the key in flight");
-    // An urgent frame at another time of the comp drops the replacement.
+    // An urgent frame at another time of the comp drops the queued replacement.
     let other = FrameKey { comp: a.0, ..key(1, 7, 0) };
     f.request_urgent(&src, other, a, Tick::ZERO, RenderOpts::default());
-    assert!(!f.queue.lock().unwrap().requeue.contains_key(&k), "the replacement is dropped");
+    assert!(!f.queue.lock().unwrap().jobs.iter().any(|j| j.key == k), "the replacement is dropped");
     assert!(!f.inflight.lock().unwrap().contains(&k), "and its key is forgotten");
     // The viewer can ask for the frame again.
     f.request_urgent(&src, k, a, Tick::ZERO, RenderOpts::default());
     assert!(f.queue.lock().unwrap().jobs.iter().any(|j| j.key == k), "it renders again");
 }
 
-/// #4185: a replacement demoted by an urgent frame elsewhere is retired when the viewer asks
-/// for another time of its comp; it would otherwise wait, and hold its key, until asked again.
+/// #4185: a replacement demoted by an urgent frame elsewhere is retired while its called-off
+/// render still runs when the viewer asks for another time of its comp.
 #[test]
 fn another_time_of_the_comp_retires_a_demoted_replacement() {
     let mut f = Frames::default();
@@ -1041,13 +1045,100 @@ fn another_time_of_the_comp_retires_a_demoted_replacement() {
     // A frame of another comp demotes it...
     f.request_urgent(&src, FrameKey { comp: b.0, ..key(1, 0, 0) }, b, Tick::ZERO, RenderOpts::default());
     assert!(!f.queue.lock().unwrap().requeue.get(&k).expect("still queued").urgent);
-    // ...and the called-off render releases.
-    f.worker().release(k, false, false);
-    assert!(f.inflight.lock().unwrap().contains(&k));
-    // A frame at another time of the comp retires the demoted replacement.
+    // A frame at another time of the comp retires the demoted replacement while its cancelled
+    // render still runs; releasing later cleans up `inflight`.
     f.request_urgent(&src, FrameKey { comp: a.0, ..key(1, 9, 0) }, a, Tick::ZERO, RenderOpts::default());
     assert!(!f.queue.lock().unwrap().requeue.contains_key(&k), "the demoted replacement is retired");
+    assert!(f.inflight.lock().unwrap().contains(&k), "running render still holds key until release");
+    f.worker().release(k, false, false);
     assert!(!f.inflight.lock().unwrap().contains(&k), "and its key is forgotten");
+}
+
+/// #4185: moving the viewer to an already-cached frame leaves a pending urgent replacement alone;
+/// when the cancelled render finishes, `release()` must queue and wake a worker for it itself so
+/// `urgent_pending` clears instead of blocking idle caching forever, and a suspended background
+/// replacement is dropped on release instead of queuing.
+#[test]
+fn release_schedules_pending_replacement_even_without_another_request() {
+    // 1. Real worker wakeup: viewer asks for cancelled frame `k`, moves to an already-cached frame
+    // `cached` (so nothing asks for `k` again), and `release()` wakes the pool to render `k`.
+    let (f, _, src, cid, series) = parallel_clip();
+    let k = FrameKey { frame: 1, ..series };
+    let cached = FrameKey { frame: 2, ..series };
+    insert(&f, cached);
+    let cancel = Arc::new(AtomicBool::new(true));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(k);
+        q.running_cancels.push(RunningCancel { key: k, cancel, urgent: false, background: true, remote: false });
+    }
+    f.inflight.lock().unwrap().insert(k);
+    f.request_urgent(&src, k, cid, effectcraft_engine::time::FrameRate::FPS_30.tick_of(1), RenderOpts::default());
+    // Moving to a cached frame returns before touching `requeue`.
+    f.request_urgent(&src, cached, cid, effectcraft_engine::time::FrameRate::FPS_30.tick_of(2), RenderOpts::default());
+    assert!(f.queue.lock().unwrap().requeue.contains_key(&k));
+    assert!(f.urgent_pending());
+
+    f.worker().release(k, false, false);
+    wait_for_renders(&f);
+    assert!(f.is_cached(&k), "release started the replacement without another request");
+    assert!(!f.urgent_pending(), "idle caching and paused prefetch are unblocked");
+    assert_eq!(f.inflight(), 0);
+
+    // 2. Deterministic queue check: if automatic background work is suspended before release, a
+    // non-urgent replacement is discarded instead of entering `jobs` or stalling `inflight`.
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_only_cache_active_comp(false);
+    let src = idle_source();
+    let a = ItemId(1);
+    let bg = FrameKey { comp: a.0, ..key(1, 3, 0) };
+    let cancel = Arc::new(AtomicBool::new(true));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running.insert(bg);
+        q.running_cancels.push(RunningCancel { key: bg, cancel, urgent: false, background: true, remote: false });
+    }
+    f.inflight.lock().unwrap().insert(bg);
+    f.request_background(&src, bg, a, Tick::ZERO, RenderOpts::default());
+    assert!(f.queue.lock().unwrap().requeue.contains_key(&bg));
+    f.queue.lock().unwrap().background_suspended = true;
+    f.worker().release(bg, false, false);
+    let q = f.queue.lock().unwrap();
+    assert!(!q.requeue.contains_key(&bg));
+    assert!(q.jobs.is_empty(), "suspended background replacement is not queued");
+    drop(q);
+    assert_eq!(f.inflight(), 0);
+}
+
+/// #4185: with Only Cache Active Composition off, queued idle-cache frames kept ahead of the
+/// playhead must still render strictly in distance-to-playhead order ahead of farther prefetch
+/// frames, and prefetch requests promote already-queued idle-cache frames out of the background.
+#[test]
+fn off_mode_orders_idle_frames_ahead_of_playhead_by_distance() {
+    let mut f = Frames::default();
+    f.set_remote(Some(Arc::new(Idle)));
+    f.set_only_cache_active_comp(false);
+    let src = idle_source();
+    let a = ItemId(1);
+    f.focus_comp(Some(a));
+    // Queued by idle caching ahead of frame 0.
+    let f1 = FrameKey { comp: a.0, ..key(1, 1, 0) };
+    let f2 = FrameKey { comp: a.0, ..key(1, 2, 0) };
+    f.request_background(&src, f1, a, Tick::ZERO, RenderOpts::default());
+    f.request_background(&src, f2, a, Tick::ZERO, RenderOpts::default());
+    // Playback prefetch asks for frame 2 (promoting it) and farther frames 4 and 5.
+    f.request(&src, f2, a, Tick::ZERO, RenderOpts::default());
+    f.request(&src, FrameKey { comp: a.0, ..key(1, 4, 0) }, a, Tick::ZERO, RenderOpts::default());
+    f.request(&src, FrameKey { comp: a.0, ..key(1, 5, 0) }, a, Tick::ZERO, RenderOpts::default());
+    f.set_playhead(Some(playhead(0, false)));
+    let mut q = f.queue.lock().unwrap();
+    let mut order = vec![];
+    while let Some(i) = q.best() {
+        let j = q.jobs.swap_remove(i);
+        order.push((j.key.frame, j.background));
+    }
+    assert_eq!(order, [(1, true), (2, false), (4, false), (5, false)], "nearest frame to playhead renders first even if queued from idle cache");
 }
 
 /// #4185: a frame stored by the render that was reading it (a disk hit still counts) satisfies

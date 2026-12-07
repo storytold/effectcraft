@@ -103,9 +103,11 @@ page!(Previews {
     adaptive_playback: bool = false,
     show_internal_wireframes: bool = false,
     cache_frames_when_idle: bool = true,
-    /// Only Cache Active Composition: Cache Frames When Idle and prefetch render the active
-    /// composition's frames. Switching tabs keeps the frames already cached, but drops and calls
-    /// off the previous tab's queued background frames. Off: every open composition keeps caching.
+    /// Only Cache Active Composition: render background and prefetch frames only for the active
+    /// composition. Switching tabs keeps cached frames, drops the previous tab's queued
+    /// non-urgent frames (background and prefetch), and calls off its running non-urgent local
+    /// renders. Off: switching tabs lets already-queued renders finish and passive viewers keep
+    /// updating during playback.
     only_cache_active_comp: bool = true,
     fast_previews: bool = false,
     /// `faster` or `moreAccurate`.

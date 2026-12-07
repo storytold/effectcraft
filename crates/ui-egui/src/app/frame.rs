@@ -205,11 +205,8 @@ impl EffectcraftApp {
             return;
         }
         if self.playback.playing && self.last_active_comp.is_some() {
-            // Stop without `stop`'s move of the current time: that would apply the old preview's
-            // start to the new comp.
-            let plan = self.playback.plan.take();
-            self.stop();
-            self.playback.plan = plan;
+            // Stop with the old comp's id so Move Time To Preview Time updates it, not the new tab.
+            self.stop_comp(self.last_active_comp);
         }
         self.last_active_comp = active;
         self.frames.focus_comp(active);
@@ -895,11 +892,20 @@ mod tests {
         app.sync_active_comp();
         assert_eq!(app.last_active_comp, Some(a));
         assert_eq!(app.frames.inflight_for(b), 0, "the inactive comp's queued frames are dropped");
-        // A preview of A stops when the user switches to B.
-        app.playback.playing = true;
+        // A preview of A stops when the user switches to B, restoring A to its preview origin
+        // when Move Time To Preview Time is off without moving B.
+        let sc = app.session.prefs.preview.current;
+        app.session.prefs.preview.get_mut(sc).move_time_to_preview_time = false;
+        let b_time = app.session.project.comp(b).unwrap().frame_rate.tick_of(5);
+        app.session.set_time_of(b, b_time);
+        app.play(0.0);
+        let a_previewed = app.session.project.comp(a).unwrap().frame_rate.tick_of(6);
+        app.session.set_time_of(a, a_previewed);
         app.session.open_comp(b);
         app.sync_active_comp();
         assert!(!app.playback.playing, "switching comps stops the preview");
+        assert_eq!(app.session.time_of(a), effectcraft_engine::time::Tick::ZERO, "old comp returns to preview origin");
+        assert_eq!(app.session.time_of(b), b_time, "new comp keeps its time");
     }
 
     /// A preview started right after a composition switch (a control batch that opens it and
