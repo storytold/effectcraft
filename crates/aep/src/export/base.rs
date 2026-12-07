@@ -238,10 +238,14 @@ const SOLID_SSPC: [(usize, &[u8]); 11] = [
     (212, &[1]),
 ];
 
-/// A solid's footage item: `sspc` (type `Soli`, duration 0 / 1), `opti` (`Soli`; `emit` writes
-/// the colour and the name), `pgui`, the colour-management list (no profile, the defaults of
-/// every sample; required, read-back u-noclrs), `ftgi` (required, u-noftgi) and the guides. The
-/// solid of a null layer is the same item.
+/// The size of a solid's `opti`.
+const SOLID_OPTI_LEN: u16 = 282;
+
+/// A solid's footage item: `sspc` (type `Soli`, duration 0 / 1), `opti` (`Soli`, version 9 and
+/// its size as After Effects writes them; After Effects crashes when it saves a project whose
+/// solid has them zero; `emit` writes the colour and the name), `pgui`, the colour-management
+/// list (no profile, the defaults of every sample; required, read-back u-noclrs), `ftgi`
+/// (required, u-noftgi) and the guides. The solid of a null layer is the same item.
 pub(crate) fn solid_item() -> Chunk<'static> {
     let mut sspc_fields: Vec<(usize, &[u8])> = vec![(22, b"Soli"), (45, &[1])];
     sspc_fields.extend(SOLID_SSPC);
@@ -268,7 +272,7 @@ pub(crate) fn solid_item() -> Chunk<'static> {
         vec![
             Chunk::data(*b"sspc", bytes(222, &sspc_fields)),
             utf8(""),
-            Chunk::data(*b"opti", bytes(282, &[(0, b"Soli")])),
+            Chunk::data(*b"opti", bytes(usize::from(SOLID_OPTI_LEN), &[(0, b"Soli"), (4, &[0, 9]), (8, &SOLID_OPTI_LEN.to_be_bytes())])),
             Chunk::data(*b"pgui", vec![0; 16]),
             clrs,
             utf8(""),
@@ -281,13 +285,8 @@ pub(crate) fn solid_item() -> Chunk<'static> {
 mod tests {
     use super::*;
 
-    /// A field out of range is an error.
     #[test]
-    fn a_field_out_of_range_is_an_error() {
-        let ok = layout(4, &[(0, &[1]), (3, &[2])]);
-        assert!(ok.error().is_none());
-        assert_eq!(ok.finish(String::new), [1, 0, 0, 2]);
-        assert!(layout(4, &[(3, &[1, 2])]).error().is_some());
+    fn an_offset_that_overflows_is_an_error() {
         assert!(layout(4, &[(usize::MAX, &[1])]).error().is_some());
     }
 

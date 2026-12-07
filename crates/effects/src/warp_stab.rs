@@ -36,6 +36,7 @@ use effectcraft_track::Homography;
 use effectcraft_track::stabilize::{Framing, Method, Plan, Ripple, StabResult, StabSettings, WarpAnalysis, plan};
 use rayon::prelude::*;
 
+use crate::util::{b, e, f, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 /// The effect's id.
@@ -112,22 +113,6 @@ pub fn param<'a>(params: &'a Params, id: &str) -> Option<&'a Value> {
         pre = params.group(&pre, g)?;
     }
     params.get(&format!("{pre}{last}"))
-}
-
-fn f(params: &Params, id: &str) -> f64 {
-    param(params, id).map(Value::as_f64).unwrap_or(0.0)
-}
-fn e(params: &Params, id: &str) -> u32 {
-    param(params, id).map(Value::as_enum).unwrap_or(0)
-}
-fn b(params: &Params, id: &str) -> bool {
-    param(params, id).map(Value::as_bool).unwrap_or(false)
-}
-fn s<'a>(params: &'a Params, id: &str) -> &'a str {
-    match param(params, id) {
-        Some(Value::Str(s)) => s,
-        _ => "",
-    }
 }
 
 /// Stabilization settings from the instance's parameters (`fps`: the analysis' frame rate).

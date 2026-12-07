@@ -3774,10 +3774,10 @@ fn group_mask_mode(ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
             actions.push(("layer.setMask".into(), json!({"layer": layer.id.0, "mask": uid, "mode": opts[i]})));
         }
         let ir = Rect::from_min_size(pos2(mr.max.x + 8.0, cy - 8.0), vec2(16.0, 16.0));
-        if widgets::checkbox(ui, ir, inverted, &t, egui::Id::unique(("minv", uid))).changed() {
+        let label = lp.text(pos2(ir.max.x + 4.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Inverted"), Tokens::ui(11.0), t.text_dim);
+        if widgets::checkbox_labelled(ui, ir, label, inverted, &t, egui::Id::unique(("minv", uid))).changed() {
             actions.push(("layer.setMask".into(), json!({"layer": layer.id.0, "mask": uid, "inverted": !inverted})));
         }
-        lp.text(pos2(ir.max.x + 4.0, cy), Align2::LEFT_CENTER, crate::i18n::tr("Inverted"), Tokens::ui(11.0), t.text_dim);
     }
 }
 
@@ -4312,7 +4312,7 @@ fn prop_value_cell(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
 
     let value = ectx.value(layer, prop);
     let vx = (cw.switches + 4.0).max(name_x + 120.0);
-    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy));
+    let ve = ValueEdit::new(ui, &lp, layer, prop, pos2(vx, cy), ectx.time);
     let dims = value_editor(app, ui, &ve, &value, &mut *actions);
     if !dims.is_empty() {
         dim_hits.push((*uid, dims));
@@ -5926,11 +5926,13 @@ struct ValueEdit<'a> {
     merge: String,
     scrub: bool,
     proportional: bool,
+    /// The composition time of the value shown.
+    time: Tick,
 }
 
 impl<'a> ValueEdit<'a> {
     /// The editor of `prop` on `layer` at `at`; `ui` says whether a scrub is under way.
-    fn new(ui: &egui::Ui, p: &'a egui::Painter, layer: &'a Layer, prop: &'a Property, at: Pos2) -> Self {
+    fn new(ui: &egui::Ui, p: &'a egui::Painter, layer: &'a Layer, prop: &'a Property, at: Pos2, time: Tick) -> Self {
         let uid = prop.uid;
         // With several layers selected the edit applies to all of them (#491): a scrub by the same
         // change, a typed value as it is.
@@ -5938,7 +5940,7 @@ impl<'a> ValueEdit<'a> {
         // Proportional Scrubbing (After Effects 26.2): Ctrl+Alt (Cmd+Opt) spreads the change over the
         // selected layers by selection order, the first unchanged and the last by all of it.
         let proportional = scrub && ui.input(|i| widgets::proportional_scrub(i.modifiers));
-        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional }
+        Self { p, layer, prop, at, uid, merge: format!("scrub-{uid}"), scrub, proportional, time }
     }
 
     /// Queues the `prop.set` of one edit; consecutive edits of the property (a scrub) are one undo step.
@@ -6036,13 +6038,14 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
     // Mask Feather: two linked values, never negative (as in After Effects, #203).
     let feather = prop.match_id == "feather" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.kind, GroupKind::Mask { .. }));
     let range = if feather { (0.0, 1e9) } else { (-1e9, 1e9) };
-    // Audio Levels link their two channels too, off by default, by the same dB change (#2485).
+    // Audio Levels link their two channels too, on by default as in After Effects, by the same dB
+    // change (#2485, #4077).
     let levels = prop.match_id == "levels" && layer.props.parent_of(uid).is_some_and(|g| g.match_id == "audio");
-    // Scale and Mask Feather: the chain link (Constrain Proportions, on by default).
+    // Scale, Mask Feather and Audio Levels: the chain link (Constrain Proportions, on by default).
     // Rectangle and Ellipse Path Size have it too, off by default (#2489).
     let size = prop.match_id == "size" && layer.props.parent_of(uid).is_some_and(|g| matches!(g.match_id.as_str(), "rect" | "ellipse"));
     let linkable = feather || size || levels || (pct && prop.match_id == "scale");
-    let linked = linkable && app.ui.timeline.is_linked(uid, !(size || levels));
+    let linked = linkable && app.ui.timeline.is_linked(uid, !size);
     if linkable {
         let lr = Rect::from_center_size(pos2(x + 7.0, at.y), vec2(14.0, 14.0));
         let label = if levels { "Link Channels" } else { "Constrain Proportions" };
@@ -6050,7 +6053,7 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
         icons::paint(p, lr, Icon::Link, if linked { t.accent } else { t.text_faint });
         app.auto.add(&format!("timeline.prop.{uid}.link"), lr, label);
         if resp.clicked() {
-            app.ui.timeline.toggle_link(uid, !(size || levels));
+            app.ui.timeline.toggle_link(uid, !size);
         }
         x += 18.0;
     }
@@ -6075,6 +6078,28 @@ fn vector_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, ve: &ValueEdit<'_>
             for (e, v) in link(c.get(from..from + shown).unwrap_or_default(), d - from, nv).into_iter().enumerate() {
                 if let Some(slot) = nc.get_mut(from + e) {
                     *slot = v;
+                }
+            }
+            // The fields show the value after an expression, but `prop.set` writes the keyframed value
+            // under it. Linked or not, each Audio Levels channel is that value moved by the change the
+            // edit makes to what is shown, except a typed one, which is set as typed, and its linked
+            // partner, which follows by the typed channel's change to the keyframed value (as on the
+            // other selected layers).
+            if levels {
+                let raw = prop.value_at(layer.layer_time(ve.time)).components();
+                if raw.len() == nc.len() {
+                    let typed = !ve.scrub;
+                    nc = (0..nc.len())
+                        .map(|e| {
+                            if typed && e == d {
+                                nv
+                            } else if typed && shown > 1 {
+                                raw[e] + (nv - raw[d])
+                            } else {
+                                raw[e] + (nc[e] - c[e])
+                            }
+                        })
+                        .collect();
                 }
             }
             ve.set(actions, json!(nc));

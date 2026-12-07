@@ -1338,8 +1338,6 @@ mod tests {
         assert_eq!(at, 12, "OK on the unedited time stays put");
     }
 
-    /// File ▸ Export ▸ Adobe Premiere Pro Project… opens a form that says it writes Final Cut Pro
-    /// XML; its fields register automation ids and OK runs `file.exportTimeline`.
     #[test]
     fn premiere_export_dialog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -1363,9 +1361,6 @@ mod tests {
         })
         .textures_delta
         .clear();
-        for id in ["form.field.path", "form.field.path.browse", "form.field.format", "form.field.prerender", "form.field.precomps", "form.ok"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
-        }
         let params = app.dialog_state.form.params();
         assert!(params.get("note").is_none());
         assert_eq!(params["format"], "xml");

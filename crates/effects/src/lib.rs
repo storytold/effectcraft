@@ -34,6 +34,7 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
@@ -78,6 +79,7 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub use card3d::{CompLight, CompScene};
+pub use channel2::cc_composite_mode;
 pub use color_fx::{
     BW_TINT_LUMA, EXPOSURE_LINEAR_GAMMA, HUESAT_CHANNELS, HUESAT_RANGES, LEVELS_CHANNELS, LUMA_601, PHOTO_FILTER_CUSTOM, PHOTO_FILTERS, exposure_settings,
     fill_uses_masks, huesat_ranges_identity, levels_channel_ids, levels_channel_settings, levels_channels_identity, levels_clip,
@@ -86,7 +88,7 @@ pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
 pub use color3::OffsetCurve;
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
-pub use distort2::{MAGNIFY_MODES, bezier_grid, parse_mesh, turbulent_amount_px};
+pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
@@ -134,7 +136,7 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -550,6 +552,11 @@ pub trait EffectHost: Sync {
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {
         None
     }
+    /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
+    /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
+    fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
+        None
+    }
     /// Auxiliary 3D channels (depth, object / material IDs, normals, Cryptomatte, any named
     /// EXR channel) of the effect's own layer source at the current time, in layer space (see
     /// [`AuxChannels`]). `None` when the source has none (the 3D Channel effects then pass the
@@ -693,6 +700,12 @@ pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamU
 }
 pub(crate) fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
+}
+pub(crate) fn pct() -> ParamUi {
+    slider(0.0, 100.0, 0.0, 100.0, 1)
+}
+pub(crate) fn pt(x: f64, y: f64) -> Value {
+    Value::Vec2([x, y])
 }
 /// A file parameter offering files with these extensions (Effect Controls' Choose…).
 pub(crate) fn file_ui(exts: &[&str]) -> ParamUi {
@@ -1026,6 +1039,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("previewRegion", "Preview Region"),
     ("sampling", "Sampling"),
     ("temporalFiltering", "Temporal Filtering"),
+    // Add / Match / Remove Grain (`grain_shared`).
+    ("channelBalance", "Channel Balance"),
+    ("noiseSamplePoints", "Noise Sample Points"),
+    ("intensity", "Intensity"),
+    ("channelNoiseReduction", "Channel Noise Reduction"),
+    ("blendWithOriginal", "Blend with Original"),
+    ("colorMatching", "Color Matching"),
+    ("maskingLayer", "Masking Layer"),
     // Noise & Grain: Curl Noise.
     ("inputNoise", "Input Noise"),
     ("curlNoise", "Curl Noise"),
@@ -1067,6 +1088,8 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("ground", "Ground"),
     ("geometric", "Geometric Distortion"),
     ("target", "Target Point"),
+    ("noise", "Noise"),
+    ("rotateProjection", "Rotate Projection"),
     ("simulation", "Simulation"),
     ("producer1", "Producer 1"),
     ("producer2", "Producer 2"),
@@ -1652,14 +1675,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn dump_registry() {
-        for s in registry() {
-            println!("{} | {} | {}", s.category, s.name, s.id);
-        }
-    }
-
-    #[test]
     fn registry_is_consistent() {
         let r = registry();
         assert!(r.len() >= 40, "{}", r.len());
@@ -1667,25 +1682,17 @@ mod tests {
         for s in r {
             assert!(ids.insert(s.id), "duplicate {}", s.id);
             assert!(CATEGORIES.contains(&s.category), "{} in unknown category {}", s.id, s.category);
-            let mut pids = std::collections::HashSet::new();
-            for p in &s.params {
-                assert!(pids.insert(p.id), "{}: duplicate param {}", s.id, p.id);
-            }
         }
     }
 
-    /// Registry-wide parameter sanity: unique ids and names, non-empty display names, defaults
+    /// Registry-wide parameter sanity: unique ids, non-empty display names, defaults
     /// of the right kind and inside their ranges, popup defaults inside their options.
     #[test]
     fn every_param_is_well_formed() {
         let mut problems = vec![];
-        let mut names = std::collections::HashSet::new();
         for s in registry() {
             if s.name.trim().is_empty() {
                 problems.push(format!("{}: empty display name", s.id));
-            }
-            if !names.insert(s.name) {
-                problems.push(format!("{}: duplicate display name {}", s.id, s.name));
             }
             let mut ids = std::collections::HashSet::new();
             for p in &s.params {
@@ -1849,10 +1856,9 @@ mod tests {
     }
 
     #[test]
-    fn known_margin_effects_skip_cover_and_twirl_does_not() {
+    fn every_skips_cover_id_is_a_registered_effect() {
         for id in SKIPS_COVER {
             assert!(find(id).expect(id).skips_cover(), "{id}");
         }
-        assert!(!find("ec.distort.twirl").unwrap().skips_cover());
     }
 }

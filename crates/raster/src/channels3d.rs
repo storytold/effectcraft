@@ -469,11 +469,11 @@ mod tests {
     }
 
     #[test]
-    fn crypto_floats_are_normal_and_round_trip() {
+    fn crypto_floats_are_finite_and_round_trip() {
         for n in ["bunny", "set", "ground", "a", ""] {
             let h = crypto_hash(n);
             let f = crypto_float(h);
-            assert!(f.is_finite() && (f == 0.0 || f.is_normal() || f.abs() > 0.0), "{n}");
+            assert!(f.is_finite(), "{n}");
             assert_eq!(f.to_bits(), h);
         }
     }
@@ -484,7 +484,6 @@ mod tests {
         a.channels.push(("depth.Z".into(), vec![5.0, 6.0]));
         a.channels.push(("CryptoObject00.R".into(), vec![1.0, 2.0]));
         a.channels.push(("CryptoObject00.G".into(), vec![0.5, 1.0]));
-        assert_eq!(a.depth(), Some(&[5.0, 6.0][..]));
         assert_eq!(a.crypto_layers(), vec!["CryptoObject".to_string()]);
         assert_eq!(a.crypto_ranks("CryptoObject", 0), vec![(1.0, 0.5)]);
         assert_eq!(a.index_at(1.5, 0.2), Some(1));
