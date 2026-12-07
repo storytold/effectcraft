@@ -1651,7 +1651,7 @@ fn rotated_mp4_matches_reference_orientation() {
 #[test]
 fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let Some(p) = try_ffmpeg_fixture(
-        "vp9_alpha_fallback.webm",
+        "vp9_alpha_fallback_color.webm",
         &[
             "-f",
             "lavfi",
