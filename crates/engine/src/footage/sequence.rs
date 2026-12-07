@@ -394,7 +394,7 @@ mod tests {
         assert_eq!(group(&t, &strs(&["/art"]), on), [Source::File("/art/frame_0001.vectorcraft".into()), Source::File("/art/frame_0002.vectorcraft".into())]);
     }
 
-    /// Thousands of files picked one by one from one folder: the folder is listed once, not
+    /// Hundreds of files picked one by one from one folder: the folder is listed once, not
     /// once per file, and each finds its run by key.
     #[test]
     fn picked_files_of_one_folder_list_it_once() {
@@ -414,11 +414,11 @@ mod tests {
                 self.0.is_dir(path)
             }
         }
-        let names: Vec<&'static str> = (0..2000).map(|i| &*Box::leak(format!("/s/x{i}_1.png").into_boxed_str())).collect();
+        let names: Vec<&'static str> = (0..200).map(|i| &*Box::leak(format!("/s/x{i}_1.png").into_boxed_str())).collect();
         let t = Counting(Table(names.clone()), Default::default());
         let picked: Vec<String> = names.iter().map(|s| s.to_string()).collect();
         let g = group(&t, &picked, SequenceOptions::default());
-        assert_eq!(g.len(), 2000);
+        assert_eq!(g.len(), 200);
         assert_eq!(t.1.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 

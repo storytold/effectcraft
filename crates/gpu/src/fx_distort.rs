@@ -11,7 +11,7 @@ use effectcraft_effects::EffectCtx;
 use effectcraft_effects::util::{self, Src, src_at};
 
 use crate::context::{Enc, Params};
-use crate::effects::GBuf;
+use crate::effects::{GBuf, run_no_aux};
 
 /// Compute entry points in `fx_distort.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -64,20 +64,12 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// Run a same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, None, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// Buf::layer_w / layer_h (distort.rs).
 fn layer_wh(ctx: &EffectCtx) -> (f64, f64) {
     (ctx.layer_size[0].max(1.0), ctx.layer_size[1].max(1.0))
 }
 
-// ---------------------------------------------------------------- distort.rs
+// distort.rs
 
 fn twirl(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let ang = ctx.params.f("angle").to_radians();
@@ -86,7 +78,7 @@ fn twirl(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = b.to_px(ctx.params.v2("center"));
     let mut p = Params::default();
     p.f[0] = [c.0 as f32, c.1 as f32, r as f32, ang as f32];
-    run(e, "dst_twirl", &p, b, None)
+    run_no_aux(e, "dst_twirl", &p, b, None)
 }
 
 fn bulge(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -106,7 +98,7 @@ fn bulge(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[0] = [c.0 as f32, c.1 as f32, rx as f32, ry as f32];
     p.f[1] = [h as f32, taper as f32, if pin { 1.0 } else { 0.0 }, edge as f32];
     p.f[2] = [x0 as f32, y0 as f32, lw as f32, lh as f32];
-    run(e, "dst_bulge", &p, b, None)
+    run_no_aux(e, "dst_bulge", &p, b, None)
 }
 
 fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -149,7 +141,7 @@ fn wave_warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[0] = [dx as f32, dy as f32, h as f32, 0.0];
     p.f[2] = rect;
     let buf = e.data(&data);
-    run(e, "dst_wavewarp", &p, b, Some(&buf))
+    run_no_aux(e, "dst_wavewarp", &p, b, Some(&buf))
 }
 
 fn ripple(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -164,10 +156,10 @@ fn ripple(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0][0] = asymmetric as u32;
     p.f[0] = [c.0 as f32, c.1 as f32, r as f32, w as f32];
     p.f[1] = [h as f32, phase.rem_euclid(TAU) as f32, 0.0, 0.0];
-    run(e, "dst_ripple", &p, b, None)
+    run_no_aux(e, "dst_ripple", &p, b, None)
 }
 
-// ---------------------------------------------------------------- distort2.rs
+// distort2.rs
 
 fn cc_lens(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = b.to_px(ctx.params.v2("center"));
@@ -176,7 +168,7 @@ fn cc_lens(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let k = 2f64.powf(ctx.params.f("convergence") / 50.0);
     let mut p = Params::default();
     p.f[0] = [c.0 as f32, c.1 as f32, r as f32, k as f32];
-    run(e, "dst_cclens", &p, b, None)
+    run_no_aux(e, "dst_cclens", &p, b, None)
 }
 
 fn turbulent(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -217,7 +209,7 @@ fn turbulent(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[1] = [z0, z1, t, (oct - oct.floor()) as f32];
     p.f[2] = [x0 as f32, y0 as f32, lw as f32, lh as f32];
     p.f[3] = [edge as f32, falloff, 0.0, 0.0];
-    run(e, "dst_turbulent", &p, b, None)
+    run_no_aux(e, "dst_turbulent", &p, b, None)
 }
 
 fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -285,32 +277,7 @@ fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 }
 
 fn mesh_warp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
-    let rows = ctx.params.f("rows").round().clamp(1.0, 31.0) as usize;
-    let cols = ctx.params.f("columns").round().clamp(1.0, 31.0) as usize;
-    let q = ctx.params.f("quality").round().clamp(1.0, 10.0) as usize;
-    let offs = effectcraft_effects::parse_mesh(ctx.params.s("mesh"));
-    if offs.len() != (rows + 1) * (cols + 1) || offs.iter().all(|o| o.0 == 0.0 && o.1 == 0.0) {
-        return Some(b);
-    }
-    let (lw, lh) = (ctx.layer_size[0], ctx.layer_size[1]);
-    let vert = |i: usize, j: usize| {
-        let o = offs[j * (cols + 1) + i];
-        b.to_px([i as f64 / cols as f64 * lw + o.0, j as f64 / rows as f64 * lh + o.1])
-    };
-    let (nx, ny) = (cols * q, rows * q);
-    let mut dest = Vec::with_capacity((nx + 1) * (ny + 1));
-    let mut srcp = Vec::with_capacity((nx + 1) * (ny + 1));
-    for gj in 0..=ny {
-        for gi in 0..=nx {
-            let (ci, cj) = ((gi / q).min(cols - 1), (gj / q).min(rows - 1));
-            let (u, v) = ((gi - ci * q) as f64 / q as f64, (gj - cj * q) as f64 / q as f64);
-            let (p00, p10, p01, p11) = (vert(ci, cj), vert(ci + 1, cj), vert(ci, cj + 1), vert(ci + 1, cj + 1));
-            let x = (p00.0 * (1.0 - u) + p10.0 * u) * (1.0 - v) + (p01.0 * (1.0 - u) + p11.0 * u) * v;
-            let y = (p00.1 * (1.0 - u) + p10.1 * u) * (1.0 - v) + (p01.1 * (1.0 - u) + p11.1 * u) * v;
-            dest.push((x, y));
-            srcp.push(b.to_px([gi as f64 / nx as f64 * lw, gj as f64 / ny as f64 * lh]));
-        }
-    }
+    let Some((nx, ny, dest, srcp)) = effectcraft_effects::mesh_grid(ctx, b.offset, b.scale) else { return Some(b) };
     grid_warp(e, b, nx, ny, &dest, &srcp)
 }
 
@@ -370,10 +337,10 @@ pub(crate) fn grid_warp(e: &mut Enc, b: GBuf, nx: usize, ny: usize, dest: &[(f64
     let mut p = Params::default();
     p.u[0] = [row_starts as u32, list_start as u32, 0, 0];
     let buf = e.data(&data);
-    run(e, "dst_mesh", &p, b, Some(&buf))
+    run_no_aux(e, "dst_mesh", &p, b, Some(&buf))
 }
 
-// ---------------------------------------------------------------- misc.rs (Stylize)
+// misc.rs (Stylize)
 
 fn mosaic(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let hb = ctx.params.f("horizontal").round().max(1.0) as usize;
@@ -390,7 +357,7 @@ fn mosaic(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         let data: Vec<f32> = (0..w).map(|x| centre(x, cw)).chain((0..h).map(|y| centre(y, ch))).collect();
         p.u[0][0] = w as u32;
         let buf = e.data(&data);
-        return run(e, "dst_mosaic_sharp", &p, b, Some(&buf));
+        return run_no_aux(e, "dst_mosaic_sharp", &p, b, Some(&buf));
     }
     let (nx, ny) = ((w as f64 / cw).ceil() as usize, (h as f64 / ch).ceil() as usize);
     let tx: Vec<usize> = (0..w).map(|x| ((x as f64 / cw) as usize).min(nx - 1)).collect();
@@ -416,7 +383,7 @@ fn find_edges(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("invert") as u32;
     p.f[0][0] = ctx.params.f("blend") as f32 / 100.0;
-    run(e, "dst_findedges", &p, b, None)
+    run_no_aux(e, "dst_findedges", &p, b, None)
 }
 
 fn emboss(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -425,5 +392,5 @@ fn emboss(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (dx, dy) = (ang.cos() * relief, -ang.sin() * relief);
     let mut p = Params::default();
     p.f[0] = [dx as f32, dy as f32, ctx.params.f("contrast") as f32 / 100.0, ctx.params.f("blend") as f32 / 100.0];
-    run(e, "dst_emboss", &p, b, None)
+    run_no_aux(e, "dst_emboss", &p, b, None)
 }

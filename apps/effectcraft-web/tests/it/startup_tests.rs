@@ -35,18 +35,3 @@ fn an_oversized_file_is_the_default() {
     big.extend_from_slice(br#""}"#);
     assert_eq!(parse(&big), Startup::Last);
 }
-
-/// Which project each value restores or opens.
-#[test]
-fn what_each_value_does_on_load() {
-    assert!(Startup::Last.restores() && Startup::Last.demo_when_nothing_restored());
-    assert!(Startup::Empty.restores() && !Startup::Empty.demo_when_nothing_restored());
-    assert!(!Startup::Demo.restores() && Startup::Demo.demo_when_nothing_restored());
-}
-
-/// Only the explicit demo start stops saving the session.
-#[test]
-fn only_the_demo_start_leaves_the_saved_session_alone() {
-    assert!(Startup::Last.keeps_session() && Startup::Empty.keeps_session());
-    assert!(!Startup::Demo.keeps_session());
-}

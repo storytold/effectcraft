@@ -42,31 +42,10 @@ pub fn hms(secs: f64) -> String {
     format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60)
 }
 
-/// Unix seconds → (proleptic Gregorian year, the same wall-clock instant moved into chrono's range
-/// by whole 400-year cycles). The Gregorian calendar repeats every 400 years (146_097 days), so
-/// month, day and time of day come from chrono and only the year is carried, which keeps every
-/// input exact instead of collapsing out-of-range years to the epoch. `unix` is `u64`, so `days`
-/// always fits an `i64`.
-fn utc_parts(unix: u64) -> (i64, chrono::NaiveDateTime) {
-    use chrono::Datelike;
-    let (days, sod) = ((unix / 86_400) as i64, (unix % 86_400) as i64);
-    let (cycles, rest) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    // `rest + 719_163` (1970-01-01 is CE day 719_163) is always a valid CE day, and `sod` < 86_400.
-    let date = i32::try_from(rest + 719_163).ok().and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
-    let time = u32::try_from(sod).ok().and_then(|s| chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, 0));
-    match (date, time) {
-        (Some(d), Some(t)) => {
-            let y = i128::from(d.year()) + i128::from(cycles) * 400;
-            (i64::try_from(y).unwrap_or(i64::MAX), d.and_time(t))
-        }
-        _ => (1970, chrono::NaiveDateTime::default()), // unreachable
-    }
-}
-
 /// Unix seconds → `YYYY-MM-DD hh:mm:ss` (UTC). Years far outside chrono's own range are preserved
 /// (the old hand-rolled conversion kept them) rather than collapsing to the epoch.
 pub fn utc_stamp(unix: u64) -> String {
-    let (y, t) = utc_parts(unix);
+    let (y, t) = effectcraft_engine::logging::utc_parts(unix.into(), 0);
     // `{:04}` rather than `%Y`, which writes a `+` before years past 9999.
     format!("{y:04}-{}", t.format("%m-%d %H:%M:%S"))
 }
@@ -1032,12 +1011,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let order: Vec<u64> = queue.iter().map(|i| i.id).collect();
     let picked = sel.in_order(&order);
 
-    // ---------------------------------------------------------- Current Render strip
+    // Current Render strip
     let top = Rect::from_min_size(rect.min, vec2(rect.width(), TOP_H));
     p.rect_filled(top, 0.0, t.tl_ruler_bg);
     current_render_strip(app, ui, &p, top, &rq, &mut actions);
 
-    // ---------------------------------------------------------- column header
+    // column header
     let head = Rect::from_min_size(pos2(rect.min.x, top.max.y), vec2(rect.width(), HEAD_H));
     // (The scroll begins here for the columns: they line up with the items, clear of its bar.)
     let list = Rect::from_min_max(pos2(rect.min.x, head.max.y), pos2(rect.max.x, rect.max.y - FOOT_H));
@@ -1065,7 +1044,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.line_segment([pos2(x - 3.0, head.min.y + 4.0), pos2(x - 3.0, head.max.y - 4.0)], Stroke::new(1.0, t.separator));
     }
 
-    // ---------------------------------------------------------- items
+    // items
     let lp = p.with_clip_rect(list);
     let mut y = list.min.y - scroll.offset;
     if queue.is_empty() {
@@ -1220,7 +1199,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         sel = Selection::default();
     }
 
-    // ---------------------------------------------------------- footer
     footer(&p, rect, &rq, &t);
 
     open.retain(|id| queue.iter().any(|i| i.id == *id));

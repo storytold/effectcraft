@@ -130,8 +130,9 @@ fn alt_click_on_av_feature_switches_the_other_layers() {
     assert_eq!(states(&h, &ids, |l| l.switches.locked), [true, true, false, true]);
     alt_click(&mut h, format!("timeline.layer.{}.solo", ids[0]));
     assert_eq!(states(&h, &ids, |l| l.switches.solo), [true, false, false, false]);
+    h.state_mut().session.execute("layer.setSwitch", json!({"layers": [ids[2]], "switch": "motionBlur", "value": true})).unwrap();
     alt_click(&mut h, format!("timeline.layer.{}.switch.motionBlur", ids[0]));
-    assert_eq!(states(&h, &ids, motion_blur), [true, false, false, false]);
+    assert_eq!(states(&h, &ids, motion_blur), [true, false, true, false]);
 }
 
 /// #284: pressing a stopwatch and dragging over the stopwatches below gives every property the

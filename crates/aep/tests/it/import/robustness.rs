@@ -1,5 +1,6 @@
 //! Damaged and hostile files produce an error or a report, never a panic.
 
+use crate::import::helpers::visit;
 use effectcraft_aep::import::LossCategory;
 use effectcraft_aep::import::{AepImportError, ImportOptions, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
@@ -176,13 +177,6 @@ fn flipped_bytes_never_panic() {
             }
             try_all(&bytes);
         }
-    }
-}
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
     }
 }
 

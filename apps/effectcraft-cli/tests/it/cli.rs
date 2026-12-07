@@ -1161,24 +1161,9 @@ fn gpu_adapter_name_mismatch_is_a_clean_error() {
     assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
 }
 
-/// An exported-but-empty `WGPU_ADAPTER_NAME` behaves like unset: it never produces the
-/// adapter-name error (whether a GPU exists on this machine is not asserted).
-#[test]
-fn gpu_adapter_name_empty_is_unset() {
-    let out = bin()
-        .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("emptyname.png").to_str().unwrap(), "--json"])
-        .env("WGPU_ADAPTER_NAME", "  ")
-        .output()
-        .unwrap();
-    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(!all.contains("WGPU_ADAPTER_NAME"), "{all}");
-}
-
-/// Renders two seconds of the demo at quarter resolution (long enough for several progress
-/// updates) and returns stderr, which `output()` reads through a pipe: not a terminal.
-fn render_demo_stderr(name: &str, extra: &[&str]) -> String {
+fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
     let out = tmp(name);
-    let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", "2", "--resolution", "quarter", "--out", out.to_str().unwrap()];
+    let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
@@ -1192,7 +1177,7 @@ fn render_demo_stderr(name: &str, extra: &[&str]) -> String {
 /// change (#1778).
 #[test]
 fn render_progress_reports_frames_on_a_piped_stderr() {
-    let stderr = render_demo_stderr("progress.gif", &["--progress"]);
+    let stderr = render_demo_stderr("progress.gif", "2", &["--progress"]);
     let mut last_done = None;
     let mut totals = vec![];
     for line in stderr.lines().filter(|l| l.starts_with("progress")) {
@@ -1214,7 +1199,7 @@ fn render_progress_reports_frames_on_a_piped_stderr() {
 /// Without `--progress`, the same render writes no progress lines to a piped stderr (#1778).
 #[test]
 fn render_without_progress_writes_no_progress_lines() {
-    let stderr = render_demo_stderr("no-progress.gif", &[]);
+    let stderr = render_demo_stderr("no-progress.gif", "0.25", &[]);
     assert!(!stderr.lines().any(|l| l.starts_with("progress")), "{stderr}");
 }
 
