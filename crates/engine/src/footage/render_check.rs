@@ -3,13 +3,13 @@
 //! A render does not fail on footage it cannot read: the layer comes out empty and the file is
 //! written all the same, so the output is wrong without any sign of it. Before a render starts,
 //! each queued item is checked for the footage its composition uses, the nested compositions
-//! included, as the render would read it (an item's proxy when Proxy Use selects it, else its
-//! file): a file that is not there, or that the footage source refuses to read, such as one
+//! included, as the render would read it (an item's proxy when Proxy Use selects it, standing in
+//! for what a composition contains, else its file): a file that is not there, or that the footage source refuses to read, such as one
 //! outside the automation read roots. An item that uses such footage is not rendered; it ends as
 //! failed with the reason, as an item whose output would replace a source does. `allowMissing`
 //! on `renderQueue.render` renders them anyway.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_project::render_queue::RenderQueueItem;
 use effectcraft_project::{Footage, FootageKind, Item, ItemId, ItemKind};
@@ -50,6 +50,32 @@ fn reason(unreadable: &[&str]) -> String {
 }
 
 impl Session {
+    /// Each footage `queued` reads, as (item, from its proxy, footage): the footage of its
+    /// composition and of the nested ones, where a composition whose proxy is in use stands in for
+    /// what it contains.
+    fn footage_read_by<'a>(&'a self, queued: &RenderQueueItem) -> Vec<(ItemId, bool, &'a Footage)> {
+        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![queued.comp], Vec::new());
+        while let Some(id) = stack.pop() {
+            let Some(item) = self.project.item(id).filter(|_| seen.insert(id)) else { continue };
+            // The composition being rendered is drawn from its layers, whatever its proxy.
+            if id != queued.comp
+                && let Some((proxy, f)) = read_from(queued, item)
+            {
+                read.push((id, proxy, f));
+                if proxy {
+                    continue;
+                }
+            }
+            if let ItemKind::Comp(comp) = &item.kind {
+                for layer in &comp.layers {
+                    stack.extend(layer.source.item());
+                    stack.extend(effectcraft_project::essential::instance_media(layer));
+                }
+            }
+        }
+        read
+    }
+
     /// The queued items of `items` (their [`Session::outputs_of`]) that use footage that cannot be
     /// read, each with why. Items in `skip` are already refused and are not looked at.
     pub(crate) fn unreadable_footage(&self, items: &[Vec<(RenderQueueItem, String)>], skip: &[Refused]) -> Vec<Refused> {
@@ -58,8 +84,7 @@ impl Session {
         let mut reads: Vec<(u64, Vec<(ItemId, bool)>)> = Vec::new();
         for queued in items.iter().filter_map(|modules| modules.first()).map(|(queued, _)| queued).filter(|q| !skip.iter().any(|r| r.item == q.id)) {
             let mut keys = Vec::new();
-            for id in effectcraft_project::essential::dependencies(&self.project, queued.comp) {
-                let Some((proxy, f)) = self.project.item(id).and_then(|item| read_from(queued, item)) else { continue };
+            for (id, proxy, f) in self.footage_read_by(queued) {
                 files.entry((id, proxy)).or_insert_with(|| {
                     // A footage flagged missing is not read either, whatever the disk says now.
                     let why = self

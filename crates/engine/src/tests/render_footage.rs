@@ -128,3 +128,29 @@ fn a_missing_original_behind_a_proxy_in_use_renders_and_a_missing_proxy_does_not
     let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
     assert!(e.contains("proxy") && e.contains("proxy.mov"), "{e}");
 }
+
+/// A nested composition whose proxy is in use stands in for what it contains.
+#[test]
+fn footage_inside_a_nested_comp_that_a_proxy_replaces_is_not_needed() {
+    let mut f = Fixture::new("footage-comp-proxy");
+    let clip = f.footage("clip.mov");
+    queue(&mut f, "Inner", clip, "inner.mp4");
+    let inner = f.s.project.items.values().find(|i| i.name == "Inner").unwrap().id;
+    f.s.execute("comp.new", json!({"name": "Outer", "width": 16, "height": 16, "frameRate": 10, "duration": 0.5})).unwrap();
+    f.s.execute("layer.addItem", json!({"comp": "Outer", "item": inner.0})).unwrap();
+    let out = f.text("outer.mp4");
+    f.s.execute("renderQueue.add", json!({"comp": "Outer", "output": out, "proxyUse": "all"})).unwrap();
+    f.write("inner-proxy.mov", b"PROXY");
+    let proxy = Footage { path: f.text("inner-proxy.mov"), kind: FootageKind::Video, has_video: true, ..Default::default() };
+    Arc::make_mut(&mut f.s.project).item_mut(inner).unwrap().proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
+    std::fs::remove_file(f.path("clip.mov")).unwrap();
+    let (first, outer) = (f.s.project.render_queue[0].id, f.s.project.render_queue[1].id);
+    f.s.execute("renderQueue.setRender", json!({"item": first, "render": false})).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[1].status, RenderStatus::Done, "the proxy of Inner stands in for its missing clip");
+    // Without proxies the clip inside Inner is read.
+    std::fs::remove_file(f.path("outer.mp4")).unwrap();
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": outer, "proxyUse": "none"})).unwrap();
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("clip.mov"), "{e}");
+}
