@@ -523,8 +523,75 @@ fn audio_backend() -> Result<(), String> {
 /// nextest's process per test.
 ///
 /// Each run goes ahead when an earlier one fails; the error names every run that failed.
-fn tests() -> Result<(), String> {
-    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true }.run()
+/// One shard in a `K/N` test partition (`1 <= index <= total`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shard {
+    pub index: u32,
+    pub total: u32,
+}
+
+impl Shard {
+    /// Nextest `--partition` value for this shard.
+    pub fn nextest_partition(self) -> String {
+        format!("hash:{}/{}", self.index, self.total)
+    }
+
+    /// Whether this is the final shard in the partition.
+    pub fn is_last(self) -> bool {
+        self.index == self.total
+    }
+}
+
+/// Parse `K/N` (or `hash:K/N`) into a validated 1-based `Shard`.
+pub fn parse_shard(spec: &str) -> Result<Shard, String> {
+    let trimmed = spec.trim();
+    let raw = trimmed.strip_prefix("hash:").unwrap_or(trimmed);
+    let Some((left, right)) = raw.split_once('/') else {
+        return Err(format!("invalid shard `{spec}`: expected K/N"));
+    };
+    let index: u32 = left.parse().map_err(|_| format!("invalid shard index in `{spec}`"))?;
+    let total: u32 = right.parse().map_err(|_| format!("invalid shard total in `{spec}`"))?;
+    if total == 0 || index == 0 || index > total {
+        return Err(format!("invalid shard `{spec}`: expected 1 <= K <= N"));
+    }
+    Ok(Shard { index, total })
+}
+
+/// Resolve the active shard from `--shard` CLI args or `NEXTEST_PARTITION`.
+pub fn shard_from_args(args: &[String], nextest_partition: Option<&str>) -> Result<Option<Shard>, String> {
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        if arg == "--shard" {
+            let val = iter.next().ok_or_else(|| "--shard needs K/N".to_string())?;
+            return parse_shard(val).map(Some);
+        }
+        if let Some(val) = arg.strip_prefix("--shard=") {
+            return parse_shard(val).map(Some);
+        }
+    }
+    match nextest_partition.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(spec) => parse_shard(spec).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Archive path from `NEXTEST_ARCHIVE_FILE` when set and non-empty.
+pub fn archive_file_from_env() -> Option<std::path::PathBuf> {
+    std::env::var_os("NEXTEST_ARCHIVE_FILE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+}
+
+fn tests(shard: Option<Shard>) -> Result<(), String> {
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard, archive_file: archive_file_from_env() }.run()
+}
+
+fn archive_tests() -> Result<(), String> {
+    let archive = archive_file_from_env().ok_or_else(|| "ci --archive requires NEXTEST_ARCHIVE_FILE".to_string())?;
+    let plan = TestPlan { packages: vec![], dirs: vec![], nextest: true, has_lib: true, doctests: true, shard: None, archive_file: None };
+    plan.run_archive(&archive)
+}
+
+fn after_archive_tests() -> Result<(), String> {
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard: None, archive_file: None }.run_after_archive()
 }
 
 pub fn has_nextest() -> bool {
@@ -548,6 +615,10 @@ pub struct TestPlan {
     /// Whether a selected package has a library (a bin-only set fails `cargo test --lib`).
     pub has_lib: bool,
     pub doctests: bool,
+    /// Optional `K/N` test partition.
+    pub shard: Option<Shard>,
+    /// Optional prebuilt nextest archive (`NEXTEST_ARCHIVE_FILE`).
+    pub archive_file: Option<std::path::PathBuf>,
 }
 
 impl TestPlan {
@@ -579,8 +650,20 @@ impl TestPlan {
         let mut c = Command::new(env!("CARGO"));
         if self.nextest {
             c.args(["nextest", "run"]);
-            // A selected package can have no tests, or only GPU tests that run separately.
-            if !self.packages.is_empty() {
+            if let Some(archive) = &self.archive_file {
+                c.arg("--archive-file").arg(archive).args(["--workspace-remap", "."]);
+                if !self.packages.is_empty() || self.shard.is_some() {
+                    c.arg("--no-tests=pass");
+                }
+                c.arg("--no-fail-fast");
+                if let Some(shard) = self.shard {
+                    c.args(["--partition", &shard.nextest_partition()]);
+                }
+                c.args(["-E", &self.filter()]);
+                return c;
+            }
+            // A selected package or shard can have no tests, or only GPU tests that run separately.
+            if !self.packages.is_empty() || self.shard.is_some() {
                 c.arg("--no-tests=pass");
             }
         } else {
@@ -595,7 +678,20 @@ impl TestPlan {
             c.args(if self.nextest { ["--cargo-message-format", JSON_MESSAGES] } else { ["--message-format", JSON_MESSAGES] });
         }
         if self.nextest {
+            if let Some(shard) = self.shard {
+                c.args(["--partition", &shard.nextest_partition()]);
+            }
             c.args(["-E", &self.filter()]);
+        }
+        c
+    }
+
+    /// Build and archive the workspace's tests once for all shard legs.
+    pub fn archive_command(&self, archive_file: &std::path::Path, record: bool) -> Command {
+        let mut c = Command::new(env!("CARGO"));
+        c.args(["nextest", "archive", "--archive-file"]).arg(archive_file).args(["--workspace", "--lib", "--bins", "--tests"]);
+        if record {
+            c.args(["--cargo-message-format", JSON_MESSAGES]);
         }
         c
     }
@@ -619,25 +715,26 @@ impl TestPlan {
     /// The commands `run` runs, for `ci --affected --dry-run`.
     pub fn describe(&self) -> Vec<String> {
         let mut v = vec![shown(&self.test_command(false))];
-        let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
-        if self.nextest && self.includes("effectcraft-gpu") {
-            v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
+        if self.shard.is_some() && self.archive_file.is_some() {
+            return v;
         }
-        if self.includes("effectcraft-ui-egui") {
-            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --ignored --nocapture"));
-        }
-        if self.doctests {
-            v.push(shown(&self.doctest_command(false)));
+        if self.shard.is_none_or(Shard::is_last) {
+            let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
+            if self.nextest && self.includes("effectcraft-gpu") {
+                v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
+            }
+            if self.includes("effectcraft-ui-egui") {
+                v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --ignored --nocapture"));
+            }
+            if self.doctests {
+                v.push(shown(&self.doctest_command(false)));
+            }
         }
         v
     }
 
-    fn run(&self) -> Result<(), String> {
-        if !self.nextest {
-            println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
-        }
-        let record = unit_record();
-        if let Some(r) = &record {
+    fn record_xtask_units(record: Option<&std::path::Path>) {
+        if let Some(r) = record {
             // `cargo xtask` built this binary; record its units too, or the trim drops them.
             let mut c = Command::new(env!("CARGO"));
             c.args(["build", "--quiet", "--package", "xtask", "--bins", "--message-format", JSON_MESSAGES]);
@@ -645,12 +742,10 @@ impl TestPlan {
                 eprintln!("ci: xtask's build units are not recorded: {e}");
             }
         }
-        let record = record.as_deref();
-        let started = std::time::SystemTime::now();
-        let mut runs = vec![run_recorded(&mut self.test_command(record.is_some()), record)];
-        if self.nextest {
-            runs.push(test_budget::gate_check(started));
-        }
+    }
+
+    fn run_non_nextest_checks(&self, record: Option<&std::path::Path>) -> Vec<Result<(), String>> {
+        let mut runs = Vec::new();
         let selection = self.build_selection();
         if self.nextest && self.includes("effectcraft-gpu") {
             // GPU tests share one device, so reuse the selected build in one libtest process.
@@ -664,6 +759,50 @@ impl TestPlan {
         }
         if self.doctests {
             runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+        }
+        runs
+    }
+
+    /// Build the workspace test archive (`ci --archive`).
+    pub fn run_archive(&self, archive_file: &std::path::Path) -> Result<(), String> {
+        if let Some(parent) = archive_file.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|e| format!("creating {}: {e}", parent.display()))?;
+        }
+        let record = unit_record();
+        Self::record_xtask_units(record.as_deref());
+        let record = record.as_deref();
+        run_recorded(&mut self.archive_command(archive_file, record.is_some()), record)
+    }
+
+    /// Run GPU, translation report, and doctests once on the archive builder (`ci --after-archive`).
+    pub fn run_after_archive(&self) -> Result<(), String> {
+        let record = unit_record();
+        let runs = self.run_non_nextest_checks(record.as_deref());
+        let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+
+    fn run(&self) -> Result<(), String> {
+        if !self.nextest {
+            println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
+        }
+        if self.shard.is_some() && self.archive_file.is_some() {
+            // Archive shards only execute their nextest partition; unit recording, GPU, translations
+            // and doctests run on the build job (`--archive` and `--after-archive`).
+            return run(&mut self.test_command(false));
+        }
+        let record = unit_record();
+        Self::record_xtask_units(record.as_deref());
+        let record = record.as_deref();
+        let started = std::time::SystemTime::now();
+        let mut runs = vec![run_recorded(&mut self.test_command(record.is_some()), record)];
+        if self.nextest && self.shard.is_none() {
+            runs.push(test_budget::gate_check(started));
+        }
+        if self.shard.is_none_or(Shard::is_last) {
+            runs.extend(self.run_non_nextest_checks(record));
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
@@ -777,22 +916,37 @@ fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::pat
 type Stage = fn() -> Result<(), String>;
 
 /// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
-/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
-/// of them everything. Both run the audio backend check first.
+/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg),
+/// `--archive` / `--after-archive` for archive-backed sharded CI, neither of them everything.
+/// All modes run the audio backend check first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     All,
     Lint,
     Tests,
+    Archive,
+    AfterArchive,
 }
 
 impl Part {
     pub fn from_args(args: &[String]) -> Result<Part, String> {
-        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
-            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
-            (true, false) => Ok(Part::Lint),
-            (false, true) => Ok(Part::Tests),
-            (false, false) => Ok(Part::All),
+        let mut selected = Vec::new();
+        if args.iter().any(|a| a == "--lint") {
+            selected.push(Part::Lint);
+        }
+        if args.iter().any(|a| a == "--tests") {
+            selected.push(Part::Tests);
+        }
+        if args.iter().any(|a| a == "--archive") {
+            selected.push(Part::Archive);
+        }
+        if args.iter().any(|a| a == "--after-archive") {
+            selected.push(Part::AfterArchive);
+        }
+        match selected.as_slice() {
+            [] => Ok(Part::All),
+            [only] => Ok(*only),
+            _ => Err("ci: pass at most one of --lint, --tests, --archive, --after-archive".into()),
         }
     }
 
@@ -801,7 +955,7 @@ impl Part {
         match self {
             Part::All => true,
             Part::Lint => leg != Leg::Tests,
-            Part::Tests => leg != Leg::Lint,
+            Part::Tests | Part::Archive | Part::AfterArchive => leg != Leg::Lint,
         }
     }
 }
@@ -815,12 +969,19 @@ pub enum Leg {
 }
 
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci(part: Part) -> Result<(), String> {
-    let stages: [(&str, Leg, Stage); 11] = [
+fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
+    if part == Part::Archive {
+        audio_backend()?;
+        return archive_tests();
+    }
+    if part == Part::AfterArchive {
+        audio_backend()?;
+        return after_archive_tests();
+    }
+    let stages: [(&str, Leg, Stage); 10] = [
         ("audio backend", Leg::Both, audio_backend),
         ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
         ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", Leg::Tests, tests),
         ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
         ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
         ("layers", Leg::Lint, layers),
@@ -829,11 +990,17 @@ fn ci(part: Part) -> Result<(), String> {
         ("test-binaries", Leg::Lint, test_binaries::run),
         ("wasm", Leg::Lint, wasm),
     ];
-    let failed: Vec<&str> = stages
+    let mut failed: Vec<&str> = stages
         .iter()
         .filter(|(_, leg, _)| part.runs(*leg))
         .filter_map(|(name, _, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
         .collect();
+    if part.runs(Leg::Tests)
+        && let Err(e) = tests(shard)
+    {
+        eprintln!("ci: tests failed: {e}");
+        failed.push("tests");
+    }
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
 
@@ -853,10 +1020,12 @@ fn main() -> ExitCode {
                 println!("ci: CI is set, so {k}={v}: the effectcraft-gpu tests fail instead of skipping without a GPU");
             }
             let part = Part::from_args(&rest);
-            match part {
-                Err(e) => Err(e),
-                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
-                Ok(part) => ci(part),
+            let nextest_partition = std::env::var("NEXTEST_PARTITION").ok();
+            let shard = shard_from_args(&rest, nextest_partition.as_deref());
+            match (part, shard) {
+                (Err(e), _) | (_, Err(e)) => Err(e),
+                (Ok(part), Ok(shard)) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part, shard),
+                (Ok(part), Ok(shard)) => ci(part, shard),
             }
         }
         "audio-backend" => audio_backend(),
@@ -976,5 +1145,65 @@ mod record_tests {
         assert_eq!(lines.len(), 3, "{lines:?}");
         assert!(lines.iter().all(|l| l.starts_with(r#"{"reason":"#)), "{lines:?}");
         assert!(super::run_recording(std::process::Command::new("sh").args(["-c", "exit 3"]), &record).is_err());
+    }
+}
+
+#[cfg(test)]
+mod shard_and_archive_tests {
+    use super::{Part, Shard, TestPlan, parse_shard, shard_from_args};
+    use std::path::PathBuf;
+
+    fn args_of(c: &std::process::Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn parse_shard_validates_bounds_and_prefix() {
+        assert_eq!(parse_shard("1/6"), Ok(Shard { index: 1, total: 6 }));
+        assert_eq!(parse_shard("hash:6/6"), Ok(Shard { index: 6, total: 6 }));
+        for bad in ["", "0/4", "5/4", "1/0", "abc", "1", "1/2/3"] {
+            assert!(parse_shard(bad).is_err(), "{bad} should fail");
+        }
+    }
+
+    #[test]
+    fn shard_from_args_prefers_cli_flag_and_falls_back_to_env() {
+        let cli = vec!["--tests".to_string(), "--shard".to_string(), "2/4".to_string()];
+        assert_eq!(shard_from_args(&cli, Some("hash:1/6")), Ok(Some(Shard { index: 2, total: 4 })));
+        let eq = vec!["--shard=3/4".to_string()];
+        assert_eq!(shard_from_args(&eq, None), Ok(Some(Shard { index: 3, total: 4 })));
+        assert_eq!(shard_from_args(&[], Some("hash:4/6")), Ok(Some(Shard { index: 4, total: 6 })));
+        assert_eq!(shard_from_args(&[], Some("")), Ok(None));
+        assert!(shard_from_args(&["--shard".to_string()], None).is_err());
+    }
+
+    #[test]
+    fn archive_shard_uses_archive_file_and_omits_build_flags() {
+        let plan = TestPlan {
+            packages: vec![],
+            dirs: vec![],
+            nextest: true,
+            has_lib: true,
+            doctests: true,
+            shard: Some(Shard { index: 2, total: 6 }),
+            archive_file: Some(PathBuf::from("/tmp/nextest-archive.tar.zst")),
+        };
+        let args = args_of(&plan.test_command(true));
+        assert!(args.windows(2).any(|w| w == ["--archive-file", "/tmp/nextest-archive.tar.zst"]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--workspace-remap", "."]), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["--partition", "hash:2/6"]), "{args:?}");
+        assert!(args.iter().any(|a| a == "--no-tests=pass"), "{args:?}");
+        for forbidden in ["--workspace", "--lib", "--bins", "--tests", "--cargo-message-format"] {
+            assert!(!args.iter().any(|a| a == forbidden), "{forbidden} in {args:?}");
+        }
+        assert_eq!(plan.describe().len(), 1);
+    }
+
+    #[test]
+    fn part_from_args_handles_archive_and_rejects_conflicts() {
+        assert_eq!(Part::from_args(&["--archive".to_string()]), Ok(Part::Archive));
+        assert_eq!(Part::from_args(&["--after-archive".to_string()]), Ok(Part::AfterArchive));
+        assert!(Part::from_args(&["--archive".to_string(), "--tests".to_string()]).is_err());
+        assert!(Part::from_args(&["--lint".to_string(), "--after-archive".to_string()]).is_err());
     }
 }

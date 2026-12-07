@@ -11,14 +11,16 @@ on:
   schedule:
     - cron: "23 4 * * *"
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run in the same draft/ready mode; every push to main runs to the end.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: >-
+    ci-${{ github.event_name == 'pull_request' && format('{0}-{1}', github.ref, (github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci')) && 'draft' || 'ready') || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -64,25 +66,35 @@ jobs:
       # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
       # affect (docs/testing.md, "Affected-only CI").
       #
-      # A pull request that changes no library crate runs the tests of the crates its change can affect
-      # on one `gate` leg (`command`), against the base parent of the PR's merge commit.
+      # Draft PRs without the `full-ci` label take the fast path (`lint` only, skipping the heavy
+      # test build/shards until `ready_for_review` or `full-ci`); a ready PR that changes no library
+      # crate runs affected tests on one `gate` leg (`command`).
       command: >-
-        git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1
+        ${{ (github.event_name == 'pull_request' && github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && 'echo "Draft PR fast path: full test suite runs on ready_for_review or full-ci label"'
+        || 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1' }}
       #
-      # Other runs split the same tests over `test <k>/<N>` legs: six for a full gate, four for a pull
-      # request that changes a library crate (~900-1,700 tests and ~250-340 CPU-s a leg; single ui-egui
-      # tests of 50-77 s bound what more legs would gain). Each leg restores the rolling workspace
-      # cache, builds the whole test set (only what the change reaches) and runs its share
-      # (`cargo xtask ci --tests --shard K/N`, docs/testing.md): nextest splits its tests (the affected
-      # packages' on a pull request) by name hash, and when the effectcraft-gpu library suite runs, the
-      # last leg runs it in one process with the translation report and the doctests; otherwise every
-      # leg runs a nextest share and the last also the rest. `gate (<os>)` passes only when every leg
-      # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
-      # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
-      # the GPU tests instead of skipping them.
+      # Other runs build once in `build (<os>)` (`archive-command` + `after-archive-command` for GPU,
+      # translation report, and doctests) and split nextest over `test <k>/<N>` legs: six for a full
+      # gate, four for a ready pull request that changes a library crate. Each shard downloads the
+      # archive (`NEXTEST_ARCHIVE_FILE`) and runs only its `hash:K/N` partition with zero compilation.
       test-shards: >-
-        ${{ (github.event_name != 'pull_request' || needs.full-gate.outputs.matched != 'false') && 6
-        || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
+        ${{ github.event_name != 'pull_request' && 6
+        || !(github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && (needs.full-gate.outputs.matched != 'false' && 6 || needs.many-tests.outputs.matched != 'false' && 4 || 0)
+        || 0 }}
+      archive-command: >-
+        ${{ (github.event_name != 'pull_request' || (!(github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci')) && (needs.full-gate.outputs.matched != 'false' || needs.many-tests.outputs.matched != 'false')))
+        && ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+            && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --archive --base HEAD^1'
+            || 'cargo xtask ci --archive')
+        || '' }}
+      after-archive-command: >-
+        ${{ (github.event_name != 'pull_request' || (!(github.event.pull_request.draft && !contains(github.event.pull_request.labels.*.name, 'full-ci')) && (needs.full-gate.outputs.matched != 'false' || needs.many-tests.outputs.matched != 'false')))
+        && ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+            && 'export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" && git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --after-archive --base HEAD^1'
+            || 'export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" && cargo xtask ci --after-archive')
+        || '' }}
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
