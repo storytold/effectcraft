@@ -82,6 +82,7 @@ const SAME_LAYER: &[(&str, &str)] = &[
     ("effects", "text"),
     ("effects", "path"),
     ("effects", "track"),
+    ("track", "project"),
     ("media", "render"),
     ("expr", "render"),
     ("export", "render"),
