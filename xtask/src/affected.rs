@@ -9,7 +9,7 @@
 //! 3. Affected = those packages, every package that depends on them (transitively, through
 //!    normal and build dependencies) and every package that has one of them as a dev-dependency.
 //! 4. Workspace-wide inputs (root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, the toolchain
-//!    file, `clippy.toml`, `.config/nextest.toml`) fall back to the full `cargo xtask ci`.
+//!    file, `clippy.toml`, `.config/nextest.toml`, the CI workflow) fall back to the full `cargo xtask ci`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -43,6 +43,8 @@ pub fn full_ci_reason(path: &str) -> Option<&'static str> {
         "clippy.toml" => Some("clippy.toml changed"),
         // Test selection and required runner versions apply to the whole workspace.
         ".config/nextest.toml" => Some("nextest configuration changed"),
+        // The gate's runner packages, environment and build settings live here.
+        ".github/workflows/ci.yml" => Some("CI workflow changed"),
         _ if path.starts_with(".cargo/") => Some(".cargo/ changed"),
         _ if path.starts_with("xtask/") => Some("xtask changed"),
         _ => None,
@@ -467,13 +469,14 @@ mod tests {
     #[test]
     fn workspace_inputs_fall_back_to_full_ci() {
         let p = ws();
-        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml"] {
+        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml", ".github/workflows/ci.yml"] {
             let pl = plan(&files(&["crates/time/src/lib.rs", f]), &p);
             assert!(pl.full.is_some(), "{f}");
         }
         // a crate manifest is not workspace-wide
         assert_eq!(plan(&files(&["crates/time/Cargo.toml"]), &p).full, None);
         assert_eq!(full_ci_reason("docs/xtask.md"), None);
+        assert_eq!(full_ci_reason(".github/workflows/release.yml"), None);
     }
 
     #[test]
