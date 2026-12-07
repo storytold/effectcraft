@@ -91,6 +91,14 @@ struct PropCx<'a> {
 }
 
 impl PropCx<'_> {
+    /// Editing uses the session clock even when this panel's idle readout is held.
+    fn live_value(&self, app: &EffectcraftApp) -> Option<Value> {
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.active_comp()?;
+        let ctx = EvalCtx { expr: app.session.expr.as_deref(), ..EvalCtx::new(&app.session.project, cid, comp, app.session.time()) };
+        Some(ctx.value(self.layer, self.prop))
+    }
+
     /// The tokens of the value fields: red while an expression drives the parameter (#1306).
     fn value_tokens(&self) -> Tokens {
         self.t.for_value(self.prop.has_expression())
@@ -396,7 +404,13 @@ fn value_color(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: 
         toggle_pick(app, "color", layer, prop);
     }
     app.auto.add(&format!("effectControls.prop.{uid}.eyedropper"), er, &prop.name);
-    let mut rgb = [c[0] as f32, c[1] as f32, c[2] as f32];
+    // The picker can extend outside the panel, so its edits must not start from a held readout.
+    let live = widgets::popup_is_open(ui, pop).then(|| cx.live_value(app)).flatten();
+    let color = match live {
+        Some(Value::Color(color)) => color,
+        _ => *c,
+    };
+    let mut rgb = [color[0] as f32, color[1] as f32, color[2] as f32];
     if crate::widgets::color_popup(ui, pop, sr.left_bottom(), &mut rgb) {
         cx.set(actions, json!([rgb[0], rgb[1], rgb[2], 1.0]));
     }
@@ -569,8 +583,16 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
     if resp.lost_focus() {
-        if buf != *s && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            // A click outside the panel can restore its held display clock before this commit.
+            let live = cx.live_value(app);
+            let current = match &live {
+                Some(Value::Str(current)) => current,
+                _ => s,
+            };
+            if buf != *current {
+                actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
+            }
         }
         ui.data_mut(|d| d.remove::<String>(bid));
     } else if resp.has_focus() {

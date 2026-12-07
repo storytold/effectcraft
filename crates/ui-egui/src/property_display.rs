@@ -633,4 +633,117 @@ mod tests {
             assert!(calls.load(Ordering::Relaxed) > first, "{panel:?}: stopping refreshes the panel");
         }
     }
+
+    fn preview_ui_edit_fixture(effect: &str, key: &str, start: serde_json::Value, end: serde_json::Value) -> (EffectcraftApp, u64) {
+        let (mut app, _) = fixture();
+        let layer = app.session.state.selected_layers[0].0;
+        let fx = app.session.execute("effect.apply", serde_json::json!({"layer":layer,"effect":effect})).unwrap()["effects"][0].as_u64().unwrap();
+        let prop = app.session.active_comp().unwrap().layers[0].props.find_group(fx).unwrap().get(key).unwrap().uid;
+        app.session.execute("prop.set", serde_json::json!({"layer":layer,"prop":prop,"value":start})).unwrap();
+        app.session.execute("prop.toggleAnimation", serde_json::json!({"layer":layer,"prop":prop})).unwrap();
+        app.session.set_time(Tick::from_seconds_f64(2.0));
+        app.session.execute("prop.set", serde_json::json!({"layer":layer,"prop":prop,"value":end})).unwrap();
+        app.session.set_time(Tick::ZERO);
+        (app, prop)
+    }
+
+    fn preview_ui_draw_editor(app: &mut EffectcraftApp, ctx: &egui::Context, events: Vec<egui::Event>) -> Vec<egui::epaint::ClippedShape> {
+        let mut frame = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+            app.auto.begin_frame();
+            crate::panels::effect_controls::show(app, ui, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(260.0, 700.0)));
+            let _ = ui.put(egui::Rect::from_min_size(egui::pos2(650.0, 600.0), egui::vec2(100.0, 30.0)), egui::Button::new("Outside"));
+        });
+        frame.textures_delta.clear();
+        frame.shapes
+    }
+
+    fn preview_ui_editor_rect(app: &EffectcraftApp, prop: u64) -> egui::Rect {
+        let r = app.auto.find(&format!("effectControls.prop.{prop}.value")).unwrap().rect;
+        egui::Rect::from_min_size(egui::pos2(r[0], r[1]), egui::vec2(r[2], r[3]))
+    }
+
+    fn preview_ui_editor_pointer(pos: egui::Pos2, pressed: bool) -> Vec<egui::Event> {
+        vec![egui::Event::PointerMoved(pos), egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() }]
+    }
+
+    fn preview_ui_editor_live_value(app: &EffectcraftApp, prop: u64) -> Value {
+        let comp = app.session.active_comp().unwrap();
+        let layer = &comp.layers[0];
+        EvalCtx::new(&app.session.project, app.session.active_comp_id().unwrap(), comp, app.session.time()).value(layer, layer.props.find(prop).unwrap())
+    }
+
+    #[test]
+    fn preview_ui_popup_color_edits_preserve_the_other_live_channels_outside_the_panel() {
+        let (mut app, prop) = preview_ui_edit_fixture("Fill", "color", serde_json::json!([0.1, 0.2, 0.3, 1.0]), serde_json::json!([0.6, 0.4, 0.8, 1.0]));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        let swatch = preview_ui_editor_rect(&app, prop).center();
+        // G makes the actual popup slider edit only green; red and blue must come from the live color.
+        ctx.data_mut(|data| data.insert_temp(egui::Id::unique("color-picker-channel"), 4usize));
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(swatch, pressed));
+        }
+        app.session.set_time(Tick::from_seconds_f64(2.0));
+        let mut shapes = Vec::new();
+        for _ in 0..3 {
+            shapes = preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        }
+        fn slider(shape: &egui::Shape) -> Option<egui::Rect> {
+            match shape {
+                egui::Shape::Mesh(mesh) => {
+                    let mut bounds = egui::Rect::NOTHING;
+                    for vertex in &mesh.vertices {
+                        bounds.extend_with(vertex.pos);
+                    }
+                    (bounds.width() > 8.0 && bounds.width() < 24.0 && bounds.height() > 180.0).then_some(bounds)
+                }
+                egui::Shape::Vec(shapes) => shapes.iter().find_map(slider),
+                _ => None,
+            }
+        }
+        let bar = shapes.iter().find_map(|shape| slider(&shape.shape)).expect("the actual color popup slider is painted");
+        let at = egui::pos2(bar.center().x, bar.top() + bar.height() * 0.25);
+        assert!(at.x > 260.0, "the picker interaction is outside Effect Controls");
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(at, pressed));
+        }
+        let Value::Color(value) = preview_ui_editor_live_value(&app, prop) else { panic!("color property") };
+        assert!((value[1] - 0.75).abs() < 0.02, "the popup changed green: {value:?}");
+        assert!((value[0] - 0.6).abs() < 0.01 && (value[2] - 0.8).abs() < 0.01, "unedited channels keep their live values: {value:?}");
+    }
+
+    #[test]
+    fn preview_ui_text_commits_compare_with_the_live_value_when_focus_leaves_the_panel() {
+        let (mut app, prop) = preview_ui_edit_fixture("Basic Text", "text", serde_json::json!("A"), serde_json::json!("B"));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        let at = preview_ui_editor_rect(&app, prop).center();
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(at, pressed));
+        }
+        app.session.set_time(Tick::from_seconds_f64(2.0));
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        preview_ui_draw_editor(
+            &mut app,
+            &ctx,
+            vec![
+                egui::Event::Key { key: egui::Key::A, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::COMMAND },
+                egui::Event::Text("A".into()),
+            ],
+        );
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<String>(egui::Id::unique(("ec-text", prop)))).as_deref(),
+            Some("A"),
+            "the actual focused editor holds the requested text"
+        );
+        let outside = egui::pos2(680.0, 615.0);
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(outside, pressed));
+        }
+        assert_eq!(preview_ui_editor_live_value(&app, prop), Value::Str("A".into()), "the lost-focus commit must not compare with the held A");
+    }
 }
