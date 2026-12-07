@@ -653,7 +653,7 @@ mod tests {
     /// Every row names a parameter its effect has (a typo would quietly keep the parameter).
     #[test]
     fn added_since_0_24_rows_name_real_parameters() {
-        for &(effect, path, was) in ADDED_SINCE_0_24 {
+        for &(effect, path, was) in ADDED_SINCE_0_24.iter().chain(ADDED_SINCE_FRAMES_1) {
             let spec = effectcraft_effects::find(effect).unwrap_or_else(|| panic!("{effect}"));
             assert!(spec.params.iter().any(|ps| ps.id == path), "{effect}: {path}");
             if let Added::SameAs(from) = was {
@@ -668,7 +668,7 @@ mod tests {
             // Every parameter is either a 0.24.1 control, an added one or the hidden flag.
             for ps in &spec.params {
                 let known = controls.iter().any(|c| c.0 == ps.id)
-                    || ADDED_SINCE_0_24.iter().any(|r| r.0 == effect && r.1 == ps.id)
+                    || ADDED_SINCE_0_24.iter().chain(ADDED_SINCE_FRAMES_1).any(|r| r.0 == effect && r.1 == ps.id)
                     || ps.id == effectcraft_effects::migrate::LEGACY_INDEX_FLAG;
                 assert!(known, "{effect}: {} has no row", ps.id);
             }
@@ -719,7 +719,7 @@ mod tests {
     fn color_grading_added_controls_at_defaults_are_left_out() {
         let g = instance("ec.color.lumetri", SIZE);
         let text = effect_text(&g, SIZE);
-        for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == "ec.color.lumetri") {
+        for &(_, path, _) in ADDED_SINCE_0_24.iter().chain(ADDED_SINCE_FRAMES_1).filter(|r| r.0 == "ec.color.lumetri") {
             // (by the whole property: a group may share its match name, as White Balance does)
             let p = g.prop(path).unwrap_or_else(|| panic!("{path}"));
             assert!(!text.contains(&format!("{p:?}")), "{path} kept");
