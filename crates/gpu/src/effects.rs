@@ -8,30 +8,13 @@ use effectcraft_render::FxStep;
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::GPU_EFFECTS`,
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
 /// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
     id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
 
-const DIRECT: &[&str] = &[
-    "ec.blur.gaussian",
-    "ec.blur.fastbox",
-    "ec.blur.directional",
-    "ec.stylize.glow",
-    "ec.perspective.dropshadow",
-    "ec.distort.transform",
-    "ec.color.curves",
-    "ec.color.huesaturation",
-    "ec.color.levels",
-    "ec.channel.invert",
-    "ec.noise.fractal",
-    "ec.color.tint",
-    "ec.color.brightnesscontrast",
-    "ec.color.exposure",
-    "ec.generate.fill",
-    "ec.generate.gradientramp",
-];
+const DIRECT: &[&str] = effectcraft_effects::gpu_ids::DIRECT;
 
 type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
 
@@ -309,8 +292,18 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
     let passes = rx.iter().map(|&r| (false, r)).chain(ry.iter().map(|&r| (true, r))).filter(|p| p.1 > 0);
     for (vertical, r) in passes {
         // Vertical sums restart every `block` rows as the CPU's do; a row is one running sum, as
-        // on the CPU (restarting it rounds differently).
-        let block = if vertical { (4 * r).clamp(32, 256) as u32 } else { cur.width.max(1) };
+        // on the CPU (restarting it rounds differently). A radius that reaches past the whole
+        // column without Repeat Edge Pixels starts every block from the same sum, the column's,
+        // and the sum never changes inside it, so one block gives the same pixels without
+        // re-summing the column once per block (#3460's padded 4096-row buffer at Blurriness
+        // 30000 was 16 times the work, and slow enough on software Vulkan to time the readback out).
+        let block = if !vertical {
+            cur.width.max(1)
+        } else if !repeat && r + 1 >= cur.height as usize {
+            cur.height.max(1)
+        } else {
+            (4 * r).clamp(32, 256) as u32
+        };
         let (lines, n) = if vertical { (cur.width, cur.height) } else { (cur.height, cur.width) };
         let mut p = Params::default();
         p.u[0] = [r as u32, repeat as u32, block, 0];
@@ -649,7 +642,7 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 (sw * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
                 (octaves - octaves.floor()) as f32,
             ];
-            p.f[1] = [ox as f32, oy as f32, sr, cr];
+            p.f[1] = [effectcraft_effects::noise_offset_px(ox), effectcraft_effects::noise_offset_px(oy), sr, cr];
             p.f[2] = [
                 f("evolution") as f32 / 360.0,
                 f("blend") as f32 / 100.0,

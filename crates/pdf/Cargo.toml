@@ -11,7 +11,7 @@ workspace = true
 
 [dependencies]
 craft-ps = { workspace = true }
-craft-pdf.workspace = true
+craft-pdf = { workspace = true, features = ["fonts"] }
 # The PDF a VectorCraft document carries (Create PDF-Compatible File).
 craft-doc = { workspace = true }
 effectcraft-svg = { workspace = true }
