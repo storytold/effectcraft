@@ -102,6 +102,15 @@ fn cc_composite_defaults_come_from_the_file() {
     assert_eq!(v(&g, "topLayer"), Value::Layer(None));
 }
 
+/// A Top Layer set to None (a stored layer id 0) arrives as the explicit None, which renders the
+/// original as an unset Top Layer does.
+#[test]
+fn cc_composite_top_layer_none_is_the_explicit_none() {
+    let (g, r) = run(&cc_composite(vec![(1, 0.0)]), "ec.channel.cccomposite");
+    assert_eq!(losses(&r, LossCategory::Effects, "CS Composite"), Vec::<String>::new());
+    assert_eq!(v(&g.expect("imported"), "topLayer"), Value::Layer(Some(effectcraft_project::NO_LAYER)));
+}
+
 /// A Transfer Mode EffectCraft's Source Composite does not have is reported, and In Front used.
 #[test]
 fn cc_composite_unknown_transfer_mode_is_reported() {

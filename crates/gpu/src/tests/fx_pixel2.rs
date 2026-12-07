@@ -171,6 +171,8 @@ fn composites_and_colour() {
         effect_case("ec.channel.cccomposite", &[("compositeOriginal", e(m)), ("opacity", n(70.0))]);
     }
     effect_case("ec.channel.cccomposite", &[("compositeOriginal", e(4)), ("rgbOnly", on())]);
+    // An explicit None (an imported Top Layer set to None) stays on the GPU, like an unset one.
+    effect_case("ec.channel.cccomposite", &[("topLayer", Value::Layer(Some(effectcraft_project::NO_LAYER))), ("compositeOriginal", e(5))]);
     effect_case("ec.color.colorlink", &[]);
     effect_case("ec.color.colorlink", &[("sampleSource", e(2)), ("clip", n(10.0)), ("blendingMode", e(3)), ("opacity", n(60.0))]);
     effect_case("ec.color.colorlink", &[("sampleSource", e(1)), ("blendingMode", e(11)), ("stencilOriginalAlpha", off())]);
