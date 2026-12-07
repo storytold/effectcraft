@@ -5,6 +5,10 @@ name: FreeBSD
 # The VM build is slow, so it runs nightly on main and on pushes to `release`, not on every pull
 # request: a drifted dependency still shows up within a day, and always before a release ships.
 # PRs that change the FreeBSD workflow or packaging itself still run it.
+#
+# Every run restores the Cargo cache; only Sunday's scheduled run saves it. Each save writes one
+# 2-3.5 GB entry per architecture, and a save every night kept about 5.6 GB of the repository's
+# 10 GB Actions cache changing daily. The nightly restore keeps the weekly entries recently used.
 on:
   push:
     branches: [release]
@@ -14,7 +18,9 @@ on:
       - packaging/freebsd/**
       - packaging/env.sh
   schedule:
-    - cron: "47 2 * * *"
+    # Two lines for one nightly run: Sunday's (the second) is the one that saves the cache.
+    - cron: "47 2 * * 1-6"
+    - cron: "47 2 * * 0"
   workflow_dispatch:
 
 concurrency:
@@ -31,6 +37,8 @@ jobs:
     # Intentionally tracked at @main (not SHA-pinned) so org-wide CI improvements, security fixes, and build optimizations propagate without PR churn across all craftapp repos.
     uses: storytold/craft-common-actions/.github/workflows/freebsd.yml@main
     with:
+      # Restore always; save only on the weekly (Sunday) scheduled run.
+      cache-save: ${{ github.event_name == 'schedule' && github.event.schedule == '47 2 * * 0' }}
       # Serial libtest still accumulates UI process state until the VM runs out of RAM.
       # Keep every test, but release process-owned caches after each one, as the main gate does.
       custom-test-command: |
