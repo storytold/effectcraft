@@ -230,7 +230,7 @@ fn gpu_matches_cpu_normal_mapped_back_faces() {
     for back in [false, true] {
         let s = normal_mapped_quad(back);
         assert!(adv::raster::render(&s).color[16 * 32 + 16][0] > 0.05, "the quad is lit");
-        compare(&s, &g);
+        compare(&s, g);
     }
 }
 
@@ -256,7 +256,7 @@ fn gpu_matches_cpu_shadow_bias_on_normal_mapped_receivers() {
     s.shadow_texels = vec![98.0; 64 * 64];
     let c = adv::raster::render(&s).color[16 * 32 + 16];
     assert!(c[..3].iter().all(|v| v.abs() < 1e-3), "lit through the caster {c:?}");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
@@ -274,7 +274,7 @@ fn gpu_matches_cpu_with_receivers_far_off_the_shadow_maps() {
         }
         let gt = g.raster_3d(&s).expect("gpu raster");
         assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "focal {focal}: every GPU pixel is finite");
-        compare(&s, &g);
+        compare(&s, g);
     }
     // Every map's view moved 100 units along its x at focal `f32::MAX / 400`: on an
     // orthographic map some receivers' map coordinates then lie between `f32::MAX / 8` and
@@ -292,7 +292,7 @@ fn gpu_matches_cpu_with_receivers_far_off_the_shadow_maps() {
     assert!(lattice_overflows, "a receiver's map coordinate is finite and its jitter lattice is not");
     let gt = g.raster_3d(&s).expect("gpu raster");
     assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "light-space x 100: every GPU pixel is finite");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
