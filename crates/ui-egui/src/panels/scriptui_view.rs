@@ -101,20 +101,20 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     let os = w.draw.iter().any(|d| matches!(d, DrawOp::Os));
     if custom && !os {
         if w.kind.is_container() {
-            paint_draw(ui, rect, &w.draw, &t, &*services);
+            paint_draw(ui, id, rect, &w.draw, &t, &*services);
             draw_children(app, ui, origin, win, w, acts);
             return;
         }
         let clickable = matches!(w.kind, WidgetKind::Button | WidgetKind::IconButton | WidgetKind::Checkbox | WidgetKind::RadioButton);
         let r = ui.interact(rect, id, if clickable && w.enabled { Sense::click() } else { Sense::hover() });
-        paint_draw(ui, rect, &w.draw, &t, &*services);
+        paint_draw(ui, id, rect, &w.draw, &t, &*services);
         if tip(r).clicked() && clickable {
             acts.push(Act::Click(win, w.id));
         }
         return;
     }
     if custom && w.kind.is_container() {
-        paint_draw(ui, rect, &w.draw, &t, &*services);
+        paint_draw(ui, id, rect, &w.draw, &t, &*services);
     }
     match w.kind {
         WidgetKind::Group | WidgetKind::Tab | WidgetKind::Window | WidgetKind::TabbedPanel => draw_children(app, ui, origin, win, w, acts),
@@ -132,7 +132,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         WidgetKind::Button | WidgetKind::IconButton => {
             let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, egui::Button::new(&w.text))).inner;
             if let Some(img) = &w.image {
-                paint_image(ui, rect.shrink(3.0), img, &*services);
+                paint_image(ui, id.with("image"), rect.shrink(3.0), img, &*services);
             }
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
@@ -253,13 +253,13 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             }
         }
         WidgetKind::Image | WidgetKind::Unknown => {
-            if !w.image.as_ref().is_some_and(|img| paint_image(ui, rect, img, &*services)) {
+            if !w.image.as_ref().is_some_and(|img| paint_image(ui, id.with("image"), rect, img, &*services)) {
                 ui.painter().rect_stroke(rect, 2.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
             }
         }
     }
     if custom && !w.kind.is_container() {
-        paint_draw(ui, rect, &w.draw, &t, &*services);
+        paint_draw(ui, id, rect, &w.draw, &t, &*services);
     }
 }
 
@@ -270,10 +270,10 @@ fn draw_color(c: &Option<[f32; 4]>, theme: Color32) -> Color32 {
 }
 
 /// Paint an onDraw draw list in `rect` (control coordinates → screen).
-fn paint_draw(ui: &egui::Ui, rect: Rect, ops: &[DrawOp], t: &Tokens, services: &dyn Services) {
+fn paint_draw(ui: &egui::Ui, owner: egui::Id, rect: Rect, ops: &[DrawOp], t: &Tokens, services: &dyn Services) {
     let p = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
     let at = |x: f64, y: f64| rect.min + vec2(x as f32, y as f32);
-    for op in ops {
+    for (index, op) in ops.iter().enumerate() {
         match op {
             DrawOp::Fill { color, path } => {
                 // Any path shape (concave, self-intersecting, with holes): non-zero winding
@@ -302,7 +302,7 @@ fn paint_draw(ui: &egui::Ui, rect: Rect, ops: &[DrawOp], t: &Tokens, services: &
                 p.text(at(*x, *y), Align2::LEFT_TOP, text, Tokens::ui(*size as f32), draw_color(color, t.text));
             }
             DrawOp::Image { image, x, y, w, h } => {
-                let tex = image.as_ref().and_then(|i| image_texture(ui.ctx(), i, services));
+                let tex = image.as_ref().and_then(|i| image_texture(ui.ctx(), owner.with(("draw-image", index)), i, services));
                 let size = match &tex {
                     Some(tx) if *w <= 0.0 || *h <= 0.0 => tx.size_vec2(),
                     _ => vec2(*w as f32, *h as f32),
@@ -322,20 +322,160 @@ fn paint_draw(ui: &egui::Ui, rect: Rect, ops: &[DrawOp], t: &Tokens, services: &
     }
 }
 
-/// A ScriptUIImage as a texture (decoded once and kept; `None` when it can't be read or
-/// decoded).
-fn image_texture(ctx: &egui::Context, img: &ImageRef, services: &dyn Services) -> Option<egui::TextureHandle> {
-    let id = egui::Id::unique(("scriptui-image", img));
-    if let Some(cached) = ctx.data(|d| d.get_temp::<Option<egui::TextureHandle>>(id)) {
-        return cached;
+// These are ScriptUI-wide retained-resource budgets, not raised decoder limits. Reject
+// excess images as placeholders rather than evicting another visible owner's snapshot.
+const MAX_UI_IMAGE_SLOTS: usize = 512;
+const MAX_UI_IMAGE_SOURCE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UI_IMAGE_ENCODED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_UI_IMAGE_TEXTURE_BYTES: usize = 128 * 1024 * 1024;
+
+type ImageCache = std::sync::Arc<std::sync::Mutex<ImageTextures>>;
+
+#[derive(Default)]
+struct ImageTextures {
+    slots: std::collections::HashMap<(egui::ViewportId, egui::Id), ImageSlot>,
+    budget: ImageBudget,
+    // Root input predates immediate children created during that pass. A child painted
+    // during this root pass gets grace until the next root input can report its existence.
+    root_pass: u64,
+}
+
+struct ImageBudget {
+    slots: usize,
+    sources: usize,
+    textures: usize,
+}
+
+impl Default for ImageBudget {
+    fn default() -> Self {
+        Self { slots: MAX_UI_IMAGE_SLOTS, sources: MAX_UI_IMAGE_SOURCE_BYTES, textures: MAX_UI_IMAGE_TEXTURE_BYTES }
     }
-    let tex = img.bytes(services).and_then(|b| decode_ui_image(&b)).map(|d| {
-        let rgba = d.to_rgba8();
-        let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
-        ctx.load_texture(format!("scriptui-image-{}", img.name), ci, egui::TextureOptions::LINEAR)
+}
+
+struct ImageSlot {
+    source: ImageRef,
+    // None is a permanent failure for this source snapshot, not a budget rejection.
+    texture: Option<egui::TextureHandle>,
+    source_bytes: usize,
+    texture_bytes: usize,
+    seen: bool,
+    root_pass: u64,
+}
+
+/// Install once, including when the last ScriptUI window later disappears. The end-pass
+/// sweep releases hidden owners in repainted viewports and closed native viewports.
+/// No context is captured: texture handles retain the texture manager, not the context.
+fn image_cache(ctx: &egui::Context) -> ImageCache {
+    let (cache, first) = ctx.data_mut(|d| {
+        let id = egui::Id::unique("scriptui-image-owners");
+        if let Some(cache) = d.get_temp::<ImageCache>(id) {
+            (cache, false)
+        } else {
+            let cache = ImageCache::default();
+            d.insert_temp(id, cache.clone());
+            (cache, true)
+        }
     });
-    ctx.data_mut(|d| d.insert_temp(id, tex.clone()));
-    tex
+    if first {
+        let begin = cache.clone();
+        ctx.on_begin_pass(
+            "ScriptUI image owners begin",
+            std::sync::Arc::new(move |ui| {
+                if let Ok(mut cache) = begin.lock() {
+                    if ui.ctx().viewport_id() == egui::ViewportId::ROOT {
+                        cache.root_pass = cache.root_pass.wrapping_add(1);
+                    }
+                    for ((viewport, _), slot) in &mut cache.slots {
+                        if *viewport == ui.ctx().viewport_id() {
+                            slot.seen = false;
+                        }
+                    }
+                }
+            }),
+        );
+        let end = cache.clone();
+        ctx.on_end_pass(
+            "ScriptUI image owners end",
+            std::sync::Arc::new(move |ui| {
+                let viewport = ui.ctx().viewport_id();
+                let live_viewports = ui.input(|i| i.raw.viewports.keys().copied().collect::<std::collections::HashSet<_>>());
+                if let Ok(mut cache) = end.lock() {
+                    let root_pass = cache.root_pass;
+                    cache.slots.retain(|(owner_viewport, _), slot| {
+                        (*owner_viewport != viewport || slot.seen)
+                            && (viewport != egui::ViewportId::ROOT || live_viewports.contains(owner_viewport) || slot.root_pass == root_pass)
+                    });
+                }
+            }),
+        );
+    }
+    cache
+}
+
+/// Each widget image and each onDraw operation owns a different mutable texture. Content
+/// equality avoids decoding static images, but never aliases mutable textures across owners.
+fn image_texture(ctx: &egui::Context, owner: egui::Id, img: &ImageRef, services: &dyn Services) -> Option<egui::TextureHandle> {
+    let cache = image_cache(ctx);
+    let mut cache = cache.lock().ok()?;
+    let key = (ctx.viewport_id(), owner);
+    let root_pass = cache.root_pass;
+    if let Some(slot) = cache.slots.get_mut(&key)
+        && slot.source == *img
+    {
+        slot.seen = true;
+        slot.root_pass = root_pass;
+        return slot.texture.clone();
+    }
+    // A superseded source must not survive a failed replacement. Keep only its handle
+    // locally so a successful update can reuse the GPU allocation (including size changes).
+    let old = cache.slots.remove(&key);
+    let source_bytes = img.name.len().checked_add(img.src.as_ref().map_or(0, String::len))?.checked_add(img.data.as_ref().map_or(0, String::len))?;
+    let retained_sources: usize = cache.slots.values().map(|s| s.source_bytes).sum();
+    if cache.slots.len() >= cache.budget.slots
+        || source_bytes > MAX_UI_IMAGE_ENCODED_BYTES
+        || source_bytes > cache.budget.sources.saturating_sub(retained_sources)
+    {
+        return None;
+    }
+    let bytes = img.bytes(services);
+    if bytes.as_ref().is_some_and(|bytes| bytes.len() > MAX_UI_IMAGE_ENCODED_BYTES) {
+        return None;
+    }
+    // Admission has already charged this source and owner. Cache unreadable/invalid
+    // snapshots without pixels; never retain oversized sources or aggregate rejections.
+    cache.slots.insert(key, ImageSlot { source: img.clone(), texture: None, source_bytes, texture_bytes: 0, seen: true, root_pass });
+    let bytes = bytes?;
+    // Header admission precedes pixel decode, RGBA conversion and texture allocation.
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(&bytes)).with_guessed_format().ok()?;
+    reader.limits(ui_image_limits());
+    let (width, height) = match reader.into_dimensions() {
+        Ok(size) => size,
+        Err(image::ImageError::Limits(_)) => {
+            cache.slots.remove(&key);
+            return None;
+        }
+        Err(_) => return None,
+    };
+    if width == 0 || height == 0 || width > MAX_UI_IMAGE_SIDE || height > MAX_UI_IMAGE_SIDE {
+        cache.slots.remove(&key);
+        return None;
+    }
+    let texture_bytes = (width as usize).checked_mul(height as usize)?.checked_mul(4)?;
+    let retained_textures: usize = cache.slots.values().map(|s| s.texture_bytes).sum();
+    if texture_bytes > cache.budget.textures.saturating_sub(retained_textures) {
+        cache.slots.remove(&key);
+        return None;
+    }
+    let rgba = decode_ui_image(&bytes)?.to_rgba8();
+    let ci = egui::ColorImage::from_rgba_unmultiplied([rgba.width() as usize, rgba.height() as usize], rgba.as_raw());
+    let texture = if let Some(mut texture) = old.and_then(|slot| slot.texture) {
+        texture.set(ci, egui::TextureOptions::LINEAR);
+        texture
+    } else {
+        ctx.load_texture("scriptui-image", ci, egui::TextureOptions::LINEAR)
+    };
+    cache.slots.insert(key, ImageSlot { source: img.clone(), texture: Some(texture.clone()), source_bytes, texture_bytes, seen: true, root_pass });
+    Some(texture)
 }
 
 /// The largest side of a ScriptUI image (icons and banners are far smaller).
@@ -345,17 +485,21 @@ const MAX_UI_IMAGE_SIDE: u32 = 4096;
 /// limit, checked from the header before the pixels (and their RGBA copy) are allocated.
 fn decode_ui_image(bytes: &[u8]) -> Option<image::DynamicImage> {
     let mut r = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    r.limits(ui_image_limits());
+    r.decode().ok()
+}
+
+fn ui_image_limits() -> image::Limits {
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(MAX_UI_IMAGE_SIDE);
     limits.max_image_height = Some(MAX_UI_IMAGE_SIDE);
     limits.max_alloc = Some(u64::from(MAX_UI_IMAGE_SIDE) * u64::from(MAX_UI_IMAGE_SIDE) * 16);
-    r.limits(limits);
-    r.decode().ok()
+    limits
 }
 
 /// An image control's or icon button's image, fitted (aspect kept) and centred in `r`.
-fn paint_image(ui: &egui::Ui, r: Rect, img: &ImageRef, services: &dyn Services) -> bool {
-    let Some(tex) = image_texture(ui.ctx(), img, services) else { return false };
+fn paint_image(ui: &egui::Ui, owner: egui::Id, r: Rect, img: &ImageRef, services: &dyn Services) -> bool {
+    let Some(tex) = image_texture(ui.ctx(), owner, img, services) else { return false };
     let s = tex.size_vec2();
     let k = (r.width() / s.x.max(1.0)).min(r.height() / s.y.max(1.0)).min(1.0);
     let dst = Rect::from_center_size(r.center(), s * k);
@@ -785,6 +929,336 @@ pub fn sync_panels(app: &mut EffectcraftApp) {
 mod tests {
     use super::*;
 
+    // Authored in-memory PNG fixtures: solid RGBA pixels, no external assets.
+    fn test_image(width: u32, height: u32, red: u8) -> ImageRef {
+        let pixels = image::RgbaImage::from_pixel(width, height, image::Rgba([red, 37, 19, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut bytes, image::ImageFormat::Png).expect("encode fixture");
+        ImageRef { data: Some(bytes.into_inner().into_iter().map(char::from).collect()), ..Default::default() }
+    }
+
+    fn image_widget(id: u32, image: ImageRef) -> Widget {
+        Widget { id, kind: WidgetKind::Image, image: Some(image), bounds: [0.0, 0.0, 24.0, 24.0], visible: true, enabled: true, ..Default::default() }
+    }
+
+    fn image_app(children: Vec<Widget>) -> EffectcraftApp {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.script_ui.windows.push(ScriptWindow {
+            id: 1,
+            visible: true,
+            title: "test-image-lifetime".into(),
+            root: Widget { kind: WidgetKind::Window, visible: true, bounds: [0.0, 0.0, 100.0, 100.0], children, ..Default::default() },
+            ..Default::default()
+        });
+        app
+    }
+
+    fn image_frame(ctx: &egui::Context, app: &mut EffectcraftApp) -> egui::FullOutput {
+        ctx.run_ui(egui::RawInput::default(), |ui| show_windows(app, ui.ctx()))
+    }
+
+    fn resident_images(ctx: &egui::Context) -> (usize, usize) {
+        let manager = ctx.tex_manager();
+        let manager = manager.read();
+        manager.allocated().filter(|(_, m)| m.name == "scriptui-image").fold((0, 0), |(count, bytes), (_, m)| (count + 1, bytes + m.bytes_used()))
+    }
+
+    fn widget_texture(ctx: &egui::Context, widget: u32) -> egui::TextureId {
+        let cache = image_cache(ctx);
+        let cache = cache.lock().expect("cache");
+        cache
+            .slots
+            .get(&(ctx.viewport_id(), egui::Id::unique(("sui", 1_u32, widget)).with("image")))
+            .expect("widget texture")
+            .texture
+            .as_ref()
+            .expect("valid texture")
+            .id()
+    }
+
+    /// A stream replaces one owner's pixels, not its texture identity or another owner's
+    /// shared original snapshot. Content-keyed retention grows resident count here.
+    #[test]
+    fn changing_images_reuse_the_owner_without_mutating_a_shared_snapshot() {
+        let ctx = egui::Context::default();
+        let original = test_image(2, 2, 10);
+        let mut app = image_app(vec![image_widget(1, original.clone()), image_widget(2, original)]);
+        let mut first = image_frame(&ctx, &mut app);
+        let moving = widget_texture(&ctx, 1);
+        let snapshot = widget_texture(&ctx, 2);
+        assert_ne!(moving, snapshot, "mutable owners must not alias");
+        first.textures_delta.clear();
+        for red in 11..19 {
+            let width = if red % 2 == 0 { 3 } else { 2 };
+            app.session.script_ui.windows[0].root.children[0].image = Some(test_image(width, 2, red));
+            let mut out = image_frame(&ctx, &mut app);
+            assert_eq!(widget_texture(&ctx, 1), moving, "dimension changes reuse the owner too");
+            assert_eq!(widget_texture(&ctx, 2), snapshot);
+            assert_eq!(resident_images(&ctx), (2, (width as usize * 2 + 2 * 2) * 4));
+            let updates: Vec<_> = out
+                .textures_delta
+                .set
+                .iter()
+                .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta)))
+                .filter(|(id, _)| *id == moving || *id == snapshot)
+                .collect();
+            assert_eq!(updates.len(), 1, "the static snapshot has no upload");
+            assert_eq!(updates[0].0, moving);
+            let egui::ImageData::Color(pixels) = &updates[0].1.image;
+            assert_eq!(pixels.pixels[0].r(), red, "updated pixels reach egui, not just cache metadata");
+            out.textures_delta.clear();
+        }
+        let mut unchanged = image_frame(&ctx, &mut app);
+        assert!(!unchanged.textures_delta.set.iter().any(|(id, _)| *id == moving || *id == snapshot), "unchanged images are not decoded/uploaded again");
+        unchanged.textures_delta.clear();
+    }
+
+    /// Multiple drawImage calls in one widget must remain distinct, and unused owners must
+    /// be freed even when show_windows returns early because the last window has closed.
+    #[test]
+    fn hidden_widgets_removed_draw_slots_and_closed_windows_release_textures() {
+        let ctx = egui::Context::default();
+        let op = |red| DrawOp::Image { image: Some(test_image(2, 2, red)), x: 0.0, y: 0.0, w: 2.0, h: 2.0 };
+        let custom = Widget {
+            id: 2,
+            kind: WidgetKind::Image,
+            handlers: vec!["onDraw".into()],
+            draw: vec![op(70), op(90)],
+            visible: true,
+            bounds: [0.0, 0.0, 24.0, 24.0],
+            ..Default::default()
+        };
+        let mut app = image_app(vec![image_widget(1, test_image(2, 2, 10)), custom]);
+        let mut first = image_frame(&ctx, &mut app);
+        let draw_ids: Vec<_> = first
+            .textures_delta
+            .set
+            .iter()
+            .flat_map(|(id, deltas)| deltas.iter().map(move |delta| (*id, delta)))
+            .filter_map(|(id, delta)| {
+                let egui::ImageData::Color(pixels) = &delta.image;
+                matches!(pixels.pixels.first().map(Color32::r), Some(70 | 90)).then_some(id)
+            })
+            .collect();
+        assert_eq!(draw_ids.len(), 2);
+        assert_ne!(draw_ids[0], draw_ids[1], "draw slots cannot share a mutable handle");
+        assert_eq!(resident_images(&ctx), (3, 3 * 2 * 2 * 4));
+        first.textures_delta.clear();
+        app.session.script_ui.windows[0].root.children[0].visible = false;
+        app.session.script_ui.windows[0].root.children[1].draw.pop();
+        let mut hidden = image_frame(&ctx, &mut app);
+        assert_eq!(resident_images(&ctx), (1, 2 * 2 * 4));
+        assert_eq!(hidden.textures_delta.free.len(), 2);
+        hidden.textures_delta.clear();
+        app.session.script_ui.windows.clear();
+        let mut closed = image_frame(&ctx, &mut app);
+        assert_eq!(resident_images(&ctx), (0, 0));
+        assert_eq!(closed.textures_delta.free.len(), 1);
+        closed.textures_delta.clear();
+    }
+
+    /// The aggregate pixel allowance is shared by owners; rejection must not evict or
+    /// mutate another visible image, and a rejected replacement must release its old image.
+    #[test]
+    fn aggregate_admission_preserves_other_owners_and_recovers_after_release() {
+        let ctx = egui::Context::default();
+        image_cache(&ctx).lock().expect("cache").budget.textures = 2 * 2 * 4 * 2;
+        let mut app = image_app(vec![image_widget(1, test_image(2, 2, 10)), image_widget(2, test_image(2, 2, 20)), image_widget(3, test_image(2, 2, 30))]);
+        let mut first = image_frame(&ctx, &mut app);
+        let survivor = widget_texture(&ctx, 2);
+        assert_eq!(resident_images(&ctx), (2, 2 * 2 * 4 * 2));
+        first.textures_delta.clear();
+        app.session.script_ui.windows[0].root.children[0].image = Some(test_image(3, 2, 40));
+        app.session.script_ui.windows[0].root.children[2].visible = false;
+        let mut rejected = image_frame(&ctx, &mut app);
+        assert_eq!(resident_images(&ctx), (1, 2 * 2 * 4));
+        assert_eq!(widget_texture(&ctx, 2), survivor);
+        assert!(!rejected.textures_delta.set.iter().any(|(id, _)| *id == survivor));
+        rejected.textures_delta.clear();
+        app.session.script_ui.windows[0].root.children[0].visible = false;
+        app.session.script_ui.windows[0].root.children[2].visible = true;
+        let mut recovered = image_frame(&ctx, &mut app);
+        assert_eq!(resident_images(&ctx), (2, 2 * 2 * 4 * 2));
+        assert_eq!(widget_texture(&ctx, 2), survivor);
+        recovered.textures_delta.clear();
+    }
+
+    #[derive(Default)]
+    struct CountingServices {
+        files: std::collections::HashMap<String, Vec<u8>>,
+        reads: std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    }
+
+    impl Services for CountingServices {
+        fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+            *self.reads.lock().expect("reads").entry(path.into()).or_default() += 1;
+            self.files.get(path).cloned().ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        }
+
+        fn write_file(&self, _: &str, _: &[u8]) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    impl CountingServices {
+        fn count(&self, path: &str) -> usize {
+            self.reads.lock().expect("reads").get(path).copied().unwrap_or(0)
+        }
+    }
+
+    fn file_image(path: &str) -> ImageRef {
+        ImageRef { src: Some(path.into()), ..Default::default() }
+    }
+
+    #[test]
+    fn failed_snapshots_are_bounded_per_owner_and_changed_sources_retry() {
+        let ctx = egui::Context::default();
+        let mut services = CountingServices::default();
+        let valid = test_image(2, 2, 45).bytes(&services).expect("PNG");
+        // Keep the complete PNG header, but break IDAT's checksum so pixel decode fails.
+        let mut corrupt = valid.clone();
+        let idat = corrupt.windows(4).position(|tag| tag == b"IDAT").expect("PNG IDAT");
+        corrupt[idat + 4] ^= 0xff;
+        assert_eq!(image::ImageReader::new(std::io::Cursor::new(&corrupt)).with_guessed_format().unwrap().into_dimensions().unwrap(), (2, 2));
+        assert!(decode_ui_image(&corrupt).is_none());
+        services.files.insert("corrupt".into(), corrupt);
+        services.files.insert("valid".into(), valid);
+        let a = egui::Id::unique("test-failed-a");
+        let b = egui::Id::unique("test-failed-b");
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(image_texture(ui.ctx(), a, &file_image("missing"), &services).is_none());
+                assert!(image_texture(ui.ctx(), b, &file_image("corrupt"), &services).is_none());
+            });
+            out.textures_delta.clear();
+        }
+        assert_eq!(services.count("missing"), 1);
+        assert_eq!(services.count("corrupt"), 1);
+        assert_eq!(resident_images(&ctx), (0, 0));
+        {
+            let cache = image_cache(&ctx);
+            let cache = cache.lock().unwrap();
+            assert_eq!(cache.slots.len(), 2);
+            assert_eq!(cache.slots.values().map(|s| s.source_bytes).sum::<usize>(), "missing".len() + "corrupt".len());
+        }
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            // Changing one failed source retries without discarding the other owner's failure.
+            assert!(image_texture(ui.ctx(), a, &file_image("valid"), &services).is_some());
+            assert!(image_texture(ui.ctx(), b, &file_image("corrupt"), &services).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(services.count("valid"), 1);
+        assert_eq!(services.count("corrupt"), 1);
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        assert!(image_cache(&ctx).lock().unwrap().slots.is_empty(), "hidden owners release failures too");
+        assert_eq!(resident_images(&ctx), (0, 0));
+
+        // Failures consume both source and owner allowance. Rejections don't become failures.
+        image_cache(&ctx).lock().unwrap().budget.sources = "missing".len();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(image_texture(ui.ctx(), a, &file_image("missing"), &services).is_none());
+            assert!(image_texture(ui.ctx(), b, &file_image("corrupt"), &services).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(services.count("corrupt"), 1, "source rejection precedes IO");
+        assert_eq!(image_cache(&ctx).lock().unwrap().slots.len(), 1);
+        image_cache(&ctx).lock().unwrap().budget.sources = MAX_UI_IMAGE_SOURCE_BYTES;
+        image_cache(&ctx).lock().unwrap().budget.slots = 1;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(image_texture(ui.ctx(), a, &file_image("missing"), &services).is_none());
+            assert!(image_texture(ui.ctx(), b, &file_image("corrupt"), &services).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(services.count("corrupt"), 1, "owner rejection precedes IO");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+        out.textures_delta.clear();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(image_texture(ui.ctx(), b, &file_image("corrupt"), &services).is_none());
+        });
+        out.textures_delta.clear();
+        assert_eq!(services.count("corrupt"), 2, "budget rejection remains retryable after release");
+    }
+
+    #[test]
+    fn pixel_budget_rejection_retries_file_without_negative_caching() {
+        let ctx = egui::Context::default();
+        let mut services = CountingServices::default();
+        services.files.insert("valid".into(), test_image(2, 2, 45).bytes(&services).unwrap());
+        image_cache(&ctx).lock().unwrap().budget.textures = 0;
+        let owner = egui::Id::unique("test-pixel-retry");
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(image_texture(ui.ctx(), owner, &file_image("valid"), &services).is_none());
+        });
+        out.textures_delta.clear();
+        assert!(image_cache(&ctx).lock().unwrap().slots.is_empty());
+        image_cache(&ctx).lock().unwrap().budget.textures = 16;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            assert!(image_texture(ui.ctx(), owner, &file_image("valid"), &services).is_some());
+        });
+        out.textures_delta.clear();
+        assert_eq!(services.count("valid"), 2);
+        assert_eq!(resident_images(&ctx), (1, 16));
+
+        services.files.insert("oversized".into(), vec![0; MAX_UI_IMAGE_ENCODED_BYTES + 1]);
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert!(image_texture(ui.ctx(), owner, &file_image("oversized"), &services).is_none());
+            });
+            out.textures_delta.clear();
+            assert!(image_cache(&ctx).lock().unwrap().slots.is_empty(), "oversized input retains neither source nor texture");
+        }
+        assert_eq!(services.count("oversized"), 2);
+        assert_eq!(resident_images(&ctx), (0, 0));
+    }
+
+    #[test]
+    fn immediate_child_snapshot_survives_stale_parent_then_closed_child_is_released() {
+        // Isolate egui's thread-local renderer from the test runner's other contexts.
+        std::thread::spawn(|| {
+            let ctx = egui::Context::default();
+            ctx.set_embed_viewports(false);
+            egui::Context::set_immediate_viewport_renderer(|ctx, mut viewport| {
+                let mut input = egui::RawInput { viewport_id: viewport.ids.this, ..Default::default() };
+                input.viewports.insert(viewport.ids.this, egui::ViewportInfo { parent: Some(viewport.ids.parent), ..Default::default() });
+                let mut out = ctx.run_ui(input, |ui| (viewport.viewport_ui_cb)(ui));
+                out.textures_delta.clear();
+            });
+            let services = CountingServices::default();
+            let image = test_image(2, 2, 91);
+            let child = egui::ViewportId::from_hash_of("test-image-child");
+            let owner = egui::Id::unique("test-child-image");
+            let mut snapshot = None;
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                assert_eq!(ui.input(|i| i.raw.viewports.len()), 1);
+                ui.ctx().show_viewport_immediate(child, egui::ViewportBuilder::default(), |ui, class| {
+                    assert!(class == egui::ViewportClass::Immediate);
+                    snapshot = Some(image_texture(ui.ctx(), owner, &image, &services).unwrap().id());
+                });
+            });
+            let snapshot = snapshot.unwrap();
+            assert!(!out.textures_delta.free.contains(&snapshot));
+            out.textures_delta.clear();
+            assert_eq!(resident_images(&ctx), (1, 16), "parent end cannot free a newly painted child");
+            assert_eq!(image_cache(&ctx).lock().unwrap().slots[&(child, owner)].texture.as_ref().unwrap().id(), snapshot);
+
+            // An idle but live native viewport retains its bounded snapshot without a UI pass.
+            let mut input = egui::RawInput::default();
+            input.viewports.insert(child, egui::ViewportInfo { parent: Some(egui::ViewportId::ROOT), ..Default::default() });
+            let mut out = ctx.run_ui(input, |_| {});
+            out.textures_delta.clear();
+            assert_eq!(resident_images(&ctx), (1, 16));
+            // Next authoritative root input omits the closed child: grace must not leak it.
+            let mut out = ctx.run_ui(egui::RawInput::default(), |_| {});
+            assert!(out.textures_delta.free.contains(&snapshot));
+            out.textures_delta.clear();
+            assert_eq!(resident_images(&ctx), (0, 0));
+            assert!(image_cache(&ctx).lock().unwrap().slots.is_empty());
+        })
+        .join()
+        .expect("viewport regression thread");
+    }
+
     const DOCK: egui::Vec2 = egui::vec2(300.0, 200.0);
 
     /// Twelve frames of a ScriptUI panel docked in `dock`, with the app's solid scroll bars
@@ -873,7 +1347,7 @@ mod tests {
         ];
         let t = Tokens::for_kind(crate::theme::ThemeKind::Dark);
         let mut out = egui::Context::default().run_ui(egui::RawInput::default(), |ui| {
-            paint_draw(ui, Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), &ops, &t, &effectcraft_engine::FsServices);
+            paint_draw(ui, egui::Id::unique("draw-colours"), Rect::from_min_size(pos2(0.0, 0.0), vec2(50.0, 50.0)), &ops, &t, &effectcraft_engine::FsServices);
         });
         out.textures_delta.clear();
         let want = Color32::from_rgb(43, 43, 43);
@@ -887,5 +1361,68 @@ mod tests {
             }
         }
         assert!(fill && stroke && text, "fill {fill}, stroke {stroke}, text {text}");
+    }
+}
+
+// Authored, synthetic in-memory pixels; exercises the real frontend without a GPU.
+#[cfg(test)]
+mod image_lifetime_regression {
+    use super::*;
+
+    fn frame(ctx: &egui::Context, app: &mut EffectcraftApp) {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| show_windows(app, ui.ctx()));
+        output.textures_delta.clear();
+    }
+
+    fn image(red: u8) -> ImageRef {
+        let pixels = image::RgbaImage::from_pixel(2, 2, image::Rgba([red, 37, 19, 255]));
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(pixels).write_to(&mut bytes, image::ImageFormat::Png).expect("encode authored fixture");
+        ImageRef { data: Some(bytes.into_inner().into_iter().map(char::from).collect()), ..Default::default() }
+    }
+
+    fn resident_images(ctx: &egui::Context) -> usize {
+        ctx.tex_manager().read().allocated().filter(|(_, metadata)| metadata.name.starts_with("scriptui-image")).count()
+    }
+
+    /// Replacing one widget's image must not retain every historical image. This uses the
+    /// same widget/window APIs on the unfixed host, so its failure is behavioral, not a
+    /// missing new cache helper or a compilation failure.
+    #[test]
+    fn changing_image_widget_does_not_accumulate_historical_textures() {
+        let ctx = egui::Context::default();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.script_ui.windows.push(ScriptWindow {
+            id: 1,
+            visible: true,
+            title: "test-image-residency".into(),
+            root: Widget {
+                kind: WidgetKind::Window,
+                visible: true,
+                bounds: [0.0, 0.0, 100.0, 100.0],
+                children: vec![Widget {
+                    id: 1,
+                    kind: WidgetKind::Image,
+                    image: Some(image(10)),
+                    bounds: [0.0, 0.0, 24.0, 24.0],
+                    visible: true,
+                    enabled: true,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        frame(&ctx, &mut app);
+        let first = resident_images(&ctx);
+        assert!(first > 0, "fixture must paint a real image before measuring residency");
+        for red in 11..27 {
+            app.session.script_ui.windows[0].root.children[0].image = Some(image(red));
+            frame(&ctx, &mut app);
+            assert!(resident_images(&ctx) <= first, "replacing one visible image retained a historical texture");
+        }
+        app.session.script_ui.windows.clear();
+        frame(&ctx, &mut app);
+        assert_eq!(resident_images(&ctx), 0, "closing the last image window must release its textures");
     }
 }
