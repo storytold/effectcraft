@@ -2862,6 +2862,20 @@ mod tests {
         assert!(started.elapsed() < WAIT_LIMIT);
     }
 
+    /// #4195: the shared decoders poll `craft_media_source::cancel`; `cancellable` must install
+    /// that context too (FilmCraft re-exports the same flag, so this guards the aliasing).
+    #[test]
+    fn cancellable_sets_the_shared_decoder_cancel_context() {
+        let pool = MediaPool::new();
+        let cancel = Arc::new(AtomicBool::new(true));
+        let (mut film, mut craft) = (false, false);
+        pool.cancellable(&cancel, &mut || {
+            film = filmcraft_media::cancel::cancelled();
+            craft = craft_media_source::cancel::cancelled();
+        });
+        assert!(film && craft, "both names see the request's flag");
+    }
+
     /// #3269: a whole still kept for a second size is kept within its own cap, and not after
     /// the frame cache has moved on.
     #[test]
@@ -2909,13 +2923,13 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let (calls, inner) = (calls.clone(), Arc::downgrade(&pool.inner));
-            // The first decode (of the old file) waits for a request to join it (2 s at most)
+            // The first decode (of the old file) waits for a request to join it (300 ms at most)
             // and answers with a black picture; later ones decode the file.
             *lock(&pool.inner.gate) = Some(Arc::new(move || {
                 if calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return None;
                 }
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
                 while inner.upgrade().is_some_and(|i| i.waiting.load(Ordering::SeqCst) < 1) && std::time::Instant::now() < until {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }

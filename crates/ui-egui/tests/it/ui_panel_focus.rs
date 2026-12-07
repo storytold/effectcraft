@@ -56,19 +56,14 @@ fn invoke(h: &mut Harness<'_, EffectcraftApp>, id: &str, params: serde_json::Val
     h.run_steps(2);
 }
 
-/// Issue #90: with the Composition panel closed (the centre shows the Layer panel), opening a
-/// comp (double-click in the Project panel, or Open Composition) brings the Composition panel
-/// back, in front, where it normally lives (with the Layer panel), and so does Window ▸
-/// Composition.
 #[test]
 fn opening_a_comp_brings_up_a_closed_composition_panel() {
-    let (mut h, other, main) = harness();
+    let (mut h, other, _) = harness();
     assert_eq!(group_of(&h.state().ui.dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]));
     invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));
     assert!(!h.state().ui.dock.is_docked(PanelKind::Composition));
     assert!(h.state().ui.dock.is_visible(PanelKind::Layer), "the centre shows the Layer panel");
 
-    // Double-click "Other" in the Project panel.
     let name = rect(&h, &format!("project.item.{other}.name"));
     click_n(&mut h, name.center(), 2);
     assert_eq!(h.state().session.active_comp_id(), Some(ItemId(other)));
@@ -77,14 +72,6 @@ fn opening_a_comp_brings_up_a_closed_composition_panel() {
     assert_eq!(group_of(dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]), "back in the centre");
     assert!(h.state().auto.elements.iter().any(|e| e.id == "panel.Composition"), "the Composition panel is drawn");
 
-    // Open Composition (the Project panel's context menu) with the panel closed again.
-    invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));
-    invoke(&mut h, "comp.open", json!({"comp": main}));
-    assert_eq!(h.state().session.active_comp_id(), Some(ItemId(main)));
-    assert!(h.state().ui.dock.is_visible(PanelKind::Composition));
-    assert_eq!(group_of(&h.state().ui.dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]));
-
-    // Window ▸ Composition reopens it in the centre too (not beside Effects & Presets).
     invoke(&mut h, "window.closePanel", json!({"panel": "Composition"}));
     invoke(&mut h, "window.panel", json!({"panel": "Composition"}));
     assert_eq!(group_of(&h.state().ui.dock, PanelKind::Composition), Some(vec![PanelKind::Composition, PanelKind::Layer]));

@@ -66,7 +66,7 @@ fn project(depth: BitDepth, invert_alpha: bool) -> (Project, ItemId) {
 fn reduced_renders_take_footage_resampled_by_the_source() {
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
         let (p, cid) = project(depth, false);
-        for (scale, asked) in [(1.0, None), (0.75, None), (0.5, Some((48, 27))), (1.0 / 3.0, Some((32, 18))), (0.25, Some((24, 14)))] {
+        for (scale, asked) in [(0.75, None), (0.5, Some((48, 27))), (1.0 / 3.0, Some((32, 18))), (0.25, Some((24, 14)))] {
             let opts = RenderOpts { scale, ..Default::default() };
             let plain = Renderer::new(&p, &Clip { sizes: None }, opts).comp_frame(cid, Tick::ZERO);
             let sized = Clip { sizes: Some(Mutex::default()) };

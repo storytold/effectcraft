@@ -13,7 +13,7 @@ use effectcraft_color::rgb_to_hsl;
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, op, rgb};
 
 /// Compute entry points in `fx_tone.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxt_point"];
@@ -97,10 +97,6 @@ fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, &p, GBuf { img: out, ..b }, None)
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
 /// Hue/Saturation with colour ranges (Channel Control); Master and Colorize alone run in the
 /// base `pointwise` kernel.
 pub(crate) fn hue_saturation(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -148,12 +144,6 @@ pub(crate) fn levels(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         data.extend([cb as u32 as f32, cw as u32 as f32]);
     }
     run(e, &op(15), b, Some(data))
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 fn run(e: &mut Enc, p: &Params, b: GBuf, data: Option<Vec<f32>>) -> Option<GBuf> {
@@ -353,6 +343,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = [offs[0], offs[1], offs[2], 0.0];
         }
         "ec.color.cckernel" => {
+            if f("blendWithOriginal") > 0.0 {
+                // Blend w. Original runs on the CPU.
+                return None;
+            }
             let k = ["k1", "k2", "k3", "k4", "k5", "k6", "k7", "k8", "k9"].map(f);
             let (scale, offset) = (f("scale"), f("offset"));
             let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
@@ -398,6 +392,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             data = Some(d);
         }
         "ec.color.cccolorneutralizer" => {
+            if pr.e("view") != 0 {
+                // The Correction view runs on the CPU.
+                return None;
+            }
             let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
             for (i, (u, bal)) in pairs.iter().enumerate() {
                 let (u, v) = (pr.color(u), pr.color(bal));

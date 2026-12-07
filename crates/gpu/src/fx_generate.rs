@@ -90,9 +90,13 @@ pub(crate) fn gen_mode(i: u32) -> u32 {
     }
 }
 
-// ---------------------------------------------------------------- blurs
+// blurs
 
 fn radial_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a Random Seed; the CPU effect renders it.
+    if ctx.params.f("randomSeed").round() != 0.0 {
+        return None;
+    }
     let amt = ctx.params.f("amount");
     let zoom = ctx.params.e("type") == 1;
     let c = b.to_px(ctx.params.v2("center"));
@@ -181,7 +185,7 @@ fn camera_lens(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- transitions
+// transitions
 
 /// Linear Wipe (`effects::misc::linear_wipe`): the hard matte at `lo + completion·(hi − lo)`
 /// blurred by Feather with the layer's edges repeated, or the legacy linear ramp.
@@ -311,7 +315,7 @@ fn gradient_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- generate
+// generate
 
 fn cell_pattern(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -390,8 +394,6 @@ fn four_color(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[8] = [k as f32, jitter, ctx.params.f("opacity") as f32 / 100.0, 0.0];
     run(e, "gen_fourcolor", &p, b, None, None)
 }
-
-// ---------------------------------------------------------------- noise
 
 fn noise(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let amt = ctx.params.f("amount") as f32 / 100.0;

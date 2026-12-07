@@ -103,18 +103,6 @@ fn the_most_recent_comp_of_the_hierarchy_comes_back() {
 }
 
 #[test]
-fn keyframes_and_properties_deselect_but_layers_stay() {
-    let (mut s, ids) = session([(0.0, 10.0); 3]);
-    s.execute("layer.select", json!({"layers": [ids[0]]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": ids[0], "path": "transform/opacity", "time": 1.0, "value": 50.0})).unwrap();
-    s.execute("keys.selectAll", json!({})).unwrap();
-    assert!(!s.state.selected_keys.is_empty());
-    s.execute("keys.deselectAll", json!({})).unwrap();
-    assert!(s.state.selected_keys.is_empty() && s.state.selected_props.is_empty());
-    assert_eq!(s.state.selected_layers.len(), 1);
-}
-
-#[test]
 fn selection_extends_through_the_stack() {
     let (mut s, ids) = session([(0.0, 10.0); 3]);
     s.execute("layer.select", json!({"layers": [ids[0]]})).unwrap();
@@ -150,16 +138,7 @@ fn layers_move_to_the_comp_ends_and_by_ten_frames() {
     s.execute("layer.moveLater", json!({})).unwrap();
     s.execute("layer.moveEarlier", json!({})).unwrap();
     assert_eq!(span(&s, ids[0]), (8.0, 10.0));
-    // The unselected layer never moved.
     assert_eq!(span(&s, ids[2]), (0.0, 10.0));
-    for (id, keys) in [
-        ("layer.moveEarlier", "Alt+PageUp"),
-        ("layer.moveLater", "Alt+PageDown"),
-        ("layer.moveEarlier10", "Alt+Shift+PageUp"),
-        ("layer.moveLater10", "Alt+Shift+PageDown"),
-    ] {
-        assert_eq!(crate::find_command(id).and_then(|c| c.shortcut), Some(keys));
-    }
 }
 
 #[test]

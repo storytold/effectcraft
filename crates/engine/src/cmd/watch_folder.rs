@@ -15,6 +15,7 @@ use effectcraft_project::render_queue::RenderStatus;
 use serde_json::{Value, json};
 
 use super::{CommandSpec, always, bad, str_p};
+use crate::render_queue::unix_now;
 use crate::{Result, Session, cmd};
 
 /// The status file of a project.
@@ -52,14 +53,10 @@ fn write_status(path: &Path, v: &Value) {
     let _ = std::fs::write(status_path(path), serde_json::to_vec_pretty(v).unwrap_or_default());
 }
 
-fn now() -> u64 {
-    web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
-}
-
 /// Render one project (in its own session sharing `host`'s services) and write its status.
 fn render_project(host: &Session, path: &Path) -> Value {
     let name = path.to_string_lossy().to_string();
-    write_status(path, &json!({"project": name, "state": "rendering", "started": now()}));
+    write_status(path, &json!({"project": name, "state": "rendering", "started": unix_now()}));
     let mut s = Session { services: host.services.clone(), footage: host.footage.clone(), expr: host.expr.clone(), ..Default::default() };
     s.importer = host.importer.clone();
     s.exporter = host.exporter.clone();
@@ -100,7 +97,7 @@ fn render_project(host: &Session, path: &Path) -> Value {
         Err(e) => json!({"state": "failed", "error": e, "items": []}),
     };
     v["project"] = json!(name);
-    v["finished"] = json!(now());
+    v["finished"] = json!(unix_now());
     write_status(path, &v);
     v
 }

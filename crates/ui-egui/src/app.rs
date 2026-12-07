@@ -3,6 +3,11 @@ use super::hooks::Hooks;
 use super::state::{FrameWindow, PlaybackPass, ShotTarget};
 use super::*;
 
+/// How long one tick runs control requests before the window paints again
+/// ([`EffectcraftApp::control_budget`]): a tenth of a second, so a script's quick requests run
+/// in one tick and a backlog of slow ones still lets the window answer.
+const CONTROL_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
+
 mod clipboard;
 mod files;
 mod frame;
@@ -69,7 +74,15 @@ impl EffectcraftApp {
             synthetic_in_flight_events: vec![],
             last_viewer_scale: None,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input: None,
+            agent_pending: 0,
+            agent_in_flight: false,
+            agent_waiters: vec![],
             deferred: vec![],
+            control_backlog: vec![],
+            control_budget: CONTROL_BUDGET,
             synthetic: vec![],
             forwarded: ForwardedInput::default(),
             input_waiters: vec![],
@@ -104,6 +117,8 @@ impl EffectcraftApp {
             gpu_failure_applied: None,
             footage_watcher: None,
             footage_watch_key: None,
+            project_watcher: None,
+            project_reload_pending: None,
             lut_watcher: None,
             lut_generation: effectcraft_engine::lut_reload::generation(),
             purges: 0,
@@ -123,6 +138,8 @@ impl EffectcraftApp {
             applied_prefs: None,
             recovery: None,
             dock_rects: vec![],
+            held_keys: vec![],
+            tab_traversal: false,
             native_viewports: vec![],
             unpublished_viewports: vec![],
             pending_panel_raise: None,
@@ -153,10 +170,28 @@ impl EffectcraftApp {
         self.control_rx = Some(rx);
         self
     }
+
+    /// Lets agents into this window while the ArtCraft Launcher's switch names EffectCraft.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the Agents page of Settings.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
+    }
 }
 
 impl eframe::App for EffectcraftApp {
     fn on_exit(&mut self) {
+        // The frame workers must be off the GPU before `main` returns (see `Frames::shutdown`).
+        #[cfg(not(target_arch = "wasm32"))]
+        while !self.frames.shutdown(std::time::Duration::from_secs(5)) {
+            log::warn!("waiting for frame renders to stop before GPU teardown");
+        }
         self.save_workspace_state();
         // Clean exit: no crash recovery next launch (unless the graphics device was lost with
         // unsaved changes, which are in the auto-save it offers).
@@ -181,6 +216,7 @@ impl eframe::App for EffectcraftApp {
         if self.fonts_ready {
             self.feed_synthetic(raw_input);
         }
+        crate::menus::hold_mini_flowchart_keys(self, ctx, raw_input);
         if pointer_wrap::prepare_input(ctx, raw_input, injected) {
             self.session.history.merge_key = None;
         }

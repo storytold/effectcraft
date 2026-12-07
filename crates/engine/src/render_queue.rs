@@ -254,6 +254,12 @@ pub struct RenderJob {
 }
 
 impl RenderJob {
+    /// A job record with no local thread or worker, sharing `shared`: lets a host (or a test
+    /// built without an exporter) hold an active job without rendering.
+    pub fn detached(shared: Arc<JobShared>) -> Self {
+        Self { shared, thread: None, remote: None }
+    }
+
     pub fn is_finished(&self) -> bool {
         lock(&self.shared.state).finished
     }
@@ -357,7 +363,7 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 

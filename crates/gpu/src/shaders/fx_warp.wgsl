@@ -186,11 +186,12 @@ fn fxw_bendit(@builtin(global_invocation_id) gid: vec3<u32>) {
     let th = atan2(lx, -dy);
     let dd = lx * lx + ly * ly - 2.0 * ly * rho;
     let w_arc = -dd / (rho + sqrt(max(rho * rho + dd, 0.0)));
+    // The rigid end covers the arc where bends beyond half a turn overlap.
     var cand: array<vec3<f32>, 3>;
-    cand[0] = vec3<f32>(rho * th, w_arc, select(0.0, 1.0, th >= 0.0 && th <= beta));
+    cand[1] = vec3<f32>(rho * th, w_arc, select(0.0, 1.0, th >= 0.0 && th <= beta));
     let e = vec2<f32>(lx, ly) - pe;
     let u2 = dot(e, t);
-    cand[1] = vec3<f32>(l + u2, dot(e, nn), select(0.0, 1.0, u2 >= 0.0));
+    cand[0] = vec3<f32>(l + u2, dot(e, nn), select(0.0, 1.0, u2 >= 0.0));
     cand[2] = vec3<f32>(lx, ly, select(0.0, 1.0, lx < 0.0 && P.u[0].y != 0u));
     for (var i = 0; i < 3; i++) {
         let c = cand[i];
@@ -238,7 +239,8 @@ fn fxw_pageturn(@builtin(global_invocation_id) gid: vec3<u32>) {
         cand[3] = vec4<f32>(d, 0.0, 1.0, 1.0);
     } else {
         let a = asin_p(clamp(d / r, -1.0, 1.0));
-        cand[1] = vec4<f32>(FXW_PI * r - r * a, 1.0, 0.6 + 0.4 * cos(a), 1.0);
+        // Meet the flat back's 0.9 shade at the seam, avoiding a brightness step.
+        cand[1] = vec4<f32>(FXW_PI * r - r * a, 1.0, 0.6 + 0.3 * cos(a), 1.0);
         let psi = a / (0.5 * FXW_PI);
         cand[2] = vec4<f32>(r * a, 0.0, 1.0 - 0.4 * psi * (0.5 + 0.5 * ldot), 1.0);
     }

@@ -57,9 +57,17 @@ fn a_movie_export_reports_where_the_time_went() {
     assert!(t.encoder.contains("H.264") && t.encoder.contains("software"), "{}", t.encoder);
 
     let line = t.summary();
-    for part in
-        ["export took", "30 frames", "frames/s", "overlap", "rendering frames", "encoder", "writing output", "Compositor: Software Rendering", "Encoder: H.264"]
-    {
+    for part in [
+        "export took",
+        "30 frames",
+        "frames/s",
+        "overlap",
+        "rendering frames",
+        "encoder",
+        "writing output",
+        "Initial compositor: Software Rendering",
+        "Encoder: H.264",
+    ] {
         assert!(line.contains(part), "{part:?} missing from {line}");
     }
     // The render log carries the same line.
@@ -115,6 +123,23 @@ fn gif_and_webm_time_the_stages_they_have() {
     assert!(e <= t.wall_seconds && w <= t.wall_seconds && t.render_seconds <= t.wall_seconds, "{t:?}");
 }
 
+/// #3732 review: delivering the finished file is writing time in both WebM paths (VP9 and AV1):
+/// for a sink, a share or a slow disk it is where the time goes. The sink here takes 200 ms.
+#[test]
+fn a_slow_sink_counts_as_writing_time_in_both_webm_paths() {
+    use effectcraft_export::render_queue::WebmVideoCodec;
+    let (p, cid) = project();
+    let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let sink: &Sink = &|_: &str, _: Vec<u8>| std::thread::sleep(std::time::Duration::from_millis(200));
+    for codec in [WebmVideoCodec::Vp9, WebmVideoCodec::Av1] {
+        let mut webm = OutputModule::for_format(OutputFormat::WebM);
+        webm.webm_codec = codec;
+        let t = export(&job_of(&p, cid, &settings, &webm, "/out/slow.webm", sink), &mut |_| true).expect("webm").timing;
+        let write = t.write_seconds.expect("write time");
+        assert!(write >= 0.19, "{codec:?}: the sink's 200 ms are writing time, got {write} s");
+    }
+}
+
 /// #3724 review: a failed export's render log carries the timing line too (with the compositor
 /// that ran), not only a finished one's.
 #[test]
@@ -138,17 +163,14 @@ fn a_failed_export_logs_its_timing_line_too() {
 /// folder, so opening the output file fails; the log next to it names the writing stage.
 #[test]
 fn a_failed_write_keeps_its_time_in_the_log() {
-    use effectcraft_export::render_queue::WebmVideoCodec;
     let (p, cid) = project();
     let settings = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
     let dir = tempfile::tempdir().expect("temp dir");
     let vp9 = OutputModule::for_format(OutputFormat::WebM);
-    let av1 = OutputModule { webm_codec: WebmVideoCodec::Av1, ..OutputModule::for_format(OutputFormat::WebM) };
     let cases = [
         ("h264.mp4", OutputModule::for_format(OutputFormat::H264), "writing output"),
         ("anim.gif", OutputModule::for_format(OutputFormat::Gif), "encoding and writing output measured together"),
         ("vp9.webm", vp9, "writing output"),
-        ("av1.webm", av1, "writing output"),
         ("wave.wav", OutputModule::for_format(OutputFormat::Wav), "writing output"),
         ("aiff.aiff", OutputModule::for_format(OutputFormat::Aiff), "writing output"),
     ];
@@ -189,11 +211,14 @@ fn a_stopped_export_has_a_summary_without_a_frame_count() {
     let t = effectcraft_export::render_queue::RenderTiming {
         wall_seconds: 2.0,
         render_seconds: 1.5,
-        renderer: "Software Rendering (x)".into(),
+        renderer: "GPU Acceleration (x)".into(),
+        gpu_fallback_frames: 3,
         encoder: "H.264".into(),
         ..Default::default()
     };
     let line = t.summary_of_unfinished("stopped");
     assert!(line.starts_with("export stopped after 2.00 s. Busy time per stage"), "{line}");
     assert!(!line.contains("frames/s"), "{line}");
+    // (#3732 review) the frames that fell back are counted without a total the stop doesn't know
+    assert!(line.contains("Later GPU fallback: 3 frames rendered on the CPU after the GPU became unavailable"), "{line}");
 }

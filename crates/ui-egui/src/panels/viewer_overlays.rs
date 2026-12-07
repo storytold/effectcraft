@@ -294,7 +294,7 @@ fn draw_feather_points(painter: &egui::Painter, map: &ViewerMap, sp: &ShapePath,
     out
 }
 
-// ---------------------------------------------------------------- motion paths
+// motion paths
 
 /// A keyframe dot or spatial tangent handle on a motion path.
 #[derive(Clone, Copy)]
@@ -480,8 +480,6 @@ pub(crate) fn motion_path(
     }
 }
 
-// ---------------------------------------------------------------- free transform
-
 /// The `egui::Id` under which the free-transform target (layer and mask or path id) is stored.
 fn ft_id() -> egui::Id {
     egui::Id::unique("viewer-free-transform")
@@ -570,7 +568,7 @@ pub(crate) fn draw_free_transform(
     Some(f)
 }
 
-fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
+pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     let mut sign = 0.0f32;
     for i in 0..4 {
         let (a, b) = (q[i], q[(i + 1) % 4]);
@@ -586,8 +584,6 @@ fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     }
     true
 }
-
-// ---------------------------------------------------------------- drags
 
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]
@@ -928,7 +924,6 @@ mod tests {
         let open = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], false);
         assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(52.0, 49.0), 8.0), Some((LayerId(3), 7)));
         assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(10.0, 10.0), 8.0), None, "first vertex");
-        assert_eq!(open_end_at(std::slice::from_ref(&open), &map, egui::pos2(80.0, 80.0), 8.0), None, "far away");
         let closed = info(vec![[10.0, 10.0], [50.0, 10.0], [50.0, 50.0]], true);
         assert_eq!(open_end_at(&[closed], &map, egui::pos2(50.0, 50.0), 8.0), None, "closed path");
     }

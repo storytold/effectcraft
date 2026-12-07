@@ -176,11 +176,40 @@ pub(super) fn no_params(p: &Value) -> bool {
     p.as_object().is_none_or(|m| m.is_empty())
 }
 
+/// Add to Render Queue without parameters while the Project panel has focus queues the comps
+/// selected there, all of them, rather than the active comp (#3726).
+fn selected_comps(app: &EffectcraftApp, params: Value) -> Value {
+    if !no_params(&params) || app.ui.focused != PanelKind::Project {
+        return params;
+    }
+    let s = &app.session;
+    let comps: Vec<u64> = s.state.project_selection.iter().filter(|i| s.project.comp(**i).is_some()).map(|i| i.0).collect();
+    match comps[..] {
+        [] => params,
+        [comp] => json!({"comp": comp}),
+        _ => json!({"comps": comps}),
+    }
+}
+
 /// `{"comp": id}` and nothing else: Composition Settings opens on that comp instead of
 /// applying no settings to it.
 fn only_comp(p: &Value) -> Option<effectcraft_engine::project::ItemId> {
     let m = p.as_object().filter(|m| m.len() == 1)?;
     m.get("comp")?.as_u64().map(effectcraft_engine::project::ItemId)
+}
+
+/// `agents.settings`: the agent settings and the link's state, or with params, saves them. Only the
+/// person may change them: an agent's request or input (`Session::command_gate`) is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
+    let changes = params.as_object().is_some_and(|p| !p.is_empty());
+    if changes && app.session.command_gate.is_some() {
+        return Err("Agents can't change the agent settings: only the person can, in Settings › AI Agents.".into());
+    }
+    match app.agents.as_mut() {
+        Some(agents) => agents.command(params),
+        None => Err("This window doesn't take agents (a Nightly session, or one without a settings folder).".into()),
+    }
 }
 
 /// Whether [`invoke`]'s result says the command waits on a dialog (a guard or a form deferred it
@@ -192,6 +221,15 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == crate::agents::SETTINGS_COMMAND {
+        return agent_settings(app, &params);
+    }
+    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+    // check, so it is checked here; engine ids are checked when they run.
+    if effectcraft_engine::find_command(id).is_none() {
+        app.session.check_gate(id, &params)?;
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
@@ -275,9 +313,10 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         return invoke(app, ctx, "project.delete", json!({}));
     }
     if id == "edit.clear" && params.as_object().is_some_and(|p| p.is_empty()) && app.ui.focused == PanelKind::RenderQueue {
-        let selected = ctx.data(|d| d.get_temp::<(Vec<u64>, Option<u64>)>(egui::Id::unique("rq-ui"))).and_then(|(_, id)| id);
-        return match selected {
-            Some(item) => run_engine(app, ctx, "renderQueue.remove", json!({"item": item})),
+        let order: Vec<u64> = app.session.project.render_queue.iter().map(|i| i.id).collect();
+        let selected = crate::panels::render_queue::Selection::read(ctx).in_order(&order);
+        return match selected.first() {
+            Some(_) => run_engine(app, ctx, "renderQueue.remove", json!({"items": selected})),
             None => Err("select a Render Queue item first".into()),
         };
     }
@@ -716,6 +755,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 return app.session.execute(id, p).map_err(|e| e.to_string());
             }
             if id == "renderQueue.add" {
+                let params = selected_comps(app, params);
                 let r = app.session.execute(id, params).map_err(|e| e.to_string());
                 match &r {
                     Ok(_) => app.show_panel(PanelKind::RenderQueue),
@@ -732,25 +772,6 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             }
             if crate::panels::dialogs::open_form(app, id, &params) {
                 return Ok(json!({"dialog": id}));
-            }
-            if id == "renderQueue.render" && params.get("wait").is_none() {
-                // The UI renders in the background; the panel shows progress.
-                let mut p = params.clone();
-                if let Some(m) = p.as_object_mut() {
-                    m.insert("wait".into(), json!(false));
-                } else {
-                    p = json!({"wait": false});
-                }
-                app.show_panel(PanelKind::RenderQueue);
-                return app.session.execute(id, p).map_err(|e| e.to_string());
-            }
-            if id == "renderQueue.add" {
-                let r = app.session.execute(id, params).map_err(|e| e.to_string());
-                match &r {
-                    Ok(_) => app.show_panel(PanelKind::RenderQueue),
-                    Err(e) => app.ui.status = e.clone(),
-                }
-                return r;
             }
             // An effect added to a layer (Effect menu, Last Effect, dropped on a layer) brings
             // up Effect Controls on that layer, as in After Effects.

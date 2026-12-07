@@ -231,10 +231,6 @@ impl EssentialGraphics {
             },
         }
     }
-    /// The control exposing property `prop` of `layer`, if any.
-    pub fn control_for(&self, layer: LayerId, prop: Uid) -> Option<&EgControl> {
-        self.flat().into_iter().find(|c| matches!(c.kind, EgKind::Property { layer: l, prop: p, .. } if l == layer && p == prop))
-    }
     /// The control exposing property `prop` of `layer` as `as_type` (`None` = its natural
     /// control): a property can have one control of each kind (Source Text as Text and Font).
     pub fn control_for_as(&self, layer: LayerId, prop: Uid, as_type: Option<ControlType>) -> Option<&EgControl> {
@@ -843,6 +839,23 @@ fn offset_layer(l: &mut Layer, o: u64) {
     group(&mut l.props, o, false);
 }
 
+/// The items the media controls of an instance layer show: its replacement media, or the source
+/// comp's own media where it overrides nothing.
+pub fn instance_media(layer: &Layer) -> Vec<ItemId> {
+    let mut out = vec![];
+    if let Some(g) = group(layer) {
+        g.walk("", &mut |_, p| {
+            if matches!(p.ui, ParamUi::Hidden)
+                && control_of(&p.match_id).is_some()
+                && let Value::Scalar(x) = p.value
+            {
+                out.push(ItemId(x as u64));
+            }
+        });
+    }
+    out
+}
+
 /// The items `comp` needs (itself, nested comps, footage, solids), transitively.
 pub fn dependencies(project: &Project, comp: ItemId) -> Vec<ItemId> {
     let mut out = vec![];
@@ -858,17 +871,7 @@ pub fn dependencies(project: &Project, comp: ItemId) -> Vec<ItemId> {
                 if let Some(i) = l.source.item() {
                     stack.push(i);
                 }
-                // Media replacement candidates referenced by instances inside.
-                if let Some(g) = group(l) {
-                    g.walk("", &mut |_, p| {
-                        if matches!(p.ui, ParamUi::Hidden)
-                            && control_of(&p.match_id).is_some()
-                            && let Value::Scalar(x) = p.value
-                        {
-                            stack.push(ItemId(x as u64));
-                        }
-                    });
-                }
+                stack.extend(instance_media(l));
             }
         }
     }
