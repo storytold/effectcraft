@@ -114,9 +114,11 @@ temporary worktree of the base tree (the merge-base of REV, default `origin/main
 replaces the test code with the branch's: files under a `tests/` directory or named `tests.rs`, and
 in other Rust files every top-level `#[cfg(test)]` item (test modules and test-only hooks). The
 rest of the code stays as on the base. It runs only the `#[test]` functions the branch adds or
-changes and prints how each did there:
+changes, first on `HEAD` and then on that tree, and prints how each did. Test files keep their
+exact bytes, so binary fixtures arrive intact.
 
-- **proven** (exit 0): at least one of them fails without the fix;
+- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix (one that
+  fails on both, a flaky or isolation-sensitive test, counts as not run);
 - **skipped** (exit 0): the branch changes only tests and docs;
 - **not proven** (exit 1): all of them pass without the fix, or the branch adds no test;
 - **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
