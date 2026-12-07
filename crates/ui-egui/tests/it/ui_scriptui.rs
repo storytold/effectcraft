@@ -208,6 +208,52 @@ fn ease_presets_panel_layout_sliders_and_side_switch() {
     assert_eq!(pressed(&h), [false, true, false], "clicking the pressed side keeps it");
 }
 
+/// PR #4359 review (accessibility): in the Ease Presets panel every slider and number field has a
+/// name that starts with its visible label ("Out Influence", "Out Influence value"), and the
+/// In / Out / Both buttons are buttons with a toggled state (the pressed one on) described by
+/// the "Ease" label.
+#[test]
+fn ease_presets_panel_exposes_names_roles_and_toggle_state() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::NodeT;
+    let mut h = harness();
+    h.state_mut().session.execute("window.scriptPanel", json!({"name": "Ease Presets.jsx"})).unwrap();
+    h.run_steps(3);
+    let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Ease Presets.jsx").unwrap().id;
+    h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
+    h.run_steps(3);
+    let nodes = |h: &Harness<'_, EffectcraftApp>| {
+        h.root()
+            .children_recursive()
+            .map(|n| n.accesskit_node())
+            .map(|a| (a.role(), a.label().unwrap_or_default(), a.toggled(), a.description().unwrap_or_default()))
+            .collect::<Vec<_>>()
+    };
+    let all = nodes(&h);
+    for label in ["Out Influence", "Out Speed", "In Influence", "In Speed"] {
+        assert!(all.iter().any(|(r, l, ..)| *r == Role::Slider && l == label), "a slider named {label}: {all:?}");
+        let number = all.iter().filter(|(_, l, ..)| *l == format!("{label} value")).count();
+        assert_eq!(number, 1, "one number field named {label} value");
+    }
+    for (role, name, ..) in &all {
+        if matches!(role, Role::Slider) {
+            assert!(!name.trim().is_empty(), "every slider has a name");
+        }
+    }
+    let toggle = |all: &[(Role, String, Option<Toggled>, String)], m: &str| {
+        all.iter().find(|(r, l, ..)| *r == Role::Button && l == m).cloned().unwrap_or_else(|| panic!("no toggle {m}"))
+    };
+    for m in ["In", "Out", "Both"] {
+        let (_, _, state, desc) = toggle(&all, m);
+        assert_eq!(state, Some(if m == "Both" { Toggled::True } else { Toggled::False }), "{m}");
+        assert_eq!(desc, "Ease", "{m} is described by the Ease label");
+    }
+    click(&mut h, &format!("scriptui.{panel}.modeOut"));
+    let all = nodes(&h);
+    assert_eq!(toggle(&all, "Out").2, Some(Toggled::True));
+    assert_eq!(toggle(&all, "Both").2, Some(Toggled::False));
+}
+
 /// ScriptUI default buttons (`defaultElement`, or a dialog's `ok` button) and toggle icon buttons
 /// (`properties: {toggle: true}`): clicking a toggle flips its value.
 #[test]

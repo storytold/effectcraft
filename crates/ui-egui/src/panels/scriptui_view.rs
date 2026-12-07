@@ -15,6 +15,7 @@ use egui::{Align2, Color32, Rect, Sense, Stroke, StrokeKind, UiBuilder, pos2, ve
 use serde_json::{Value, json};
 
 use crate::EffectcraftApp;
+use crate::a11y;
 use crate::dock::{PanelKind, WorkspaceExt as _};
 use crate::theme::Tokens;
 
@@ -95,7 +96,10 @@ fn register(app: &mut EffectcraftApp, win: u32, w: &Widget, rect: Rect) {
 }
 
 /// Draw `w`'s children (and, for containers, their children) at `origin` + bounds.
-fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, acts: &mut Vec<Act>) {
+///
+/// `group` is the label the container sits under (the statictext before it in its own parent, ""
+/// when none): it names a segmented row of toggle buttons for assistive technology.
+fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, group: &str, acts: &mut Vec<Act>) {
     let t = app.tokens;
     if w.kind == WidgetKind::TabbedPanel {
         // Tab headers (hidden tabs have none; the rest keep their index in `children`, which
@@ -127,7 +131,7 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
         }
         ui.painter().rect_stroke(Rect::from_min_max(pos2(r.min.x, r.min.y + 22.0), r.max), 3.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
         if let Some(tab) = w.children.get(w.active_tab).filter(|t| t.visible) {
-            draw_children(app, ui, origin, win, tab, acts);
+            draw_children(app, ui, origin, win, tab, group, acts);
         }
         return;
     }
@@ -139,10 +143,64 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
     };
     let segmented = row && w.spacing == Some(0.0);
     let toggle = |c: Option<&&Widget>| segmented && c.is_some_and(|c| c.toggle && c.fixed_bounds.is_none());
+    // A control is named from the statictext before it in its container (the visible label); the
+    // second control after one (a number next to its slider) is "<label> value".
+    let mut label = String::new();
+    let mut used = false;
     for (i, c) in visible.iter().enumerate() {
         let join = if toggle(Some(c)) { [i > 0 && toggle(visible.get(i.wrapping_sub(1))), toggle(visible.get(i + 1))] } else { [false; 2] };
-        draw_widget(app, ui, origin, win, c, join, acts);
+        if c.kind == WidgetKind::StaticText {
+            label = c.text.clone();
+            used = false;
+        }
+        let lead = if label.is_empty() { group } else { &label };
+        let name = match c.kind {
+            WidgetKind::Slider | WidgetKind::Scrollbar | WidgetKind::EditText => {
+                let base = if !lead.is_empty() {
+                    lead
+                } else if !c.help_tip.is_empty() {
+                    &c.help_tip
+                } else {
+                    &c.name
+                };
+                let named = if used && !lead.is_empty() { format!("{base} {}", tr("value")) } else { base.to_string() };
+                used = true;
+                named
+            }
+            _ => String::new(),
+        };
+        draw_widget(app, ui, origin, win, c, Names { name: &name, group: lead, join }, acts);
     }
+}
+
+/// A toggle button's role and pressed state for assistive technology, described by the label of
+/// the row it sits in.
+fn expose_toggle(r: &egui::Response, w: &Widget, group: &str) {
+    if !w.toggle {
+        return;
+    }
+    if group.is_empty() {
+        a11y::toggle_button(r, &w.text, w.checked);
+    } else {
+        a11y::choice_button(r, &w.text, group, w.checked);
+    }
+}
+
+/// Name a slider or field after its visible label (nothing when it has none).
+fn expose_name(r: &egui::Response, name: &str) {
+    if !name.is_empty() {
+        a11y::name(r, name);
+    }
+}
+
+/// How a control is announced: `name` (the visible label before it, for sliders and fields) and
+/// `group` (the label its container sits under, for a segmented switch).
+#[derive(Clone, Copy)]
+struct Names<'a> {
+    name: &'a str,
+    group: &'a str,
+    /// Whether a toggle button is joined to its left / right neighbour.
+    join: [bool; 2],
 }
 
 /// Draws ScriptUI widget `w` of window `win` at its bounds offset by `origin`, registering it for
@@ -152,7 +210,7 @@ fn draw_children(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2
 /// [`perform`]; while a field or slider is in use its live value lives in egui temp data.
 /// `join` says whether a toggle button is joined to its left / right neighbour (square corners
 /// there: a segmented control).
-fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, join: [bool; 2], acts: &mut Vec<Act>) {
+fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, win: u32, w: &Widget, names: Names, acts: &mut Vec<Act>) {
     let t = app.tokens;
     let services = app.session.services.clone();
     let rect = rect_of(origin, w.bounds);
@@ -166,7 +224,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     if custom && !os {
         if w.kind.is_container() {
             paint_draw(ui, rect, &w.draw, &t, &*services);
-            draw_children(app, ui, origin, win, w, acts);
+            draw_children(app, ui, origin, win, w, names.group, acts);
             return;
         }
         let clickable = matches!(w.kind, WidgetKind::Button | WidgetKind::IconButton | WidgetKind::Checkbox | WidgetKind::RadioButton);
@@ -181,7 +239,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
         paint_draw(ui, rect, &w.draw, &t, &*services);
     }
     match w.kind {
-        WidgetKind::Group | WidgetKind::Tab | WidgetKind::Window | WidgetKind::TabbedPanel => draw_children(app, ui, origin, win, w, acts),
+        WidgetKind::Group | WidgetKind::Tab | WidgetKind::Window | WidgetKind::TabbedPanel => draw_children(app, ui, origin, win, w, names.group, acts),
         WidgetKind::Panel => {
             let p = ui.painter();
             p.rect_stroke(rect.shrink(1.0), 4.0, Stroke::new(1.0, t.field_border), StrokeKind::Inside);
@@ -191,19 +249,20 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 p.rect_filled(Rect::from_min_size(at - vec2(3.0, 0.0), g.size() + vec2(6.0, 0.0)), 0.0, t.panel_bg);
                 p.galley(at, g, t.text_dim);
             }
-            draw_children(app, ui, origin, win, w, acts);
+            draw_children(app, ui, origin, win, w, names.group, acts);
         }
         WidgetKind::Button | WidgetKind::IconButton => {
             // A label too long for its button is cut short, never wrapped (ScriptUI buttons are one line).
             let r = ui
                 .add_enabled_ui(w.enabled, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
-                    ui.put(rect, script_button(ui, w, join, &t))
+                    ui.put(rect, script_button(ui, w, names.join, &t))
                 })
                 .inner;
             if let Some(img) = &w.image {
                 paint_image(ui, rect.shrink(3.0), img, &*services);
             }
+            expose_toggle(&r, w, names.group);
             if tip(r).clicked() {
                 acts.push(Act::Click(win, w.id));
             }
@@ -227,6 +286,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let te = te.id(id).interactive(!w.read_only).font(Tokens::ui(12.0));
             let r = ui.add_enabled_ui(w.enabled, |ui| ui.put(rect, te)).inner;
             let r = tip(r);
+            expose_name(&r, names.name);
             // Live updates already sent the text: the commit still runs onChange.
             let dirty_id = id.with("dirty");
             let dirty = ui.data(|d| d.get_temp::<bool>(dirty_id)).unwrap_or(false);
@@ -267,6 +327,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
                 })
                 .inner;
             let r = tip(r);
+            expose_name(&r, names.name);
             if r.has_focus() {
                 note_focus(ui, win, Focus::Edit);
             }
@@ -785,7 +846,7 @@ pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
             .show(ctx, |ui| {
                 let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
                 clear_focus(ui, w.id);
-                draw_children(app, ui, rect.min, w.id, &w.root, &mut acts);
+                draw_children(app, ui, rect.min, w.id, &w.root, "", &mut acts);
                 mouse_events(ui, rect.min, rect, w.id, &w.root, w.modal || !blocked, &mut acts);
                 if w.modal || !blocked {
                     // Only the topmost modal takes Enter when nothing has focus.
@@ -828,7 +889,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     let window = vec2(w.root.bounds[2] as f32, w.root.bounds[3] as f32);
     panel_scroll(ui, ("scriptui-panel", id), rect.size(), window, |ui, r| {
         clear_focus(ui, id);
-        draw_children(app, ui, r.min, id, &w.root, &mut acts);
+        draw_children(app, ui, r.min, id, &w.root, "", &mut acts);
         mouse_events(ui, r.min, r.intersect(ui.clip_rect()), id, &w.root, !modal, &mut acts);
         if !modal {
             enter_default(ui, id, &w.root, false, &mut acts);
