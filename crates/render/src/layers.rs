@@ -244,28 +244,30 @@ impl<'a> Renderer<'a> {
     }
 
     /// Placement samples for a shape whose transform is baked before composition-space
-    /// effects. A returning path can agree at the content probe's first/middle/last times;
-    /// inspect every bounded shutter sample without changing source or mask sampling.
+    /// effects. Probe returning paths independently of the preferred sample count, then use
+    /// the ordinary adaptive range without changing source or mask sampling.
     pub(crate) fn effect_source_times(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Vec<Tick>> {
         if self.paired_effect_source_for(ctx, layer).is_some() {
             return None;
         }
-        if let Some(times) = self.content_times(ctx, layer) {
-            return Some(times);
-        }
+        let content = self.content_times(ctx, layer);
         if !ctx.effects_in_comp(layer) || !self.mb_on(ctx, layer) {
-            return None;
+            return content;
         }
         let sh = self.shutter(ctx);
         if sh.angle <= 0.0 {
-            return None;
+            return content;
         }
-        let n = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
-        let times: Vec<Tick> = (0..n).map(|i| self.outer_at(ctx, sh.offset(i, n)).1).collect();
-        let matrix = |t| ctx.at(t).layer_to_comp(layer).0.0;
-        let first = matrix(*times.first()?);
-        let moves = times.iter().skip(1).any(|t| matrix(*t) != first);
-        moves.then_some(times)
+        let preferred = if self.opts.draft { 4 } else { (sh.samples as usize).clamp(2, 64) };
+        let probes = preferred.max(SHUTTER_PROBES);
+        let matrix = |i| ctx.at(self.outer_at(ctx, sh.offset(i, probes)).1).layer_to_comp(layer).0.0;
+        let first = matrix(0);
+        if !(1..probes).any(|i| matrix(i) != first) {
+            return content;
+        }
+        let source = self.masked_source(ctx, layer)?;
+        let samples = if self.opts.draft { 4 } else { adaptive_samples(self.paired_effect_travel(ctx, layer, &source), sh.samples, sh.limit) };
+        Some((0..samples).map(|i| self.outer_at(ctx, sh.offset(i, samples)).1).collect())
     }
 
     /// Whether a comp-space shape effect needs child and collapsed-ancestor motion sampled together.
@@ -283,7 +285,9 @@ impl<'a> Renderer<'a> {
         if shutter.angle <= 0.0 {
             return false;
         }
-        let samples = if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize };
+        // Preferred endpoints alone can agree after a full excursion. Keep at least the
+        // bounded travel probes, while retaining finer preferred-time detection too.
+        let samples = (if self.opts.draft { 4 } else { shutter.samples.clamp(2, 64) as usize }).max(SHUTTER_PROBES);
         let (first_outer, first_time) = self.outer_at(ctx, shutter.offset(0, samples));
         let first_child = ctx.at(first_time).layer_to_comp(layer).0;
         let mut child_moves = false;
@@ -415,6 +419,7 @@ impl<'a> Renderer<'a> {
     /// The paired source can cross a composition-space effect field even when child and ancestor transforms
     /// cancel in the final image. Count that traversal too, at the output scale and at each probed ancestor scale.
     /// Keeping ancestor-only travel also preserves the density of the previous placement sampler.
+    /// The same field traversal sizes unpaired sampling when only the child moves.
     fn paired_effect_travel(&self, ctx: &EvalCtx, layer: &Layer, buf: &Buf) -> f64 {
         let shutter = self.shutter(ctx);
         let placements: [(Mat3, Mat3); SHUTTER_PROBES] = std::array::from_fn(|i| {

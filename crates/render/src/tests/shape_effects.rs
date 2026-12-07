@@ -283,13 +283,19 @@ fn returning_transform_scene(parented: bool, excursion: f64) -> (Project, ItemId
 fn sharp_shutter_average(project: &Project, comp_id: ItemId, time: Tick) -> Image {
     let comp = project.comp(comp_id).unwrap();
     let mut result = Image::new(comp.width, comp.height);
+    let sampler = Renderer::new(project, &NoFootage, RenderOpts::default());
+    let ctx = sampler.eval_ctx(comp_id, time).unwrap();
+    let times = sampler.effect_source_times(&ctx, &ctx.comp.layers[0]).unwrap();
+    // Compare complete sharp renders at the selected times, including the adaptive range.
+    // The independent travel/cap regressions below check which samples must be selected.
+    assert!(times.len() >= comp.motion_blur_samples as usize);
+    let weight = 1.0 / times.len() as f32;
     let renderer = Renderer::new(project, &NoFootage, RenderOpts { motion_blur: false, ..Default::default() });
-    for i in 0..9 {
-        let at = time + Tick::from_seconds_f64((i as f64 / 8.0 - 0.5) / 30.0);
+    for at in times {
         let frame = renderer.comp_frame(comp_id, at);
         for (dst, src) in result.data.iter_mut().zip(frame.data) {
             for c in 0..4 {
-                dst[c] += src[c] / 9.0;
+                dst[c] += src[c] * weight;
             }
         }
     }
@@ -497,4 +503,76 @@ fn paired_shape_effect_density_keeps_effect_traversal_when_transforms_cancel() {
     eprintln!("paired cancelled traversal: actual={actual:?}, dense={dense}, endpoints={endpoints}");
     assert!(actual[3] > 0.99, "cancelling transforms keep the source opaque");
     assert!((actual[0] - dense).abs() < 0.02, "stationary geometry still needs effect-field samples: {actual:?}, dense {dense}, endpoints {endpoints}");
+}
+
+#[test]
+fn unpaired_shape_effect_sampling_adapts_to_travel_and_keeps_the_configured_cap() {
+    let (mut project, comp_id, time) = returning_transform_scene(false, 40.0);
+    let half = Tick::from_seconds_f64(0.5 / 30.0);
+    let comp = project.comp_mut(comp_id).unwrap();
+    comp.motion_blur_samples = 2;
+    comp.motion_blur_adaptive_limit = 128;
+    comp.layers[0].props.prop_mut("transform/position").unwrap().keys =
+        vec![Keyframe::new(time - half, Value::Vec3([50.0, 50.0, 0.0])), Keyframe::new(time + half, Value::Vec3([150.0, 50.0, 0.0]))];
+    let count = |project: &Project| {
+        let renderer = Renderer::new(project, &NoFootage, RenderOpts::default());
+        let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+        renderer.effect_source_times(&ctx, &ctx.comp.layers[0]).unwrap().len()
+    };
+    assert!((65..=128).contains(&count(&project)), "fast unpaired motion needs the adaptive range beyond 64");
+    let actual = render_frame(&project, comp_id, time, 1.0);
+    assert!((85..116).all(|x| actual.get(x, 50)[3] > 0.3), "the interior trail must have no endpoint-sampling holes");
+    project.comp_mut(comp_id).unwrap().motion_blur_adaptive_limit = 16;
+    assert_eq!(count(&project), 16, "the configured adaptive cap is retained");
+}
+
+#[test]
+fn unpaired_shape_effect_two_sample_preference_detects_returning_motion() {
+    for parented in [false, true] {
+        let (mut project, comp_id, time) = returning_transform_scene(parented, 40.0);
+        let comp = project.comp_mut(comp_id).unwrap();
+        comp.motion_blur_samples = 2;
+        comp.motion_blur_adaptive_limit = 128;
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+        let times = renderer.effect_source_times(&ctx, &ctx.comp.layers[0]);
+        assert!(times.as_ref().is_some_and(|times| times.len() > 2), "equal shutter endpoints do not make the returning path static");
+        assert!(render_frame(&project, comp_id, time, 1.0).get(45, 50)[3] > 0.01, "the excursion leaves a visible trail");
+    }
+}
+
+#[test]
+fn paired_shape_effect_two_sample_preference_detects_returning_child_and_outer() {
+    let (mut project, comp_id, time) = paired_motion_scene(1.0);
+    let LayerSource::Comp { item: inner_id } = project.comp(comp_id).unwrap().layers[0].source else { panic!("precomp fixture") };
+    let keys = |base, excursion, y| {
+        [-0.5, -0.25, 0.0, 0.25, 0.5]
+            .into_iter()
+            .zip([0.0, excursion, 0.0, -excursion, 0.0])
+            .map(|(fraction, x)| Keyframe::new(time + Tick::from_seconds_f64(fraction / 30.0), Value::Vec3([base + x, y, 0.0])))
+            .collect()
+    };
+    let inner = project.comp_mut(inner_id).unwrap();
+    inner.motion_blur_samples = 2;
+    inner.motion_blur_adaptive_limit = 128;
+    inner.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(100.0, 40.0, 50.0);
+    let outer = project.comp_mut(comp_id).unwrap();
+    outer.motion_blur_samples = 2;
+    outer.motion_blur_adaptive_limit = 128;
+    outer.layers[0].props.prop_mut("transform/position").unwrap().keys = keys(0.0, 10.0, 0.0);
+    assert!(paired_sample_count(&project, comp_id, time) > 2, "returning paths still enter the correlated adaptive sampler");
+}
+
+#[test]
+fn returning_shape_effect_nine_sample_preference_reaches_the_explicit_cap() {
+    // Match the returning GPU reference's preferred count, excursions and explicit cap.
+    for parented in [false, true] {
+        for excursion in [10.0, 27.0] {
+            let (mut project, comp_id, time) = returning_transform_scene(parented, excursion);
+            project.comp_mut(comp_id).unwrap().motion_blur_adaptive_limit = 16;
+            let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+            let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+            assert_eq!(renderer.effect_source_times(&ctx, &ctx.comp.layers[0]).unwrap().len(), 16);
+        }
+    }
 }

@@ -43,11 +43,12 @@ fn scene(parented: bool, excursion: f64) -> (Scene, Tick) {
 fn expected(s: &Scene, time: Tick) -> Image {
     let mut out = Image::new(s.comp.width, s.comp.height);
     let r = Renderer::new(&s.p, &Pattern, RenderOpts { motion_blur: false, ..Default::default() });
-    for i in 0..9 {
-        let image = r.comp_frame_cpu(s.cid, time + Tick::from_seconds_f64((i as f64 / 8.0 - 0.5) / 30.0));
+    // The returning fixtures travel beyond their explicit 16-sample adaptive cap.
+    for i in 0..16 {
+        let image = r.comp_frame_cpu(s.cid, time + Tick::from_seconds_f64((i as f64 / 15.0 - 0.5) / 30.0));
         for (dst, src) in out.data.iter_mut().zip(image.data) {
             for c in 0..4 {
-                dst[c] += src[c] / 9.0;
+                dst[c] += src[c] / 16.0;
             }
         }
     }
@@ -68,7 +69,9 @@ fn returning_shape_transform_effects_keep_native_cpu_gpu_motion_blur_and_cache()
     for parented in [false, true] {
         let cache = LayerCache::default();
         for excursion in [10.0, 27.0] {
-            let (s, time) = scene(parented, excursion);
+            let (mut s, time) = scene(parented, excursion);
+            // Keep the nine preferred probes that exposed returning paths; adaptation reaches this cap.
+            s.p.comp_mut(s.cid).unwrap().motion_blur_adaptive_limit = 16;
             let mut cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..Default::default() });
             cpu.cache = Some(&cache);
             let image = cpu.comp_frame_cpu(s.cid, time);
