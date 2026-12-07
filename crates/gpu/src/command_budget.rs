@@ -11,8 +11,8 @@
 use std::sync::{Condvar, Mutex, PoisonError};
 
 /// Command buffers that tracked encoders may hold between finish and submit. Below the 4096
-/// wgpu-hal allows, with room for the encoders that record a few commands without taking a
-/// share (uploads, readbacks, the viewer).
+/// wgpu-hal allows, with room for the work that takes no share (the viewer's display pass and
+/// the empty `queue.submit([])` calls).
 const BUDGET: usize = 3200;
 
 /// The device-wide count of command buffers between finish and submit.

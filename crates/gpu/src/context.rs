@@ -1987,7 +1987,7 @@ impl<'g> Enc<'g> {
         }
     }
 
-    /// Dispatches recorded since the last submit.
+    /// Steps (dispatches, copies, mip passes) recorded since the last submit.
     #[cfg(test)]
     pub(crate) fn pending_dispatches(&self) -> usize {
         self.pending
