@@ -1032,12 +1032,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let order: Vec<u64> = queue.iter().map(|i| i.id).collect();
     let picked = sel.in_order(&order);
 
-    // ---------------------------------------------------------- Current Render strip
+    // Current Render strip
     let top = Rect::from_min_size(rect.min, vec2(rect.width(), TOP_H));
     p.rect_filled(top, 0.0, t.tl_ruler_bg);
     current_render_strip(app, ui, &p, top, &rq, &mut actions);
 
-    // ---------------------------------------------------------- column header
+    // column header
     let head = Rect::from_min_size(pos2(rect.min.x, top.max.y), vec2(rect.width(), HEAD_H));
     // (The scroll begins here for the columns: they line up with the items, clear of its bar.)
     let list = Rect::from_min_max(pos2(rect.min.x, head.max.y), pos2(rect.max.x, rect.max.y - FOOT_H));
@@ -1065,7 +1065,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         p.line_segment([pos2(x - 3.0, head.min.y + 4.0), pos2(x - 3.0, head.max.y - 4.0)], Stroke::new(1.0, t.separator));
     }
 
-    // ---------------------------------------------------------- items
+    // items
     let lp = p.with_clip_rect(list);
     let mut y = list.min.y - scroll.offset;
     if queue.is_empty() {
@@ -1220,7 +1220,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         sel = Selection::default();
     }
 
-    // ---------------------------------------------------------- footer
     footer(&p, rect, &rq, &t);
 
     open.retain(|id| queue.iter().any(|i| i.id == *id));

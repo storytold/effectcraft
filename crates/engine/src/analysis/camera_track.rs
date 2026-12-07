@@ -475,8 +475,6 @@ impl Session {
     }
 }
 
-// ---------------------------------------------------------------- solve → composition
-
 /// A tracker's solve placed in its composition.
 pub struct Placed {
     pub solve: Arc<CameraSolve>,

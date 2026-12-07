@@ -251,7 +251,30 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
 }
 
-// ---------------------------------------------------------------- blurs
+/// A same-size per-pixel kernel over `src` (the buffer's size).
+pub(crate) fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
+    let out = e.scratch(src.width, src.height);
+    e.pixels(entry, p, src, aux, &out, data);
+    out
+}
+
+/// A same-size per-pixel kernel over the buffer, with an optional aux image.
+pub(crate) fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, aux, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+/// [`run`] with no aux image.
+pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, None, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+// blurs
 
 /// raster::blur::box_radii.
 pub(crate) fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
@@ -300,12 +323,16 @@ pub(crate) fn gaussian_blur(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repea
     box_passes(e, img, &rx, &ry, repeat)
 }
 
-fn dims_xy(dim: u32) -> (f64, f64) {
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
     match dim {
         1 => (1.0, 0.0),
         2 => (0.0, 1.0),
         _ => (1.0, 1.0),
     }
+}
+
+pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
+    v.map(|x| x as f32)
 }
 
 fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -456,7 +483,7 @@ fn transform(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- per-pixel
+// per-pixel
 
 fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse_natural(ctx.params.s(id)));
@@ -485,8 +512,14 @@ fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
+pub(crate) fn rgb(c: [f32; 4]) -> [f32; 4] {
     [c[0], c[1], c[2], 0.0]
+}
+
+pub(crate) fn op(code: u32) -> Params {
+    let mut p = Params::default();
+    p.u[0][0] = code;
+    p
 }
 
 fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

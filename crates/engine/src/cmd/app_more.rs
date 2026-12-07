@@ -72,8 +72,6 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
     v.get(key).and_then(Value::as_u64).ok_or_else(|| EngineError::Other(format!("expected `{key}` in {v}")))
 }
 
-// ---------------------------------------------------------------- Edit ▸ History
-
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
@@ -101,7 +99,7 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
     if s.history.undo.is_empty() && s.history.redo.is_empty() { Err("nothing to undo".into()) } else { Ok(()) }
 }
 
-// ---------------------------------------------------------------- recent footage / presets
+// recent footage / presets
 
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
@@ -148,7 +146,7 @@ fn clear_recent_presets(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- File menu
+// File menu
 
 fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveCopyAsXml", "missing `path` (.ecprojx)"))?;
@@ -291,7 +289,7 @@ fn execute_file(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"opened": path}))
 }
 
-// ---------------------------------------------------------------- Assign Shortcut to …
+// Assign Shortcut to …
 
 /// The F10 / F11 / F12 (3D views) or Shift+F10 / F11 / F12 (workspaces) slots.
 fn slot_p(p: &Value, cmd: &str, shift: bool) -> Result<String> {
@@ -364,7 +362,7 @@ fn assign_workspace_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     reassign(s, &key, &slot, "window.assignWorkspaceShortcut")
 }
 
-// ---------------------------------------------------------------- Help
+// Help
 
 fn log_file(s: &Session) -> std::path::PathBuf {
     crate::logging::log_path(s.config.as_ref().and_then(|c| c.dir()).as_deref())
@@ -498,7 +496,7 @@ fn report(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-// ---------------------------------------------------------------- Composition ▸ VR
+// Composition ▸ VR
 
 /// Orientation (degrees, AE order) of a camera whose +X, +Y (down) and +Z axes point along the
 /// given world directions: searched over quarter turns, which is all the cube faces need.

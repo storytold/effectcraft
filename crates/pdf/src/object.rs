@@ -351,7 +351,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn hexv(c: u8) -> u8 {
+pub(crate) fn hexv(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,
@@ -391,7 +391,7 @@ pub fn parse_num(w: &[u8]) -> Option<f64> {
     s.parse::<f64>().ok().or_else(|| s.trim_start_matches(['+', '-']).parse::<f64>().ok().map(|v| if s.starts_with('-') { -v } else { v }))
 }
 
-// ------------------------------------------------------------------ filters
+// filters
 
 /// The most bytes one stream filter may decode to. Deflate expands up to about 1000:1, so
 /// unbounded, a few MB of PDF ask for gigabytes and a failed allocation aborts the process. The
@@ -701,8 +701,6 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     }
     Some(out)
 }
-
-// ------------------------------------------------------------------ the file
 
 /// Every indirect object of a PDF file, plus the trailer dictionaries found.
 pub struct File {

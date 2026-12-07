@@ -1,6 +1,6 @@
 use super::Session;
 
-// ---------- enablement ----------
+// enablement
 
 pub fn always(_: &Session) -> std::result::Result<(), String> {
     Ok(())

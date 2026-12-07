@@ -22,7 +22,7 @@ use super::panel_kit as kit;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- Media Browser
+// Media Browser
 
 type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
 type Listing = (f64, Arc<Result<Vec<mb::Entry>, String>>);
@@ -258,7 +258,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-// ---------------------------------------------------------------- Metadata
+// Metadata
 
 fn rows_of(v: &Value) -> Vec<(String, String)> {
     let Some(o) = v.as_object() else { return vec![] };
@@ -341,8 +341,6 @@ pub fn metadata(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += 18.0;
     }
 }
-
-// ---------------------------------------------------------------- Progress
 
 pub fn progress(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let t = app.tokens;

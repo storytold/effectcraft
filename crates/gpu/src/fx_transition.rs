@@ -18,7 +18,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, f4, gaussian_blur, kernel};
 
 /// Compute entry points in `fx_transition.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -95,22 +95,11 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- helpers
-
-/// A same-size per-pixel kernel over `src` (the buffer's size).
-fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
-    let out = e.scratch(src.width, src.height);
-    e.pixels(entry, p, src, aux, &out, data);
-    out
-}
+// helpers
 
 fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
     b.img = kernel(e, entry, p, &b.img, aux, data);
     Some(b)
-}
-
-fn f4(v: [f64; 4]) -> [f32; 4] {
-    v.map(|x| x as f32)
 }
 
 fn rgb(c: [f32; 4], w: f32) -> [f32; 4] {
@@ -164,7 +153,7 @@ fn completion(ctx: &EffectCtx) -> f64 {
     (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0)
 }
 
-// ---------------------------------------------------------------- Block Dissolve (transition.rs)
+// Block Dissolve (transition.rs)
 
 fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let done = completion(ctx) as f32;
@@ -192,7 +181,7 @@ fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_mul", &Params::default(), b, Some(&mask), None)
 }
 
-// ---------------------------------------------------------------- CC Grid Wipe / Radial ScaleWipe / Scale Wipe (transition.rs)
+// CC Grid Wipe / Radial ScaleWipe / Scale Wipe (transition.rs)
 
 /// transition::max_corner_dist.
 fn max_corner_dist(b: &GBuf, c: (f64, f64), metric: impl Fn(f64, f64) -> f64) -> f64 {
@@ -249,7 +238,7 @@ fn scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_scale", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Glass Wipe / Image Wipe / WarpoMatic (transition2.rs)
+// CC Glass Wipe / Image Wipe / WarpoMatic (transition2.rs)
 
 fn glass_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = completion(ctx) as f32;
@@ -322,7 +311,7 @@ fn warpomatic(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_warpo", &p, b, Some(&m), data.as_ref())
 }
 
-// ---------------------------------------------------------------- CC Jaws / Line Sweep / Twister (transition2.rs)
+// CC Jaws / Line Sweep / Twister (transition2.rs)
 
 fn jaws(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let c = completion(ctx);
@@ -389,7 +378,7 @@ fn twister(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_twister", &p, b, back.as_ref(), None)
 }
 
-// ---------------------------------------------------------------- Radial Shadow / CC Cylinder / CC Sphere / CC Spotlight (perspective.rs)
+// Radial Shadow / CC Cylinder / CC Sphere / CC Spotlight (perspective.rs)
 
 fn radial_shadow(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -522,7 +511,7 @@ fn spotlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "ftr_spot", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Environment / 3D Glasses (perspective2.rs)
+// CC Environment / 3D Glasses (perspective2.rs)
 
 fn environment(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Horizontal Pan; the CPU effect renders it.
@@ -575,7 +564,7 @@ fn glasses(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- CC Bender / CC Blobbylize (distort3.rs)
+// CC Bender / CC Blobbylize (distort3.rs)
 
 fn bender(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;

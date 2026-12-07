@@ -15,6 +15,8 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as J;
 
+use crate::yes;
+
 /// A paragraph's original byte and character ranges, excluding its line break.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParagraphRange {
@@ -203,9 +205,6 @@ impl LineJoin {
 
 fn round_join() -> LineJoin {
     LineJoin::Round
-}
-fn yes() -> bool {
-    true
 }
 
 /// Figure style (OpenType `lnum` / `onum`).

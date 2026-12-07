@@ -246,8 +246,6 @@ impl Analyzer {
     }
 }
 
-// ---------------------------------------------------------------- stabilization
-
 /// Stabilization ▸ Result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum StabResult {

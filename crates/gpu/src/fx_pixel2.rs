@@ -18,7 +18,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, gaussian_blur};
+use crate::effects::{GBuf, box_passes, gaussian_blur, run};
 use crate::ops::mode_id;
 
 /// Compute entry points in `fx_pixel2.wgsl`.
@@ -88,14 +88,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
-}
-
 /// A one-value plane (x) of `img` (`fp2_plane` kind / property), softened by util::gauss_plane.
 fn plane(e: &mut Enc, img: &GpuImage, kind: u32, prop: u32, soft: f64) -> GpuImage {
     let mut p = Params::default();
@@ -127,7 +119,7 @@ pub(crate) fn gauss_plane(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64) -> GpuI
     cur
 }
 
-// ---------------------------------------------------------------- blurs (blur2, blur3)
+// blurs (blur2, blur3)
 
 fn cross_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Repeat Edge Pixels; the CPU effect renders it.
@@ -203,7 +195,7 @@ fn grow_bounds(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- per-pixel colour effects
+// per-pixel colour effects
 
 /// channel2::cc_composite's Composite Original modes.
 fn composite_mode(m: u32) -> BlendMode {
@@ -299,7 +291,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_point", &p, b, original.as_ref(), None)
 }
 
-// ---------------------------------------------------------------- CC Block Load (stylize3)
+// CC Block Load (stylize3)
 
 fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let c = (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0);
@@ -337,7 +329,7 @@ fn block_load(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- CC Burn Film (stylize3)
+// CC Burn Film (stylize3)
 
 fn burn_film(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let burn = (ctx.params.f("burn") / 100.0).clamp(0.0, 1.0) as f32;
@@ -356,7 +348,7 @@ fn burn_film(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_burn", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- CC Glass / CC Plastic (stylize3)
+// CC Glass / CC Plastic (stylize3)
 
 fn bump(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Dust or an Ambient Light Color; the CPU effect renders it.
@@ -405,7 +397,7 @@ fn clamp_plane(e: &mut Enc, pl: &GpuImage, lo: f32, hi: f32) -> GpuImage {
     out
 }
 
-// ---------------------------------------------------------------- CC HexTile / CC Mr. Smoothie (stylize3)
+// CC HexTile / CC Mr. Smoothie (stylize3)
 
 fn hextile(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let count = (b.img.width as usize).checked_mul(b.img.height as usize)?;
@@ -440,7 +432,7 @@ fn smoothie(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_smoothie", &p, b, Some(&pl), None)
 }
 
-// ---------------------------------------------------------------- Inner/Outer Key (keying2)
+// Inner/Outer Key (keying2)
 
 fn inner_outer(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let Some(plan) = effectcraft_effects::inner_outer_plan(ctx, &geo(&b)) else { return Some(b) };
@@ -507,7 +499,7 @@ fn inner_outer(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
 }
 
-// ---------------------------------------------------------------- CC Simple Wire Removal (keying2)
+// CC Simple Wire Removal (keying2)
 
 fn wire_removal(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let half = (ctx.params.f("thickness") * b.scale * 0.5).max(0.0);
@@ -535,7 +527,7 @@ fn wire_removal(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fp2_wire", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Basic 3D (obsolete)
+// Basic 3D (obsolete)
 
 fn basic_3d(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let swivel = ctx.params.f("swivel").to_radians();

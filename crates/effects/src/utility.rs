@@ -94,7 +94,7 @@ fn hdr_compression(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6) ----
+// Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6)
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cineon {
@@ -204,7 +204,7 @@ fn cineon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Colour LUTs (.cube) ----
+// Colour LUTs (.cube)
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lut {

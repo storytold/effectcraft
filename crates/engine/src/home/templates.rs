@@ -131,7 +131,7 @@ const BUILTINS: &[Builtin] = &[
     },
 ];
 
-// ------------------------------------------------------------------------- authoring helpers
+// authoring helpers
 
 fn ex(s: &mut Session, c: &str, p: Value) -> Result<Value> {
     s.execute(c, p)
@@ -227,7 +227,7 @@ fn op(v: f64) -> KV {
     KV::Scalar(v)
 }
 
-// ------------------------------------------------------------------------- built-in templates
+// built-in templates
 
 fn lower_third(s: &mut Session) -> Result<()> {
     comp(s, "Lower Third", 1920, 1080, 6.0, "#101218")?;
@@ -397,7 +397,7 @@ fn text_orbit(s: &mut Session) -> Result<()> {
     finish(s, "3D Text Orbit", 3.0)
 }
 
-// ------------------------------------------------------------------------- built-in access
+// built-in access
 
 fn builtin(id: &str) -> Option<&'static Builtin> {
     BUILTINS.iter().find(|b| b.id == id)
@@ -457,7 +457,7 @@ fn cached_builtin(id: &str) -> Result<Project> {
     Ok(p)
 }
 
-// ------------------------------------------------------------------------- thumbnails
+// thumbnails
 
 /// Letterbox RGBA pixels into a THUMB_W×THUMB_H RGB thumbnail, as hex text (`thumb.txt`).
 pub fn encode_thumb(w: u32, h: u32, rgba: &[u8]) -> String {
@@ -524,7 +524,7 @@ pub fn thumbnail(s: &Session, id: &str) -> Result<String> {
     Ok(t)
 }
 
-// ------------------------------------------------------------------------- user templates
+// user templates
 
 /// Where user templates are written: `<config dir>/Templates` (None: in the store itself).
 fn user_dir(s: &Session) -> Option<PathBuf> {
@@ -795,7 +795,7 @@ fn extract_footage(s: &Session, proj: &mut Project, entries: &[(String, Vec<u8>)
     Ok(v)
 }
 
-// ------------------------------------------------------------------------- commands
+// commands
 
 fn list_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let with_thumbs = p.get("thumbnails").and_then(Value::as_bool).unwrap_or(false);

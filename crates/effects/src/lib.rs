@@ -700,6 +700,12 @@ pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamU
 pub(crate) fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
 }
+pub(crate) fn pct() -> ParamUi {
+    slider(0.0, 100.0, 0.0, 100.0, 1)
+}
+pub(crate) fn pt(x: f64, y: f64) -> Value {
+    Value::Vec2([x, y])
+}
 /// A file parameter offering files with these extensions (Effect Controls' Choose…).
 pub(crate) fn file_ui(exts: &[&str]) -> ParamUi {
     ParamUi::File { filters: exts.iter().map(|s| s.to_string()).collect() }
