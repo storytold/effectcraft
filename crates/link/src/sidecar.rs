@@ -10,7 +10,7 @@
 //! - the name is `<link_id>.ecproj`, in the directory of the binding's `<link_id>.mov`;
 //! - the directory must exist. Only `link.open` creates it;
 //! - a sidecar that exists must be a regular file, never a symlink;
-//! - the bytes go to `<link_id>.ecproj.part` (created new, never through a symlink) and then
+//! - the bytes go to `<link_id>.ecproj.part` (`<link_id>.ecproj.open.part` for `link.open`) (created new, never through a symlink) and then
 //!   replace the sidecar with one rename, so a crash leaves the old sidecar or the new one.
 //!
 //! Writes are ordered. Each call takes a sequence number before it serializes, and a write whose
@@ -102,8 +102,15 @@ fn target(link_id: &str, result_path: &str) -> Result<PathBuf, String> {
 
 /// Part file, then rename. See [`stage`].
 pub(crate) fn write_atomic(sidecar: &Path, link_id: &str, bytes: &[u8]) -> Result<(), String> {
-    stage(sidecar, link_id, bytes)?.rename()
+    stage(sidecar, link_id, bytes, BACKGROUND_PART)?.rename()
 }
+
+/// The part file name suffix of background writes, which [`write_all`] serializes with a lock.
+const BACKGROUND_PART: &str = "part";
+/// The suffix of `link.open`'s part file. It is a name of its own because `link.open` holds its part
+/// file across the whole open and takes no lock, so a background write for the same link must not
+/// remove or rename it.
+pub(crate) const OPEN_PART: &str = "open.part";
 
 /// A part file written in full and synced, waiting for [`Staged::rename`]. Dropping it removes the
 /// part file, so a write that stops half way leaves only the old sidecar.
@@ -132,11 +139,11 @@ impl Drop for Staged {
 
 /// Write `bytes` to `<link_id>.ecproj.part` next to `sidecar`. The part is removed first, so a
 /// leftover (or a symlink planted at that name) is replaced, never followed.
-pub(crate) fn stage(sidecar: &Path, link_id: &str, bytes: &[u8]) -> Result<Staged, String> {
+pub(crate) fn stage(sidecar: &Path, link_id: &str, bytes: &[u8], suffix: &str) -> Result<Staged, String> {
     let Some(dir) = sidecar.parent() else {
         return Err("the sidecar path has no directory".to_string());
     };
-    let part = dir.join(format!("{link_id}.ecproj.part"));
+    let part = dir.join(format!("{link_id}.ecproj.{suffix}"));
     match std::fs::remove_file(&part) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -167,6 +174,20 @@ mod tests {
     use super::*;
 
     const LINK: &str = "77777777-7777-4777-8777-777777777777";
+
+    /// `link.open` stages its sidecar and keeps the part file for the rest of the open. A background
+    /// write for the same link runs meanwhile: it must not remove or replace that part file.
+    #[test]
+    fn a_background_write_leaves_the_part_file_link_open_holds() {
+        let dir = scratch("open-part");
+        let sidecar = dir.join(format!("{LINK}.ecproj"));
+        let held = stage(&sidecar, LINK, b"from link.open", OPEN_PART).unwrap();
+        write_atomic(&sidecar, LINK, b"from the background").unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"from the background");
+        held.rename().unwrap();
+        assert_eq!(std::fs::read(&sidecar).unwrap(), b"from link.open", "link.open's own bytes land when it renames");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("ec-sidecar-{}-{name}", std::process::id()));

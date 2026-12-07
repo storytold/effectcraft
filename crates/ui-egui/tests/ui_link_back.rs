@@ -19,7 +19,7 @@ struct Temp(std::path::PathBuf, RuntimeDir);
 
 impl Temp {
     fn new(name: &str) -> Self {
-        let path = std::path::PathBuf::from(format!("/tmp/ec-uib-{name}-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("ec-uib-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         let dir = RuntimeDir::at(&path).expect("runtime dir");
         Self(path, dir)

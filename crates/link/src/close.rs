@@ -14,10 +14,19 @@ use crate::attach::AttachError;
 pub fn close_link(session: &mut Session, params: &Value) -> Result<Value, AttachError> {
     let link_id = params.get("link_id").and_then(Value::as_str).filter(|id| !id.is_empty()).ok_or_else(|| AttachError::bad_params("`link_id` is required"))?;
     let binding = session
-        .project_mut()
+        .project
         .craft_links
-        .remove(link_id)
+        .get(link_id)
+        .cloned()
         .ok_or_else(|| AttachError { code: "link_unknown", message: format!("no composition is bound to link {link_id}") })?;
+    // An edit, not a bare change: it bumps the revision, so the live link sees the unbinding and the
+    // sidecar of the closed link stops being written, and it lands in the undo history like any change.
+    session
+        .edit("Close Craft Link", None, |project, _| {
+            project.craft_links.remove(link_id);
+            Ok(())
+        })
+        .map_err(|e| AttachError { code: "link_failed", message: e.to_string() })?;
     let name = session.project.item(binding.comp).map(|item| item.name.clone()).unwrap_or_default();
     Ok(json!({"link_id": link_id, "comp": binding.comp.0, "comp_name": name, "edited": binding.epoch > 0, "kept": true}))
 }
@@ -60,6 +69,16 @@ mod tests {
         assert!(session.project.comp(comp).is_some(), "the comp must stay: it may hold the user's work");
         assert_eq!(reply["comp_name"], "Shot (nest)");
         assert_eq!(reply["edited"], false);
+    }
+
+    #[test]
+    fn close_is_a_tracked_change_so_the_unbinding_is_published_and_undoable() {
+        let (mut session, _) = bound(0);
+        let before = session.revision;
+        close_link(&mut session, &json!({"link_id": LINK})).unwrap();
+        assert!(session.revision > before, "the revision must move, or nothing sees the unbinding");
+        session.execute("edit.undo", json!({})).unwrap();
+        assert!(session.project.craft_links.contains_key(LINK), "undo brings the binding back with its history");
     }
 
     #[test]
