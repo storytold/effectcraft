@@ -85,7 +85,12 @@ A render of a composition whose footage is missing, or that the session may not 
 `renderQueue.render` over MCP and the CLI (`exec`, `run`, `render`) therefore fails such an item
 before anything is written, naming the files, and renders the rest of the queue. It checks the
 footage the item's composition uses, nested compositions included, as the render reads it (a
-proxy where Proxy Use selects it). `allowMissing: true` (`--allow-missing` for `render`) renders
+proxy where Proxy Use selects it, the original for the sound of an output with audio, an
+instance's replacement media in place of the footage it replaces, every frame of an image
+sequence). A file that is there but cannot be opened or decoded is not refused. `allowMissing`
+must be true or false when given; MCP and the CLI treat a missing or `null` value as false, and a
+batch step must write its `renderQueue.render` params out rather than take them from a `$N`
+reference. `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
 {"item": id, "render": true}`. The app's own Render button and scripts keep rendering with a
 placeholder, as After Effects does. `render_frame` and `render_preview` still return the frame

@@ -4,15 +4,18 @@
 //! written all the same, so the output is wrong without any sign of it. Before a render starts,
 //! each queued item is checked for the footage its composition uses, the nested compositions
 //! included, as the render would read it (an item's proxy when Proxy Use selects it, standing in
-//! for what a composition contains, else its file): a file that is not there, or that the footage source refuses to read, such as one
-//! outside the automation read roots. An item that uses such footage is not rendered; it ends as
-//! failed with the reason, as an item whose output would replace a source does. `allowMissing`
-//! on `renderQueue.render` renders them anyway.
+//! for what a composition contains, else its file; the original of footage with sound when the
+//! output has audio, as the mixer reads it): a file that is not there (any frame of a sequence),
+//! or that the footage source refuses to read, such as one outside the automation read roots. An
+//! item that uses such footage is not rendered; it ends as failed with the reason, as an item
+//! whose output would replace a source does. `allowMissing` on `renderQueue.render` renders them
+//! anyway.
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
-use effectcraft_project::{Footage, FootageKind, Item, ItemId, ItemKind};
+use effectcraft_project::{Footage, FootageKind, Item, ItemId, ItemKind, Layer, LayerId, LayerSource, Value};
 
 use super::availability;
 use crate::Session;
@@ -49,14 +52,48 @@ fn reason(unreadable: &[&str]) -> String {
     )
 }
 
+/// The media an instance swaps in: (layer of the nested composition, footage), as the render
+/// applies them (`essential::with_overrides`).
+type Replaced = Vec<(LayerId, ItemId)>;
+
+/// An original is read for sound when it has some and a file.
+fn sounding(f: &Footage) -> bool {
+    f.has_audio && f.kind != FootageKind::Data && !f.path.is_empty()
+}
+
 impl Session {
-    /// Each footage `queued` reads, as (item, from its proxy, footage): the footage of its
-    /// composition and of the nested ones, where a composition whose proxy is in use stands in for
-    /// what it contains.
+    /// The footage an instance `layer` of the composition `nested` swaps in (its Media
+    /// Replacement controls that the instance overrides). The render shows these in place of the
+    /// footage of the nested composition's layers.
+    fn replaced_media(&self, layer: &Layer, nested: ItemId) -> Replaced {
+        use effectcraft_project::essential::{self, EgKind};
+        let over = essential::overridden(layer);
+        let Some(g) = essential::group(layer).filter(|_| !over.is_empty()) else { return Vec::new() };
+        let Some(eg) = self.project.comp(nested).and_then(|c| c.essential.as_ref()) else { return Vec::new() };
+        let mut out = Vec::new();
+        g.walk("", &mut |_, p| {
+            if over.contains(&p.uid)
+                && let Some(control) = essential::control_of(&p.match_id)
+                && let Some(EgKind::Media { layer: target }) = eg.resolve(control).map(|c| &c.kind)
+                && let Value::Scalar(x) = p.value
+            {
+                let item = ItemId(x.max(0.0) as u64);
+                if matches!(self.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(_))) {
+                    out.push((*target, item));
+                }
+            }
+        });
+        out
+    }
+
+    /// Each footage `queued` reads for its picture, as (item, from its proxy, footage): the
+    /// footage of its composition and of the nested ones as the render draws them, where a
+    /// composition whose proxy is in use stands in for what it contains and an instance's
+    /// replacement media stands in for the footage it replaces.
     fn footage_read_by<'a>(&'a self, queued: &RenderQueueItem) -> Vec<(ItemId, bool, &'a Footage)> {
-        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![queued.comp], Vec::new());
-        while let Some(id) = stack.pop() {
-            let Some(item) = self.project.item(id).filter(|_| seen.insert(id)) else { continue };
+        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![(queued.comp, Replaced::new())], Vec::new());
+        while let Some((id, replaced)) = stack.pop() {
+            let Some(item) = self.project.item(id).filter(|_| seen.insert((id, replaced.clone()))) else { continue };
             // The composition being rendered is drawn from its layers, whatever its proxy.
             if id != queued.comp
                 && let Some((proxy, f)) = read_from(queued, item)
@@ -68,8 +105,46 @@ impl Session {
             }
             if let ItemKind::Comp(comp) = &item.kind {
                 for layer in &comp.layers {
-                    stack.extend(layer.source.item());
-                    stack.extend(effectcraft_project::essential::instance_media(layer));
+                    let source = replaced.iter().rev().find(|(target, _)| *target == layer.id).map(|&(_, item)| item).or_else(|| layer.source.item());
+                    let inside = match layer.source {
+                        LayerSource::Comp { item } => self.replaced_media(layer, item),
+                        _ => Replaced::new(),
+                    };
+                    stack.extend(source.map(|item| (item, inside)));
+                }
+            }
+        }
+        read
+    }
+
+    /// Whether the output module of `queued` writes an audio track, as the exporter decides.
+    fn writes_audio(&self, queued: &RenderQueueItem) -> bool {
+        queued.output.format.supports_audio()
+            && match queued.output.audio {
+                AudioOutput::On => true,
+                AudioOutput::Off => false,
+                AudioOutput::Auto => effectcraft_render::audio::comp_has_audio(&self.project, queued.comp),
+            }
+    }
+
+    /// The originals the mixer reads for `comp`: footage with sound on a layer with its Audio
+    /// switch on, in the composition and the nested ones. The mixer reads the original (not a
+    /// proxy) and plays the nested composition as it is (no replacement media).
+    fn sound_read_by(&self, comp: ItemId) -> Vec<(ItemId, &Footage)> {
+        let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![comp], Vec::new());
+        while let Some(id) = stack.pop() {
+            let Some(ItemKind::Comp(comp)) = self.project.item(id).map(|i| &i.kind).filter(|_| seen.insert(id)) else { continue };
+            for layer in comp.layers.iter().filter(|l| l.switches.audio) {
+                match layer.source {
+                    LayerSource::Footage { item } => {
+                        if let Some(ItemKind::Footage(f)) = self.project.item(item).map(|i| &i.kind)
+                            && sounding(f)
+                        {
+                            read.push((item, f));
+                        }
+                    }
+                    LayerSource::Comp { item } => stack.push(item),
+                    _ => {}
                 }
             }
         }
@@ -82,9 +157,15 @@ impl Session {
         // Every footage file the items read, once: (item, proxy) -> (file, why it is refused).
         let mut files: BTreeMap<(ItemId, bool), (&str, Option<String>)> = BTreeMap::new();
         let mut reads: Vec<(u64, Vec<(ItemId, bool)>)> = Vec::new();
-        for queued in items.iter().filter_map(|modules| modules.first()).map(|(queued, _)| queued).filter(|q| !skip.iter().any(|r| r.item == q.id)) {
+        for modules in items {
+            let Some((queued, _)) = modules.first().filter(|(q, _)| !skip.iter().any(|r| r.item == q.id)) else { continue };
+            let mut read = self.footage_read_by(queued);
+            // Sound is mixed from the originals, whatever proxy the picture is drawn from.
+            if modules.iter().any(|(module, _)| self.writes_audio(module)) {
+                read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (id, false, f)));
+            }
             let mut keys = Vec::new();
-            for (id, proxy, f) in self.footage_read_by(queued) {
+            for (id, proxy, f) in read {
                 files.entry((id, proxy)).or_insert_with(|| {
                     // A footage flagged missing is not read either, whatever the disk says now.
                     let why = self
@@ -94,7 +175,9 @@ impl Session {
                         .or_else(|| f.missing.then(|| missing_text(&f.path, proxy)));
                     (f.path.as_str(), why)
                 });
-                keys.push((id, proxy));
+                if !keys.contains(&(id, proxy)) {
+                    keys.push((id, proxy));
+                }
             }
             reads.push((queued.id, keys));
         }
@@ -113,9 +196,11 @@ impl Session {
                 Some(((id, proxy), availability::source_of(self, id, proxy, f)))
             })
             .unzip();
-        for (key, missing) in keys.iter().zip(availability::scan(&sources, self.services.as_ref())) {
-            if missing && let Some(entry) = files.get_mut(key) {
-                entry.1 = Some(missing_text(entry.0, key.1));
+        for (key, absent) in keys.iter().zip(availability::first_absent_file(&sources, self.services.as_ref())) {
+            if let Some(absent) = absent
+                && let Some(entry) = files.get_mut(key)
+            {
+                entry.1 = Some(missing_text(&absent, key.1));
             }
         }
         reads

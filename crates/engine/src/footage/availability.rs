@@ -88,6 +88,23 @@ pub(crate) fn source_of(s: &Session, id: ItemId, proxy: bool, f: &Footage) -> So
     Source { id, proxy, footage: f.clone(), paths, folder }
 }
 
+/// For each source the first file it lacks (its own path when it has none to probe), `None` when
+/// every file is there: a sequence lacks a file when any of its frames is gone (the render reads
+/// each frame it lists), unlike [`scan`], which the watcher uses and which treats a sequence as
+/// available while any frame exists.
+pub(crate) fn first_absent_file(sources: &[Source], services: &dyn Services) -> Vec<Option<String>> {
+    let mut files = BTreeMap::new();
+    sources
+        .iter()
+        .map(|source| {
+            if source.paths.is_empty() {
+                return Some(source.footage.path.clone());
+            }
+            source.paths.iter().find(|p| !*files.entry((*p).clone()).or_insert_with(|| services.exists(p))).cloned()
+        })
+        .collect()
+}
+
 /// Each unique file is checked at most once per pass. Sequences are available while any frame
 /// exists; when their common directory is offline, avoid probing thousands of absent frames.
 pub(crate) fn scan(sources: &[Source], services: &dyn Services) -> Vec<bool> {

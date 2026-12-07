@@ -2184,3 +2184,35 @@ fn a_render_with_footage_outside_the_read_roots_fails_unless_allowed() {
     assert!(out.exists());
     let _ = std::fs::remove_dir_all(&base);
 }
+
+/// #4365: the missing-footage default also holds when a batch step takes its params from an earlier
+/// result (refused: the default cannot be set on what is not known yet) and when `allowMissing`
+/// is `null` (unset, so off); a value that is neither is the engine's to refuse.
+#[test]
+fn the_missing_footage_default_holds_for_reference_params_and_null() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-missing-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (clip, out) = (dir.join("clip.png"), dir.join("out.mp4"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&clip).unwrap();
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &clip);
+    let item = queue_comp(&mut s, &out);
+    std::fs::remove_file(&clip).unwrap();
+
+    let steps = json!({"steps": [{"command": "renderQueue.list"}, {"command": "renderQueue.render", "params": "$1"}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("not a reference"), "{e}");
+    assert!(!out.exists(), "nothing was rendered");
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": null}}));
+    assert!(e.contains("clip.png") && e.contains("is missing"), "{e}");
+    requeue(&mut s, item);
+    let steps = json!({"steps": [{"command": "renderQueue.render", "params": {"allowMissing": null}}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("clip.png"), "{e}");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": "false"}}));
+    assert!(e.contains("allowMissing"), "{e}");
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

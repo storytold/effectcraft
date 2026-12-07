@@ -154,3 +154,93 @@ fn footage_inside_a_nested_comp_that_a_proxy_replaces_is_not_needed() {
     let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
     assert!(e.contains("clip.mov"), "{e}");
 }
+
+/// A value that is not true or false is refused, not read as "allowed" (an MCP client sending
+/// `null` or `"false"`); absent keeps the engine default.
+#[test]
+fn an_allow_missing_that_is_not_a_boolean_is_refused() {
+    let mut f = Fixture::new("footage-allow-not-bool");
+    let clip = f.footage("clip.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    std::fs::remove_file(f.path("clip.mov")).unwrap();
+    for bad in [Value::Null, json!("false"), json!(0)] {
+        let e = f.s.execute("renderQueue.render", json!({"allowMissing": bad})).unwrap_err().to_string();
+        assert!(e.contains("allowMissing"), "{bad}: {e}");
+        assert!(!f.path("main.mp4").exists(), "{bad}: nothing was written");
+        assert!(f.s.project.render_queue[0].is_queued(), "{bad}: the item was not touched");
+    }
+}
+
+/// The mixer reads the original of footage with sound, whatever proxy the picture comes from: a
+/// missing original fails an output with audio, and not one without (a picture, or audio off).
+#[test]
+fn a_missing_original_with_sound_behind_a_proxy_fails_an_output_with_audio() {
+    let mut f = Fixture::new("footage-proxy-sound");
+    let clip = f.footage("clip.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    f.write("proxy.mov", b"PROXY");
+    let proxy = Footage { path: f.text("proxy.mov"), kind: FootageKind::Video, has_video: true, ..Default::default() };
+    let item = Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap();
+    item.proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
+    let ItemKind::Footage(original) = &mut item.kind else { panic!("footage") };
+    original.has_audio = true;
+    std::fs::remove_file(f.path("clip.mov")).unwrap();
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": queued, "proxyUse": "all"})).unwrap();
+
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("clip.mov") && e.contains("is missing"), "the sound is read from the original: {e}");
+    assert!(!f.path("main.mp4").exists());
+    for change in [json!({"audio": "off"}), json!({"format": "png", "output": f.text("frames_[#####].png"), "audio": "on"})] {
+        let mut change = change;
+        change["item"] = json!(queued);
+        f.s.execute("renderQueue.setOutputModule", change.clone()).unwrap();
+        f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_or_else(|e| panic!("{change}: {e}"));
+        assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done, "{change}: nothing reads the original");
+    }
+}
+
+/// The renderer reads each frame a sequence lists: one that is gone fails the item although
+/// the others are there.
+#[test]
+fn a_sequence_with_one_frame_gone_fails_the_item_and_a_whole_one_renders() {
+    let mut f = Fixture::new("footage-sequence");
+    let seq = f.sequence_as("shot", "png", 0..3);
+    queue(&mut f, "Main", seq, "main.mp4");
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done, "all frames are there");
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    std::fs::remove_file(f.path("shot_00001.png")).unwrap();
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("shot_00001.png") && e.contains("is missing") && !e.contains("shot_00000.png"), "the gone frame is named: {e}");
+    assert!(!f.path("main.mp4").exists());
+}
+
+/// Media an instance replaces: the render shows the replacement, so the footage it replaces is
+/// not needed and the replacement is.
+#[test]
+fn replacement_media_is_checked_in_place_of_the_footage_it_replaces() {
+    let mut f = Fixture::new("footage-replacement");
+    let (gone, there) = (f.footage("gone.mov"), f.footage("there.mov"));
+    f.s.execute("comp.new", json!({"name": "Slot", "width": 16, "height": 16, "frameRate": 10, "duration": 0.5})).unwrap();
+    let slot = f.s.active_comp_id().unwrap();
+    let clip = f.s.execute("layer.addItem", json!({"item": gone.0})).unwrap()["layer"].as_u64().unwrap();
+    let media = f.s.execute("essential.addMedia", json!({"layer": clip})).unwrap()["control"].as_u64().unwrap();
+    f.s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "frameRate": 10, "duration": 0.5})).unwrap();
+    let instance = f.s.execute("layer.addItem", json!({"item": slot.0})).unwrap()["layer"].as_u64().unwrap();
+    f.s.execute("essential.set", json!({"layer": instance, "control": media, "item": there.0})).unwrap();
+    let out = f.text("main.mp4");
+    f.s.execute("renderQueue.add", json!({"comp": "Main", "output": out})).unwrap();
+    std::fs::remove_file(f.path("gone.mov")).unwrap();
+
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done, "the replaced footage is not drawn");
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+    let queued = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    std::fs::remove_file(f.path("there.mov")).unwrap();
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("there.mov") && !e.contains("gone.mov"), "the replacement is the one reported: {e}");
+}
