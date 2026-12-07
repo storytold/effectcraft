@@ -12,7 +12,8 @@ use crate::context::{Enc, Params};
 #[test]
 fn concurrent_full_batches_keep_the_device() {
     crate::tests::hold_gpu_lock();
-    let Some(gpu) = Gpu::headless() else {
+    let made = Gpu::try_headless();
+    let Some(gpu) = crate::tests::require_gpu("command budget", made.as_ref()) else {
         eprintln!("command budget: no adapter, skipping");
         return;
     };
@@ -44,7 +45,8 @@ fn concurrent_full_batches_keep_the_device() {
 #[test]
 fn directly_recorded_work_is_batched() {
     crate::tests::hold_gpu_lock();
-    let Some(gpu) = Gpu::headless() else {
+    let made = Gpu::try_headless();
+    let Some(gpu) = crate::tests::require_gpu("command budget", made.as_ref()) else {
         eprintln!("command budget: no adapter, skipping");
         return;
     };
