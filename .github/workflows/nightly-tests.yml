@@ -47,6 +47,5 @@ jobs:
       # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
       dev-strip: true
       dev-debug: "0"
-      # Restores only, like the ffmpeg job.
-      cache-name: nightly-windows
+      # No Windows dependency entry is saved for it to restore, so it builds cold and saves nothing.
       cache-save: false
