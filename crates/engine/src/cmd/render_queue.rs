@@ -909,7 +909,7 @@ fn reveal_output(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.revealOutput";
     // `execute` skips `enabled()` when an `item` is given, so the run checks the host too.
     desktop_reveal().map_err(|e| bad(C, e))?;
-    let i = item_index(s, p, C)?;
+    let i = item_or_last(s, p, C)?;
     let it = s.project.render_queue.get(i).ok_or_else(|| bad(C, "no such render queue item"))?;
     let rendered = it.last_output.is_some();
     let path = it.last_output.clone().or_else(|| s.resolve_output(it)).filter(|p| !p.trim().is_empty());

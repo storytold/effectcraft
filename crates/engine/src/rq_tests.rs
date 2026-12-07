@@ -396,6 +396,11 @@ fn reveal_output_opens_the_folder_of_the_rendered_file() {
     assert_eq!(urls.len(), 1, "{urls:?}");
     assert!(urls[0].starts_with("file://") && urls[0].ends_with(&folder), "the output's folder: {urls:?}");
     assert_eq!(r["url"], urls[0]);
+    // With no item named it reveals the last one, here a second item not yet rendered.
+    let b = s.execute("renderQueue.add", json!({"output": dir.join("later.mp4").to_string_lossy()})).unwrap();
+    let err = s.execute("renderQueue.revealOutput", json!({})).unwrap_err().to_string();
+    assert!(err.contains("later.mp4") && err.contains("has not been rendered yet"), "{err}");
+    s.execute("renderQueue.remove", json!({"item": b["item"]})).unwrap();
     // A render deleted since is reported as gone (not as never rendered), and nothing opens.
     std::fs::remove_file(&out).unwrap();
     let err = s.execute("renderQueue.revealOutput", json!({"item": id})).unwrap_err().to_string();
