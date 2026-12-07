@@ -15,7 +15,8 @@
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
 //!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
 //!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
-//!   adapter fails the GPU tests instead of passing them as skips (`ci_required_env`).
+//!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
+//!   GPU tests do not read it and still skip (`ci_required_env`).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
@@ -233,8 +234,10 @@ fn assets() -> Result<(), String> {
     }
 }
 
-/// Variables that turn a test's skip into a failure, set for every command xtask runs on CI.
-/// GitHub Actions and most CI services set `CI`. A variable the job sets itself wins, so a
+/// Variables that turn a test's skip into a failure, set on CI for the commands xtask runs through
+/// `run` and `run_recording`: every build, test and doctest command. Commands it spawns directly
+/// (`cargo metadata`, git, the `--no-run` build that finds a lib test binary) run no tests and do
+/// not get them. GitHub Actions and most CI services set `CI`. A variable the job sets itself wins, so a
 /// workflow can still opt a runner out (`EFFECTCRAFT_REQUIRE_GPU=0`).
 ///
 /// Not here: `EFFECTCRAFT_FFMPEG_REQUIRED` (the Linux gate installs no FFmpeg; the nightly sets it),
@@ -683,6 +686,7 @@ fn run_recorded(cmd: &mut Command, record: Option<&std::path::Path>) -> Result<(
 /// others (test output) through.
 fn run_recording(cmd: &mut Command, record: &std::path::Path) -> Result<(), String> {
     use std::io::{BufRead, Write};
+    cmd.envs(ci_required_env(|k| std::env::var_os(k)));
     eprintln!("$ {cmd:?}");
     let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(record) {
         Ok(f) => Some(f),
@@ -827,7 +831,7 @@ fn main() -> ExitCode {
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             for (k, v) in ci_required_env(|k| std::env::var_os(k)) {
-                println!("ci: CI is set, so {k}={v}: tests that would skip without it fail instead");
+                println!("ci: CI is set, so {k}={v}: the effectcraft-gpu tests fail instead of skipping without a GPU");
             }
             let part = Part::from_args(&rest);
             match part {

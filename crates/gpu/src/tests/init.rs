@@ -1,8 +1,8 @@
 //! Native constructor containment. Tiny original shaders; no frames or large allocations.
-//! Set EFFECTCRAFT_REQUIRE_GPU=1 for acceptance (CI does): an unavailable default adapter or
-//! device then fails instead of taking the explicitly logged headless-CI skip path. Tests of one
-//! backend (OpenGL, DirectX 12) still skip where the platform has no such adapter: macOS has no
-//! OpenGL backend, and that is no lost GPU.
+//! Set EFFECTCRAFT_REQUIRE_GPU=1 for acceptance: an unavailable adapter or device then fails
+//! instead of taking the explicitly logged headless-CI skip path. `cargo xtask ci` sets it on CI
+//! (the Linux and macOS gates); jobs that run nextest or cargo test directly, such as the FreeBSD
+//! job, do not. The OpenGL test ignores it on macOS only, which has no OpenGL backend.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
@@ -142,12 +142,13 @@ fn initialization_unwind_drains_all_scopes_before_the_next_operation() {
 /// Acceptance for the captured RTX 5090 / FXC failure. Future compiler/shader fixes can
 /// legitimately make FXC succeed; this diagnostic is deliberately outside portable CI.
 /// On OpenGL the compositor declines at once instead of translating its kernels for tens of
-/// seconds and then failing (#243). Skips where there is no OpenGL adapter.
+/// seconds and then failing (#243). Skips where there is no OpenGL adapter, unless
+/// EFFECTCRAFT_REQUIRE_GPU=1; on macOS, which has no OpenGL backend, it always skips.
 #[test]
 fn opengl_adapters_get_cpu_compositing_at_once() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::GL;
-    let Some((adapter, device, queue)) = native_device(desc, false) else { return };
+    let Some((adapter, device, queue)) = native_device(desc, required_by_env() && !cfg!(target_os = "macos")) else { return };
     let t = std::time::Instant::now();
     let error = crate::Gpu::new(&adapter, device, queue).err().expect("no GPU compositor on OpenGL");
     assert!(error.contains("(Gl)"), "{error}");
@@ -157,7 +158,7 @@ fn opengl_adapters_get_cpu_compositing_at_once() {
 /// #613: FXC (DirectX 12's default shader compiler) builds Classic 3D, so the compositor starts
 /// on DirectX 12 with its 3D kernel, and initialization leaves the caller's error scope and the
 /// host's error handler untouched. Ignored by default: FXC compiles every kernel, which takes
-/// minutes. Skips where there is no DirectX 12 adapter.
+/// minutes. Skips where there is no DirectX 12 adapter, unless EFFECTCRAFT_REQUIRE_GPU=1.
 #[test]
 #[cfg(target_os = "windows")]
 #[ignore = "slow: FXC compiles every kernel"]
@@ -165,7 +166,7 @@ fn fxc_builds_classic3d_and_initialization_errors_stay_scoped() {
     let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
     desc.backends = wgpu::Backends::DX12;
     desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    let Some((adapter, device, queue)) = native_device(desc, false) else { return };
+    let Some((adapter, device, queue)) = native_device(desc, required_by_env()) else { return };
     assert_eq!(adapter.get_info().backend, wgpu::Backend::Dx12);
     let host = count_host_errors(&device);
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);

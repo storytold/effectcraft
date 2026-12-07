@@ -41,7 +41,7 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI adapter tests, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+CLI's `cli::gpu_adapter` module, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
 module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
 `render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
 competing software devices can time out during readback. The filter names modules, not tests, so
@@ -49,11 +49,14 @@ renaming a test cannot move it out of the group; the one named test is
 `ui_crypto_pick::picks_on_the_gpu_viewer`, whose module's other tests are too slow to serialise.
 A ui-egui `it` test that can make a device (even only when a snapshot variable is set, or
 `#[ignore]`d) in a module not yet listed adds its module to that filter. `gpu_test::lock` fails a
-test that takes it outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
-library suite in one process to reuse its device. On CI (`CI` set) xtask runs every command
-with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner that loses its GPU adapter fails the GPU tests instead
-of passing them as skips; a job that sets the variable itself keeps its value. Tests of one backend
-(OpenGL, DirectX 12) still skip where the platform has none.
+test that takes it outside the group; a device test that does not take it gets no such check. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
+library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
+and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
+value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
+loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
+with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
+`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
+initialization test ignores it on macOS, which has no OpenGL backend.
 
 The `ci-retry` nextest profile reruns a failed test once and writes
 `target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
