@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 
 use crate::encode::VideoEncoder;
 use crate::pipeline::Stage;
-use crate::webm::{CLUSTER, OpusTrack, el, el_str, el_uint, finish_segment, vint, webm_head};
+use crate::webm::{CLUSTER, OpusTrack, el, el_uint, finish_segment, frame_ms, video_track, vint, webm_head};
 use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
 
 struct Block {
@@ -48,24 +48,13 @@ pub(crate) async fn webm_av1(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut
     let (span_start, span_end) = job.settings.span(comp);
     let mut audio = OpusTrack::new(job, with_audio, span_start)?;
     let total = st.total;
-    let frame_ms = |k: u64| -> i64 { ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64 };
+    let frame_ms = |k: u64| frame_ms(rate, k);
     let duration_ms = frame_ms(total) as f64;
 
     let path = job.place(job.path, 1);
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
-    let mut v = vec![];
-    el_uint(&mut v, 0xD7, 1);
-    el_uint(&mut v, 0x73C5, 1);
-    el_uint(&mut v, 0x83, 1);
-    el_uint(&mut v, 0x9C, 0);
-    el_str(&mut v, 0x86, "V_AV1");
-    el(&mut v, 0x63A2, &venc.av1c());
-    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
-    let mut video = vec![];
-    el_uint(&mut video, 0xB0, w as u64);
-    el_uint(&mut video, 0xBA, h as u64);
-    el(&mut v, 0xE0, &video);
+    let v = video_track("V_AV1", Some(&venc.av1c()), rate, w, h, false);
     let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
