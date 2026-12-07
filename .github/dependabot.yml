@@ -10,6 +10,7 @@ updates:
       timezone: "America/New_York"
     open-pull-requests-limit: 2
     # Pinned by [patch.crates-io] to storytold's forks; they move with those revisions.
+    # wgpu (and naga) must stay on the version the forked egui-wgpu builds against.
     ignore:
       - dependency-name: "egui*"
       - dependency-name: "eframe"
@@ -19,6 +20,8 @@ updates:
       - dependency-name: "winit"
       - dependency-name: "hayro*"
       - dependency-name: "linesweeper"
+      - dependency-name: "wgpu*"
+      - dependency-name: "naga"
     # Patch bumps in one PR; a minor or major bump (breaking for 0.x crates) gets a PR of its own.
     groups:
       cargo-patch:
