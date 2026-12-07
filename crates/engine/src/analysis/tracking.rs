@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_project::tracking::{LowConfidence, TrackChannel, TrackKind, TrackerOptions, TrackerSettings};
+use effectcraft_project::tracking::{TrackKind, TrackerSettings};
 use effectcraft_project::{Comp, ItemId, Keyframe, Layer, LayerId, Project, PropGroup, Uid, Value};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
@@ -43,29 +43,6 @@ impl Direction {
     }
     pub fn forward(self) -> bool {
         matches!(self, Direction::Forward | Direction::FrameForward)
-    }
-}
-
-/// Track options for the algorithms.
-pub fn track_options(o: &TrackerOptions) -> trk::TrackOptions {
-    trk::TrackOptions {
-        channel: match o.channel {
-            TrackChannel::Rgb => trk::Channel::Rgb,
-            TrackChannel::Luminance => trk::Channel::Luminance,
-            TrackChannel::Saturation => trk::Channel::Saturation,
-        },
-        blur: o.blur,
-        enhance: o.enhance,
-        subpixel: o.subpixel,
-        adapt_every_frame: o.adapt_every_frame,
-        threshold: o.threshold,
-        action: match o.action {
-            LowConfidence::Continue => trk::ConfidenceAction::Continue,
-            LowConfidence::Stop => trk::ConfidenceAction::Stop,
-            LowConfidence::Extrapolate => trk::ConfidenceAction::Extrapolate,
-            LowConfidence::Adapt => trk::ConfidenceAction::Adapt,
-        },
-        track_shape: o.track_shape,
     }
 }
 
@@ -275,7 +252,7 @@ pub(crate) async fn run_work(w: Work, shared: &TrackShared) {
     }
     let Some(first) = frame_at(w.times[0]).await else { return fail("the layer has no pixels to track") };
     let specs: Vec<trk::PointSpec> = w.points.iter().map(|p| p.spec).collect();
-    let mut tracker = trk::Tracker::new(track_options(&w.settings.options), &specs, &trk::Frame { img: &first.0, offset: first.1 });
+    let mut tracker = trk::Tracker::new(w.settings.options.clone(), &specs, &trk::Frame { img: &first.0, offset: first.1 });
     let ref_c: Vec<[f64; 2]> = specs.iter().map(|s| s.center).collect();
     let ref_a: Vec<[f64; 2]> = w.points.iter().map(|p| [p.spec.center[0] + p.attach_offset[0], p.spec.center[1] + p.attach_offset[1]]).collect();
     let rot_scale = w.settings.rotation || w.settings.scale;
