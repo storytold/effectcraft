@@ -19,16 +19,12 @@ use effectcraft_render::{EvalCtx, RenderOpts, Renderer};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
+use super::paint::pt;
 use super::{CommandSpec, bad, f_p, has_comp, layer_mut, layer_p, merge_p, str_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn dist2(a: [f64; 2], b: [f64; 2]) -> f64 {
     (a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2)
-}
-
-fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
-    let a = v?.as_array()?;
-    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
 }
 
 /// The Puppet effect's input pixels and evaluated parameters at comp time `t`. The input comes

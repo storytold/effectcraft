@@ -656,7 +656,7 @@ impl TestPlan {
             v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
         }
         if self.includes("effectcraft-ui-egui") {
-            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --nocapture"));
+            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --ignored --nocapture"));
         }
         if self.doctests {
             v.push(shown(&self.doctest_command(false)));
@@ -695,7 +695,8 @@ impl TestPlan {
             // again with --nocapture, from the binary already built.
             if self.includes("effectcraft-ui-egui") {
                 runs.push(
-                    lib_test_binary("effectcraft-ui-egui", &selection, record).and_then(|mut c| run(c.args(["missing_translations_report", "--nocapture"]))),
+                    lib_test_binary("effectcraft-ui-egui", &selection, record)
+                        .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
                 );
             }
             if self.doctests {

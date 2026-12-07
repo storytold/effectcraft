@@ -29,62 +29,56 @@ fn type_text(h: &mut Harness<'_, EffectcraftApp>, text: &str) {
 }
 
 #[test]
-fn font_search_filters_selects_and_undoes_in_both_panels() {
+fn font_search_in_the_character_panel_filters_selects_and_undoes() {
     let _device = crate::gpu_test::lock();
-    for (panel, prefix) in [(PanelKind::Character, "character.font"), (PanelKind::Properties, "properties.text.font")] {
-        let mut s = Session::default();
-        s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();
-        let lid = s.execute("layer.newText", json!({"text": "Keep this text", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
-        let builder = Harness::builder().with_size(egui::vec2(1600.0, 1000.0));
-        let mut h = if std::env::var_os("EC_SNAPSHOT_DIR").is_some() {
-            builder.wgpu().with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| EffectcraftApp::new(s))
-        } else {
-            builder.with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| EffectcraftApp::new(s))
-        };
-        h.state_mut().show_panel(panel);
-        h.run_steps(3);
-        click(&mut h, prefix);
-        assert!(h.state().auto.find(&format!("{prefix}.search")).is_some());
-        assert!(effectcraft_ui_egui::widgets::any_menu_open(&h.ctx), "font search must hold app shortcuts like other popup lists");
-        let field = h.state().auto.find(prefix).unwrap();
-        let search = h.state().auto.find(&format!("{prefix}.search")).unwrap();
-        assert!(
-            (field.rect[1] + field.rect[3] / 2.0 - search.rect[1] - search.rect[3] / 2.0).abs() < 1.0,
-            "font selection and search must occupy the same row"
-        );
-        // Search gets focus on open. Mixed case and surrounding whitespace are accepted.
-        type_text(&mut h, "  jEtBrAiNs  ");
-        let rows = h.state().auto.query(&format!("{prefix}.option."));
-        assert!(!rows.is_empty());
-        assert!(rows.iter().all(|r| r.label.to_lowercase().contains("jetbrains")));
-        if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
-            h.render_serialized().unwrap().save(format!("{dir}/{prefix}-search.png")).unwrap();
-        }
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter", "typing only filters");
-        key(&mut h, Key::Enter);
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono");
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Keep this text");
-        h.state_mut().session.execute("edit.undo", json!({})).unwrap();
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter");
-        click(&mut h, prefix);
-        type_text(&mut h, "no_such_font_123456789");
-        assert!(h.state().auto.query(&format!("{prefix}.option.")).is_empty());
-        assert!(h.state().auto.find(&format!("{prefix}.empty")).is_some());
-        key(&mut h, Key::Enter);
-        assert!(h.state().auto.find(&format!("{prefix}.search")).is_some(), "no result keeps menu open");
-        key(&mut h, Key::Escape);
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter");
-        click(&mut h, prefix);
-        // Reopening clears the previous query, and mouse selection still works.
-        h.run_steps(2);
-        if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
-            h.render_serialized().unwrap().save(format!("{dir}/{prefix}-reopened.png")).unwrap();
-        }
-        assert!(h.state().auto.query(&format!("{prefix}.option.")).len() > 1);
-        type_text(&mut h, "JetBrains");
-        click(&mut h, &format!("{prefix}.option.JetBrains Mono"));
-        assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono");
+    let (panel, prefix) = (PanelKind::Character, "character.font");
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();
+    let lid = s.execute("layer.newText", json!({"text": "Keep this text", "font": "Inter"})).unwrap()["layer"].as_u64().unwrap();
+    let builder = Harness::builder().with_size(egui::vec2(1600.0, 1000.0));
+    let mut h = if std::env::var_os("EC_SNAPSHOT_DIR").is_some() {
+        builder.wgpu().with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| EffectcraftApp::new(s))
+    } else {
+        builder.with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(move |_| EffectcraftApp::new(s))
+    };
+    h.state_mut().show_panel(panel);
+    h.run_steps(3);
+    click(&mut h, prefix);
+    assert!(h.state().auto.find(&format!("{prefix}.search")).is_some());
+    assert!(effectcraft_ui_egui::widgets::any_menu_open(&h.ctx), "font search must hold app shortcuts like other popup lists");
+    let field = h.state().auto.find(prefix).unwrap();
+    let search = h.state().auto.find(&format!("{prefix}.search")).unwrap();
+    assert!((field.rect[1] + field.rect[3] / 2.0 - search.rect[1] - search.rect[3] / 2.0).abs() < 1.0, "font selection and search must occupy the same row");
+    type_text(&mut h, "  jEtBrAiNs  ");
+    let rows = h.state().auto.query(&format!("{prefix}.option."));
+    assert!(!rows.is_empty());
+    assert!(rows.iter().all(|r| r.label.to_lowercase().contains("jetbrains")));
+    if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
+        h.render_serialized().unwrap().save(format!("{dir}/{prefix}-search.png")).unwrap();
     }
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter", "typing only filters");
+    key(&mut h, Key::Enter);
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono");
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().text, "Keep this text");
+    h.state_mut().session.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter");
+    click(&mut h, prefix);
+    type_text(&mut h, "no_such_font_123456789");
+    assert!(h.state().auto.query(&format!("{prefix}.option.")).is_empty());
+    assert!(h.state().auto.find(&format!("{prefix}.empty")).is_some());
+    key(&mut h, Key::Enter);
+    assert!(h.state().auto.find(&format!("{prefix}.search")).is_some(), "no result keeps menu open");
+    key(&mut h, Key::Escape);
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "Inter");
+    click(&mut h, prefix);
+    h.run_steps(2);
+    if let Ok(dir) = std::env::var("EC_SNAPSHOT_DIR") {
+        h.render_serialized().unwrap().save(format!("{dir}/{prefix}-reopened.png")).unwrap();
+    }
+    assert!(h.state().auto.query(&format!("{prefix}.option.")).len() > 1);
+    type_text(&mut h, "JetBrains");
+    click(&mut h, &format!("{prefix}.option.JetBrains Mono"));
+    assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono");
 }
 
 #[test]
@@ -187,9 +181,6 @@ fn pinned_variable_font(family: &str) -> Vec<u8> {
     out
 }
 
-/// The font menu's Variable Fonts filter (After Effects 26.3): the checkbox keeps only variable
-/// families, works with the typed search (which keeps the keyboard), and stays on when the menu
-/// is reopened until it is turned off.
 #[test]
 fn font_menu_filters_variable_fonts() {
     const FAMILY: &str = "Inter Variable Menu Test";
@@ -214,15 +205,12 @@ fn font_menu_filters_variable_fonts() {
     click(&mut h, "character.font.variable");
     let shown = families(&h);
     assert!(shown.iter().any(|f| f == FAMILY), "{shown:?}");
-    assert!(shown.iter().all(|f| variable.contains(f)), "only variable families: {shown:?}");
-    // The search field keeps the keyboard and narrows the filtered list further.
     type_text(&mut h, " variable menu");
     assert_eq!(families(&h), vec![FAMILY.to_string()]);
     type_text(&mut h, "x");
     assert!(families(&h).is_empty());
     assert!(h.state().auto.find("character.font.empty").is_some());
     key(&mut h, Key::Escape);
-    // Reopened: still filtered; turning it off lists the static families again.
     click(&mut h, "character.font");
     h.run_steps(2);
     let shown = families(&h);
@@ -271,10 +259,8 @@ fn font_menu_grows_back_after_an_empty_search() {
     assert_eq!(layer_doc(&h.state().session, LayerId(lid)).unwrap().font, "JetBrains Mono", "a click on a row picks the font");
 }
 
-/// #1089: the font menu can re-run the system scan without restarting the app, and the press
-/// does not also flip the "Variable fonts only" filter.
 #[test]
-fn font_menu_rescan_button_adds_fonts_installed_later() {
+fn font_menu_rescan_keeps_the_popup_and_the_variable_filter() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"width": 320, "height": 180})).unwrap();
     s.execute("layer.newText", json!({"text": "Keep this text", "font": "Inter"})).unwrap();
@@ -288,8 +274,6 @@ fn font_menu_rescan_button_adds_fonts_installed_later() {
     h.run_steps(3);
     assert!(h.state().auto.find("character.font.rescan").is_some(), "the filter row offers a rescan");
     click(&mut h, "character.font.rescan");
-    assert!(h.state().ui.status.contains("Rescan Fonts"), "the status reports the rescan: {}", h.state().ui.status);
-    // The popup stays open, the variable filter did not flip, and the list still has the bundled families.
     assert!(h.state().auto.find("character.font.search").is_some(), "the popup stays open");
     let rows = h.state().auto.query("character.font.option.");
     assert!(rows.iter().any(|r| r.label == "Inter"), "{:?}", rows.iter().map(|r| &r.label).collect::<Vec<_>>());

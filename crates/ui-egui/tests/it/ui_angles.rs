@@ -134,10 +134,10 @@ fn nonfinite_degrees_do_not_change_the_angle() {
 
 fn invalid_edits(revolutions: bool) {
     for panel in [Panel::EffectControls, Panel::Timeline, Panel::Properties] {
+        let (mut h, layer, uid) = harness(panel, 390.5);
+        let undo = h.state().session.history.undo.len();
+        let p = component(&h, panel, uid, revolutions);
         for text in ["invalid", "NaN", "inf", "-inf", "1e999"] {
-            let (mut h, layer, uid) = harness(panel, 390.5);
-            let undo = h.state().session.history.undo.len();
-            let p = component(&h, panel, uid, revolutions);
             begin_edit(&mut h, p, text);
             key(&mut h, Key::Enter, Modifiers::NONE);
             assert_eq!(angle(&h, layer, uid), 390.5, "{panel:?}: reject {text}");
@@ -213,10 +213,12 @@ fn commit_edits(click_away: bool) {
 #[test]
 fn typing_into_a_negative_angle_replaces_its_sign() {
     for panel in [Panel::EffectControls, Panel::Timeline, Panel::Properties] {
+        let (mut h, layer, uid) = harness(panel, 0.0);
         for (start, text, expected) in
             [(-20.0, Some("50"), 50.0), (-20.0, Some("-50"), -50.0), (-20.0, None, -20.0), (-400.0, None, -400.0), (45.0, Some("-30"), -30.0)]
         {
-            let (mut h, layer, uid) = harness(panel, start);
+            h.state_mut().session.execute("prop.set", json!({"layer": layer, "prop": uid, "value": start})).unwrap();
+            h.run_steps(2);
             let p = component(&h, panel, uid, false);
             click(&mut h, p);
             if let Some(text) = text {

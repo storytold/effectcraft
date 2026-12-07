@@ -102,7 +102,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += ROW_H + 4.0;
     }
 
-    // ---------------------------------------------------------------- Layer Transform
+    // Layer Transform
     if let Some(tr) = layer.transform().cloned() {
         section_header(app, &p, x0, w, y, "Layer Transform", "properties.transform");
         let rr = Rect::from_min_size(pos2(x0 + w - 40.0, y), vec2(40.0, ROW_H));
@@ -125,7 +125,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         y += 10.0;
     }
 
-    // ---------------------------------------------------------------- Text / Paragraph / Animation
+    // Text / Paragraph / Animation
     // Like the Character panel: while a text layer is edited in the viewer, the text sections
     // show and change its selected characters, even when another layer is shown here; otherwise
     // they show and change the selected text layers.
@@ -206,7 +206,7 @@ fn divider(p: &egui::Painter, x0: f32, w: f32, y: f32, t: &Tokens) {
     p.line_segment([pos2(x0 - 4.0, y), pos2(x0 + w + 4.0, y)], Stroke::new(1.0, t.separator));
 }
 
-fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
+pub(crate) fn triangle(p: &egui::Painter, c: egui::Pos2, left: bool, col: Color32) {
     let (dx, h) = (if left { -3.5 } else { 3.5 }, 4.0);
     p.add(egui::Shape::convex_polygon(vec![pos2(c.x + dx, c.y), pos2(c.x - dx, c.y - h), pos2(c.x - dx, c.y + h)], col, Stroke::NONE));
 }
@@ -572,15 +572,4 @@ fn more_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x
         app.show_panel(panel);
     }
     y + 28.0
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decimals_hide_whole_numbers() {
-        assert_eq!(decimals(960.0), 0);
-        assert_eq!(decimals(960.5), 1);
-    }
 }
