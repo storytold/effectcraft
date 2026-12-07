@@ -19,8 +19,9 @@
 //!   GPU tests do not read it and still skip (`ci_required_env`).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
-//! - `test-budget [--junit FILE] [--base REV] [--write [--report-only]]`: each package's nextest test count and runtime against
-//!   `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI.
+//! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
+//!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI,
+//!   and its lint part checks that the file parses.
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -808,7 +809,7 @@ pub enum Leg {
 
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part) -> Result<(), String> {
-    let stages: [(&str, Leg, Stage); 9] = [
+    let stages: [(&str, Leg, Stage); 10] = [
         ("audio backend", Leg::Both, audio_backend),
         ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
         ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
@@ -816,6 +817,7 @@ fn ci(part: Part) -> Result<(), String> {
         ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
         ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
         ("layers", Leg::Lint, layers),
+        ("budget file", Leg::Lint, || test_budget::check_file(&root())),
         ("assets", Leg::Lint, assets),
         ("wasm", Leg::Lint, wasm),
     ];
@@ -860,7 +862,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--base REV] [--write [--report-only]]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

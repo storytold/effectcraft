@@ -141,24 +141,31 @@ build used.
 
 Every test runs on every pull request, so each crate's nextest test count and total test time (the
 sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on a full CI run of
-main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report
-(`target/nextest/default/junit.xml`) for the crates the run tested:
+main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
+the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
+`default` when unset) for the crates the run tested. When that report is missing the check prints a
+warning and checks nothing. The lint leg checks that the budget file parses:
 
 - the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
   runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
-- a pull request is held to its base's budget file, so raising the numbers in the same change does
-  not pass by itself. A maintainer accepts a rise with the `test-budget` label; the check then
-  prints the entries to paste into the file;
-- a bug fix needs no label for its regression tests: a count rise equal to the number of new tests
-  `cargo xtask red-check` proved fail without the fix passes (CI passes it as
-  `TEST_BUDGET_RED_PROVEN`). A runtime rise still needs the label;
+- an affected-only pull request run is held to its base's budget file, so raising the numbers in the
+  same change does not pass by itself. A full run reads its base's file only when
+  `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (today a `full-ci` pull request,
+  main and the nightly run);
+- `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
+  the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
+  the former); the check then prints the entries to paste into the file. No workflow sets either
+  yet: passing the `test-budget` label and red-check's count to the gate is a separate CI change,
+  and red-check itself is not on main yet;
 - a decrease passes and prints the entries to lower.
 - with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
   fail.
 
-Locally, `cargo xtask test-budget` checks the last nextest run (Mac times differ from CI's), and
-`cargo xtask test-budget --junit FILE --write [--report-only]` rewrites the file from a full run's
-report (CI's gate leg writes it to `target/nextest/default/junit.xml`).
+Locally, `cargo xtask test-budget [--profile NAME]` checks the last nextest run (Mac times differ
+from CI's), and `cargo xtask test-budget --junit FILE --write [--report-only]` updates the file from a
+full run's report (CI's gate leg writes it to `target/nextest/<profile>/junit.xml`). `--write` keeps
+the file's comments, its tolerance and the entries of packages the report did not run, and names
+those packages, so regenerate from a full run.
 
 ## What the tests cover
 

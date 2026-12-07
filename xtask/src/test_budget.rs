@@ -6,18 +6,22 @@
 //! noise. A package with no entry has a budget of zero. Only the packages the run tested are
 //! checked, so an affected-only run checks the crates it ran.
 //!
-//! A pull request is held to the budget of its base commit (the `--base` of `ci --affected`, or
-//! `TEST_BUDGET_BASE` for a full run), so
-//! raising the numbers in the same change does not pass by itself: a maintainer accepts a rise with
-//! the `test-budget` label, which CI passes as `TEST_BUDGET_ACCEPT=true`. Then the check prints
-//! the new numbers to paste into the file instead of failing. A bug fix's regression tests need no
-//! label: when the count rise equals the number of new tests `cargo xtask red-check` proved to fail
-//! without the fix (CI passes it as `TEST_BUDGET_RED_PROVEN`), the count passes; a runtime rise
-//! still needs the label. Decreases always pass, with a hint to lower the budget.
+//! An affected-only run (`ci --affected`) is held to the budget file of its base commit, and so is
+//! a full run when `TEST_BUDGET_BASE` names a base, so raising the numbers in the same change does not
+//! pass by itself. A full run without `TEST_BUDGET_BASE` (a `full-ci` pull request until the workflow
+//! sets it, main, the nightly run) reads the working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a
+//! rise: the check prints the new numbers to paste into the file instead of failing.
+//! `TEST_BUDGET_RED_PROVEN=<n>` accepts a count rise of exactly n with no runtime rise: n is the
+//! number of new tests `cargo xtask red-check` proved fail without the fix. No workflow sets these
+//! three variables yet; the CI change that passes the `test-budget` label, the base and red-check's
+//! count is its own pull request. Decreases always pass, with a hint to lower the budget.
 //!
-//! The gate runs the check after nextest on Linux CI (`CI` set), where the budget was measured.
-//! `cargo xtask test-budget [--junit FILE] [--base REV]` checks the last local nextest run; `--write`
-//! writes the budget file from a report.
+//! The report is nextest's JUnit file for the profile the run used (`NEXTEST_PROFILE`, as nextest
+//! reads it, or `--profile`; `default` otherwise): `target/nextest/<profile>/junit.xml` under the
+//! workspace root, where nextest's store is whatever Cargo's target directory. The gate runs the
+//! check after nextest on Linux CI (`CI` set), where the budget was measured.
+//! `cargo xtask test-budget [--junit FILE] [--profile NAME] [--base REV]` checks the last local nextest
+//! run; `--write` writes the budget file from a report.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -68,11 +72,13 @@ pub struct Budget {
 pub fn parse_budget(text: &str) -> Result<Budget, String> {
     let table: toml::Table = text.parse().map_err(|e| format!("{FILE}: {e}"))?;
     let num = |t: &toml::Table, key: &str, what: &str| -> Result<f64, String> {
-        match t.get(key) {
-            Some(toml::Value::Integer(i)) => Ok(*i as f64),
-            Some(toml::Value::Float(f)) => Ok(*f),
-            _ => Err(format!("{FILE}: {what} needs a number `{key}`")),
-        }
+        let n = match t.get(key) {
+            Some(toml::Value::Integer(i)) => *i as f64,
+            Some(toml::Value::Float(f)) => *f,
+            _ => return Err(format!("{FILE}: {what} needs a number `{key}`")),
+        };
+        // nan or inf would turn the runtime check off without a word; a negative budget means nothing.
+        if n.is_finite() && n >= 0.0 { Ok(n) } else { Err(format!("{FILE}: {what} `{key}` is {n}, not a finite number of at least 0")) }
     };
     let tol = table.get("tolerance").and_then(toml::Value::as_table).ok_or_else(|| format!("{FILE}: no [tolerance] table"))?;
     let tolerance = Tolerance { percent: num(tol, "runtime-percent", "[tolerance]")?, seconds: num(tol, "runtime-seconds", "[tolerance]")? };
@@ -107,7 +113,9 @@ pub fn parse_junit(xml: &str) -> Result<BTreeMap<String, Usage>, String> {
                 continue;
             }
             usage.tests += 1;
-            usage.seconds += case.attribute("time").and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+            let time = case.attribute("time").and_then(|t| t.trim().parse::<f64>().ok()).filter(|t| t.is_finite() && *t >= 0.0);
+            let test = case.attribute("name").unwrap_or("?");
+            usage.seconds += time.ok_or_else(|| format!("JUnit report: {name} {test} has no valid `time`"))?;
         }
     }
     Ok(out)
@@ -150,7 +158,8 @@ pub fn entries<'a>(measured: impl IntoIterator<Item = (&'a String, &'a Usage)>) 
 
 /// Round up to a tenth, so a budget written from a run holds that run.
 fn round_up(s: f64) -> f64 {
-    (s * 10.0).ceil() / 10.0
+    // 4.4 * 10.0 can land a hair above 44; that noise must not round a written budget up again.
+    ((s * 10.0) - 1e-6).ceil() / 10.0
 }
 
 fn describe(m: Usage, b: Usage) -> String {
@@ -171,12 +180,36 @@ pub struct Acceptance {
 
 impl Acceptance {
     fn from_env() -> Acceptance {
-        Acceptance {
-            label: std::env::var("TEST_BUDGET_ACCEPT").is_ok_and(|v| matches!(v.trim(), "true" | "1")),
-            red_proven: std::env::var("TEST_BUDGET_RED_PROVEN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(0),
-            report_only: false,
-        }
+        let red = std::env::var("TEST_BUDGET_RED_PROVEN").ok();
+        let red_proven = red_proven(red.as_deref()).unwrap_or_else(|bad| {
+            warn(&format!("TEST_BUDGET_RED_PROVEN={bad:?} is not a whole number, so no rise counts as red-check proven"));
+            0
+        });
+        Acceptance { label: std::env::var("TEST_BUDGET_ACCEPT").is_ok_and(|v| matches!(v.trim(), "true" | "1")), red_proven, report_only: false }
     }
+}
+
+/// `TEST_BUDGET_RED_PROVEN`: unset or empty is 0; anything but a whole number is Err with the value.
+fn red_proven(v: Option<&str>) -> Result<u64, String> {
+    match v.map(str::trim) {
+        None | Some("") => Ok(0),
+        Some(v) => v.parse().map_err(|_| v.to_string()),
+    }
+}
+
+/// A warning people see: an annotation on GitHub Actions, a `warning:` line elsewhere.
+fn warn(msg: &str) {
+    if std::env::var_os("GITHUB_ACTIONS").is_some() {
+        println!("::warning::test budget: {msg}");
+    } else {
+        eprintln!("warning: test budget: {msg}");
+    }
+}
+
+/// The entry a package under its budget may drop to: lower only, since a count can fall while the
+/// time rises within the tolerance.
+fn lowered(measured: Usage, budget: Usage) -> Usage {
+    Usage { tests: measured.tests.min(budget.tests), seconds: measured.seconds.min(budget.seconds) }
 }
 
 /// Report the findings; Err when a package is over and the rise was not accepted.
@@ -194,12 +227,12 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
             }
             Finding::Under { package, measured, budget } => {
                 println!("test budget: {package} is under its budget: {}", describe(*measured, *budget));
-                under.insert(package, measured);
+                under.insert(package.clone(), lowered(*measured, *budget));
             }
         }
     }
     if !under.is_empty() {
-        println!("test budget: lower these entries in {FILE} so the budget keeps up:\n\n{}", entries(under));
+        println!("test budget: lower these entries in {FILE} so the budget keeps up:\n\n{}", entries(&under));
     }
     println!("test budget: {} of {checked} package(s) within the budget from {budget_from}", checked - over.len());
     if over.is_empty() {
@@ -226,8 +259,9 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
     let message = format!(
         "test budget: {packages} package(s) are over the budget from {budget_from}.{red} Every test runs on every pull request, \
          so say in the PR description why the new tests earn their place (AGENTS.md, Tests) or make them cheaper. A \
-         bug fix's regression tests pass when red-check proves each fails without the fix; any other rise needs a \
-         maintainer's `test-budget` label. Then paste these entries into {FILE}:\n\n{numbers}"
+         rise passes with a maintainer's `test-budget` label (TEST_BUDGET_ACCEPT=true), or, for a bug fix's regression \
+         tests, with TEST_BUDGET_RED_PROVEN set to how many of them `cargo xtask red-check` proved fail without the \
+         fix; no CI workflow passes either yet. Then paste these entries into {FILE}:\n\n{numbers}"
     );
     if accept.report_only {
         println!("{message}\ntest budget: {FILE} is a provisional baseline (`report-only = true`), so this does not fail");
@@ -236,21 +270,45 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
     Err(message)
 }
 
-/// The JUnit report of the default nextest profile (`.config/nextest.toml`).
-fn junit_path(root: &Path) -> Result<PathBuf, String> {
-    let md = crate::metadata()?;
-    let target = md["target_directory"].as_str().map(PathBuf::from).unwrap_or_else(|| root.join("target"));
-    Ok(target.join("nextest/default/junit.xml"))
+/// The nextest profile whose report to read: `--profile`, else `NEXTEST_PROFILE` (which nextest
+/// itself reads, and CI sets to `ci-retry` on pull requests), else `default`.
+fn profile(arg: Option<&str>, env: Option<&str>) -> Result<String, String> {
+    let name = [arg, env].into_iter().flatten().map(str::trim).find(|p| !p.is_empty()).unwrap_or("default");
+    if name.contains(['/', '\\']) || name.starts_with('.') {
+        return Err(format!("nextest profile {name:?} is not a profile name"));
+    }
+    Ok(name.to_string())
 }
 
-/// The budget file text from `base`, or the working tree's; None when there is none.
+/// The JUnit report of nextest profile `profile` (`.config/nextest.toml`). nextest's store is
+/// `target/nextest` under the workspace root even when Cargo's target directory is elsewhere.
+fn junit_path(root: &Path, profile: &str) -> PathBuf {
+    root.join("target/nextest").join(profile).join("junit.xml")
+}
+
+fn git(root: &Path, args: &[&str]) -> Result<std::process::Output, String> {
+    std::process::Command::new("git").arg("-C").arg(root).args(args).output().map_err(|e| format!("git: {e}"))
+}
+
+/// The budget file text from `base`, or the working tree's; None when there is none. A base that
+/// does not resolve, or a `git show` that fails for any other reason than the file being absent at
+/// that commit, is an error, not "no budget".
 fn budget_text(root: &Path, base: Option<&str>) -> Result<Option<(String, String)>, String> {
     match base {
         Some(sha) => {
             let short = sha.get(..9).unwrap_or(sha);
-            let out =
-                std::process::Command::new("git").arg("-C").arg(root).args(["show", &format!("{sha}:{FILE}")]).output().map_err(|e| format!("git: {e}"))?;
-            Ok(out.status.success().then(|| (String::from_utf8_lossy(&out.stdout).into_owned(), format!("{FILE} at {short}"))))
+            if !git(root, &["rev-parse", "--verify", "--quiet", &format!("{sha}^{{commit}}")])?.status.success() {
+                return Err(format!("test budget: base {sha} is not a commit in {}", root.display()));
+            }
+            let path = format!("{sha}:{FILE}");
+            if !git(root, &["cat-file", "-e", &path])?.status.success() {
+                return Ok(None);
+            }
+            let out = git(root, &["show", &path])?;
+            if !out.status.success() {
+                return Err(format!("test budget: git show {path}: {}", String::from_utf8_lossy(&out.stderr).trim()));
+            }
+            Ok(Some((String::from_utf8_lossy(&out.stdout).into_owned(), format!("{FILE} at {short}"))))
         }
         None => match std::fs::read_to_string(root.join(FILE)) {
             Ok(text) => Ok(Some((text, FILE.to_string()))),
@@ -260,19 +318,34 @@ fn budget_text(root: &Path, base: Option<&str>) -> Result<Option<(String, String
     }
 }
 
+/// Where the report comes from: a file the user named must exist; the profile's default path may
+/// be missing (a run that selected no tests writes none), which is a warning, not a pass in silence.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Source<'a> {
+    Named,
+    Profile(&'a str),
+}
+
 /// Check the JUnit report at `junit` (written at or after `since`, when given).
-fn check_report(root: &Path, junit: &Path, since: Option<SystemTime>, base: Option<&str>) -> Result<(), String> {
-    let modified = std::fs::metadata(junit).and_then(|m| m.modified());
-    match (modified, since) {
-        (Err(_), _) => {
-            println!("test budget: no JUnit report at {}, nothing to check", junit.display());
-            return Ok(());
+fn check_report(root: &Path, junit: &Path, source: Source, since: Option<SystemTime>, base: Option<&str>) -> Result<(), String> {
+    let modified = match std::fs::metadata(junit).and_then(|m| m.modified()) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Source::Profile(profile) = source {
+                warn(&format!(
+                    "no JUnit report at {} (nextest profile `{profile}`), so the budget is not checked; \
+                     the profile needs a `[profile.{profile}.junit]` table, or the run selected no tests",
+                    junit.display()
+                ));
+                return Ok(());
+            }
+            return Err(format!("test budget: no JUnit report at {}", junit.display()));
         }
-        (Ok(t), Some(since)) if t < since => {
-            println!("test budget: {} predates this run (no tests ran), nothing to check", junit.display());
-            return Ok(());
-        }
-        _ => {}
+        Err(e) => return Err(format!("test budget: {}: {e}", junit.display())),
+    };
+    if since.is_some_and(|since| modified < since) {
+        warn(&format!("{} predates this run (no tests ran), so the budget is not checked", junit.display()));
+        return Ok(());
     }
     let Some((text, from)) = budget_text(root, base)? else {
         println!("test budget: no {FILE}{}, nothing to check", base.map(|b| format!(" at {}", b.get(..9).unwrap_or(b))).unwrap_or_default());
@@ -285,6 +358,12 @@ fn check_report(root: &Path, junit: &Path, since: Option<SystemTime>, base: Opti
     report(measured.len(), &compare(&measured, &budget), &from, accept)
 }
 
+/// The base a gate run is held to: `ci --affected`'s, else `TEST_BUDGET_BASE`; None reads the
+/// working tree's file (a full run that names no base).
+fn gate_base(affected: Option<&str>, env: Option<&str>) -> Option<String> {
+    affected.or(env.map(str::trim).filter(|b| !b.is_empty())).map(str::to_string)
+}
+
 /// The gate's check after the nextest run that started at `since`: Linux CI only, where the
 /// budget was measured; elsewhere runtimes are not comparable.
 pub fn gate_check(since: SystemTime) -> Result<(), String> {
@@ -292,40 +371,89 @@ pub fn gate_check(since: SystemTime) -> Result<(), String> {
         return Ok(());
     }
     let root = crate::root();
-    // A full run of a pull request (the `full-ci` label) names its base in the environment.
-    let base = BASE.get().cloned().or_else(|| std::env::var("TEST_BUDGET_BASE").ok().filter(|b| !b.trim().is_empty()));
-    check_report(&root, &junit_path(&root)?, Some(since), base.as_deref())
+    let base = gate_base(BASE.get().map(String::as_str), std::env::var("TEST_BUDGET_BASE").ok().as_deref());
+    let profile = profile(None, std::env::var("NEXTEST_PROFILE").ok().as_deref())?;
+    check_report(&root, &junit_path(&root, &profile), Source::Profile(&profile), Some(since), base.as_deref())
 }
 
-/// The budget file for `measured`, with the default tolerance.
-pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool) -> String {
-    format!(
-        "# Each package's nextest test count and total test time (seconds, the sum over its tests), \
-         measured on a full\n# CI run of main and checked by `cargo xtask test-budget` (xtask/src/test_budget.rs). \
-         The count may not\n# rise; the time may rise by the tolerance. Regenerate from a full run's JUnit report with\n\
+/// The lint gate's check that the working tree's budget file parses: the test gate reads the base's
+/// file, so a broken edit would otherwise merge green and fail every run after it.
+pub fn check_file(root: &Path) -> Result<(), String> {
+    match budget_text(root, None)? {
+        Some((text, _)) => parse_budget(&text).map(|_| ()),
+        None => Ok(()),
+    }
+}
+
+/// The budget file for `measured`. With an existing file (`old`), its tolerance and the comment
+/// lines before its first table are kept, and so are the entries of packages the report did not run
+/// (`kept` names them), so a partial report cannot drop them.
+pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: Option<(&str, &Budget)>) -> (String, Vec<String>) {
+    const HEADER: &str = "# Each package's nextest test count and total test time (seconds, the sum over its tests), measured on a full\n\
+         # CI run of main and checked by `cargo xtask test-budget` (xtask/src/test_budget.rs). The count may not\n\
+         # rise; the time may rise by the tolerance. Regenerate from a full run's JUnit report with\n\
          # `cargo xtask test-budget --junit FILE --write [--report-only]`. With `report-only = true` the baseline\n\
-         # is provisional: a rise is reported, not failed.\n\nreport-only = {report_only}\n\n\
-         [tolerance]\nruntime-percent = 60\nruntime-seconds = 10\n\n{}",
-        entries(measured)
-    )
+         # is provisional: a rise is reported, not failed.\n";
+    let header = match old {
+        Some((text, _)) => {
+            let lines: Vec<&str> =
+                text.lines().take_while(|l| !l.trim_start().starts_with('[')).filter(|l| !l.trim_start().starts_with("report-only")).collect();
+            let mut h = lines.join("\n").trim_end().to_string();
+            h.push('\n');
+            h
+        }
+        None => HEADER.to_string(),
+    };
+    let tolerance = old.map_or(Tolerance { percent: 60.0, seconds: 10.0 }, |(_, b)| b.tolerance);
+    let mut all = measured.clone();
+    let mut kept = vec![];
+    if let Some((_, b)) = old {
+        for (name, u) in &b.packages {
+            if !all.contains_key(name) {
+                all.insert(name.clone(), *u);
+                kept.push(name.clone());
+            }
+        }
+    }
+    let text = format!(
+        "{header}\nreport-only = {report_only}\n\n[tolerance]\nruntime-percent = {}\nruntime-seconds = {}\n\n{}",
+        tolerance.percent,
+        tolerance.seconds,
+        entries(&all)
+    );
+    (text, kept)
 }
 
-/// `cargo xtask test-budget [--junit FILE] [--base REV] [--write [--report-only]]`: check the
-/// report, or with `--write` replace the budget file with its numbers.
+/// `cargo xtask test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`:
+/// check the report, or with `--write` update the budget file with its numbers.
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned().ok_or(format!("{flag} needs a value"))).transpose();
-    let junit = match value("--junit")? {
-        Some(p) => PathBuf::from(p),
-        None => junit_path(root)?,
+    let profile = profile(value("--profile")?.as_deref(), std::env::var("NEXTEST_PROFILE").ok().as_deref())?;
+    let (junit, source) = match value("--junit")? {
+        Some(p) => (PathBuf::from(p), Source::Named),
+        None => (junit_path(root, &profile), Source::Profile(&profile)),
     };
     if args.iter().any(|a| a == "--write") {
         let xml = std::fs::read_to_string(&junit).map_err(|e| format!("{}: {e}", junit.display()))?;
         let measured = parse_junit(&xml)?;
-        std::fs::write(root.join(FILE), budget_file(&measured, args.iter().any(|a| a == "--report-only"))).map_err(|e| format!("{FILE}: {e}"))?;
-        println!("test budget: wrote {} package(s) to {FILE}", measured.len());
+        let old_text = budget_text(root, None)?.map(|(t, _)| t);
+        let old = old_text.as_deref().map(|t| parse_budget(t).map(|b| (t, b))).transpose()?;
+        let (text, kept) = budget_file(&measured, args.iter().any(|a| a == "--report-only"), old.as_ref().map(|(t, b)| (*t, b)));
+        std::fs::write(root.join(FILE), text).map_err(|e| format!("{FILE}: {e}"))?;
+        println!("test budget: wrote {} package(s) from {} to {FILE}", measured.len(), junit.display());
+        if !kept.is_empty() {
+            warn(&format!(
+                "the report has no tests of {} package(s), so their entries were kept: {}. Regenerate from a full run's report.",
+                kept.len(),
+                kept.join(", ")
+            ));
+        }
+        if old.is_some() {
+            println!("test budget: the file's comments and tolerance were kept; check that the comments still hold");
+        }
         return Ok(());
     }
-    check_report(root, &junit, None, value("--base")?.as_deref())
+    check_report(root, &junit, source, None, value("--base")?.as_deref())
 }
 
 #[cfg(test)]
@@ -438,7 +566,7 @@ seconds = 1
     #[test]
     fn written_entries_parse_back_and_hold_the_run_they_came_from() {
         let m = parse_junit(JUNIT).unwrap();
-        let b = parse_budget(&budget_file(&m, false)).unwrap();
+        let b = parse_budget(&budget_file(&m, false, None).0).unwrap();
         assert_eq!(b.packages.len(), 2);
         assert!(compare(&m, &b).iter().all(|f| !matches!(f, Finding::Over { .. })));
     }
@@ -447,5 +575,131 @@ seconds = 1
     fn a_budget_without_tolerance_or_with_a_fractional_count_is_rejected() {
         assert!(parse_budget("[packages.a]\ntests = 1\nseconds = 1\n").is_err());
         assert!(parse_budget("[tolerance]\nruntime-percent = 60\nruntime-seconds = 10\n[packages.a]\ntests = 1.5\nseconds = 1\n").is_err());
+    }
+
+    #[test]
+    fn the_report_follows_the_nextest_profile_the_run_used() {
+        assert_eq!(profile(None, None).unwrap(), "default");
+        assert_eq!(profile(None, Some(" ")).unwrap(), "default");
+        assert_eq!(profile(None, Some("ci-retry")).unwrap(), "ci-retry");
+        assert_eq!(profile(Some("local"), Some("ci-retry")).unwrap(), "local");
+        assert!(profile(Some("../x"), None).is_err());
+        let root = Path::new("/w");
+        assert_eq!(junit_path(root, "ci-retry"), Path::new("/w/target/nextest/ci-retry/junit.xml"));
+        assert_eq!(junit_path(root, &profile(None, None).unwrap()), Path::new("/w/target/nextest/default/junit.xml"));
+    }
+
+    #[test]
+    fn a_budget_of_nan_inf_or_below_zero_is_rejected() {
+        for bad in ["nan", "inf", "-1"] {
+            assert!(parse_budget(&format!("[tolerance]\nruntime-percent = {bad}\nruntime-seconds = 10\n")).is_err(), "{bad}");
+            assert!(
+                parse_budget(&format!("[tolerance]\nruntime-percent = 1\nruntime-seconds = 1\n[packages.a]\ntests = 1\nseconds = {bad}\n")).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_test_without_a_valid_time_is_an_error() {
+        for case in [r#"<testcase name="t" time="abc"/>"#, r#"<testcase name="t"/>"#, r#"<testcase name="t" time="NaN"/>"#] {
+            let xml = format!(r#"<testsuites><testsuite name="p">{case}</testsuite></testsuites>"#);
+            assert!(parse_junit(&xml).is_err(), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_lower_hint_never_raises_an_entry_and_written_numbers_do_not_creep_up() {
+        assert_eq!(lowered(usage(2, 45.0), usage(3, 40.0)), usage(2, 40.0));
+        assert_eq!(lowered(usage(3, 10.0), usage(3, 40.0)), usage(3, 10.0));
+        assert_eq!(round_up(4.4), 4.4);
+        assert_eq!(round_up(4.41), 4.5);
+    }
+
+    #[test]
+    fn a_malformed_red_proven_count_is_named() {
+        assert_eq!(red_proven(None), Ok(0));
+        assert_eq!(red_proven(Some(" 3 ")), Ok(3));
+        assert_eq!(red_proven(Some("two")), Err("two".into()));
+    }
+
+    #[test]
+    fn the_gate_uses_the_affected_base_then_the_environment_then_the_working_tree() {
+        assert_eq!(gate_base(Some("abc"), Some("def")).as_deref(), Some("abc"));
+        assert_eq!(gate_base(None, Some("HEAD^1")).as_deref(), Some("HEAD^1"));
+        assert_eq!(gate_base(None, Some(" ")), None);
+        assert_eq!(gate_base(None, None), None);
+    }
+
+    #[test]
+    fn writing_keeps_the_tolerance_the_notes_and_the_packages_the_report_did_not_run() {
+        let old = format!("# a note\nreport-only = true\n{BUDGET}");
+        let b = parse_budget(&old).unwrap();
+        let (text, kept) = budget_file(&measured(&[("effectcraft-engine", 4, 41.0)]), false, Some((&old, &b)));
+        assert!(text.starts_with("# a note\n"), "{text}");
+        assert_eq!(kept, ["effectcraft-time"]);
+        let new = parse_budget(&text).unwrap();
+        assert!(!new.report_only);
+        assert_eq!(new.tolerance, b.tolerance);
+        assert_eq!(new.packages["effectcraft-engine"], usage(4, 41.0));
+        assert_eq!(new.packages["effectcraft-time"], b.packages["effectcraft-time"]);
+    }
+
+    /// A git repository with the budget file in its first commit and without it in the second.
+    fn repo() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .arg("-C")
+                .arg(dir.path())
+                .args(["-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        };
+        git(&["init", "-q"]);
+        std::fs::create_dir_all(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(FILE), BUDGET).unwrap();
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "with"]);
+        git(&["branch", "with"]);
+        git(&["rm", "-q", FILE]);
+        git(&["commit", "-q", "-m", "without"]);
+        git(&["branch", "without"]);
+        dir
+    }
+
+    #[test]
+    fn the_base_budget_is_read_from_git_and_a_bad_base_is_an_error() {
+        let dir = repo();
+        let (text, from) = budget_text(dir.path(), Some("with")).unwrap().unwrap();
+        assert_eq!(text, BUDGET);
+        assert!(from.contains("at with"), "{from}");
+        assert_eq!(budget_text(dir.path(), Some("without")).unwrap(), None);
+        assert!(budget_text(dir.path(), Some("nosuchrev")).is_err());
+        // The working tree (the second commit) has no file: nothing to check, and the lint check passes.
+        assert_eq!(budget_text(dir.path(), None).unwrap(), None);
+        assert!(check_file(dir.path()).is_ok());
+        std::fs::create_dir_all(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(FILE), "oops =").unwrap();
+        assert!(check_file(dir.path()).is_err());
+    }
+
+    #[test]
+    fn a_missing_report_fails_when_named_and_warns_for_the_profile_path() {
+        let dir = repo();
+        let junit = dir.path().join("nope.xml");
+        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("with")).is_err());
+        assert!(check_report(dir.path(), &junit, Source::Profile("ci-retry"), None, Some("with")).is_ok());
+        // A report over the base's budget fails against that base, even when the run's own tree has no file.
+        std::fs::write(&junit, r#"<testsuites><testsuite name="effectcraft-engine"><testcase name="a" time="999"/></testsuite></testsuites>"#).unwrap();
+        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("with")).is_err());
+        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("nosuchrev")).is_err());
+        // A report older than the run is stale: no tests ran.
+        let later = SystemTime::now() + std::time::Duration::from_secs(60);
+        assert!(check_report(dir.path(), &junit, Source::Profile("default"), Some(later), Some("with")).is_ok());
     }
 }
