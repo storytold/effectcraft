@@ -179,6 +179,33 @@ fn presets_apply_render_and_round_trip() {
 }
 
 #[test]
+fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let layer = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap();
+    layer.props.prop_mut("text/sourceText").unwrap().expr = Some(effectcraft_project::Expression { text: "value + \"!\"".into(), enabled: true });
+
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let expression = &layer.props.prop("text/sourceText").unwrap().expr.as_ref().unwrap().text;
+    assert!(expression.starts_with("/* EffectCraft typewriter cursor animators="), "{expression}");
+    assert!(expression.contains("value + \\\"!\\\""), "{expression}");
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 2);
+
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let second = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(second["animators"].as_array().unwrap().len(), 2);
+    let layer = &s.active_comp().unwrap().layers[0];
+    let first_start = layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    let second_start = layer.props.group("text/animators/#3").unwrap().prop("selectors/rangeSelector/start").unwrap();
+    assert!(first_start.keys.first().unwrap().time.seconds() < 0.01);
+    assert!((second_start.keys.first().unwrap().time.seconds() - 1.0).abs() < 0.01);
+    assert!((second_start.keys.last().unwrap().time.seconds() - 3.0).abs() < 0.01);
+    assert_eq!(layer.props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(layer.props.prop("text/sourceText").unwrap().has_expression());
+}
+
+#[test]
 fn cached_text_presets_keep_the_catalog_and_application_independent() {
     let expected = [
         ("typewriter", "Typewriter"),

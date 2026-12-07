@@ -107,6 +107,12 @@ deferred.
 
 No effect algorithms or formats are changed.
 
+## Text animation settings
+
+**Cursor Paint** (2026-12-07) names the choice of Fill, Stroke, or both for a generated text
+cursor. **Cursor Stroke Width** names that cursor's independent outline width. Both use the app's
+existing descriptive text-paint terms and introduce no vendor prefix or coined feature name.
+
 ## Menu labels
 
 | Command ID | Previous label | Current label |

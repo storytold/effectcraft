@@ -851,6 +851,27 @@ fn a_menu_command_that_opens_a_composition_leaves_the_home_screen() {
     assert!(app.ui.start_screen);
 }
 
+#[test]
+fn applying_cursor_preset_again_adds_a_second_animator_pair() {
+    let ctx = egui::Context::default();
+    let mut session = effectcraft_engine::Session::default();
+    session.execute("comp.new", json!({"name": "Expression", "width": 64, "height": 36, "duration": 4})).unwrap();
+    let layer = session.execute("layer.newText", json!({"text": "Score"})).unwrap()["layer"].as_u64().unwrap();
+    session.execute("prop.setExpression", json!({"layer": layer, "path": "text/sourceText", "expression": "value + \"!\""})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+
+    run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    let source = app.session.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    assert!(source.expr.as_ref().unwrap().text.contains("value + \\\"!\\\""));
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 2);
+
+    app.session.execute("time.set", json!({"time": 1.0})).unwrap();
+    let result = run_engine(&mut app, &ctx, "layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    assert_eq!(result["animators"].as_array().unwrap().len(), 2);
+    assert_eq!(app.session.active_comp().unwrap().layers[0].props.group("text/animators").unwrap().groups().count(), 4);
+    assert!(app.error_toasts.is_empty(), "a successful second application is not reported as a conflict");
+}
+
 /// Opening a project leaves the Home screen also when its composition has the id of the one open
 /// before (the project changed, the id did not), from the menu and from a file dialog's answer.
 #[test]

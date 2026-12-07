@@ -25,7 +25,7 @@
       "name": "Typewriter with Blinking Cursor",
       "description": "Characters appear one at a time followed by a blinking cursor.",
       "expr": {
-        "text/sourceText": "var chars = Array.from(String(value));\nvar p = 100;\nvar tEnd = 0;\ntry {\n  var st = thisLayer.text.animators(\"Typewriter Cursor\").selectors(\"Range Selector 1\").start;\n  p = st.value;\n  if (st.numKeys > 0) tEnd = st.key(st.numKeys).time;\n} catch (e) {}\nvar n = Math.floor(chars.length * clamp(p, 0, 100) / 100);\nvar blink = ((((time - tEnd) % 1) + 1) % 1) < 0.5 ? \"|\" : \"\";\nvar cursor = n < chars.length ? \"|\" : blink;\nvar cursorColor = thisLayer.text.animators(\"Cursor Color\").properties(\"Fill Color\").value;\ntext.sourceText.style.setText(cursor, n).setFillColor(cursorColor, n, 1)"
+        "text/sourceText": "var chars = Array.from(String(value));\nvar __cursorGroupNames = [\"Typewriter Cursor\"];\nvar p = 0;\nvar tEnd = 0;\nvar __cursorHasProgress = false;\nfor (var __cursorIndex = 0; __cursorIndex < __cursorGroupNames.length; __cursorIndex++) {\n  try {\n    var st = thisLayer.text.animators(__cursorGroupNames[__cursorIndex]).selectors(\"Range Selector 1\").start;\n    if (!__cursorHasProgress || st.value > p) {\n      p = st.value;\n      if (st.numKeys > 0) tEnd = st.key(st.numKeys).time;\n    }\n    __cursorHasProgress = true;\n  } catch (e) {}\n}\nif (!__cursorHasProgress) p = 100;\nvar n = Math.floor(chars.length * clamp(p, 0, 100) / 100);\nvar blink = ((((time - tEnd) % 1) + 1) % 1) < 0.5 ? \"|\" : \"\";\nvar cursor = n < chars.length ? \"|\" : blink;\nvar cursorPaint = thisLayer.text.animators(\"Cursor Color\").properties(\"Cursor Paint\").value;\nvar cursorFill = thisLayer.text.animators(\"Cursor Color\").properties(\"Fill Color\").value;\nvar cursorStroke = thisLayer.text.animators(\"Cursor Color\").properties(\"Stroke Color\").value;\nvar cursorStrokeWidth = thisLayer.text.animators(\"Cursor Color\").properties(\"Cursor Stroke Width\").value;\ntext.sourceText.style.setText(cursor, n).setFillColor(cursorFill, n, 1).setApplyFill(cursorPaint !== 2, n, 1).setStrokeColor(cursorStroke, n, 1).setStrokeWidth(cursorStrokeWidth, n, 1).setApplyStroke(cursorPaint !== 1, n, 1)"
       },
       "animators": [
         {
@@ -41,7 +41,7 @@
         },
         {
           "name": "Cursor Color",
-          "properties": { "fillColor": [1, 1, 1, 1] },
+          "properties": { "fillColor": [1, 1, 1, 1], "strokeColor": [1, 1, 1, 1] },
           "selectors": [
             {
               "kind": "range",
