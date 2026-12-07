@@ -147,7 +147,7 @@ pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
 }
 
 /// The UI is in Hindi.
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn hindi(app: &EffectcraftApp) -> bool {
     language(app) == "hi"
 }
@@ -9373,6 +9373,15 @@ mod tests {
         assert!(!is_rtl());
         assert_eq!(language(&app), "hi");
         assert_eq!(label(&app, "comp.new", "New Composition..."), "नया कम्पोज़िशन...");
+        // The rows that bypass the catalog: the platform's file-manager names, and the history.
+        assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "एक्सप्लोरर में दिखाएँ");
+        assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), "फ़ाइल प्रबंधक में दिखाएँ");
+        let entry_of = |app: &EffectcraftApp, command: &str| {
+            let (_, e) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command).unwrap();
+            entry(app, e, e.label.clone())
+        };
+        assert_eq!(entry_of(&app, "edit.undo"), "पूर्ववत नहीं किया जा सकता");
+        assert_eq!(entry_of(&app, "edit.redo"), "पुनः नहीं किया जा सकता");
 
         set_current("en");
     }
