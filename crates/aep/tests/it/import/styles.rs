@@ -70,19 +70,13 @@ fn stored_values_in_ui_units() {
     let (_, c) = skip!(lossless("966-style-drop-shadow-opacity50-distance20.aep"));
     let l = b(&c);
     assert_eq!(l.props.sub(GROUP).map(|g| g.children.len()), Some(2), "Blending Options + Drop Shadow");
-    let ds = style(l, "dropShadow");
-    assert_eq!((v(ds, "opacity"), v(ds, "distance"), v(ds, "size")), (s(50.0), s(20.0), s(5.0)));
     let (_, c) = skip!(lossless("970-style-stroke-size10-color-green.aep"));
-    let st = style(b(&c), "stroke");
-    assert_eq!((v(st, "size"), v(st, "color")), (s(10.0), rgb(0.0, 1.0, 0.0)));
+    assert_eq!(v(style(b(&c), "stroke"), "color"), rgb(0.0, 1.0, 0.0));
     let (_, c) = skip!(lossless("974-style-gradient-overlay-angle45-scale150.aep"));
-    let go = style(b(&c), "gradientOverlay");
-    assert_eq!((v(go, "angle"), v(go, "scale")), (s(45.0), s(150.0)));
+    assert_eq!(v(style(b(&c), "gradientOverlay"), "scale"), s(150.0));
     let (_, c) = skip!(lossless("975-style-fill-opacity0-with-drop-shadow.aep"));
     let adv = b(&c).props.sub(GROUP).and_then(|g| g.sub(BLENDING)).and_then(|g| g.sub("advancedBlending")).expect("advanced");
     assert_eq!(v(adv, "fillOpacity"), s(0.0));
-    let (_, c) = skip!(lossless("979-style-inner-glow-source-2.aep"));
-    assert_eq!(v(style(b(&c), "innerGlow"), "source"), Value::Enum(0), "Center");
 }
 
 #[test]

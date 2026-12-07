@@ -8,7 +8,7 @@ impl EffectcraftApp {
         self.ui_pass_seq
     }
 
-    // ---------------------------------------------------------------- control channel
+    // control channel
 
     pub(crate) fn raise_for_control(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
@@ -18,15 +18,92 @@ impl EffectcraftApp {
     /// through `control::handle`, answer `Done` immediately, retry `Retry` until its three-second deadline, hold
     /// input/job/screenshot replies until their event happens and finish job waiters. Retry timeouts and refused
     /// screenshots are answered as `{"ok": false, "error": ...}`; the receiver is kept for the next tick.
+    ///
+    /// A request its sender no longer waits for ([`ControlRequest::is_abandoned`]) is dropped
+    /// unrun. Once [`EffectcraftApp::control_budget`] is spent, the rest wait for the next tick
+    /// in their order, ahead of the retries and new requests (#3328: a backlog of slow requests
+    /// kept the window from painting until all had run).
     fn drain_control(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(rx) = self.control_rx.take() else { return };
-        let mut reqs: Vec<(ControlRequest, f64)> = std::mem::take(&mut self.deferred);
-        while let Ok(req) = rx.try_recv() {
-            reqs.push((req, now + 3.0));
+        #[cfg(not(target_arch = "wasm32"))]
+        let agents = match self.agents.as_mut() {
+            Some(agents) => {
+                agents.sync(&craft_ui::runtime::windows::WindowHost::of(ctx));
+                true
+            }
+            None => false,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_revoked_agent_input();
+        #[cfg(target_arch = "wasm32")]
+        let agents = false;
+        let rx = self.control_rx.take();
+        if rx.is_none() && !agents {
+            return;
         }
+        let mut reqs: Vec<(ControlRequest, Option<f64>)> = std::mem::take(&mut self.control_backlog);
+        reqs.extend(std::mem::take(&mut self.deferred).into_iter().map(|(req, deadline)| (req, Some(deadline))));
+        while let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            reqs.push((req, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Some(req) = self.agents.as_mut().and_then(crate::agents::Agents::next_request) {
+            reqs.push((req, None));
+        }
+        let started = web_time::Instant::now();
+        let mut ran = 0usize;
         for (req, deadline) in reqs {
+            if req.is_abandoned() {
+                continue;
+            }
+            // An agent's request queued before the switch turned off (or the agent folders changed)
+            // doesn't run.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = &req.agent
+                && self.agents.as_ref().is_some_and(|a| !a.still_allows(scope))
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": "agents may no longer use EffectCraft: the request was not run"}));
+                continue;
+            }
+            // Input another agent scope queued runs first, under its own gate: a request with other
+            // limits waits until a UI pass has applied it.
+            // So does an agent's request while the person's queued input waits: the agent's input
+            // goes after it, and only the agent's input runs under its gate.
+            let persons_input_waits = self.synthetic.len() > self.agent_pending || (self.synthetic_in_flight && !self.agent_in_flight);
+            let other_scope_waits = match (&req.agent, &self.agent_input) {
+                (Some(scope), Some(pending)) => !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate) || persons_input_waits,
+                (Some(_), None) => persons_input_waits,
+                (None, _) => false,
+            };
+            if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
+                self.control_backlog.push((req, deadline));
+                if other_scope_waits {
+                    ctx.request_repaint();
+                }
+                continue;
+            }
+            ran += 1;
+            // (a request's three seconds of retries count from when it first ran)
+            let deadline = deadline.unwrap_or(now + 3.0);
             let reply = req.reply.clone();
-            match control::handle(self, ctx, &req, now) {
+            // An agent's request runs behind its gate; input it queues keeps the gate until a UI
+            // pass has applied it (`agent_input`).
+            let queued = self.synthetic.len();
+            let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
+            let footage = req.agent.as_ref().map(|scope| scope.footage.clone());
+            // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
+            let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
+            let outcome = control::handle(self, ctx, &req, now);
+            (self.session.command_gate, self.session.agent_footage) = outer;
+            if let Some(scope) = req.agent.clone()
+                && self.synthetic.len() > queued
+            {
+                self.session.command_gate = gate;
+                self.session.agent_footage = footage;
+                self.agent_input = Some(scope);
+                // No person's input was waiting (`persons_input_waits`): the whole queue is the agent's.
+                self.agent_pending = self.synthetic.len();
+            }
+            match outcome {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
@@ -39,7 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
-                    self.input_waiters.push(reply);
+                    if req.agent.is_some() {
+                        self.agent_waiters.push(reply);
+                    } else {
+                        self.input_waiters.push(reply);
+                    }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
                 }
@@ -65,7 +146,10 @@ impl EffectcraftApp {
                 }
             }
         }
-        self.control_rx = Some(rx);
+        if !self.control_backlog.is_empty() {
+            ctx.request_repaint();
+        }
+        self.control_rx = rx;
         self.finish_job_waiters(ctx);
     }
 
@@ -122,16 +206,11 @@ impl EffectcraftApp {
                 }
             });
         }
-        // Do not interpret a close as permission to abandon the still-running script. Once
-        // Stop finishes it, the normal unsaved-changes prompt can handle a new close request.
-        if ctx.input(|i| i.viewport().close_requested()) {
-            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-        }
         self.drain_control(ctx, self.now);
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
-    // ---------------------------------------------------------------- frame
+    // frame
 
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
@@ -172,6 +251,15 @@ impl EffectcraftApp {
         }
     }
 
+    /// The shared app's `App::logic`: `tick`, the IME pass's close and, last, the root window's close path.
+    pub(crate) fn logic_pass(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
+        // Never `ctx.input(|i| i.time)` here: `Context::run_logic` leaves events, pointer state and
+        // time at the previous full pass's values (only the viewport information is refreshed).
+        self.tick(ctx, frame);
+        self.finish_ime_logic(ctx);
+        self.close_path(ctx);
+    }
+
     /// The app's only non-paint entry: one tick of background work.
     ///
     /// This runs for every eframe logic callback, including the logic-only ticks of a hidden
@@ -181,15 +269,14 @@ impl EffectcraftApp {
     /// `Context::request_discard` replays.
     pub fn tick(&mut self, ctx: &egui::Context, frame: &eframe::Frame) {
         self.now = self.clock.now();
+        // Preview workers share the export's GPU, but are outside its in-flight limit.
+        self.frames.suspend_background(self.session.is_rendering());
         // The compositor exists before the first paint and while hidden (device-loss handling
         // must run there too).
         self.init_gpu(ctx, frame);
         self.apply_gpu_failure(ctx);
         if self.gpu_failure_applied == Some(true) {
             self.close_after_device_loss(ctx);
-            // On macOS the app quits through `-[NSApplication terminate:]` instead of closing the
-            // window while AppKit's run loop is running (#341).
-            craft_quit::on_close_request(ctx);
             return;
         }
         if self.session.script_ui.render_host.is_some() {
@@ -271,7 +358,8 @@ impl EffectcraftApp {
         }
         if let Some(rx) = self.command_inbox.take() {
             while let Ok(id) = rx.try_recv() {
-                if let Err(e) = menus::invoke(self, ctx, &id, json!({})) {
+                // The person's native menu: not confined by an agent whose input waits.
+                if let Err(e) = self.as_person(|app| menus::invoke(app, ctx, &id, json!({}))) {
                     self.ui.status = e;
                 }
             }
@@ -281,10 +369,6 @@ impl EffectcraftApp {
             self.tick_script_render(ctx);
             return;
         }
-        // A close request (the window's button, Quit, `app.quit`) must be answered while hidden.
-        // An answered file dialog can change the project, so the answers above run first. The host
-        // calls `panels::unsaved::quit_on_close` last in its `logic`.
-        panels::unsaved::on_close_requested(self, ctx);
         let title = panels::unsaved::window_title(self);
         if title != self.window_title {
             ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -321,15 +405,24 @@ impl EffectcraftApp {
         // A hidden window paints when work needs a UI pass: queued input and waits, a settled
         // screenshot, or playback into a child viewport.
         let focused = self.focused;
-        let child_viewports = !self.ui.dock.layout.floating.is_empty() || prefs_live::video_preview_active(self, focused);
+        let child_viewports = !self.ui.dock.layout().floating.is_empty() || prefs_live::video_preview_active(self, focused);
         let paint = self.want_paint
             || !self.synthetic.is_empty()
             || !self.input_waiters.is_empty()
             || self.pending_screenshots.iter().any(|s| s.slot.is_none())
+            || self.script_file_dialog_waits()
             || (self.playback.playing && child_viewports);
         if paint {
             self.request_hidden_paint(ctx);
         }
+    }
+
+    /// A script waits for a file dialog nobody has shown yet: dialogs are served in a UI pass
+    /// (`serve_file_dialogs`), so a minimized window must paint for it (#3253 review). Not while
+    /// a non-blocking dialog is up: the next one waits for it.
+    fn script_file_dialog_waits(&self) -> bool {
+        let one_at_a_time = self.hooks.file_dialog_async.is_some() && self.file_dialogs.any();
+        !one_at_a_time && self.session.script_ui.file_dialogs.iter().any(|d| !d.shown)
     }
 
     /// Ask the host for a UI pass even when the window is minimized or occluded.
@@ -438,6 +531,19 @@ impl EffectcraftApp {
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
+        // The agent's input has all been applied: what runs next is the person's again.
+        if self.agent_pending == 0 && self.agent_input.take().is_some() {
+            self.session.command_gate = None;
+            self.session.agent_footage = None;
+        }
+        if !ctx.will_discard() && self.agent_pending == 0 {
+            for w in self.agent_waiters.drain(..) {
+                let _ = w.send(json!({"ok": true, "result": null}));
+            }
+        } else if !self.agent_waiters.is_empty() {
+            self.want_paint = true;
+            ctx.request_repaint();
+        }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass
         // egui throws away cannot produce an early success reply.
@@ -458,6 +564,7 @@ impl EffectcraftApp {
     fn frame(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
         if self.session.script_ui.render_host.is_some() {
+            self.held_keys.clear();
             self.auto.begin_frame();
             ui.vertical_centered(|ui| {
                 ui.add_space(32.0);
@@ -485,6 +592,11 @@ impl EffectcraftApp {
         if let Some(rect) = crate::color_picker::take_automation(&ctx) {
             self.auto.add("colorPicker.eyedropper", rect, "Eyedropper");
         }
+        crate::framework::return_window_keys(&ctx);
+        // The open Mini-Flowchart's keys, then Tab for it, before widgets and shortcuts see them.
+        menus::return_held_keys(self, &ctx);
+        panels::precomp::mini_flowchart_keys(self, &ctx);
+        menus::claim_mini_flowchart_tab(self, &ctx);
         let tab_had_widget_focus = ctx.egui_wants_keyboard_input();
         menus::handle_shortcuts(self, &ctx);
         if !ctx.input(|i| i.pointer.primary_down()) {
@@ -529,9 +641,13 @@ impl EffectcraftApp {
         updates_ui::show(self, &ctx);
         panels::scriptui_view::sync_panels(self);
         panels::scriptui_view::show_windows(self, &ctx);
+        // After the windows' events and the menus' commands: a script that asked for a file
+        // dialog in this pass gets it now.
+        panels::scriptui_view::serve_file_dialogs(self);
         panels::learn::coach(self, &ctx);
         let lift = panels::media_panels::import_card(self, ui, full);
         self.draw_toast(ui, full, lift);
+        self.framework_dialogs.run(ui);
     }
 
     /// Workspace-layout auto-save: a background write that also runs while hidden, once the
@@ -665,7 +781,12 @@ impl EffectcraftApp {
     fn tick_autosave(&mut self, ctx: &egui::Context) {
         // Monotonic app time: a wall-clock jump must not skip or repeat an auto-save.
         let now = self.now;
-        if let Some(Err(e)) = self.session.autosave_tick(now) {
+        // Auto-saves are recovery copies at their own path, so they keep running while an
+        // external edit is pending: a crash then still has the local work. The guard skips only
+        // a due write whose planned target would be the project file itself; the engine checks
+        // that on the final write plan, so idle ticks do no file-system work.
+        let guard = self.project_reload_pending.is_some();
+        if let Some(Err(e)) = self.session.autosave_tick_guarded(now, guard) {
             self.ui.status = e.to_string();
         }
         if self.session.prefs.auto_save.enabled {
@@ -677,7 +798,7 @@ impl EffectcraftApp {
             let last: f64 = ctx.data(|d| d.get_temp(key)).unwrap_or(0.0);
             if now - last >= 10.0 {
                 ctx.data_mut(|d| d.insert_temp(key, now));
-                match self.session.execute("file.watchFolder.poll", serde_json::json!({})) {
+                match self.session.without_gate(|s| s.execute("file.watchFolder.poll", serde_json::json!({}))) {
                     Ok(r) => {
                         if let Some(n) = r["rendered"].as_array().map(Vec::len).filter(|n| *n > 0) {
                             self.ui.status = format!("Watch Folder: rendered {n} project(s)");
@@ -689,6 +810,7 @@ impl EffectcraftApp {
             ctx.request_repaint_after(std::time::Duration::from_secs(10));
         }
         self.tick_footage_reload(ctx);
+        self.tick_project_reload(ctx);
         self.tick_lut_files(ctx);
     }
 
@@ -740,6 +862,70 @@ impl EffectcraftApp {
             watcher.update(&self.session);
         }
     }
+
+    /// The open project's file changed outside this process. Reload it into the same session
+    /// when it is safe, so an agent's CLI/MCP edits show without a restart. The watcher only
+    /// stamps the file; `file.revert` reuses the ordinary open path and `replace_project`.
+    fn tick_project_reload(&mut self, ctx: &egui::Context) {
+        use effectcraft_engine::project_reload;
+        if self.project_watcher.is_none() {
+            let wake = ctx.clone();
+            self.project_watcher = project_reload::Watcher::start(self.session.services.clone(), move || wake.request_repaint());
+        }
+        let Some(watcher) = self.project_watcher.as_mut() else { return };
+        watcher.set_focused(self.focused);
+        watcher.set_watched(self.session.path.clone(), self.session.project_stamp, self.session.project_stamp_unverified);
+        if self.project_reload_pending.is_none()
+            && let Some(change) = watcher.take()
+            && Some(&change.0) == self.session.path.as_ref()
+        {
+            // Read the disk stamp once for this observation and keep it through deferral,
+            // instead of doing file I/O on every frame while a change is held.
+            let disk = self.session.services.stamp(&change.0);
+            self.project_reload_pending = Some((change.0, change.1, disk));
+        }
+        let Some((path, stamp, disk_stamp)) = self.project_reload_pending.clone() else { return };
+        if Some(&path) != self.session.path.as_ref() {
+            self.project_reload_pending = None;
+            return;
+        }
+        if self.session.project_stamp == Some(stamp) {
+            // A write we made ourselves is already in memory; don't reload it back.
+            watcher.acknowledge(Some(stamp));
+            self.project_reload_pending = None;
+            return;
+        }
+        if let Some(known) = self.session.project_stamp
+            && disk_stamp == Some(known)
+        {
+            watcher.acknowledge(self.session.project_stamp);
+            self.project_reload_pending = None;
+            return;
+        }
+        if self.session.is_dirty()
+            || self.session.script_ui.render_host.is_some()
+            || !self.session.script_ui.file_dialogs.is_empty()
+            || self.session.render_job.is_some()
+        {
+            self.ui.status = "Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.".into();
+            return;
+        }
+        // The app's own reload, not an agent's request: its gate doesn't apply, and only the agent's
+        // own project keeps the agent's footage limits (`Session::reverting`).
+        match self.session.without_gate(|s| s.execute("file.revert", serde_json::json!({}))) {
+            Ok(_) => {
+                self.ui.status = format!("Reloaded {path} changed on disk");
+                watcher.acknowledge(self.session.project_stamp);
+                self.project_reload_pending = None;
+            }
+            Err(e) => {
+                // Keep the failure visible but drop this observation: retry only when the worker
+                // reports a new stamp, not every frame while the file stays malformed.
+                self.ui.status = e.to_string();
+                self.project_reload_pending = None;
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -751,6 +937,7 @@ mod tests {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         app.session.events.push(effectcraft_engine::Event::Toast { message: "Earlier background error".into(), error: true });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         app.report_import_errors("file.import", &json!({"errors":["Later import error"]}));
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
@@ -781,6 +968,7 @@ mod tests {
             app.report_import_errors("file.import", &json!({"errors":[first, "Earlier details"]}));
             app.report_import_errors("file.import", &json!({"errors":[first, "Later details"]}));
             let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
             ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
             let r = app.auto.elements.iter().find(|e| e.id == "toast").unwrap().rect;
             let pos = egui::pos2(r[0] + 4.0, r[1] + 4.0);
@@ -804,6 +992,7 @@ mod tests {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         app.session.events.extend((0..40).map(|i| effectcraft_engine::Event::Toast { message: format!("Error {i}"), error: true }));
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         assert!(app.error_toasts.len() <= 32);
         assert_eq!(app.error_toasts.front().unwrap().message, "Error 0");
@@ -831,6 +1020,7 @@ mod tests {
                 effectcraft_engine::Event::Toast { message: "Second.vectorcraft failed".into(), error: true },
             ]);
             let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
             app.handle_events(&ctx);
             ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
             assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("First.vectorcraft")));
@@ -866,6 +1056,7 @@ mod tests {
         app.ui.status = "First foreground status".into();
         app.session.events.push(effectcraft_engine::Event::Toast { message: "An unseen import error".into(), error: true });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         app.ui.status = "Another foreground status".into();
@@ -883,6 +1074,7 @@ mod tests {
         app.ui.status = "A local drop failed".into();
         app.session.events.push(effectcraft_engine::Event::Toast { message: "A later background import failed".into(), error: true });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         let click = |app: &mut EffectcraftApp| {
@@ -917,6 +1109,7 @@ mod tests {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         app.session.events.push(effectcraft_engine::Event::Toast { message: "An earlier error".into(), error: true });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         app.ui.status = "An unrelated later status".into();
@@ -934,6 +1127,7 @@ mod tests {
         app.report_import_errors("file.import", &json!({"errors": ["first failed file", "second failed file"]}));
         app.session.events.push(effectcraft_engine::Event::Toast { message: "Sequence has missing frames".into(), error: false });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("second failed file")));
@@ -946,6 +1140,7 @@ mod tests {
         app.ui.status = "A foreground status".into();
         app.toast = Some(("Saved".into(), 0.0));
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         for now in [0.0, 3.0, 6.0, 6.1] {
             app.now = now;
             app.auto.elements.clear();
@@ -961,6 +1156,7 @@ mod tests {
         app.toast = Some(("An old toast".into(), 0.0));
         app.now = 8.0;
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         assert!(app.auto.elements.iter().all(|e| !e.label.contains("old toast")));
         app.ui.status.clear();
@@ -976,6 +1172,7 @@ mod tests {
         app.ui.status = "A local drop failed".into();
         app.session.events.push(effectcraft_engine::Event::Toast { message: "Imported 1 item. Failed first file\nFailed second file".into(), error: true });
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         app.handle_events(&ctx);
         for now in [0.0, 3.0, 6.0] {
             app.now = now;
@@ -986,5 +1183,126 @@ mod tests {
         app.now = 6.1;
         ctx.run_ui(egui::RawInput::default(), |ui| app.draw_toast(ui, ui.max_rect(), 0.0)).textures_delta.clear();
         assert!(app.auto.elements.iter().any(|e| e.id == "toast" && e.label.contains("Failed second file")), "{:?}", app.auto.elements);
+    }
+
+    #[test]
+    fn a_pending_change_equal_to_the_session_stamp_is_acknowledged() {
+        let path = "C:/test/project.ecproj".to_string();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.path = Some(path.clone());
+        app.session.project_stamp = Some((100, 1));
+        // The stamp the watcher found is the one this session already holds (its own save).
+        app.project_reload_pending = Some((path, (100, 1), Some((100, 1))));
+        let ctx = egui::Context::default();
+        let before = app.session.revision;
+        app.tick_project_reload(&ctx);
+        assert_eq!(app.session.revision, before, "an own save must not be reloaded");
+        assert!(app.project_reload_pending.is_none());
+    }
+
+    #[test]
+    fn an_external_change_is_held_while_the_session_is_dirty() {
+        let path = "C:/test/project.ecproj".to_string();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.path = Some(path.clone());
+        app.session.project_stamp = Some((100, 1));
+        app.session.execute("comp.new", json!({"name":"Gui"})).unwrap();
+        assert!(app.session.is_dirty());
+        app.project_reload_pending = Some((path, (120, 2), None));
+        let ctx = egui::Context::default();
+        app.tick_project_reload(&ctx);
+        assert!(app.project_reload_pending.is_some(), "the change must be held, not discarded");
+        assert!(app.ui.status.contains("Save a Copy"), "{}", app.ui.status);
+        assert!(app.ui.status.contains("discards unsaved changes"), "{}", app.ui.status);
+    }
+
+    /// A clean session with a pending external change at a stamp the session does not hold.
+    fn clean_app_with_a_pending_change() -> (EffectcraftApp, u64) {
+        let path = "C:/test/project.ecproj".to_string();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.path = Some(path.clone());
+        app.session.project_stamp = Some((100, 1));
+        app.project_reload_pending = Some((path, (120, 2), None));
+        assert!(!app.session.is_dirty(), "the guard under test must be the only reason to hold");
+        let revision = app.session.revision;
+        (app, revision)
+    }
+
+    fn assert_change_held(app: &EffectcraftApp, revision: u64) {
+        assert_eq!(app.session.revision, revision, "the project was not replaced");
+        assert!(app.project_reload_pending.is_some(), "the change must be held, not discarded");
+        assert!(app.ui.status.contains("Save a Copy"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn an_external_change_is_held_while_a_script_renders() {
+        let (mut app, revision) = clean_app_with_a_pending_change();
+        app.session.script_ui.render_host = Some(1);
+        app.tick_project_reload(&egui::Context::default());
+        assert_change_held(&app, revision);
+    }
+
+    #[test]
+    fn an_external_change_is_held_while_a_script_file_dialog_is_open() {
+        use effectcraft_engine::scriptui::{FileDialogKind, ScriptFileDialog};
+        let (mut app, revision) = clean_app_with_a_pending_change();
+        app.session.script_ui.file_dialogs.push(ScriptFileDialog {
+            id: 1,
+            host: 1,
+            kind: FileDialogKind::Open,
+            prompt: String::new(),
+            exts: vec![],
+            label: String::new(),
+            any: true,
+            many: false,
+            start: String::new(),
+            shown: false,
+        });
+        app.tick_project_reload(&egui::Context::default());
+        assert_change_held(&app, revision);
+    }
+
+    #[test]
+    fn an_external_change_is_held_while_a_render_job_is_active() {
+        let (mut app, revision) = clean_app_with_a_pending_change();
+        app.session.render_job = Some(effectcraft_engine::render_queue::RenderJob::detached(std::sync::Arc::default()));
+        app.tick_project_reload(&egui::Context::default());
+        assert_change_held(&app, revision);
+    }
+
+    #[test]
+    fn recovery_autosave_keeps_running_while_a_project_change_is_pending() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("Live.ecproj");
+        let path = project.to_string_lossy().into_owned();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", serde_json::json!({"name": "Main"})).unwrap();
+        app.session.execute("file.saveAs", serde_json::json!({"path": path})).unwrap();
+
+        // Another process saves the project with its own edit.
+        let mut other = effectcraft_engine::Session::default();
+        other.execute("file.open", serde_json::json!({"path": path})).unwrap();
+        other.execute("layer.newNull", serde_json::json!({"name": "external edit"})).unwrap();
+        other.execute("file.save", serde_json::json!({})).unwrap();
+        let external = std::fs::read(&project).unwrap();
+
+        // The desktop session has unsaved work, so the external change is held.
+        app.session.execute("layer.newNull", serde_json::json!({"name": "local edit"})).unwrap();
+        app.project_reload_pending = Some((path.clone(), (external.len() as u64, 1), None));
+        app.session.execute("prefs.set", serde_json::json!({"values": {"autoSave.enabled": true, "autoSave.intervalMinutes": 1}})).unwrap();
+
+        let ctx = egui::Context::default();
+        app.now = 1000.0;
+        app.tick_autosave(&ctx);
+        app.now = 1061.0;
+        app.tick_autosave(&ctx);
+        app.session.autosave_wait().unwrap();
+
+        assert!(app.project_reload_pending.is_some(), "the external change is still held");
+        assert_eq!(std::fs::read(&project).unwrap(), external, "the external project must survive untouched");
+        let recovery = dir.path().join(effectcraft_engine::autosave::AUTOSAVE_FOLDER).join("Live auto-save 1.ecproj");
+        let saved = std::fs::read_to_string(&recovery).expect("the local work has a recovery copy");
+        assert!(saved.contains("local edit"), "the recovery copy holds the unsaved local work");
+        assert!(!saved.contains("external edit"), "the recovery copy is the local session, not the disk file");
     }
 }

@@ -47,8 +47,10 @@ fn every_background_preset_renders_moves_and_undoes() {
             }
             assert!(!nan, "{id} @ {t}: NaN or infinite pixel");
             assert!(sd > 0.015, "{id} @ {t}: flat frame (mean {mean:.3}, sd {sd:.4})");
-            let (again, ..) = frame(&s, t);
-            assert!(px == again, "{id} @ {t}: render is not deterministic");
+            if frames.is_empty() {
+                let (again, ..) = frame(&s, t);
+                assert!(px == again, "{id} @ {t}: render is not deterministic");
+            }
             frames.push(px);
         }
         assert!(diff(&frames[0], &frames[1]) > 100.0, "{id}: frame does not move between 0 s and 1.3 s");

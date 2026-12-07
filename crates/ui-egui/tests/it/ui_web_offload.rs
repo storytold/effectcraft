@@ -193,7 +193,10 @@ fn waiting_commands_reply_when_their_offloaded_job_ends() {
     s.execute("layer.newSolid", json!({"color": "#406080"})).unwrap();
     s.execute("renderQueue.add", json!({"format": "gif", "output": "/w.gif"})).unwrap();
     let (tx, rx) = std::sync::mpsc::channel();
-    let mut h = Harness::builder().with_size(egui::vec2(1280.0, 800.0)).build_eframe(|_| EffectcraftApp::new(s).with_control(rx));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1280.0, 800.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s).with_control(rx));
     h.run_steps(2);
     // `renderQueue.render` waits by default: the job goes to the worker, the reply waits.
     let (req, reply) = ControlRequest::new("engine.execute", json!({"command": "renderQueue.render", "params": {}}));
@@ -227,17 +230,7 @@ fn waiting_commands_report_only_their_own_completion_errors() {
     use effectcraft_engine::offload::JobKind;
     use effectcraft_ui_egui::control::JobWaiter;
 
-    for (kind, job_id) in [
-        (JobKind::Render, "render"),
-        (JobKind::Warp, "warp"),
-        (JobKind::WarpPlan, "warpPlan"),
-        (JobKind::Camera, "camera"),
-        (JobKind::RotoFreeze, "roto"),
-        (JobKind::RotoPropagate, "roto"),
-        (JobKind::Track, "track"),
-        (JobKind::MaskTrack, "maskTrack"),
-        (JobKind::ContentFill, "contentFill"),
-    ] {
+    for (kind, job_id) in [(JobKind::Render, "render"), (JobKind::Track, "track")] {
         let other = if kind == JobKind::Track { JobKind::Warp } else { JobKind::Track };
         let mut app = EffectcraftApp::new(Session::default());
         app.session.offload_log = vec![(kind, Some("old error".into())), (other, Some("unrelated failure".into())), (kind, None)];

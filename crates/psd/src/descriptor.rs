@@ -200,7 +200,7 @@ fn from_craft_ref(it: craft_psd::descriptor::ReferenceItem) -> RefItem {
     }
 }
 
-// ---------------------------------------------------------------- writing
+// writing
 
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());
@@ -208,15 +208,6 @@ pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
 
 pub(crate) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_be_bytes());
-}
-
-fn put_id(out: &mut Vec<u8>, id: &str) {
-    if id.len() == 4 {
-        put_u32(out, 0);
-    } else {
-        put_u32(out, id.len() as u32);
-    }
-    out.extend_from_slice(id.as_bytes());
 }
 
 /// A length-prefixed UTF-16BE string (the length counts code units, including the NUL when
@@ -229,163 +220,80 @@ pub(crate) fn put_utf16(out: &mut Vec<u8>, s: &str, terminated: bool) {
     }
 }
 
-/// A descriptor Unicode string: NUL-terminated.
-pub(crate) fn put_unicode(out: &mut Vec<u8>, s: &str) {
-    put_utf16(out, s, true);
+use craft_psd::descriptor::borrowed::{ClassRef, DescriptorView, IdRef, ReferenceRef, ReferencesView, UnicodeRef, ValueRef, ValuesView};
+
+fn borrowed_id(id: &str) -> IdRef<'_> {
+    match id.as_bytes() {
+        [a, b, c, d] => IdRef::Code([*a, *b, *c, *d]),
+        bytes => IdRef::String(bytes),
+    }
+}
+fn borrowed_class<'a>(name: &'a str, id: &'a str) -> ClassRef<'a> {
+    ClassRef { name: UnicodeRef::Text(name, true), id: borrowed_id(id) }
+}
+fn preserved_class(class: &craft_psd::descriptor::Class) -> ClassRef<'_> {
+    ClassRef {
+        name: UnicodeRef::Units(&class.name.0),
+        id: match &class.class_id {
+            craft_psd::descriptor::Id::Code(code) => IdRef::Code(*code),
+            craft_psd::descriptor::Id::Str(bytes) => IdRef::String(bytes),
+        },
+    }
+}
+impl DescriptorView for Descriptor {
+    fn class(&self) -> ClassRef<'_> {
+        borrowed_class(&self.class_name, &self.class_id)
+    }
+    fn item(&self, index: usize) -> Option<(IdRef<'_>, ValueRef<'_>)> {
+        self.items.get(index).map(|(k, v)| (borrowed_id(k), borrowed_value(v)))
+    }
+}
+impl ValuesView for DValue {
+    fn value(&self, index: usize) -> Option<ValueRef<'_>> {
+        match self {
+            DValue::List(items) => items.get(index).map(borrowed_value),
+            _ => None,
+        }
+    }
+}
+impl ReferencesView for DValue {
+    fn reference(&self, index: usize) -> Option<ReferenceRef<'_>> {
+        let DValue::Reference(items) = self else { return None };
+        Some(match items.get(index)? {
+            RefItem::Property(c, k) => ReferenceRef::Property(borrowed_class("", c), borrowed_id(k)),
+            RefItem::Class(c) => ReferenceRef::Class(borrowed_class("", c)),
+            RefItem::Enum(c, t, v) => ReferenceRef::Enumerated(borrowed_class("", c), borrowed_id(t), borrowed_id(v)),
+            RefItem::Offset(c, n) => ReferenceRef::Offset(borrowed_class("", c), *n),
+            RefItem::Identifier(n) => ReferenceRef::Identifier(borrowed_class("", "null"), *n),
+            RefItem::Index(n) => ReferenceRef::Index(borrowed_class("", "null"), *n),
+            RefItem::IdentifierWithClass(c, n) => ReferenceRef::Identifier(preserved_class(c), *n),
+            RefItem::IndexWithClass(c, n) => ReferenceRef::Index(preserved_class(c), *n),
+            RefItem::Name(c, n) => ReferenceRef::Name(borrowed_class("", c), UnicodeRef::Text(n, true)),
+        })
+    }
+}
+fn borrowed_value(value: &DValue) -> ValueRef<'_> {
+    match value {
+        DValue::Descriptor(d) => ValueRef::Descriptor(d),
+        DValue::List(_) => ValueRef::List(value),
+        DValue::ObjectArray(n, d) => ValueRef::ObjectArray(*n, d),
+        DValue::Double(n) => ValueRef::Double(*n),
+        DValue::UnitFloat(u, n) => ValueRef::UnitFloat(tag4(u), *n),
+        DValue::UnitFloats(u, ns) => ValueRef::UnitFloats(tag4(u), ns),
+        DValue::Text(s) => ValueRef::Text(UnicodeRef::Text(s, true)),
+        DValue::Enum(t, v) => ValueRef::Enumerated(borrowed_id(t), borrowed_id(v)),
+        DValue::Integer(n) => ValueRef::Integer(*n),
+        DValue::LargeInteger(n) => ValueRef::LargeInteger(*n),
+        DValue::Bool(b) => ValueRef::Boolean(*b),
+        DValue::Class(n, c) => ValueRef::Class(borrowed_class(n, c)),
+        DValue::Raw(b) => ValueRef::RawData(b),
+        DValue::Reference(_) => ValueRef::Reference(value),
+    }
 }
 
-/// Serialise a descriptor (without the version field).
+/// Serialise a descriptor (without the version field), appending to out.
 pub fn write_descriptor(out: &mut Vec<u8>, d: &Descriptor) {
-    put_unicode(out, &d.class_name);
-    put_id(out, &d.class_id);
-    put_u32(out, d.items.len() as u32);
-    for (k, v) in &d.items {
-        put_id(out, k);
-        write_value(out, v);
-    }
-}
-
-fn write_value(out: &mut Vec<u8>, v: &DValue) {
-    match v {
-        DValue::Descriptor(d) => {
-            out.extend_from_slice(b"Objc");
-            write_descriptor(out, d);
-        }
-        DValue::List(l) => {
-            out.extend_from_slice(b"VlLs");
-            put_u32(out, l.len() as u32);
-            for x in l {
-                write_value(out, x);
-            }
-        }
-        DValue::ObjectArray(n, d) => {
-            out.extend_from_slice(b"ObAr");
-            put_u32(out, *n);
-            write_descriptor(out, d);
-        }
-        DValue::Double(x) => {
-            out.extend_from_slice(b"doub");
-            out.extend_from_slice(&x.to_be_bytes());
-        }
-        DValue::UnitFloat(u, x) => {
-            out.extend_from_slice(b"UntF");
-            out.extend_from_slice(&tag4(u));
-            out.extend_from_slice(&x.to_be_bytes());
-        }
-        DValue::UnitFloats(u, xs) => {
-            out.extend_from_slice(b"UnFl");
-            out.extend_from_slice(&tag4(u));
-            put_u32(out, xs.len() as u32);
-            for x in xs {
-                out.extend_from_slice(&x.to_be_bytes());
-            }
-        }
-        DValue::Text(s) => {
-            out.extend_from_slice(b"TEXT");
-            put_unicode(out, s);
-        }
-        DValue::Enum(t, e) => {
-            out.extend_from_slice(b"enum");
-            put_id(out, t);
-            put_id(out, e);
-        }
-        DValue::Integer(i) => {
-            out.extend_from_slice(b"long");
-            out.extend_from_slice(&i.to_be_bytes());
-        }
-        DValue::LargeInteger(i) => {
-            out.extend_from_slice(b"comp");
-            out.extend_from_slice(&i.to_be_bytes());
-        }
-        DValue::Bool(b) => {
-            out.extend_from_slice(b"bool");
-            out.push(*b as u8);
-        }
-        DValue::Class(n, c) => {
-            out.extend_from_slice(b"type");
-            put_unicode(out, n);
-            put_id(out, c);
-        }
-        DValue::Raw(b) => {
-            out.extend_from_slice(b"tdta");
-            put_u32(out, b.len() as u32);
-            out.extend_from_slice(b);
-        }
-        DValue::Reference(items) => {
-            out.extend_from_slice(b"obj ");
-            put_u32(out, items.len() as u32);
-            for it in items {
-                match it {
-                    RefItem::Property(c, k) => {
-                        out.extend_from_slice(b"prop");
-                        put_unicode(out, "");
-                        put_id(out, c);
-                        put_id(out, k);
-                    }
-                    RefItem::Class(c) => {
-                        out.extend_from_slice(b"Clss");
-                        put_unicode(out, "");
-                        put_id(out, c);
-                    }
-                    RefItem::Enum(c, t, e) => {
-                        out.extend_from_slice(b"Enmr");
-                        put_unicode(out, "");
-                        put_id(out, c);
-                        put_id(out, t);
-                        put_id(out, e);
-                    }
-                    RefItem::Offset(c, o) => {
-                        out.extend_from_slice(b"rele");
-                        put_unicode(out, "");
-                        put_id(out, c);
-                        out.extend_from_slice(&o.to_be_bytes());
-                    }
-                    RefItem::Identifier(i) => {
-                        // Photoshop stores a class before the id; craft-psd reads it that way.
-                        out.extend_from_slice(b"Idnt");
-                        put_unicode(out, "");
-                        put_id(out, "null");
-                        out.extend_from_slice(&i.to_be_bytes());
-                    }
-                    RefItem::Index(i) => {
-                        out.extend_from_slice(b"indx");
-                        put_unicode(out, "");
-                        put_id(out, "null");
-                        out.extend_from_slice(&i.to_be_bytes());
-                    }
-                    RefItem::IdentifierWithClass(class, id) => {
-                        out.extend_from_slice(b"Idnt");
-                        put_reference_class(out, class);
-                        out.extend_from_slice(&id.to_be_bytes());
-                    }
-                    RefItem::IndexWithClass(class, index) => {
-                        out.extend_from_slice(b"indx");
-                        put_reference_class(out, class);
-                        out.extend_from_slice(&index.to_be_bytes());
-                    }
-                    RefItem::Name(c, n) => {
-                        out.extend_from_slice(b"name");
-                        put_unicode(out, "");
-                        put_id(out, c);
-                        put_unicode(out, n);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn put_reference_class(out: &mut Vec<u8>, class: &craft_psd::descriptor::Class) {
-    out.extend_from_slice(&(class.name.0.len() as u32).to_be_bytes());
-    for unit in &class.name.0 {
-        out.extend_from_slice(&unit.to_be_bytes());
-    }
-    let length = match &class.class_id {
-        craft_psd::descriptor::Id::Code(_) => 0,
-        craft_psd::descriptor::Id::Str(bytes) => bytes.len() as u32,
-    };
-    out.extend_from_slice(&length.to_be_bytes());
-    out.extend_from_slice(class.class_id.as_bytes());
+    craft_psd::descriptor::borrowed::append_descriptor(out, d);
 }
 
 fn tag4(s: &str) -> [u8; 4] {
@@ -447,5 +355,81 @@ mod tests {
         assert_eq!(back.bool("enab"), Some(true));
         assert_eq!(back.raw("EngineData"), Some(&b"<< >>"[..]));
         assert_eq!(back, d);
+    }
+}
+
+#[cfg(test)]
+mod writer_wire_tests {
+    use super::*;
+    fn hex(s: &str) -> Vec<u8> {
+        s.split_whitespace().map(|b| u8::from_str_radix(b, 16).unwrap()).collect()
+    }
+    fn check(value: DValue, payload: Vec<u8>) {
+        let d = Descriptor::new("warp").with("time", value);
+        let mut got = vec![0xaa, 0xbb];
+        write_descriptor(&mut got, &d);
+        // Empty name plus one NUL, Code(warp), one item, Code(time).
+        let mut want = hex("aa bb 00 00 00 01 00 00 00 00 00 00 77 61 72 70 00 00 00 01 00 00 00 00 74 69 6d 65");
+        want.extend(payload);
+        assert_eq!(got, want);
+    }
+    #[test]
+    fn all_scalar_wire_tags_keep_raw_bits_ids_and_unicode() {
+        for (v, bytes) in [
+            (DValue::Double(f64::from_bits(0x7ff8_1234_5678_9abc)), "64 6f 75 62 7f f8 12 34 56 78 9a bc"),
+            (DValue::Double(-0.0), "64 6f 75 62 80 00 00 00 00 00 00 00"),
+            (DValue::UnitFloat("x".into(), f64::INFINITY), "55 6e 74 46 78 20 20 20 7f f0 00 00 00 00 00 00"),
+            (DValue::UnitFloats("abcde".into(), vec![-0.0, 1.0]), "55 6e 46 6c 61 62 63 64 00 00 00 02 80 00 00 00 00 00 00 00 3f f0 00 00 00 00 00 00"),
+            (DValue::Text("A\0\0".into()), "54 45 58 54 00 00 00 04 00 41 00 00 00 00 00 00"),
+            (DValue::Enum("list".into(), "".into()), "65 6e 75 6d 00 00 00 00 6c 69 73 74 00 00 00 00"),
+            (DValue::Integer(i32::MIN), "6c 6f 6e 67 80 00 00 00"),
+            (DValue::LargeInteger(i64::MIN), "63 6f 6d 70 80 00 00 00 00 00 00 00"),
+            (DValue::Bool(true), "62 6f 6f 6c 01"),
+            (DValue::Class("A".into(), "longer".into()), "74 79 70 65 00 00 00 02 00 41 00 00 00 00 00 06 6c 6f 6e 67 65 72"),
+            (DValue::Raw(vec![0, 255, 3]), "74 64 74 61 00 00 00 03 00 ff 03"),
+        ] {
+            check(v, hex(bytes));
+        }
+    }
+    #[test]
+    fn children_and_object_array_prefix_keep_their_own_counts() {
+        let empty = Descriptor::new("null");
+        let body = hex("00 00 00 01 00 00 00 00 00 00 6e 75 6c 6c 00 00 00 00");
+        let mut object = b"Objc".to_vec();
+        object.extend(&body);
+        check(DValue::Descriptor(empty.clone()), object);
+        let mut array = hex("4f 62 41 72 12 34 56 78");
+        array.extend(&body);
+        check(DValue::ObjectArray(0x1234_5678, empty), array);
+        check(DValue::List(vec![DValue::List(vec![]), DValue::Bool(false)]), hex("56 6c 4c 73 00 00 00 02 56 6c 4c 73 00 00 00 00 62 6f 6f 6c 00"));
+    }
+    #[test]
+    fn reference_variants_preserve_class_encoding_and_signed_fields() {
+        let class = hex("00 00 00 01 00 00 00 00 00 00 6e 75 6c 6c");
+        for (r, tag, tail) in [
+            (RefItem::Property("null".into(), "warp".into()), "prop", hex("00 00 00 00 77 61 72 70")),
+            (RefItem::Class("null".into()), "Clss", vec![]),
+            (RefItem::Enum("null".into(), "time".into(), "list".into()), "Enmr", hex("00 00 00 00 74 69 6d 65 00 00 00 00 6c 69 73 74")),
+            (RefItem::Offset("null".into(), -1), "rele", vec![255; 4]),
+            (RefItem::Identifier(-1), "Idnt", vec![255; 4]),
+            (RefItem::Index(-1), "indx", vec![255; 4]),
+            (RefItem::Name("null".into(), "A\0".into()), "name", hex("00 00 00 03 00 41 00 00 00 00")),
+        ] {
+            let mut payload = hex("6f 62 6a 20 00 00 00 01");
+            payload.extend(tag.as_bytes());
+            payload.extend(&class);
+            payload.extend(tail);
+            check(DValue::Reference(vec![r]), payload);
+        }
+    }
+
+    #[test]
+    fn unicode_byte_ids_and_split_unit_tags_are_literal() {
+        check(DValue::Text("\u{1f600}".into()), hex("54 45 58 54 00 00 00 03 d8 3d de 00 00 00"));
+        check(DValue::UnitFloat("abc\u{e9}".into(), 1.0), hex("55 6e 74 46 61 62 63 c3 3f f0 00 00 00 00 00 00"));
+        let d = Descriptor::new("\u{e9}\u{e9}").with("\u{1f600}", DValue::Bool(false));
+        let mut out = vec![0xa5];
+        write_descriptor(&mut out, &d);
+        assert_eq!(out, hex("a5 00 00 00 01 00 00 00 00 00 00 c3 a9 c3 a9 00 00 00 01 00 00 00 00 f0 9f 98 80 62 6f 6f 6c 00"));
     }
 }

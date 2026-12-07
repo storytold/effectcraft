@@ -10,12 +10,12 @@
 //! Effects wrote was changed.
 
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
-use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
+use effectcraft_aep::{AepFile, Body, parse, write};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Expression, Layer, Project, PropGroup};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
 
-use crate::import::helpers::comp;
+use crate::import::helpers::{comp, visit};
 
 const TEXT_SYNTHETIC: &[u8] = include_bytes!("../../fixtures/text-synthetic.aep");
 
@@ -75,14 +75,6 @@ fn the_source_text_expression_is_imported_enabled_and_disabled() {
     assert_eq!(source_text(layer(&p, &r, "T")), ("Hi".to_string(), Some(Expression { text: "text.sourceText + \"!\"".into(), enabled: true })));
     assert_eq!(source_text(layer(&p, &r, "Off")), ("Off".to_string(), Some(Expression { text: "\"X\"".into(), enabled: false })));
     assert_eq!(r.report.imported.expressions, 2);
-}
-
-/// Calls `f` on every chunk below `chunks`, depth-first.
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
 }
 
 /// Export and a second import keep the Source Text expressions and Stroke Opacity, unreported.
