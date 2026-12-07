@@ -4,8 +4,8 @@
 
 use std::io::Write;
 
-use craft_media::isobmff::{Brand, ColorInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use effectcraft_project::render_queue::{AudioFormat, Channels, OutputFormat, ProResProfile};
+use craft_media::isobmff::{Brand, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -184,6 +184,24 @@ impl VideoEncoder for H264 {
 }
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
+
+/// The QuickTime `fiel` atom of a render with Field Render on (#4215): two fields per frame,
+/// stored and displayed in the order the render interleaved them (upper field first = detail 1,
+/// lower field first = detail 6). `None` for a progressive render, which writes no `fiel`.
+fn field_info(fields: FieldRender) -> Option<FieldInfo> {
+    match fields {
+        FieldRender::Off => None,
+        FieldRender::UpperFirst => Some(FieldInfo { fields: 2, detail: 1 }),
+        FieldRender::LowerFirst => Some(FieldInfo { fields: 2, detail: 6 }),
+    }
+}
+
+/// Mark the frames of a QuickTime movie as interlaced when they were rendered as two fields.
+fn tag_fields(entry: &mut SampleEntry, fields: FieldRender) {
+    if let Some(v) = entry.video.as_mut() {
+        v.field_info = field_info(fields);
+    }
+}
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
@@ -409,7 +427,13 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     let mux = Mp4Writer::new(&mut file, opts).map_err(mux_err);
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
-    let mut vcfg = TrackConfig::new(venc.sample_entry(), rate.num as u32);
+    let mut entry = venc.sample_entry();
+    if brand == Brand::Mov {
+        // The ProRes frame header stays progressive (the encoder codes whole frames, which holds the
+        // interleaved fields as they are); `fiel` is what MOV readers take the scan order from.
+        tag_fields(&mut entry, job.settings.field_render);
+    }
+    let mut vcfg = TrackConfig::new(entry, rate.num as u32);
     if let Some(start) = venc.media_start() {
         // An explicit edit: the convenience `media_start` edit would subtract the B-frame delay
         // from the media duration and drop the last frame.
