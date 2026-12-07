@@ -1944,6 +1944,38 @@ fn a_picture_refused_while_another_request_holds_planes_is_asked_again() {
     assert_eq!((img.width, img.height), (8, 8));
 }
 
+/// A picture called off (scrubbing) while it would wait for planes still held elsewhere stops at
+/// once: cancelled, not held on the decode thread for the waits.
+#[test]
+fn a_cancelled_picture_does_not_wait_for_planes_held_elsewhere() {
+    let path = "/exr-picture-held-cancelled.exr";
+    set_cap(path, 4 * 8 * 8 * 4);
+    let source = ExrSource::Bytes(picture_and_depth().into());
+    let op = AlphaOp::of(&Footage::default(), FloatCurve::Linear);
+    let index = crate::exr_index::get(path, &source).unwrap();
+    let picture_ids = Want { all: false, ids: index.picture_ids().into_iter().collect() };
+    let _held = shared().get(path, &source, &index, &picture_ids, Use::Other).expect("the picture fits").aux.clone();
+    let rest = Want { all: true, ids: Default::default() };
+    let refused = shared().get(path, &source, &index, &rest, Use::Other).err();
+    assert!(matches!(&refused, Some(Refused::Held(_))), "{refused:?}");
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waits = Arc::new(AtomicU64::new(0));
+    {
+        let (flag, waits) = (flag.clone(), waits.clone());
+        HELD.lock().unwrap().push((
+            path.to_string(),
+            Arc::new(move |_: &str| {
+                waits.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            }),
+        ));
+    }
+    let got = filmcraft_media::cancel::with_cancel(&flag, || picture(path, &source, op, None));
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    assert!(matches!(got, Picture::Cancelled), "cancelled, not an error frame");
+    assert_eq!(waits.load(Ordering::SeqCst), 1, "called off at the first wait, not asked again");
+}
+
 /// #3750 review: a decode thread that took over a decode whose held planes are let go asks
 /// again while the request that queued the decode still holds that decode's flight: the flight
 /// no longer keeps the planes, so they are gone, not read beside, when the request is read.

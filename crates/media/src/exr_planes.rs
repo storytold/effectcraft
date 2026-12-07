@@ -1430,7 +1430,9 @@ pub(crate) enum Picture {
 
 /// How long [`picture`] waits before each time it asks again for planes refused only while
 /// planes let go are still held ([`Refused::Held`]): they are freed by whoever holds them, with
-/// no signal to wait on.
+/// no signal to wait on. A deliberate exception to "a decode thread doesn't wait": the waits are
+/// fixed and few, so they can't deadlock, cost at most 210 ms a frame, and stop when the request
+/// is called off.
 const HELD_WAITS: [std::time::Duration; 3] =
     [std::time::Duration::from_millis(10), std::time::Duration::from_millis(40), std::time::Duration::from_millis(160)];
 
@@ -1477,7 +1479,13 @@ pub(crate) fn picture(path: &str, source: &ExrSource, op: AlphaOp, extra: Option
                 Some(wait) => {
                     #[cfg(test)]
                     run_hook(&HELD, path);
+                    if filmcraft_media::cancel::cancelled() {
+                        return Picture::Cancelled;
+                    }
                     std::thread::sleep(*wait);
+                    if filmcraft_media::cancel::cancelled() {
+                        return Picture::Cancelled;
+                    }
                     continue;
                 }
                 None => return Picture::Done(Err(why)),
