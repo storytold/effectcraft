@@ -680,6 +680,7 @@ pub struct GpuContext {
     /// Each of `FAMILIES`' modules, built with its first kernel; and their group 0 layout.
     modules: Vec<std::sync::OnceLock<Result<wgpu::ShaderModule, String>>>,
     layout: wgpu::PipelineLayout,
+    layout_ext: wgpu::PipelineLayout,
     /// The compositor's own kernels and Classic 3D (built up front).
     pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
     /// Kernels built up front that failed to build, and why (Classic 3D renders on the CPU).
@@ -695,6 +696,7 @@ pub struct GpuContext {
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
     uploads: Mutex<Uploads>,
+    pub(crate) lut_tables: Mutex<crate::fx_lut::ResidentTables>,
     /// Uploaded footage pictures, shared by the layers that show them (see [`crate::upload`]).
     pictures: Mutex<crate::upload::Pictures>,
     /// Reused staging buffers of large uploads (see [`crate::upload::Staging`]).
@@ -1013,6 +1015,7 @@ impl GpuContext {
             bgl_ext,
             modules,
             layout,
+            layout_ext,
             pipelines,
             unavailable,
             effect_pipelines,
@@ -1023,6 +1026,7 @@ impl GpuContext {
             dummy,
             dummy_buf,
             uploads: Mutex::new(Uploads::default()),
+            lut_tables: Default::default(),
             pictures: Default::default(),
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
@@ -1168,7 +1172,8 @@ impl GpuContext {
         let pool = self.pool.lock().map(|p| p.kept_after_flush(owner, closing_enc) as u64).unwrap_or(0);
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
-        pool + staging + self.upload_staging.bytes() + zeros
+        let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
+        pool + staging + self.upload_staging.bytes() + zeros + luts
     }
 
     #[cfg(test)]
@@ -1481,7 +1486,8 @@ impl GpuContext {
             return None;
         };
         let built = cell.get_or_init(|| {
-            let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, &self.layout, e));
+            let layout = if matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
+            let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, layout, e));
             if let Err(why) = &built {
                 log::warn!("gpu {}: kernel {e} unavailable, its effects render on the CPU: {why}", self.name);
             }
@@ -1562,6 +1568,7 @@ impl GpuContext {
             bgl_ext: self.bgl_ext.clone(),
             modules: self.modules.clone(),
             layout: self.layout.clone(),
+            layout_ext: self.layout_ext.clone(),
             pipelines,
             unavailable,
             effect_pipelines,
@@ -1572,6 +1579,7 @@ impl GpuContext {
             dummy: self.dummy.clone(),
             dummy_buf: self.dummy_buf.clone(),
             uploads: Mutex::new(Uploads::default()),
+            lut_tables: Default::default(),
             pictures: Default::default(),
             upload_staging: Default::default(),
             upload_budget: std::sync::atomic::AtomicUsize::new(self.upload_budget()),
@@ -1660,7 +1668,10 @@ impl GpuContext {
     /// can raise it (static layers of a big frame upload once) or lower it (a small GPU); the
     /// least recently used textures go first.
     pub fn set_upload_budget(&self, bytes: usize) {
-        self.upload_budget.store(bytes.max(1 << 20), std::sync::atomic::Ordering::Relaxed);
+        let bytes = bytes.max(1 << 20);
+        let mut tables = self.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.upload_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        tables.trim(bytes);
     }
 
     pub fn upload_budget(&self) -> usize {
@@ -1811,6 +1822,9 @@ impl GpuContext {
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
         }
+        if let Ok(mut tables) = self.lut_tables.lock() {
+            *tables = Default::default();
+        }
         self.upload_staging.clear();
     }
 
@@ -1877,6 +1891,9 @@ impl GpuContext {
         }
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
+        }
+        if let Ok(mut tables) = self.lut_tables.lock() {
+            *tables = Default::default();
         }
         self.upload_staging.clear();
         if let Ok(mut p) = self.pool.lock() {
@@ -2114,6 +2131,13 @@ impl<'g> Enc<'g> {
     pub fn pixels(&mut self, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, out: &GpuImage, data: Option<&wgpu::Buffer>) {
         let groups = (out.width.div_ceil(16), out.height.div_ceil(16));
         self.dispatch(entry, p, KernelImages { src, aux, out }, data, groups);
+    }
+
+    /// A colour kernel with dispatch-specific data in group 0 and immutable LUT tables in group 1.
+    pub(crate) fn color_pixels(&mut self, entry: &str, p: &Params, src: &GpuImage, out: &GpuImage, data: &wgpu::Buffer, tables: Option<&wgpu::Buffer>) {
+        let dummy = &self.g.dummy_buf;
+        let groups = (out.width.div_ceil(16), out.height.div_ceil(16));
+        self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
     /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
