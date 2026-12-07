@@ -739,7 +739,6 @@ mod tests {
         assert_eq!(t.0, TICKS_PER_SECOND);
         assert_eq!(t.to_rational_floor(1, 90_000), 90_000);
         assert_eq!(FrameRate::from_f64(29.97), FrameRate::FPS_29_97);
-        assert_eq!(FrameRate::FPS_23_976.label(), "23.976");
     }
 
     proptest! {

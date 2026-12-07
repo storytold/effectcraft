@@ -5,14 +5,14 @@
 use effectcraft_keyframe::Value;
 
 use effectcraft_project::BitDepth;
-use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
 use crate::tests::{Scene, check, compare_at, effect_case, effect_direct, n, opts, set};
 
 /// [`effect_case`] for nearest-neighbour lattice lookups: an 8 bpc input that lands exactly on a
 /// rounding boundary between two lattice points may pick the other one (the GPU's division is
-/// not correctly rounded), so up to `allow` of the composited pixels may differ.
+/// not correctly rounded), so up to `allow` of the composited pixels may differ. As in [`effect_case`], half scale is
+/// checked on the effect alone ([`effect_direct`]), not composited.
 fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
     effect_direct(id, vals, false);
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
@@ -24,7 +24,6 @@ fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
         set(&mut l, "transform/rotation", Value::Scalar(8.0));
         s.push(l);
         check(&format!("{id} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), allow);
-        check(&format!("{id} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), allow);
     }
 }
 

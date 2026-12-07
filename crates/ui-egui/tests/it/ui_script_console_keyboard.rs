@@ -2,6 +2,7 @@
 //! output (a log), Run and Clear are named and reachable with Tab, Tab leaves the input instead of
 //! typing a tab character, and Enter / Space work the buttons.
 
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
@@ -24,14 +25,6 @@ fn harness() -> Harness<'static, EffectcraftApp> {
     h.state_mut().ui.maximized = Some(PanelKind::ScriptConsole);
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<(Role, String)> {

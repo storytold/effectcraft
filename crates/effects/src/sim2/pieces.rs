@@ -1,13 +1,11 @@
 use super::shatter::{ShatterPlan, card_dance_plan, shatter_impl};
 use super::{Acc, Buf, EffectCtx, Image, Lighting, Proj, raster, unpremul};
+pub(super) use crate::card3d::inv3;
+use crate::card3d::mat_mul;
 
-// ------------------------------------------------------------------ 3D pieces
+// 3D pieces
 
 pub(crate) type M3 = [[f64; 3]; 3];
-
-fn mat_mul(a: &M3, b: &M3) -> M3 {
-    std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| a[i][k] * b[k][j]).sum()))
-}
 
 /// Rotation by `x`, `y`, `z` (radians) about the axes in `order` (Card Dance's Rotation Order:
 /// 0 XYZ, 1 XZY, 2 YXZ, 3 YZX, 4 ZXY, 5 ZYX; the first named turns first).
@@ -45,22 +43,8 @@ pub(crate) fn rot_axis(axis: [f64; 3], angle: f64) -> M3 {
     ]
 }
 
-pub(super) fn inv3(m: &M3) -> Option<M3> {
-    let det = m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1]) - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
-        + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0]);
-    if det.abs() < 1e-12 {
-        return None;
-    }
-    let d = 1.0 / det;
-    Some([
-        [(m[1][1] * m[2][2] - m[1][2] * m[2][1]) * d, (m[0][2] * m[2][1] - m[0][1] * m[2][2]) * d, (m[0][1] * m[1][2] - m[0][2] * m[1][1]) * d],
-        [(m[1][2] * m[2][0] - m[1][0] * m[2][2]) * d, (m[0][0] * m[2][2] - m[0][2] * m[2][0]) * d, (m[0][2] * m[1][0] - m[0][0] * m[1][2]) * d],
-        [(m[1][0] * m[2][1] - m[1][1] * m[2][0]) * d, (m[0][1] * m[2][0] - m[0][0] * m[2][1]) * d, (m[0][0] * m[1][1] - m[0][1] * m[1][0]) * d],
-    ])
-}
-
 /// Perspective camera looking down +z at the layer plane z = 0, `d` pixels away, centred on
-/// `c` (buffer pixels): screen = c + (P - c) · d / (d + z).
+/// `c` (buffer pixels): screen = c + (P - c) ֲ· d / (d + z).
 #[derive(Clone, Copy)]
 pub(super) struct Cam {
     pub(super) c: [f64; 2],
@@ -76,7 +60,7 @@ impl Cam {
 /// A planar textured piece ready to draw.
 #[derive(Clone, Copy, Debug)]
 pub struct Piece {
-    /// Screen (buffer px, homogeneous) → piece-local (a, b, w).
+    /// Screen (buffer px, homogeneous) ג†’ piece-local (a, b, w).
     pub inv: [[f64; 3]; 3],
     /// Rest centre of the piece in texture pixels.
     pub c0: [f32; 2],
@@ -228,7 +212,7 @@ impl From<Cam> for Proj {
     }
 }
 
-/// Draw pieces (already sorted far → near) over `out`.
+/// Draw pieces (already sorted far ג†’ near) over `out`.
 pub(crate) fn draw_pieces(out: &mut Image, pieces: &[Piece], front: &Image, back: Option<&Image>) {
     raster(
         out,

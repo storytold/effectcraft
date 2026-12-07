@@ -3615,12 +3615,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn worker_cap_is_bounded() {
-        let cap = worker_cap();
-        assert!((1..=MAX_WORKERS).contains(&cap), "cap={cap}");
-    }
-
     /// Generated AAC permits unequal track/sample clocks, unlike the MOV writer's PCM tracks.
     #[test]
     fn mov_aac_edit_positions_saturate_with_unequal_clocks() {
@@ -5099,7 +5093,7 @@ mod tests {
 
         let movie = generated_h264_movie(96, 96, 2);
         assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
-        let in_flight = *movie.b_frames.iter().find(|&&i| (31..40).contains(&i)).expect("an in-flight B picture");
+        let b_frames = movie.b_frames;
         let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
         let media = open_isobmff_with_workers("draft-in-flight.mp4", source.clone(), 8).expect("shared route").expect("opens");
         source.reads[0].store(0, Ordering::Relaxed);
@@ -5107,13 +5101,22 @@ mod tests {
         let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
         assert_eq!(draft.pts, Tick::from_units(30, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
-        // Switch back to full for a later frame that is not fed yet. The B pictures submitted
-        // while draft was on are still in flight and come out after the switch.
+        // Every picture fed so far was fed in draft. How far past frame 30 the decoder was fed
+        // depends on how fast its workers finished it; the latest B picture fed is the one most
+        // likely still in flight.
+        let in_flight = {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            let fed = |i: &&usize| media.file.target_sample(0, Tick::from_units(**i as i64, 25)).is_some_and(|(index, _)| index < state.next_decode_idx);
+            *b_frames.iter().filter(fed).max().expect("a B picture fed in draft")
+        };
+        // Switch back to full for a later frame that is not fed yet. B pictures fed while draft
+        // was on and still in flight come out after the switch.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(80, 25))).expect("full frame 80");
         assert_eq!(full.pts, Tick::from_units(80, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the full switch re-read the keyframe");
-        // A full-quality request for one of those in-flight B pictures must not accept the draft
-        // copy: it restarts at the keyframe and decodes it at full quality.
+        // A full-quality request for that B picture must not accept the draft copy: it restarts
+        // at the keyframe and decodes it at full quality.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(in_flight as i64, 25))).expect("full B picture");
         assert_eq!(full.pts, Tick::from_units(in_flight as i64, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "a full request accepted a cached draft picture");

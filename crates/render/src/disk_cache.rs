@@ -2181,11 +2181,11 @@ mod tests {
         let link = std::env::current_dir().unwrap().join(format!("effectcraft-alias-link-{}", std::process::id()));
         let _ = std::fs::remove_file(&link);
         std::os::unix::fs::symlink(&real, &link).unwrap();
-        let dc = DiskCache::open(link.join("cache"), 1 << 20).unwrap();
+        let opened = DiskCache::open(link.join("cache"), 1 << 20).map(drop);
         let mode = std::fs::metadata(real.join("cache")).map(|m| m.permissions().mode() & 0o777);
-        drop(dc);
         let _ = std::fs::remove_file(&link);
         let _ = std::fs::remove_dir_all(&real);
+        opened.unwrap();
         assert_eq!(mode.unwrap(), 0o700);
     }
 

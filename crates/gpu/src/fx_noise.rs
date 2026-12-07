@@ -16,7 +16,7 @@ use effectcraft_effects::{Buf, EffectCtx};
 use effectcraft_keyframe::Value;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, gaussian_blur};
+use crate::effects::{GBuf, box_passes, dims_xy, gaussian_blur, kernel};
 
 /// Compute entry points in `fx_noise.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -148,20 +148,13 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel.
-fn run(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
-    let out = e.scratch(src.width, src.height);
-    e.pixels(entry, p, src, aux, &out, data);
-    out
-}
-
 fn with_u0(u: [u32; 4]) -> Params {
     let mut p = Params::default();
     p.u[0] = u;
     p
 }
 
-// ---------------------------------------------------------------- Fractal / Turbulent Noise (noise3.rs)
+// Fractal / Turbulent Noise (noise3.rs)
 
 /// Fractal Noise settings the `pointwise` kernel (effects.rs) leaves to the CPU, which this
 /// family's kernel covers: every Noise and Fractal Type, Cycle Evolution, Perspective Offset,
@@ -194,22 +187,22 @@ pub(crate) fn fractal(e: &mut Enc, ctx: &EffectCtx, b: GBuf, turbulent: bool) ->
     p.f[1] = [fr.contrast, fr.brightness, fr.opacity, fr.blend];
     p.f[2] = [cycle[0], cycle[1], cycle[2], fr.norm];
     let buf = e.data(&data);
-    let img = run(e, "fxn_fractal", &p, &b.img, None, Some(&buf));
+    let img = kernel(e, "fxn_fractal", &p, &b.img, None, Some(&buf));
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- Median family (noise.rs, noise2.rs)
+// Median family (noise.rs, noise2.rs)
 
 /// noise::median_image (of the straight colour with alpha 1 when `straight`).
 pub(crate) fn median_image(e: &mut Enc, img: &GpuImage, r: usize, straight: bool) -> GpuImage {
     // As on the CPU: the window's radius is capped, so its first fill stays bounded.
     let r = r.min(effectcraft_effects::MEDIAN_MAX_RADIUS);
-    let q = run(e, "fxn_quant", &with_u0([straight as u32, 0, 0, 0]), img, None, None);
+    let q = kernel(e, "fxn_quant", &with_u0([straight as u32, 0, 0, 0]), img, None, None);
     // Preserve the CPU's rounded level / 511 values before the strict Dust & Scratches
     // threshold. GPU division (even residual-corrected) may differ by one ulp.
     let levels = e.data(&(0..512).map(|level| level as f32 / 511.0).collect::<Vec<_>>());
     if r <= MEDIAN_BISECT_R {
-        return run(e, "fxn_median", &with_u0([r as u32, 0, 0, 0]), &q, None, Some(&levels));
+        return kernel(e, "fxn_median", &with_u0([r as u32, 0, 0, 0]), &q, None, Some(&levels));
     }
     // Segments long enough that filling the first window (2r + 1)² costs about as much as
     // sliding along the rest.
@@ -238,11 +231,11 @@ fn median(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     if mode == 1 {
         p.f[0][0] = ctx.params.f("threshold") as f32 / 255.0;
     }
-    let img = run(e, "fxn_median_out", &p, &b.img, Some(&m), None);
+    let img = kernel(e, "fxn_median_out", &p, &b.img, Some(&m), None);
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- Remove Grain (noise.rs)
+// Remove Grain (noise.rs)
 
 fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -272,13 +265,13 @@ fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let mut ch = orig.clone();
     if amt > 0.0 {
         for _ in 0..passes {
-            let g = run(e, "fxn_gf_guide", &with_u0([!multichannel as u32, 0, 0, 0]), &ch, None, None);
+            let g = kernel(e, "fxn_gf_guide", &with_u0([!multichannel as u32, 0, 0, 0]), &ch, None, None);
             ch = guided_filter(e, &g, &ch, r, eps);
         }
         if texture > 0.0 {
             let mut p = Params::default();
             p.f[0][0] = texture;
-            ch = run(e, "fxn_rg_texture", &p, &ch, Some(&orig), None);
+            ch = kernel(e, "fxn_rg_texture", &p, &ch, Some(&orig), None);
         }
     }
     if um_amount > 0.0 {
@@ -286,7 +279,7 @@ fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         let low = gaussian_blur(e, &ch, radius, radius, true);
         let mut p = Params::default();
         p.f[0] = [um_amount, pr.f("unsharpMask/threshold") as f32 / 255.0, 0.0, 0.0];
-        ch = run(e, "fxn_rg_unsharp", &p, &ch, Some(&low), None);
+        ch = kernel(e, "fxn_rg_unsharp", &p, &ch, Some(&low), None);
     }
     let mut p = Params::default();
     if view == 0 {
@@ -297,7 +290,7 @@ fn remove_grain(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         p.f[0] = [(c.0 - hw) as f32, (c.0 + hw) as f32, (c.1 - hh) as f32, (c.1 + hh) as f32];
         p.f[1] = [col[0], col[1], col[2], 1.0];
     }
-    let img = run(e, "fxn_rg_out", &p, &ch, Some(&orig), None);
+    let img = kernel(e, "fxn_rg_out", &p, &ch, Some(&orig), None);
     Some(GBuf { img, ..b })
 }
 
@@ -309,7 +302,7 @@ fn gf(e: &mut Enc, mode: u32, s: &GpuImage, a: &GpuImage, d: Option<&GpuImage>, 
     if let Some((_, row)) = &rows {
         p.u[0][1] = *row;
     }
-    run(e, "fxn_gf", &p, s, Some(a), rows.as_ref().map(|r| &r.0))
+    kernel(e, "fxn_gf", &p, s, Some(a), rows.as_ref().map(|r| &r.0))
 }
 
 /// util::guided_filter on every channel at once (guide `g`, input `p`).
@@ -330,7 +323,7 @@ pub(crate) fn guided_filter(e: &mut Enc, g: &GpuImage, p: &GpuImage, r: usize, e
     gf(e, 4, &ma, &mb, Some(g), 0.0)
 }
 
-// ---------------------------------------------------------------- Noise Alpha / Noise HLS (noise.rs)
+// Noise Alpha / Noise HLS (noise.rs)
 
 /// noise::phased_cycle's two seeds and smoothed fraction for `phase`.
 fn phase_terms(seed: u32, phase: f32, cycle: i64) -> (u32, u32, f32) {
@@ -355,7 +348,7 @@ fn noise_alpha(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let mut p = with_u0([kind % 2, ctx.params.e("originalAlpha"), ctx.params.e("overflow"), sa]);
     p.u[1][0] = sb;
     p.f[0] = [k, t, 0.0, 0.0];
-    let img = run(e, "fxn_noise_alpha", &p, &b.img, None, None);
+    let img = kernel(e, "fxn_noise_alpha", &p, &b.img, None, None);
     Some(GBuf { img, ..b })
 }
 
@@ -381,11 +374,11 @@ fn noise_hls(e: &mut Enc, ctx: &EffectCtx, b: GBuf, phase: f32) -> Option<GBuf> 
     p.u[2] = [seeds[4], seeds[5], 0, 0];
     p.f[0] = [hue, light, satv, gs];
     p.f[1] = [phase, t, 0.0, 0.0];
-    let img = run(e, "fxn_noise_hls", &p, &b.img, None, None);
+    let img = kernel(e, "fxn_noise_hls", &p, &b.img, None, None);
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- blurs (blur2.rs, misc.rs)
+// blurs (blur2.rs, misc.rs)
 
 /// blur2::edge_preserving (+ Bilateral's grey output with `grey`).
 fn edge_preserving(e: &mut Enc, img: &GpuImage, r: f64, range: f32, hard: bool, grey: bool) -> GpuImage {
@@ -397,7 +390,7 @@ fn edge_preserving(e: &mut Enc, img: &GpuImage, r: f64, range: f32, hard: bool, 
     let mut p = with_u0([ri, stride, hard as u32, d2max]);
     p.u[1][0] = grey as u32;
     p.f[0] = [sig_s2 as f32, sig_r2, range, 0.0];
-    run(e, "fxn_edge", &p, img, None, None)
+    kernel(e, "fxn_edge", &p, img, None, None)
 }
 
 fn bilateral(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -420,7 +413,7 @@ fn smart_blur(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let mut p = with_u0([mode, 0, 0, 0]);
     p.f[0][0] = thr.max(0.01) * 0.5;
-    let img = run(e, "fxn_smart_edges", &p, &blurred, None, None);
+    let img = kernel(e, "fxn_smart_edges", &p, &blurred, None, None);
     Some(GBuf { img, ..b })
 }
 
@@ -429,22 +422,14 @@ fn unsharp(e: &mut Enc, b: GBuf, amount: f32, sigma: f64, threshold: f32) -> Opt
     let blurred = gaussian_blur(e, &b.img, sigma, sigma, true);
     let mut p = Params::default();
     p.f[0] = [amount, threshold, 0.0, 0.0];
-    let img = run(e, "fxn_unsharp", &p, &b.img, Some(&blurred), None);
+    let img = kernel(e, "fxn_unsharp", &p, &b.img, Some(&blurred), None);
     Some(GBuf { img, ..b })
-}
-
-fn dims_xy(dim: u32) -> (f64, f64) {
-    match dim {
-        1 => (1.0, 0.0),
-        2 => (0.0, 1.0),
-        _ => (1.0, 1.0),
-    }
 }
 
 fn pick(e: &mut Enc, acc: &GpuImage, from: &GpuImage, mask: [bool; 4], alpha: bool) -> GpuImage {
     let mut p = with_u0([alpha as u32, 0, 0, 0]);
     p.u[1] = mask.map(|m| m as u32);
-    run(e, "fxn_pick", &p, acc, Some(from), None)
+    kernel(e, "fxn_pick", &p, acc, Some(from), None)
 }
 
 fn channel_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -473,7 +458,7 @@ fn channel_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         n = pick(e, &n, &bl, [on(0), on(1), on(2), false], false);
         a = pick(e, &a, &bl, [on(0), on(1), on(2), on(3)], true);
     }
-    b.img = run(e, "fxn_cblur_out", &Params::default(), &n, Some(&a), None);
+    b.img = kernel(e, "fxn_cblur_out", &Params::default(), &n, Some(&a), None);
     Some(b)
 }
 
@@ -509,7 +494,7 @@ fn compound_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             e.pixels("fxn_cb_map", &p, &layer, None, &out, Some(&buf));
             out
         }
-        None => run(e, "fxn_cb_map", &with_u0([0, invert as u32, 0, 0]), &b.img, None, None),
+        None => kernel(e, "fxn_cb_map", &with_u0([0, invert as u32, 0, 0]), &b.img, None, None),
     };
     const N: usize = 5;
     let levels: Vec<GpuImage> = (0..N)
@@ -531,7 +516,7 @@ fn compound_blur(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- Minimax (channel.rs)
+// Minimax (channel.rs)
 
 /// util::morph_plane per channel (`modes`: 0 min, 1 max, 2 keep) with radii (`rx`, `ry`).
 fn morph(e: &mut Enc, img: &GpuImage, rx: usize, ry: usize, modes: [u32; 4]) -> GpuImage {
@@ -542,7 +527,7 @@ fn morph(e: &mut Enc, img: &GpuImage, rx: usize, ry: usize, modes: [u32; 4]) -> 
         }
         let mut p = with_u0([r as u32, vertical, 0, 0]);
         p.u[1] = modes;
-        cur = run(e, "fxn_morph", &p, &cur, None, None);
+        cur = kernel(e, "fxn_morph", &p, &cur, None, None);
     }
     cur
 }
@@ -571,7 +556,7 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         b.pad(e, rx.max(ry) as u32)?;
     }
     let (w, h) = (b.img.width, b.img.height);
-    let mut planes = run(e, "fxn_straight", &Params::default(), &b.img, None, None);
+    let mut planes = kernel(e, "fxn_straight", &Params::default(), &b.img, None, None);
     // Beyond the layer edge is empty (0) unless Don't Shrink Edges repeats the edge pixels.
     if !dont_shrink {
         let (pw, ph) = (w + 2 * rx as u32, h + 2 * ry as u32);
@@ -597,11 +582,11 @@ fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         e.pixels("fxn_crop", &with_u0([rx as u32, ry as u32, 0, 0]), &planes, None, &out, None);
         planes = out;
     }
-    b.img = run(e, "fxn_premul", &Params::default(), &planes, None, None);
+    b.img = kernel(e, "fxn_premul", &Params::default(), &planes, None, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- Echo / Posterize Time (time_fx.rs)
+// Echo / Posterize Time (time_fx.rs)
 
 /// Echo on the GPU (`time_fx::echo`): the frames fetched on the CPU, folded in order by
 /// `fxn_echo` into two ping-pong images, then `fxn_echo_fin` clamps the result.
@@ -625,7 +610,7 @@ fn echo(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         acc.swap(0, 1);
     }
     let p = with_u0([op, 0, 0, 0]);
-    let img = run(e, "fxn_echo_fin", &p, &acc[0], None, None);
+    let img = kernel(e, "fxn_echo_fin", &p, &acc[0], None, None);
     Some(GBuf { img, offset: grid.offset, scale: grid.scale })
 }
 

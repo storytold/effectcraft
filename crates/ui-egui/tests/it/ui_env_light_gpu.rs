@@ -7,38 +7,9 @@ use effectcraft_ui_egui::EffectcraftApp;
 use egui_kittest::Harness;
 use serde_json::json;
 
+use crate::support::same_adapter;
+use crate::support::settle;
 use crate::ui_gpu::wait_for_compositor;
-
-fn settle(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..600 {
-        h.step();
-        if h.state().frames.inflight() == 0 && h.state().frames.last_ms.lock().map(|v| *v > 0.0).unwrap_or(false) {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
-    }
-    for _ in 0..4 {
-        h.step();
-    }
-}
-
-/// egui_kittest's wgpu setup on the adapter the headless compositor picked, so the viewer's GPU
-/// compositor attaches (see ui_gpu.rs).
-fn same_adapter(name: String) -> eframe::egui_wgpu::WgpuSetup {
-    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
-    if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut setup {
-        let fallback = c.native_adapter_selector.take();
-        c.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
-            let named = |a: &&eframe::wgpu::Adapter| format!("{} ({:?})", a.get_info().name, a.get_info().backend) == name;
-            match (adapters.iter().find(named), &fallback) {
-                (Some(a), _) => Ok(a.clone()),
-                (None, Some(f)) => f(adapters, surface),
-                (None, None) => adapters.first().cloned().ok_or_else(|| "No adapter found".to_owned()),
-            }
-        }));
-    }
-    setup
-}
 
 /// A red Environment light at full intensity lights the scene on the GPU compositor too: the
 /// viewer's GPU frames change when the light is added.

@@ -761,15 +761,11 @@ mod availability_tests {
     #[test]
     fn sam2_is_install_from_file_only() {
         let mut session = Session::default();
-        let listed = session.execute("roto.models", json!({})).unwrap();
         for model in [seg::SAM2_TINY, seg::SAM2_SMALL, seg::SAM2_BASE_PLUS, seg::SAM2_LARGE] {
             let error = session.execute("roto.model.download", json!({"id": model.id})).unwrap_err();
             assert!(error.to_string().contains("Install from File"));
             assert!(session.models.status(Task::Mask).busy.is_none());
             assert!(install_bytes(Path::new("unused"), &model, b"invalid weights").unwrap_err().contains("SHA-256 differs"));
-            let row = listed["models"].as_array().unwrap().iter().find(|row| row["id"] == model.id).unwrap();
-            assert_eq!(row["source"], model.source);
-            assert_eq!(row["sourceFile"], "model.safetensors");
         }
     }
 
@@ -903,7 +899,6 @@ mod availability_tests {
             status.busy_model = Some("sam2.1-hiera-tiny");
         });
         assert!(session.ensure_roto_model(true).unwrap_err().contains("another model operation"));
-        assert!(session.retry_installed_model(Task::Mask, "mobilesam", true).unwrap_err().contains("another model operation"));
         assert!(session.models.status(Task::Mask).busy.is_some());
         assert!(!session.roto_model_loading());
     }

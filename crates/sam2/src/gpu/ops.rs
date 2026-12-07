@@ -1,16 +1,12 @@
 //! The non-matmul kernels, as methods of [`Gpu`] (each queues one dispatch).
 
-use super::{Buf, Gpu};
+use super::{Buf, Gpu, u32_of};
 use crate::{Error, Result};
-
-fn n32(v: usize, what: &str) -> Result<u32> {
-    u32::try_from(v).map_err(|_| Error::Compute(format!("{what} {v} does not fit a GPU index")))
-}
 
 /// A 2-D grid of groups covering `groups` (a dimension holds 65535).
 fn grid(groups: usize) -> Result<(u32, u32, u32)> {
     let gx = groups.clamp(1, 65535);
-    Ok((n32(gx, "groups")?, n32(groups.div_ceil(gx).max(1), "groups")?, 1))
+    Ok((u32_of(gx, "groups")?, u32_of(groups.div_ceil(gx).max(1), "groups")?, 1))
 }
 
 /// One 256-thread group per 256 items.
@@ -36,7 +32,7 @@ impl Gpu {
         self.run(
             "layernorm",
             &[(0, x), (1, weight), (2, bias), (3, y)],
-            &[n32(rows, "rows")?, n32(cols, "cols")?, eps.to_bits(), u32::from(gelu)],
+            &[u32_of(rows, "rows")?, u32_of(cols, "cols")?, eps.to_bits(), u32::from(gelu)],
             grid(rows)?,
         );
         Ok(())
@@ -45,7 +41,7 @@ impl Gpu {
     /// Softmax over each of `rows` rows of `cols`, in place.
     pub fn softmax(&self, x: &Buf, rows: usize, cols: usize) -> Result<()> {
         need(x, rows * cols, "softmax")?;
-        self.run("softmax", &[(3, x)], &[n32(rows, "rows")?, n32(cols, "cols")?], grid(rows)?);
+        self.run("softmax", &[(3, x)], &[u32_of(rows, "rows")?, u32_of(cols, "cols")?], grid(rows)?);
         Ok(())
     }
 
@@ -78,17 +74,17 @@ impl Gpu {
             "conv2d",
             &[(0, x), (1, weight), (2, bias), (3, out)],
             &[
-                n32(n, "n")?,
-                n32(h, "h")?,
-                n32(w, "w")?,
-                n32(ci, "ci")?,
-                n32(co, "co")?,
-                n32(ho, "ho")?,
-                n32(wo, "wo")?,
-                n32(k, "k")?,
-                n32(stride, "stride")?,
-                n32(pad, "pad")?,
-                n32(groups, "groups")?,
+                u32_of(n, "n")?,
+                u32_of(h, "h")?,
+                u32_of(w, "w")?,
+                u32_of(ci, "ci")?,
+                u32_of(co, "co")?,
+                u32_of(ho, "ho")?,
+                u32_of(wo, "wo")?,
+                u32_of(k, "k")?,
+                u32_of(stride, "stride")?,
+                u32_of(pad, "pad")?,
+                u32_of(groups, "groups")?,
             ],
             items(n)?,
         );
@@ -100,7 +96,7 @@ impl Gpu {
         need(a, n, "add a")?;
         need(b, n, "add b")?;
         need(out, n, "add out")?;
-        self.run("add", &[(0, a), (1, b), (3, out)], &[n32(n, "n")?], items(n)?);
+        self.run("add", &[(0, a), (1, b), (3, out)], &[u32_of(n, "n")?], items(n)?);
         Ok(())
     }
 
@@ -116,7 +112,7 @@ impl Gpu {
         self.run(
             "window_partition",
             &[(0, x), (3, out)],
-            &[n32(n, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?, n32(ws, "ws")?, n32(nwx, "windows")?],
+            &[u32_of(n, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?, u32_of(ws, "ws")?, u32_of(nwx, "windows")?],
             items(n)?,
         );
         Ok(())
@@ -133,7 +129,7 @@ impl Gpu {
         self.run(
             "window_unpartition",
             &[(0, x), (3, out)],
-            &[n32(h * w * c, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?, n32(ws, "ws")?, n32(nwx, "windows")?],
+            &[u32_of(h * w * c, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?, u32_of(ws, "ws")?, u32_of(nwx, "windows")?],
             items(h * w * c)?,
         );
         Ok(())
@@ -154,14 +150,14 @@ impl Gpu {
             "maxpool2",
             &[(0, x), (3, out)],
             &[
-                n32(n, "n")?,
-                n32(nb, "nb")?,
-                n32(h, "h")?,
-                n32(w, "w")?,
-                n32(c, "c")?,
-                n32(strides.0, "stride")?,
-                n32(strides.1, "stride")?,
-                n32(strides.2, "stride")?,
+                u32_of(n, "n")?,
+                u32_of(nb, "nb")?,
+                u32_of(h, "h")?,
+                u32_of(w, "w")?,
+                u32_of(c, "c")?,
+                u32_of(strides.0, "stride")?,
+                u32_of(strides.1, "stride")?,
+                u32_of(strides.2, "stride")?,
             ],
             items(n)?,
         );
@@ -179,7 +175,7 @@ impl Gpu {
         self.run(
             "patch_embed",
             &[(0, pixels), (1, weight), (2, bias), (3, out)],
-            &[n32(n, "n")?, n32(h, "h")?, n32(w, "w")?, n32(co, "co")?, n32(ho, "ho")?, n32(wo, "wo")?],
+            &[u32_of(n, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(co, "co")?, u32_of(ho, "ho")?, u32_of(wo, "wo")?],
             items(n)?,
         );
         Ok(())
@@ -199,7 +195,7 @@ impl Gpu {
         self.run(
             "rope",
             &[(0, x), (1, cos), (2, sin), (3, out)],
-            &[n32(rows * cols, "n")?, n32(cols, "cols")?, n32(table_rows, "table")?, n32(rotated.min(rows), "rotated")?],
+            &[u32_of(rows * cols, "n")?, u32_of(cols, "cols")?, u32_of(table_rows, "table")?, u32_of(rotated.min(rows), "rotated")?],
             items(rows * cols)?,
         );
         Ok(())
@@ -213,7 +209,12 @@ impl Gpu {
         need(lateral, h * w * c, "upsample_add lateral")?;
         need(prev, h / 2 * (w / 2) * c, "upsample_add prev")?;
         need(out, h * w * c, "upsample_add out")?;
-        self.run("upsample_add", &[(0, lateral), (1, prev), (3, out)], &[n32(h * w * c, "n")?, n32(h, "h")?, n32(w, "w")?, n32(c, "c")?], items(h * w * c)?);
+        self.run(
+            "upsample_add",
+            &[(0, lateral), (1, prev), (3, out)],
+            &[u32_of(h * w * c, "n")?, u32_of(h, "h")?, u32_of(w, "w")?, u32_of(c, "c")?],
+            items(h * w * c)?,
+        );
         Ok(())
     }
 }

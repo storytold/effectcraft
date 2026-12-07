@@ -17,7 +17,7 @@ pub(crate) const INFLUENCE_MAPS: [&str; 4] = ["Constant Blobs", "Blob In", "Blob
 /// the particles always spun at.
 pub(crate) const PW_ROTATION_SPEED: f64 = 360.0 / std::f64::consts::PI;
 
-// ------------------------------------------------------------------ CC Particle World
+// CC Particle World
 
 pub(super) static PW_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -469,7 +469,7 @@ fn particle_sprites(sprites: Vec<Sprite>, mode: u32) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: if mode == 2 { Acc::Add } else { Acc::Over }, post: Post::Replace }
 }
 
-// ------------------------------------------------------------------ CC Particle Systems II
+// CC Particle Systems II
 
 pub(super) static PS2_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -561,7 +561,7 @@ fn ps2_build(ctx: &EffectCtx, b: &Buf, origin: Option<([f32; 3], bool)>) -> Spri
     particle_sprites(sprites, pr.e("particle/transferMode"))
 }
 
-// ------------------------------------------------------------------ CC Mr. Mercury
+// CC Mr. Mercury
 
 pub(super) static MERCURY_CACHE: SimCache<PState> = SimCache::new(6);
 
