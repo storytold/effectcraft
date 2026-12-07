@@ -124,21 +124,30 @@ build used.
 
 ## A bug fix's test fails without the fix
 
-`cargo xtask red-check [--base REV]` checks that a fix's new or changed tests catch the bug. On a
-temporary worktree of the base tree (the merge-base of REV, default `origin/main`, and `HEAD`) it
-replaces the test code with the branch's: files under a `tests/` directory or named `tests.rs`, and
-in other Rust files every top-level `#[cfg(test)]` item (test modules and test-only hooks). The
-rest of the code stays as on the base. It runs only the `#[test]` functions the branch adds or
-changes, first on `HEAD` and then on that tree, and prints how each did. Test files keep their
-exact bytes, so binary fixtures arrive intact.
+`cargo xtask red-check [--base REV] [--dry-run]` (also `--base=REV`) checks that a fix's new or
+changed tests catch the bug. On a temporary worktree of the base tree (the merge-base of REV,
+default `origin/main`, and `HEAD`) it replaces the test code with the branch's: files under a
+`tests/` directory or named `tests.rs`, module files declared only for tests (`#[cfg(test)] mod
+x;`) and the modules below them, and in other Rust files every top-level `#[cfg(test)]` item (test
+modules and test-only hooks). The rest of the code stays as on the base. It runs only the `#[test]`
+functions the branch adds or changes (attributes count, whitespace does not; a test a local macro
+generates is named by the first identifier of the call), each test binary on its own and by its
+exact path, first on `HEAD` and then on that tree, and prints how each did. `HEAD` and the base
+tree build in separate target directories, the base in `<target>/red-check-base`. The checkout
+must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
+pruned and replaced by the next run.
 
-- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix (one that
-  fails on both, a flaky or isolation-sensitive test, counts as not run);
+- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix, a crash of
+  its test process included (one that fails on both, a flaky or isolation-sensitive test, counts
+  as not run);
 - **skipped** (exit 0): the branch changes only tests and docs;
-- **not proven** (exit 1): all of them pass without the fix, or the branch adds no test;
+- **not proven** (exit 1): every one that ran passes without the fix, or the branch adds no test;
 - **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
-  adds), or none ran. The compiler errors are printed; a reviewer judges whether the test would
-  catch the bug, since a build error is not the behaviour it asserts.
+  adds) or on `HEAD`, or some did not run (a test in a file the base lacks, a test that fails on
+  both sides). The compiler errors are printed; a reviewer judges whether the test would catch the
+  bug, since a build error is not the behaviour it asserts;
+- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes).
 
 `--dry-run` lists the tests it would run without building anything.
 

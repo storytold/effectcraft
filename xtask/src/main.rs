@@ -17,7 +17,8 @@
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
 //! - `red-check [--base REV] [--dry-run]`: a bug fix's new or changed tests fail on the base tree
-//!   with the fix left out (`red_check.rs`, docs/testing.md).
+//!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
+//!   (`red_check.rs`, docs/testing.md).
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -817,7 +818,7 @@ fn main() -> ExitCode {
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
-        "red-check" => red_check::run(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "red-check" => return red_check::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         "bench" => bench::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ico" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
