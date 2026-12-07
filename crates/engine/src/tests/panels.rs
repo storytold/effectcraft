@@ -95,17 +95,19 @@ fn a_background_task_that_panics_ends_as_failed() {
 #[test]
 fn a_background_task_that_panics_after_a_cancel_ends_as_failed() {
     let mut s = Session::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
     let r = s
-        .spawn_task("test", "Panics late", false, |ctl| {
-            let start = std::time::Instant::now();
-            while !ctl.cancelled() && start.elapsed() < std::time::Duration::from_secs(30) {
-                std::thread::sleep(std::time::Duration::from_millis(1));
-            }
+        .spawn_task("test", "Panics late", false, move |ctl| {
+            // The test releases the work only once `jobs.cancel` has answered; the timeout only
+            // guards against a hang, and ends with a panic the assertions below reject.
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the work was never released");
+            assert!(ctl.cancelled(), "the work was released before the cancel");
             panic!("boom after cancel")
         })
         .unwrap();
     let id = r["job"].as_str().unwrap().to_string();
     assert_eq!(s.execute("jobs.cancel", json!({"job": id})).unwrap()["cancelled"], json!(true));
+    release_tx.send(()).unwrap();
     s.execute("jobs.wait", json!({})).unwrap();
     assert!(s.tasks.is_empty(), "the panicked task is still listed");
     let last = s.job_log.last().unwrap();
