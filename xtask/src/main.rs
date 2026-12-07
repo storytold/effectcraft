@@ -20,7 +20,9 @@
 //!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
 //!   GPU tests do not read it and still skip (`ci_required_env`).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
-//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
+//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md. With
+//!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
+//!   `red-check` against REV.
 //! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
 //! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
 //!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI
@@ -757,15 +759,11 @@ impl TestPlan {
             }
         }
         let record = record.as_deref();
+        let started = std::time::SystemTime::now();
         let mut runs = vec![];
-        if self.nextest_share().is_some() {
-            let started = std::time::SystemTime::now();
+        let runs_nextest = self.nextest_share().is_some();
+        if runs_nextest {
             runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
-            if self.checks_budget() {
-                runs.push(test_budget::gate_check(started));
-            } else if let Some(s) = self.shard.filter(|_| self.nextest) {
-                println!("ci: test budget not checked on shard {}/{}: its report holds only part of each package's tests", s.k, s.n);
-            }
         }
         if self.runs_rest() {
             let selection = self.build_selection();
@@ -783,6 +781,18 @@ impl TestPlan {
             }
             if self.doctests {
                 runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+            }
+        }
+        // Last: its base tree builds in this target directory. Its count of proven new tests then
+        // reaches the budget check.
+        if let Some(r) = red_check::gate() {
+            runs.push(r.map(test_budget::set_red_proven));
+        }
+        if runs_nextest {
+            if self.checks_budget() {
+                runs.push(test_budget::gate_check(started));
+            } else if let Some(s) = self.shard.filter(|_| self.nextest) {
+                println!("ci: test budget not checked on shard {}/{}: its report holds only part of each package's tests", s.k, s.n);
             }
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();

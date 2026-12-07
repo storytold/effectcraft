@@ -12,8 +12,9 @@ on:
     - cron: "23 4 * * *"
   # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
   # adding or removing a label the gate reads starts a run that sees the change: `full-ci` (the full
-  # gate) and `test-budget` (accepts a test-budget rise). Any other label (a bot's) runs nothing and,
-  # through the concurrency group below, never cancels the real gate.
+  # gate), `test-budget` (accepts a test-budget rise), `bug` and `red-check-exempt` (red-check,
+  # below). Any other label (a bot's) runs nothing and, through the concurrency group below, never
+  # cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
@@ -24,7 +25,7 @@ permissions:
 # A newer push to a PR branch cancels its older run; every push to main runs to the end. A change
 # of another label gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget"]'), github.event.label.name)) && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
@@ -35,7 +36,7 @@ jobs:
   # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
   full-gate:
     # A change of a label the gate does not read skips the run (the gate follows this job).
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget"]'), github.event.label.name) }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
       label: full-ci
@@ -57,7 +58,7 @@ jobs:
   # with 3,500-6,800 tests (~1,000-1,350 CPU-s, 4-6 min on one 4-vCPU leg). A change only to
   # `apps/` selects that one app (15-180 tests), and docs select none.
   many-tests:
-    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget"]'), github.event.label.name) }}
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
       paths: crates/*
@@ -144,7 +145,20 @@ jobs:
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
       # A maintainer's `test-budget` label accepts a rise of the test budget (docs/testing.md, "Test
       # budget"); the check runs on Linux legs only.
-      linux-env: TEST_BUDGET_ACCEPT=${{ contains(github.event.pull_request.labels.*.name, 'test-budget') }}
+      #
+      # A bug fix's new or changed tests must fail without it (AGENTS.md rule 29). On a pull request
+      # labelled `bug` or titled `fix(…)`/`fix:`/`fix!:`, `cargo xtask ci --affected` runs
+      # `cargo xtask red-check` against the same base after the tests, on the unsharded leg or test
+      # leg 1 (docs/testing.md, "A bug fix's test fails without the fix"). Only "not proven" (every
+      # new test passes without the fix, or there is none) fails the gate; "inconclusive" (the tests
+      # need the fix to build, or some did not run) and a check that could not run pass with a
+      # warning for a reviewer. The number of new tests it proves goes to the budget, which accepts
+      # a count rise of exactly that many. A maintainer adds `red-check-exempt` to a fix whose test
+      # cannot fail on the base (a race forced N/N, a fix proven another way). A run with the
+      # `full-ci` label does not run it.
+      linux-env: |
+        TEST_BUDGET_ACCEPT=${{ contains(github.event.pull_request.labels.*.name, 'test-budget') }}
+        RED_CHECK=${{ (contains(github.event.pull_request.labels.*.name, 'bug') || startsWith(github.event.pull_request.title, 'fix(') || startsWith(github.event.pull_request.title, 'fix:') || startsWith(github.event.pull_request.title, 'fix!:')) && !contains(github.event.pull_request.labels.*.name, 'red-check-exempt') }}
       # The unsharded test leg's JUnit, uploaded only when the leg passes (gate.yml); the fallback file
       # keeps a leg whose change selects no tests from failing on an empty upload. One name per attempt,
       # so a re-run does not collide with the first attempt's artifact.
