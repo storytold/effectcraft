@@ -1261,7 +1261,7 @@ fn dragging_a_selected_motion_path_key_moves_all_selected_position_keys() {
 /// stored offset is the drag offset turned back by that rotation, equal for every selected key, and
 /// one undo restores them all.
 #[test]
-fn selected_motion_path_keys_of_a_rotated_parent_s_child_move_with_the_pointer() {
+fn selected_motion_path_keys_under_a_rotated_parent_follow_the_pointer_and_undo_together() {
     let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
     let plate = layer_id(&h, "Plate");
     let s = &mut h.state_mut().session;
