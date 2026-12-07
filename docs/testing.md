@@ -27,6 +27,9 @@ which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_R
 The `dev` profile keeps debug info to line tables (fast builds, readable backtraces). To debug
 interactively — local variables, parameters, column breakpoints — build with the `dev-full`
 profile: `cargo run --profile dev-full -p effectcraft -- --demo` (see `CONTRIBUTING.md`).
+The CI gate builds its tests without debug info or symbols (`dev-debug`/`dev-strip` in
+`.github/workflows/ci.yml`): a failing test still names its file and line, but backtrace frames
+there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
@@ -95,6 +98,11 @@ Limits: a crate that reads a repo file at run time through a path that is not a 
 sources is not detected, and building a subset of packages can unify features differently from the
 whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
+
+Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
+rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
+nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
+for a stale cached crate, so a failure that shows only there may be one.
 
 ## What the tests cover
 
