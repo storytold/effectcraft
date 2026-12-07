@@ -27,6 +27,8 @@
 //! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
 //!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
 //!   (`red_check.rs`, docs/testing.md).
+//! - `ci --tests --build-only`: build the tests the test legs build and run nothing, recording the build
+//!   units for actions/cache-trim: CI's `cache warm` leg (`build_only`, docs/testing.md).
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -733,18 +735,58 @@ fn run_recording(cmd: &mut Command, record: &std::path::Path) -> Result<(), Stri
     if st.success() { Ok(()) } else { Err(format!("failed: {cmd:?}")) }
 }
 
+/// The build of `selection`'s lib, bin and integration test targets that runs nothing: what
+/// `cargo nextest run` builds before it runs, and what `lib_test_binary` reads executables from.
+/// `json` asks for the JSON messages a unit record keeps.
+fn test_build(selection: &[String], json: bool) -> Command {
+    let mut c = Command::new(env!("CARGO"));
+    c.arg("test").args(selection).args(["--lib", "--bins", "--tests", "--no-run"]);
+    if json {
+        c.args(["--message-format", JSON_MESSAGES]);
+    }
+    c
+}
+
+/// `ci --tests --build-only`: the whole workspace's test build that the full gate's test legs run
+/// (`--workspace`, as nextest builds), and nothing else. CI's `cache warm` leg runs it on pushes to
+/// main and saves the rolling cache entry as soon as it is done, instead of after a test leg's
+/// tests. With `CRAFT_CACHE_UNITS` set it records xtask's units and the build's, so actions/cache-trim
+/// keeps what the test legs use.
+fn build_only(args: &[String]) -> Result<(), String> {
+    build_only_args(args)?;
+    let record = unit_record();
+    if let Some(r) = &record {
+        // `cargo xtask` built this binary; record its units too, or the trim drops them.
+        let mut c = Command::new(env!("CARGO"));
+        c.args(["build", "--quiet", "--package", "xtask", "--bins", "--message-format", JSON_MESSAGES]);
+        if let Err(e) = run_recording(&mut c, r) {
+            eprintln!("ci: xtask's build units are not recorded: {e}");
+        }
+    }
+    let record = record.as_deref();
+    run_recorded(&mut test_build(&["--workspace".into()], record.is_some()), record)?;
+    println!("ci: the tests are built (--build-only runs none)");
+    Ok(())
+}
+
+/// `--build-only` builds the full gate's tests, so it takes `--tests` and nothing else: no
+/// `--affected` selection, `--shard` or `--lint`, which would ask for another build or none.
+fn build_only_args(args: &[String]) -> Result<(), String> {
+    if let Some(a) = args.iter().find(|a| *a != "--tests" && *a != "--build-only") {
+        return Err(format!("ci --build-only builds the whole workspace's tests and takes only --tests, got `{a}`"));
+    }
+    if !args.iter().any(|a| a == "--tests") {
+        return Err("ci --build-only builds the tests: pass it with --tests".into());
+    }
+    Ok(())
+}
+
 /// A command running `package`'s lib test binary from the test build above, the way `cargo test`
 /// runs it (from the package directory), found with `--no-run` and the same package selection
 /// so nothing rebuilds: `cargo test -p <package>` resolves features for that package alone and
 /// recompiles much of the workspace.
 fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::path::Path>) -> Result<Command, String> {
-    let out = Command::new(env!("CARGO"))
-        .arg("test")
-        .args(selection)
-        .args(["--lib", "--bins", "--tests", "--no-run", "--message-format", JSON_MESSAGES])
-        .stderr(std::process::Stdio::inherit())
-        .output()
-        .map_err(|e| format!("cargo test --no-run: {e}"))?;
+    let out = test_build(selection, true).stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("cargo test --no-run: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo test --no-run: exited with {}", out.status));
     }
@@ -847,6 +889,7 @@ fn main() -> ExitCode {
         "pdf-deps" => pdf_deps::run(&root()),
         "lock-patches" => lock_patches::run(&root()),
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
+        "ci" if std::env::args().skip(2).any(|a| a == "--build-only") => build_only(&std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             for (k, v) in ci_required_env(|k| std::env::var_os(k)) {
@@ -950,6 +993,33 @@ mod serve_tests {
         }
         assert_eq!(super::served_file(dir, "/"), dir.join("index.html"));
         assert_eq!(super::served_file(dir, "/pkg/app.wasm"), dir.join("pkg").join("app.wasm"));
+    }
+}
+
+#[cfg(test)]
+mod build_only_tests {
+    fn args(words: &[&str]) -> Vec<String> {
+        words.iter().map(|w| w.to_string()).collect()
+    }
+
+    #[test]
+    fn build_only_takes_tests_and_nothing_else() {
+        assert_eq!(super::build_only_args(&args(&["--tests", "--build-only"])), Ok(()));
+        assert_eq!(super::build_only_args(&args(&["--build-only", "--tests"])), Ok(()));
+        assert!(super::build_only_args(&args(&["--build-only"])).is_err_and(|e| e.contains("--tests")));
+        for other in [&["--lint"][..], &["--affected"], &["--shard", "1/6"], &["--shard=1/6"], &["--base", "HEAD^1"], &["--dry-run"]] {
+            let words: Vec<&str> = ["--tests", "--build-only"].into_iter().chain(other.iter().copied()).collect();
+            let err = super::build_only_args(&args(&words)).unwrap_err();
+            assert!(err.contains(other[0]), "{words:?}: {err}");
+        }
+    }
+
+    // affected.rs's tests check that the build matches the full gate's nextest run.
+    #[test]
+    fn the_warm_build_runs_nothing_and_records_the_messages_cache_trim_reads() {
+        let shown = |json| super::shown(&super::test_build(&args(&["--workspace"]), json));
+        assert!(shown(false).ends_with("test --workspace --lib --bins --tests --no-run"), "{}", shown(false));
+        assert!(shown(true).ends_with("test --workspace --lib --bins --tests --no-run --message-format json-render-diagnostics"), "{}", shown(true));
     }
 }
 

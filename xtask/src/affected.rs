@@ -839,6 +839,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     #[test]
+    fn the_warm_build_builds_what_the_full_gates_nextest_run_builds() {
+        // `ci --tests --build-only` (CI's `cache warm` leg) saves the cache entry the test legs restore
+        let run = args_of(&test_plan(&[], &[], true, true).test_command(false));
+        let build = args_of(&crate::test_build(&["--workspace".into()], false));
+        let end = run.iter().position(|a| a == "--no-fail-fast").unwrap_or(run.len());
+        assert_eq!(run[..2], ["nextest", "run"]);
+        assert_eq!(build, [&["test".to_string()][..], &run[2..end], &["--no-run".to_string()]].concat(), "{run:?}");
+    }
+
+    #[test]
     fn full_workspace_test_commands_keep_library_tests() {
         for nextest in [false, true] {
             let command = test_plan(&[], &[], nextest, false).test_command(false);

@@ -148,6 +148,12 @@ appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU
 binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
 build used.
 
+On a push to main that entry comes from a `cache warm` leg beside the test legs: it runs
+`cargo xtask ci --tests --build-only`, which builds the tests the full gate's legs build
+(`cargo test --workspace --lib --bins --tests --no-run`, what nextest builds), runs none and records
+the units, and the entry is saved as soon as that build is done. The test legs then only restore it.
+The nightly and manual runs have no warm leg; their first test leg saves the entry.
+
 ## Test budget
 
 Every test runs on every pull request, so each crate's nextest test count and total test time (the

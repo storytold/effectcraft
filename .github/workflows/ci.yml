@@ -77,7 +77,7 @@ jobs:
       # packages' on a pull request) by name hash, and when the effectcraft-gpu library suite runs, the
       # last leg runs it in one process with the translation report and the doctests; otherwise every
       # leg runs a nextest share and the last also the rest. `gate (<os>)` passes only when every leg
-      # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
+      # did. On main the `cache warm` leg (below) saves the cache; the nightly run's shard 1 does.
       # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
       # the GPU tests instead of skipping them.
       test-shards: >-
@@ -113,6 +113,19 @@ jobs:
       # 20-45 s with rust-lld). It takes effect once xtask records the build units (#4515); until then
       # actions/cache-trim logs `no unit record` and trims nothing.
       cache-max-size: "4.5"
+      # On a push to main, a `cache warm (<os>)` leg beside the test legs builds what they build
+      # (`cargo xtask ci --tests --build-only`: no tests run) and saves the rolling cache entry above
+      # as soon as that build is done, with the build units xtask records (CRAFT_CACHE_UNITS) for
+      # actions/cache-trim; the test legs then only restore. A pull request so restores an entry
+      # about 10 minutes after the main run for its base starts, instead of after a test leg's tests.
+      # A newer push's warm leg cancels an older one still running, so at most one new entry is
+      # saved at a time beside the one cache-prune.yml then deletes. The nightly cold build and
+      # manual runs have no warm leg: their shard 1 saves, as before.
+      warm-command: ${{ github.event_name == 'push' && 'cargo xtask ci --tests --build-only' || '' }}
+      cancel-superseded-warm: true
+      # Main runs start one at a time, at least this many minutes apart (default 30), for the newest
+      # tip; a run gives up its turn when its `gate (<os>)` result is in (about 20 minutes).
+      main-ci-interval-minutes: 10
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
