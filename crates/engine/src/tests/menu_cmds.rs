@@ -1442,7 +1442,7 @@ fn muting_keys_skips_them_in_the_timeline_value_and_undoes() {
     let select = |s: &mut Session| s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/opacity", "time": 1.0}]})).unwrap();
     select(&mut s);
     let before = value_at(&s, 0.5);
-    s.execute("keys.setMuted", json!({"muted": true})).unwrap();
+    s.execute("keys.setMuted", json!({})).unwrap();
     assert!(layer(&s, a).props.prop("transform/opacity").unwrap().keys[1].muted);
     // The muted key no longer bends the 0 → 300 segment.
     assert!((value_at(&s, 0.5) - 75.0).abs() < 1e-6);
