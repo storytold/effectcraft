@@ -162,6 +162,7 @@ pub(crate) fn matches(id: &str, english: &str, query: &str) -> bool {
     english.to_lowercase().contains(query)
         || effectcraft_engine::effects::find(id).is_some_and(|spec| effectcraft_engine::effects::name_matches(spec, query))
         || catalog(current()).and_then(|c| c.row(id)).is_some_and(|(_, translated)| translated.to_lowercase().contains(query))
+        || super::indian_tsv_tr(super::ui::current(), english).is_some_and(|translated| translated.to_lowercase().contains(query))
 }
 
 /// The registry's effect names and categories `language` has no row for, for the missing-strings

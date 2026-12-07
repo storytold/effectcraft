@@ -9490,8 +9490,11 @@ mod tests {
         app.session.execute("prefs.set", json!({"key": "general.language", "value": "ta"})).unwrap();
         set_current("ta");
         assert_eq!(language(&app), "ta");
-        assert_eq!(label(&app, "comp.new", "New Composition..."), "புதிய கலவை...");
-        assert_eq!(tr("Settings"), "அமைப்புகள்");
+        // A build with CRAFT_I18N_DIR may already have registered Tamil, so compare with the
+        // loaded catalog instead of this fixture's wording.
+        let new_comp = indian_tsv_tr("ta", "New Composition...").unwrap_or("New Composition...");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), new_comp);
+        assert_eq!(tr("Settings"), indian_tsv_tr("ta", "Settings").unwrap_or("Settings"));
 
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);

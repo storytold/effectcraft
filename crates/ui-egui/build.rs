@@ -35,6 +35,10 @@ fn generate_indian_catalogs() -> String {
     let required = std::env::var_os("CRAFT_I18N_REQUIRED").is_some_and(|v| v == "1");
     let mut o = String::from("pub static BUNDLED_INDIAN_CATALOGS: &[(&str, &str, &str)] = &[\n");
     if let Some(root) = std::env::var_os("CRAFT_I18N_DIR").map(std::path::PathBuf::from) {
+        // `include_str!` resolves a relative path against OUT_DIR, not the package directory,
+        // so discovery could succeed while compilation failed. `absolute` (not `canonicalize`)
+        // avoids the `\\?\` prefix Windows gives canonicalized paths.
+        let root = std::path::absolute(&root).unwrap_or(root);
         let locales = root.join("locales");
         println!("cargo::rerun-if-changed={}", locales.display());
         if locales.is_dir() {
