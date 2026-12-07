@@ -42,7 +42,7 @@ jobs:
       # test binaries carry no debug info and no symbols, as vectorcraft's and photocraft's do.
       # `dev-debug: "0"` sets CARGO_PROFILE_DEV_DEBUG=0, so the workspace crates built in the dev
       # profile lose Cargo.toml's `line-tables-only` too. The build directory drops from 14 to 6.6 GB
-      # and the rolling cache entry below is 2.3 GiB. A failing test still names its file and line;
+      # and the rolling cache entry below is about 2.25 GB. A failing test still names its file and line;
       # backtrace frames lose their names. Local builds keep Cargo.toml's line tables.
       dev-strip: true
       dev-debug: "0"
@@ -52,6 +52,13 @@ jobs:
       # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
       # everything from source.
       cache-workspace-crates: true
+      # Caps the build units that entry keeps at 4.5 GB on disk before compression (default 15):
+      # over it, the saving leg drops recorded test executables, largest first, and keeps every
+      # library and build script, so the entry shrinks from about 2.25 GB to about 1.6 GB of the
+      # repository's 10 GB Actions cache. A pull request relinks the dropped test binaries (about
+      # 20-45 s with rust-lld). It takes effect once xtask records the build units (#4515); until then
+      # actions/cache-trim logs `no unit record` and trims nothing.
+      cache-max-size: "4.5"
       cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
