@@ -368,17 +368,56 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
 
 // audio-only outputs
 
+fn bytes_per_sample(fmt: AudioFormat) -> u16 {
+    match fmt {
+        AudioFormat::S16 => 2,
+        AudioFormat::S24 => 3,
+        AudioFormat::F32 => 4,
+    }
+}
+
+/// The header of a WAV or AIFF file holding `frames` frames: plain RIFF up to 4 GiB, RF64 past it,
+/// and an error for an AIFF past 4 GiB, which has no 64-bit form.
+fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u64) -> Result<Vec<u8>> {
+    let bytes_per_sample = bytes_per_sample(fmt);
+    let block_align = channels * bytes_per_sample;
+    let data = frames * u64::from(block_align);
+    let format = match fmt {
+        AudioFormat::S16 => pcm_export::SampleFormat::Int16,
+        AudioFormat::S24 => pcm_export::SampleFormat::Int24,
+        AudioFormat::F32 => pcm_export::SampleFormat::Float32,
+    };
+    // "WAVE" + 16-byte `fmt ` chunk + data chunk header + padded samples.
+    let float_riff = 36 + data + data % 2;
+    if aiff || fmt != AudioFormat::F32 || float_riff > u64::from(u32::MAX) {
+        // 32-bit float AIFF is AIFF-C `fl32`. A float WAV past 4 GiB is RF64 (with `cbSize` and `fact`).
+        let container = if aiff { pcm_export::PcmContainer::Aiff } else { pcm_export::PcmContainer::Wav };
+        return pcm_export::header(container, channels, sr, format, frames).map_err(ExportError::Encode);
+    }
+    // WAVE_FORMAT_IEEE_FLOAT (3) with the plain 16-byte `fmt ` chunk (no cbSize, no `fact`).
+    let mut out = vec![];
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(float_riff as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * u32::from(block_align)).to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data as u32).to_le_bytes());
+    Ok(out)
+}
+
 /// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
 /// 16/24-bit integer or 32-bit float; plain AIFF has no float, so 32-bit float is AIFF-C `fl32`).
 pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> Result<Report> {
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
-    let bytes_per_sample: u16 = match fmt {
-        AudioFormat::S16 => 2,
-        AudioFormat::S24 => 3,
-        AudioFormat::F32 => 4,
-    };
+    let bytes_per_sample = bytes_per_sample(fmt);
     let (span_start, span_end) = job.settings.span(comp);
     let start = span_start.to_units_floor(sr as i64);
     let end = span_end.to_units_floor(sr as i64);
@@ -405,36 +444,8 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if reported < st.total {
         st.advance(st.total - reported)?;
     }
-    let block_align = channels * bytes_per_sample;
-    let frames = (pcm.len() / usize::from(block_align)) as u64;
-    let format = match fmt {
-        AudioFormat::S16 => pcm_export::SampleFormat::Int16,
-        AudioFormat::S24 => pcm_export::SampleFormat::Int24,
-        AudioFormat::F32 => pcm_export::SampleFormat::Float32,
-    };
-    // "WAVE" + 16-byte `fmt ` chunk + data chunk header + padded samples.
-    let float_riff = 36 + pcm.len() as u64 + pcm.len() as u64 % 2;
-    let mut out = if aiff || fmt != AudioFormat::F32 || float_riff > u64::from(u32::MAX) {
-        // 32-bit float AIFF is AIFF-C `fl32`. A float WAV past 4 GiB is RF64 (with `cbSize` and `fact`).
-        let container = if aiff { pcm_export::PcmContainer::Aiff } else { pcm_export::PcmContainer::Wav };
-        pcm_export::header(container, channels, sr, format, frames).map_err(ExportError::Encode)?
-    } else {
-        // WAVE_FORMAT_IEEE_FLOAT (3) with the plain 16-byte `fmt ` chunk (no cbSize, no `fact`).
-        let mut out = vec![];
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&(float_riff as u32).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&3u16.to_le_bytes());
-        out.extend_from_slice(&channels.to_le_bytes());
-        out.extend_from_slice(&sr.to_le_bytes());
-        out.extend_from_slice(&(sr * block_align as u32).to_le_bytes());
-        out.extend_from_slice(&block_align.to_le_bytes());
-        out.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-        out
-    };
+    let frames = (pcm.len() / usize::from(channels * bytes_per_sample)) as u64;
+    let mut out = audio_header(aiff, channels, sr, fmt, frames)?;
     // Samples, then the pad byte of an odd-sized SSND or data chunk.
     out.extend_from_slice(&pcm);
     if pcm.len() % 2 == 1 {
@@ -462,5 +473,41 @@ mod tests {
         assert_eq!(vint(127), vec![0x40, 0x7F]);
         assert_eq!(id_bytes(0xA3), vec![0xA3]);
         assert_eq!(id_bytes(EBML), vec![0x1A, 0x45, 0xDF, 0xA3]);
+    }
+
+    /// The 4 GiB edge of WAV and AIFF exports, from the header alone (no 4 GiB of samples). A
+    /// RIFF size field is 32 bits: the largest float WAV whose RIFF size (36 bytes + the samples)
+    /// fits stays RIFF, one frame more is RF64 with the 64-bit size in `ds64`. AIFF has no 64-bit
+    /// form: its FORM size must fit, and one frame past that is an error. The FORM size is 46
+    /// bytes + the samples for 16-bit AIFF (`AIFF`, an 18-byte COMM, SSND's offset and block size)
+    /// and 84 bytes + the samples for 32-bit float, which is AIFF-C (`AIFC`, a 12-byte FVER chunk,
+    /// a 44-byte COMM with `fl32` and its 22-byte name). Each is checked at its own edge.
+    #[test]
+    fn exports_past_4_gib_become_rf64_or_refuse_aiff() {
+        let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let max = u64::from(u32::MAX);
+
+        // 32-bit float stereo: 8 bytes a frame.
+        let fits = (max - 36) / 8;
+        let riff = audio_header(false, 2, 48_000, AudioFormat::F32, fits).unwrap();
+        assert_eq!(&riff[..4], b"RIFF");
+        assert_eq!(u64::from(le32(&riff, 4)), 36 + fits * 8);
+        assert_eq!(u64::from(le32(&riff, riff.len() - 4)), fits * 8, "the data chunk size");
+        let rf64 = audio_header(false, 2, 48_000, AudioFormat::F32, fits + 1).unwrap();
+        assert_eq!(&rf64[..4], b"RF64");
+        assert_eq!(&rf64[12..16], b"ds64");
+        assert_eq!(u64::from_le_bytes(rf64[28..36].try_into().unwrap()), (fits + 1) * 8, "ds64 holds the data size");
+        assert_eq!(le32(&rf64, rf64.len() - 4), u32::MAX, "the 32-bit data size defers to ds64");
+
+        // Stereo AIFF: 16-bit is 4 bytes a frame, 32-bit float (AIFF-C) is 8.
+        for (fmt, form_type, before, frame) in [(AudioFormat::S16, b"AIFF", 46, 4), (AudioFormat::F32, b"AIFC", 84, 8)] {
+            let fits = (max - before) / frame;
+            let aiff = audio_header(true, 2, 48_000, fmt, fits).unwrap();
+            assert_eq!((&aiff[..4], &aiff[8..12]), (&b"FORM"[..], &form_type[..]));
+            assert_eq!(u64::from(u32::from_be_bytes(aiff[4..8].try_into().unwrap())), before + fits * frame, "{fmt:?} FORM size");
+            assert_eq!(aiff.len() as u64, 8 + before, "{fmt:?}: the FORM size counts every header byte after its own 8");
+            let Err(ExportError::Encode(why)) = audio_header(true, 2, 48_000, fmt, fits + 1) else { panic!("a {fmt:?} AIFF past 4 GiB was written") };
+            assert!(why.contains("WAV"), "the error points to WAV: {why}");
+        }
     }
 }
