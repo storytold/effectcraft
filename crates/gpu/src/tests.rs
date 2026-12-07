@@ -828,8 +828,9 @@ fn box_blur_matches_cpu_where_one_vertical_block_takes_over() {
         img.set(x, 0, [1e8, 1e8, 1e8, 1e8]);
     }
     let up = g.ctx.upload_image(&img).expect("upload");
-    let tol = if on_llvmpipe() { 0.0 } else { tolerance(BitDepth::Bpc32) };
     for repeat in [false, true] {
+        // (repeated edges add the edge row times a count; a fused multiply-add can differ in the last bit)
+        let tol = if on_llvmpipe() && !repeat { 0.0 } else { tolerance(BitDepth::Bpc32) };
         for r in [img.height as usize - 2, img.height as usize - 1, img.height as usize] {
             let mut e = crate::context::Enc::new(&g.ctx);
             let out = crate::effects::box_passes(&mut e, &up, &[], &[r], repeat);
