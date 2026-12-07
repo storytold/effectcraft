@@ -96,6 +96,15 @@ crates are fresh, so the wider build costs nothing. Clippy checks only the affec
 lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
 commands.
 
+`--tests --shard K/N` (with or without `--affected`) runs leg K's share of N legs that together run
+the same tests, for CI runners that each build from the cache and run a part. Nextest splits its
+tests, after the package filter, by name hash (`--partition hash:K/N`). When the GPU library suite
+runs (the full gate, or a change that reaches `effectcraft-gpu`), leg N runs it with the translation
+report and the doctests, and nextest splits over legs 1 to N-1; otherwise every leg runs a nextest
+share and leg N also runs the rest. Every leg works the split out from the same plan, so each test
+runs on exactly one leg. It needs nextest. `cargo xtask ci --affected --tests --shard 2/4 --dry-run`
+shows one leg's commands.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
