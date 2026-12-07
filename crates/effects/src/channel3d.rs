@@ -170,7 +170,7 @@ pub fn id_color(id: f32) -> [f32; 3] {
     if id == 0.0 { [0.0; 3] } else { [r, g, b] }
 }
 
-// ---------------------------------------------------------------- 3D Channel Extract
+// 3D Channel Extract
 
 pub const EXTRACT_CHANNELS: [&str; 8] = ["Z-Depth", "Object ID", "Texture UV", "Surface Normals", "Coverage", "Background RGB", "Unclamped RGB", "Material ID"];
 
@@ -240,8 +240,6 @@ fn map_rgb(b: &Buf, idx: &[Option<usize>], f: impl Fn(usize) -> [f32; 3] + Sync)
     img
 }
 
-// ---------------------------------------------------------------- Depth Matte
-
 fn depth_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some(a) = aux(ctx) else { return b };
     let Some(z) = a.depth() else { return b };
@@ -266,7 +264,7 @@ fn depth_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Depth of Field
+// Depth of Field
 
 /// Blur radius (pixels) for depth `z`.
 pub fn dof_radius(z: f32, focal: f32, thickness: f32, max_r: f32, bias: f32) -> f32 {
@@ -310,8 +308,6 @@ fn depth_of_field(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Fog 3D
-
 fn fog_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some(a) = aux(ctx) else { return b };
     let Some(z) = a.depth() else { return b };
@@ -349,7 +345,7 @@ fn fog_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- ID Matte / IDentifier
+// ID Matte / IDentifier
 
 fn id_channel(a: &AuxChannels, which: u32) -> Option<&[f32]> {
     if which == 1 { a.material_id() } else { a.object_id() }
@@ -418,7 +414,7 @@ fn identifier(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Cryptomatte
+// Cryptomatte
 
 /// Does `name` match a selection pattern (`*` wildcards, case-sensitive like the spec)?
 fn wild(pat: &str, name: &str) -> bool {
@@ -859,8 +855,6 @@ fn crypto_index_map(b: &Buf, plane: &CryptoPlane) -> Vec<Option<usize>> {
         })
         .collect()
 }
-
-// ---------------------------------------------------------------- EXtractoR
 
 /// EXtractoR's channel name for After Effects' `(copy)`: the effect input's own channel of the
 /// same position (red's red ... alpha's alpha), as the earlier effects left it, never a footage

@@ -368,7 +368,10 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
     println!("serving {} on http://127.0.0.1:{port}/", dir.display());
     for stream in listener.incoming().flatten() {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        // A client that connects and sends nothing gives its thread back after the timeout.
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        // Out of threads: drop this connection rather than panic the server.
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut stream = stream;
             let mut line = String::new();
             let mut reader = BufReader::new(match stream.try_clone() {
@@ -385,8 +388,7 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
                 }
             }
             let path = line.split_whitespace().nth(1).unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_string();
-            let rel = if path == "/" { "index.html".to_string() } else { path.trim_start_matches('/').replace("..", "") };
-            let file = dir.join(&rel);
+            let file = served_file(&dir, &path);
             let (status, body) = match std::fs::read(&file) {
                 Ok(b) => ("200 OK", b),
                 Err(_) => ("404 Not Found", b"not found".to_vec()),
@@ -412,6 +414,13 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// The file under `dir` a request for `path` serves: only its normal components are kept (no
+/// `..`, root, drive or empty ones), so the result stays inside `dir`.
+fn served_file(dir: &std::path::Path, path: &str) -> std::path::PathBuf {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|c| !c.is_empty() && *c != "." && *c != ".." && !c.contains(':')).collect();
+    if parts.is_empty() { dir.join("index.html") } else { parts.iter().fold(dir.to_path_buf(), |p, c| p.join(c)) }
 }
 
 /// The guidance printed when the ALSA pkg-config package is missing. Split out so the tests can
@@ -479,81 +488,235 @@ fn audio_backend() -> Result<(), String> {
 ///
 /// Each run goes ahead when an earlier one fails; the error names every run that failed.
 fn tests() -> Result<(), String> {
-    let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    tests_for(&[], nextest, true, true)
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true }.run()
 }
 
-/// Keep the full and affected gates on the same test runner, including GPU isolation and the
-/// translation report. An empty package list selects the whole workspace.
-fn tests_for(packages: &[String], nextest: bool, has_lib: bool, doctests: bool) -> Result<(), String> {
-    let cargo = env!("CARGO");
-    let selection = test_selection(packages);
-    let includes = |name: &str| packages.is_empty() || packages.iter().any(|p| p == name);
-    if !nextest {
-        println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
-    }
-    let mut runs = vec![run(&mut test_command(packages, nextest, has_lib))];
-    if nextest && includes("effectcraft-gpu") {
-        // GPU tests share one device, so reuse the selected build in one libtest process.
-        runs.push(lib_test_binary("effectcraft-gpu", &selection).and_then(|mut c| run(&mut c)));
-    }
-    // The test runs above hide a passing test's output, so the always-passing report runs again
-    // with --nocapture, from the binary already built.
-    if includes("effectcraft-ui-egui") {
-        runs.push(lib_test_binary("effectcraft-ui-egui", &selection).and_then(|mut c| run(c.args(["missing_translations_report", "--nocapture"]))));
-    }
-    if doctests {
-        runs.push(run(Command::new(cargo).arg("test").args(&selection).args(["--doc", "--no-fail-fast"])));
-    }
-    let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
-    if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+pub fn has_nextest() -> bool {
+    Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success())
 }
 
-/// Select library tests only when the selected packages contain a library; bin-only package
-/// sets otherwise fail before running any tests. The full workspace always has library targets.
-fn test_command(packages: &[String], nextest: bool, has_lib: bool) -> Command {
-    let mut c = Command::new(env!("CARGO"));
-    if nextest {
-        c.args(["nextest", "run"]);
-        // A selected package can have no tests, or only GPU tests that run separately.
-        if !packages.is_empty() {
-            c.arg("--no-tests=pass");
+/// The tests a gate runs: the whole workspace's, or (`--affected`) only those of `packages`.
+///
+/// With nextest the build is always the whole workspace's, as on main: Cargo unifies features
+/// over the packages it builds, so building only `packages` would turn off features that other
+/// members' dev-dependencies enable (`test-support`, codec and fixture features), give those crates
+/// and everything above them other build hashes than main's cached build, and rebuild them. Unchanged
+/// crates are fresh in that cache, so the wider build costs nothing; a filter then runs only the
+/// selected packages' tests. Without nextest, `cargo test` has no such filter and builds `packages`.
+pub struct TestPlan {
+    /// Selected packages; empty selects the whole workspace.
+    pub packages: Vec<String>,
+    /// Their workspace-relative directories, which start the names of their doctests.
+    pub dirs: Vec<String>,
+    pub nextest: bool,
+    /// Whether a selected package has a library (a bin-only set fails `cargo test --lib`).
+    pub has_lib: bool,
+    pub doctests: bool,
+}
+
+impl TestPlan {
+    fn includes(&self, name: &str) -> bool {
+        self.packages.is_empty() || self.packages.iter().any(|p| p == name)
+    }
+
+    /// `--workspace`, unless `cargo test` runs a package selection.
+    fn build_selection(&self) -> Vec<String> {
+        if self.packages.is_empty() || self.nextest {
+            vec!["--workspace".into()]
+        } else {
+            self.packages.iter().flat_map(|p| ["-p".into(), p.clone()]).collect()
         }
-    } else {
-        c.arg("test");
     }
-    c.args(test_selection(packages));
-    if packages.is_empty() || has_lib {
-        c.arg("--lib");
+
+    /// The nextest filter: the selected packages, without the GPU suite, which runs separately.
+    fn filter(&self) -> String {
+        const NOT_GPU: &str = "not package(effectcraft-gpu)";
+        if self.packages.is_empty() {
+            return NOT_GPU.into();
+        }
+        let any: Vec<String> = self.packages.iter().map(|p| format!("package(={p})")).collect();
+        format!("({}) & {NOT_GPU}", any.join(" | "))
     }
-    c.args(["--bins", "--tests", "--no-fail-fast"]);
-    if nextest {
-        c.args(["-E", "not package(effectcraft-gpu)"]);
+
+    /// Lib, bin and integration tests. `record` asks Cargo for the JSON messages a unit record keeps.
+    pub fn test_command(&self, record: bool) -> Command {
+        let mut c = Command::new(env!("CARGO"));
+        if self.nextest {
+            c.args(["nextest", "run"]);
+            // A selected package can have no tests, or only GPU tests that run separately.
+            if !self.packages.is_empty() {
+                c.arg("--no-tests=pass");
+            }
+        } else {
+            c.arg("test");
+        }
+        c.args(self.build_selection());
+        if self.nextest || self.packages.is_empty() || self.has_lib {
+            c.arg("--lib");
+        }
+        c.args(["--bins", "--tests", "--no-fail-fast"]);
+        if record {
+            c.args(if self.nextest { ["--cargo-message-format", JSON_MESSAGES] } else { ["--message-format", JSON_MESSAGES] });
+        }
+        if self.nextest {
+            c.args(["-E", &self.filter()]);
+        }
+        c
     }
-    c
+
+    /// Doctests. A workspace build runs only the selected packages' through libtest name filters:
+    /// a doctest's name starts with its file's path from the workspace root.
+    pub fn doctest_command(&self, record: bool) -> Command {
+        let mut c = Command::new(env!("CARGO"));
+        c.arg("test").args(self.build_selection()).args(["--doc", "--no-fail-fast"]);
+        if record {
+            c.args(["--message-format", JSON_MESSAGES]);
+        }
+        if self.nextest && !self.packages.is_empty() {
+            // rustdoc names a doctest with its file's path in the platform's separator
+            let sep = std::path::MAIN_SEPARATOR_STR;
+            c.arg("--").args(self.dirs.iter().map(|d| format!("{}{sep}", d.replace('/', sep))));
+        }
+        c
+    }
+
+    /// The commands `run` runs, for `ci --affected --dry-run`.
+    pub fn describe(&self) -> Vec<String> {
+        let mut v = vec![shown(&self.test_command(false))];
+        let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
+        if self.nextest && self.includes("effectcraft-gpu") {
+            v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
+        }
+        if self.includes("effectcraft-ui-egui") {
+            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --ignored --nocapture"));
+        }
+        if self.doctests {
+            v.push(shown(&self.doctest_command(false)));
+        }
+        v
+    }
+
+    fn run(&self) -> Result<(), String> {
+        if !self.nextest {
+            println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
+        }
+        let record = unit_record();
+        if let Some(r) = &record {
+            // `cargo xtask` built this binary; record its units too, or the trim drops them.
+            let mut c = Command::new(env!("CARGO"));
+            c.args(["build", "--quiet", "--package", "xtask", "--bins", "--message-format", JSON_MESSAGES]);
+            if let Err(e) = run_recording(&mut c, r) {
+                eprintln!("ci: xtask's build units are not recorded: {e}");
+            }
+        }
+        let record = record.as_deref();
+        let mut runs = vec![run_recorded(&mut self.test_command(record.is_some()), record)];
+        let selection = self.build_selection();
+        if self.nextest && self.includes("effectcraft-gpu") {
+            // GPU tests share one device, so reuse the selected build in one libtest process.
+            runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
+        }
+        if self.includes("effectcraft-ui-egui") {
+            runs.push(
+                lib_test_binary("effectcraft-ui-egui", &selection, record)
+                    .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
+            );
+        }
+        if self.doctests {
+            runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+        }
+        let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
 }
 
-fn test_selection(packages: &[String]) -> Vec<String> {
-    if packages.is_empty() { vec!["--workspace".into()] } else { packages.iter().flat_map(|p| ["-p".into(), p.clone()]).collect() }
+/// Cargo's JSON messages with diagnostics rendered for people on stderr, the format
+/// actions/cache-trim reads.
+const JSON_MESSAGES: &str = "json-render-diagnostics";
+
+/// The file actions/rust-cache names in `CRAFT_CACHE_UNITS` on a CI leg that saves the cache:
+/// actions/cache-trim keeps only the build units recorded in it (Cargo's `{"reason":…}` lines).
+fn unit_record() -> Option<std::path::PathBuf> {
+    std::env::var_os("CRAFT_CACHE_UNITS").filter(|v| !v.is_empty()).map(std::path::PathBuf::from)
+}
+
+/// A command line for people: the program's file name and the arguments, quoted where needed.
+fn shown(cmd: &Command) -> String {
+    let program = std::path::Path::new(cmd.get_program()).file_stem().unwrap_or(cmd.get_program()).to_string_lossy().into_owned();
+    let args = cmd.get_args().map(|a| {
+        let a = a.to_string_lossy();
+        if a.is_empty() || a.contains(|c: char| !(c.is_ascii_alphanumeric() || "-_=./,:@".contains(c))) { format!("'{a}'") } else { a.into_owned() }
+    });
+    std::iter::once(program).chain(args).collect::<Vec<_>>().join(" ")
+}
+
+/// `run`, appending the command's Cargo JSON messages to `record` when there is one.
+fn run_recorded(cmd: &mut Command, record: Option<&std::path::Path>) -> Result<(), String> {
+    match record {
+        Some(r) => run_recording(cmd, r),
+        None => run(cmd),
+    }
+}
+
+/// Runs `cmd`, appending the stdout lines that are Cargo messages to `record` and passing the
+/// others (test output) through.
+fn run_recording(cmd: &mut Command, record: &std::path::Path) -> Result<(), String> {
+    use std::io::{BufRead, Write};
+    eprintln!("$ {cmd:?}");
+    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(record) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("ci: opening {} failed, its units are not recorded: {e}", record.display());
+            None
+        }
+    };
+    let mut child = cmd.stdout(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
+    let mut unrecorded = None;
+    if let Some(out) = child.stdout.take() {
+        let mut stdout = std::io::stdout().lock();
+        for line in std::io::BufReader::new(out).split(b'\n').map_while(Result::ok) {
+            let r = if line.starts_with(br#"{"reason":"#) {
+                file.as_mut().map_or(Ok(()), |f| f.write_all(&line).and_then(|()| f.write_all(b"\n")))
+            } else {
+                stdout.write_all(&line).and_then(|()| stdout.write_all(b"\n"))
+            };
+            if let Err(e) = r {
+                unrecorded.get_or_insert(e);
+            }
+        }
+    }
+    let st = child.wait().map_err(|e| e.to_string())?;
+    if let Some(e) = unrecorded {
+        eprintln!("ci: writing {} or stdout failed: {e}", record.display());
+    }
+    if st.success() { Ok(()) } else { Err(format!("failed: {cmd:?}")) }
 }
 
 /// A command running `package`'s lib test binary from the test build above, the way `cargo test`
 /// runs it (from the package directory), found with `--no-run` and the same package selection
 /// so nothing rebuilds: `cargo test -p <package>` resolves features for that package alone and
 /// recompiles much of the workspace.
-fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, String> {
+fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::path::Path>) -> Result<Command, String> {
     let out = Command::new(env!("CARGO"))
         .arg("test")
         .args(selection)
-        .args(["--lib", "--bins", "--tests", "--no-run", "--message-format=json-render-diagnostics"])
+        .args(["--lib", "--bins", "--tests", "--no-run", "--message-format", JSON_MESSAGES])
         .stderr(std::process::Stdio::inherit())
         .output()
         .map_err(|e| format!("cargo test --no-run: {e}"))?;
     if !out.status.success() {
         return Err(format!("cargo test --no-run: exited with {}", out.status));
     }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if let Some(r) = record {
+        use std::io::Write;
+        let lines: String = stdout.lines().filter(|l| l.starts_with(r#"{"reason":"#)).flat_map(|l| [l, "\n"]).collect();
+        if let Err(e) = std::fs::OpenOptions::new().create(true).append(true).open(r).and_then(|mut f| f.write_all(lines.as_bytes())) {
+            eprintln!("ci: writing {} failed: {e}", r.display());
+        }
+    }
     let lib = package.replace('-', "_");
-    String::from_utf8_lossy(&out.stdout)
+    stdout
         .lines()
         .filter_map(|line| serde_json::from_str::<Value>(line).ok())
         .find(|m| {
@@ -572,20 +735,62 @@ fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, Strin
 
 type Stage = fn() -> Result<(), String>;
 
+/// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
+/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
+/// of them everything. Both run the audio backend check first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    All,
+    Lint,
+    Tests,
+}
+
+impl Part {
+    pub fn from_args(args: &[String]) -> Result<Part, String> {
+        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
+            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
+            (true, false) => Ok(Part::Lint),
+            (false, true) => Ok(Part::Tests),
+            (false, false) => Ok(Part::All),
+        }
+    }
+
+    /// Whether this part runs a step of `leg`.
+    pub fn runs(self, leg: Leg) -> bool {
+        match self {
+            Part::All => true,
+            Part::Lint => leg != Leg::Tests,
+            Part::Tests => leg != Leg::Lint,
+        }
+    }
+}
+
+/// The CI leg a gate step belongs to: `Tests` runs on `gate`, `Lint` on `lint`, `Both` on each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leg {
+    Lint,
+    Tests,
+    Both,
+}
+
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci() -> Result<(), String> {
-    let stages: [(&str, Stage); 9] = [
-        ("audio backend", audio_backend),
-        ("fmt", || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", tests),
-        ("pdf-deps", || pdf_deps::run(&root())),
-        ("lock-patches", || lock_patches::run(&root())),
-        ("layers", layers),
-        ("assets", assets),
-        ("wasm", wasm),
+fn ci(part: Part) -> Result<(), String> {
+    let stages: [(&str, Leg, Stage); 9] = [
+        ("audio backend", Leg::Both, audio_backend),
+        ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
+        ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("tests", Leg::Tests, tests),
+        ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
+        ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
+        ("layers", Leg::Lint, layers),
+        ("assets", Leg::Lint, assets),
+        ("wasm", Leg::Lint, wasm),
     ];
-    let failed: Vec<&str> = stages.iter().filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name)).collect();
+    let failed: Vec<&str> = stages
+        .iter()
+        .filter(|(_, leg, _)| part.runs(*leg))
+        .filter_map(|(name, _, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
+        .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
 
@@ -600,7 +805,12 @@ fn main() -> ExitCode {
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
-            if rest.iter().any(|a| a == "--affected") { affected::run(&root(), &rest) } else { ci() }
+            let part = Part::from_args(&rest);
+            match part {
+                Err(e) => Err(e),
+                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
+                Ok(part) => ci(part),
+            }
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -613,7 +823,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -645,5 +855,46 @@ mod tests {
     fn alsa_missing_appends_pkg_config_s_own_detail() {
         let e = audio_backend_missing_hint(Some("Package 'alsa' not found"));
         assert!(e.contains("pkg-config said: Package 'alsa' not found"), "detail lost:\n{e}");
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    #[test]
+    fn served_files_stay_inside_the_served_folder() {
+        let dir = std::path::Path::new("/srv/dist");
+        for p in ["/..//etc/passwd", "/....//....//etc/passwd", "//etc/passwd", "/..\\..\\x", "/C:/Windows/win.ini", "/a/../../b"] {
+            let f = super::served_file(dir, p);
+            assert!(f.starts_with(dir) && f.components().count() > dir.components().count(), "{p} -> {}", f.display());
+            assert!(!f.components().any(|c| matches!(c, std::path::Component::ParentDir)), "{p} -> {}", f.display());
+        }
+        assert_eq!(super::served_file(dir, "/"), dir.join("index.html"));
+        assert_eq!(super::served_file(dir, "/pkg/app.wasm"), dir.join("pkg").join("app.wasm"));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod record_tests {
+    #[test]
+    fn a_unit_record_that_cannot_open_warns_and_the_command_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("missing").join("units.jsonl");
+        let marker = dir.path().join("ran");
+        super::run_recording(std::process::Command::new("sh").args(["-c", r#"touch "$0""#]).arg(&marker), &record).unwrap();
+        assert!(marker.exists());
+        assert!(!record.exists());
+    }
+
+    #[test]
+    fn a_unit_record_keeps_cargo_messages_and_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("units.jsonl");
+        std::fs::write(&record, "{\"reason\":\"earlier\"}\n").unwrap();
+        let script = r#"printf '%s\n' '{"reason":"compiler-artifact","executable":null}' '(a test output line, passed through)' '{"reason":"build-finished","success":true}'"#;
+        super::run_recording(std::process::Command::new("sh").args(["-c", script]), &record).unwrap();
+        let lines: Vec<String> = std::fs::read_to_string(&record).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(lines.len(), 3, "{lines:?}");
+        assert!(lines.iter().all(|l| l.starts_with(r#"{"reason":"#)), "{lines:?}");
+        assert!(super::run_recording(std::process::Command::new("sh").args(["-c", "exit 3"]), &record).is_err());
     }
 }

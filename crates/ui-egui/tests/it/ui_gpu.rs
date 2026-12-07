@@ -1,6 +1,7 @@
 //! The viewer on the GPU compositor (egui_kittest with wgpu): frames composited on the GPU match
 //! the CPU viewer. Skips without a GPU adapter (CI). Set `EC_SNAPSHOT_DIR` to keep PNGs.
 
+use crate::support::same_adapter;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui_kittest::Harness;
@@ -60,16 +61,19 @@ fn the_interface_draws_and_composites_on_the_cpu_while_the_gpu_compositor_is_bui
     }
     let (release, gate) = std::sync::mpsc::channel::<()>();
     let s = small_session();
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).wgpu().build_eframe(move |_| {
-        let mut app = EffectcraftApp::new(s);
-        // The status line's 5 s expiry reads the app clock: a manual one makes the steps below
-        // stand for a known span of time.
-        app.use_manual_clock();
-        app.hooks.before_gpu_build = Some(Box::new(move || {
-            let _ = gate.recv();
-        }));
-        app
-    });
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1200.0, 800.0)).wgpu().with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(
+            move |_| {
+                let mut app = EffectcraftApp::new(s);
+                // The status line's 5 s expiry reads the app clock: a manual one makes the steps below
+                // stand for a known span of time.
+                app.use_manual_clock();
+                app.hooks.before_gpu_build = Some(Box::new(move || {
+                    let _ = gate.recv();
+                }));
+                app
+            },
+        );
     // The first frames paint, and a CPU frame reaches the viewer, while the worker still waits.
     for _ in 0..600 {
         h.step();
@@ -118,11 +122,14 @@ fn a_compositor_build_that_panics_leaves_the_viewer_on_the_cpu() {
         return;
     }
     let s = small_session();
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).wgpu().build_eframe(move |_| {
-        let mut app = EffectcraftApp::new(s);
-        app.hooks.before_gpu_build = Some(Box::new(|| panic!("synthetic shader compiler panic")));
-        app
-    });
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1200.0, 800.0)).wgpu().with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(
+            move |_| {
+                let mut app = EffectcraftApp::new(s);
+                app.hooks.before_gpu_build = Some(Box::new(|| panic!("synthetic shader compiler panic")));
+                app
+            },
+        );
     settle(&mut h);
     assert!(!h.state().gpu_initializing());
     assert!(h.state().gpu_adapter().is_none());
@@ -131,26 +138,6 @@ fn a_compositor_build_that_panics_leaves_the_viewer_on_the_cpu() {
     assert!(note.contains("synthetic shader compiler panic"), "{note}");
     assert!(!h.output().shapes.is_empty(), "the interface still draws");
     assert!(h.state_mut().viewer_pixels().is_some(), "the viewer shows a CPU frame");
-}
-
-/// egui_kittest's wgpu setup on the adapter the headless compositor picked (`name (Backend)`),
-/// like the desktop app's window. Left alone, egui_kittest prefers a CPU adapter, which on
-/// Windows is WARP on DirectX 12, where FXC fails to compile the compositor's kernels: the
-/// viewer would stay on the CPU and the comparison would never run.
-fn same_adapter(name: String) -> eframe::egui_wgpu::WgpuSetup {
-    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
-    if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut setup {
-        let fallback = c.native_adapter_selector.take();
-        c.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
-            let named = |a: &&eframe::wgpu::Adapter| format!("{} ({:?})", a.get_info().name, a.get_info().backend) == name;
-            match (adapters.iter().find(named), &fallback) {
-                (Some(a), _) => Ok(a.clone()),
-                (None, Some(f)) => f(adapters, surface),
-                (None, None) => adapters.first().cloned().ok_or_else(|| "No adapter found".to_owned()),
-            }
-        }));
-    }
-    setup
 }
 
 #[test]
@@ -169,6 +156,7 @@ fn viewer_draws_gpu_frames_that_match_the_cpu() {
         .with_size(egui::vec2(1400.0, 900.0))
         .with_pixels_per_point(1.0)
         .wgpu_setup(same_adapter(adapter))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(Session::default()));
     // The project opens once the compositor (built on a worker thread) is attached. A frame the
     // CPU composited while it was being built has the GPU frame's key, so the viewer would keep
@@ -215,7 +203,10 @@ fn a_lost_device_draws_nothing_autosaves_and_closes() {
     let mut s = Session { autosave_folder_override: Some(dir.clone()), ..Default::default() };
     s.execute("comp.new", json!({"name": "Unsaved", "width": 64, "height": 64, "duration": 1})).unwrap();
     assert!(s.is_dirty());
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     let told = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
     let log = told.clone();
     h.state_mut().hooks.device_lost = Some(Box::new(move |saved| log.borrow_mut().push(saved)));
@@ -259,7 +250,11 @@ fn the_viewer_exposes_32_bpc_frames_on_the_gpu() {
     let lid = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("effect.apply", json!({"layers": [lid], "effect": "Exposure"})).unwrap();
     s.execute("prop.set", json!({"layer": lid, "path": "effects/#1/master/exposure", "value": 2.0})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1200.0, 800.0)).wgpu().build_eframe(move |_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1200.0, 800.0))
+        .wgpu()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
     settle(&mut h);
     let p = h.state().viewer_f16().expect("a half-float viewer frame").pixel(0).unwrap();
     let l = effectcraft_engine::color::srgb_to_linear(p[0] / p[3]);

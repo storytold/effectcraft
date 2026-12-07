@@ -94,7 +94,14 @@ Commands (CLI, MCP, control channel):
   frames the Render Queue renders on the GPU at once. Auto measures the GPU memory after the
   job's first GPU frame and fits up to 3 frames into the GPU memory cap (by default a
   conservative 3 GiB on a discrete card, less when its memory is known, 2 GiB on an integrated
-  one; `EFFECTCRAFT_GPU_MEMCAP_MB` sets it), keeping room for the upload cache to fill. It
+  one; `EFFECTCRAFT_GPU_MEMCAP_MB` sets it), keeping room for the upload cache to fill (the
+  textures of uploaded layers: 1.5 GiB, or three eighths of the card's memory where it is
+  known: on Linux with amdgpu, on Windows, and on NVIDIA cards through `nvidia-smi`; the
+  default cap grows with it, never above
+  three quarters of the card, and a cap above 0 set with `EFFECTCRAFT_GPU_MEMCAP_MB` can only
+  lower the default budget: to at most the larger of half that cap and 1.5 GiB, so a smaller
+  default, like the 768 MiB of a 2 GiB card, stays; `EFFECTCRAFT_GPU_UPLOAD_MB` sets the budget
+  in whole MiB, 0 = default, and a budget set there is kept). It
   renders one frame at a time where the memory can't be measured (Metal, WebGPU, GL, or the
   cap turned off) and once frames have had to wait for memory. The render log names the count.
   `EFFECTCRAFT_GPU_INFLIGHT` overrides it. CPU renders have no such setting. A job on GPU
@@ -111,6 +118,14 @@ Commands (CLI, MCP, control channel):
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on
   that compositor; `auto` (the default) measures. A queue item's later output modules reuse its
   first one's choice, and Software Rendering projects always render on the CPU.
+  When a job ends, the log target `effectcraft_export` gets one timing line, and the render log
+  gets it as a `Timing:` line when its Log setting writes a log for that outcome (under the
+  default Errors Only, failed jobs only; a failed job's line says how long it ran and what ran
+  before it stopped): the wall time, the busy time of rendering, the encoder and writing the file
+  (the stages overlap, so they are not a sum), the compositor chosen at the start and why (with
+  the attached GPU adapter), how many frames fell back to the CPU when the GPU became unavailable
+  later, the encoder and its settings, and frames per second ([#3713](https://github.com/storytold/effectcraft/issues/3713)).
+  `effectcraft-cli render --json` returns it as `timing` and `timingSummary`.
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
@@ -136,7 +151,6 @@ Commands (CLI, MCP, control channel):
 - `appearance.useLabelColorForTabs`: Composition / Timeline tabs show the comp's label colour,
   Effect Controls / Properties the layer's
 - `appearance.cycleMaskColors`: new masks cycle through the mask colours (off: all the first)
-- `appearance.useGradients`: soft gradient on panel tab strips
 - `appearance.inWindowMenuBarMac`: on macOS, draw the menu bar inside the window instead of the
   native menu bar
 - `grids.gridStyle`, `grids.guideStyle`: lines, dashed lines or dots (grid, proportional grid,
@@ -304,6 +318,11 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
+- The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
+  A save by another process reloads the project into the running session once it has no unsaved
+  changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps
+  writing its recovery copies while such a change is pending: they go to their own files, so a
+  crash still has the local work and the external edit is never overwritten.
 - While the app runs, `session.lock` in the config directory records the open project and its
   latest auto-save. A clean quit removes it. If it is still there at the next launch, the app
   offers to open the latest auto-save (Settings ▸ Startup & Repair can turn this off).

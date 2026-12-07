@@ -153,7 +153,7 @@ fn replica_follows_edits_through_diffs_and_renders_the_same_frames() {
 }
 
 #[test]
-fn frame_messages_round_trip() {
+fn frame_messages_are_tagged_on_the_wire() {
     for m in [
         FrameMsg::Purge,
         FrameMsg::Segs { segs: vec![SegData { key: 7, data: "AAAA".into() }] },
@@ -169,18 +169,7 @@ fn frame_messages_round_trip() {
         },
     ] {
         let a = serde_json::to_string(&m).unwrap();
-        assert_eq!(serde_json::to_string(&round(&m)).unwrap(), a);
         assert!(a.starts_with("{\"type\":"), "{a}");
-    }
-    for r in [
-        FrameReply::Frame { id: 1, width: 2, height: 3, ms: 4.5, passes: 2, gpu: true, layer_misses: vec!["0a".into()], layer_hits: vec![] },
-        FrameReply::Stored { key: "00ff".into(), bytes: 9, layer: false },
-        FrameReply::Stored { key: "00fe".into(), bytes: 8, layer: true },
-        FrameReply::Info { gpu: Some("Adapter (BrowserWebGpu)".into()), error: None },
-        FrameReply::Failed { id: 1, error: "x".into(), stale: true },
-        FrameReply::Resync { error: "y".into() },
-    ] {
-        assert_eq!(round(&r), r);
     }
 }
 

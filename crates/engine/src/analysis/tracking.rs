@@ -160,6 +160,27 @@ pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
+/// The frames a worker added since the last poll, and whether it has finished.
+///
+/// `finished` is read before the frames are taken: a worker adds its last frame before it sets
+/// `finished`, so once `finished` reads true every frame is already there. Taking the frames first
+/// would drop one added between the two reads, as the job is dropped once it finished.
+pub(crate) fn take_new<T>(state: &Mutex<TrackProgress>, frames: &Mutex<Vec<T>>) -> (Vec<T>, bool) {
+    let finished = lock(state).finished;
+    #[cfg(test)]
+    if let Some(f) = BETWEEN_READS.with_borrow_mut(Option::take) {
+        f();
+    }
+    (std::mem::take(&mut *lock(frames)), finished)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside [`take_new`], between its two reads, on the polling thread: a test stands
+    /// in for a worker that adds its last frame and finishes at that moment.
+    pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// A running (or finished, not yet polled) analysis.
 pub struct TrackJob {
     pub shared: Arc<TrackShared>,
@@ -396,8 +417,7 @@ impl Session {
     /// job once it finished. Frontends call this every frame while tracking.
     pub fn poll_track(&mut self) -> bool {
         let Some(job) = &self.track_job else { return false };
-        let frames = std::mem::take(&mut *lock(&job.shared.frames));
-        let finished = job.is_finished();
+        let (frames, finished) = take_new(&job.shared.state, &job.shared.frames);
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
@@ -424,8 +444,6 @@ impl Session {
         changed || finished
     }
 }
-
-// ---------------------------------------------------------------- apply
 
 /// Apply Dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -607,6 +625,45 @@ pub fn apply(p: &mut Project, cid: ItemId, src: LayerId, tracker: Uid, dims: Dim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker adds its last frame and finishes between a poll's two reads: that frame still
+    /// gets keyed before the job is dropped.
+    #[test]
+    fn a_frame_added_as_the_job_finishes_is_keyed() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        let (mut s, clip, _) = setup(|_| Image::new(W, H));
+        s.execute("track.motion", serde_json::json!({})).unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let (tracker, point) = {
+            let (g, _) = s.active_comp().unwrap().layer(clip).unwrap().trackers().next().unwrap();
+            (g.uid, g.track_points().next().unwrap().uid)
+        };
+        let frame = move |f: u32| FrameResult {
+            comp_time: frame_time(f),
+            layer_time: frame_time(f),
+            points: vec![(
+                point,
+                trk::PointResult { center: [f as f64, 0.0], confidence: 100.0, rotation: 0.0, scale: 1.0, status: trk::Status::Tracked },
+                [f as f64, 0.0],
+            )],
+        };
+        let shared = Arc::new(TrackShared::default());
+        lock(&shared.frames).push(frame(0));
+        s.track_job = Some(TrackJob { shared: shared.clone(), thread: None, comp, layer: clip, tracker, direction: Direction::Forward });
+        assert!(s.poll_track());
+        assert!(s.track_job.is_some());
+        BETWEEN_READS.set(Some(Box::new(move || {
+            lock(&shared.frames).push(frame(1));
+            lock(&shared.state).finished = true;
+        })));
+        for _ in 0..2 {
+            s.poll_track();
+        }
+        assert!(s.track_job.is_none());
+        let l = s.active_comp().unwrap().layer(clip).unwrap();
+        let keys = l.trackers().next().unwrap().0.track_points().next().unwrap().get("featureCenter").unwrap().keys.len();
+        assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
 
     #[test]
     fn attach_points_follow_the_track() {

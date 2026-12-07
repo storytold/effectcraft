@@ -3,6 +3,8 @@
 //! `--effectcraft-helper` it is the helper, otherwise it runs the checks, starting itself as
 //! the helper. (`harness = false`: libtest would reject the helper argument.)
 
+mod video;
+
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -618,6 +620,8 @@ fn run_checks() -> bool {
         &starts,
     );
 
+    all &= video::run_checks(&exe);
+
     effectcraft_helper_host::stop_all();
     all &= pool_group("serial");
     all &= pool_group("pool");
@@ -1138,6 +1142,13 @@ const TEST_NAME: &str = "helper_protocol";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == HELPER_ARG) {
+        if video::is_fake() {
+            if let Err(e) = video::serve_fake() {
+                eprintln!("fake video helper: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         // The pool checks start this program with the mode of the fake in the environment.
         let r = match std::env::var("EC_FAKE_MODE").as_deref() {
             Ok("pool") => serve(&mut PoolProvider::new("pool", 4)),
