@@ -24,10 +24,16 @@ fn link_dir(tag: &str, link: &str) -> PathBuf {
     dir
 }
 
-/// A harness whose active comp is bound to `link`, results in `dir`.
+/// A harness whose active comp (one second long) is bound to `link`, results in `dir`.
 fn harness(dir: &Path, link: &str) -> Harness<'static, EffectcraftApp> {
+    harness_of(dir, link, 1)
+}
+
+/// [`harness`] with a comp of `seconds`. A scenario that acts on a render in progress needs one
+/// that is still running a few steps later, however fast the encoder is.
+fn harness_of(dir: &Path, link: &str, seconds: u32) -> Harness<'static, EffectcraftApp> {
     let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Linked", "width": 64, "height": 36, "duration": 1})).expect("comp");
+    s.execute("comp.new", json!({"name": "Linked", "width": 64, "height": 36, "duration": seconds})).expect("comp");
     s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080", "width": 64, "height": 36})).expect("solid");
     let comp = s.active_comp_id().expect("active comp");
     s.project_mut().craft_links.insert(
@@ -100,7 +106,7 @@ fn closing_a_linked_window() {
 
     // A second close request while the render runs skips it. The sidecar is written, the window closes.
     let dir = link_dir("skip", SECOND);
-    let mut h = harness(&dir, SECOND);
+    let mut h = harness_of(&dir, SECOND, 60);
     request_close(&mut h);
     h.step();
     assert!(commands(&h).contains(&ViewportCommand::CancelClose));
