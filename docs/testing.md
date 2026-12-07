@@ -21,6 +21,9 @@ cargo xtask aep-corpus
 EFFECTCRAFT_AEP_FIXTURES=corpus/aep EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1 cargo test -p effectcraft-aep
 ```
 
+The PR gate (ci.yml) fetches the corpus this way, caches it under the pin and sets both variables,
+so the corpus tests run on every pull request.
+
 The container and typed-view tests are in `craft-aep` ([storytold/craft-libs](https://github.com/storytold/craft-libs)),
 which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_REQUIRED`).
 
@@ -123,10 +126,14 @@ for a stale cached crate, so a failure that shows only there may be one.
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped. Without them (or a codec a check needs) those checks
-  skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead.
+  skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead. The PR gate has no ffmpeg:
+  `nightly-tests.yml` runs the export and media tests with it nightly.
 - **Media** (`crates/media/tests`): the footage, downmix and open-in-place tests decode movies
   that `ffmpeg` makes on the fly, so they skip the same way without it (or without an H.264
   encoder) and honour `EFFECTCRAFT_FFMPEG_REQUIRED` too.
+- **Windows-only** (`crates/engine`): the cfg(windows) output-guard unit tests (overwrite
+  protection for drive-letter, UNC and `\\?\` paths naming a source file) compile on no Linux or
+  macOS leg; `nightly-tests.yml` runs them nightly on a Windows runner.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
