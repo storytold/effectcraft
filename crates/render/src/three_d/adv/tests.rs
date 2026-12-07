@@ -166,6 +166,28 @@ fn equirect_round_trip_and_env_brdf() {
     assert!(a >= 0.0 && b > -0.01 && a + b < 1.0);
 }
 
+#[test]
+fn encode_applies_the_srgb_curve_to_unpremultiplied_color() {
+    // IEC 61966-2-1: 12.92·C through 0.0031308, 1.055·C^(1/2.4) − 0.055 above it. Negative
+    // values stay on the linear segment and values above 1 continue the power curve.
+    let curve = |c: f64| if c <= 0.003_130_8 { c * 12.92 } else { 1.055 * c.powf(1.0 / 2.4) - 0.055 };
+    let pixels: [([f32; 3], f32); 3] = [([0.003_130_8, 0.002, 0.004], 0.5), ([0.18, 1.0, 2.0], 0.25), ([-0.25, -0.001, 0.0], 1.0)];
+    let mut img = Image::new(pixels.len() as u32, 1);
+    for (p, (rgb, a)) in img.data.iter_mut().zip(pixels) {
+        *p = [rgb[0] * a, rgb[1] * a, rgb[2] * a, a];
+    }
+    encode(&mut img);
+    for (p, (rgb, a)) in img.data.iter().zip(pixels) {
+        assert_eq!(p[3], a, "alpha is unchanged");
+        for c in 0..3 {
+            let want = curve(rgb[c] as f64) * a as f64;
+            assert!((p[c] as f64 - want).abs() < 1e-5, "linear {} at alpha {a}: {} vs {want}", rgb[c], p[c]);
+        }
+    }
+    // The power segment starts where the linear one ends: 12.92 × 0.0031308 ≈ 0.04045.
+    assert!((img.data[0][0] / 0.5 - 0.040_45).abs() < 1e-5);
+}
+
 // ---------------------------------------------------------------- rasteriser
 
 /// A scene of axis-aligned quads (z = camera depth) seen by an orthographic identity camera
@@ -235,6 +257,101 @@ fn textures_sample_bilinear_with_wrap_modes() {
     assert!((shade::sample(&t, &texels, 1.0, 0.5)[0] - 0.5).abs() < 1e-6);
     let c = TexInfo { wrap_u: 1, ..t };
     assert_eq!(shade::sample(&c, &texels, 1.0, 0.5)[0], 1.0);
+}
+
+/// A lit 4×4 quad whose one-texel normal map holds `texel`, seen from the front or, with its
+/// winding reversed and the camera and light mirrored through the quad's plane, from behind.
+fn normal_mapped_quad(texel: [f32; 4], tangent_w: f32, light_dir: [f32; 3], back: bool) -> Scene {
+    let mut s = quad_scene(4, 4, &[([0.0, 0.0, 4.0, 4.0], 100.0, [0.8, 0.6, 0.4, 1.0])]);
+    s.texels = vec![texel];
+    s.textures = vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
+    (s.materials[0].unlit, s.materials[0].tex_normal) = (false, 0);
+    for v in &mut s.vertices {
+        v.tangent[3] = tangent_w;
+    }
+    let mut dir = light_dir;
+    if back {
+        for t in s.indices.chunks_mut(3) {
+            t.swap(1, 2);
+        }
+        s.cam_fwd = [0.0, 0.0, -1.0];
+        dir = dir.map(|v| -v);
+    }
+    s.lights = vec![Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir,
+        color: [1.0; 3],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: -1,
+        shadow_darkness: 0.0,
+        shadow_diffusion: 0.0,
+    }];
+    s
+}
+
+#[test]
+fn a_normal_mapped_back_face_shades_with_the_front_normal_reversed() {
+    // glTF reverses a double-sided material's normal on its back faces, so the mapped normal
+    // there is the front one reversed: the mirrored view shades the same. An X tilt with a
+    // right-handed tangent, then a Y tilt with a left-handed one (tangent W = −1).
+    for (texel, w, dir) in [([0.8, 0.5, 0.9, 1.0], 1.0, [-0.6, 0.0, 0.8]), ([0.5, 0.8, 0.9, 1.0], -1.0, [0.0, -0.6, 0.8])] {
+        let px = |back| raster::render(&normal_mapped_quad(texel, w, dir, back)).color[4 + 1];
+        let (front, back) = (px(false), px(true));
+        assert!(front[0] > 0.1, "{front:?}");
+        // The tilt turns the surface toward the light, so the map must brighten it.
+        let flat = raster::render(&normal_mapped_quad([0.5, 0.5, 1.0, 1.0], w, dir, false)).color[4 + 1];
+        assert!(front[0] > flat[0] + 0.01, "tilted {front:?} flat {flat:?}");
+        assert!(front.iter().zip(back).all(|(a, b)| (a - b).abs() < 1e-5), "front {front:?} back {back:?}");
+    }
+    // A single-sided material still draws no back faces.
+    let single = |back| {
+        let mut s = normal_mapped_quad([0.8, 0.5, 0.9, 1.0], 1.0, [-0.6, 0.0, 0.8], back);
+        s.materials[0].double_sided = false;
+        raster::render(&s).color[4 + 1]
+    };
+    assert!(single(false)[3] > 0.0);
+    assert_eq!(single(true), [0.0; 4]);
+}
+
+#[test]
+fn a_normal_map_does_not_change_the_shadow_bias() {
+    // The surface squarely faces a parallel light (geometric n·l = 1), while its normal map
+    // tilts the shading normal to n·l = 0.8. A caster 2 units in front sits between the
+    // geometric bias (1.5 texels) and the bias the mapped normal would give (2.4 texels), so
+    // the fragment is in shadow only when the bias follows the geometric surface. Front face
+    // (normal toward the light) and back face (normal away, reversed) alike.
+    let mut s = Scene { linear_io: true, ..Scene::default() };
+    s.materials = vec![Material { base: [1.0; 4], tex_normal: 0, double_sided: true, ..Material::default() }];
+    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    s.textures = vec![TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
+    s.ortho = true;
+    s.cam_fwd = [0.0, 0.0, 1.0];
+    s.shadows = vec![flat_map(64, 1.0, 1.0)];
+    s.shadow_texels = vec![98.0; 64 * 64];
+    s.lights = vec![Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: 0,
+        shadow_darkness: 1.0,
+        shadow_diffusion: 0.0,
+    }];
+    for (normal, front) in [([0.0, 0.0, -1.0], true), ([0.0, 0.0, 1.0], false)] {
+        let f = shade::Frag { pos: [0.0, 0.0, 100.0], normal, uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], material: 0, front };
+        let Some(c) = shade::shade(&s, &f) else { panic!("front {front}: fragment discarded") };
+        assert!(c[..3].iter().all(|v| v.abs() < 1e-4), "front {front}: lit through the caster {c:?}");
+    }
 }
 
 // ---------------------------------------------------------------- full renderer
@@ -1263,6 +1380,66 @@ fn diffusion_does_not_lift_a_deep_shadow() {
     assert!(hard < 0.01, "deep shadow at radius 1: {hard}");
     let wide = shade::shadow_factor(&flat_map(64, 1.0, 25.0), &texels, deep, FACING, 1.0);
     assert!(wide < 0.01, "deep shadow at radius 25 (bias must not grow with radius): {wide}");
+}
+
+#[test]
+fn receivers_far_off_a_shadow_map_with_a_huge_focal_are_unshadowed() {
+    // Every texel occludes (depth 10 in front of the receiver at 13.5). A receiver 100 units
+    // off the map's center with a focal length that puts its map coordinate near `f32::MAX`
+    // (finite at `f32::MAX / 400`, infinite at `f32::MAX`) reads only texels outside the map.
+    let texels = vec![10.0f32; 16 * 16];
+    // At focal 1 the reach is two texels: half a texel off the map's left edge (u = −0.5) the
+    // taps still reach into it, and three and a half texels off (u = −3.5) they do not.
+    let m = flat_map(16, 1.0, 1.0);
+    assert!(shade::shadow_factor(&m, &texels, [-8.5, 0.0, 13.5], FACING, 1.0) < 1.0, "the taps reach into the map");
+    assert_eq!(shade::shadow_factor(&m, &texels, [-11.5, 0.0, 13.5], FACING, 1.0), 1.0, "past the reach");
+    for focal in [f32::MAX / 400.0, f32::MAX] {
+        for radius in [1.0, 25.0] {
+            let m = flat_map(16, focal, radius);
+            for p in [[100.0f32, 0.0, 13.5], [0.0, -100.0, 13.5], [-100.0, 100.0, 13.5]] {
+                assert_eq!(shade::shadow_factor(&m, &texels, p, FACING, 1.0), 1.0, "focal {focal} radius {radius} at {p:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_surface_far_off_its_light_s_shadow_map_renders_unshadowed() {
+    // A lit surface and a parallel light along the view direction whose 16-texel map holds
+    // casters in front of the whole surface. Moving the map's view 100 units off the surface
+    // with a huge focal length leaves every pixel finite and the same as without the shadow.
+    let mut s = quad_scene(16, 16, &[([0.0, 0.0, 16.0, 16.0], 500.0, [1.0; 4])]);
+    s.materials[0].unlit = false;
+    let light = super::scene::Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir: [0.0, 0.0, 1.0],
+        color: [1.0; 3],
+        cos_inner: 1.0,
+        cos_outer: 1.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: 0,
+        shadow_darkness: 1.0,
+        shadow_diffusion: 0.0,
+    };
+    s.lights = vec![light];
+    s.shadows = vec![ShadowMap { view: [[1.0, 0.0, 0.0, -8.0], [0.0, 1.0, 0.0, -8.0], [0.0, 0.0, 1.0, 0.0]], ..flat_map(16, 1.0, 1.0) }];
+    s.shadow_texels = vec![100.0; 16 * 16];
+    let mut unshadowed = s.clone();
+    unshadowed.lights[0].shadow = -1;
+    let unshadowed = raster::render(&unshadowed).color;
+    assert!(unshadowed.iter().all(|c| c[0] > 0.1), "the light reaches the surface");
+    assert_ne!(raster::render(&s).color, unshadowed, "the map shadows the surface");
+    for focal in [f32::MAX / 400.0, f32::MAX] {
+        let mut s = s.clone();
+        s.shadows[0].view[0][3] += 100.0;
+        s.shadows[0].focal = focal;
+        let color = raster::render(&s).color;
+        assert!(color.iter().flatten().all(|v| v.is_finite()), "focal {focal}: every pixel is finite");
+        assert_eq!(color, unshadowed, "focal {focal}");
+    }
 }
 
 #[test]
