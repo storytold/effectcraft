@@ -397,123 +397,33 @@ pub(crate) fn effect_category(children: &[MenuNode], source: &str) -> Option<Str
     (!children.is_empty() && children.iter().all(|c| matches!(c, MenuNode::Item(e) if e.command == "effect.apply"))).then(|| effects::category(source))
 }
 
-/// Polish names for the Assign Shortcut submenus that carry a workspace's or 3D view's name.
-fn polish_assign_shortcut(source: &str, shown: &str) -> Option<String> {
+const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
+    ("pl", "Przypisz skrót do obszaru roboczego „{name}”", "Przypisz skrót do widoku 3D „{name}”"),
+    ("cs", "Přiřadit zkratku pracovnímu prostoru „{name}“", "Přiřadit zkratku 3D zobrazení „{name}“"),
+    ("uk", "Призначити скорочення для робочого простору «{name}»", "Призначити скорочення для вигляду 3D «{name}»"),
+    ("ja", "ワークスペース「{name}」にショートカットを割り当て", "「{name}」にショートカットを割り当て"),
+    ("zh-hans", "为工作区“{name}”指定快捷键", "为 3D 视图“{name}”指定快捷键"),
+    ("zh-hant", "為工作區“{name}”指定快速鍵", "為 3D 檢視“{name}”指定快速鍵"),
+    ("es", "Asignar método abreviado al espacio de trabajo “{name}”", "Asignar método abreviado a la vista 3D “{name}”"),
+    ("pt-br", "Atribuir atalho à área de trabalho “{name}”", "Atribuir atalho à visualização 3D “{name}”"),
+    ("ka", "მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“", "მალსახმობის მინიჭება 3D ხედისთვის „{name}“"),
+    ("sv", "Tilldela kortkommando till arbetslayouten ”{name}”", "Tilldela kortkommando till 3D-vyn ”{name}”"),
+];
+
+fn assign_shortcut(lang: &str, source: &str, shown: &str) -> Option<String> {
+    let (_, workspace, view) = ASSIGN_SHORTCUT.iter().find(|(l, ..)| *l == lang)?;
     let named = shown.strip_prefix("Assign Shortcut to “")?;
-    match source {
-        "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Przypisz skrót do obszaru roboczego „{name}”")),
-        "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Przypisz skrót do widoku 3D „{name}”")),
-        _ => None,
-    }
+    let (name, template) = match source {
+        "Assign Shortcut to Workspace" => (named.strip_suffix("” Workspace")?, workspace),
+        "Assign Shortcut to 3D View" => (named.strip_suffix('”')?, view),
+        _ => return None,
+    };
+    Some(template.replace("{name}", name))
 }
 
 pub(crate) fn submenu(app: &EffectcraftApp, source: &str, shown: String) -> String {
-    match language(app) {
-        "pl" => {
-            if let Some(label) = polish_assign_shortcut(source, &shown) {
-                return label;
-            }
-        }
-        "cs" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Přiřadit zkratku pracovnímu prostoru „{name}“");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Přiřadit zkratku 3D zobrazení „{name}“");
-            }
-        }
-        "uk" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Призначити скорочення для робочого простору «{name}»");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Призначити скорочення для вигляду 3D «{name}»");
-            }
-        }
-        "ja" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("ワークスペース「{name}」にショートカットを割り当て");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("「{name}」にショートカットを割り当て");
-            }
-        }
-        "zh-hans" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("为工作区“{name}”指定快捷键");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("为 3D 视图“{name}”指定快捷键");
-            }
-        }
-        "zh-hant" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("為工作區“{name}”指定快速鍵");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("為 3D 檢視“{name}”指定快速鍵");
-            }
-        }
-        "es" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Asignar método abreviado al espacio de trabajo “{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Asignar método abreviado a la vista 3D “{name}”");
-            }
-        }
-        "pt-br" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Atribuir atalho à área de trabalho “{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Atribuir atalho à visualização 3D “{name}”");
-            }
-        }
-        "ka" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("მალსახმობის მინიჭება 3D ხედისთვის „{name}“");
-            }
-        }
-        "sv" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Tilldela kortkommando till arbetslayouten ”{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Tilldela kortkommando till 3D-vyn ”{name}”");
-            }
-        }
-        _ => {}
+    if let Some(label) = assign_shortcut(language(app), source, &shown) {
+        return label;
     }
     label(app, "", &shown).into()
 }
@@ -568,7 +478,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str, &str)] = &[
     ("", "Import", "导入"),
     ("file.import", "File...", "文件..."),
     ("file.importMultiple", "Multiple Files...", "多个文件..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro 项目..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects 项目..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects 项目..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft 项目..."),
@@ -1208,7 +1117,6 @@ const SWEDISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importera"),
     ("file.import", "File...", "Fil..."),
     ("file.importMultiple", "Multiple Files...", "Flera filer..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-projekt..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-projekt..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-projekt..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-projekt..."),
@@ -1850,7 +1758,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str, &str)] = &[
     ("", "Import", "匯入"),
     ("file.import", "File...", "檔案..."),
     ("file.importMultiple", "Multiple Files...", "多個檔案..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro 專案..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects 專案..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects 專案..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft 專案..."),
@@ -2489,7 +2396,6 @@ const JAPANESE: &[(&str, &str, &str)] = &[
     ("", "Import", "読み込み"),
     ("file.import", "File...", "ファイル..."),
     ("file.importMultiple", "Multiple Files...", "複数のファイル..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Proプロジェクト..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effectsプロジェクト..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effectsプロジェクト..."),
     ("file.importPlaceholder", "Placeholder...", "プレースホルダー..."),
@@ -3131,7 +3037,6 @@ const UKRAINIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Імпорт"),
     ("file.import", "File...", "Файл..."),
     ("file.importMultiple", "Multiple Files...", "Кілька файлів..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Проєкт Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Проєкт Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Проєкт Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Проєкт EffectCraft..."),
@@ -3774,7 +3679,6 @@ const SPANISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importar"),
     ("file.import", "File...", "Archivo..."),
     ("file.importMultiple", "Multiple Files...", "Varios archivos..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Proyecto de Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Proyecto de Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Proyecto de Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Proyecto de EffectCraft..."),
@@ -4415,7 +4319,6 @@ const PORTUGUESE: &[(&str, &str, &str)] = &[
     ("", "Import", "Importar"),
     ("file.import", "File...", "Arquivo..."),
     ("file.importMultiple", "Multiple Files...", "Vários arquivos..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projeto do Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projeto do Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projeto do Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projeto do EffectCraft..."),
@@ -5064,7 +4967,6 @@ const RUSSIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Импорт"),
     ("file.import", "File...", "Файл..."),
     ("file.importMultiple", "Multiple Files...", "Несколько файлов..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Проект Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Проект Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Проект Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Проект EffectCraft..."),
@@ -5705,7 +5607,6 @@ const FRENCH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importer"),
     ("file.import", "File...", "Fichier..."),
     ("file.importMultiple", "Multiple Files...", "Plusieurs fichiers..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projet Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projet Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projet Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projet EffectCraft..."),
@@ -6346,7 +6247,6 @@ const GERMAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Importieren"),
     ("file.import", "File...", "Datei..."),
     ("file.importMultiple", "Multiple Files...", "Mehrere Dateien..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-Projekt..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-Projekt..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-Projekt..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-Projekt..."),
@@ -6987,7 +6887,6 @@ const POLISH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importuj"),
     ("file.import", "File...", "Plik..."),
     ("file.importMultiple", "Multiple Files...", "Wiele plików..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projekt Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projekt EffectCraft..."),
@@ -7625,7 +7524,6 @@ const CZECH: &[(&str, &str, &str)] = &[
     ("", "Import", "Importovat"),
     ("file.import", "File...", "Soubor..."),
     ("file.importMultiple", "Multiple Files...", "Více souborů..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projekt Adobe Premiere Pro..."),
     ("file.importAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projekt EffectCraft..."),
@@ -8263,7 +8161,6 @@ const GEORGIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "იმპორტი"),
     ("file.import", "File...", "ფაილი..."),
     ("file.importMultiple", "Multiple Files...", "რამდენიმე ფაილი..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Adobe Premiere Pro-ს პროექტი..."),
     ("file.importAep", "Adobe After Effects Project...", "Adobe After Effects-ის პროექტი..."),
     ("file.exportAep", "Adobe After Effects Project...", "Adobe After Effects-ის პროექტი..."),
     ("file.importProject", "EffectCraft Project...", "EffectCraft-ის პროექტი..."),

@@ -13,6 +13,7 @@
 
 use std::f64::consts::PI;
 
+use effectcraft_color::space::mul as mm;
 use effectcraft_color::{BlendMode, blend_pixel, luminance};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
@@ -236,7 +237,7 @@ fn per_eye_fov_crop(ctx: &EffectCtx, img: &Image, f: impl Fn(&Image, usize, f64,
     })
 }
 
-// ---------------------------------------------------------------- sphere geometry
+// sphere geometry
 
 #[inline]
 fn norm(v: V3) -> V3 {
@@ -307,16 +308,6 @@ pub fn rotation(tilt: f64, pan: f64, roll: f64) -> [[f64; 3]; 3] {
     mm(&ry, &mm(&rx, &rz))
 }
 
-fn mm(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut o = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
-    }
-    o
-}
-
 #[inline]
 fn mv(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [dot(m[0], v), dot(m[1], v), dot(m[2], v)]
@@ -326,8 +317,6 @@ fn mv(m: &[[f64; 3]; 3], v: V3) -> V3 {
 fn mtv(m: &[[f64; 3]; 3], v: V3) -> V3 {
     [m[0][0] * v[0] + m[1][0] * v[1] + m[2][0] * v[2], m[0][1] * v[0] + m[1][1] * v[1] + m[2][1] * v[2], m[0][2] * v[0] + m[1][2] * v[1] + m[2][2] * v[2]]
 }
-
-// ---------------------------------------------------------------- projections (VR Converter)
 
 /// VR Converter's projections / layouts. Cube-map Facebook 3:2 and Cube-map EAC 3:2 put
 /// left, front, right over bottom, back, top (EAC with equi-angular faces); Fisheye
@@ -632,7 +621,7 @@ pub fn convert_filtered(src: &Image, from: Proj, to: Proj, w: u32, h: u32, rot: 
     out
 }
 
-// ---------------------------------------------------------------- seam-aware filters
+// seam-aware filters
 
 /// Horizontal box mean with wrap-around, radius `r` (pixels, ≤ w/2) on one row.
 fn box_row_wrap(src: &[Px], dst: &mut [Px], r: usize) {
@@ -744,7 +733,7 @@ pub fn sphere_blur(img: &Image, sigma: f64) -> Image {
     cur
 }
 
-// ---------------------------------------------------------------- effects
+// effects
 
 fn layout(ctx: &EffectCtx) -> u32 {
     ctx.params.e("frameLayout")
@@ -1345,7 +1334,6 @@ fn vr_glitch(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Sub Settings: a second, finer set of bands.
     let sub_infl = (g("subSettings/subInfluence", 0.0) / 100.0).clamp(0.0, 1.0);
     let sub_scale = (g("subSettings/subScaling", 50.0) / 100.0).clamp(0.1, 1.0);
-    // Noise.
     let noise = (g("noise/strength", 0.0) / 100.0 * amp) as f32;
     let noise_qty = (g("noise/quantity", 50.0) / 100.0).clamp(0.0, 1.0) as f32;
     let noise_px = g("noise/scale", 4.0).max(1.0) * b.scale;

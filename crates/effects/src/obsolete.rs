@@ -13,8 +13,6 @@ fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, ren
     EffectSpec { id, name, category: "Obsolete", params, render, gpu: false, float: true }
 }
 
-// ---------------------------------------------------------------- Basic 3D
-
 fn basic_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let swivel = ctx.params.f("swivel").to_radians();
     let tilt = ctx.params.f("tilt").to_radians();
@@ -84,7 +82,7 @@ fn basic_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Gaussian Blur (Legacy)
+// Gaussian Blur (Legacy)
 
 fn gaussian_legacy(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = ctx.params.f("blurriness").max(0.0) * 0.5 * b.scale;

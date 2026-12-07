@@ -6,14 +6,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
+use crate::keying::spec;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Checkerboard / Grid "Size From" options.
 pub(crate) const SIZE_FROM: [&str; 3] = ["Corner Point", "Width Slider", "Width & Height Sliders"];
-
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
 
 /// Blend a generated straight colour `g` (with alpha `ga`) over the original pixel.
 fn put(px: &mut Px, g: [f32; 3], ga: f32, blend_orig: f32) {
@@ -295,7 +292,7 @@ fn circle(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- value noise / fBm (our own lattice noise with quintic fade) ----
+// value noise / fBm (our own lattice noise with quintic fade)
 
 #[inline]
 pub(crate) fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {

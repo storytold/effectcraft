@@ -5,21 +5,17 @@
 //! angle `a` sits in the direction `(sin a, -cos a)` (y grows downwards). 3D vectors use x right,
 //! y down, z towards the viewer.
 
+use effectcraft_color::space::mul;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, layer_rect, premul, smoothstep, unpremul};
+use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
-}
-
-fn norm3(v: [f64; 3]) -> [f64; 3] {
-    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
-    [v[0] / l, v[1] / l, v[2] / l]
 }
 
 fn dot3(a: [f64; 3], b: [f64; 3]) -> f64 {
@@ -314,17 +310,8 @@ fn rot_ordered(rx: f64, ry: f64, rz: f64, order: u32) -> [[f64; 3]; 3] {
         5 => [2, 1, 0],
         _ => [0, 1, 2],
     };
-    let mul = |a: [[f64; 3]; 3], b: [[f64; 3]; 3]| {
-        let mut o = [[0.0; 3]; 3];
-        for i in 0..3 {
-            for j in 0..3 {
-                o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-            }
-        }
-        o
-    };
     // The first rotation applied is the rightmost factor.
-    mul(m[seq[2]], mul(m[seq[1]], m[seq[0]]))
+    mul(&m[seq[2]], &mul(&m[seq[1]], &m[seq[0]]))
 }
 
 fn sphere(ctx: &EffectCtx, mut b: Buf) -> Buf {

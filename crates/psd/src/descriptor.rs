@@ -200,7 +200,7 @@ fn from_craft_ref(it: craft_psd::descriptor::ReferenceItem) -> RefItem {
     }
 }
 
-// ---------------------------------------------------------------- writing
+// writing
 
 pub(crate) fn put_u16(out: &mut Vec<u8>, v: u16) {
     out.extend_from_slice(&v.to_be_bytes());

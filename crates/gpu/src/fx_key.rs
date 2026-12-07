@@ -15,7 +15,7 @@ use effectcraft_effects::EffectCtx;
 use effectcraft_effects::util::{SRC_ORDER, Src};
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, box_passes, gaussian_blur};
+use crate::effects::{GBuf, box_passes, gaussian_blur, op};
 use crate::fx_color::{DILATE_X, ERODE_X, morph_frac};
 
 /// Compute entry points in `fx_key.wgsl`.
@@ -67,19 +67,13 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- helpers
+// helpers
 
 /// One `fxk_point` pass over `src`'s size.
 fn run(e: &mut Enc, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
     let out = e.scratch(src.width, src.height);
     e.pixels("fxk_point", p, src, aux, &out, data);
     out
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 fn src_index(s: Src) -> u32 {
@@ -158,7 +152,7 @@ fn set_alpha(e: &mut Enc, img: &GpuImage, na: &GpuImage) -> GpuImage {
     run(e, &p, img, Some(na), Some(&rows))
 }
 
-// ---------------------------------------------------------------- keyers
+// keyers
 
 fn matte_key(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -309,7 +303,7 @@ fn key_cleaner(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- mattes
+// mattes
 
 fn simple_choker(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let c = ctx.params.f("chokeMatte") * b.scale;
@@ -434,7 +428,7 @@ fn refine(e: &mut Enc, ctx: &EffectCtx, b: GBuf, hard: bool) -> Option<GBuf> {
     Some(GBuf { img, ..b })
 }
 
-// ---------------------------------------------------------------- channel
+// channel
 
 const SET_CHANNEL_LAYERS: [&str; 4] = ["sourceLayer1", "sourceLayer2", "sourceLayer3", "sourceLayer4"];
 

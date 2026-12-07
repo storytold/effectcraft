@@ -18,6 +18,7 @@ use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
 use crate::generate::lattice;
+use crate::noise::spec;
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, num, p, popup, slider};
 
 /// Fractal Type options (shared by both effects).
@@ -90,10 +91,6 @@ const OCTAVE_OFFSET_MAX: f32 = 1e36;
 fn next_octave(f: f32, depth: f32, s: f32) -> (f32, f32) {
     let lo = 1.0 / OCTAVE_SCALE_MAX;
     ((f / s).clamp(lo, OCTAVE_SCALE_MAX), (depth * s).clamp(lo, OCTAVE_SCALE_MAX))
-}
-
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Noise & Grain", params, render, gpu: false, float: true }
 }
 
 fn params(turbulent: bool) -> Vec<ParamSpec> {

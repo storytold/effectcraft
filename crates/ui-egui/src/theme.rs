@@ -106,9 +106,6 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
-    /// Settings ▸ Appearance ▸ Use Gradients: panel tab strips and buttons get a soft vertical
-    /// gradient (off: flat fills).
-    pub gradients: bool,
 }
 
 /// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
@@ -126,25 +123,7 @@ pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
     (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
-/// A vertical gradient fill (`top` → `bottom`) over `rect`.
-pub fn gradient_rect(painter: &egui::Painter, rect: egui::Rect, top: Color32, bottom: Color32) {
-    let mut m = egui::Mesh::default();
-    m.colored_vertex(rect.left_top(), top);
-    m.colored_vertex(rect.right_top(), top);
-    m.colored_vertex(rect.right_bottom(), bottom);
-    m.colored_vertex(rect.left_bottom(), bottom);
-    m.add_triangle(0, 1, 2);
-    m.add_triangle(0, 2, 3);
-    painter.add(egui::Shape::mesh(m));
-}
-
 impl Tokens {
-    /// The gradient top colour for a fill (a little lighter), or the fill itself when gradients
-    /// are off.
-    pub fn grad_top(&self, c: Color32) -> Color32 {
-        if self.gradients { c.lerp_to_gamma(Color32::WHITE, 0.06) } else { c }
-    }
-
     /// The tokens a property's value fields use (#1306): with an expression driving the property
     /// (`expression`, [`Property::has_expression`]) its values show in the expression colour, red
     /// as in After Effects, hovered and dragged too; otherwise these tokens. For the values only:
@@ -210,7 +189,6 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
-            gradients: true,
         };
         match kind {
             ThemeKind::Dark => dark,
@@ -288,14 +266,13 @@ impl Tokens {
 
     /// Theme tokens for the current settings: theme, UI brightness and label colours.
     /// The tokens for theme `kind` (resolved from the appearance mode) with the rest of the
-    /// Appearance settings: brightness, label colours, gradients.
+    /// Appearance settings: brightness and label colours.
     pub fn from_prefs(p: &effectcraft_engine::prefs::Prefs, kind: ThemeKind) -> Tokens {
         let mut t = Tokens::for_kind(kind).with_brightness(p.appearance.brightness as f32);
         for (i, l) in effectcraft_color::Label::ALL.iter().enumerate() {
             let [r, g, b] = p.label_rgb(*l);
             t.labels[i] = Color32::from_rgb(r, g, b);
         }
-        t.gradients = p.appearance.use_gradients;
         t
     }
 

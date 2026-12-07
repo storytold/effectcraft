@@ -423,19 +423,11 @@ fn footage_kind(path: &str, native_frame_rate: u32, has_sample_rate: bool) -> Fo
     }
 }
 
-fn blend(mode: AepBlend) -> Option<BlendMode> {
-    Some(match mode {
-        AepBlend::Normal => BlendMode::Normal,
-        AepBlend::Add => BlendMode::Add,
-        AepBlend::Multiply => BlendMode::Multiply,
-        AepBlend::Screen => BlendMode::Screen,
-        AepBlend::Overlay => BlendMode::Overlay,
-        AepBlend::Difference => BlendMode::Difference,
-        AepBlend::Other(code) => blend_code(code)?,
-    })
+pub(crate) fn blend(mode: AepBlend) -> Option<BlendMode> {
+    BLEND_CODES.iter().find(|(c, _)| *c == mode.code()).map(|(_, m)| *m)
 }
 
-/// The blend mode codes beyond the reader's six (`ldta` byte 99): 906 (set by name: Soft Light 8,
+/// The blend mode codes (`ldta` byte 99): the reader's six, then 906 (set by name: Soft Light 8,
 /// Hard Light 9, Darken 10, Lighten 11, Exclusion 25, Color Dodge 27, Color Burn 28) and 907
 /// (each code rendered by After Effects over a test image and matched against every EffectCraft
 /// mode: the named mode was the only one within 1/255 on average inside the patch). Codes 23 / 24
@@ -443,35 +435,38 @@ fn blend(mode: AepBlend) -> Option<BlendMode> {
 /// keeps beside the newer ones (E). Not imported: 1, 21 and 22 (Alpha Add and Luminescent
 /// Premul render alike on opaque layers), 3 (Dissolve and Dancing Dissolve share it, 906 sweep)
 /// and codes above 34 (not sampled).
-fn blend_code(code: u8) -> Option<BlendMode> {
-    Some(match code {
-        8 => BlendMode::SoftLight,
-        9 => BlendMode::HardLight,
-        10 => BlendMode::Darken,
-        11 => BlendMode::Lighten,
-        12 => BlendMode::ClassicDifference,
-        13 => BlendMode::Hue,
-        14 => BlendMode::Saturation,
-        15 => BlendMode::Color,
-        16 => BlendMode::Luminosity,
-        17 => BlendMode::StencilAlpha,
-        18 => BlendMode::StencilLuma,
-        19 => BlendMode::SilhouetteAlpha,
-        20 => BlendMode::SilhouetteLuma,
-        23 => BlendMode::ClassicColorDodge,
-        24 => BlendMode::ClassicColorBurn,
-        25 => BlendMode::Exclusion,
-        27 => BlendMode::ColorDodge,
-        28 => BlendMode::ColorBurn,
-        29 => BlendMode::LinearDodge,
-        30 => BlendMode::LinearBurn,
-        31 => BlendMode::LinearLight,
-        32 => BlendMode::VividLight,
-        33 => BlendMode::PinLight,
-        34 => BlendMode::HardMix,
-        _ => return None,
-    })
-}
+pub(crate) const BLEND_CODES: &[(u8, BlendMode)] = &[
+    (2, BlendMode::Normal),
+    (4, BlendMode::Add),
+    (5, BlendMode::Multiply),
+    (6, BlendMode::Screen),
+    (7, BlendMode::Overlay),
+    (26, BlendMode::Difference),
+    (8, BlendMode::SoftLight),
+    (9, BlendMode::HardLight),
+    (10, BlendMode::Darken),
+    (11, BlendMode::Lighten),
+    (12, BlendMode::ClassicDifference),
+    (13, BlendMode::Hue),
+    (14, BlendMode::Saturation),
+    (15, BlendMode::Color),
+    (16, BlendMode::Luminosity),
+    (17, BlendMode::StencilAlpha),
+    (18, BlendMode::StencilLuma),
+    (19, BlendMode::SilhouetteAlpha),
+    (20, BlendMode::SilhouetteLuma),
+    (23, BlendMode::ClassicColorDodge),
+    (24, BlendMode::ClassicColorBurn),
+    (25, BlendMode::Exclusion),
+    (27, BlendMode::ColorDodge),
+    (28, BlendMode::ColorBurn),
+    (29, BlendMode::LinearDodge),
+    (30, BlendMode::LinearBurn),
+    (31, BlendMode::LinearLight),
+    (32, BlendMode::VividLight),
+    (33, BlendMode::PinLight),
+    (34, BlendMode::HardMix),
+];
 
 /// `start + offset * stretch` of two stored times, exact and unreduced when they share a
 /// denominator (so frames stay frames), reduced otherwise.
@@ -1130,36 +1125,7 @@ fn resolve_mattes(
 /// The layers whose parent chain comes back to them (`links`: layer to parent). Each layer is
 /// visited once, so a long chain costs its length, not its length squared.
 fn parent_cycles(links: &HashMap<LayerId, LayerId>) -> HashSet<LayerId> {
-    // Absent: not seen; `false`: on the chain being walked; `true`: finished.
-    let mut done: HashMap<LayerId, bool> = HashMap::with_capacity(links.len());
-    let mut cycles = HashSet::new();
-    for &start in links.keys() {
-        let mut chain = Vec::new();
-        let mut at = start;
-        loop {
-            match done.get(&at) {
-                Some(false) => {
-                    // Back on the chain: the part from `at` on is a loop.
-                    if let Some(i) = chain.iter().position(|l| *l == at) {
-                        cycles.extend(chain.get(i..).unwrap_or_default().iter().copied());
-                    }
-                    break;
-                }
-                Some(true) => break,
-                None => {}
-            }
-            done.insert(at, false);
-            chain.push(at);
-            match links.get(&at) {
-                Some(next) => at = *next,
-                None => break,
-            }
-        }
-        for l in chain {
-            done.insert(l, true);
-        }
-    }
-    cycles
+    crate::export::plan::loop_of(links).into_keys().collect()
 }
 
 /// Sets the parent links that point at an imported layer, without loops.
