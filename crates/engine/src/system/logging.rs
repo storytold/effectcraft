@@ -105,7 +105,8 @@ fn timestamp(ms: u64) -> String {
 /// Unix seconds (+ nanos) → (proleptic Gregorian year, the same wall-clock instant moved into
 /// chrono's range by whole 400-year cycles). The Gregorian calendar repeats every 400 years
 /// (146_097 days), so month, day and time of day come from chrono and only the year is carried,
-/// which keeps every input exact instead of collapsing out-of-range years to the epoch.
+/// which keeps every `i64` second exact instead of collapsing out-of-range years to the epoch; a year
+/// past `i64`'s range (|secs| above about 2.9e26) saturates at `i64::MIN` or `i64::MAX`.
 pub fn utc_parts(secs: i128, nanos: u32) -> (i64, chrono::NaiveDateTime) {
     use chrono::Datelike;
     let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
