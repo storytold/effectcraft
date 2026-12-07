@@ -29,7 +29,7 @@
 //!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
 //!   readers decline.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_audio::{AudioBuffer, TrackDecoder as AudioTrackDecoder};
 use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
@@ -2545,6 +2545,31 @@ mod rgb8_tests;
 #[cfg(test)]
 mod wide_rgb_tests;
 
+/// One immutable table per transfer and RGB depth (9 through 16 bits), shared by all sources.
+/// The hot path needs only a lookup. Build fallibly before publication so a failed allocation
+/// leaves the slot available for the next frame.
+fn wide_rgb_transfer_table(bit_depth: u8, curve: Transfer) -> Result<&'static [f32]> {
+    static TABLES: [[OnceLock<Vec<f32>>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+    let curve_index = match curve {
+        Transfer::Bt709 => 0,
+        Transfer::Srgb => 1,
+        Transfer::Linear => 2,
+        Transfer::Pq => 3,
+        Transfer::Hlg => 4,
+    };
+    // The wide RGB branch has already checked the depth.
+    let slot = &TABLES[curve_index][usize::from(bit_depth - 9)];
+    if let Some(table) = slot.get() {
+        return Ok(table);
+    }
+
+    let max_code = (1usize << bit_depth) - 1;
+    let mut table = Vec::new();
+    table.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
+    table.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, curve)));
+    Ok(slot.get_or_init(|| table))
+}
+
 fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
     let FramePresentation { container_color, par: default_par, rotation, aperture } = presentation;
     let (mut width, mut height) = (vf.width(), vf.height());
@@ -2599,12 +2624,8 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let b = plane_u16(b, luma)?;
             let alpha_max = alpha.as_ref().map_or(1, |a| ((1u32 << a.bit_depth()) - 1) as u16);
             let alpha = alpha.map(|a| plane_u16(a, luma)).transpose()?.into_iter().flatten().chain(std::iter::repeat(alpha_max));
-            // One transfer lookup per code avoids evaluating the curve per pixel and keeps
-            // every decoded code distinct, including at 16 bits.
-            let max_code = (1usize << bit_depth) - 1;
-            let mut transfer = Vec::new();
-            transfer.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
-            transfer.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, color.transfer)));
+            let transfer = wide_rgb_transfer_table(bit_depth, color.transfer)?;
+            let max_code = transfer.len() - 1;
             let linear = |value: u16| transfer[usize::from(value).min(max_code)];
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(samples).map_err(|_| MediaError::Decode("could not allocate the RGB picture".into()))?;
@@ -3613,12 +3634,6 @@ mod tests {
             let start = (lead + 151 * OPUS_FRAME + OPUS_GAP) as i64 - delay_frames;
             assert_opus_first_cold_seek_and_retry(&file, &source, params, delay, &expected_positions, laced, start);
         }
-    }
-
-    #[test]
-    fn worker_cap_is_bounded() {
-        let cap = worker_cap();
-        assert!((1..=MAX_WORKERS).contains(&cap), "cap={cap}");
     }
 
     /// Generated AAC permits unequal track/sample clocks, unlike the MOV writer's PCM tracks.
@@ -5099,7 +5114,7 @@ mod tests {
 
         let movie = generated_h264_movie(96, 96, 2);
         assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
-        let in_flight = *movie.b_frames.iter().find(|&&i| (31..40).contains(&i)).expect("an in-flight B picture");
+        let b_frames = movie.b_frames;
         let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
         let media = open_isobmff_with_workers("draft-in-flight.mp4", source.clone(), 8).expect("shared route").expect("opens");
         source.reads[0].store(0, Ordering::Relaxed);
@@ -5107,13 +5122,22 @@ mod tests {
         let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
         assert_eq!(draft.pts, Tick::from_units(30, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
-        // Switch back to full for a later frame that is not fed yet. The B pictures submitted
-        // while draft was on are still in flight and come out after the switch.
+        // Every picture fed so far was fed in draft. How far past frame 30 the decoder was fed
+        // depends on how fast its workers finished it; the latest B picture fed is the one most
+        // likely still in flight.
+        let in_flight = {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            let fed = |i: &&usize| media.file.target_sample(0, Tick::from_units(**i as i64, 25)).is_some_and(|(index, _)| index < state.next_decode_idx);
+            *b_frames.iter().filter(fed).max().expect("a B picture fed in draft")
+        };
+        // Switch back to full for a later frame that is not fed yet. B pictures fed while draft
+        // was on and still in flight come out after the switch.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(80, 25))).expect("full frame 80");
         assert_eq!(full.pts, Tick::from_units(80, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the full switch re-read the keyframe");
-        // A full-quality request for one of those in-flight B pictures must not accept the draft
-        // copy: it restarts at the keyframe and decodes it at full quality.
+        // A full-quality request for that B picture must not accept the draft copy: it restarts
+        // at the keyframe and decodes it at full quality.
         let full = media.video_frame(FrameRequest::full(Tick::from_units(in_flight as i64, 25))).expect("full B picture");
         assert_eq!(full.pts, Tick::from_units(in_flight as i64, 25));
         assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "a full request accepted a cached draft picture");

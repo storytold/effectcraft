@@ -126,7 +126,7 @@ pub fn run(b: &mut Backend, name: &str, args: &Value) -> Result<Reply> {
     (t.run)(b, args)
 }
 
-// ------------------------------------------------------------------ schema fragments
+// schema fragments
 
 fn schema(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required, "additionalProperties": false})
@@ -156,7 +156,7 @@ fn value_s() -> Value {
     json!({"description": "Number for 1-D properties (50), array for vectors ([960,540]), \"#rrggbb\" or [r,g,b,a] (0-1) for colours, bool for checkboxes, string for text/menus."})
 }
 
-// ------------------------------------------------------------------ helpers
+// helpers
 
 /// Build a params object from the present, non-null entries.
 fn obj(entries: &[(&str, Option<&Value>)]) -> Value {
@@ -191,7 +191,7 @@ fn params_of(v: Option<&Value>) -> Result<Value> {
     }
 }
 
-// ------------------------------------------------------------------ engine tools
+// engine tools
 
 /// `list_commands` tool: the engine command list, minus empty fields; with `compact`, only `id` and `label`.
 fn list_commands(b: &mut Backend, a: &Value) -> Result<Reply> {
@@ -207,7 +207,6 @@ fn list_commands(b: &mut Backend, a: &Value) -> Result<Reply> {
             if compact {
                 return json!({"id": c["id"], "label": c["label"]});
             }
-            // Drop empty fields.
             if let Some(o) = c.as_object_mut() {
                 o.retain(|_, v| !(v.is_null() || v.as_array().is_some_and(Vec::is_empty) || v.as_str() == Some("{}")));
             }
@@ -597,7 +596,7 @@ fn batch_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
     json_reply(b.exec("engine.batch", obj(&[("steps", Some(&steps)), ("label", get(a, "label")), ("atomic", get(a, "atomic"))]))?)
 }
 
-// ------------------------------------------------------------------ bridge-only tools
+// bridge-only tools
 
 fn screenshot(b: &mut Backend, a: &Value) -> Result<Reply> {
     let max_side = get(a, "max_side").and_then(Value::as_u64).unwrap_or(1600) as u32;
@@ -659,7 +658,7 @@ fn control(b: &mut Backend, a: &Value) -> Result<Reply> {
     json_reply(b.control(m, p)?)
 }
 
-// ------------------------------------------------------------------ the catalogue
+// the catalogue
 
 static TOOLS: &[ToolDef] = &[
     ToolDef {

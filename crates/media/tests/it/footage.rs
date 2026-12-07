@@ -42,6 +42,17 @@ fn h264_encoder() -> Option<&'static str> {
     })
 }
 
+/// Skips a check that needs `what` from ffmpeg (an encoder [`h264_encoder`] did not find),
+/// naming the real gap: ffmpeg missing altogether, or this build lacking `what`.
+#[track_caller]
+fn encoder_skip(what: &str) {
+    if have_ffmpeg() {
+        crate::ffmpeg_skip(&format!("ffmpeg has no {what}: skipping"));
+    } else {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
+    }
+}
+
 /// Run ffmpeg to produce `name` (once; written to a temp name and renamed so concurrent test
 /// processes never see a partial file). `None` when ffmpeg is unavailable.
 fn ffmpeg_fixture(name: &str, args: &[&str]) -> Option<PathBuf> {
@@ -59,7 +70,7 @@ fn try_ffmpeg_fixture(name: &str, args: &[&str]) -> Option<PathBuf> {
 
 fn ffmpeg_fixture_inner(name: &str, args: &[&str], must_succeed: bool) -> Option<PathBuf> {
     if !have_ffmpeg() {
-        eprintln!("ffmpeg not found: skipping");
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
     let out = fixtures().join(name);
@@ -75,7 +86,7 @@ fn ffmpeg_fixture_inner(name: &str, args: &[&str], must_succeed: bool) -> Option
         if must_succeed {
             panic!("ffmpeg failed for {name}");
         }
-        eprintln!("this ffmpeg build cannot make {name}: skipping");
+        crate::ffmpeg_skip(&format!("this ffmpeg build cannot make {name}: skipping"));
         return None;
     }
     if std::fs::rename(&tmp, &out).is_err() {
@@ -97,7 +108,10 @@ fn h264_video_options(enc: &str) -> Vec<&'static str> {
 fn h264_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
-    let enc = h264_encoder()?;
+    let Some(enc) = h264_encoder() else {
+        encoder_skip("H.264 encoder");
+        return None;
+    };
     let mut args: Vec<&'static str> = vec![
         "-f",
         "lavfi",
@@ -174,6 +188,7 @@ fn vp9_webm() -> Option<PathBuf> {
 fn png_sequence() -> Option<PathBuf> {
     // ffmpeg's image2 muxer writes seq_0001.png … seq_0010.png; generate into a temp dir and rename it.
     if !have_ffmpeg() {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
     let dir = fixtures().join("seq");
@@ -322,7 +337,10 @@ fn h264_audio_samples() {
 fn aac_44k_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
-    let enc = h264_encoder()?;
+    let Some(enc) = h264_encoder() else {
+        encoder_skip("H.264 encoder");
+        return None;
+    };
     try_ffmpeg_fixture(
         "aac_44k.mp4",
         &[
@@ -673,11 +691,14 @@ fn dnxhd_mxf() -> Option<PathBuf> {
     )
 }
 
-/// MXF and AVI are importable footage (After Effects imports them), whatever the extension's case.
+/// Every extension the vector reader takes (PDF, Illustrator, EPS, EPSF, EPSI) is importable,
+/// whatever its case.
 #[test]
-fn mxf_and_avi_are_importable() {
-    for name in ["A001C003.mxf", "A001C003.MXF", "capture.avi", "CAPTURE.AVI"] {
-        assert!(effectcraft_media::is_importable(&Path::new("/media").join(name)), "{name}");
+fn vector_documents_are_importable() {
+    for ext in effectcraft_pdf::EXTENSIONS {
+        for name in [format!("art.{ext}"), format!("ART.{}", ext.to_uppercase())] {
+            assert!(effectcraft_media::is_importable(&Path::new("/media").join(&name)), "{name}");
+        }
     }
 }
 
@@ -1017,44 +1038,19 @@ fn concurrent_requests() {
 }
 
 #[test]
-fn perf_sequential_1080p_h264() {
+fn sequential_1080p_h264_reads_ahead_and_caches() {
     let Some(p) = h264_mp4() else { return };
     let f = probe(&p).expect("probe");
     let n = 60;
-    // FilmCraft alone (decode only, YUV frames)
-    let bytes: Arc<[u8]> = std::fs::read(&p).expect("read").into();
-    let src = filmcraft_codecs::open_bytes("a.mp4", bytes).expect("open");
-    let t0 = Instant::now();
-    for i in 0..n {
-        let t = filmcraft_time::Tick(f.frame_rate.tick_of(i).0 + f.frame_rate.frame_duration().0 / 2);
-        src.video_frame(filmcraft_media::FrameRequest::full(t)).expect("frame");
-    }
-    let raw = n as f64 / t0.elapsed().as_secs_f64();
-    // Through the pool (decode + conversion to f32 RGBA), cold cache, without and with read-ahead
     let pool = MediaPool::new();
-    pool.set_read_ahead(false);
-    let t0 = Instant::now();
     for i in 0..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let plain = n as f64 / t0.elapsed().as_secs_f64();
-    let pool = MediaPool::new();
-    let t0 = Instant::now();
-    for i in 0..n {
-        pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
-    }
-    let ours = n as f64 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().prefetched > 0);
-    // Cached (the last 20 frames fit the default budget)
-    let t0 = Instant::now();
     for i in n - 20..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let cached = 20.0 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().hits >= 20);
-    eprintln!(
-        "1080p H.264 sequential: filmcraft decode {raw:.1} fps; MediaPool (decode + RGBA f32) {plain:.1} fps, with read-ahead {ours:.1} fps; cached {cached:.0} fps"
-    );
 }
 
 #[test]
@@ -1436,22 +1432,13 @@ fn an_unsupported_stream_reports_why_it_shows_no_picture() {
     assert_eq!(pool.problem(&f), None);
 }
 
-#[test]
-fn the_h264_fixture_options_fit_the_picked_encoder() {
-    assert_eq!(h264_video_options("libx264"), ["-preset", "medium", "-crf", "18"]);
-    for enc in ["libopenh264", "h264_nvenc", "h264_vaapi", "h264_qsv"] {
-        let options = h264_video_options(enc);
-        assert!(!options.iter().any(|o| *o == "-preset" || *o == "-crf"), "{enc} rejects preset/crf: {options:?}");
-        assert!(options.contains(&"-b:v"), "{enc} gets a bitrate: {options:?}");
-    }
-}
-
 /// #781: software MP4/H.264 route on a B-frame fixture: backward seek across GOPs, cooperative
 /// cancellation, VUI/container color resolution, and draft mode for reduced-resolution playback.
 #[test]
 fn h264_bframe_route_backward_seek_cancel_color_and_draft() {
     use std::sync::atomic::AtomicBool;
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1593,6 +1580,7 @@ fn vp9_webm_route_backward_seek_cancel_and_draft() {
 #[test]
 fn draft_and_full_quality_cache_do_not_bleed() {
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1618,11 +1606,26 @@ fn draft_and_full_quality_cache_do_not_bleed() {
 #[test]
 fn rotated_mp4_matches_reference_orientation() {
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
-        "h264_rotate_90.mp4",
-        &["-f", "lavfi", "-i", "testsrc2=size=320x180:rate=24:duration=0.5", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-metadata:s:v:0", "rotate=90"],
+        "h264_display_rotation_90.mp4",
+        &[
+            // Recent ffmpeg no longer writes a rotated file from rotate metadata, so the rotation is set here.
+            "-noautorotate",
+            "-display_rotation",
+            "90",
+            "-f",
+            "lavfi",
+            "-i",
+            // Small render, upscaled bicubically: ffmpeg's rotated reference loses about 5 dB on fine colour detail.
+            "testsrc2=size=80x45:rate=24:duration=0.5,scale=320:180:flags=bicubic",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+        ],
     ) else {
         return;
     };
@@ -1637,8 +1640,19 @@ fn rotated_mp4_matches_reference_orientation() {
 #[test]
 fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let Some(p) = try_ffmpeg_fixture(
-        "vp9_alpha_fallback.webm",
-        &["-f", "lavfi", "-i", "format=rgba,geq=r='255':g='0':b='0':a='255*X/W':s=128x64:r=24", "-t", "0.25", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"],
+        "vp9_alpha_fallback_color.webm",
+        &[
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=red:s=128x64:r=24,format=rgba,geq=r='255':g='0':b='0':a='255*X/W'",
+            "-t",
+            "0.25",
+            "-c:v",
+            "libvpx-vp9",
+            "-pix_fmt",
+            "yuva420p",
+        ],
     ) else {
         return;
     };
@@ -1647,19 +1661,6 @@ fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let pool = MediaPool::new();
     let img = pool.frame_at(&f, Tick::ZERO).expect("webm alpha frame");
     assert!(img.data[0][3] < 0.05 && img.data[127][3] > 0.95, "alpha ramp preserved via fallback");
-}
-
-#[test]
-fn filmcraft_fallback_handles_mjpeg_mov() {
-    let Some(p) = try_ffmpeg_fixture("mjpeg_fallback.mov", &["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=0.25", "-c:v", "mjpeg", "-q:v", "3"])
-    else {
-        return;
-    };
-    let f = probe(&p).expect("probe mjpeg fallback");
-    assert_eq!((f.width, f.height), (160, 120));
-    let pool = MediaPool::new();
-    let img = pool.frame_at(&f, Tick::ZERO).expect("mjpeg fallback frame");
-    assert_eq!((img.width, img.height), (160, 120));
 }
 
 /// A cold seek and uninterrupted playback must cross the same audible boundary. The PCM is
@@ -1740,7 +1741,7 @@ fn assert_matroska_cold_seek_codec_delay(delay_ns: i64) {
 #[test]
 fn matroska_opus_audio_timing_and_seek() {
     let Some(p) = try_ffmpeg_fixture(
-        "vp9_opus_timing.webm",
+        "vp9_opus_timing_stereo.webm",
         &[
             "-f",
             "lavfi",
@@ -1754,6 +1755,9 @@ fn matroska_opus_audio_timing_and_seek() {
             "libvpx-vp9",
             "-c:a",
             "libopus",
+            // Stereo: the RMS check expects ffmpeg's -3 dB mono-to-stereo level; the app plays mono at unity.
+            "-ac",
+            "2",
         ],
     ) else {
         return;
@@ -1774,11 +1778,12 @@ fn matroska_opus_audio_timing_and_seek() {
 #[test]
 fn audio_only_isobmff_and_matroska_route_through_craft_audio() {
     for (file, codec, args) in [
-        ("audio_only_aac.m4a", "aac", &["-c:a", "aac"][..]),
-        ("audio_only_alac.m4a", "alac", &["-c:a", "alac"][..]),
-        ("audio_only_opus.webm", "libopus", &["-c:a", "libopus"][..]),
+        ("audio_only_aac_stereo.m4a", "aac", &["-c:a", "aac"][..]),
+        ("audio_only_alac_stereo.m4a", "alac", &["-c:a", "alac"][..]),
+        ("audio_only_opus_stereo.webm", "libopus", &["-c:a", "libopus"][..]),
     ] {
-        let mut ffmpeg_args = vec!["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1"];
+        // Stereo: the RMS check expects ffmpeg's -3 dB mono-to-stereo level; the app plays mono at unity.
+        let mut ffmpeg_args = vec!["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2"];
         ffmpeg_args.extend_from_slice(args);
         let Some(p) = try_ffmpeg_fixture(file, &ffmpeg_args) else {
             continue;

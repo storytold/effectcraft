@@ -1,10 +1,11 @@
 //! The crate's integration tests, one binary (each module is a former `tests/<name>.rs`).
 
+mod flatpak_updates;
 mod gpu_test;
 mod native_menu_text_keys;
-mod render_queue_snapshot;
 mod roto_model_guard;
 mod shared_docking_ui;
+mod support;
 mod ui_3d;
 mod ui_accessibility;
 mod ui_accessibility_audit;
@@ -47,7 +48,6 @@ mod ui_fx_editors;
 mod ui_gpu;
 mod ui_gradient_editor;
 mod ui_gradient_handles;
-mod ui_gradient_value;
 mod ui_graph_fit;
 mod ui_graph_theme;
 mod ui_group_rename;

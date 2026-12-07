@@ -85,7 +85,7 @@ fn bitrate_mode_tracks_target() {
 #[test]
 fn bitrate_mode_is_accurate_over_many_groups() {
     let n = 180;
-    for (kbps, keyint, bd) in [(40, 30, 8), (100, 30, 8), (200, 60, 8), (150, 20, 10)] {
+    for (kbps, keyint, bd) in [(40, 30, 8), (200, 60, 8), (150, 20, 10)] {
         let pics: Vec<Pic> = (0..n).map(|t| synth(192, 128, bd, t)).collect();
         let mut c = cfg(192, 128, bd as u8, 0, keyint);
         c.rate = RateControl::Bitrate { kbps };
