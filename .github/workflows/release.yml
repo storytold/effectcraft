@@ -37,6 +37,9 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
       dry-run: ${{ github.event_name == 'schedule' }}
+      # Keep the GitHub release a draft and never push registry tags from this workflow.
+      publish: false
+      stage-flatpak-oci: ${{ github.event_name != 'schedule' }}
       app-name: effectcraft
       app-title: EffectCraft
       macos-runner: macos-15
