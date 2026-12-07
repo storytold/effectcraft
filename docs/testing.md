@@ -21,8 +21,8 @@ cargo xtask aep-corpus
 EFFECTCRAFT_AEP_FIXTURES=corpus/aep EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1 cargo test -p effectcraft-aep
 ```
 
-The PR gate (ci.yml) fetches the corpus this way, caches it under the pin and sets both variables,
-so the corpus tests run on every pull request.
+The PR gate (ci.yml) and the macOS leg on main (ci-macos.yml) fetch the corpus this way, cache it
+under the pin and set both variables, so the corpus tests run on every pull request and on macOS.
 
 The container and typed-view tests are in `craft-aep` ([storytold/craft-libs](https://github.com/storytold/craft-libs)),
 which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_REQUIRED`).
@@ -30,9 +30,9 @@ which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_R
 The `dev` profile keeps debug info to line tables (fast builds, readable backtraces). To debug
 interactively — local variables, parameters, column breakpoints — build with the `dev-full`
 profile: `cargo run --profile dev-full -p effectcraft -- --demo` (see `CONTRIBUTING.md`).
-The CI gate builds its tests without debug info or symbols (`dev-debug`/`dev-strip` in
-`.github/workflows/ci.yml`): a failing test still names its file and line, but backtrace frames
-there have no names; reproduce locally for a readable backtrace.
+The CI gate and the macOS leg build their tests without debug info or symbols (`dev-debug`/`dev-strip`
+in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing test still names its file
+and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
