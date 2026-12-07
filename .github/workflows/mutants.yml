@@ -1,0 +1,251 @@
+name: Mutants
+
+# Mutation testing with cargo-mutants (https://mutants.rs): each mutant is a small change to the
+# code (a function returning a default, a flipped comparison); a mutant the tests still pass on
+# marks code no test checks. Only the lines a diff changed are mutated (`--in-diff`), in the
+# packages the diff touches, and each mutant runs its own package's tests with nextest.
+#
+# - Weekly: what main changed in the last 7 days.
+# - Pull requests labelled `mutants`: the PR's change. Not a required check.
+# - Manual: any base revision against the dispatched ref, for example a PR's merge-base.
+#
+# A week of main can hold thousands of mutants, at about a minute each. Each job takes at most
+# `per-job` of them: the mutants are dealt round-robin into enough slices that a slice fits a job
+# (`--shard k/N`), and up to `jobs` jobs run the first slices, an evenly spread sample of the whole.
+# The summary says how many of all the mutants were tested.
+#
+# Results are a report, not a gate: missed and timed-out mutants do not fail the run. Each shard
+# uploads its `mutants.out` (caught.txt, missed.txt, timeout.txt, unviable.txt, outcomes.json) and
+# the summary job lists the counts and the missed mutants.
+on:
+  schedule:
+    - cron: "41 5 * * 0"
+  pull_request:
+    types: [opened, synchronize, reopened, labeled]
+  workflow_dispatch:
+    inputs:
+      base:
+        description: "Base revision of the diff; empty: the last commit on the ref from 7 days ago"
+        required: false
+        default: ""
+      jobs:
+        description: "Parallel jobs"
+        required: false
+        default: "6"
+      per-job:
+        description: "Mutants one job tests at most; with more, the run tests a sample"
+        required: false
+        default: "200"
+
+permissions:
+  contents: read
+
+# A newer push to a labelled PR cancels its older run. An event that will not run (no `mutants`
+# label, or another label added) gets a group of its own, so it never cancels a real run.
+concurrency:
+  group: mutants-${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'mutants') && (github.event.action != 'labeled' || github.event.label.name == 'mutants') && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    name: Plan
+    if: >-
+      github.event_name != 'pull_request' ||
+      (contains(github.event.pull_request.labels.*.name, 'mutants') &&
+       (github.event.action != 'labeled' || github.event.label.name == 'mutants'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      packages: ${{ steps.plan.outputs.packages }}
+      shards: ${{ steps.slice.outputs.shards }}
+      slices: ${{ steps.slice.outputs.slices }}
+      total: ${{ steps.slice.outputs.total }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # The weekly diff reaches back 7 days; blobs are fetched only for the files it reads.
+          fetch-depth: 0
+          filter: blob:none
+          persist-credentials: false
+
+      - name: Diff and packages
+        id: plan
+        env:
+          EVENT: ${{ github.event_name }}
+          INPUT_BASE: ${{ inputs.base }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = pull_request ]; then
+            # The PR's merge commit against its base parent, as ci.yml's affected gate.
+            base=$(git rev-parse HEAD^1)
+          elif [ -n "$INPUT_BASE" ]; then
+            base=$(git rev-parse --verify "$INPUT_BASE^{commit}")
+          else
+            base=$(git rev-list -1 --first-parent --before="7 days ago" HEAD)
+          fi
+          echo "Base $base, head $(git rev-parse HEAD)"
+          git diff "$base" HEAD -- '*.rs' > mutants.diff
+          # Packages that own a changed .rs file; tests/ and benches/ hold no code under test.
+          packages=$(git diff --name-only "$base" HEAD -- '*.rs' \
+            | python3 -c '
+          import json, subprocess, sys
+          md = json.loads(subprocess.check_output(["cargo", "metadata", "--no-deps", "--format-version", "1"]))
+          root = md["workspace_root"] + "/"
+          dirs = sorted(((p["manifest_path"][len(root):-len("Cargo.toml")], p["name"]) for p in md["packages"]), key=lambda d: -len(d[0]))
+          names = set()
+          for path in sys.stdin.read().split():
+              if "/tests/" in path or "/benches/" in path:
+                  continue
+              for d, name in dirs:
+                  if path.startswith(d):
+                      names.add(name)
+                      break
+          print(",".join(sorted(names)))
+          ')
+          echo "packages=$packages" >> "$GITHUB_OUTPUT"
+          echo "Packages: ${packages:-none}"
+
+      - name: Install cargo-mutants
+        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
+        with:
+          tool: cargo-mutants@27.1.0
+
+      # Listing reads the sources only; nothing is built.
+      - name: Count and slice
+        id: slice
+        if: steps.plan.outputs.packages != ''
+        env:
+          PACKAGES: ${{ steps.plan.outputs.packages }}
+          JOBS: ${{ inputs.jobs || '6' }}
+          PER_JOB: ${{ inputs.per-job || '200' }}
+        run: |
+          set -euo pipefail
+          args=()
+          IFS=, read -ra names <<< "$PACKAGES"
+          for name in "${names[@]}"; do args+=(--package "$name"); done
+          total=$(cargo mutants --list --in-diff mutants.diff "${args[@]}" | grep -c . || true)
+          # A small diff runs in one job; a large one in JOBS jobs over the first of its slices.
+          slices=$(( (total + PER_JOB - 1) / PER_JOB ))
+          slices=$(( slices < 1 ? 1 : slices ))
+          jobs=$(( JOBS < slices ? JOBS : slices ))
+          {
+            echo "total=$total"
+            echo "slices=$slices"
+            echo "shards=$(python3 -c "import json; print(json.dumps(list(range($jobs))))")"
+          } >> "$GITHUB_OUTPUT"
+          echo "$total mutants in $slices slices; $jobs jobs test slices 0-$((jobs - 1))"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: mutants-diff
+          path: mutants.diff
+          retention-days: 30
+
+  mutants:
+    name: Mutants ${{ matrix.shard }}
+    needs: plan
+    if: needs.plan.outputs.packages != '' && needs.plan.outputs.total != '0'
+    runs-on: ubuntu-24.04
+    # GitHub-hosted jobs stop at 6 hours; the shard stops itself a few minutes earlier, so its
+    # finished mutants are still uploaded.
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: mutants-diff
+
+      # The gate's setup (ci.yml): its packages, the AEP corpus and main's dependency cache with the
+      # compiled workspace crates, so a shard rebuilds only what its mutants touch.
+      - name: Setup
+        uses: storytold/craft-common-actions/actions/gate-setup@main
+        with:
+          packages: >-
+            pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+            libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+            libgl1-mesa-dev libasound2-dev
+          tools: cargo-nextest@0.9.150,cargo-mutants@27.1.0
+          dev-strip: "true"
+          dev-debug: "0"
+          cache-job: gate
+          cache-workspace-crates: "true"
+          setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+          cache-paths: corpus/aep
+          cache-key: aep-corpus
+          cache-key-files: crates/aep/tests/fixtures/corpus.lock
+
+      # In place, so the restored build is reused; one mutant at a time. No baseline: the CI gate
+      # already ran these tests on the same commit. A test run longer than --timeout counts the
+      # mutant as timed out (usually a mutant that loops). Exit 2 (missed) and 3 (timeout) are
+      # results; anything else is an error.
+      - name: cargo mutants
+        env:
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+          SHARD: ${{ matrix.shard }}
+          SLICES: ${{ needs.plan.outputs.slices }}
+        run: |
+          set -uo pipefail
+          packages=()
+          IFS=, read -ra names <<< "$PACKAGES"
+          for name in "${names[@]}"; do packages+=(--package "$name"); done
+          timeout --signal=INT 350m cargo mutants --in-place --no-shuffle --baseline=skip \
+            --in-diff mutants.diff "${packages[@]}" --test-tool nextest \
+            --shard "$SHARD/$SLICES" --sharding round-robin --timeout 300
+          status=$?
+          echo "cargo mutants exited with $status"
+          case $status in 0|2|3|124|130) ;; *) exit "$status" ;; esac
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: mutants-out-${{ matrix.shard }}
+          path: mutants.out
+          retention-days: 30
+          if-no-files-found: warn
+
+  summary:
+    name: Summary
+    needs: [plan, mutants]
+    if: always() && needs.plan.result == 'success' && needs.plan.outputs.packages != '' && needs.plan.outputs.total != '0'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: mutants-out-*
+
+      - name: Summary
+        env:
+          PACKAGES: ${{ needs.plan.outputs.packages }}
+          TOTAL: ${{ needs.plan.outputs.total }}
+          SLICES: ${{ needs.plan.outputs.slices }}
+        run: |
+          set -euo pipefail
+          count() { cat mutants-out-*/"$1" 2>/dev/null | grep -c . || true; }
+          {
+            echo "## Mutants"
+            echo
+            echo "Packages: \`$PACKAGES\`"
+            echo
+            echo "$TOTAL mutants in the diff, dealt into $SLICES slices; this run tested the first $(find . -maxdepth 1 -name 'mutants-out-*' | wc -l) (outcomes below)."
+            echo
+            echo "| caught | missed | timeout | unviable |"
+            echo "|---|---|---|---|"
+            echo "| $(count caught.txt) | $(count missed.txt) | $(count timeout.txt) | $(count unviable.txt) |"
+            echo
+            echo "Missed mutants mark changed code no test checks:"
+            echo
+            echo '```'
+            cat mutants-out-*/missed.txt 2>/dev/null | sort | head -200 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
