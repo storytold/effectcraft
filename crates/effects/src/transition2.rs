@@ -12,12 +12,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::transition::spec;
 use crate::util::{Plane, fit_layer, gauss_plane, layer_or_self, lerp4, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, pt, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Transition", params, render, gpu: false, float: true }
-}
 
 fn completion(ctx: &EffectCtx) -> f32 {
     (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0) as f32
