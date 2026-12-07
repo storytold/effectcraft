@@ -100,14 +100,37 @@ Run the full `cargo xtask ci` before a release.
   which read the clock are declared time-dependent. `crates/effects/tests/it/sim_golden.rs` pins
   exact pixel hashes of the simulation effects the GPU shares plans with (CC Rainfall … Card
   Wipe) at several settings, times, bit depths and resolutions, so any change to their CPU output
-  fails (re-pin with `SIM_GOLDEN_PRINT=1` after an intended change; pinned for aarch64 macOS,
-  with the hashes another macOS release's libm gives for unchanged code in `LIBM_VARIANTS`).
+  fails. `particle_golden.rs`, `gen_golden.rs` and `timewarp_golden.rs` do the same for the
+  particle, plan-drawn and Timewarp effects (see [Golden hashes](#golden-hashes)).
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
+
+## Golden hashes
+
+The CPU golden tests in `crates/effects/tests/it` hash each rendered frame's `f32` bits. The bits
+follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its own table in
+`crates/effects/tests/it/golden/<test>.<platform>.txt`:
+
+- `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). Checked on every PR.
+- `macos-aarch64`: checked by the macOS legs after merge. A hash another macOS release's libm
+  gives for unchanged code goes in `LIBM_VARIANTS` (`sim_golden.rs`) instead of the table.
+
+On any other platform the tests only check that every case renders deterministically.
+
+To re-pin after an intended change, write the new tables and commit them with the change:
+
+- macOS: `GOLDEN_BLESS=1 cargo test -p effectcraft-effects --test it` on an Apple-silicon Mac.
+- Linux: run the `Golden bless (Linux)` workflow (`gh workflow run golden-bless.yml --ref
+  <branch>`). It renders on four runners, logs each one's CPU model and glibc, and fails if
+  they disagree; otherwise download its `golden-linux-x86_64` artifact into
+  `crates/effects/tests/it/golden/`. The same command works on an x86_64 Linux machine with
+  the gate's glibc.
+
+Review a table diff like code: only the cases the change should affect may move.
 
 ## Looking at the interface without a window
 
