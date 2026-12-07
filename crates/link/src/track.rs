@@ -43,9 +43,9 @@ impl Tracker {
 
     /// Make the tracked links the bound ones. `bound` is `(link_id, epoch the binding stores)`.
     /// A new link starts at the stored epoch, or at its own epoch when that is higher. A link that
-    /// is gone is dropped. Returns true when a link was added.
-    pub fn sync<'a>(&mut self, bound: impl IntoIterator<Item = (&'a str, u64)>) -> bool {
-        let mut added = false;
+    /// is gone is dropped. Returns the links that were added.
+    pub fn sync<'a>(&mut self, bound: impl IntoIterator<Item = (&'a str, u64)>) -> Vec<String> {
+        let mut added = Vec::new();
         let mut keep = BTreeSet::new();
         for (link_id, stored) in bound {
             keep.insert(link_id.to_string());
@@ -53,7 +53,7 @@ impl Tracker {
                 Some(epoch) => *epoch = (*epoch).max(stored),
                 None => {
                     self.epochs.insert(link_id.to_string(), stored);
-                    added = true;
+                    added.push(link_id.to_string());
                 }
             }
         }
@@ -64,12 +64,23 @@ impl Tracker {
 
     /// The comp changed at `now`. Returns every link with its new epoch.
     pub fn changed(&mut self, now: Instant) -> Vec<Stamp> {
-        self.last_change = Some(now);
+        self.changed_except(now, &[])
+    }
+
+    /// [`Tracker::changed`] without the links in `skip`: a link bound by the very change being
+    /// counted is not edited by it. Nothing happens when that leaves no link.
+    pub fn changed_except(&mut self, now: Instant, skip: &[String]) -> Vec<Stamp> {
         let mut out = Vec::with_capacity(self.epochs.len());
         for (link_id, epoch) in &mut self.epochs {
+            if skip.contains(link_id) {
+                continue;
+            }
             *epoch += 1;
             self.stale.insert(link_id.clone());
             out.push((link_id.clone(), *epoch));
+        }
+        if !out.is_empty() {
+            self.last_change = Some(now);
         }
         out
     }
@@ -157,7 +168,7 @@ mod tests {
     fn a_change_bumps_every_bound_link_by_one() {
         let base = Instant::now();
         let mut t = Tracker::new();
-        assert!(t.sync([(A, 3), (B, 0)]));
+        assert_eq!(t.sync([(A, 3), (B, 0)]).len(), 2);
         let mut stamps = t.changed(base);
         stamps.sort();
         assert_eq!(stamps, vec![(A.to_string(), 4), (B.to_string(), 1)]);
@@ -171,9 +182,9 @@ mod tests {
         t.sync([(A, 0)]);
         t.changed(base);
         t.changed(base);
-        assert!(!t.sync([(A, 1)]), "A is not new");
+        assert!(t.sync([(A, 1)]).is_empty(), "A is not new");
         assert_eq!(t.epoch(A), Some(2), "a stored epoch below the live one does not lower it");
-        assert!(!t.sync([(A, 9)]));
+        assert!(t.sync([(A, 9)]).is_empty());
         assert_eq!(t.epoch(A), Some(9), "a stored epoch above the live one raises it");
         t.sync([(B, 0)]);
         assert_eq!(t.epoch(A), None);

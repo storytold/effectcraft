@@ -50,12 +50,15 @@ mod native {
     /// Nothing is drawn unless the active comp is bound to a link. Returns the next `rx`.
     pub fn back_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, rx: f32, cy: f32) -> f32 {
         sync(app, ui.ctx());
+        // The click drew "Rendering..." last frame. The render blocks this thread, so it runs now.
+        // The mark is taken before the enablement check: a click whose comp stopped being linked
+        // before this frame is dropped, and does not wait for a later linked comp to fire.
+        let pending = egui::Id::unique("header.link.back.pending");
+        let clicked_before = ui.data_mut(|d| d.remove_temp::<bool>(pending)).unwrap_or(false);
         if !effectcraft_link::back_enabled(&app.session) {
             return rx;
         }
-        // The click drew "Rendering..." last frame. The render blocks this thread, so it runs now.
-        let pending = egui::Id::unique("header.link.back.pending");
-        if ui.data_mut(|d| d.remove_temp::<bool>(pending)).unwrap_or(false) {
+        if clicked_before {
             run_back(app);
         }
         let label = tr("Back to FilmCraft");

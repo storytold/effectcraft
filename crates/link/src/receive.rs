@@ -511,7 +511,7 @@ fn stage_sidecar(project: &Project, path: &Path) -> Result<sidecar::Staged, Link
         return Err(LinkOpenError::io("the project could not be saved"));
     }
     let link_id = path.file_stem().and_then(|stem| stem.to_str()).unwrap_or_default();
-    sidecar::stage(path, link_id, text.as_bytes()).map_err(|e| LinkOpenError::io(format!("could not write the sidecar project: {e}")))
+    sidecar::stage(path, link_id, text.as_bytes(), sidecar::OPEN_PART).map_err(|e| LinkOpenError::io(format!("could not write the sidecar project: {e}")))
 }
 
 #[cfg(test)]
@@ -875,7 +875,7 @@ mod tests {
         assert!(err.message.contains("could not replace"), "the failure must come from the rename: {err}");
         seen.assert_same(&session);
         assert!(Path::new(&format!("{sidecar}/keep")).is_dir(), "the failed write touched what was at the sidecar path");
-        assert!(!Path::new(&format!("{dir}/{LINK_ID}.ecproj.part")).exists(), "the part file stayed");
+        assert!(!Path::new(&format!("{dir}/{LINK_ID}.ecproj.open.part")).exists(), "the part file stayed");
 
         // Undo and redo walk the same steps as before the request.
         assert!(session.redo());
@@ -893,7 +893,7 @@ mod tests {
         let dir = format!("/tmp/ec-open-{}-stage-fails", std::process::id());
         let _ = std::fs::remove_dir_all(&dir);
         // A directory with something in it where the part file goes: it cannot be cleared.
-        std::fs::create_dir_all(format!("{dir}/{LINK_ID}.ecproj.part/keep")).unwrap();
+        std::fs::create_dir_all(format!("{dir}/{LINK_ID}.ecproj.open.part/keep")).unwrap();
         let mut session = busy_session();
         let seen = Seen::of(&session);
         let revision = session.revision;

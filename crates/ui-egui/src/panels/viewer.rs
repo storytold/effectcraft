@@ -2151,15 +2151,17 @@ const BANNER_NAMES: usize = 3;
 /// flat grey frame says nothing about why. The text names the files.
 #[cfg(not(target_arch = "wasm32"))]
 fn footage_banner(app: &mut EffectcraftApp, ctx: &egui::Context, painter: &egui::Painter, area: Rect, cid: effectcraft_engine::project::ItemId) {
-    let key = egui::Id::unique(("viewer-footage-missing", cid.0));
+    // One entry for the comp last drawn, not one per comp: ids only go up, and a long session
+    // would otherwise keep a list for every comp it ever showed.
+    let key = egui::Id::unique("viewer-footage-missing");
     let now = ctx.input(|i| i.time);
     let revision = app.session.revision;
-    let cached: Option<(u64, f64, Vec<String>)> = ctx.data(|d| d.get_temp(key));
+    let cached: Option<(u64, u64, f64, Vec<String>)> = ctx.data(|d| d.get_temp(key));
     let paths = match cached {
-        Some((rev, at, paths)) if rev == revision && now - at < FOOTAGE_LOOK => paths,
+        Some((comp, rev, at, paths)) if comp == cid.0 && rev == revision && now - at < FOOTAGE_LOOK => paths,
         _ => {
             let paths = effectcraft_link::unusable_footage(&app.session, cid);
-            ctx.data_mut(|d| d.insert_temp(key, (revision, now, paths.clone())));
+            ctx.data_mut(|d| d.insert_temp(key, (cid.0, revision, now, paths.clone())));
             paths
         }
     };

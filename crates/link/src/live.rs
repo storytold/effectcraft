@@ -226,10 +226,11 @@ impl Live {
         let drained = self.drain_changes(&mut state);
         let added = state.tracker.sync(bound.iter().map(|(link_id, epoch)| (link_id.as_str(), *epoch)));
         self.forget_unbound(&mut state);
-        // A link that was just bound is not an edit: the change that bound it came with it.
-        let announce = if drained.edits && !added { self.edited(&mut state, now) } else { Vec::new() };
+        // A link that was just bound is not edited by the change that bound it, but one bound
+        // earlier is: an edit made between two ticks counts even when a link.open came with it.
+        let announce = if drained.edits { self.edited(&mut state, now, &added) } else { Vec::new() };
         // Any change, a stored result epoch included, makes the sidecar older than the project.
-        if drained.any && !added {
+        if drained.any && added.len() < bound.len() {
             state.sidecar_at = Some(now + sidecar::SETTLE);
         }
         self.take_finished(session, &mut state, now);
@@ -400,8 +401,11 @@ impl Live {
 
     /// Bump the epochs after an edit. Returns the new epochs for [`Self::announce`], which runs
     /// after [`Self::publish`].
-    fn edited(&self, state: &mut State, now: Instant) -> Vec<Stamp> {
-        let changed = state.tracker.changed(now);
+    fn edited(&self, state: &mut State, now: Instant, skip: &[String]) -> Vec<Stamp> {
+        let changed = state.tracker.changed_except(now, skip);
+        if changed.is_empty() {
+            return changed;
+        }
         if let Some(running) = &state.running {
             running.cancel.store(true, Ordering::SeqCst);
         }
@@ -596,6 +600,34 @@ mod tests {
         let spec = FrameSpec { link_id: LINK.into(), format: FrameFormat::Rgba8Premul, scale: 1.0 };
         let frame = live.frames().render(&spec, &FrameRequest { req: 1, time_s: 0.0, epoch: 0, region: None }).unwrap();
         assert_eq!(frame.epoch, 1, "the frame workers see the new epoch");
+    }
+
+    #[test]
+    fn an_edit_to_a_bound_link_counts_when_another_link_binds_in_the_same_tick() {
+        const A: &str = "2323-4444-4444-8444-444444444444";
+        const B: &str = "2424-4444-4444-8444-444444444444";
+        let dir = scratch("edit-and-bind");
+        let mut session = session_with_link(A, &dir.join(format!("{A}.mov")));
+        let (live, events) = live();
+        let now = Instant::now();
+        live.tick(&mut session, now);
+        // An edit to A, and in the same pass a link.open binding B.
+        let comp = session.project.craft_links[A].comp;
+        session.project_mut().craft_links.insert(
+            B.to_string(),
+            CraftLinkBinding {
+                link_id: B.to_string(),
+                comp,
+                source: json!({"app": "filmcraft", "doc_id": "0", "item": "2"}),
+                result_path: dir.join(format!("{B}.mov")).to_string_lossy().to_string(),
+                epoch: 0,
+            },
+        );
+        edit(&mut session);
+        live.tick(&mut session, now + Duration::from_millis(10));
+        assert_eq!(names(&events), vec!["link.changed"], "A was edited, and B was only bound");
+        assert_eq!(lock(&events)[0].1, json!({"link_id": A, "epoch": 1}));
+        assert_eq!(epoch_of(B), 0, "the bind itself is not an edit of B");
     }
 
     #[test]
