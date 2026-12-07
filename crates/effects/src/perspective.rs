@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use crate::util::{Plane, gauss_plane, layer_rect, norm3, premul, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, ParamSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Perspective", params, render, gpu: false, float: true }
 }
 

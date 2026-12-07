@@ -258,7 +258,7 @@ pub(crate) fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: 
     out
 }
 
-/// A same-size per-pixel kernel over the buffer, with an aux image.
+/// A same-size per-pixel kernel over the buffer, with an optional aux image.
 pub(crate) fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels(entry, p, &b.img, aux, &out, data);
@@ -266,7 +266,7 @@ pub(crate) fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option
     Some(b)
 }
 
-/// A same-size per-pixel kernel over the buffer, without an aux image.
+/// [`run`] with no aux image.
 pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels(entry, p, &b.img, None, &out, data);

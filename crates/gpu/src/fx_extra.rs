@@ -43,6 +43,8 @@ fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&crate::co
     Some(b)
 }
 
+// Circle (generate::circle)
+
 fn circle(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
@@ -75,6 +77,8 @@ fn circle(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fxe_circle", &p, b, None, None)
 }
 
+// Ellipse (generate2::ellipse)
+
 fn ellipse(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let c = b.to_px(pr.v2("center"));
@@ -91,6 +95,8 @@ fn ellipse(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.f[3] = [outside[0], outside[1], outside[2], 0.0];
     run(e, "fxe_ellipse", &p, b, None, None)
 }
+
+// Iris Wipe (transition::iris_wipe)
 
 fn iris_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
