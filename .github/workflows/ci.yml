@@ -1,8 +1,9 @@
 name: CI
 
 # Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
-# main runs `cargo xtask ci`; a pull request runs `cargo xtask ci --affected` unless it is labelled
-# `full-ci`. Every night the gate runs a cold build: the safety net for the workspace crates it
+# main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`
+# on one test leg unless it is labelled `full-ci` or changes a workspace-wide input, which runs the
+# sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
 # keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
@@ -21,20 +22,49 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Whether this run is a full gate. Pushes to main, the nightly run and manual runs always are; a
+  # pull request is when it carries `full-ci` or changes a workspace-wide input: the paths for which
+  # `cargo xtask ci --affected` falls back to the full CI (`full_ci_reason` in xtask/src/affected.rs;
+  # keep the two lists the same).
+  full-gate:
+    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
+    with:
+      label: full-ci
+      paths: |
+        Cargo.toml
+        Cargo.lock
+        rust-toolchain
+        rust-toolchain.toml
+        clippy.toml
+        .config/nextest.toml
+        .github/workflows/ci.yml
+        .cargo/*
+        xtask/*
+
   gate:
+    needs: full-gate
+    # A failed full-gate check still runs the gate, as a full one (below).
+    if: ${{ !cancelled() }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # The `lint (<os>)` leg runs the checks that build no tests (`cargo xtask ci --lint`: fmt, clippy,
       # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
-      # affect (docs/testing.md, "Affected-only CI"). The `test <k>/6` legs run the rest of `cargo xtask ci`,
-      # every test on every event. Each restores the rolling workspace cache, builds the whole test set
-      # (only what the change reaches) and runs its share. Shards 1-5 split the nextest tests outside
-      # effectcraft-gpu by name hash; nextest still runs the `gpu` test group one at a time within each
-      # shard, and each shard is a runner of its own. Shard 6 runs the audio-backend probe, the
-      # effectcraft-gpu library suite in one process (to reuse its device), the translation report
-      # and the doctests.
-      test-shards: 6
+      # affect (docs/testing.md, "Affected-only CI").
+      #
+      # A pull request that is not a full gate runs the tests of the crates its change can affect on one
+      # `gate` leg (`command`), against the base parent of the PR's merge commit.
+      command: >-
+        git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1
+      #
+      # A full gate runs every test on six `test <k>/6` legs instead. Each restores the rolling
+      # workspace cache, builds the whole test set (only what the change reaches) and runs its share.
+      # Shards 1-5 split the nextest tests outside effectcraft-gpu by name hash; nextest still runs the
+      # `gpu` test group one at a time within each shard, and each shard is a runner of its own. Shard 6
+      # runs the audio-backend probe, the effectcraft-gpu library suite in one process (to reuse its
+      # device), the translation report and the doctests: together the rest of `cargo xtask ci --tests`.
+      test-shards: >-
+        ${{ (github.event_name != 'pull_request' || needs.full-gate.outputs.matched != 'false') && 6 || 0 }}
       shard-command: |
         if [ "$GATE_SHARD" -lt "$GATE_SHARDS" ]; then
           exec cargo nextest run --workspace --lib --bins --tests --no-fail-fast --partition "hash:$GATE_SHARD/$((GATE_SHARDS - 1))" -E 'not package(effectcraft-gpu)'
