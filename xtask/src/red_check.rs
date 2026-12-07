@@ -1,4 +1,4 @@
-//! `cargo xtask red-check [--base REV] [--dry-run]`: a bug fix's new or changed tests fail
+//! `cargo xtask red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail
 //! without the fix (AGENTS.md, docs/testing.md "A bug fix's test fails without the fix").
 //!
 //! The base tree is the merge-base of REV (default `origin/main`) and `HEAD`. In a temporary
@@ -7,8 +7,8 @@
 //!
 //! Test code is every file under a `tests/` directory or named `tests.rs`, every module file
 //! declared only for tests (`#[cfg(test)] mod x;`, and the modules below it), and in any other
-//! Rust file every top-level item marked `#[cfg(test)]` (a `mod tests { … }`, a `mod tests;`, a
-//! test-only hook). A changed test is a `#[test]` function that is new or whose text, its
+//! Rust file every item of a module marked `#[cfg(test)]` (a `mod tests { … }`, a `mod tests;`, a
+//! test-only hook), at the top of the file or inside an inline `mod`. A changed test is a `#[test]` function that is new or whose text, its
 //! attributes included, changed (whitespace is ignored). A test a local `macro_rules!` generates is
 //! named by the first identifier of each call of that macro.
 //!
@@ -25,7 +25,8 @@
 //! The same tests run on the head first: a test that fails on the base but does not pass on the
 //! head (a flaky test, one that needs its own process or a GPU) proves nothing and counts as not run.
 //! A test whose process crashes (an abort, a stack overflow) counts as failed. Each test binary
-//! runs on its own, and the head and the base tree build in separate target directories.
+//! runs on its own, and the head and the base tree build in separate target directories (the same
+//! one with `--share-target`, for a CI job).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -298,44 +299,104 @@ fn ends_at_semicolon(src: &str, mask: &[bool], mut at: usize) -> bool {
     }
 }
 
-/// The byte ranges of the top-level `#[cfg(test)]` items of `src`, with the doc comments and
-/// attributes right above them.
-fn test_item_ranges(src: &str) -> Vec<(usize, usize)> {
+/// Whether an attribute (`#[…]`, whitespace removed) compiles its item only for tests:
+/// `#[cfg(test)]`, or `#[cfg(all(…))]` with `test` among its conditions.
+fn is_test_cfg(attr: &str) -> bool {
+    if attr == "#[cfg(test)]" {
+        return true;
+    }
+    let Some(list) = attr.strip_prefix("#[cfg(all(").and_then(|r| r.strip_suffix("))]")) else { return false };
+    let (mut depth, mut from) = (0i32, 0);
+    let mut parts = Vec::new();
+    for (i, c) in list.char_indices() {
+        match c {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&list[from..i]);
+                from = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&list[from..]);
+    parts.contains(&"test")
+}
+
+/// One `#[cfg(test)]` item of a file, with the doc comments and attributes right above it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TestItem {
+    start: usize,
+    end: usize,
+    /// The inline modules it sits in, outermost first (`mod a { mod b { … } }` → `a`, `b`).
+    module: Vec<String>,
+    /// Which module of that path it sits in, when a file has several (`#[cfg(unix)] mod imp`,
+    /// `#[cfg(windows)] mod imp`): 0 for the first.
+    nth: usize,
+}
+
+/// The `#[cfg(test)]` items of `src` that are items of a module, at any indentation: of the file
+/// itself or of an inline `mod` in it. One inside a function, an `impl`, a struct or a macro (a
+/// test-only field, method or hook call) belongs to that code and stays with it.
+fn test_items(src: &str) -> Vec<TestItem> {
     let mask = code_mask(src);
     let b = src.as_bytes();
-    let mut ranges = Vec::new();
-    let mut line_at = 0;
-    let mut skip_to = 0;
+    let mods = inline_mods(src, &mask);
+    let paths: Vec<String> = mods.iter().map(|(open, _, name)| module_key(&mods, *open, name)).collect();
+    let mut items = Vec::new();
+    let (mut line_at, mut skip_to) = (0, 0);
+    // The bracket depth at `scanned`, which only moves forward.
+    let (mut depth, mut scanned) = (0usize, 0);
     for line in src.split_inclusive('\n') {
         let at = line_at;
         line_at += line.len();
-        if at < skip_to || !mask.get(at).copied().unwrap_or(false) {
+        let hash = at + (line.len() - line.trim_start().len());
+        if at < skip_to || hash >= b.len() || !mask[hash] || !src[hash..].starts_with("#[cfg") {
             continue;
         }
-        let t = line.trim_end();
-        if !(t.starts_with("#[cfg(test)]") || t.starts_with("#[cfg(all(test,") || t.starts_with("#[cfg(all(test ,")) {
+        let attr_end = close_of(b, &mask, hash + 1);
+        let squeezed: String = src[hash..attr_end].chars().filter(|c| !c.is_whitespace()).collect();
+        if !is_test_cfg(&squeezed) {
+            continue;
+        }
+        for j in scanned..hash {
+            if mask[j] {
+                match b[j] {
+                    b'(' | b'[' | b'{' => depth += 1,
+                    b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+        }
+        scanned = hash;
+        let around: Vec<usize> = (0..mods.len()).filter(|k| mods[*k].0 < hash && hash < mods[*k].1).collect();
+        if around.len() != depth {
             continue;
         }
         // Walk to the item's end: a `;` at depth 0, or the `}` closing its body (and a `;` after it).
-        let attr_end = at + t.find(']').map_or(0, |p| p + 1);
         let semicolon_only = ends_at_semicolon(src, &mask, attr_end);
-        let mut depth = 0i32;
+        let mut d = 0i32;
         let mut i = attr_end;
         let mut end = src.len();
         while i < b.len() {
             if mask[i] {
                 match b[i] {
-                    b'(' | b'[' | b'{' => depth += 1,
-                    b')' | b']' => depth -= 1,
+                    b'(' | b'[' | b'{' => d += 1,
+                    b')' | b']' => d -= 1,
                     b'}' => {
-                        depth -= 1;
-                        if depth == 0 && !semicolon_only {
+                        d -= 1;
+                        if d == 0 && !semicolon_only {
                             let j = i + 1 + b[i + 1..].iter().take_while(|c| c.is_ascii_whitespace() && **c != b'\n').count();
                             end = if b.get(j) == Some(&b';') { j + 1 } else { i + 1 };
                             break;
                         }
+                        // The `}` of the module the item sits in: it had no body of its own.
+                        if d < 0 {
+                            end = i;
+                            break;
+                        }
                     }
-                    b';' if depth == 0 => {
+                    b';' if d == 0 => {
                         end = i + 1;
                         break;
                     }
@@ -347,22 +408,87 @@ fn test_item_ranges(src: &str) -> Vec<(usize, usize)> {
         if b.get(end) == Some(&b'\n') {
             end += 1;
         }
-        ranges.push((attrs_above(src, &mask, at).max(skip_to), end));
+        let (module, nth) = match around.last() {
+            Some(&inner) => (around.iter().map(|k| mods[*k].2.clone()).collect(), (0..inner).filter(|k| paths[*k] == paths[inner]).count()),
+            None => (Vec::new(), 0),
+        };
+        items.push(TestItem { start: attrs_above(src, &mask, at).max(skip_to), end, module, nth });
         skip_to = end;
     }
-    ranges
+    items
 }
 
-/// `src` split into its non-test code and its top-level `#[cfg(test)]` items.
+/// `src` split into its non-test code and its `#[cfg(test)]` items. An item inside an inline
+/// module comes wrapped in that module (`mod a {` … `}`), so its tests keep their module path.
 pub fn split(src: &str) -> (String, String) {
     let (mut code, mut tests, mut at) = (String::new(), String::new(), 0);
-    for (s, e) in test_item_ranges(src) {
-        code.push_str(&src[at..s]);
-        tests.push_str(&src[s..e]);
-        at = e;
+    for it in test_items(src) {
+        code.push_str(&src[at..it.start]);
+        for m in &it.module {
+            tests.push_str(&format!("mod {m} {{\n"));
+        }
+        tests.push_str(&src[it.start..it.end]);
+        if !it.module.is_empty() {
+            if !tests.ends_with('\n') {
+                tests.push('\n');
+            }
+            tests.push_str(&"}\n".repeat(it.module.len()));
+        }
+        at = it.end;
     }
     code.push_str(&src[at..]);
     (code, tests)
+}
+
+/// The top-level `#[cfg(test)]` items of `src` (those of the file itself, not of an inline module).
+fn top_level_tests(src: &str) -> String {
+    test_items(src).iter().filter(|it| it.module.is_empty()).map(|it| &src[it.start..it.end]).collect()
+}
+
+/// `base_code` (a file's non-test code on the base) with the `#[cfg(test)]` items of `head` put
+/// back: a top-level item at the end, one of an inline module at the end of the same module of the
+/// base code. Also returns the modules (`a::b`) the base code does not have; their items are left out.
+fn splice(base_code: &str, head: &str) -> (String, Vec<String>) {
+    let mask = code_mask(base_code);
+    let mods = inline_mods(base_code, &mask);
+    let paths: Vec<String> = mods.iter().map(|(open, _, name)| module_key(&mods, *open, name)).collect();
+    let mut inserts: BTreeMap<usize, String> = BTreeMap::new();
+    let mut tail = String::new();
+    let mut missing = Vec::new();
+    for it in test_items(head) {
+        let text = &head[it.start..it.end];
+        if it.module.is_empty() {
+            tail.push_str(text);
+            continue;
+        }
+        let path = it.module.join("::");
+        let Some(k) = (0..mods.len()).filter(|k| paths[*k] == path).nth(it.nth) else {
+            if !missing.contains(&path) {
+                missing.push(path);
+            }
+            continue;
+        };
+        // Before the line of the module's closing `}`, or right before the `}` when code shares it.
+        let close = mods[k].1 - 1;
+        let ls = line_start(base_code, close);
+        let (pos, lead) = if base_code[ls..close].trim().is_empty() { (ls, "") } else { (close, "\n") };
+        let slot = inserts.entry(pos).or_insert_with(|| lead.to_string());
+        slot.push_str(text);
+        if !slot.ends_with('\n') {
+            slot.push('\n');
+        }
+    }
+    let mut out = base_code.to_string();
+    for (pos, text) in inserts.iter().rev() {
+        out.insert_str(*pos, text);
+    }
+    if !tail.is_empty() {
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&tail);
+    }
+    (out, missing)
 }
 
 /// `src` without the whitespace outside literals and comments: a reformat is not a code change.
@@ -577,11 +703,10 @@ fn is_test_file(read: Reader, side: Side, path: &str, depth: usize) -> Result<bo
     }
     for parent in parents.iter().filter(|p| *p != path) {
         let Some(Ok(src)) = read(side, parent)?.map(String::from_utf8) else { continue };
-        let (code, tests) = split(&src);
-        if declares_mod(&tests, name) {
+        if declares_mod(&top_level_tests(&src), name) {
             return Ok(true);
         }
-        if declares_mod(&code, name) {
+        if declares_mod(&split(&src).0, name) {
             return is_test_file(read, side, parent, depth + 1);
         }
     }
@@ -682,13 +807,17 @@ fn plan(changes: &[Change], read: Reader) -> Result<Plan, String> {
         };
         let (head_code, head_tests) = split(&head_src);
         p.code_changed |= normalized(&base_code) != normalized(&head_code);
-        let changed = changed_tests(&base_tests, &head_tests);
+        let mut changed = changed_tests(&base_tests, &head_tests);
         if has_base_code && base_tests != head_tests && !deleted {
-            let mut spliced = base_code;
-            if !spliced.ends_with('\n') {
-                spliced.push('\n');
+            let (spliced, missing) = splice(&base_code, &head_src);
+            for m in &missing {
+                let (lost, kept) = changed.into_iter().partition::<Vec<_>, _>(|t| t.starts_with(&format!("{m}::")));
+                changed = kept;
+                if !lost.is_empty() {
+                    p.notes.push(format!("{}: the base has no module {m}; its tests ({}) are not run on the base", c.new, lost.join(", ")));
+                    p.unrunnable.extend(lost.into_iter().map(|t| (c.new.clone(), t)));
+                }
             }
-            spliced.push_str(&head_tests);
             p.writes.push((c.old.clone().unwrap_or_else(|| c.new.clone()), Some(spliced.into_bytes())));
         }
         if has_base_code && moved_from.is_none() {
@@ -856,16 +985,18 @@ impl Drop for Worktree<'_> {
 struct Args {
     base: String,
     dry: bool,
+    share_target: bool,
 }
 
-const USAGE: &str = "usage: cargo xtask red-check [--base REV] [--dry-run]";
+const USAGE: &str = "usage: cargo xtask red-check [--base REV] [--dry-run] [--share-target]";
 
 fn parse_args(args: &[String]) -> Result<Args, String> {
-    let mut a = Args { base: "origin/main".to_string(), dry: false };
+    let mut a = Args { base: "origin/main".to_string(), dry: false, share_target: false };
     let mut it = args.iter();
     while let Some(x) = it.next() {
         match x.as_str() {
             "--dry-run" => a.dry = true,
+            "--share-target" => a.share_target = true,
             "--base" => a.base = it.next().filter(|r| !r.starts_with('-')).ok_or(format!("--base needs a revision; {USAGE}"))?.clone(),
             s => match s.strip_prefix("--base=") {
                 Some(r) if !r.is_empty() => a.base = r.to_string(),
@@ -874,6 +1005,16 @@ fn parse_args(args: &[String]) -> Result<Args, String> {
         }
     }
     Ok(a)
+}
+
+/// The target directory: `CARGO_TARGET_DIR` (relative to `cwd`, as Cargo reads it, since the
+/// base tree builds from another directory), else the checkout's `target/`.
+fn target_dir(env: Option<PathBuf>, cwd: &Path, root: &Path) -> PathBuf {
+    match env {
+        Some(p) if p.as_os_str().is_empty() => root.join("target"),
+        Some(p) => cwd.join(p),
+        None => root.join("target"),
+    }
 }
 
 /// Fails when the checkout differs from `HEAD`: the head run tests the checkout, the plan `HEAD`.
@@ -971,7 +1112,8 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
 
     // The head first, in the checkout's own target directory: a failure on the base counts only
     // for a test that passes here.
-    let target = std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from).unwrap_or_else(|| root.join("target"));
+    let target =
+        target_dir(std::env::var_os("CARGO_TARGET_DIR").map(PathBuf::from), &std::env::current_dir().map_err(|e| format!("current directory: {e}"))?, root);
     let mut on_head: BTreeMap<&(String, String), Run> = BTreeMap::new();
     for (key, tests) in &runs {
         let r = cargo_test(root, &target, &key.0, &key.1, tests, "head")?;
@@ -986,8 +1128,6 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
     }
 
     // Inside the checkout's own (ignored) `target/`, so the checkout's Cargo configuration applies.
-    // It builds into a target directory of its own: its sources have the checkout's layout, and
-    // sharing one could let a later build of either take the other's artifacts as fresh.
     let path = root.join("target").join("red-check").join(&base[..12.min(base.len())]);
     git(root, &["worktree", "prune"])?;
     if path.exists() {
@@ -1017,7 +1157,13 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
         }
     }
 
-    let base_target = target.join("red-check-base");
+    // Cargo names a workspace crate's artifacts by its path relative to the workspace root, which
+    // the worktree shares with the checkout, so in one target directory the base tree's build
+    // replaces the head's, and a later build in the checkout takes it as up to date (its sources
+    // are older) and tests the code without the fix. So the base tree builds in a directory of its
+    // own unless `--share-target` says nothing builds in this one afterwards (a CI job): then it
+    // reuses the head's dependency artifacts instead of building every dependency again.
+    let base_target = if a.share_target { target.clone() } else { target.join("red-check-base") };
     let mut results: Vec<(String, Outcome)> = Vec::new();
     let mut built = true;
     for (key, tests) in &runs {
@@ -1127,6 +1273,64 @@ mod tests {
         assert!(!code.contains("HOOK") && !code.contains("mod more") && !code.contains("mod tests") && !code.contains("A hook only"), "{code}");
         assert!(tests.contains("/// A hook only tests set.") && tests.contains("mod more;") && tests.trim_end().ends_with('}'), "{tests}");
         assert_eq!(format!("{code}{tests}").len(), FILE.len(), "nothing lost or doubled");
+    }
+
+    #[test]
+    fn a_test_module_nested_in_an_inline_module_is_test_code_and_keeps_its_path() {
+        let src = "pub mod sha {\n    pub fn hex() -> u8 {\n        1\n    }\n\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn known() {\n            assert_eq!(super::hex(), 1);\n        }\n    }\n}\n";
+        let (code, tests) = split(src);
+        assert!(code.contains("pub fn hex") && !code.contains("mod tests") && code.trim_end().ends_with('}'), "{code}");
+        assert_eq!(test_fns(&tests).keys().collect::<Vec<_>>(), ["sha::tests::known"]);
+
+        // A fix to the module's code plus a changed test: the test changes, and on the base it goes
+        // back into the same module, after the base's code.
+        let head = src.replace("        1\n", "        2\n").replace("hex(), 1", "hex(), 2");
+        assert_eq!(changed_tests(&tests, &split(&head).1), ["sha::tests::known"]);
+        let (spliced, missing) = splice(&code, &head);
+        assert!(missing.is_empty());
+        assert_eq!(spliced, src.replace("hex(), 1", "hex(), 2"), "the base code with the head's test module in place");
+    }
+
+    #[test]
+    fn indented_cfg_test_items_count_at_any_depth_of_modules_and_only_there() {
+        let src = "mod a {\n  mod b {\n\t\t#[cfg(all(windows, test))]\n\t\tfn hook() {}\n\n\t\t#[cfg(test)]\n\t\tmod tests {\n\t\t\t#[test]\n\t\t\tfn deep() {}\n\t\t}\n  }\n}\n\npub struct S {\n    #[cfg(test)]\n    pub hits: u32,\n}\n\nimpl S {\n    #[cfg(test)]\n    pub(crate) fn probe(&self) {}\n\n    pub fn go(&self) {\n        #[cfg(test)]\n        self.probe();\n    }\n}\n";
+        let items = test_items(src);
+        assert_eq!(items.len(), 2, "{items:?}");
+        assert!(items.iter().all(|it| it.module == ["a", "b"]));
+        let (code, tests) = split(src);
+        assert!(!code.contains("hook") && !code.contains("deep"), "{code}");
+        assert!(code.contains("pub hits") && code.contains("fn probe") && code.contains("self.probe()"), "a field, a method and a statement stay: {code}");
+        assert_eq!(test_fns(&tests).keys().collect::<Vec<_>>(), ["a::b::tests::deep"]);
+        assert_eq!(format!("{code}{}", items.iter().map(|it| &src[it.start..it.end]).collect::<String>()).len(), src.len(), "nothing lost or doubled");
+        let (spliced, missing) = splice(&code, src);
+        assert!(missing.is_empty());
+        assert_eq!(normalized(&spliced), normalized(src), "each item back in module a::b: {spliced}");
+    }
+
+    #[test]
+    fn a_nested_test_module_goes_to_the_same_one_of_same_named_modules() {
+        let src = "#[cfg(unix)]\nmod imp {\n    pub fn f() {}\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn u() {}\n    }\n}\n#[cfg(windows)]\nmod imp {\n    pub fn f() {}\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn w() {}\n    }\n}\n";
+        let (code, _) = split(src);
+        assert_eq!(splice(&code, src), (src.to_string(), vec![]));
+    }
+
+    #[test]
+    fn tests_in_a_module_the_base_does_not_have_cannot_run_there() {
+        let base = "pub fn a() {}\n";
+        let head = "pub fn a() {}\n\nmod fresh {\n    #[cfg(test)]\n    mod tests {\n        #[test]\n        fn f() {}\n    }\n}\n";
+        let read = commits(vec![("c/src/lib.rs", base)], vec![("c/src/lib.rs", head)]);
+        let p = plan(&[change('M', Some("c/src/lib.rs"), "c/src/lib.rs")], &read).unwrap();
+        assert!(p.code_changed && p.tests.is_empty(), "{p:?}");
+        assert_eq!(p.unrunnable, [("c/src/lib.rs".to_string(), "fresh::tests::f".to_string())]);
+        assert_eq!(written(&p, "c/src/lib.rs"), Some(Some(base.as_bytes())), "the base keeps its code and gets no orphaned module");
+    }
+
+    #[test]
+    fn a_relative_target_dir_is_taken_from_the_current_directory() {
+        let (cwd, root) = (Path::new("/w/sub"), Path::new("/w"));
+        assert_eq!(target_dir(Some("t/custom".into()), cwd, root), Path::new("/w/sub/t/custom"));
+        assert_eq!(target_dir(Some("/abs".into()), cwd, root), Path::new("/abs"));
+        assert_eq!(target_dir(None, cwd, root), Path::new("/w/target"));
     }
 
     #[test]
@@ -1308,8 +1512,8 @@ mod tests {
     #[test]
     fn arguments_take_both_base_forms_and_refuse_unknown_flags() {
         let args = |a: &[&str]| parse_args(&a.iter().map(|s| s.to_string()).collect::<Vec<_>>());
-        assert_eq!(args(&["--base=HEAD~3"]).unwrap(), Args { base: "HEAD~3".into(), dry: false });
-        assert_eq!(args(&["--base", "v1", "--dry-run"]).unwrap(), Args { base: "v1".into(), dry: true });
+        assert_eq!(args(&["--base=HEAD~3"]).unwrap(), Args { base: "HEAD~3".into(), dry: false, share_target: false });
+        assert_eq!(args(&["--base", "v1", "--dry-run", "--share-target"]).unwrap(), Args { base: "v1".into(), dry: true, share_target: true });
         assert!(args(&["--dryrun"]).is_err() && args(&["--base"]).is_err() && args(&["--base="]).is_err() && args(&["--base", "--dry-run"]).is_err());
     }
 }

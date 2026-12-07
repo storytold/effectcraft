@@ -124,16 +124,22 @@ build used.
 
 ## A bug fix's test fails without the fix
 
-`cargo xtask red-check [--base REV] [--dry-run]` (also `--base=REV`) checks that a fix's new or
+`cargo xtask red-check [--base REV] [--dry-run] [--share-target]` (also `--base=REV`) checks that a fix's new or
 changed tests catch the bug. On a temporary worktree of the base tree (the merge-base of REV,
 default `origin/main`, and `HEAD`) it replaces the test code with the branch's: files under a
 `tests/` directory or named `tests.rs`, module files declared only for tests (`#[cfg(test)] mod
-x;`) and the modules below them, and in other Rust files every top-level `#[cfg(test)]` item (test
-modules and test-only hooks). The rest of the code stays as on the base. It runs only the `#[test]`
+x;`) and the modules below them, and in other Rust files every `#[cfg(test)]` item of a module
+(test modules and test-only hooks, at the top of the file or inside an inline `mod`, which it goes
+back into on the base). A `#[cfg(test)]` field, method or statement inside other code stays with
+that code. The rest of the code stays as on the base. It runs only the `#[test]`
 functions the branch adds or changes (attributes count, whitespace does not; a test a local macro
 generates is named by the first identifier of the call), each test binary on its own and by its
 exact path, first on `HEAD` and then on that tree, and prints how each did. `HEAD` and the base
-tree build in separate target directories, the base in `<target>/red-check-base`. The checkout
+tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
+workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
+the next build of the checkout would take the base tree's as up to date. `--share-target` builds
+the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
+there afterwards (a CI job). The checkout
 must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
 arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
 pruned and replaced by the next run.
