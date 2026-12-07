@@ -47,3 +47,13 @@ test-group = 'gpu'
 filter = 'binary_id(=effectcraft-export::it) & test(=roundtrip::prores_mov_roundtrip)'
 slow-timeout = { period = "60s", terminate-after = 2, on-timeout = "fail" }
 failure-output = "immediate"
+
+# For the pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`): a failed
+# test reruns once, and a pass on the rerun is reported as flaky in the JUnit file
+# (target/nextest/ci-retry/junit.xml) so it can be recorded, not hidden. Pushes to main and the
+# nightly keep the default profile, with no retries: main is where a flake shows up.
+[profile.ci-retry]
+retries = 1
+
+[profile.ci-retry.junit]
+path = "junit.xml"
