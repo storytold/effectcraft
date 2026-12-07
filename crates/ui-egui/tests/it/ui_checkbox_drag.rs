@@ -8,6 +8,8 @@ use serde_json::json;
 
 #[test]
 fn view_options_drag_checks_and_unchecks_neighbours() {
+    // Renders a screenshot when CHECKBOX_REVIEW_PNG is set.
+    let _device = crate::gpu_test::lock();
     let mut session = Session::default();
     session.prefs.disk.disk_cache_enabled = false;
     session.execute("comp.new", json!({"width":32,"height":32,"duration":1})).unwrap();
