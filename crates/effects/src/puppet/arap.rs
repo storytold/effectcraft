@@ -546,7 +546,7 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
     cur
 }
 
-/// The longer side of the mesh's bounding box.
+/// The similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …) with the edge targets.
 pub(super) fn similarity_system(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64], edges: &[EdgeTarget]) -> (Sparse, Vec<f64>) {
     let n = rest.len();
     let mut a = Sparse::new(2 * n);
@@ -598,6 +598,7 @@ pub(super) fn similarity_system(rest: &[[f64; 2]], tris: &[[usize; 3]], weights:
     (a, b)
 }
 
+/// The longer side of the mesh's bounding box.
 fn extent(rest: &[[f64; 2]]) -> f64 {
     let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
     for p in rest {
