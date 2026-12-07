@@ -51,7 +51,8 @@
       if (typeof fileOrUrl === "string") {
         return [name ?? fileOrUrl.split("/").pop(), new Uint8Array(await (await fetch(fileOrUrl)).arrayBuffer())];
       }
-      return [name ?? fileOrUrl.name, new Uint8Array(await fileOrUrl.arrayBuffer())];
+      // (a plain Blob has no name)
+      return [name ?? fileOrUrl.name ?? "untitled", new Uint8Array(await fileOrUrl.arrayBuffer())];
     };
     // The agent / test API: the desktop control channel as promises (docs/web.md).
     window.effectcraft = {
