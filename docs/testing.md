@@ -242,8 +242,8 @@ pruned and replaced by the next run.
   which read the clock are declared time-dependent. `crates/effects/tests/it/sim_golden.rs` pins
   exact pixel hashes of the simulation effects the GPU shares plans with (CC Rainfall … Card
   Wipe) at several settings, times, bit depths and resolutions, so any change to their CPU output
-  fails (re-pin with `SIM_GOLDEN_PRINT=1` after an intended change; pinned for aarch64 macOS,
-  with the hashes another macOS release's libm gives for unchanged code in `LIBM_VARIANTS`).
+  fails. `particle_golden.rs`, `gen_golden.rs` and `timewarp_golden.rs` do the same for the
+  particle, plan-drawn and Timewarp effects (see [Golden hashes](#golden-hashes)).
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped. Without them (or a codec a check needs) those checks
@@ -258,6 +258,44 @@ pruned and replaced by the next run.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
+
+## Golden hashes
+
+The CPU golden tests in `crates/effects/tests/it` hash each rendered frame's `f32` bits. The bits
+follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its own table in
+`crates/effects/tests/it/golden/<test>.<platform>.txt`:
+
+- `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). The table's
+  `# glibc <release>` line names the release it was rendered with, and the table applies only
+  under that release. On another glibc the tests check determinism only and print a note; on
+  GitHub Actions (`GITHUB_ACTIONS=true`) a different glibc fails instead, so the gate cannot
+  stop checking when its runner image moves. The gate runs these tests whenever a change can
+  affect `effectcraft-effects` (affected-only, see above) and on every full gate.
+- `macos-aarch64`: checked by the macOS legs after merge.
+
+On any other platform the tests only check that every case renders deterministically. A hash
+another libm release gives for unchanged code goes in `LIBM_VARIANTS`
+(`crates/effects/tests/it/golden.rs`, read by all four tests) instead of the table;
+`sim_golden.rs` says how to tell a libm difference from a change in the code.
+
+To re-pin after an intended change, write the new tables and commit them with the change.
+`GOLDEN_BLESS=1` (exactly `1`) makes the tests write this platform's tables instead of checking
+them; a case that renders one of its variants keeps its pinned hash, and a comment stays above
+its case.
+
+- macOS: `GOLDEN_BLESS=1 cargo test -p effectcraft-effects --test it golden` on an Apple-silicon
+  Mac.
+- Linux: the same command on x86_64 Linux whose glibc is the gate's (Ubuntu 24.04, glibc 2.39,
+  for example an `ubuntu:24.04` container on an x86_64 host). It records that glibc in the
+  tables. glibc picks some libm implementations by CPU feature, so a table blessed on one
+  machine is confirmed by the gate's runners: push, and the PR gate checks it, or run the full
+  gate on the branch with `gh workflow run ci.yml --ref <branch>`. A gate failure lists every
+  changed case with its new hash (`case: 0xnew (pinned 0xold)`), so a table can also be fixed
+  from the gate's log.
+- When the gate's runner image moves to a new glibc, re-pin the Linux tables the same way on that
+  release.
+
+Review a table diff like code: only the cases the change should affect may move.
 
 ## Looking at the interface without a window
 
