@@ -72,3 +72,10 @@ jobs:
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev
+      # The After Effects corpus (docs/testing.md), fetched and checked against corpus.lock, then
+      # cached under that pin. Required: a test whose project is missing fails instead of skipping.
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
