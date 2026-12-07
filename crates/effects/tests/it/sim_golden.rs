@@ -10,6 +10,10 @@
 //! `f32` bits) and compared with the pinned table (`golden/sim.<platform>.txt`): any change to the CPU output of these
 //! effects, however small, fails the test.
 //!
+//! A pinned hash can also pin a wrong frame, so the test also checks the same pass on every
+//! platform: each case's frame changes over time unless the case holds still by design
+//! ([`STILL`]), and no two parameter sets of a case render alike.
+//!
 //! The hashes are exact `f32` bit patterns, so they depend on the platform's libm (`sin`, `cos`,
 //! `powf`…): each platform the gates run on has its own table ([`crate::golden::PLATFORM`]).
 //! Elsewhere the test only checks that every case renders deterministically. A case whose frame
@@ -259,5 +263,69 @@ fn sim_effects_golden_hashes() {
     let got = hashes();
     // Deterministic: a second pass (warm simulation caches) renders the same frames.
     assert_eq!(got, hashes(), "simulation effects render deterministically");
+    // A pinned hash can pin a wrong frame: check the pass for frozen cases and sets that render alike first.
+    let mut bad = time_mismatches(&got);
+    bad.extend(alike_sets(&got));
+    assert!(bad.is_empty(), "{}", bad.join("\n"));
     check(&tables!("sim"), &got);
+}
+
+/// The cases that hold still over time by design (`id` or `id/set`): nothing in them reads the
+/// layer time, as in After Effects, where they move only through keyframes or animated layers.
+const STILL: &[&str] = &[
+    // Strands are a function of the parameters and the layer.
+    "ec.sim.cchair",
+    // Cards move with their gradient layers and multipliers only.
+    "ec.sim.carddance",
+    // The water surface and bottom layers carry the motion; the host's layers here are still.
+    "ec.sim.caustics",
+    // Transition Completion drives the wipe; only the jitter (sets 2 and 3) moves with time.
+    "ec.transition.cardwipe/0",
+    "ec.transition.cardwipe/1",
+    // Wireframe Front View draws the pieces at rest (its 32 bpc frame moves only by float noise).
+    "ec.sim.shatter/0",
+    // Render: Layer draws the unbroken part of the layer, which does not move.
+    "ec.sim.shatter/2",
+];
+
+/// The 8 bpc full-resolution hash of `id/set` at time `t` in `got`.
+fn hash_at(got: &[(String, u64)], id: &str, set: usize, t: f64) -> u64 {
+    let name = format!("{id}/{set}/8bpc/t{t}");
+    got.iter().find(|(n, _)| *n == name).unwrap_or_else(|| panic!("no case {name}")).1
+}
+
+/// A golden that pins the same frame at every time is only right for a still case: every other
+/// case changes its 8 bpc frame from t0.5 to t1.5, and the still ones repeat it. Returns the
+/// cases that break this.
+fn time_mismatches(got: &[(String, u64)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (id, sets) in cases() {
+        for si in 0..sets.len() {
+            let name = format!("{id}/{si}");
+            let still = STILL.iter().any(|s| *s == id || *s == name);
+            if (hash_at(got, id, si, 0.5) == hash_at(got, id, si, 1.5)) != still {
+                bad.push(format!(
+                    "{name}: {} but its frame {} from t0.5 to t1.5",
+                    if still { "still" } else { "animated" },
+                    if still { "changes" } else { "holds" }
+                ));
+            }
+        }
+    }
+    bad
+}
+
+/// Each parameter set of a case renders a frame of its own: a set equal to another one means
+/// one of its parameters (a map layer, say) does not reach the output. Returns the sets that
+/// render like an earlier one at t1.5.
+fn alike_sets(got: &[(String, u64)]) -> Vec<String> {
+    let mut bad = Vec::new();
+    for (id, sets) in cases() {
+        for j in 0..sets.len() {
+            if let Some(i) = (0..j).find(|&i| hash_at(got, id, i, 1.5) == hash_at(got, id, j, 1.5)) {
+                bad.push(format!("{id}: set {j} renders like set {i} at t1.5"));
+            }
+        }
+    }
+    bad
 }
