@@ -1,7 +1,8 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
+# main runs `cargo xtask ci`; a pull request runs `cargo xtask ci --affected` unless it is labelled
+# `full-ci`.
 on:
   push:
     branches: [main]
