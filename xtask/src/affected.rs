@@ -1,4 +1,4 @@
-//! `cargo xtask ci --affected [--base REV] [--dry-run]`: the CI gates, run only for the crates a
+//! `cargo xtask ci --affected [--lint|--tests] [--base REV] [--dry-run]`: the CI gates, run only for the crates a
 //! change can affect (docs/testing.md).
 //!
 //! 1. Changed files: everything that differs from the base (default: the merge-base with `main`),
@@ -9,7 +9,9 @@
 //! 3. Affected = those packages, every package that depends on them (transitively, through
 //!    normal and build dependencies) and every package that has one of them as a dev-dependency.
 //! 4. Workspace-wide inputs (root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, the toolchain
-//!    file, `clippy.toml`, `.config/nextest.toml`) fall back to the full `cargo xtask ci`.
+//!    file, `clippy.toml`, `.config/nextest.toml`, the CI workflow) fall back to the full `cargo xtask ci`.
+//!    So does a member's `Cargo.toml`: a feature or dependency edit there can change what Cargo's
+//!    feature unification builds for crates that do not depend on the member, with no `Cargo.lock` change.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,6 +19,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use crate::Leg;
 
 /// A workspace package, as far as change mapping cares.
 #[derive(Debug, Clone, Default)]
@@ -43,10 +47,18 @@ pub fn full_ci_reason(path: &str) -> Option<&'static str> {
         "clippy.toml" => Some("clippy.toml changed"),
         // Test selection and required runner versions apply to the whole workspace.
         ".config/nextest.toml" => Some("nextest configuration changed"),
+        // The gate's runner packages, environment and build settings live here.
+        ".github/workflows/ci.yml" => Some("CI workflow changed"),
         _ if path.starts_with(".cargo/") => Some(".cargo/ changed"),
         _ if path.starts_with("xtask/") => Some("xtask changed"),
         _ => None,
     }
+}
+
+/// A workspace member's manifest: its features and dependencies are unified across the workspace,
+/// so an edit can change how unrelated crates build and behave.
+fn member_manifest(path: &str, pkgs: &[Pkg]) -> bool {
+    pkgs.iter().any(|p| !p.dir.is_empty() && path.strip_prefix(p.dir.as_str()) == Some("/Cargo.toml"))
 }
 
 /// Files the `assets` check looks at (see `assets()` in main.rs).
@@ -106,6 +118,10 @@ pub fn plan(files: &[String], pkgs: &[Pkg]) -> Plan {
     for f in files {
         if let Some(why) = full_ci_reason(f) {
             plan.full = Some(format!("{why} ({f})"));
+            return plan;
+        }
+        if member_manifest(f, pkgs) {
+            plan.full = Some(format!("member Cargo.toml changed: features and dependencies unify across the workspace ({f})"));
             return plan;
         }
         plan.assets |= is_asset_related(f);
@@ -279,11 +295,14 @@ fn first_few(files: &[String]) -> String {
     s
 }
 
-/// One CI step: label and the cargo invocation (None = an in-process check).
+/// One CI step: label, the CI leg that runs it, and the cargo invocation (None = an in-process check).
 struct Step {
     label: String,
+    leg: Leg,
     cmd: Option<Command>,
     check: Option<Box<dyn Fn() -> Result<(), String>>>,
+    /// What an in-process check runs, for `--dry-run`.
+    shows: Vec<String>,
 }
 
 fn cargo(args: &[&str], pkgs: &[&String], tail: &[&str]) -> Command {
@@ -302,25 +321,45 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
 }
 
 fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
-    let mut v = vec![Step { label: "fmt".into(), cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
+    let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None, shows: vec![] }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
-        v.push(Step { label: "audio backend".into(), cmd: None, check: Some(Box::new(crate::audio_backend)) });
+        v.push(Step { label: "audio backend".into(), leg: Leg::Both, cmd: None, check: Some(Box::new(crate::audio_backend)), shows: vec![] });
         let n = aff.len();
-        v.push(Step { label: format!("clippy ({n})"), cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])), check: None });
+        // Clippy keeps the package selection: the lint leg's cache holds no workspace crates, so
+        // a workspace check would check every crate's test targets too, not fewer crates.
+        v.push(Step {
+            label: format!("clippy ({n})"),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])),
+            check: None,
+            shows: vec![],
+        });
         let (has_lib, doctests) = test_targets(plan, pkgs);
-        let selected: Vec<String> = aff.iter().map(|p| p.to_string()).collect();
-        v.push(Step { label: format!("tests ({n})"), cmd: None, check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))) });
+        let tests = crate::TestPlan {
+            packages: aff.iter().map(|p| p.to_string()).collect(),
+            dirs: aff.iter().filter_map(|a| pkgs.iter().find(|p| p.name == **a)).map(|p| p.dir.clone()).collect(),
+            nextest,
+            has_lib,
+            doctests,
+        };
+        v.push(Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows: tests.describe(), check: Some(Box::new(move || tests.run())) });
     }
-    v.push(Step { label: "pdf-deps".into(), cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
-    v.push(Step { label: "lock-patches".into(), cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
-    v.push(Step { label: "layers".into(), cmd: None, check: Some(Box::new(crate::layers)) });
+    v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))), shows: vec![] });
+    v.push(Step { label: "lock-patches".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))), shows: vec![] });
+    v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)), shows: vec![] });
     if plan.assets {
-        v.push(Step { label: "assets".into(), cmd: None, check: Some(Box::new(crate::assets)) });
+        v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)), shows: vec![] });
     }
     let wasm: Vec<&String> = aff.iter().copied().filter(|a| crate::layer_of(a).is_some_and(|l| l <= 4) || crate::WEB_CRATES.contains(&a.as_str())).collect();
     if !wasm.is_empty() {
-        v.push(Step { label: format!("wasm ({})", wasm.len()), cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])), check: None });
+        v.push(Step {
+            label: format!("wasm ({})", wasm.len()),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])),
+            check: None,
+            shows: vec![],
+        });
     }
     v
 }
@@ -339,7 +378,7 @@ fn summary(times: &[(String, Duration, bool)]) {
     eprintln!("  {:<16} {:>8}", "total", fmt_dur(total));
 }
 
-pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let rev = match args.iter().position(|a| a == "--base") {
         Some(i) => Some(args.get(i + 1).map(String::as_str).ok_or("--base needs a revision")?),
@@ -358,7 +397,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         let t = Instant::now();
-        let r = crate::ci();
+        let r = crate::ci(part);
         summary(&[("full ci".into(), t.elapsed(), r.is_ok())]);
         return r;
     }
@@ -367,11 +406,18 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     if !plan.unmapped.is_empty() {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
-    let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    let steps = steps(&plan, &pkgs, nextest);
+    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest()).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
-    println!("  steps: {}{}", labels.join(", "), if plan.assets { "" } else { " (assets skipped: no asset changes)" });
+    // Only a part that runs lint steps would have run the assets check.
+    let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
+    println!("  steps: {}{assets_note}", labels.join(", "));
     if dry {
+        for s in &steps {
+            let shows = s.cmd.iter().map(crate::shown).chain(s.shows.iter().cloned());
+            for line in shows {
+                println!("    {}: {line}", s.label);
+            }
+        }
         return Ok(());
     }
     let mut times = vec![];
@@ -467,13 +513,36 @@ mod tests {
     #[test]
     fn workspace_inputs_fall_back_to_full_ci() {
         let p = ws();
-        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml"] {
+        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml", ".github/workflows/ci.yml"] {
             let pl = plan(&files(&["crates/time/src/lib.rs", f]), &p);
             assert!(pl.full.is_some(), "{f}");
         }
-        // a crate manifest is not workspace-wide
-        assert_eq!(plan(&files(&["crates/time/Cargo.toml"]), &p).full, None);
         assert_eq!(full_ci_reason("docs/xtask.md"), None);
+        assert_eq!(full_ci_reason(".github/workflows/release.yml"), None);
+    }
+
+    #[test]
+    fn member_manifests_fall_back_to_full_ci() {
+        let p = ws();
+        // (changed files, full gate?)
+        let cases: &[(&[&str], bool)] = &[
+            (&["crates/time/Cargo.toml"], true),
+            (&["apps/effectcraft/Cargo.toml"], true),
+            (&["docs/gaps.md", "crates/svg/Cargo.toml"], true),
+            // a manifest that is no member's (a fixture, an example outside the workspace) is just a file
+            (&["crates/svg/tests/fixtures/Cargo.toml"], false),
+            (&["examples/plugins/posterize-bands/Cargo.toml"], false),
+            (&["crates/time/Cargo.toml.orig"], false),
+            (&["crates/time/src/lib.rs"], false),
+        ];
+        for (changed, full) in cases {
+            let pl = plan(&files(changed), &p);
+            assert_eq!(pl.full.is_some(), *full, "{changed:?}: {:?}", pl.full);
+            if *full {
+                let reason = pl.full.unwrap_or_default();
+                assert!(reason.starts_with("member Cargo.toml changed") && reason.contains("/Cargo.toml)"), "{reason}");
+            }
+        }
     }
 
     #[test]
@@ -658,30 +727,76 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         }
     }
 
+    fn test_plan(packages: &[&str], dirs: &[&str], nextest: bool, has_lib: bool) -> crate::TestPlan {
+        crate::TestPlan { packages: files(packages), dirs: files(dirs), nextest, has_lib, doctests: true }
+    }
+
+    fn args_of(c: &Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
     #[test]
     fn test_runner_keeps_dev_profile_target_selection_and_gpu_isolation() {
-        for packages in [vec![], files(&["effectcraft-gpu", "effectcraft-ui-egui"])] {
+        for packages in [vec![], vec!["effectcraft-gpu", "effectcraft-ui-egui"]] {
             for nextest in [false, true] {
-                let command = crate::test_command(&packages, nextest, true);
-                let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+                let args = args_of(&test_plan(&packages, &[], nextest, true).test_command(false));
                 assert!(!args.iter().any(|a| a == "--release" || a == "--profile"));
                 for target in ["--lib", "--bins", "--tests", "--no-fail-fast"] {
                     assert!(args.iter().any(|a| a == target));
                 }
-                assert_eq!(args.iter().any(|a| a == "--workspace"), packages.is_empty());
+                // nextest builds the whole workspace, as main does, and filters what runs.
+                assert_eq!(args.iter().any(|a| a == "--workspace"), nextest || packages.is_empty());
                 for package in &packages {
-                    assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == *package));
+                    assert_eq!(args.windows(2).any(|w| w[0] == "-p" && w[1] == *package), !nextest);
                 }
-                assert_eq!(args.windows(2).any(|w| w == ["-E", "not package(effectcraft-gpu)"]), nextest);
+                let filter = args.windows(2).find(|w| w[0] == "-E").map(|w| w[1].clone());
+                assert_eq!(filter.is_some(), nextest);
+                if let Some(f) = filter {
+                    assert!(f.ends_with("not package(effectcraft-gpu)"), "{f}");
+                    for package in &packages {
+                        assert!(f.contains(&format!("package(={package})")), "{f}");
+                    }
+                    assert_eq!(f.contains('|'), packages.len() > 1, "{f}");
+                }
                 assert_eq!(args.iter().any(|a| a == "--no-tests=pass"), nextest && !packages.is_empty());
             }
         }
     }
 
     #[test]
+    fn a_unit_record_asks_cargo_for_json_messages() {
+        for nextest in [false, true] {
+            let plan = test_plan(&["effectcraft-time"], &["crates/time"], nextest, true);
+            for (command, flag) in [
+                (plan.test_command(true), if nextest { "--cargo-message-format" } else { "--message-format" }),
+                (plan.doctest_command(true), "--message-format"),
+            ] {
+                let args = args_of(&command);
+                let at = args.windows(2).position(|w| w == [flag, "json-render-diagnostics"]);
+                // before any `--`, which would hand it to the test harness
+                assert!(at.is_some_and(|i| args.iter().position(|a| a == "--").is_none_or(|d| i < d)), "{args:?}");
+            }
+            assert!(!args_of(&plan.test_command(false)).iter().any(|a| a.contains("message-format")));
+        }
+    }
+
+    #[test]
+    fn doctests_build_like_the_tests_and_run_only_the_selection() {
+        // nextest: the workspace build, filtered by the doctest names' path prefix
+        let args = args_of(&test_plan(&["effectcraft", "effectcraft-time"], &["apps/effectcraft", "crates/time"], true, true).doctest_command(false));
+        let (apps, time) = (format!("apps{s}effectcraft{s}", s = std::path::MAIN_SEPARATOR), format!("crates{s}time{s}", s = std::path::MAIN_SEPARATOR));
+        assert_eq!(args, ["test", "--workspace", "--doc", "--no-fail-fast", "--", apps.as_str(), time.as_str()]);
+        // cargo test builds and runs the selection itself
+        let args = args_of(&test_plan(&["effectcraft-time"], &["crates/time"], false, true).doctest_command(false));
+        assert_eq!(args, ["test", "-p", "effectcraft-time", "--doc", "--no-fail-fast"]);
+        // the full gate runs every doctest
+        assert_eq!(args_of(&test_plan(&[], &[], true, true).doctest_command(false)), ["test", "--workspace", "--doc", "--no-fail-fast"]);
+    }
+
+    #[test]
     fn full_workspace_test_commands_keep_library_tests() {
         for nextest in [false, true] {
-            let command = crate::test_command(&[], nextest, false);
+            let command = test_plan(&[], &[], nextest, false).test_command(false);
             assert!(command.get_args().any(|a| a == "--workspace"));
             assert!(command.get_args().any(|a| a == "--lib"));
         }
@@ -724,12 +839,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             assert_eq!(plan.affected, set(&[name]));
             let (has_lib, doctests) = test_targets(&plan, &pkgs);
             assert_eq!((has_lib, doctests), (want_lib, want_doctests));
-            let selected = plan.affected.into_iter().collect::<Vec<_>>();
+            let selected = plan.affected.iter().map(String::as_str).collect::<Vec<_>>();
             for nextest in [false, true] {
-                let command = crate::test_command(&selected, nextest, has_lib);
-                let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-                assert_eq!(args.iter().any(|a| a == "--lib"), want_lib);
-                assert!(args.windows(2).any(|w| w == ["-p", name]));
+                let args = args_of(&test_plan(&selected, &[], nextest, has_lib).test_command(false));
+                // A workspace build always has a library; the filter picks the package's tests.
+                assert_eq!(args.iter().any(|a| a == "--lib"), want_lib || nextest);
+                if nextest {
+                    assert!(args.windows(2).any(|w| w[0] == "-E" && w[1].contains(&format!("package(={name})"))));
+                } else {
+                    assert!(args.windows(2).any(|w| w == ["-p", name]));
+                }
                 for target in ["--bins", "--tests", "--no-fail-fast"] {
                     assert!(args.iter().any(|a| a == target));
                 }
@@ -753,14 +872,29 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
         let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true);
         assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "wasm (1)"]);
-        let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
         assert!(!clippy.iter().any(|a| a == "--release" || a == "--profile"));
         assert!(clippy.windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         assert!(clippy.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
         assert!(args(7).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        // --dry-run shows the test commands: the workspace build, the three packages' tests, the
+        // translation report and the doctests of the two with doctests
+        let shows = s.get(3).map(|s| s.shows.join("\n")).unwrap_or_default();
+        assert!(shows.contains("nextest run --no-tests=pass --workspace"), "{shows}");
+        assert!(
+            shows.contains("'(package(=effectcraft) | package(=effectcraft-cli) | package(=effectcraft-ui-egui)) & not package(effectcraft-gpu)'"),
+            "{shows}"
+        );
+        assert!(shows.contains("missing_translations_report"), "{shows}");
+        assert!(shows.contains("test --workspace --doc --no-fail-fast -- apps/effectcraft/ apps/effectcraft-cli/ crates/ui-egui/"), "{shows}");
         // without nextest: one cargo test step; an asset change adds the assets check
         let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
+        // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
+        let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
+        assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
+        assert_eq!(part(crate::Part::Lint), ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "assets", "wasm (5)"]);
+        assert_eq!(part(crate::Part::All), labels(&s));
     }
 }

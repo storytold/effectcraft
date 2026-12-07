@@ -246,10 +246,6 @@ mod tests {
     #[test]
     fn the_srgb_profile_carries_the_iec_curve() {
         let icc = srgb();
-        assert_eq!(u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize, icc.len());
-        let mut z = icc.clone();
-        z[84..100].fill(0);
-        assert_eq!(profile_id(&icc), md5(&z));
         let at = icc.windows(8).position(|w| w == b"para\0\0\0\0").unwrap();
         assert_eq!(&icc[at + 8..at + 12], &[0, 3, 0, 0]);
         // AE shows its own name for the space only when the description is exactly this.

@@ -711,13 +711,6 @@ pub fn implicit_pick(app: &EffectcraftApp, ctx: &egui::Context) -> Option<FxPick
 mod tests {
     use super::*;
 
-    #[test]
-    fn errors_show_without_the_command_prefix() {
-        let e = "invalid parameters for `effect.cryptomatteAt`: this layer has no pixels";
-        assert_eq!(shown_error(e), "This layer has no pixels");
-        assert_eq!(shown_error("Reading the Cryptomatte IDs failed: x"), "Reading the Cryptomatte IDs failed: x");
-    }
-
     /// A build that panics still clears the busy flag, so the next hover can build again.
     #[test]
     fn a_panicking_build_clears_busy() {

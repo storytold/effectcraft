@@ -1,5 +1,5 @@
-//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Adobe Premiere Pro Project /
-//! Timeline Interchange… and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
+//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Timeline Interchange File…
+//! and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
 //! interchange formats Premiere reads and writes. Export writes Final Cut Pro XML (`.xml`) by
 //! default, which Premiere Pro imports (File ▸ Import); FCPXML, OpenTimelineIO and EDL on request.
 //! The native `.prproj` format has no public specification and is not read or written.
@@ -107,6 +107,8 @@ struct PrerenderCx {
     expr: Option<Arc<dyn effectcraft_render::ExprHost>>,
     accel: Option<Arc<dyn effectcraft_render::Accelerator>>,
     nested_switches: bool,
+    /// What each of a pre-render's two layer caches may hold (`Session::export_cache_budget`).
+    cache_budget: usize,
 }
 
 /// Render one layer to ProRes 4444 with alpha over its in–out span; `progress` as the exporter's.
@@ -149,6 +151,7 @@ fn prerender(
         caches: None,
         renderer: None,
         gpu_frames: None,
+        cache_budget: Some(cx.cache_budget),
     };
     let r = exporter.export(&job, progress)?;
     Ok(Prerendered { path: r.path, width: comp.width, height: comp.height, frame_rate: comp.frame_rate, duration: end - start })
@@ -191,6 +194,7 @@ fn export_timeline(s: &mut Session, p: &Value) -> Result<Value> {
         expr: s.expr.clone(),
         accel: s.accel.clone(),
         nested_switches: s.prefs.general.switches_affect_nested_comps,
+        cache_budget: s.export_cache_budget(),
     };
     // The pre-renders can take minutes: with `background` (the export dialog) they run as a job
     // in Window ▸ Progress instead of with the window waiting (#2269).
@@ -288,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
             "file.importTimeline",
-            "Adobe Premiere Pro Project...",
+            "Timeline Interchange File...",
             ["File", "Import"],
             None,
             "{path (.xml Final Cut Pro XML from Premiere Pro or .fcpxml .otio .edl .aaf .omf), format?: auto|xml|fcpxml|otio|edl|aaf|omf, edlFrameRate?: number}",

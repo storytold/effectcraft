@@ -6,7 +6,7 @@ use effectcraft_project::ParamUi;
 
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
 }
 
@@ -831,20 +831,16 @@ fn colorama(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let palette = if preset as usize == COLORAMA_PRESETS.len() - 1 { ColoramaPalette::parse(pr.s("outputCycle/palette")) } else { None }
         .unwrap_or_else(|| ColoramaPalette::preset(preset));
     let blend = 1.0 - pr.f("blend") as f32 / 100.0;
-    // Add Phase.
     let add = ctx.layer_param("inputPhase/addPhase", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true));
     let add_from = pr.e("inputPhase/addPhaseFrom");
     let add_mode = pr.e("inputPhase/addMode");
-    // Modify.
     let modify = pr.e("modify/modify");
     let modify_alpha = pr.b("modify/modifyAlpha");
     let change_empty = pr.b("modify/changeEmptyPixels");
-    // Pixel Selection.
     let match_mode = pr.e("pixelSelection/matchingMode");
     let key = pr.color("pixelSelection/matchingColor");
     let tol = (pr.f("pixelSelection/matchingTolerance") / 100.0) as f32;
     let soft = (pr.f("pixelSelection/matchingSoftness") / 100.0) as f32;
-    // Masking.
     let mask_mode = pr.e("masking/maskingMode");
     let mask = (mask_mode != 0).then(|| ctx.layer_param("masking/maskLayer", true).map(|o| crate::util::fit_layer(ctx, &b, &o, true))).flatten();
     let composite = pr.get("masking/compositeOverLayer").is_none_or(|v| v.as_bool());

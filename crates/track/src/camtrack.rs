@@ -100,10 +100,7 @@ impl CameraTracks {
         serde_json::to_string(self).unwrap_or_default()
     }
     pub fn from_json(s: &str) -> Option<CameraTracks> {
-        if s.trim().is_empty() {
-            return None;
-        }
-        serde_json::from_str(s).ok()
+        crate::json_or_none(s)
     }
     pub fn is_empty(&self) -> bool {
         self.frames == 0
@@ -344,21 +341,14 @@ impl CameraSolve {
         serde_json::to_string(self).unwrap_or_default()
     }
     pub fn from_json(s: &str) -> Option<CameraSolve> {
-        if s.trim().is_empty() {
-            return None;
-        }
-        serde_json::from_str(s).ok()
+        crate::json_or_none(s)
     }
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
     /// Frame index at a layer time (held at the ends).
     pub fn frame_at(&self, layer_time: f64) -> Option<usize> {
-        if self.frames.is_empty() || self.frame_duration <= 0.0 {
-            return None;
-        }
-        let i = ((layer_time - self.start) / self.frame_duration).round();
-        Some(i.clamp(0.0, (self.frames.len() - 1) as f64) as usize)
+        crate::frame_index(self.frames.len(), self.start, self.frame_duration, layer_time)
     }
     pub fn point(&self, id: u32) -> Option<&SolvedPoint> {
         self.points.iter().find(|p| p.id == id)

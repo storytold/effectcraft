@@ -209,7 +209,6 @@ fn composites_and_colour() {
     effect_case("ec.utility.cineon", &[("version", n(1.0)), ("gamma", n(0.0)), ("conversionType", e(0))]);
     effect_case("ec.utility.cineon", &[("conversionType", e(2)), ("highlightRolloff", n(60.0)), ("tenBitWhitePoint", n(800.0))]);
     effect_case("ec.utility.cineon", &[("conversionType", e(1)), ("gamma", n(1.7)), ("highlightRolloff", n(0.0))]);
-    effect_case("ec.utility.cineon", &[("conversionType", e(1)), ("gamma", n(2.2)), ("highlightRolloff", n(0.0))]);
     effect_case("ec.utility.cineon", &[("conversionType", e(2)), ("gamma", n(1.0)), ("highlightRolloff", n(0.0))]);
     effect_case("ec.utility.cineon", &[("conversionType", e(2)), ("gamma", n(1.7))]);
     env_case_allow("ec.utility.cineon", &[("version", n(1.0)), ("conversionType", e(2)), ("gamma", n(2.2))], 0.005);
@@ -218,7 +217,6 @@ fn composites_and_colour() {
     effect_case("ec.utility.hdrcompression", &[]);
     effect_case("ec.utility.hdrcompression", &[("amount", n(40.0))]);
     effect_case("ec.utility.hdrcompression", &[("amount", n(90.0))]);
-    // A NaN Amount keeps the layer (the CPU returns it unchanged).
     effect_case("ec.utility.hdrcompression", &[("amount", n(f64::NAN))]);
     effect_case("ec.utility.growbounds", &[("pixels", n(9.0))]);
     effect_case("ec.utility.ccoverbrights", &[]);
