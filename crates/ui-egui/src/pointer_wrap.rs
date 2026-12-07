@@ -100,7 +100,18 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         {
             // The OS may deliver the eventual button-up to another app. Explicitly
             // finish this scrub so focus returning cannot restart it or leave Undo merged.
-            raw.events.push(Event::PointerButton { pos: pos - state.offset, button, pressed: false, modifiers });
+            // It goes in as a real pointer position and is moved onto the drag line with the
+            // other events, after any warp acknowledgement in this frame has been rebased.
+            let real = raw
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => Some(*p),
+                    _ => None,
+                })
+                .unwrap_or(pos - state.offset);
+            raw.events.push(Event::PointerButton { pos: real, button, pressed: false, modifiers });
         }
         let touch = injected || raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
         let mut finished = lost_focus || touch;
@@ -108,7 +119,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
         if was_active && !touch {
             let ends = |e: &Event| match e {
                 Event::WindowFocused(false) => true,
-                Event::PointerButton { button: b, .. } => *b == button || *b == PointerButton::Primary,
+                Event::PointerButton { button: b, .. } => *b == button,
                 _ => false,
             };
             // Mouse capture can report leaving the client area mid-scrub. Keep the
@@ -121,7 +132,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                 match event {
                     Event::WindowFocused(false) => finished = true,
                     // A new press means the release was missed: no step to finish.
-                    Event::PointerButton { button: b, pressed: true, .. } if *b == button || *b == PointerButton::Primary => {
+                    Event::PointerButton { button: b, pressed: true, .. } if *b == button => {
                         finished = true;
                         break;
                     }
@@ -137,7 +148,7 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                     Event::PointerButton { pos, button: b, pressed, .. } => {
                         let at = *pos;
                         state.shift(pos);
-                        if !*pressed && (*b == button || *b == PointerButton::Primary) {
+                        if !*pressed && *b == button {
                             finished = true;
                         }
                         if finished && state.offset != Vec2::ZERO {
@@ -148,8 +159,10 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
                 }
             }
         }
-        finished =
-            finished || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerButton { button: PointerButton::Primary, .. }));
+        // Another button pressed or released while the gesture's own button stays down (Primary
+        // during a middle-button pan) does not end it.
+        finished = finished
+            || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)) || matches!(e, Event::PointerButton { button: b, .. } if *b == button));
         if !finished {
             if let Some(p) = restore
                 && !touch

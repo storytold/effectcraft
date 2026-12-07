@@ -512,3 +512,39 @@ fn viewer_drags_that_end_where_the_pointer_is_keep_stopping_at_the_screen_edge()
         rig.button(pos2(1599.0, press.y), PointerButton::Primary, false);
     }
 }
+
+#[test]
+fn losing_focus_in_the_frame_that_acknowledges_a_wrap_releases_where_the_drag_was_drawn() {
+    let mut s = Scrub::new();
+    s.begin();
+    s.move_to(pos2(799.0, 108.0));
+    let target = *s.warps.last().unwrap();
+    let value = s.value;
+    s.frame(vec![Event::PointerMoved(target), Event::WindowFocused(false)], false);
+    assert_eq!(s.value, value, "the release does not move the value by another monitor width");
+    let drawn = s.ctx.input(|i| i.pointer.latest_pos()).unwrap();
+    assert!(drawn.x > 700.0 && drawn.x < 800.0, "the release is where the drag was drawn: {drawn:?}");
+    s.frame(vec![], true);
+    assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), Some(target), "the next frame starts from the real pointer");
+}
+
+#[test]
+fn pressing_primary_during_a_wrapped_middle_button_pan_does_not_jump_the_view() {
+    use crate::state::Tool;
+    let (session, _) = viewer_session();
+    let mut rig = AppRig::new(session);
+    rig.app.ui.tool = Tool::Selection;
+    rig.step(vec![]);
+    let press = rig.at([320.0, 180.0]);
+    rig.step(vec![Event::PointerMoved(press)]);
+    rig.button(press, PointerButton::Middle, true);
+    rig.step(vec![Event::PointerMoved(press + vec2(14.0, 3.0))]);
+    rig.step(vec![Event::PointerMoved(press + vec2(40.0, 6.0))]);
+    let target = rig.step(vec![Event::PointerMoved(pos2(1599.0, press.y + 6.0))]).expect("the pan wraps");
+    rig.step(vec![Event::PointerMoved(target)]);
+    rig.step(vec![Event::PointerMoved(target + vec2(30.0, 0.0))]);
+    let before = rig.app.ui.viewer.pan[0];
+    rig.button(target + vec2(30.0, 0.0), PointerButton::Primary, true);
+    let after = rig.app.ui.viewer.pan[0];
+    assert!((after - before).abs() < 1.0, "pressing Primary with Middle held keeps the pan continuous: {before} -> {after}");
+}
