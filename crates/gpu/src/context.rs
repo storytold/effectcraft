@@ -1774,7 +1774,12 @@ impl GpuContext {
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
-        if !self.upload_staging.write(&self.device, &self.queue, img, &g.texture) {
+        // The copy's command buffer exists from finish until the submit right after it (#2746).
+        let staged = {
+            let _share = self.command_budget.take(0);
+            self.upload_staging.write(&self.device, &self.queue, img, &g.texture)
+        };
+        if !staged {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &g.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 bytemuck::cast_slice(&img.data),
@@ -1802,6 +1807,13 @@ impl GpuContext {
     #[cfg(test)]
     pub(crate) fn picture_entries(&self) -> usize {
         self.pictures.lock().map(|p| p.len()).unwrap_or_default()
+    }
+
+    /// Finishes and submits `enc`, a one-shot encoder of `passes` compute passes recorded outside
+    /// an [`Enc`], within the device-wide command buffer budget (#2746).
+    pub(crate) fn submit_counted(&self, enc: wgpu::CommandEncoder, passes: usize) -> wgpu::SubmissionIndex {
+        let _share = self.command_budget.take(passes);
+        self.queue.submit([enc.finish()])
     }
 
     /// The upload staging buffers (tests).

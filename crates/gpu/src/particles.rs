@@ -253,7 +253,7 @@ pub(crate) fn simulate(g: &GpuContext, req: &SimRequest) -> Option<Vec<SimPartic
         pass.dispatch_workgroups(n.div_ceil(64), 1, 1);
     }
     enc.copy_buffer_to_buffer(&next, 0, &read, 0, size);
-    g.queue.submit([enc.finish()]);
+    g.submit_counted(enc, 1);
     #[cfg(test)]
     DISPATCHES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if let (Some(d), Some(k)) = (&deferred, key) {
