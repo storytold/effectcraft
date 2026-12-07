@@ -2085,6 +2085,50 @@ fn old_parameter_names_still_resolve_in_expressions() {
     }
 }
 
+/// A project saved with the flat Curl Noise controls, opened through the migration (#4368):
+/// Displacement Amount (number 2) is 55 and Random Seed (number 10) is 12.
+fn old_curl_noise() -> Fx {
+    use effectcraft_project::Property;
+    let mut f = fx();
+    let spec = effectcraft_effects::find("ec.noise.curlnoise").unwrap();
+    let mut g = group_push(&mut f.p, |ids| effectcraft_effects::instantiate(spec, ids, "Curl Noise", [20.0, 20.0]));
+    g.children.clear();
+    let mut next = f.p.next_id;
+    let mut ids = Ids(&mut next);
+    let old: [(&str, &str, Value); 10] = [
+        ("view", "View", Value::Enum(1)),
+        ("displacementAmount", "Displacement Amount", Value::Scalar(55.0)),
+        ("scale", "Scale", Value::Scalar(42.0)),
+        ("rotation", "Rotation", Value::Scalar(30.0)),
+        ("offset", "Offset Turbulence", Value::Vec2([3.0, 4.0])),
+        ("complexity", "Complexity", Value::Scalar(5.0)),
+        ("evolution", "Evolution", Value::Scalar(90.0)),
+        ("steps", "Flow Steps", Value::Scalar(8.0)),
+        ("edgeBehavior", "Edge Behavior", Value::Enum(1)),
+        ("randomSeed", "Random Seed", Value::Scalar(12.0)),
+    ];
+    for (id, name, v) in old {
+        g.children.push(Property::new(ids.alloc(), id, name, v).into());
+    }
+    assert!(effectcraft_effects::migrate::upgrade_instance(spec, &mut g, &mut ids, [20.0, 20.0]));
+    f.p.next_id = next;
+    f.p.comp_mut(f.cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.push(g.into());
+    f
+}
+
+/// effect("Curl Noise")(n) of a flat project still reads the control that was number n, though
+/// the controls are in twirl-down groups now.
+#[test]
+fn old_curl_noise_indexed_reads_keep_their_controls() {
+    let f = old_curl_noise();
+    assert_close!(f.num("effect('Curl Noise')(2)", 0.0), 55.0);
+    assert_close!(f.num("effect('Curl Noise')(10)", 0.0), 12.0);
+    assert_close!(f.num("effect('Curl Noise')(8)", 0.0), 8.0);
+    assert_close!(f.num("effect('Curl Noise')(2).value", 0.0), 55.0);
+    // Through its group it is the same control.
+    assert_close!(f.num("effect('Curl Noise')('Output')('Displacement Amount')", 0.0), 55.0);
+}
+
 #[test]
 fn old_parameter_name_follows_the_parameter_expression() {
     let mut f = old_ball_action();

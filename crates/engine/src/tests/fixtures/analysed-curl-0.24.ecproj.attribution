@@ -1,0 +1,8 @@
+asset: analysed-curl-0.24.ecproj
+title: analysed-0.24.ecproj with a Curl Noise, in its 0.24.1 flat layout, between the Gaussian Blur and the Roto Brush
+author: barchukmov
+source: original work
+license: MIT OR Apache-2.0
+license-file: ../../../../../LICENSE-MIT
+added: 2026-12-03 by barchukmov
+notes: Made from analysed-0.24.ecproj (#4368) by inserting a Curl Noise instance as 0.24.1 writes one (its ten flat controls with 0.24.1's names, hints and flags; Displacement Amount 35, Scale 80, Evolution 45, Random Seed 7) above the Roto Brush, and giving the Roto Brush the Input Key that 0.24.1's key code gives this project. As with analysed-0.24.ecproj's key, it covers the 3D Camera Tracker above with its solve cleared (the stand-in solve is not one 0.24.1 keyed). Checked against v0.24.1's own roto::input_key, which also reproduces analysed-0.24.ecproj's saved key that way. Written as compact JSON. No media is needed.

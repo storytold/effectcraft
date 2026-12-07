@@ -9,7 +9,7 @@ use rayon::prelude::*;
 
 use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, layer_rect, lerp, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, col, file_ui, num, p, pct, popup, slider};
 
 fn bipolar() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -366,6 +366,42 @@ fn builtin_look(look: u32, c: [f32; 3]) -> [f32; 3] {
     }
 }
 
+/// Creative > Color Space: the encoding the look expects the image in. Linear encodes the image
+/// with the Rec. 709 curve before the look and decodes the result, so a look made for video
+/// applies to linear-light footage.
+pub const LUMETRI_LOOK_SPACES: [&str; 2] = ["Rec. 709", "Linear"];
+
+/// Rec. 709 OETF (linear to video), odd-extended below 0.
+fn rec709_encode(v: f32) -> f32 {
+    if v.abs() < 0.018 { 4.5 * v } else { v.signum() * (1.099 * v.abs().powf(0.45) - 0.099) }
+}
+
+/// The inverse of [`rec709_encode`].
+fn rec709_decode(v: f32) -> f32 {
+    if v.abs() < 0.081 { v / 4.5 } else { v.signum() * ((v.abs() + 0.099) / 1.099).powf(1.0 / 0.45) }
+}
+
+/// Parameter ids of one hue/saturation curve.
+struct HueCurveIds {
+    active: &'static str,
+    curve: &'static str,
+}
+
+const fn hue_curve(active: &'static str, curve: &'static str) -> HueCurveIds {
+    HueCurveIds { active, curve }
+}
+
+/// The hue/saturation curves: ids and curve name. After Effects also shows a colour Selector
+/// above each curve, an eyedropper that adds points to it; it is left out until the curve editor
+/// can add those points (#4368): a stored colour that changes nothing would only mislead.
+const HUE_CURVES: [(HueCurveIds, &str); 5] = [
+    (hue_curve("curves/hueSaturationCurves/hueVsSatActive", "curves/hueSaturationCurves/hueVsSat"), "Hue vs Sat"),
+    (hue_curve("curves/hueSaturationCurves/hueVsHueActive", "curves/hueSaturationCurves/hueVsHue"), "Hue vs Hue"),
+    (hue_curve("curves/hueSaturationCurves/hueVsLumaActive", "curves/hueSaturationCurves/hueVsLuma"), "Hue vs Luma"),
+    (hue_curve("curves/hueSaturationCurves/lumaVsSatActive", "curves/hueSaturationCurves/lumaVsSat"), "Luma vs Sat"),
+    (hue_curve("curves/hueSaturationCurves/satVsSatActive", "curves/hueSaturationCurves/satVsSat"), "Sat vs Sat"),
+];
+
 /// HSL Secondary's Show Mask styles.
 const HSL_MASK_STYLES: [&str; 3] = ["Color/Gray", "Color/Black", "White/Black"];
 
@@ -429,6 +465,66 @@ impl HslKey {
         }
         w
     }
+    /// A key around one colour picked with an eyedropper (Set / Add / Remove color); `None`
+    /// when none is picked (a transparent colour).
+    fn near(c: [f32; 4]) -> Option<HslKey> {
+        if c[3] <= 0.0 {
+            return None;
+        }
+        let (h, s, l) = rgb_to_hsl(c[0].clamp(0.0, 1.0), c[1].clamp(0.0, 1.0), c[2].clamp(0.0, 1.0));
+        Some(HslKey {
+            // A grey has no hue to key on.
+            hue: (s >= 0.05).then_some((h * 360.0, 15.0, 15.0)),
+            sat: Some((s - 0.15, s + 0.15, 0.1)),
+            luma: Some((l - 0.15, l + 0.15, 0.1)),
+        })
+    }
+}
+
+/// HSL Secondary's key: the H / S / L sliders, or the colours near Set color, plus those near
+/// Add color, minus those near Remove color.
+struct SecondaryKey {
+    sliders: HslKey,
+    set: Option<HslKey>,
+    add: Option<HslKey>,
+    remove: Option<HslKey>,
+}
+
+impl SecondaryKey {
+    fn from(ctx: &EffectCtx) -> SecondaryKey {
+        let pick = |id: &str| ctx.params.get(&format!("hslSecondary/key/{id}")).and_then(|v| HslKey::near(v.as_color()));
+        SecondaryKey { sliders: HslKey::from(ctx), set: pick("setColor"), add: pick("addColor"), remove: pick("removeColor") }
+    }
+    fn weight(&self, h: f32, s: f32, l: f32) -> f32 {
+        let mut w = self.set.as_ref().unwrap_or(&self.sliders).weight(h, s, l);
+        if let Some(k) = &self.add {
+            w = w.max(k.weight(h, s, l));
+        }
+        if let Some(k) = &self.remove {
+            w *= 1.0 - k.weight(h, s, l);
+        }
+        w
+    }
+}
+
+/// Whether the `Active` switch at `id` is on (missing = on).
+fn active(pr: &crate::Params, id: &str) -> bool {
+    pr.get(id).is_none_or(Value::as_bool)
+}
+
+/// White Balance's per-channel gains that make `c` neutral (keeping its luminance); `None` for
+/// a grey (no change) or a colour with a black channel.
+fn white_balance_gains(c: [f32; 4]) -> Option<[f32; 3]> {
+    if c[0] == c[1] && c[1] == c[2] {
+        return None;
+    }
+    let l = luminance(c[0], c[1], c[2]);
+    if c[..3].iter().any(|v| *v <= 1e-4) || l <= 1e-4 {
+        return None;
+    }
+    // No per-channel clamp: it would break the channel ratios and leave the picked colour tinted.
+    // The black-channel guard above bounds every gain (at most l / 1e-4).
+    Some([l / c[0], l / c[1], l / c[2]])
 }
 
 /// Color Grading: Basic Correction (input LUT, white balance, HDR range, tone, saturation),
@@ -436,7 +532,19 @@ impl HslKey {
 /// Color Wheels, HSL Secondary (key, refine, correction), Vignette, in that order.
 fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pr = ctx.params;
+    // The sections' Active switches.
+    let basic_on = active(pr, "basicCorrection/active");
+    let creative_on = active(pr, "creative/active");
+    let curves_on = active(pr, "curves/active");
+    let rgb_curves_on = curves_on && active(pr, "curves/rgbCurves/active");
+    let wheels_on = active(pr, "colorWheels/active");
     let hdr = pr.b("highDynamicRange");
+    let wb_gains = if basic_on { white_balance_gains(pr.color("basicCorrection/whiteBalance/whiteBalance")) } else { None };
+    // Creative > Color Space = Linear: the look sees the image encoded with the Rec. 709 curve.
+    let look_linear = pr.e("creative/colorSpace") == 1;
+    let hdr_range = if hdr { (pr.get("curves/rgbCurves/hdrRange").map(Value::as_f64).unwrap_or(100.0) / 100.0).max(0.01) as f32 } else { 1.0 };
+    let wheels_white = if hdr { (pr.get("colorWheels/hdrWhite").map(Value::as_f64).unwrap_or(100.0) / 100.0).max(0.01) as f32 } else { 1.0 };
+    let custom_lut = crate::utility::load_lut(pr.s("customGrade/customLayer"));
     let hdr_white = if hdr { (pr.get("basicCorrection/tone/hdrWhite").map(Value::as_f64).unwrap_or(100.0) / 100.0).max(0.01) as f32 } else { 1.0 };
     let hdr_spec = if hdr { (pr.f("basicCorrection/tone/hdrSpecular") / 100.0) as f32 } else { 0.0 };
     let input_lut = if pr.e("basicCorrection/inputLut") == 1 { crate::utility::load_lut(pr.s("basicCorrection/inputLutFile")) } else { None };
@@ -468,20 +576,25 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
         ]
     };
     let (cm, cr, cg, cb) = (curve("curveMaster"), curve("curveRed"), curve("curveGreen"), curve("curveBlue"));
-    let rgb_curves =
-        ["curves/rgbCurves/master", "curves/rgbCurves/red", "curves/rgbCurves/green", "curves/rgbCurves/blue"].map(|id| crate::color2::Curve::parse(pr.s(id)));
-    let hs = |id: &str, periodic: bool| OffsetCurve::parse(pr.s(&format!("curves/hueSaturationCurves/{id}")), periodic);
+    let rgb_curves = ["curves/rgbCurves/master", "curves/rgbCurves/red", "curves/rgbCurves/green", "curves/rgbCurves/blue"]
+        .map(|id| if rgb_curves_on { crate::color2::Curve::parse(pr.s(id)) } else { None });
+    // A hue/saturation curve counts only while its section and its own Active are on.
+    let hs = |id: &str, periodic: bool| {
+        let on = curves_on && active(pr, &format!("curves/hueSaturationCurves/{id}Active"));
+        if on { OffsetCurve::parse(pr.s(&format!("curves/hueSaturationCurves/{id}")), periodic) } else { None }
+    };
     let (hue_sat, hue_hue, hue_luma, luma_sat, sat_sat) =
         (hs("hueVsSat", true), hs("hueVsHue", true), hs("hueVsLuma", true), hs("lumaVsSat", false), hs("satVsSat", false));
     let any_hs = hue_sat.is_some() || hue_hue.is_some() || hue_luma.is_some() || luma_sat.is_some() || sat_sat.is_some();
     let ws = tint_offset(pr.color("colorWheels/shadowsWheel"));
     let wm = tint_offset(pr.color("colorWheels/midtonesWheel"));
     let wh_ = tint_offset(pr.color("colorWheels/highlightsWheel"));
-    let vig = pr.f("vignette/vignetteAmount") as f32;
+    let vig = if active(pr, "vignette/active") { pr.f("vignette/vignetteAmount") as f32 } else { 0.0 };
     let vmid = (pr.f("vignette/vignetteMidpoint") / 100.0) as f32;
     let vround = (pr.f("vignette/vignetteRoundness") / 100.0) as f32;
     let vfeather = (pr.f("vignette/vignetteFeather") / 100.0) as f32;
-    let sharpen = (pr.f("creative/adjustments/sharpen") / 100.0) as f32;
+    let sharpen = if creative_on { (pr.f("creative/adjustments/sharpen") / 100.0) as f32 } else { 0.0 };
+    // HSL Secondary.
     let sec = |id: &str, d: f64| pr.get(&format!("hslSecondary/{id}")).map(Value::as_f64).unwrap_or(d) as f32;
     let s_temp = sec("correction/temperature", 0.0) / 100.0;
     let s_tint = sec("correction/tint", 0.0) / 100.0;
@@ -489,20 +602,25 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s_sharpen = sec("correction/sharpen", 0.0) / 100.0;
     let s_sat = sec("correction/saturation", 100.0) / 100.0;
     let s_wheel = pr.get("hslSecondary/correction/correctionWheel").map(|v| tint_offset(v.as_color())).unwrap_or([0.0; 3]);
-    let show_mask = pr.b("hslSecondary/key/showMask");
+    let sec_on = active(pr, "hslSecondary/active");
+    let show_mask = sec_on && pr.b("hslSecondary/key/showMask");
     let sec_active = show_mask || s_temp != 0.0 || s_tint != 0.0 || s_contrast != 0.0 || s_sharpen != 0.0 || s_sat != 1.0 || s_wheel != [0.0; 3];
+    let sec_active = sec_on && sec_active;
     let (lx, ly, lw, lh) = layer_rect(ctx, &b);
     let w = b.img.width as usize;
     let (cx, cy) = (lx + lw * 0.5, ly + lh * 0.5);
-    map_colour(&mut b, |_, c| {
+    // Basic Correction: input LUT, white balance, exposure, contrast, tone, saturation. With
+    // High Dynamic Range the tone controls work on a range whose white is HDR White.
+    let basic = |c: [f32; 3]| -> [f32; 3] {
         let mut c = c;
         if let Some(l) = &input_lut {
             c = l.apply(c);
         }
-        // Basic Correction: white balance, exposure, contrast, tone, saturation. With High
-        // Dynamic Range the tone controls work on a range whose white is HDR White.
         if hdr_white != 1.0 {
             c = c.map(|v| v / hdr_white);
+        }
+        if let Some(g) = wb_gains {
+            c = [c[0] * g[0], c[1] * g[1], c[2] * g[2]];
         }
         if temp != 0.0 || tint != 0.0 {
             c = [c[0] * (1.0 + 0.25 * temp), c[1] * (1.0 - 0.25 * tint), c[2] * (1.0 - 0.25 * temp)];
@@ -530,13 +648,24 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
         if sat != 1.0 {
             c = c.map(|v| l + (v - l) * sat);
         }
+        c
+    };
+    map_colour(&mut b, |_, c| {
+        let mut c = c;
+        if basic_on {
+            c = basic(c);
+        }
         // Creative: the look, then the adjustments, all at Intensity.
         let has_look = look >= 2 || look_lut.is_some();
-        if intensity != 0.0 && (has_look || faded != 0.0 || vib != 0.0 || csat != 1.0 || st != [0.0; 3] || ht != [0.0; 3]) {
+        if creative_on && intensity != 0.0 && (has_look || faded != 0.0 || vib != 0.0 || csat != 1.0 || st != [0.0; 3] || ht != [0.0; 3]) {
+            let seen = if look_linear { c.map(rec709_encode) } else { c };
             let mut d = match &look_lut {
-                Some(lut) => lut.apply(c),
-                None => builtin_look(look, c),
+                Some(lut) => lut.apply(seen),
+                None => builtin_look(look, seen),
             };
+            if look_linear {
+                d = d.map(rec709_decode);
+            }
             if faded != 0.0 {
                 d = d.map(|v| v * (1.0 - 0.25 * faded) + 0.12 * faded);
             }
@@ -561,14 +690,18 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             c = [lerp(c[0], d[0], intensity), lerp(c[1], d[1], intensity), lerp(c[2], d[2], intensity)];
         }
         // Curves: tone sliders, RGB curves (master, then each channel), hue/saturation curves.
-        c = c.map(|v| tone_curve(v, cm[0], cm[1], cm[2]));
-        c = [tone_curve(c[0], cr[0], cr[1], cr[2]), tone_curve(c[1], cg[0], cg[1], cg[2]), tone_curve(c[2], cb[0], cb[1], cb[2])];
+        if curves_on {
+            c = c.map(|v| tone_curve(v, cm[0], cm[1], cm[2]));
+            c = [tone_curve(c[0], cr[0], cr[1], cr[2]), tone_curve(c[1], cg[0], cg[1], cg[2]), tone_curve(c[2], cb[0], cb[1], cb[2])];
+        }
+        // With High Dynamic Range the RGB curves span 0..HDR Range.
+        let eval = |cv: &crate::color2::Curve, v: f32| if hdr_range != 1.0 { cv.eval(v / hdr_range) * hdr_range } else { cv.eval(v) };
         if let Some(m) = &rgb_curves[0] {
-            c = c.map(|v| m.eval(v));
+            c = c.map(|v| eval(m, v));
         }
         for k in 0..3 {
             if let Some(cv) = &rgb_curves[k + 1] {
-                c[k] = cv.eval(c[k]);
+                c[k] = eval(cv, c[k]);
             }
         }
         if any_hs {
@@ -595,8 +728,9 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
         }
         // Color wheels.
-        if ws != [0.0; 3] || wm != [0.0; 3] || wh_ != [0.0; 3] {
-            let lt = luminance(c[0], c[1], c[2]).clamp(0.0, 1.0);
+        if wheels_on && (ws != [0.0; 3] || wm != [0.0; 3] || wh_ != [0.0; 3]) {
+            // With High Dynamic Range the tonal ranges span 0..HDR White.
+            let lt = (luminance(c[0], c[1], c[2]) / wheels_white).clamp(0.0, 1.0);
             let a = 1.0 - smoothstep(0.0, 0.5, lt);
             let z = smoothstep(0.5, 1.0, lt);
             let m = 1.0 - a - z;
@@ -608,7 +742,7 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     // HSL Secondary: key the graded colour, refine the matte, apply the correction through it.
     let mask = sec_active.then(|| {
-        let key = HslKey::from(ctx);
+        let key = SecondaryKey::from(ctx);
         let mut m = Plane::from_image(&b.img, |px| {
             let (c, a) = unpremul(px);
             if a <= 0.0 {
@@ -636,6 +770,13 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
         m
     });
     let style = pr.e("hslSecondary/key/maskStyle");
+    let sec_sharpen = if show_mask { 0.0 } else { s_sharpen };
+    let sharpening = sharpen != 0.0 || (sec_sharpen != 0.0 && mask.is_some());
+    // Custom Layer is the last group, so its grade comes after the sharpening too.
+    let custom_lut = custom_lut.as_ref();
+    let lut_now = if sharpening { None } else { custom_lut };
+    // Show Mask draws the matte, not the grade: no Custom Layer on it.
+    let lut_after = if sharpening && !show_mask { custom_lut } else { None };
     map_colour(&mut b, |i, c| {
         let mut c = c;
         if let Some(m) = &mask {
@@ -683,10 +824,13 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let k = if vig < 0.0 { 1.0 + vig * 0.2 * f } else { 1.0 };
             c = c.map(|v| if vig > 0.0 { v + (1.0 - v) * (vig * 0.2 * f).min(1.0) } else { v * k.max(0.0) });
         }
+        // Custom Layer: a final .cube grade (after the sharpening below, when there is any).
+        if let Some(l) = lut_now {
+            c = l.apply(c);
+        }
         c.map(|v| v.max(0.0))
     });
-    let sec_sharpen = if show_mask { 0.0 } else { s_sharpen };
-    if sharpen != 0.0 || (sec_sharpen != 0.0 && mask.is_some()) {
+    if sharpening {
         let luma = Plane::luma(&b.img);
         let blur = gauss_plane(&luma, 1.0 * b.scale, 1.0 * b.scale);
         b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
@@ -696,7 +840,11 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             let amount = sharpen + sec_sharpen * mask.as_ref().map(|m| m.data[i]).unwrap_or(0.0);
             let d = (luma.data[i] - blur.data[i]) * amount * 2.0;
-            *px = premul(c.map(|v| (v + d).max(0.0)), a);
+            let mut c = c.map(|v| (v + d).max(0.0));
+            if let Some(l) = lut_after {
+                c = l.apply(c).map(|v| v.max(0.0));
+            }
+            *px = premul(c, a);
         });
     }
     b
@@ -711,9 +859,12 @@ pub fn specs() -> Vec<EffectSpec> {
     let sat = || slider(0.0, 300.0, 0.0, 200.0, 1);
     let mut lum = vec![
         p("highDynamicRange", "High Dynamic Range", Value::Bool(false), ParamUi::Checkbox),
+        p("basicCorrection/active", "Active", Value::Bool(true), ParamUi::Checkbox),
         p("basicCorrection/inputLut", "Input LUT", Value::Enum(0), popup(&["None", "Custom"])),
         // A .cube file path (or the file's text) for Input LUT = Custom.
         p("basicCorrection/inputLutFile", "Input LUT File", Value::Str(String::new()), ParamUi::Text),
+        // The colour that should be neutral (any grey changes nothing).
+        p("basicCorrection/whiteBalance/whiteBalance", "White Balance", col(1.0, 1.0, 1.0), ParamUi::Color),
         p("basicCorrection/whiteBalance/temperature", "Temperature", num(0.0), wb()),
         p("basicCorrection/whiteBalance/tint", "Tint", num(0.0), wb()),
         p("basicCorrection/tone/exposure", "Exposure", num(0.0), slider(-7.0, 7.0, -5.0, 5.0, 2)),
@@ -725,8 +876,10 @@ pub fn specs() -> Vec<EffectSpec> {
         p("basicCorrection/tone/hdrWhite", "HDR White", num(100.0), slider(100.0, 10000.0, 100.0, 4000.0, 0)),
         p("basicCorrection/tone/hdrSpecular", "HDR Specular", num(0.0), tone()),
         p("basicCorrection/saturation", "Saturation", num(100.0), sat()),
+        p("creative/active", "Active", Value::Bool(true), ParamUi::Checkbox),
         p("creative/look", "Look", Value::Enum(0), popup(&LUMETRI_LOOKS)),
         p("creative/lookFile", "Look File", Value::Str(String::new()), ParamUi::Text),
+        p("creative/colorSpace", "Color Space", Value::Enum(0), popup(&LUMETRI_LOOK_SPACES)),
         p("creative/lookIntensity", "Intensity", num(100.0), slider(0.0, 200.0, 0.0, 200.0, 1)),
         p("creative/adjustments/fadedFilm", "Faded Film", num(0.0), slider(0.0, 150.0, 0.0, 100.0, 1)),
         p("creative/adjustments/sharpen", "Sharpen", num(0.0), bipolar()),
@@ -750,6 +903,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ("curves/curveBlueMidtones", "Blue Curve Midtones"),
         ("curves/curveBlueHighlights", "Blue Curve Highlights"),
     ];
+    lum.push(p("curves/active", "Active", Value::Bool(true), ParamUi::Checkbox));
     for (id, name) in CURVES {
         lum.push(p(id, name, num(0.0), bipolar()));
     }
@@ -758,22 +912,34 @@ pub fn specs() -> Vec<EffectSpec> {
     // means flat.
     let pts = |id: &'static str, name: &'static str, d: &str| p(id, name, Value::Str(d.into()), ParamUi::Hidden);
     lum.extend([
+        p("curves/rgbCurves/active", "Active", Value::Bool(true), ParamUi::Checkbox),
+        // The input range the RGB curves span with High Dynamic Range (100 = SDR white).
+        p("curves/rgbCurves/hdrRange", "HDR Range", num(100.0), slider(100.0, 10000.0, 100.0, 4000.0, 0)),
         pts("curves/rgbCurves/master", "RGB Curve", "0,0 1,1"),
         pts("curves/rgbCurves/red", "Red Curve", "0,0 1,1"),
         pts("curves/rgbCurves/green", "Green Curve", "0,0 1,1"),
         pts("curves/rgbCurves/blue", "Blue Curve", "0,0 1,1"),
-        pts("curves/hueSaturationCurves/hueVsSat", "Hue vs Sat", ""),
-        pts("curves/hueSaturationCurves/hueVsHue", "Hue vs Hue", ""),
-        pts("curves/hueSaturationCurves/hueVsLuma", "Hue vs Luma", ""),
-        pts("curves/hueSaturationCurves/lumaVsSat", "Luma vs Sat", ""),
-        pts("curves/hueSaturationCurves/satVsSat", "Sat vs Sat", ""),
     ]);
+    // Each hue/saturation curve: Active, the curve.
+    for (ids, name) in HUE_CURVES {
+        lum.extend([p(ids.active, "Active", Value::Bool(true), ParamUi::Checkbox), pts(ids.curve, name, "")]);
+    }
     lum.extend([
+        p("colorWheels/active", "Active", Value::Bool(true), ParamUi::Checkbox),
+        // The white the tonal ranges of the wheels span with High Dynamic Range (100 = SDR).
+        p("colorWheels/hdrWhite", "HDR White", num(100.0), slider(100.0, 10000.0, 100.0, 4000.0, 0)),
         p("colorWheels/shadowsWheel", "Shadows", grey(), ParamUi::Color),
         p("colorWheels/midtonesWheel", "Midtones", grey(), ParamUi::Color),
         p("colorWheels/highlightsWheel", "Highlights", grey(), ParamUi::Color),
         // HSL Secondary: key (hue centre / range / softness in degrees, saturation and
         // lightness bands in %), refine, correction.
+        p("hslSecondary/active", "Active", Value::Bool(true), ParamUi::Checkbox),
+        // Eyedropper keys (transparent = none picked): Set color keys the colours near it
+        // instead of the H / S / L sliders, Add color adds the colours near it, Remove color
+        // takes them out.
+        p("hslSecondary/key/setColor", "Set color", Value::Color([0.0; 4]), ParamUi::Color),
+        p("hslSecondary/key/addColor", "Add color", Value::Color([0.0; 4]), ParamUi::Color),
+        p("hslSecondary/key/removeColor", "Remove color", Value::Color([0.0; 4]), ParamUi::Color),
         p("hslSecondary/key/hueEnabled", "H", Value::Bool(true), ParamUi::Checkbox),
         p("hslSecondary/key/hueCenter", "Hue Center", num(0.0), ParamUi::Angle),
         p("hslSecondary/key/hueRange", "Hue Range", num(180.0), slider(0.0, 180.0, 0.0, 180.0, 1)),
@@ -797,10 +963,13 @@ pub fn specs() -> Vec<EffectSpec> {
         p("hslSecondary/correction/contrast", "Contrast", num(0.0), tone()),
         p("hslSecondary/correction/sharpen", "Sharpen", num(0.0), bipolar()),
         p("hslSecondary/correction/saturation", "Saturation", num(100.0), sat()),
+        p("vignette/active", "Active", Value::Bool(true), ParamUi::Checkbox),
         p("vignette/vignetteAmount", "Amount", num(0.0), slider(-5.0, 5.0, -5.0, 5.0, 2)),
         p("vignette/vignetteMidpoint", "Midpoint", num(50.0), pct()),
         p("vignette/vignetteRoundness", "Roundness", num(0.0), bipolar()),
         p("vignette/vignetteFeather", "Feather", num(50.0), pct()),
+        // A final grading layer from a .cube file (or its text), applied after the vignette.
+        p("customGrade/customLayer", "Custom Layer", Value::Str(String::new()), file_ui(&["cube"])),
     ]);
     vec![
         spec(
@@ -1103,5 +1272,217 @@ mod tests {
         assert!((o[0] - 0.1).abs() < 1e-3 && (o[2] - 0.9).abs() < 1e-3, "{o:?}");
         let o = run("ec.color.lumetri", &[("basicCorrection/inputLut", Value::Enum(1)), ("basicCorrection/inputLutFile", Value::Str(cube))], g).get(0, 0);
         assert!((o[0] - 0.1).abs() < 1e-3, "{o:?}");
+    }
+
+    /// #4368: the Color Grading controls After Effects has that were missing.
+    #[test]
+    fn lumetri_has_the_after_effects_switches_and_pickers() {
+        let spec = crate::find("ec.color.lumetri").unwrap();
+        let ids: Vec<&str> = spec.params.iter().map(|p| p.id).collect();
+        let pos = |id: &str| ids.iter().position(|i| *i == id).unwrap_or_else(|| panic!("{id} missing"));
+        // Each section's Active comes first in its group.
+        for (active, first) in [
+            ("basicCorrection/active", "basicCorrection/inputLut"),
+            ("creative/active", "creative/look"),
+            ("curves/active", "curves/curveMasterShadows"),
+            ("curves/rgbCurves/active", "curves/rgbCurves/master"),
+            ("colorWheels/active", "colorWheels/shadowsWheel"),
+            ("hslSecondary/active", "hslSecondary/key/setColor"),
+            ("vignette/active", "vignette/vignetteAmount"),
+        ] {
+            assert!(pos(active) < pos(first), "{active}");
+        }
+        assert!(pos("basicCorrection/whiteBalance/whiteBalance") < pos("basicCorrection/whiteBalance/temperature"));
+        assert!(pos("creative/look") < pos("creative/colorSpace") && pos("creative/colorSpace") < pos("creative/lookIntensity"));
+        assert!(pos("curves/rgbCurves/hdrRange") < pos("curves/rgbCurves/master"));
+        for c in ["hueVsSat", "hueVsHue", "hueVsLuma", "lumaVsSat", "satVsSat"] {
+            let curve = pos(&format!("curves/hueSaturationCurves/{c}"));
+            assert_eq!(pos(&format!("curves/hueSaturationCurves/{c}Active")), curve - 1);
+        }
+        // The curves' colour Selectors are left out: picking one adds points to its curve in
+        // After Effects, which the curve editor can't do yet, so they would change nothing.
+        let inert: Vec<&str> = ids.iter().copied().filter(|id| id.ends_with("Selector")).collect();
+        assert!(inert.is_empty(), "{inert:?}");
+        assert!(pos("colorWheels/hdrWhite") < pos("colorWheels/shadowsWheel"));
+        assert!(
+            pos("hslSecondary/key/setColor") < pos("hslSecondary/key/addColor") && pos("hslSecondary/key/removeColor") < pos("hslSecondary/key/hueEnabled")
+        );
+        assert_eq!(ids.last(), Some(&"customGrade/customLayer"));
+    }
+
+    #[test]
+    fn lumetri_active_switches_bypass_their_sections() {
+        let g = Image::filled(8, 8, [0.4, 0.3, 0.2, 1.0]);
+        let off = Value::Bool(false);
+        let cases: [(&str, (&str, Value)); 8] = [
+            ("basicCorrection/active", ("basicCorrection/tone/exposure", num(1.0))),
+            ("creative/active", ("creative/look", Value::Enum(7))),
+            ("curves/active", ("curves/curveMasterMidtones", num(50.0))),
+            ("curves/rgbCurves/active", ("curves/rgbCurves/master", s("0,0 0.5,0.75 1,1"))),
+            ("curves/hueSaturationCurves/hueVsLumaActive", ("curves/hueSaturationCurves/hueVsLuma", s("0,0.8 0.5,0.8"))),
+            ("colorWheels/active", ("colorWheels/midtonesWheel", col(0.9, 0.5, 0.5))),
+            ("hslSecondary/active", ("hslSecondary/correction/saturation", num(0.0))),
+            ("vignette/active", ("vignette/vignetteAmount", num(-3.0))),
+        ];
+        for (active, set) in cases {
+            let on = run("ec.color.lumetri", std::slice::from_ref(&set), g.clone());
+            assert!(!close(&on, &g, 1e-3), "{} does nothing", set.0);
+            let bypassed = run("ec.color.lumetri", &[set.clone(), (active, off.clone())], g.clone());
+            assert!(close(&bypassed, &g, 1e-5), "{active} off still applies {}", set.0);
+        }
+        // Creative off also drops Creative's Sharpen.
+        let img = ramp();
+        let sharp = [("creative/adjustments/sharpen", num(80.0))];
+        assert!(!close(&run("ec.color.lumetri", &sharp, img.clone()), &img, 1e-3));
+        assert!(close(&run("ec.color.lumetri", &[sharp[0].clone(), ("creative/active", off.clone())], img.clone()), &img, 1e-5));
+        // Curves off also bypasses its RGB and hue/saturation curves.
+        let rgb = run("ec.color.lumetri", &[("curves/rgbCurves/master", s("0,0 0.5,0.75 1,1")), ("curves/active", off)], g.clone());
+        assert!(close(&rgb, &g, 1e-5));
+    }
+
+    #[test]
+    fn lumetri_white_balance_neutralises_the_picked_colour() {
+        let warm = [0.8, 0.5, 0.3, 1.0];
+        let img = Image::filled(2, 2, warm);
+        let out = run("ec.color.lumetri", &[("basicCorrection/whiteBalance/whiteBalance", col(0.8, 0.5, 0.3))], img.clone()).get(0, 0);
+        assert!((out[0] - out[1]).abs() < 1e-4 && (out[1] - out[2]).abs() < 1e-4, "{out:?}");
+        // A grey pick changes nothing.
+        assert!(close(&run("ec.color.lumetri", &[("basicCorrection/whiteBalance/whiteBalance", col(0.3, 0.3, 0.3))], img.clone()), &img, 1e-5));
+        // A pick with one very weak channel still neutralises itself (the gain is not clamped).
+        let weak = [0.001, 1.0, 1.0, 1.0];
+        let out = run("ec.color.lumetri", &[("basicCorrection/whiteBalance/whiteBalance", col(0.001, 1.0, 1.0))], Image::filled(2, 2, weak)).get(0, 0);
+        assert!((out[0] - out[1]).abs() < 1e-3 && (out[1] - out[2]).abs() < 1e-3, "{out:?}");
+    }
+
+    #[test]
+    fn lumetri_look_color_space_and_hdr_ranges() {
+        let img = ramp();
+        let look = ("creative/look", Value::Enum(2));
+        let video = run("ec.color.lumetri", std::slice::from_ref(&look), img.clone());
+        let linear = run("ec.color.lumetri", &[look, ("creative/colorSpace", Value::Enum(1))], img.clone());
+        assert!(!close(&video, &linear, 1e-3));
+        // Rec. 709 encode / decode round-trips.
+        for v in [-0.5f32, 0.0, 0.01, 0.2, 1.0, 3.0] {
+            assert!((rec709_decode(rec709_encode(v)) - v).abs() < 1e-4, "{v}");
+        }
+        // With High Dynamic Range, HDR Range stretches the RGB curves over brighter values and
+        // HDR White the wheels' tonal ranges.
+        let bright = Image::filled(1, 1, [1.6, 1.6, 1.6, 1.0]);
+        let curve = [("highDynamicRange", Value::Bool(true)), ("curves/rgbCurves/master", s("0,0 0.5,0.25 1,1"))];
+        let sdr = run("ec.color.lumetri", &curve, bright.clone()).get(0, 0)[0];
+        let mut wide = curve.to_vec();
+        wide.push(("curves/rgbCurves/hdrRange", num(400.0)));
+        let hdr = run("ec.color.lumetri", &wide, bright.clone()).get(0, 0)[0];
+        assert!(hdr < sdr - 0.1, "{sdr} {hdr}");
+        let wheel = [("highDynamicRange", Value::Bool(true)), ("colorWheels/highlightsWheel", col(0.9, 0.5, 0.5))];
+        let a = run("ec.color.lumetri", &wheel, bright.clone()).get(0, 0);
+        let mut far = wheel.to_vec();
+        far.push(("colorWheels/hdrWhite", num(1000.0)));
+        let b = run("ec.color.lumetri", &far, bright).get(0, 0);
+        assert!(a[0] - a[1] > b[0] - b[1] + 0.05, "{a:?} {b:?}");
+    }
+
+    #[test]
+    fn lumetri_hsl_eyedroppers_set_add_and_remove_colours() {
+        let img = swatches();
+        let mask = |vals: &[(&str, Value)]| {
+            let mut v = vec![("hslSecondary/key/showMask", Value::Bool(true)), ("hslSecondary/key/maskStyle", Value::Enum(2))];
+            v.extend(vals.iter().cloned());
+            let m = run("ec.color.lumetri", &v, img.clone());
+            [m.get(0, 0)[0], m.get(1, 0)[0], m.get(2, 0)[0]]
+        };
+        let red = col(0.8, 0.1, 0.1);
+        let green = col(0.1, 0.8, 0.1);
+        assert_eq!(mask(&[("hslSecondary/key/setColor", red.clone())]), [1.0, 0.0, 0.0]);
+        assert_eq!(mask(&[("hslSecondary/key/setColor", red.clone()), ("hslSecondary/key/addColor", green.clone())]), [1.0, 1.0, 0.0]);
+        // The sliders key everything by default; Remove color takes green out.
+        assert_eq!(mask(&[("hslSecondary/key/removeColor", green)]), [1.0, 0.0, 1.0]);
+    }
+
+    #[test]
+    fn lumetri_custom_layer_applies_a_cube_last() {
+        let mut cube = String::from("LUT_3D_SIZE 2\n");
+        for bb in 0..2 {
+            for g in 0..2 {
+                for r in 0..2 {
+                    cube += &format!("{bb} {g} {r}\n");
+                }
+            }
+        }
+        let g = Image::filled(1, 1, [0.9, 0.2, 0.1, 1.0]);
+        let o = run("ec.color.lumetri", &[("customGrade/customLayer", Value::Str(cube))], g).get(0, 0);
+        assert!((o[0] - 0.1).abs() < 1e-3 && (o[2] - 0.9).abs() < 1e-3, "{o:?}");
+    }
+
+    /// The Custom Layer is the last group: Creative Sharpen comes before its grade, so a cube that
+    /// zeroes red leaves no red, even at a sharpened edge.
+    #[test]
+    fn lumetri_custom_layer_grades_after_the_sharpening() {
+        let mut cube = String::from(
+            "LUT_3D_SIZE 2
+",
+        );
+        for bb in 0..2 {
+            for g in 0..2 {
+                for _ in 0..2 {
+                    cube += &format!(
+                        "0 {g} {bb}
+"
+                    );
+                }
+            }
+        }
+        let mut edge = Image::filled(8, 8, [0.2, 0.2, 0.2, 1.0]);
+        for (i, px) in edge.data.iter_mut().enumerate() {
+            if i % 8 >= 4 {
+                *px = [0.8, 0.8, 0.8, 1.0];
+            }
+        }
+        let lut = ("customGrade/customLayer", Value::Str(cube));
+        let plain = run("ec.color.lumetri", &[lut.clone()], edge.clone());
+        let sharp = run("ec.color.lumetri", &[lut, ("creative/adjustments/sharpen", num(100.0))], edge);
+        assert!(plain.data.iter().zip(&sharp.data).any(|(a, b)| (a[1] - b[1]).abs() > 1e-3), "sharpened");
+        assert!(sharp.data.iter().all(|px| px[0].abs() < 1e-6), "{:?}", sharp.data);
+    }
+
+    /// #4368: a project saved before the new controls gets them at defaults that keep its look.
+    #[test]
+    fn lumetri_saved_before_the_new_controls_keeps_its_look() {
+        use effectcraft_project::build::Ids;
+        let spec = crate::find("ec.color.lumetri").unwrap();
+        let mut next = 1;
+        let mut g = crate::instantiate(spec, &mut Ids(&mut next), "Color Grading", [16.0, 8.0]);
+        let added = |id: &str| {
+            id.ends_with("active")
+                || id.ends_with("Active")
+                || id.ends_with("Color")
+                || id.contains("customGrade")
+                || ["basicCorrection/whiteBalance/whiteBalance", "creative/colorSpace", "curves/rgbCurves/hdrRange", "colorWheels/hdrWhite"].contains(&id)
+        };
+        fn strip(g: &mut effectcraft_project::PropGroup, pre: &str, added: &dyn Fn(&str) -> bool) {
+            g.children.retain(|c| !matches!(c, effectcraft_project::Node::Prop(p) if added(&format!("{pre}{}", p.match_id))));
+            g.children.retain(|c| !matches!(c, effectcraft_project::Node::Group(sg) if sg.match_id == "customGrade"));
+            for c in &mut g.children {
+                if let effectcraft_project::Node::Group(sg) = c {
+                    let p = format!("{pre}{}/", sg.match_id);
+                    strip(sg, &p, added);
+                }
+            }
+        }
+        strip(&mut g, "", &added);
+        let before = crate::flatten_params(&g, &mut |p| p.value.clone());
+        assert!(before.get("vignette/active").is_none() && before.get("hslSecondary/key/setColor").is_none());
+        assert!(crate::migrate::upgrade_instance(spec, &mut g, &mut Ids(&mut next), [16.0, 8.0]));
+        let after = crate::flatten_params(&g, &mut |p| p.value.clone());
+        for ps in spec.params.iter().filter(|ps| added(ps.id)) {
+            assert_eq!(after.get(ps.id), Some(&ps.default), "{}", ps.id);
+        }
+        // Rendering with the old parameter set (missing = defaults) and the upgraded one agree.
+        let img = ramp();
+        let render = |params: &crate::Params| {
+            let ctx = EffectCtx { params, time: 0.0, layer_size: [16.0, 8.0], seed: 1, adjustment: false, env: EffectEnv::default() };
+            lumetri(&ctx, Buf { img: img.clone(), offset: [0.0; 2], scale: 1.0 }).img
+        };
+        assert_eq!(render(&before).data, render(&after).data);
     }
 }

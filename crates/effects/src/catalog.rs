@@ -242,6 +242,18 @@ mod tests {
         };
         assert!(ok("ec.color.lumetri", &[]));
         assert!(!ok("ec.color.lumetri", &[("hslSecondary/correction/saturation", Value::Scalar(50.0))]));
+        // Every setting that turns the CPU's HSL Secondary pass on (Show Mask or a correction)
+        // keeps Color Grading on the CPU: the GPU kernel has no HSL Secondary.
+        for set in [
+            ("hslSecondary/key/showMask", Value::Bool(true)),
+            ("hslSecondary/correction/temperature", Value::Scalar(20.0)),
+            ("hslSecondary/correction/tint", Value::Scalar(20.0)),
+            ("hslSecondary/correction/contrast", Value::Scalar(20.0)),
+            ("hslSecondary/correction/sharpen", Value::Scalar(20.0)),
+            ("hslSecondary/correction/correctionWheel", Value::Color([0.7, 0.5, 0.5, 1.0])),
+        ] {
+            assert!(!ok("ec.color.lumetri", &[set.clone()]), "{}", set.0);
+        }
         assert!(!ok("ec.noise.addgrain", &[("preset", Value::Enum(2))]));
         // #1195: CC Particle World's motion trails (shutter samples) render on the CPU.
         {

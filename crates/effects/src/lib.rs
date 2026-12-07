@@ -1013,6 +1013,7 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("key", "Key"),
     ("refine", "Refine"),
     ("correction", "Correction"),
+    ("customGrade", "Custom Grade"),
     // Camera Lens Blur.
     ("irisProperties", "Iris Properties"),
     ("highlight", "Highlight"),
@@ -1048,6 +1049,12 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("blendWithOriginal", "Blend with Original"),
     ("colorMatching", "Color Matching"),
     ("maskingLayer", "Masking Layer"),
+    // Noise & Grain: Curl Noise.
+    ("inputNoise", "Input Noise"),
+    ("curlNoise", "Curl Noise"),
+    ("curlGeneration", "Curl Generation"),
+    ("flowOptions", "Flow Options"),
+    ("output", "Output"),
     // Time: Timewarp.
     ("tuning", "Tuning"),
     ("motionBlur", "Motion Blur"),
@@ -1524,6 +1531,8 @@ pub const TIME_DEPENDENT: &[&str] = &[
     "ec.noise.removegrain",
     "ec.noise.noisealpha",
     "ec.noise.noisehlsauto",
+    // Curl Noise's Speed and Turbulence Speed drift and evolve the noise with the layer time.
+    "ec.noise.curlnoise",
     "ec.obsolete.lightning",
     "ec.text.timecode",
     "ec.text.numbers",
