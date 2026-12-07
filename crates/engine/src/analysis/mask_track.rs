@@ -13,7 +13,7 @@
 //! Points** effect on the layer (created on first use), from which Extract & Copy Face
 //! Measurements (`track.extractFaceMeasurements`) derives a keyed **Face Measurements** effect.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::{Keyframe, ShapePath, Value};
@@ -24,6 +24,7 @@ use effectcraft_track as trk;
 use effectcraft_track::fit::Model;
 use serde::{Deserialize, Serialize};
 
+use crate::analysis::job::{Job, Shared};
 use crate::tracking::{Direction, TrackProgress, lock, source_frame};
 use crate::{Event, Session};
 
@@ -159,30 +160,16 @@ pub fn outline_path(poly: &[[f64; 2]], n: usize, like: &ShapePath) -> ShapePath 
 /// One tracked frame: (layer time, comp time, mask path, face landmarks for Detailed Features).
 type MaskFrame = (Tick, Tick, ShapePath, Option<[[f64; 2]; trk::face::N]>);
 
-#[derive(Default)]
-pub struct MaskTrackShared {
-    pub cancel: AtomicBool,
-    pub state: Mutex<TrackProgress>,
-    frames: Mutex<Vec<MaskFrame>>,
-}
+/// The tracked frames are the job's results.
+pub type MaskTrackShared = Shared<TrackProgress, Mutex<Vec<MaskFrame>>>;
 
 /// A running (or finished, not yet polled) mask track.
-pub struct MaskTrackJob {
-    pub shared: Arc<MaskTrackShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    pub comp: ItemId,
-    pub layer: LayerId,
+pub type MaskTrackJob = Job<TrackProgress, Mutex<Vec<MaskFrame>>, MaskInfo>;
+
+/// The mask a [`MaskTrackJob`] tracks, and which way.
+pub struct MaskInfo {
     pub mask: Uid,
     pub direction: Direction,
-}
-
-impl MaskTrackJob {
-    pub fn is_finished(&self) -> bool {
-        lock(&self.shared.state).finished
-    }
-    pub fn progress(&self) -> TrackProgress {
-        lock(&self.shared.state).clone()
-    }
 }
 
 /// What the worker needs, detached from the session.
@@ -228,7 +215,7 @@ async fn run_work(w: MaskWork, shared: &MaskTrackShared) {
     }
     let mut tracker = trk::mask::MaskTracker::new(w.method.model(), flatten(&w.path, 8), &trk::Frame { img: &first.0, offset: first.1 });
     let mut path = w.path.clone();
-    lock(&shared.frames).push((layer.layer_time(w.times[0]), w.times[0], path.clone(), None));
+    lock(&shared.out).push((layer.layer_time(w.times[0]), w.times[0], path.clone(), None));
     let mut next = if w.times.len() > 1 { frame_at(w.times[1]).await } else { None };
     for k in 1..w.times.len() {
         if shared.cancel.load(Ordering::Relaxed) {
@@ -251,7 +238,7 @@ async fn run_work(w: MaskWork, shared: &MaskTrackShared) {
             break;
         };
         path = transform_path(&path, &step.motion);
-        lock(&shared.frames).push((layer.layer_time(w.times[k]), w.times[k], path.clone(), None));
+        lock(&shared.out).push((layer.layer_time(w.times[k]), w.times[k], path.clone(), None));
         let mut s = lock(&shared.state);
         s.done = k as u64;
         s.elapsed = t0.elapsed().as_secs_f64();
@@ -285,7 +272,7 @@ async fn run_face<F: std::future::Future<Output = Option<(Arc<effectcraft_raster
     };
     let key = |fit: &trk::face::FaceFit| (outline_path(&fit.outline, 16, &w.path), detailed.then_some(fit.landmarks));
     let (path, pts) = key(&fit);
-    lock(&shared.frames).push((layer.layer_time(w.times[0]), w.times[0], path, pts));
+    lock(&shared.out).push((layer.layer_time(w.times[0]), w.times[0], path, pts));
     let mut next = if w.times.len() > 1 { frame_at(w.times[1]).await } else { None };
     for k in 1..w.times.len() {
         if shared.cancel.load(Ordering::Relaxed) {
@@ -308,7 +295,7 @@ async fn run_face<F: std::future::Future<Output = Option<(Arc<effectcraft_raster
             break;
         };
         let (path, pts) = key(&fit);
-        lock(&shared.frames).push((layer.layer_time(w.times[k]), w.times[k], path, pts));
+        lock(&shared.out).push((layer.layer_time(w.times[k]), w.times[k], path, pts));
         let mut s = lock(&shared.state);
         s.done = k as u64;
         s.elapsed = t0.elapsed().as_secs_f64();
@@ -400,27 +387,10 @@ impl Session {
             let MaskWork { comp, layer, path, method, times, .. } = work;
             return self.offload_analysis(crate::offload::WorkerJob::MaskTrack { comp, layer, mask, direction, path, method, times });
         }
-        let wait = wait || cfg!(target_arch = "wasm32");
         let levels = self.prefs.general.undo_levels as usize;
         self.history.record("Track Mask", self.project.clone(), levels);
-        let shared = Arc::new(MaskTrackShared::default());
-        let (comp, layer) = (work.comp, work.layer);
-        let thread = if wait {
-            crate::offload::run_or_queue({
-                let sh = shared.clone();
-                async move { run_work(work, &sh).await }
-            });
-            None
-        } else {
-            let sh = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("mask-track".into())
-                    .spawn(move || effectcraft_render::passes::block_on(run_work(work, &sh)))
-                    .map_err(|e| e.to_string())?,
-            )
-        };
-        self.mask_job = Some(MaskTrackJob { shared, thread, comp, layer, mask, direction });
+        let job = MaskTrackJob::new(work.comp, work.layer, MaskInfo { mask, direction });
+        self.mask_job = Some(job.start("mask-track", wait, |sh| async move { run_work(work, &sh).await })?);
         self.poll_mask_track();
         Ok(())
     }
@@ -429,7 +399,7 @@ impl Session {
     /// Frontends call this every frame while tracking.
     pub fn poll_mask_track(&mut self) -> bool {
         let Some(job) = &self.mask_job else { return false };
-        let frames = std::mem::take(&mut *lock(&job.shared.frames));
+        let frames = std::mem::take(&mut *lock(&job.shared.out));
         let finished = job.is_finished();
         let changed = !frames.is_empty();
         if changed {
@@ -441,11 +411,7 @@ impl Session {
             }
             self.bump();
         }
-        if finished && let Some(mut job) = self.mask_job.take() {
-            if let Some(t) = job.thread.take() {
-                let _ = t.join();
-            }
-            let st = job.progress();
+        if finished && let Some((_, st)) = Job::finish(&mut self.mask_job) {
             let msg = match (&st.error, st.cancelled) {
                 (Some(e), _) => format!("Mask tracking stopped: {e}"),
                 (None, true) => format!("Mask tracking stopped after {} frame(s)", st.done),
