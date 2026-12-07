@@ -4,7 +4,7 @@
 cargo test --workspace     # everything
 cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
-cargo xtask ci --lint      # only the checks that build no tests (CI's `lint` leg); --tests: the rest
+cargo xtask ci --lint      # every check except running the tests (CI's `lint` leg); --tests: the tests
 ```
 
 The After Effects test projects of `crates/aep` are not in the repository; without them the
@@ -54,14 +54,16 @@ or `cargo nextest run -p <crate> -E 'binary(it) and test(/^<module>::/)'`.
 
 ## Affected-only CI
 
-Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
-full `cargo xtask ci`, which is also the required check before a release and what affected mode
-falls back to when a workspace-wide input changed. `--tests` (audio backend and tests) and `--lint`
-(every other check) split the gates in two; both flags combine with `--affected`. CI runs `--lint` on
-the `lint` leg (affected-only on pull requests) and every test on six `test <k>/6` legs: shards 1-5
-split the nextest tests by name hash, shard 6 runs the audio-backend probe, the GPU library suite, the
-translation report and the doctests. A Markdown-only pull request still runs them: tests read `README.md` and `docs/effects.md`.
+Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request CI
+runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the full
+`cargo xtask ci`, which is also the required check before a release and what affected mode falls
+back to when a workspace-wide input changed. `--tests` (the tests) and `--lint` (every other check;
+clippy still checks the test targets) split the gates in two; both run the audio backend check
+first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` leg (affected-only
+on pull requests) and every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by
+name hash, shard 6 runs the audio-backend probe, the GPU library suite, the translation report and
+the doctests. A Markdown-only pull request still runs them: tests read `README.md` and
+`docs/effects.md`.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -97,6 +99,11 @@ Limits: a crate that reads a repo file at run time through a path that is not a 
 sources is not detected, and building a subset of packages can unify features differently from the
 whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
+
+Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
+rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
+nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
+for a stale cached crate, so a failure that shows only there may be one.
 
 ## What the tests cover
 

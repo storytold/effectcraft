@@ -572,8 +572,9 @@ fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, Strin
 
 type Stage = fn() -> Result<(), String>;
 
-/// Which gate steps `cargo xtask ci` runs: `--lint` the checks that build no tests (CI's `lint` leg),
-/// `--tests` the audio backend check and the tests (the `gate` leg), neither of them everything.
+/// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
+/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
+/// of them everything. Both run the audio backend check first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     All,
@@ -591,34 +592,41 @@ impl Part {
         }
     }
 
-    /// Whether this part runs the step labelled `label` ("tests (3)" is a tests step).
-    pub fn runs(self, label: &str) -> bool {
-        let tests = label == "audio backend" || label == "tests" || label.starts_with("tests (");
+    /// Whether this part runs a step of `leg`.
+    pub fn runs(self, leg: Leg) -> bool {
         match self {
             Part::All => true,
-            Part::Lint => !tests,
-            Part::Tests => tests,
+            Part::Lint => leg != Leg::Tests,
+            Part::Tests => leg != Leg::Lint,
         }
     }
 }
 
+/// The CI leg a gate step belongs to: `Tests` runs on `gate`, `Lint` on `lint`, `Both` on each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leg {
+    Lint,
+    Tests,
+    Both,
+}
+
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part) -> Result<(), String> {
-    let stages: [(&str, Stage); 9] = [
-        ("audio backend", audio_backend),
-        ("fmt", || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", tests),
-        ("pdf-deps", || pdf_deps::run(&root())),
-        ("lock-patches", || lock_patches::run(&root())),
-        ("layers", layers),
-        ("assets", assets),
-        ("wasm", wasm),
+    let stages: [(&str, Leg, Stage); 9] = [
+        ("audio backend", Leg::Both, audio_backend),
+        ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
+        ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("tests", Leg::Tests, tests),
+        ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
+        ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
+        ("layers", Leg::Lint, layers),
+        ("assets", Leg::Lint, assets),
+        ("wasm", Leg::Lint, wasm),
     ];
     let failed: Vec<&str> = stages
         .iter()
-        .filter(|(name, _)| part.runs(name))
-        .filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
+        .filter(|(_, leg, _)| part.runs(*leg))
+        .filter_map(|(name, _, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
         .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
