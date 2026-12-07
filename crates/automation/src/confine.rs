@@ -258,10 +258,11 @@ impl Confinement {
     /// The entry at `path` itself (its folder resolved, its own name kept) is inside a write root.
     /// A file write may replace that entry instead of writing through it (a temporary file renamed
     /// over it), so a link in a read root that leads into a write root does not make its own place
-    /// writable. A folder is written into, not replaced.
+    /// writable. A folder is written into, not replaced; a link to a folder is not a folder (a
+    /// file write renames over the link itself).
     fn check_own_place(&self, path: &str) -> Result<()> {
         let p = Path::new(path);
-        if p.is_dir() {
+        if p.symlink_metadata().is_ok_and(|m| m.is_dir()) {
             return Ok(());
         }
         let entry = p.parent().and_then(resolve).zip(p.file_name()).map(|(dir, name)| dir.join(name));
@@ -815,7 +816,7 @@ fn looks_like_path(s: &str) -> bool {
 /// Whether `s` is written as an absolute place: a root, `~`, a drive or a `file:` URL.
 fn looks_absolute(s: &str) -> bool {
     let t = s.trim();
-    let drive = t.len() > 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
+    let drive = t.len() >= 2 && t.as_bytes().get(1) == Some(&b':') && t.as_bytes().first().is_some_and(u8::is_ascii_alphabetic);
     t.starts_with('/') || t.starts_with('\\') || t.starts_with('~') || drive || t.to_ascii_lowercase().starts_with("file:")
 }
 
@@ -1221,7 +1222,7 @@ mod tests {
     }
 
     /// The app's own writes replace the entry at the path (a temporary file renamed over it), so
-    /// a link in a read root that leads to a file in a write root is not written: the new file
+    /// a link in a read root that leads to a file or folder in a write root is not written: the new file
     /// would land in the read root. A link inside the write root still is.
     #[cfg(unix)]
     #[test]
@@ -1240,6 +1241,12 @@ mod tests {
         assert!(services.write_file(&link.to_string_lossy(), b"new").is_err());
         assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the link in the read root is left as it was");
         services.write_file(&write.join("alias.png").to_string_lossy(), b"new").unwrap();
+        // A link to a folder is replaced by a file write just the same.
+        std::fs::create_dir_all(write.join("dir")).unwrap();
+        let dir_link = read.join("dir_link");
+        std::os::unix::fs::symlink(write.join("dir"), &dir_link).unwrap();
+        assert!(services.write_file(&dir_link.to_string_lossy(), b"new").is_err());
+        assert!(std::fs::symlink_metadata(&dir_link).unwrap().file_type().is_symlink(), "the folder link in the read root is left as it was");
     }
 
     /// Writes that don't go through the file services (Save As, a timeline export's staging
@@ -1334,7 +1341,7 @@ mod tests {
 
         // 4: a template name is let through, a drive, home or `file:` form is checked as a path.
         for id in ["render.preRender", "file.createProxy"] {
-            for bad in ["C:evil", "~evil", "file:evil"] {
+            for bad in ["C:evil", "C:", "~evil", "file:evil"] {
                 assert!(c.check_command(id, &json!({"output": bad})).is_err(), "{id} output={bad}");
             }
             assert!(c.check_command(id, &json!({"output": "[compName]_out"})).is_ok(), "{id} template name");
