@@ -454,6 +454,10 @@ pub(crate) static HANDED: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
 /// again (tests: letting them go then).
 #[cfg(test)]
 pub(crate) static HELD: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+/// Run on the requesting thread before a request asks the store again (tests: holding one
+/// request's next round until another request is done with its planes).
+#[cfg(test)]
+pub(crate) static RETRYING: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn run_hook(hooks: &Mutex<Vec<(String, Hook)>>, path: &str) {
@@ -552,6 +556,8 @@ impl PlaneStore {
                 Step::Again { retry: true } if retries >= RETRIES => break,
                 Step::Again { retry } => retries += u32::from(retry),
             }
+            #[cfg(test)]
+            run_hook(&RETRYING, path);
         }
         copy(path, source, index, want, self.live(path))
     }
