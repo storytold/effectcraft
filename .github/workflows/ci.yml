@@ -1,10 +1,14 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
+# main runs `cargo xtask ci`; a pull request runs `cargo xtask ci --affected` unless it is labelled
+# `full-ci`. Every night the gate runs a cold build: the safety net for the workspace crates it
+# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 4 * * *"
   pull_request:
   workflow_dispatch:
 
@@ -21,7 +25,42 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # Pull requests run the gates for the crates the change can affect (docs/testing.md, "Affected-only CI"),
+      # against the base parent of the PR's merge commit. Pushes to main and the `full-ci` label run everything.
+      # The gate leg builds and runs the tests (`--tests`); the `lint (<os>)` leg beside it runs the other
+      # checks (`--lint`: fmt, clippy, pdf-deps, lock-patches, layers, assets, wasm), so together they are
+      # `cargo xtask ci`.
+      command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1'
+        || 'cargo xtask ci --tests' }}
+      lint-command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
+        || 'cargo xtask ci --lint' }}
+      # `dev-strip` sets CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_TEST_STRIP=symbols, so the
+      # test binaries carry no debug info and no symbols, as vectorcraft's and photocraft's do.
+      # `dev-debug: "0"` sets CARGO_PROFILE_DEV_DEBUG=0, so the workspace crates built in the dev
+      # profile lose Cargo.toml's `line-tables-only` too. The build directory drops from 14 to 6.6 GB
+      # and the rolling cache entry below is 2.3 GiB. A failing test still names its file and line;
+      # backtrace frames lose their names. Local builds keep Cargo.toml's line tables.
+      dev-strip: true
+      dev-debug: "0"
+      # The dependency cache also keeps the compiled workspace crates and their library and binary
+      # test executables, so a pull request rebuilds only the crates its changes reach. Each main
+      # run saves a rolling entry of its own, every run restores the newest one, and
+      # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
+      # everything from source.
+      cache-workspace-crates: true
+      cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev
+      # The After Effects corpus (docs/testing.md), fetched and checked against corpus.lock, then
+      # cached under that pin. Required: a test whose project is missing fails instead of skipping.
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
