@@ -1,33 +1,35 @@
-# Each package's nextest test count and total test time (seconds, the sum over its tests), measured on a full
-# CI run of main and checked by `cargo xtask test-budget` (xtask/src/test_budget.rs). The count may not
-# rise; the time may rise by the tolerance. Regenerate from a full run's JUnit report with
-# `cargo xtask test-budget --junit FILE --write [--report-only]`. With `report-only = true` the baseline
-# is provisional: a rise is reported, not failed.
+# Each package's nextest test count, checked by `cargo xtask test-budget` (xtask/src/test_budget.rs) on
+# the Linux gate's unsharded leg or test leg 1, which counts every leg's tests with `cargo nextest list`.
+# The count may not rise: a rise needs a maintainer's `test-budget` label (or red-check's proof for a bug
+# fix's regression tests) and these entries updated in the same change. Regenerate with
+# `cargo xtask test-budget --list --write` (counts; it builds every test binary, so on CI) or
+# `--junit FILE --write` (counts and times from a full run's JUnit report).
 
-# Provisional: measured on a fork CI run of main at 8e24f384 (2026-12-07), before the slow ui-egui tests
-# move out (crypto-pick and others). Regenerate once they land, then set report-only = false. xtask's
-# count includes the budget check's own tests. Two runs of the same main commit differed by up to
-# 52 % in summed test time (ui-egui 1016 s and 1547 s), hence the 60 % tolerance.
-report-only = true
+# Counts: `cargo nextest list` on a fork CI run of main at 82abebf3 with this file's xtask (2026-12-07),
+# after the slow ui-egui tests were shortened (#4536). `seconds` (each package's summed test time) are
+# report-only and still from a fork run of main at 8e24f384: two runs of one commit differed by up to
+# 52 % (ui-egui 1016 s and 1547 s), hence the 60 % tolerance, and no one leg of a sharded gate sees them.
+
+report-only = false
 
 [tolerance]
 runtime-percent = 60
 runtime-seconds = 10
 
 [packages.effectcraft]
-tests = 112
+tests = 103
 seconds = 4.4
 
 [packages.effectcraft-aep]
-tests = 509
+tests = 503
 seconds = 137.7
 
 [packages.effectcraft-automation]
-tests = 101
+tests = 99
 seconds = 21.8
 
 [packages.effectcraft-cli]
-tests = 64
+tests = 63
 seconds = 23.3
 
 [packages.effectcraft-color]
@@ -35,23 +37,23 @@ tests = 26
 seconds = 0.3
 
 [packages.effectcraft-effects]
-tests = 757
+tests = 762
 seconds = 77.0
 
 [packages.effectcraft-engine]
-tests = 1412
+tests = 1370
 seconds = 293.4
 
 [packages.effectcraft-export]
-tests = 181
+tests = 174
 seconds = 65.6
 
 [packages.effectcraft-expr]
-tests = 176
+tests = 169
 seconds = 55.1
 
 [packages.effectcraft-geom]
-tests = 12
+tests = 11
 seconds = 0.2
 
 [packages.effectcraft-helper-host]
@@ -59,31 +61,31 @@ tests = 30
 seconds = 7.3
 
 [packages.effectcraft-host]
-tests = 94
+tests = 93
 seconds = 20.6
 
 [packages.effectcraft-interchange]
-tests = 29
+tests = 28
 seconds = 1.2
 
 [packages.effectcraft-keyframe]
-tests = 60
+tests = 61
 seconds = 0.8
 
 [packages.effectcraft-lottie]
-tests = 33
+tests = 32
 seconds = 1.4
 
 [packages.effectcraft-media]
-tests = 344
+tests = 334
 seconds = 16.1
 
 [packages.effectcraft-model]
-tests = 46
+tests = 45
 seconds = 55.2
 
 [packages.effectcraft-path]
-tests = 71
+tests = 70
 seconds = 2.9
 
 [packages.effectcraft-pdf]
@@ -95,19 +97,19 @@ tests = 9
 seconds = 2.1
 
 [packages.effectcraft-project]
-tests = 79
+tests = 76
 seconds = 1.9
 
 [packages.effectcraft-psd]
-tests = 107
+tests = 90
 seconds = 8.4
 
 [packages.effectcraft-raster]
-tests = 67
+tests = 68
 seconds = 1.8
 
 [packages.effectcraft-render]
-tests = 497
+tests = 487
 seconds = 59.0
 
 [packages.effectcraft-sam2]
@@ -123,29 +125,29 @@ tests = 38
 seconds = 2.5
 
 [packages.effectcraft-svg]
-tests = 89
+tests = 77
 seconds = 23.8
 
 [packages.effectcraft-text]
-tests = 98
+tests = 96
 seconds = 2.4
 
 [packages.effectcraft-time]
-tests = 25
+tests = 24
 seconds = 0.3
 
 [packages.effectcraft-track]
-tests = 116
+tests = 105
 seconds = 101.8
 
 [packages.effectcraft-ui-egui]
-tests = 1696
+tests = 1593
 seconds = 1546.8
 
 [packages.effectcraft-web]
-tests = 17
+tests = 15
 seconds = 0.2
 
 [packages.xtask]
-tests = 78
+tests = 128
 seconds = 1.0
