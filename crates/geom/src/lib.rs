@@ -528,6 +528,17 @@ pub fn orientation_slerp(a: Vec3, b: Vec3, t: f64) -> Vec3 {
     vec3(wrap(e.x), wrap(e.y), wrap(e.z))
 }
 
+/// Shoelace area (positive = clockwise on screen with y down).
+pub fn signed_area(p: &[[f64; 2]]) -> f64 {
+    let n = p.len();
+    let mut a = 0.0;
+    for i in 0..n {
+        let (q, r) = (p[i], p[(i + 1) % n]);
+        a += q[0] * r[1] - r[0] * q[1];
+    }
+    a * 0.5
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

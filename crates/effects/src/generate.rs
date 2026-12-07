@@ -174,21 +174,21 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Cell size of Checkerboard / Grid from Size From (Corner Point, Width Slider, Width &
 /// Height Sliders), in pixels.
-fn cell_size(ctx: &EffectCtx, b: &Buf, anchor: (f64, f64)) -> (f64, f64) {
+pub fn cell_size(ctx: &EffectCtx, offset: [f64; 2], scale: f64, anchor: (f64, f64)) -> (f64, f64) {
     let (w, h) = match ctx.params.e("sizeFrom") {
         0 => {
-            let c = b.to_px(ctx.params.v2("corner"));
-            ((c.0 - anchor.0).abs(), (c.1 - anchor.1).abs())
+            let c = ctx.params.v2("corner");
+            ((c[0] * scale + offset[0] - anchor.0).abs(), (c[1] * scale + offset[1] - anchor.1).abs())
         }
-        1 => (ctx.params.f("width") * b.scale, ctx.params.f("width") * b.scale),
-        _ => (ctx.params.f("width") * b.scale, ctx.params.f("height") * b.scale),
+        1 => (ctx.params.f("width") * scale, ctx.params.f("width") * scale),
+        _ => (ctx.params.f("width") * scale, ctx.params.f("height") * scale),
     };
     (w.max(1.0), h.max(1.0))
 }
 
 fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     // Feather softens the transitions; 0 keeps a half-pixel antialiased edge.
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
@@ -217,7 +217,7 @@ fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 fn grid(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     let border = (ctx.params.f("border") * b.scale).max(0.0);
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);

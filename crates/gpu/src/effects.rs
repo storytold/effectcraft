@@ -292,8 +292,18 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
     let passes = rx.iter().map(|&r| (false, r)).chain(ry.iter().map(|&r| (true, r))).filter(|p| p.1 > 0);
     for (vertical, r) in passes {
         // Vertical sums restart every `block` rows as the CPU's do; a row is one running sum, as
-        // on the CPU (restarting it rounds differently).
-        let block = if vertical { (4 * r).clamp(32, 256) as u32 } else { cur.width.max(1) };
+        // on the CPU (restarting it rounds differently). A radius that reaches past the whole
+        // column without Repeat Edge Pixels starts every block from the same sum, the column's,
+        // and the sum never changes inside it, so one block gives the same pixels without
+        // re-summing the column once per block (#3460's padded 4096-row buffer at Blurriness
+        // 30000 was 16 times the work, and slow enough on software Vulkan to time the readback out).
+        let block = if !vertical {
+            cur.width.max(1)
+        } else if !repeat && r + 1 >= cur.height as usize {
+            cur.height.max(1)
+        } else {
+            (4 * r).clamp(32, 256) as u32
+        };
         let (lines, n) = if vertical { (cur.width, cur.height) } else { (cur.height, cur.width) };
         let mut p = Params::default();
         p.u[0] = [r as u32, repeat as u32, block, 0];

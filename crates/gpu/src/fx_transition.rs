@@ -164,12 +164,6 @@ fn block_dissolve(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
 
 // CC Grid Wipe / Radial ScaleWipe / Scale Wipe (transition.rs)
 
-/// transition::max_corner_dist.
-fn max_corner_dist(b: &GBuf, c: (f64, f64), metric: impl Fn(f64, f64) -> f64) -> f64 {
-    let (w, h) = (b.img.width as f64, b.img.height as f64);
-    [(0.0, 0.0), (w, 0.0), (0.0, h), (w, h)].iter().map(|(x, y)| metric(x - c.0, y - c.1)).fold(1e-6, f64::max)
-}
-
 fn grid_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let done = completion(ctx);
     if done <= 0.0 {
@@ -199,7 +193,7 @@ fn radial_scale_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         return Some(b);
     }
     let c = b.to_px(ctx.params.v2("center"));
-    let maxd = max_corner_dist(&b, c, f64::hypot);
+    let maxd = effectcraft_effects::max_corner_dist((b.img.width, b.img.height), c, f64::hypot);
     let mut p = Params::default();
     p.u[0][0] = ctx.params.b("reverse") as u32;
     p.f[0] = f4([c.0, c.1, maxd, done]);
