@@ -159,10 +159,8 @@ pub(crate) fn import_effects<'f, 'a>(
 /// empty); `here` names the effect for the report.
 fn import_color_lut(lut: Option<crate::import::color_lut::ColorLut>, here: &str, group: &mut PropGroup, col: &mut Collector) {
     let Some(lut) = lut else { return };
-    if lut.resampled {
-        col.lose_with(LossCategory::Effects, || {
-            format!("{here}: the LUT's input curves are not the identity, so it is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size)
-        });
+    if let Some(why) = lut.approximate {
+        col.lose_with(LossCategory::Effects, || format!("{here}: {why}, so the LUT is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size));
     }
     if let Some(prop) = group.prop_mut("lut") {
         prop.value = Value::Str(lut.cube);

@@ -8,9 +8,9 @@
 //! inline `.cube` text, which `ec.utility.applylut` takes in place of a file path.
 //!
 //! - The cube is sampled on a grid as large as the profile's CLUT, red fastest (the CLUT stores the
-//!   first input channel slowest, the pipeline evaluates it either way). When the A curves are the
-//!   identity the grid nodes are the CLUT's own nodes and the cube is exact; otherwise the whole
-//!   pipeline is sampled and the result is an approximation, which is reported.
+//!   first input channel slowest, the pipeline evaluates it either way). The whole pipeline is
+//!   sampled at the grid nodes. With identity curves and a cubic grid the nodes are the CLUT's own
+//!   and the cube is exact; with any other curve the result is an approximation, which is reported.
 //! - No `sdat`, or one with nothing after the header: no LUT is set, the effect arrives empty (as in
 //!   After Effects it does nothing).
 //! - A profile that cannot be read stays a placeholder (the caller keeps the effect's name and
@@ -34,9 +34,9 @@ pub(crate) struct ColorLut {
     pub cube: String,
     /// The grid size of the cube.
     pub size: usize,
-    /// True when the cube samples a pipeline whose nodes are not the CLUT's own, so it only
-    /// approximates the profile.
-    pub resampled: bool,
+    /// Why the cube only approximates the profile, when it does: its curves are not the identity
+    /// (the cube is linear between its nodes, the profile is not) or its grid is not cubic.
+    pub approximate: Option<&'static str>,
 }
 
 /// The LUT of `fx`: `Ok(None)` when none is set, `Err` with the reason when the profile cannot be
@@ -60,12 +60,19 @@ fn decode(sdat: &[u8]) -> Result<Option<ColorLut>, String> {
         return Err(format!("its color profile's table maps {} to {} channels, not 3 to 3", table.inputs, table.outputs));
     }
     let pipeline = Pipeline::new(3, table.stages.clone()).map_err(|e| format!("its color profile's table cannot be evaluated ({e})"))?;
-    // The grid of the CLUT; sampling at its nodes is exact when the A curves in front of it are
+    // The grid of the CLUT; sampling at its nodes is exact when every curve of the table is
     // the identity.
     let grid = table.stages.iter().find_map(|s| if let Stage::Clut(c) = s { Some(c.grid().to_vec()) } else { None });
     let size = grid.as_ref().and_then(|g| g.iter().copied().max()).filter(|n| *n >= 2).unwrap_or(DEFAULT_SIZE);
-    let a_curves_move = matches!(table.stages.first(), Some(Stage::Curves(c)) if !c.iter().all(Curve::is_identity));
+    let curves_move = table.stages.iter().any(|s| matches!(s, Stage::Curves(c) if !c.iter().all(Curve::is_identity)));
     let uneven_grid = grid.is_some_and(|g| g.iter().any(|n| *n != size));
+    let approximate = if curves_move {
+        Some("its curves are not the identity")
+    } else if uneven_grid {
+        Some("its grid is not the same size in every direction")
+    } else {
+        None
+    };
     let title: String = profile.description.chars().filter(|c| !c.is_control()).collect();
     let title = if title.trim().is_empty() { "Apply Color LUT" } else { title.trim() };
     let lut = LutFile::from_fn(title, size, |rgb| {
@@ -74,5 +81,5 @@ fn decode(sdat: &[u8]) -> Result<Option<ColorLut>, String> {
         pipeline.eval(&rgb, &mut out).map_or(rgb, |()| out)
     })
     .map_err(|e| format!("its color profile's table does not fit a cube ({e})"))?;
-    Ok(Some(ColorLut { cube: write_cube(&lut), size, resampled: a_curves_move || uneven_grid }))
+    Ok(Some(ColorLut { cube: write_cube(&lut), size, approximate }))
 }
