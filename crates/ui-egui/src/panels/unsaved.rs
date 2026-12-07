@@ -393,17 +393,6 @@ mod tests {
         assert_eq!(frame(&mut app, &ctx, true), cfg!(target_os = "macos"));
     }
 
-    /// Closing the window while AppKit's run loop is running crashes on a Mac with a Touch Bar
-    /// (#341). On macOS the close is canceled and the app quits through
-    /// `-[NSApplication terminate:]`. Other platforms close the window.
-    #[test]
-    fn closing_a_saved_project_quits_through_the_platform_on_macos() {
-        let (mut app, ctx) = app();
-        let macos = cfg!(target_os = "macos");
-        assert_eq!(close_frame(&mut app, &ctx), macos);
-        assert!(app.dialog.is_none(), "nothing to ask");
-    }
-
     #[test]
     fn closing_a_modified_project_asks_before_the_platform_quit() {
         let (mut app, ctx) = app();

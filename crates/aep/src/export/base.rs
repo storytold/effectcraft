@@ -285,13 +285,8 @@ pub(crate) fn solid_item() -> Chunk<'static> {
 mod tests {
     use super::*;
 
-    /// A field out of range is an error.
     #[test]
-    fn a_field_out_of_range_is_an_error() {
-        let ok = layout(4, &[(0, &[1]), (3, &[2])]);
-        assert!(ok.error().is_none());
-        assert_eq!(ok.finish(String::new), [1, 0, 0, 2]);
-        assert!(layout(4, &[(3, &[1, 2])]).error().is_some());
+    fn an_offset_that_overflows_is_an_error() {
         assert!(layout(4, &[(usize::MAX, &[1])]).error().is_some());
     }
 

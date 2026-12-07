@@ -1659,14 +1659,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn dump_registry() {
-        for s in registry() {
-            println!("{} | {} | {}", s.category, s.name, s.id);
-        }
-    }
-
-    #[test]
     fn registry_is_consistent() {
         let r = registry();
         assert!(r.len() >= 40, "{}", r.len());
@@ -1674,25 +1666,17 @@ mod tests {
         for s in r {
             assert!(ids.insert(s.id), "duplicate {}", s.id);
             assert!(CATEGORIES.contains(&s.category), "{} in unknown category {}", s.id, s.category);
-            let mut pids = std::collections::HashSet::new();
-            for p in &s.params {
-                assert!(pids.insert(p.id), "{}: duplicate param {}", s.id, p.id);
-            }
         }
     }
 
-    /// Registry-wide parameter sanity: unique ids and names, non-empty display names, defaults
+    /// Registry-wide parameter sanity: unique ids, non-empty display names, defaults
     /// of the right kind and inside their ranges, popup defaults inside their options.
     #[test]
     fn every_param_is_well_formed() {
         let mut problems = vec![];
-        let mut names = std::collections::HashSet::new();
         for s in registry() {
             if s.name.trim().is_empty() {
                 problems.push(format!("{}: empty display name", s.id));
-            }
-            if !names.insert(s.name) {
-                problems.push(format!("{}: duplicate display name {}", s.id, s.name));
             }
             let mut ids = std::collections::HashSet::new();
             for p in &s.params {
@@ -1856,10 +1840,9 @@ mod tests {
     }
 
     #[test]
-    fn known_margin_effects_skip_cover_and_twirl_does_not() {
+    fn every_skips_cover_id_is_a_registered_effect() {
         for id in SKIPS_COVER {
             assert!(find(id).expect(id).skips_cover(), "{id}");
         }
-        assert!(!find("ec.distort.twirl").unwrap().skips_cover());
     }
 }

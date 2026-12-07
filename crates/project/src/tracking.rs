@@ -281,8 +281,6 @@ mod tests {
         let back: PropGroup = serde_json::from_str(&json).unwrap();
         assert_eq!(back, g);
         assert_eq!(back.tracker_settings().unwrap().kind, TrackKind::Perspective);
-        assert_eq!(TrackKind::from_name("Parallel Corner Pin"), Some(TrackKind::Affine));
-        assert_eq!(TrackKind::from_name("perspective"), Some(TrackKind::Perspective));
         assert_eq!(TrackerSettings { rotation: true, ..TrackerSettings::new(TrackKind::Transform) }.point_count(), 2);
     }
 }

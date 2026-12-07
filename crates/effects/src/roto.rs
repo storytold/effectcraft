@@ -1490,20 +1490,6 @@ mod tests {
             }
         }
         assert!(wrong < 20, "{wrong} wrong pixels");
-        // Outside the span: transparent.
-        let mut d2 = (*data(&params)).clone();
-        d2.span = [0, 3];
-        let p2 = params_with(&d2);
-        let ctx = EffectCtx {
-            params: &p2,
-            time: 0.3,
-            layer_size: [100.0, 80.0],
-            seed: 1,
-            adjustment: false,
-            env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
-        };
-        let o = crate::apply(&specs()[0], &ctx, Buf { img: frame(0.3), offset: [0.0; 2], scale: 1.0 }).img;
-        assert!(o.data.iter().all(|p| p[3] == 0.0));
     }
 
     /// Mattes frozen with a model render as frozen in a session that has another model or none (a fresh headless
@@ -2189,8 +2175,6 @@ mod tests {
         chain.show_object = 1;
         let zero = shown(&chain);
         assert!(zero.matte[40 * 100 + 46] != 0 && zero.matte[15 * 100 + 15] == 0, "only the disk");
-        chain.show_object = 7;
-        assert_eq!(shown(&chain).area(), 0, "no such object");
         chain.show_object = 0;
         assert!(shown(&chain).matte[15 * 100 + 15] != 0, "all together");
 

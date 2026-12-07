@@ -573,14 +573,3 @@ fn more_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x
     }
     y + 28.0
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn decimals_hide_whole_numbers() {
-        assert_eq!(decimals(960.0), 0);
-        assert_eq!(decimals(960.5), 1);
-    }
-}

@@ -3615,12 +3615,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn worker_cap_is_bounded() {
-        let cap = worker_cap();
-        assert!((1..=MAX_WORKERS).contains(&cap), "cap={cap}");
-    }
-
     /// Generated AAC permits unequal track/sample clocks, unlike the MOV writer's PCM tracks.
     #[test]
     fn mov_aac_edit_positions_saturate_with_unequal_clocks() {

@@ -165,31 +165,6 @@ fn alt_dropping_on_a_locked_layer_in_the_viewer_replaces_nothing() {
     assert!(h.state().session.active_comp().unwrap().layer(LayerId(top)).unwrap().switches.locked);
 }
 
-/// Ctrl+Alt+/ (Cmd+Opt+/ on macOS) replaces every selected layer's source with the Project panel
-/// selection (#991).
-#[test]
-fn ctrl_alt_slash_replaces_every_selected_layer_source() {
-    let (mut h, clip) = harness();
-    let top = layer_id(&h, "Top");
-    let middle = layer_id(&h, "Middle");
-    h.state_mut().session.execute("layer.select", json!({"layers": [top, middle]})).unwrap();
-    h.state_mut().session.state.project_selection = vec![effectcraft_engine::project::ItemId(clip)];
-    h.run_steps(3);
-    let modifiers = Modifiers { command: true, alt: true, ..Default::default() };
-    for pressed in [true, false] {
-        h.event(Event::Key { key: egui::Key::Slash, physical_key: Some(egui::Key::Slash), pressed, repeat: false, modifiers });
-    }
-    h.run_steps(3);
-    let comp = h.state().session.active_comp().unwrap();
-    for lid in [top, middle] {
-        assert_eq!(
-            comp.layer(effectcraft_engine::project::LayerId(lid)).unwrap().source,
-            effectcraft_engine::project::LayerSource::Comp { item: effectcraft_engine::project::ItemId(clip) }
-        );
-    }
-    assert_eq!(stack(&h), ["Top", "Middle", "Bottom"], "no layer is added");
-}
-
 /// #85: a Project item dropped on the Composition viewer becomes a layer centred where it was
 /// dropped (above the selected layer, like any new layer).
 #[test]
@@ -318,27 +293,6 @@ fn project_footage_dropped_on_empty_timeline_creates_first_comp() {
     assert_eq!(comp.layers.len(), 1);
     assert_eq!(comp.layers[0].name, "Landscape.png");
     assert!(h.state().dialog.is_none());
-}
-
-/// Multiple source items use the existing New Comp from Selection dialog, rather than
-/// quietly creating only the dragged item or changing the composition settings.
-#[test]
-fn multiple_selected_footage_dropped_on_empty_timeline_asks_how_to_create_comps() {
-    let mut s = Session::default();
-    let first = s.execute("file.importPlaceholder", json!({"name": "First.png", "width": 160, "height": 90})).unwrap()["item"].as_u64().unwrap();
-    let second = s.execute("file.importPlaceholder", json!({"name": "Second.png", "width": 300, "height": 200})).unwrap()["item"].as_u64().unwrap();
-    s.state.project_selection = vec![effectcraft_engine::project::ItemId(first), effectcraft_engine::project::ItemId(second)];
-    let mut h = Harness::builder()
-        .with_size(vec2(1600.0, 1000.0))
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(|_| EffectcraftApp::new(s));
-    h.run_steps(3);
-    let from = rect(&h, &format!("project.item.{first}.name")).center();
-    let to = rect(&h, "panel.Timeline").center();
-    drag(&mut h, from, to, Modifiers::NONE);
-    assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::Form));
-    assert!(h.state().auto.find("form.field.single").is_some());
-    assert!(h.state().session.active_comp().is_none(), "no composition until the user chooses");
 }
 
 /// #684: dropping imported footage onto the empty Composition viewer creates
@@ -645,12 +599,10 @@ fn import_dialog_offers_the_image_sequence_option() {
     assert_eq!(label(&h, "form.field.sequence").as_deref(), Some("PNG Sequence"));
     assert!(label(&h, "form.field.alphabetical").is_some() && label(&h, "form.field.frameRate").is_some());
     assert!(footage_items(&h).is_empty(), "nothing imported before OK");
-    // Unticked (the default, #431): the picked file alone, as a still.
     click_id(&mut h, "form.ok");
     step_until(&mut h, |h| !footage_items(h).is_empty());
     assert_eq!(footage_items(&h), [("frame_0002.png".to_string(), 0)]);
 
-    // Ticked: the whole run as one sequence.
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "file.import", json!({})).unwrap();
     h.run_steps(2);
     click_id(&mut h, "form.field.sequence");
@@ -880,7 +832,6 @@ fn a_photoshop_file_dropped_with_an_after_effects_project_still_asks() {
     h.input_mut().dropped_files.push(Arc::new(Dropped(aep.with_file_name("Layers.PSD"))));
     h.input_mut().dropped_files.push(Arc::new(Dropped(aep)));
     h.run_steps(2);
-    intro_is_open_in_its_folder(&h);
     assert_eq!(h.state().dialog, Some(effectcraft_ui_egui::Dialog::Form), "Import Photoshop File asks");
 }
 

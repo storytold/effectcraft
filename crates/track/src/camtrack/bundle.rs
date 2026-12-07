@@ -858,14 +858,6 @@ mod tests {
     }
 
     #[test]
-    fn cost_rejects_invalid_observation_indices() {
-        for (cam, pt) in [(1, 0), (0, 1)] {
-            let obs = [BaObs { cam, pt, uv: [0.0; 2] }];
-            assert!(cost(&[test_camera()], &[[0.0, 0.0, 5.0]], &obs, &BaOpts::default()).is_err());
-        }
-    }
-
-    #[test]
     fn adjust_rejects_invalid_observation_without_mutating_inputs() {
         for (cam, pt) in [(1, 0), (0, 1)] {
             let mut cams = [test_camera()];

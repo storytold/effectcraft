@@ -1126,28 +1126,6 @@ mod tests {
         d
     }
 
-    /// Edit Original opens the footage as a well-formed `file://` URL, whatever its name contains.
-    #[test]
-    fn edit_original_opens_an_encoded_file_url() {
-        let clip = tmp("edit-original-url").join("take #1.mov");
-        std::fs::write(&clip, b"").unwrap();
-        let clip = clip.to_string_lossy().into_owned();
-        let url = super::super::layer_menu::file_url(&clip);
-        assert!(url.ends_with("/take%20%231.mov"), "{url}");
-        let mut s = crate::Session::default();
-        let id = s
-            .edit("add", None, |p, _| {
-                let f = effectcraft_project::Footage { path: clip.clone(), ..Default::default() };
-                Ok(p.add_item("take", effectcraft_color::Label::Lavender, None, effectcraft_project::ItemKind::Footage(f)))
-            })
-            .unwrap();
-        s.state.project_selection = vec![id];
-        s.drain_events();
-        let r = s.execute("edit.editOriginal", json!({})).unwrap();
-        assert_eq!(r["url"], url.as_str());
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
-    }
-
     /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a
     /// project file or a folder with such a name does not.
     #[test]

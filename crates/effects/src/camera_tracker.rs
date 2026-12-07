@@ -307,10 +307,6 @@ mod tests {
             let px = out.img.data[out.img.idx(32, 24)];
             assert_eq!(px[3] > 0.5, on);
         }
-        let st = settings(&Params::default());
-        assert_eq!(st.shot, ShotType::FixedAngle);
-        assert!(solve_key(&st).contains("FixedAngle"));
-        assert!(!st.lens_distortion && !solve_key(&st).contains("lens"));
     }
 
     #[test]

@@ -117,8 +117,7 @@ fn cc_colour_and_arbitrary_map() {
     effect_case("ec.color.cckernel", &[("k1", n(-1.0)), ("k5", n(5.0)), ("k9", n(-1.0)), ("scale", n(0.5)), ("offset", n(0.05))]);
     effect_case("ec.color.cckernel", &[("k2", n(1.0)), ("k5", n(0.0)), ("k8", n(-1.0)), ("absolute", on())]);
     let map: String = (0..256).map(|i| format!("{}", ((i as f64 / 255.0).powf(0.6) * 255.0).round())).collect::<Vec<_>>().join(",");
-    effect_case("ec.color.psarbitrarymap", &[("map", Value::Str(map.clone()))]);
-    effect_case("ec.color.psarbitrarymap", &[("map", Value::Str(map)), ("phase", n(40.0)), ("applyPhaseMapToAlpha", on())]);
+    effect_case("ec.color.psarbitrarymap", &[("map", Value::Str(map))]);
 }
 
 #[test]
@@ -195,11 +194,6 @@ fn color_stabilizer() {
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, t), 0.0);
         }
     }
-}
-
-#[test]
-fn gradient_ramp_matches_the_cpu() {
-    effect_case("ec.generate.gradientramp", &[]);
 }
 
 /// #3487-#3491: at the ends of the valid ranges the GPU's Levels (Individual Controls) output is

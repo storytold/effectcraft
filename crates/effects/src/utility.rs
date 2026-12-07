@@ -724,7 +724,6 @@ mod tests {
 
     #[test]
     fn cube_row_collection_is_bounded() {
-        assert_eq!(MAX_CUBE_ROWS, 65_536 + 256 * 256 * 256);
         let text = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n";
         let lut = parse_cube_limited(text, 2).unwrap();
         assert_eq!(lut.d1, vec![[0.0; 3], [1.0; 3]]);

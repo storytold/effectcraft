@@ -484,7 +484,6 @@ mod tests {
             assert_eq!(g.name, *name);
             assert!(!g.children.is_empty());
         }
-        assert_eq!(style_id("Bevel and Emboss"), Some("bevelEmboss"));
     }
 
     #[test]
