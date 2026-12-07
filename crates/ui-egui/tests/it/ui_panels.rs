@@ -52,8 +52,10 @@ fn discord_pill_fits_its_label() {
     assert!((e.rect[2] - (text + 42.0)).abs() < 0.5, "{} for a {text} px label", e.rect[2]);
 }
 
-/// Each panel the Window menu lists opens from its own menu row as a real docked panel and
-/// registers its controls.
+/// Each of the six newer panels has its own Window-menu row, and running that row's command
+/// opens the panel (docked or floating) and, for all but Progress, registers its controls.
+/// Progress registers controls only per job; `progress_panel_cancels_a_job` checks those. The
+/// row is looked up in the menu table, not clicked; `window_menu_closes_a_checked_panel` clicks.
 #[test]
 fn window_menu_opens_the_new_panels() {
     let mut h = harness();

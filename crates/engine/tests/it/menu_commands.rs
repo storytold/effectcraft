@@ -1,6 +1,6 @@
 //! Layer and Composition menu commands whose effect no other test checks: Pre-compose copies the
 //! composition's settings, and the Layer ▸ Switches rows unlock every layer and turn expressions
-//! off and on.
+//! off and on, each as one undo step.
 use effectcraft_engine::Session;
 use effectcraft_project::{ItemId, Layer, LayerId, Renderer};
 use serde_json::json;
@@ -50,4 +50,6 @@ fn unlock_all_and_the_expressions_switch_apply_and_undo() {
     assert!(!enabled(&s));
     s.execute("layer.expressions", json!({"layers": [a], "enabled": true})).unwrap();
     assert!(enabled(&s));
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!enabled(&s), "turning expressions back on is one undo step");
 }

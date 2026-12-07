@@ -478,7 +478,10 @@ mod tests {
     /// The 4 GiB edge of WAV and AIFF exports, from the header alone (no 4 GiB of samples). A
     /// RIFF size field is 32 bits: the largest float WAV whose RIFF size (36 bytes + the samples)
     /// fits stays RIFF, one frame more is RF64 with the 64-bit size in `ds64`. AIFF has no 64-bit
-    /// form: its FORM size (46 bytes + the samples, 16-bit) must fit, and past that it is an error.
+    /// form: its FORM size must fit, and one frame past that is an error. The FORM size is 46
+    /// bytes + the samples for 16-bit AIFF (`AIFF`, an 18-byte COMM, SSND's offset and block size)
+    /// and 84 bytes + the samples for 32-bit float, which is AIFF-C (`AIFC`, a 12-byte FVER chunk,
+    /// a 44-byte COMM with `fl32` and its 22-byte name). Each is checked at its own edge.
     #[test]
     fn exports_past_4_gib_become_rf64_or_refuse_aiff() {
         let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
@@ -496,13 +499,14 @@ mod tests {
         assert_eq!(u64::from_le_bytes(rf64[28..36].try_into().unwrap()), (fits + 1) * 8, "ds64 holds the data size");
         assert_eq!(le32(&rf64, rf64.len() - 4), u32::MAX, "the 32-bit data size defers to ds64");
 
-        // 16-bit stereo AIFF: 4 bytes a frame.
-        let fits = (max - 46) / 4;
-        let aiff = audio_header(true, 2, 48_000, AudioFormat::S16, fits).unwrap();
-        assert_eq!((&aiff[..4], &aiff[8..12]), (&b"FORM"[..], &b"AIFF"[..]));
-        assert_eq!(u64::from(u32::from_be_bytes(aiff[4..8].try_into().unwrap())), 46 + fits * 4);
-        for fmt in [AudioFormat::S16, AudioFormat::F32] {
-            let Err(ExportError::Encode(why)) = audio_header(true, 2, 48_000, fmt, fits + 1) else { panic!("an AIFF past 4 GiB was written") };
+        // Stereo AIFF: 16-bit is 4 bytes a frame, 32-bit float (AIFF-C) is 8.
+        for (fmt, form_type, before, frame) in [(AudioFormat::S16, b"AIFF", 46, 4), (AudioFormat::F32, b"AIFC", 84, 8)] {
+            let fits = (max - before) / frame;
+            let aiff = audio_header(true, 2, 48_000, fmt, fits).unwrap();
+            assert_eq!((&aiff[..4], &aiff[8..12]), (&b"FORM"[..], &form_type[..]));
+            assert_eq!(u64::from(u32::from_be_bytes(aiff[4..8].try_into().unwrap())), before + fits * frame, "{fmt:?} FORM size");
+            assert_eq!(aiff.len() as u64, 8 + before, "{fmt:?}: the FORM size counts every header byte after its own 8");
+            let Err(ExportError::Encode(why)) = audio_header(true, 2, 48_000, fmt, fits + 1) else { panic!("a {fmt:?} AIFF past 4 GiB was written") };
             assert!(why.contains("WAV"), "the error points to WAV: {why}");
         }
     }
