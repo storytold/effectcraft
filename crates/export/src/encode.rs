@@ -186,19 +186,23 @@ impl VideoEncoder for H264 {
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
 
 /// The QuickTime `fiel` atom of a render with Field Render on (#4215): two fields per frame,
-/// stored and displayed in the order the render interleaved them (upper field first = detail 1,
-/// lower field first = detail 6). `None` for a progressive render, which writes no `fiel`.
-fn field_info(fields: FieldRender) -> Option<FieldInfo> {
-    match fields {
-        FieldRender::Off => None,
-        FieldRender::UpperFirst => Some(FieldInfo { fields: 2, detail: 1 }),
-        FieldRender::LowerFirst => Some(FieldInfo { fields: 2, detail: 6 }),
-    }
+/// stored and displayed in the order the written frames hold them (upper field first = detail 1,
+/// lower field first = detail 6). The fields are woven before Crop, so a `top` edge (pixels cut
+/// from, or padded above, the woven frame) of odd size moves the first written row onto the other
+/// field and swaps the order. `None` for a progressive render, which writes no `fiel`.
+fn field_info(fields: FieldRender, top: i32) -> Option<FieldInfo> {
+    let upper = match fields {
+        FieldRender::Off => return None,
+        FieldRender::UpperFirst => true,
+        FieldRender::LowerFirst => false,
+    };
+    let upper = upper != (top % 2 != 0);
+    Some(FieldInfo { fields: 2, detail: if upper { 1 } else { 6 } })
 }
 
 /// Mark the frames of a QuickTime movie as interlaced when they were rendered as two fields.
-fn tag_fields(entry: &mut SampleEntry, fields: FieldRender) {
-    let Some(info) = field_info(fields) else { return };
+fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
+    let Some(info) = field_info(fields, top) else { return };
     if let CodecConfig::Unknown { raw, .. } = &mut entry.codec {
         // A `raw ` entry is written verbatim, so its `fiel` box goes into the bytes.
         raw.extend_from_slice(&[0, 0, 0, 10, b'f', b'i', b'e', b'l', info.fields, info.detail]);
@@ -435,7 +439,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     if brand == Brand::Mov {
         // The ProRes frame header stays progressive (the encoder codes whole frames, which holds the
         // interleaved fields as they are); `fiel` is what MOV readers take the scan order from.
-        tag_fields(&mut entry, job.settings.field_render);
+        let (fw, fh) = job.settings.output_size(comp);
+        let top = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp)).0;
+        tag_fields(&mut entry, job.settings.field_render, top);
     }
     let mut vcfg = TrackConfig::new(entry, rate.num as u32);
     if let Some(start) = venc.media_start() {
