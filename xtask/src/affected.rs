@@ -899,21 +899,30 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     #[test]
-    fn the_test_budget_is_checked_only_on_a_leg_that_runs_every_nextest_test() {
-        // A shard's JUnit report holds only its share of each package's tests, so the budget would
-        // read a rise as under budget: one of several legs skips the check, an unsharded or 1/1 leg keeps it.
-        let budget = |shard: Option<(u32, u32)>, nextest: bool| {
-            let mut plan = test_plan(&[], &[], nextest, true);
+    fn the_test_budget_counts_every_leg_s_tests_on_one_leg() {
+        // One leg per gate checks, the unsharded one or shard 1, and it lists every leg's tests: the
+        // run's filter without its partition, so a sharded gate still counts whole packages.
+        let plan = |packages: &[&str], shard: Option<(u32, u32)>, nextest: bool| {
+            let mut plan = test_plan(packages, &[], nextest, true);
             plan.shard = shard.map(|(k, n)| crate::Shard { k, n });
-            plan.checks_budget()
+            plan
         };
-        assert!(budget(None, true));
-        assert!(budget(Some((1, 1)), true));
-        for (k, n) in [(1, 2), (2, 2), (3, 6), (6, 6)] {
-            assert!(!budget(Some((k, n)), true), "{k}/{n}");
+        assert!(plan(&[], None, true).checks_budget());
+        for n in [1, 4, 6] {
+            assert!(plan(&[], Some((1, n)), true).checks_budget(), "1/{n}");
         }
-        // the budget reads nextest's report, which cargo test does not write
-        assert!(!budget(None, false));
+        for (k, n) in [(2, 2), (3, 6), (6, 6)] {
+            assert!(!plan(&[], Some((k, n)), true).checks_budget(), "{k}/{n}");
+        }
+        // cargo test has no list to count with
+        assert!(!plan(&[], None, false).checks_budget());
+        let shard_one = plan(&["effectcraft-engine"], Some((1, 4)), true);
+        let shows = shard_one.describe().unwrap().join("\n");
+        let list = shows.lines().find(|l| l.contains("nextest list")).unwrap_or_else(|| panic!("{shows}"));
+        let run = shows.lines().find(|l| l.contains("nextest run")).unwrap();
+        assert!(run.contains("--partition hash:1/4") && !list.contains("--partition"), "{shows}");
+        assert!(list.contains("package(=effectcraft-engine)") && list.contains("--message-format json"), "{list}");
+        assert!(!plan(&["effectcraft-engine"], Some((2, 4)), true).describe().unwrap().join("\n").contains("nextest list"));
     }
 
     #[test]

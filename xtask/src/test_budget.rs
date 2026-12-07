@@ -1,33 +1,40 @@
-//! `test-budget`: each package's nextest test count and runtime against `.config/test-budget.toml`.
+//! `test-budget`: each package's nextest test count, and its runtime, against `.config/test-budget.toml`.
 //!
-//! Tests cost CI time on every pull request, so a package's count and total runtime (the sum of
-//! its tests' times in nextest's JUnit report) are budgeted, measured on a full run of main. The
-//! count must not rise at all; the runtime may rise by the file's tolerance, which absorbs runner
-//! noise. A package with no entry has a budget of zero. Only the packages the run tested are
-//! checked, so an affected-only run checks the crates it ran.
+//! Tests cost CI time on every pull request, so a package's test count is budgeted, measured on
+//! main. The count must not rise; a package with no entry has a budget of zero. Only the packages
+//! the run selects are checked, so an affected-only run checks the crates it tests.
+//!
+//! The gate counts with `cargo nextest list` (`ci` builds the command from its own test plan, so
+//! the list has the run's package filter and no `--partition`): every test the run's legs run
+//! together, so one leg sees whole packages even when nextest splits the run over several. The
+//! leg that checks is the unsharded one or shard 1, on Linux CI (`CI` set), where the budget was
+//! measured; a sharded leg's JUnit report holds only its share of each package.
+//!
+//! Runtime (the sum of a package's test times in nextest's JUnit report, `seconds` in the file)
+//! is report-only, and only `cargo xtask test-budget --junit FILE` reads it: no one gate leg holds
+//! a sharded run's times, and two runs of one commit differed by half, so a failed runtime check
+//! would say more about the runner than the change. A runtime past the file's tolerance is printed
+//! as a warning.
 //!
 //! An affected-only run (`ci --affected`) is held to the budget file of its base commit, and so is
 //! a full run when `TEST_BUDGET_BASE` names a base, so raising the numbers in the same change does not
-//! pass by itself. A full run without `TEST_BUDGET_BASE` (a `full-ci` pull request until the workflow
-//! sets it, main, the nightly run) reads the working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a
-//! rise: the check prints the new numbers to paste into the file instead of failing.
-//! `TEST_BUDGET_RED_PROVEN=<n>` accepts a count rise of exactly n with no runtime rise: n is the
-//! number of new tests `cargo xtask red-check` proved fail without the fix; on a bug fix's pull
-//! request `RED_CHECK=true ci --affected` runs red-check after the tests and passes its count in-process
-//! instead. ci.yml sets `TEST_BUDGET_ACCEPT` from the `test-budget` label. Decreases always pass, with
-//! a hint to lower the budget.
+//! pass by itself. A full run without a base (main, the nightly run, a merge-train car) reads the
+//! working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a rise over the base's numbers; ci.yml
+//! sets it from a maintainer's `test-budget` label. `TEST_BUDGET_RED_PROVEN=<n>` accepts a rise of
+//! exactly n: the new tests `cargo xtask red-check` proved fail without the fix; on a bug fix's pull
+//! request `RED_CHECK=true ci --affected` runs red-check after the tests and passes its count
+//! in-process instead. Either way the change's own file must then hold the new counts (the check
+//! prints the entries to paste), or main's next run, and every pull request that tests the package
+//! after it, would fail on a rise it did not make. Decreases pass, with a hint to lower the budget.
 //!
-//! The report is nextest's JUnit file for the profile the run used (`NEXTEST_PROFILE`, as nextest
-//! reads it, or `--profile`; `default` otherwise): `target/nextest/<profile>/junit.xml` under the
-//! workspace root, where nextest's store is whatever Cargo's target directory. The gate runs the
-//! check after nextest on Linux CI (`CI` set), where the budget was measured.
-//! `cargo xtask test-budget [--junit FILE] [--profile NAME] [--base REV]` checks the last local nextest
-//! run; `--write` writes the budget file from a report.
+//! `cargo xtask test-budget --list [--base REV] [--write]` counts the whole workspace locally (builds
+//! every test binary); `--junit FILE` reads a nextest JUnit report instead (`target/nextest/<profile>/junit.xml`
+//! by default, the profile from `--profile`, `NEXTEST_PROFILE` or `default`), which also gives the
+//! runtimes. `--write` writes the file from either.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
-use std::time::SystemTime;
 
 /// The budget file, relative to the workspace root.
 pub const FILE: &str = ".config/test-budget.toml";
@@ -131,6 +138,33 @@ pub fn parse_junit(xml: &str) -> Result<BTreeMap<String, Usage>, String> {
     Ok(out)
 }
 
+/// Each package's count of the tests a nextest run would run, from `cargo nextest list
+/// --message-format json`: the test cases whose `filter-match` status is `matches` (so not the
+/// `#[ignore]`d ones, the ones another package's filter leaves out, or the default filter's), summed
+/// over the package's binaries. A package with no such test has no entry, as it has no test suite in
+/// a JUnit report.
+pub fn parse_list(json: &str) -> Result<BTreeMap<String, u64>, String> {
+    let doc: serde_json::Value = serde_json::from_str(json).map_err(|e| format!("nextest list: {e}"))?;
+    let suites = doc["rust-suites"].as_object().ok_or("nextest list: no `rust-suites` object")?;
+    let mut out: BTreeMap<String, u64> = BTreeMap::new();
+    for (id, suite) in suites {
+        let package = suite["package-name"].as_str().ok_or_else(|| format!("nextest list: {id} has no `package-name`"))?;
+        // A binary nextest did not list (`status: skipped`, no filter could match it) has no cases.
+        let Some(cases) = suite["testcases"].as_object() else { continue };
+        let n = cases.values().filter(|c| c["filter-match"]["status"] == "matches").count() as u64;
+        if n > 0 {
+            *out.entry(package.to_string()).or_default() += n;
+        }
+    }
+    Ok(out)
+}
+
+/// The gate's numbers: each package's listed count, with the runtime its budget already has (the
+/// gate measures no runtime), so only the count is compared.
+pub fn counted(counts: &BTreeMap<String, u64>, budget: &Budget) -> BTreeMap<String, Usage> {
+    counts.iter().map(|(p, &tests)| (p.clone(), Usage { tests, seconds: budget.packages.get(p).map_or(0.0, |u| u.seconds) })).collect()
+}
+
 /// What the check found for one package.
 #[derive(Debug, PartialEq)]
 pub enum Finding {
@@ -224,18 +258,21 @@ fn lowered(measured: Usage, budget: Usage) -> Usage {
     Usage { tests: measured.tests.min(budget.tests), seconds: measured.seconds.min(budget.seconds) }
 }
 
-/// Report the findings; Err when a package is over and the rise was not accepted.
+/// Report the findings; Err when a package has more tests than its budget and the rise was not
+/// accepted. A runtime past the tolerance is a warning only (the module doc says why).
 pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: Acceptance) -> Result<(), String> {
     let mut over = BTreeMap::new();
     let mut under = BTreeMap::new();
-    let (mut added, mut slower) = (0, false);
+    let mut added = 0;
     for f in findings {
         match f {
-            Finding::Over { package, measured, budget, slower: s } => {
+            Finding::Over { package, measured, budget, .. } if measured.tests > budget.tests => {
                 println!("test budget: {package} is over its budget: {}", describe(*measured, *budget));
                 over.insert(package, measured);
-                added += measured.tests.saturating_sub(budget.tests);
-                slower |= s;
+                added += measured.tests - budget.tests;
+            }
+            Finding::Over { package, measured, budget, .. } => {
+                warn(&format!("{package} ran slower than its budget allows: {} (runtime is report-only)", describe(*measured, *budget)));
             }
             Finding::Under { package, measured, budget } => {
                 println!("test budget: {package} is under its budget: {}", describe(*measured, *budget));
@@ -253,33 +290,55 @@ pub fn report(checked: usize, findings: &[Finding], budget_from: &str, accept: A
     let packages = over.len();
     let numbers = entries(over);
     if accept.label {
-        println!("test budget: the rise is accepted (`test-budget` label); paste these entries into {FILE}:\n\n{numbers}");
+        println!("test budget: the rise is accepted (`test-budget` label); paste these entries into {FILE} in this change:\n\n{numbers}");
         return Ok(());
     }
-    if !slower && added > 0 && added == accept.red_proven {
+    if added == accept.red_proven {
         println!(
             "test budget: the {added} new test(s) are the regression tests red-check proved fail without the fix; \
-             paste these entries into {FILE}:\n\n{numbers}"
+             paste these entries into {FILE} in this change:\n\n{numbers}"
         );
         return Ok(());
     }
-    let red = match (accept.red_proven, slower) {
-        (0, _) => String::new(),
-        (_, true) => " red-check's proof covers new tests, not a slower run.".to_string(),
-        (n, false) => format!(" red-check proved {n} new test(s) fail without the fix, but the count rose by {added}."),
+    let red = match accept.red_proven {
+        0 => String::new(),
+        n => format!(" red-check proved {n} new test(s) fail without the fix, but the count rose by {added}."),
     };
     let message = format!(
-        "test budget: {packages} package(s) are over the budget from {budget_from}.{red} Every test runs on every pull request, \
-         so say in the PR description why the new tests earn their place (AGENTS.md, Tests) or make them cheaper. A \
-         rise passes with a maintainer's `test-budget` label (TEST_BUDGET_ACCEPT=true), or, for a bug fix's regression \
-         tests, with TEST_BUDGET_RED_PROVEN set to how many of them `cargo xtask red-check` proved fail without the \
-         fix; no CI workflow passes either yet. Then paste these entries into {FILE}:\n\n{numbers}"
+        "test budget: {packages} package(s) have {added} more test(s) than the budget from {budget_from} allows.{red} \
+         Every test runs on every pull request, so fold the new tests into existing ones or make them cheaper, or say in \
+         the PR description why they earn their place (AGENTS.md, Tests) and ask a maintainer to add the `test-budget` \
+         label, which re-runs the gate and accepts the rise (TEST_BUDGET_ACCEPT=true; a bug fix's regression tests that \
+         red-check proves fail without the fix pass without it). Either way paste these entries into {FILE} in this \
+         change:\n\n{numbers}"
     );
     if accept.report_only {
         println!("{message}\ntest budget: {FILE} is a provisional baseline (`report-only = true`), so this does not fail");
         return Ok(());
     }
     Err(message)
+}
+
+/// After the base's budget passed, a change held to its base must also carry the counts in its own
+/// file (`tree`): a rise it was allowed to make has to reach main's file with it, or main's next
+/// run, and every pull request that tests the package after it, fails on a rise it did not make.
+pub fn tree_holds(measured: &BTreeMap<String, Usage>, tree: &Budget, tree_from: &str) -> Result<(), String> {
+    let short: BTreeMap<&String, Usage> = measured
+        .iter()
+        .filter_map(|(p, m)| {
+            let b = tree.packages.get(p).copied().unwrap_or_default();
+            (m.tests > b.tests).then_some((p, Usage { tests: m.tests, seconds: m.seconds.max(b.seconds) }))
+        })
+        .collect();
+    if short.is_empty() || tree.report_only {
+        return Ok(());
+    }
+    Err(format!(
+        "test budget: {tree_from} in this change holds fewer tests than this run counted for {} package(s); paste these \
+         entries into it, so main's budget keeps up with the tests this change adds:\n\n{}",
+        short.len(),
+        entries(short.iter().map(|(p, u)| (*p, u)))
+    ))
 }
 
 /// The nextest profile whose report to read: `--profile`, else `NEXTEST_PROFILE` (which nextest
@@ -338,36 +397,60 @@ enum Source<'a> {
     Profile(&'a str),
 }
 
-/// Check the JUnit report at `junit` (written at or after `since`, when given).
-fn check_report(root: &Path, junit: &Path, source: Source, since: Option<SystemTime>, base: Option<&str>) -> Result<(), String> {
-    let modified = match std::fs::metadata(junit).and_then(|m| m.modified()) {
-        Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            if let Source::Profile(profile) = source {
+/// Each package's numbers from the JUnit report at `junit`; None when the profile's default report
+/// is missing (with a warning).
+fn read_report(junit: &Path, source: Source) -> Result<Option<BTreeMap<String, Usage>>, String> {
+    match std::fs::read_to_string(junit) {
+        Ok(xml) => parse_junit(&xml).map(Some),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => match source {
+            Source::Profile(profile) => {
                 warn(&format!(
                     "no JUnit report at {} (nextest profile `{profile}`), so the budget is not checked; \
                      the profile needs a `[profile.{profile}.junit]` table, or the run selected no tests",
                     junit.display()
                 ));
-                return Ok(());
+                Ok(None)
             }
-            return Err(format!("test budget: no JUnit report at {}", junit.display()));
-        }
-        Err(e) => return Err(format!("test budget: {}: {e}", junit.display())),
-    };
-    if since.is_some_and(|since| modified < since) {
-        warn(&format!("{} predates this run (no tests ran), so the budget is not checked", junit.display()));
-        return Ok(());
+            Source::Named => Err(format!("test budget: no JUnit report at {}", junit.display())),
+        },
+        Err(e) => Err(format!("test budget: {}: {e}", junit.display())),
     }
+}
+
+/// Run `cargo nextest list --message-format json` (`list`) and count each package's tests.
+fn list_counts(list: &mut std::process::Command) -> Result<BTreeMap<String, u64>, String> {
+    eprintln!("$ {list:?}");
+    let out = list.stderr(std::process::Stdio::inherit()).output().map_err(|e| format!("test budget: cargo nextest list: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("test budget: `cargo nextest list` exited with {}, so the budget is not checked", out.status));
+    }
+    let counts = parse_list(&String::from_utf8_lossy(&out.stdout))?;
+    println!("test budget: `cargo nextest list` counts {} test(s) in {} package(s)", counts.values().sum::<u64>(), counts.len());
+    Ok(counts)
+}
+
+/// Check the numbers `measure` gives (None: nothing to check) against the budget file at `base`, or
+/// the working tree's; held to a base, the working tree's file must then hold them too (`tree_holds`).
+/// `accept` is the label and red-check's count (`Acceptance::from_env`); the file sets `report_only`.
+fn check(
+    root: &Path,
+    base: Option<&str>,
+    accept: Acceptance,
+    measure: impl FnOnce(&Budget) -> Result<Option<BTreeMap<String, Usage>>, String>,
+) -> Result<(), String> {
     let Some((text, from)) = budget_text(root, base)? else {
         println!("test budget: no {FILE}{}, nothing to check", base.map(|b| format!(" at {}", b.get(..9).unwrap_or(b))).unwrap_or_default());
         return Ok(());
     };
     let budget = parse_budget(&text)?;
-    let xml = std::fs::read_to_string(junit).map_err(|e| format!("{}: {e}", junit.display()))?;
-    let measured = parse_junit(&xml)?;
-    let accept = Acceptance { report_only: budget.report_only, ..Acceptance::from_env() };
-    report(measured.len(), &compare(&measured, &budget), &from, accept)
+    let Some(measured) = measure(&budget)? else { return Ok(()) };
+    report(measured.len(), &compare(&measured, &budget), &from, Acceptance { report_only: budget.report_only, ..accept })?;
+    if base.is_some()
+        && let Some((text, from)) = budget_text(root, None)?
+    {
+        tree_holds(&measured, &parse_budget(&text)?, &from)?;
+    }
+    Ok(())
 }
 
 /// The base a gate run is held to: `ci --affected`'s, else `TEST_BUDGET_BASE`; None reads the
@@ -376,16 +459,15 @@ fn gate_base(affected: Option<&str>, env: Option<&str>) -> Option<String> {
     affected.or(env.map(str::trim).filter(|b| !b.is_empty())).map(str::to_string)
 }
 
-/// The gate's check after the nextest run that started at `since`: Linux CI only, where the
-/// budget was measured; elsewhere runtimes are not comparable.
-pub fn gate_check(since: SystemTime) -> Result<(), String> {
+/// The gate's check on the leg that counts (`ci` passes its plan's `cargo nextest list`): Linux CI
+/// only, where the budget was measured (some tests are `cfg`'d per platform).
+pub fn gate_check(mut list: std::process::Command) -> Result<(), String> {
     if !cfg!(target_os = "linux") || std::env::var_os("CI").is_none() {
         return Ok(());
     }
     let root = crate::root();
     let base = gate_base(BASE.get().map(String::as_str), std::env::var("TEST_BUDGET_BASE").ok().as_deref());
-    let profile = profile(None, std::env::var("NEXTEST_PROFILE").ok().as_deref())?;
-    check_report(&root, &junit_path(&root, &profile), Source::Profile(&profile), Some(since), base.as_deref())
+    check(&root, base.as_deref(), Acceptance::from_env(), |budget| Ok(Some(counted(&list_counts(&mut list)?, budget))))
 }
 
 /// The lint gate's check that the working tree's budget file parses: the test gate reads the base's
@@ -401,11 +483,10 @@ pub fn check_file(root: &Path) -> Result<(), String> {
 /// lines before its first table are kept, and so are the entries of packages the report did not run
 /// (`kept` names them), so a partial report cannot drop them.
 pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: Option<(&str, &Budget)>) -> (String, Vec<String>) {
-    const HEADER: &str = "# Each package's nextest test count and total test time (seconds, the sum over its tests), measured on a full\n\
-         # CI run of main and checked by `cargo xtask test-budget` (xtask/src/test_budget.rs). The count may not\n\
-         # rise; the time may rise by the tolerance. Regenerate from a full run's JUnit report with\n\
-         # `cargo xtask test-budget --junit FILE --write [--report-only]`. With `report-only = true` the baseline\n\
-         # is provisional: a rise is reported, not failed.\n";
+    const HEADER: &str = "# Each package's nextest test count, measured on main and checked by `cargo xtask test-budget`\n\
+         # (xtask/src/test_budget.rs), and its total test time in seconds (the sum over its tests; report-only).\n\
+         # The count may not rise. Regenerate with `cargo xtask test-budget --list --write` (counts) or\n\
+         # `--junit FILE --write` (counts and times). With `report-only = true` a rise is reported, not failed.\n";
     let header = match old {
         Some((text, _)) => {
             let lines: Vec<&str> =
@@ -436,26 +517,48 @@ pub fn budget_file(measured: &BTreeMap<String, Usage>, report_only: bool, old: O
     (text, kept)
 }
 
-/// `cargo xtask test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`:
-/// check the report, or with `--write` update the budget file with its numbers.
+/// A budget with no entries and the default tolerance, for a first `--write`.
+fn empty_budget() -> Budget {
+    Budget { report_only: false, tolerance: Tolerance { percent: 60.0, seconds: 10.0 }, packages: BTreeMap::new() }
+}
+
+/// `cargo xtask test-budget [--list | --junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`:
+/// check the numbers, or with `--write` update the budget file with them. `--list` counts the whole
+/// workspace's tests as the full gate runs them; a count from it keeps each entry's `seconds`.
 pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     let value = |flag: &str| args.iter().position(|a| a == flag).map(|i| args.get(i + 1).cloned().ok_or(format!("{flag} needs a value"))).transpose();
+    let by_list = args.iter().any(|a| a == "--list");
+    let named = value("--junit")?;
+    if by_list && named.is_some() {
+        return Err("test-budget: pass --list or --junit, not both".into());
+    }
     let profile = profile(value("--profile")?.as_deref(), std::env::var("NEXTEST_PROFILE").ok().as_deref())?;
-    let (junit, source) = match value("--junit")? {
+    let (junit, source) = match named {
         Some(p) => (PathBuf::from(p), Source::Named),
         None => (junit_path(root, &profile), Source::Profile(&profile)),
     };
+    let measure = |budget: &Budget| -> Result<Option<BTreeMap<String, Usage>>, String> {
+        if by_list {
+            let plan = crate::tests_plan(None);
+            if !plan.nextest {
+                return Err("test-budget --list needs cargo-nextest (cargo install cargo-nextest --locked)".into());
+            }
+            Ok(Some(counted(&list_counts(&mut plan.list_command())?, budget)))
+        } else {
+            read_report(&junit, source)
+        }
+    };
     if args.iter().any(|a| a == "--write") {
-        let xml = std::fs::read_to_string(&junit).map_err(|e| format!("{}: {e}", junit.display()))?;
-        let measured = parse_junit(&xml)?;
         let old_text = budget_text(root, None)?.map(|(t, _)| t);
         let old = old_text.as_deref().map(|t| parse_budget(t).map(|b| (t, b))).transpose()?;
+        let Some(measured) = measure(old.as_ref().map_or(&empty_budget(), |(_, b)| b))? else { return Ok(()) };
         let (text, kept) = budget_file(&measured, args.iter().any(|a| a == "--report-only"), old.as_ref().map(|(t, b)| (*t, b)));
         std::fs::write(root.join(FILE), text).map_err(|e| format!("{FILE}: {e}"))?;
-        println!("test budget: wrote {} package(s) from {} to {FILE}", measured.len(), junit.display());
+        let from = if by_list { "`cargo nextest list`".to_string() } else { junit.display().to_string() };
+        println!("test budget: wrote {} package(s) from {from} to {FILE}", measured.len());
         if !kept.is_empty() {
             warn(&format!(
-                "the report has no tests of {} package(s), so their entries were kept: {}. Regenerate from a full run's report.",
+                "the numbers have no tests of {} package(s), so their entries were kept: {}. Regenerate from a full run.",
                 kept.len(),
                 kept.join(", ")
             ));
@@ -465,7 +568,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         }
         return Ok(());
     }
-    check_report(root, &junit, source, None, value("--base")?.as_deref())
+    check(root, value("--base")?.as_deref(), Acceptance::from_env(), measure)
 }
 
 #[cfg(test)]
@@ -556,14 +659,70 @@ seconds = 1
     }
 
     #[test]
-    fn a_count_rise_red_check_proved_passes_without_the_label_but_a_slower_run_does_not() {
+    fn a_count_rise_red_check_proved_passes_without_the_label() {
         let b = parse_budget(BUDGET).unwrap();
         let red = |n| Acceptance { red_proven: n, ..Acceptance::default() };
         let two_more = compare(&measured(&[("effectcraft-engine", 4, 40.0), ("effectcraft-time", 3, 1.0)]), &b);
         assert!(report(2, &two_more, "test", red(2)).is_ok());
         assert!(report(2, &two_more, "test", red(1)).is_err());
-        let slower = compare(&measured(&[("effectcraft-engine", 4, 90.0)]), &b);
-        assert!(report(1, &slower, "test", red(1)).is_err());
+        assert!(report(2, &two_more, "test", red(3)).is_err());
+    }
+
+    #[test]
+    fn a_slower_run_is_reported_but_only_a_count_rise_fails() {
+        let b = parse_budget(BUDGET).unwrap();
+        let slower = compare(&measured(&[("effectcraft-engine", 3, 90.0)]), &b);
+        assert!(matches!(slower[..], [Finding::Over { slower: true, .. }]));
+        assert!(report(1, &slower, "test", Acceptance::default()).is_ok());
+        let both = compare(&measured(&[("effectcraft-engine", 4, 90.0)]), &b);
+        assert!(report(1, &both, "test", Acceptance::default()).is_err());
+        assert!(report(1, &both, "test", Acceptance { red_proven: 1, ..Acceptance::default() }).is_ok());
+    }
+
+    // The shape `cargo nextest list --message-format json` writes (nextest 0.9.15x), cut down: two
+    // binaries of one package, an ignored test, a test another filter leaves out, and a binary
+    // nextest skipped because no filter could match it.
+    const LIST: &str = r#"{"rust-build-meta": {}, "test-count": 7, "rust-suites": {
+        "effectcraft-engine": {"package-name": "effectcraft-engine", "binary-id": "effectcraft-engine", "kind": "lib", "status": "listed",
+            "testcases": {"a": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}},
+                          "b": {"kind": "test", "ignored": true, "filter-match": {"status": "mismatch", "reason": "ignored"}}}},
+        "effectcraft-engine::it": {"package-name": "effectcraft-engine", "binary-id": "effectcraft-engine::it", "kind": "test", "status": "listed",
+            "testcases": {"c": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}},
+                          "d": {"kind": "test", "ignored": false, "filter-match": {"status": "matches"}}}},
+        "effectcraft-time": {"package-name": "effectcraft-time", "binary-id": "effectcraft-time", "kind": "lib", "status": "listed",
+            "testcases": {"e": {"kind": "test", "ignored": false, "filter-match": {"status": "mismatch", "reason": "expression"}}}},
+        "effectcraft-gpu": {"package-name": "effectcraft-gpu", "binary-id": "effectcraft-gpu", "kind": "lib", "status": "skipped"}
+    }}"#;
+
+    #[test]
+    fn the_list_counts_each_package_s_matching_tests_across_its_binaries() {
+        let counts = parse_list(LIST).unwrap();
+        assert_eq!(counts.into_iter().collect::<Vec<_>>(), [("effectcraft-engine".to_string(), 3)]);
+        assert!(parse_list("{}").is_err());
+        assert!(parse_list(r#"{"rust-suites": {"x": {"testcases": {}}}}"#).is_err());
+    }
+
+    #[test]
+    fn a_listed_count_is_checked_against_the_count_and_never_the_runtime() {
+        let b = parse_budget(BUDGET).unwrap();
+        let counts: BTreeMap<String, u64> = [("effectcraft-engine".to_string(), 3), ("effectcraft-new".to_string(), 1)].into();
+        let m = counted(&counts, &b);
+        assert_eq!(m["effectcraft-engine"], usage(3, 40.0));
+        let f = compare(&m, &b);
+        // engine is at its budget; the package with no entry is over by its one test, and nothing is slower
+        assert!(matches!(&f[..], [Finding::Over { package, slower: false, .. }] if package == "effectcraft-new"), "{f:?}");
+    }
+
+    #[test]
+    fn an_accepted_rise_must_also_be_in_the_change_s_own_file() {
+        let base = parse_budget(BUDGET).unwrap();
+        let m = measured(&[("effectcraft-engine", 4, 40.0)]);
+        let e = tree_holds(&m, &base, "tree").unwrap_err();
+        assert!(e.contains("[packages.effectcraft-engine]\ntests = 4\nseconds = 40.0"), "{e}");
+        let pasted = parse_budget(&BUDGET.replace("tests = 3", "tests = 4")).unwrap();
+        assert!(tree_holds(&m, &pasted, "tree").is_ok());
+        let provisional = parse_budget(&format!("report-only = true\n{BUDGET}")).unwrap();
+        assert!(tree_holds(&m, &provisional, "tree").is_ok());
     }
 
     #[test]
@@ -704,14 +863,31 @@ seconds = 1
     fn a_missing_report_fails_when_named_and_warns_for_the_profile_path() {
         let dir = repo();
         let junit = dir.path().join("nope.xml");
-        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("with")).is_err());
-        assert!(check_report(dir.path(), &junit, Source::Profile("ci-retry"), None, Some("with")).is_ok());
-        // A report over the base's budget fails against that base, even when the run's own tree has no file.
-        std::fs::write(&junit, r#"<testsuites><testsuite name="effectcraft-engine"><testcase name="a" time="999"/></testsuite></testsuites>"#).unwrap();
-        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("with")).is_err());
-        assert!(check_report(dir.path(), &junit, Source::Named, None, Some("nosuchrev")).is_err());
-        // A report older than the run is stale: no tests ran.
-        let later = SystemTime::now() + std::time::Duration::from_secs(60);
-        assert!(check_report(dir.path(), &junit, Source::Profile("default"), Some(later), Some("with")).is_ok());
+        assert!(read_report(&junit, Source::Named).is_err());
+        assert_eq!(read_report(&junit, Source::Profile("ci-retry")), Ok(None));
+        let none = Acceptance::default();
+        assert!(check(dir.path(), Some("with"), none, |_| read_report(&junit, Source::Profile("ci-retry"))).is_ok());
+    }
+
+    #[test]
+    fn a_pull_request_is_held_to_its_base_and_an_accepted_rise_to_its_own_file() {
+        let dir = repo();
+        let none = Acceptance::default();
+        let label = Acceptance { label: true, ..none };
+        let one_more = |_: &Budget| Ok(Some(measured(&[("effectcraft-engine", 4, 1.0)])));
+        // Over the base's count: fails without the label, even when the run's own tree has no file.
+        let e = check(dir.path(), Some("with"), none, one_more).unwrap_err();
+        assert!(e.contains("`test-budget`") && e.contains("tests = 4"), "{e}");
+        assert!(check(dir.path(), Some("nosuchrev"), label, one_more).is_err());
+        // With the label: passes once the change's own file holds the new count, and not before.
+        std::fs::create_dir_all(dir.path().join(".config")).unwrap();
+        std::fs::write(dir.path().join(FILE), BUDGET).unwrap();
+        assert!(check(dir.path(), Some("with"), label, one_more).unwrap_err().contains("paste these"));
+        std::fs::write(dir.path().join(FILE), BUDGET.replace("tests = 3", "tests = 4")).unwrap();
+        assert!(check(dir.path(), Some("with"), label, one_more).is_ok());
+        // Raising the file in the same change does not pass by itself.
+        assert!(check(dir.path(), Some("with"), none, one_more).is_err());
+        // A run with no base (main) reads the working tree's file.
+        assert!(check(dir.path(), None, none, one_more).is_ok());
     }
 }

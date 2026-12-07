@@ -144,7 +144,8 @@ jobs:
         EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
       # A maintainer's `test-budget` label accepts a rise of the test budget (docs/testing.md, "Test
-      # budget"); the check runs on Linux legs only.
+      # budget"); the check runs on Linux, on the unsharded leg or test leg 1, which counts every leg's
+      # tests with `cargo nextest list`.
       #
       # A bug fix's new or changed tests must fail without it (AGENTS.md rule 29). On a pull request
       # labelled `bug` or titled `fix(…)`/`fix:`/`fix!:`, `cargo xtask ci --affected` runs

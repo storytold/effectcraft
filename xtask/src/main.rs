@@ -24,10 +24,10 @@
 //!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
 //!   `red-check` against REV.
 //! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
-//! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
-//!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI
-//!   (not on one of several `--shard` legs, whose report holds only part of each package's tests),
-//!   and its lint part checks that the file parses.
+//! - `test-budget [--list | --junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's
+//!   nextest test count against `.config/test-budget.toml`, and from a JUnit report its runtime, report-only
+//!   (`test_budget.rs`); `ci` counts with `cargo nextest list` after nextest on Linux CI, on the unsharded leg
+//!   or shard 1, and its lint part checks that the file parses.
 //! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
 //!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
 //!   (`red_check.rs`, docs/testing.md).
@@ -639,11 +639,20 @@ impl TestPlan {
         self.shard.is_none_or(|s| s.k == s.n)
     }
 
-    /// Whether this leg checks the test budget against its nextest report. On one of several shards
-    /// the report holds only that leg's share of each package's tests, so a rise would read as under
-    /// budget; the check runs only where the leg runs every nextest test (unsharded or `1/1`).
+    /// Whether this leg checks the test budget: one leg per gate, the unsharded one or shard 1. It
+    /// counts with `list_command`, which lists every leg's tests, so a shard's share does not matter.
     fn checks_budget(&self) -> bool {
-        self.nextest && self.shard.is_none_or(|s| s.n == 1)
+        self.nextest && self.shard.is_none_or(|s| s.k == 1)
+    }
+
+    /// `cargo nextest list` of the nextest tests every leg of this gate runs together: the build and
+    /// filter of `test_command` without its `--partition`, so the build is the one just made and each
+    /// selected package is counted whole. JSON for `test_budget::parse_list`.
+    pub fn list_command(&self) -> Command {
+        let mut c = Command::new(env!("CARGO"));
+        c.args(["nextest", "list"]).args(self.build_selection()).args(["--lib", "--bins", "--tests", "-E", &self.filter(), "--message-format", "json"]);
+        c.envs(ci_required_env(|k| std::env::var_os(k)));
+        c
     }
 
     /// `--workspace`, unless `cargo test` runs a package selection.
@@ -718,6 +727,9 @@ impl TestPlan {
         let mut v = vec![];
         if self.nextest_share().is_some() {
             v.push(shown(&self.test_command(false)));
+            if self.checks_budget() {
+                v.push(format!("test budget (Linux CI): `{}`", shown(&self.list_command())));
+            }
         }
         if !self.runs_rest() {
             return Ok(v);
@@ -759,7 +771,6 @@ impl TestPlan {
             }
         }
         let record = record.as_deref();
-        let started = std::time::SystemTime::now();
         let mut runs = vec![];
         let runs_nextest = self.nextest_share().is_some();
         if runs_nextest {
@@ -790,9 +801,9 @@ impl TestPlan {
         }
         if runs_nextest {
             if self.checks_budget() {
-                runs.push(test_budget::gate_check(started));
+                runs.push(test_budget::gate_check(self.list_command()));
             } else if let Some(s) = self.shard.filter(|_| self.nextest) {
-                println!("ci: test budget not checked on shard {}/{}: its report holds only part of each package's tests", s.k, s.n);
+                println!("ci: test budget not checked on shard {}/{}: shard 1 counts every leg's tests", s.k, s.n);
             }
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
@@ -1001,7 +1012,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--list|--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

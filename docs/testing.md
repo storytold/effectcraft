@@ -163,36 +163,41 @@ actions/cache-trim saves only the units this build used. On a sharded gate the s
 
 ## Test budget
 
-Every test runs on every pull request, so each crate's nextest test count and total test time (the
-sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on a full CI run of
-main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
-the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
-`default` when unset) for the crates the run tested. When that report is missing the check prints a
-warning and checks nothing. One of several `--shard` legs skips the check with a notice: its report
-holds only its share of each crate's tests, so a rise would pass as under budget (an unsharded or
-`1/1` leg still checks). The lint leg checks that the budget file parses:
+Every test runs on every pull request, so each crate's nextest test count is budgeted in
+`.config/test-budget.toml`, measured on main. After the tests, the Linux CI gate's unsharded leg, or
+test leg 1 of a sharded gate, counts the tests with `cargo nextest list`: the run's own build and
+package filter without its `--partition`, so the one leg counts every leg's tests and each crate
+whole (on a pull request, the crates the change can affect). The other legs print a notice. The lint
+leg checks that the budget file parses:
 
-- the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
-  runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
+- the count may not rise. A crate with no entry has a budget of zero;
 - an affected-only pull request run is held to its base's budget file, so raising the numbers in the
   same change does not pass by itself. A full run reads its base's file only when
-  `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (today a `full-ci` pull request,
-  main and the nightly run);
-- `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
-  the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
-  the former); the check then prints the entries to paste into the file. ci.yml sets the first from
-  a maintainer's `test-budget` label, and adding or removing the label re-runs the gate; on a bug
-  fix's pull request the gate's own red-check passes its count in-process instead of the second
-  (below);
-- a decrease passes and prints the entries to lower.
+  `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (a `full-ci` pull request, a
+  merge-train car, main and the nightly run);
+- a rise fails with the entries to paste and what to do: fold the new tests into existing ones or make
+  them cheaper, or say in the PR description why they earn their place and ask a maintainer for the
+  `test-budget` label. The label sets `TEST_BUDGET_ACCEPT=true` and re-runs the gate, which then
+  accepts any rise; on a bug fix's pull request the gate's own red-check accepts a rise of exactly
+  the new tests it proved fail without the fix (`TEST_BUDGET_RED_PROVEN=<n>` by hand; below);
+- an accepted rise must also be pasted into the change's own `.config/test-budget.toml`, or main's
+  next run, and every pull request that tests the crate after it, would fail on a rise it did not
+  make; the gate fails until it is;
+- a decrease passes and prints the entries to lower;
 - with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
   fail.
 
-Locally, `cargo xtask test-budget [--profile NAME]` checks the last nextest run (Mac times differ
-from CI's), and `cargo xtask test-budget --junit FILE --write [--report-only]` updates the file from a
-full run's report (CI's gate leg writes it to `target/nextest/<profile>/junit.xml`). `--write` keeps
-the file's comments, its tolerance and the entries of packages the report did not run, and names
-those packages, so regenerate from a full run.
+The file's `seconds` (each crate's summed test time, with a tolerance of 60 % plus 10 s) are
+report-only, and only `cargo xtask test-budget --junit FILE` reads them: no one leg of a sharded gate
+holds the whole run's times, and two runs of one commit differed by half. A runtime past the
+tolerance prints a warning.
+
+Locally, `cargo xtask test-budget --list [--base REV]` counts the whole workspace (it builds every
+test binary; leave that to CI), `cargo xtask test-budget [--junit FILE] [--profile NAME]` reads the
+last nextest run's report instead (Mac times differ from CI's), and either with `--write
+[--report-only]` updates the file. `--write` keeps the file's comments, its tolerance and the entries
+of packages the numbers do not cover, and names those packages, so regenerate from a full run; a count
+from `--list` keeps each entry's `seconds`.
 
 ## A bug fix's test fails without the fix
 
