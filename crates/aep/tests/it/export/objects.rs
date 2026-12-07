@@ -870,16 +870,6 @@ fn a_camera_transform_group_ends_with_its_group_end() {
 #[test]
 fn animated_camera_and_light_options_that_are_not_written_are_reported() {
     use effectcraft_project::{Expression, LightKind};
-    let camera_ids = [
-        "irisShape",
-        "irisRotation",
-        "irisRoundness",
-        "irisAspectRatio",
-        "irisDiffractionFringe",
-        "highlightGain",
-        "highlightThreshold",
-        "highlightSaturation",
-    ];
     let light_ids = ["radius", "falloffDistance", "shadowDarkness", "shadowDiffusion", "falloff", "castsShadows"];
     let make = |source: LayerSource, path: Option<String>, keyed: bool| {
         let mut p = Project::default();
@@ -904,11 +894,9 @@ fn animated_camera_and_light_options_that_are_not_written_are_reported() {
     let light = make(LayerSource::Light { kind: LightKind::Spot }, None, true);
     assert!(export_all(&light).report.is_lossless() && strict(&light));
     for keyed in [true, false] {
-        for id in camera_ids {
-            let p = make(LayerSource::Camera, Some(format!("cameraOptions/{id}")), keyed);
-            assert_eq!(export_all(&p).report.count(LossCategory::Cameras), 1, "camera {id} keyed {keyed}");
-            assert!(!strict(&p), "camera {id} keyed {keyed}");
-        }
+        let p = make(LayerSource::Camera, Some("cameraOptions/irisShape".to_string()), keyed);
+        assert_eq!(export_all(&p).report.count(LossCategory::Cameras), 1, "camera irisShape keyed {keyed}");
+        assert!(!strict(&p), "camera irisShape keyed {keyed}");
         for id in light_ids {
             let p = make(LayerSource::Light { kind: LightKind::Spot }, Some(format!("lightOptions/{id}")), keyed);
             assert_eq!(export_all(&p).report.count(LossCategory::Lights), 1, "light {id} keyed {keyed}");

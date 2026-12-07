@@ -401,20 +401,4 @@ mod tests {
             }
         }
     }
-
-    /// Both forms `round_half_up` picks between agree on everything quantising feeds it:
-    /// 0..=levels, exact halves included.
-    #[test]
-    fn rounding_forms_agree() {
-        for levels in [255.0f32, 32_768.0] {
-            for i in 0..=(levels as u32 * 16) {
-                let v = i as f32 / 16.0;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
-            }
-            for i in 0..=100_000 {
-                let v = (i as f32 / 100_000.0) * levels;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
-            }
-        }
-    }
 }

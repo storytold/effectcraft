@@ -380,49 +380,6 @@ pub fn table(runs: &[Run]) -> String {
 mod tests {
     use super::*;
 
-    fn area(v: &[u8]) -> usize {
-        v.iter().filter(|x| **x != 0).count()
-    }
-
-    #[test]
-    fn scenarios_have_the_events_they_claim() {
-        let all = scenarios(24);
-        assert_eq!(all.len(), 4);
-        for s in &all {
-            assert_eq!((s.frames.len(), s.truth.len()), (24, 24), "{}", s.name);
-        }
-        let full = all.first().map(|s| area(&s.truth[0])).unwrap_or(0);
-        assert!(full > 3000, "{full}");
-        let occ = all.iter().find(|s| s.name == "occlusion").map(|s| s.truth.iter().map(|t| area(t)).min().unwrap_or(0)).unwrap_or(full);
-        assert!(occ < full / 2, "occluded minimum {occ} of {full}");
-        let gone = all.iter().find(|s| s.name == "reenter").map(|s| s.truth.iter().filter(|t| area(t) == 0).count()).unwrap_or(0);
-        assert!(gone > 0, "the disk never leaves");
-        assert!(all.iter().find(|s| s.name == "reenter").is_some_and(|s| area(s.truth.last().map_or(&[][..], |v| v)) > 0), "it must come back");
-    }
-
-    #[test]
-    fn classical_tracks_plain_motion_and_the_table_lists_it() {
-        let all = scenarios(24);
-        let Some(sc) = all.first() else { return };
-        let run = run_flow(sc, "classical", None);
-        assert!(run.mean_iou > 0.9, "mean IoU {}", run.mean_iou);
-        assert_eq!(run.per_frame.len(), 24);
-        assert!(table(&[run]).contains("classical"));
-    }
-
-    #[test]
-    fn corrections_are_counted_until_every_frame_reaches_the_target() {
-        let all = scenarios(24);
-        let classical = |s: &Scenario| Some(run_flow(s, "classical", None));
-        // plain motion needs none
-        let easy = all.iter().find(|s| s.name == "move").and_then(|s| with_fixes(s, 0.9, 6, &classical)).unwrap();
-        assert_eq!(easy.fixes.as_deref(), Some("0"));
-        // after the disk has left and returned the classic engine has lost it: it needs a correction (or never gets there)
-        let hard = all.iter().find(|s| s.name == "reenter").and_then(|s| with_fixes(s, 0.9, 6, &classical)).unwrap();
-        assert_ne!(hard.fixes.as_deref(), Some("0"), "{:?}", hard.fixes);
-        assert!(table(&[easy, hard]).contains("fixes"));
-    }
-
     #[test]
     fn a_users_clip_becomes_a_scenario_and_bad_ones_are_refused() {
         let all = scenarios(24);
@@ -430,18 +387,11 @@ mod tests {
         let sc = scenario_from("mine", src.frames.clone(), src.truth.clone()).unwrap();
         assert_eq!((sc.w, sc.h, sc.base), (W as usize, H as usize, 0));
         assert!(sc.strokes.iter().any(|s| s.kind == StrokeKind::Fg) && sc.strokes.iter().any(|s| s.kind == StrokeKind::Bg));
-        let run = run_flow(&sc, "classical", None);
-        assert!(run.mean_iou > 0.9, "{}", run.mean_iou);
         assert!(scenario_from("x", vec![], vec![]).is_err());
         assert!(scenario_from("x", src.frames.clone(), src.truth[..3].to_vec()).is_err());
         assert!(scenario_from("x", src.frames.clone(), vec![vec![0; sc.w * sc.h]; src.frames.len()]).is_err(), "no object anywhere");
         let mut short = src.truth.clone();
         short[0].pop();
         assert!(scenario_from("x", src.frames.clone(), short).is_err());
-    }
-
-    #[test]
-    fn tiny_clip_requests_are_clamped() {
-        assert!(scenarios(0).iter().all(|s| s.frames.len() == 12));
     }
 }

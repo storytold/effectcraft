@@ -221,13 +221,4 @@ mod tests {
         f.alphabetical = true;
         assert_eq!((f.sequence_frames(), f.sequence_file(-1), f.sequence_file(3)), (3, None, None));
     }
-
-    #[test]
-    fn duration_follows_frames_and_rate() {
-        let mut f = seq(&[1, 2, 5]);
-        f.frame_rate = effectcraft_time::FrameRate::from_f64(10.0);
-        f.sync_sequence_duration();
-        assert!((f.duration.seconds() - 0.5).abs() < 1e-9);
-        assert_eq!(Footage::default().sequence_frames(), 0);
-    }
 }

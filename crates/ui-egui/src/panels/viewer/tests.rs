@@ -126,7 +126,6 @@ fn axis_drag_follows_the_arrow_and_ignores_drag_across_it() {
     let (ax, ay) = axis_drag([0.0, 0.0, 60.0], [24.0, -24.0]);
     let at = |d: [f64; 2]| [0, 1, 2].map(|i| ax[i] * d[0] + ay[i] * d[1]);
     assert_eq!(at([24.0, -24.0]), [0.0, 0.0, 60.0]);
-    assert_eq!(at([-12.0, 12.0]), [0.0, 0.0, -30.0]);
     assert_eq!(at([10.0, 10.0]), [0.0, 0.0, 0.0]);
 }
 

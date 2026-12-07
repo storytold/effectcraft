@@ -155,7 +155,6 @@ fn import_mask(atom: &MaskAtom<'_, '_>, index: usize, name: &str, what: &str, ml
     if let GroupKind::Mask { inverted, .. } = &mut g.kind {
         *inverted = m.inverted.unwrap_or(false);
     }
-    // The path keyframes.
     if let (Some(path), Some(prop)) = (atom.path, g.get_mut("path")) {
         if m.path_animated {
             import_path_keys(&atom.path_shapes, &path, what, size, tm, prop, col);
