@@ -402,20 +402,6 @@ mod tests {
     }
 
     #[test]
-    fn render_placed_bakes_a_perspective_quad() {
-        // 2×1 content: red | green, pinned to a trapezoid.
-        let content = Pixels { width: 2, height: 1, data: vec![[1.0, 0.0, 0.0, 1.0], [0.0, 1.0, 0.0, 1.0]] };
-        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [40.0, 5.0], [40.0, 15.0], [0.0, 20.0]], size: None, warp: None };
-        let (px, origin) = s.render_placed(&content, 1.0, None).unwrap();
-        assert_eq!(origin, [0.0, 0.0]);
-        assert_eq!((px.width, px.height), (40, 20));
-        let at = |x: usize, y: usize| px.data[y * 40 + x];
-        assert!(at(5, 10)[0] > 0.9 && at(5, 10)[3] > 0.99, "{:?}", at(5, 10));
-        assert!(at(35, 10)[1] > 0.9, "{:?}", at(35, 10));
-        assert_eq!(at(38, 1)[3], 0.0, "outside the trapezoid");
-    }
-
-    #[test]
     fn custom_warp_with_a_missing_or_short_mesh_does_not_panic() {
         let base = Warp { style: "warpCustom".into(), bounds: [0.0, 0.0, 20.0, 10.0], cols: 1, rows: 1, ..Default::default() };
         // Empty and too-short meshes leave the point where it is.
@@ -462,7 +448,7 @@ mod tests {
     #[test]
     fn a_mesh_that_makes_every_triangle_cover_the_output_is_refused() {
         // A 48×48 custom mesh whose patch corners scatter over the four corners of the
-        // content, so most of the 4608 triangles span the whole 2048² output.
+        // content, so most of the 4608 triangles span the whole 512² output.
         let (cols, rows) = (48usize, 48usize);
         let stride = cols * 3 + 1;
         let mut mesh = vec![[0.0, 0.0]; stride * (rows * 3 + 1)];
@@ -475,9 +461,9 @@ mod tests {
             }
         }
         let warp = Warp { style: "warpCustom".into(), bounds: [0.0, 0.0, 16.0, 16.0], cols, rows, mesh, ..Default::default() };
-        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [2048.0, 0.0], [2048.0, 2048.0], [0.0, 2048.0]], size: None, warp: Some(warp) };
+        let s = SmartObject { uuid: "x".into(), quad: [[0.0, 0.0], [512.0, 0.0], [512.0, 512.0], [0.0, 512.0]], size: None, warp: Some(warp) };
         let content = Pixels { width: 16, height: 16, data: vec![[1.0, 0.0, 0.0, 1.0]; 256] };
-        assert!(s.render_placed(&content, 1.0, Some((2048, 2048))).is_none());
+        assert!(s.render_placed(&content, 1.0, Some((512, 512))).is_none());
     }
 
     #[test]

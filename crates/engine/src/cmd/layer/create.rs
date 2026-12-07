@@ -181,7 +181,7 @@ pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option
     Ok(())
 }
 
-pub(super) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
+pub(crate) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
     let a = p.get("range")?.as_array()?;
     let g = |i: usize| a.get(i).and_then(Value::as_u64).map(|x| x as usize);
     let (x, y) = (g(0)?, g(1).or(g(0))?);

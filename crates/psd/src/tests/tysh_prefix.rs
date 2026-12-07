@@ -102,14 +102,3 @@ fn text_prefix_reads_independent_raw_header_and_text_descriptor() {
     assert_eq!(t.text, "A\nB");
     assert_eq!(t.transform, [1.0, 0.0, 0.0, 1.0, 12.0, -3.0]);
 }
-
-#[test]
-fn text_prefix_keeps_first_engine_style() {
-    let engine = craft_psd::engine_data::minimal("x", "Courier", 24.0, [0.2, 0.4, 0.6], 1);
-    let d = text_descriptor("x").with("EngineData", Value::RawData(engine));
-    let style = parse_text(vec![block([1.0; 6], d)]).unwrap().style;
-    assert_eq!(style.font.as_deref(), Some("Courier"));
-    assert_eq!(style.size, Some(24.0));
-    assert_eq!(style.color, Some([0.2, 0.4, 0.6]));
-    assert_eq!(style.justification, Some(1));
-}

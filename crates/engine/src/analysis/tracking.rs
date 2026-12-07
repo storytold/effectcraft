@@ -425,8 +425,6 @@ impl Session {
     }
 }
 
-// ---------------------------------------------------------------- apply
-
 /// Apply Dimensions.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Dims {

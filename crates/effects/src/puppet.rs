@@ -30,10 +30,11 @@ use std::sync::{Arc, Mutex};
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
-use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
+use effectcraft_project::{GroupKind, ParamUi, PropGroup};
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
+use crate::util::{fnv, hidden};
 use crate::{Buf, EffectCtx, EffectSpec, Params, p, slider};
 pub use mesh::{Mesh, MeshOpts};
 
@@ -120,12 +121,6 @@ pub fn specs() -> Vec<EffectSpec> {
         gpu: false,
         float: true,
     }]
-}
-
-fn hidden(ids: &mut Ids, m: &str, v: Value) -> Property {
-    let mut p = ids.prop(m, m, v).with_ui(ParamUi::Hidden);
-    p.static_only = true;
-    p
 }
 
 /// A new mesh group (`Mesh 1`) whose outline is the alpha region under `seed` (layer space).
@@ -258,21 +253,11 @@ pub fn parse(params: &Params) -> Vec<MeshParams> {
     out
 }
 
-// ------------------------------------------------------------------------------------------
-// Mesh cache.
-
 struct MeshCache {
     entries: Vec<(u64, Arc<Mesh>)>,
 }
 
 static CACHE: Mutex<MeshCache> = Mutex::new(MeshCache { entries: Vec::new() });
-
-fn fnv(h: &mut u64, bytes: &[u8]) {
-    for b in bytes {
-        *h ^= *b as u64;
-        *h = h.wrapping_mul(0x0100_0000_01b3);
-    }
-}
 
 /// The mesh for `m` over a buffer's alpha (built once per distinct outline and options).
 pub fn mesh_for(buf: &Buf, m: &MeshParams) -> Arc<Mesh> {
