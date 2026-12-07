@@ -1,0 +1,38 @@
+name: Cache prune
+
+# Deletes main's Actions cache entries that a newer entry of the same job replaced (craft-common-actions
+# actions/cache-prune), after every workflow on main that saves a large Rust cache. Without it the
+# replaced entries (gate after a lockfile change, the nightly Windows ARM64 package, the coverage
+# build) keep the repository over its 10 GB budget, and GitHub evicts the least recently used entry a
+# run still needs: the macOS gate's, which CI (macOS) then rebuilds from scratch.
+on:
+  workflow_run:
+    workflows: [CI, CI (macOS), SonarCloud, Windows ARM64, Nightly tests]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cache-prune
+  cancel-in-progress: false
+
+jobs:
+  cache-prune:
+    name: cache prune
+    # A fork's pull request from a branch named main also matches `branches`.
+    if: github.event.workflow_run.event != 'pull_request'
+    timeout-minutes: 10
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: write
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      # A failed pass warns; the next run's prune deletes what it missed.
+      - name: Prune replaced cache entries
+        uses: storytold/craft-common-actions/actions/cache-prune@main
+        continue-on-error: true

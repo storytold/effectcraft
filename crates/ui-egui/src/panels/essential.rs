@@ -75,7 +75,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     let project = app.session.project.clone();
     let comp_name = project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
 
-    // ---- Primary + Solo.
+    // Primary + Solo.
     ui.horizontal(|ui| {
         ui.label(RichText::new(tr("Primary:")).color(t.text_dim));
         let r = egui::ComboBox::from_id_salt("eg-primary").selected_text(&comp_name).width(150.0).show_ui(ui, |ui| {
@@ -98,7 +98,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     if r.clicked() {
         actions.push(("essential.soloSupported".into(), json!({"on": !solo})));
     }
-    // ---- Name.
+    // Name.
     let eg = project.comp(cid).and_then(|c| c.essential.clone()).unwrap_or_default();
     let shown_name = if eg.name.is_empty() { comp_name.clone() } else { eg.name.clone() };
     let name_id = egui::Id::unique("eg-name-buf");
@@ -115,7 +115,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     }
     ui.separator();
 
-    // ---- Controls (drop target for timeline properties).
+    // Controls (drop target for timeline properties).
     let list = ui.scope(|ui| {
         ui.set_min_height(60.0);
         if eg.controls.is_empty() {
@@ -138,7 +138,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
     }
     ui.separator();
 
-    // ---- Bottom buttons.
+    // Bottom buttons.
     ui.horizontal_wrapped(|ui| {
         let r = crate::widgets::menu_button(ui, tr("Add Formatting"), |ui| {
             if ui.button(tr("Add Group")).clicked() {
@@ -181,7 +181,7 @@ fn body(app: &mut EffectcraftApp, ui: &mut egui::Ui, time: Tick) -> (Actions, Ac
         }
     });
 
-    // ---- The selected instance's Essential Properties.
+    // The selected instance's Essential Properties.
     instance(app, ui, &mut actions, time);
     (actions, invoke)
 }

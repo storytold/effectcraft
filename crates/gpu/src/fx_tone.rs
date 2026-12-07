@@ -13,7 +13,7 @@ use effectcraft_color::rgb_to_hsl;
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, op, rgb};
 
 /// Compute entry points in `fx_tone.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxt_point"];
@@ -97,10 +97,6 @@ fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, &p, GBuf { img: out, ..b }, None)
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
 /// Hue/Saturation with colour ranges (Channel Control); Master and Colorize alone run in the
 /// base `pointwise` kernel.
 pub(crate) fn hue_saturation(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -148,12 +144,6 @@ pub(crate) fn levels(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         data.extend([cb as u32 as f32, cw as u32 as f32]);
     }
     run(e, &op(15), b, Some(data))
-}
-
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
 }
 
 fn run(e: &mut Enc, p: &Params, b: GBuf, data: Option<Vec<f32>>) -> Option<GBuf> {

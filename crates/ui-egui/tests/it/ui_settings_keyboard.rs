@@ -2,10 +2,11 @@
 //! Tab stop worked with the arrow keys, Home and End; every control on a page has the name its
 //! label shows, with its value; Escape still cancels.
 
+use crate::support::key;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui::accesskit::{Role, Toggled};
-use egui::{Event, Key, Modifiers};
+use egui::{Key, Modifiers};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
@@ -20,14 +21,6 @@ fn harness(page: &str) -> Harness<'static, EffectcraftApp> {
     effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "app.settings", json!({"page": page})).unwrap();
     h.run_steps(4);
     h
-}
-
-fn key(h: &mut Harness<'_, EffectcraftApp>, key: Key, modifiers: Modifiers) {
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
-        h.step();
-    }
-    h.run_steps(3);
 }
 
 fn focused(h: &Harness<'_, EffectcraftApp>) -> Option<(Role, String)> {

@@ -809,5 +809,20 @@ impl Tracker {
     }
 }
 
+pub(crate) fn json_or_none<T: serde::de::DeserializeOwned>(s: &str) -> Option<T> {
+    if s.trim().is_empty() {
+        return None;
+    }
+    serde_json::from_str(s).ok()
+}
+
+pub(crate) fn frame_index(frames: usize, start: f64, frame_duration: f64, layer_time: f64) -> Option<usize> {
+    if frames == 0 || frame_duration <= 0.0 {
+        return None;
+    }
+    let i = ((layer_time - start) / frame_duration).round();
+    Some(i.clamp(0.0, (frames - 1) as f64) as usize)
+}
+
 #[cfg(test)]
 mod tests;

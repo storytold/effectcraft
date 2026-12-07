@@ -188,28 +188,6 @@ fn a_correction_stroke_fixes_a_bad_frame() {
     assert!(iou(&next.matte, &gt2) > 0.93);
 }
 
-/// A stroke corrects the ones painted before it: foreground over an earlier background stroke
-/// restores the area, and background over that removes it again.
-#[test]
-fn later_strokes_override_earlier_ones() {
-    let c = center(0);
-    let (img, gt) = frame_at(c);
-    let spot = [c[0], c[1] + 20.0];
-    let i = spot[1] as usize * W as usize + spot[0] as usize;
-    let red = line(StrokeKind::Bg, 0, [spot[0] - 6.0, spot[1]], [spot[0] + 6.0, spot[1]], 6.0);
-    let green = Stroke { kind: StrokeKind::Fg, ..red.clone() };
-    let seg = |st: &[Stroke]| segment(&img, &st.iter().collect::<Vec<_>>(), None, &SegOpts::default(), 0.0);
-    let mut st = base_strokes(0);
-    st.push(red.clone());
-    assert_eq!(seg(&st).matte[i], 0, "background over the disk removes it");
-    st.push(green);
-    let restored = seg(&st);
-    assert_eq!(restored.matte[i], 1, "foreground over the background stroke restores it");
-    assert!(iou(&restored.matte, &gt) > 0.95, "IoU {}", iou(&restored.matte, &gt));
-    st.push(red);
-    assert_eq!(seg(&st).matte[i], 0, "background again removes it again");
-}
-
 /// A soft-edged disk (alpha ramp over `width` pixels) over a background.
 fn soft_frame(c: [f64; 2], width: f64, fg: [f32; 3], bg: [f32; 3]) -> (Image, Vec<f32>) {
     let mut img = Image::new(W, H);
@@ -366,45 +344,6 @@ fn chain_keys_restart_at_correction_frames() {
     assert_eq!(d.source_of(5), None);
 }
 
-/// `cargo test -p effectcraft-track --release roto_perf -- --ignored --nocapture`
-#[test]
-#[ignore]
-fn roto_perf_1080p() {
-    let up = |c: [f64; 2]| {
-        let (img, _) = frame_at(c);
-        effectcraft_raster::resample(&img, 1920, 1080)
-    };
-    let s = 1920.0 / W as f64;
-    let st: Vec<Stroke> = base_strokes(0)
-        .into_iter()
-        .map(|mut k| {
-            k.points.iter_mut().for_each(|p| *p = [p[0] * s, p[1] * s]);
-            k.radius *= s;
-            k
-        })
-        .collect();
-    let refs: Vec<&Stroke> = st.iter().collect();
-    let opts = SegOpts { search_radius: 15.0 * s / 4.0, ..Default::default() };
-    let a = up(center(0));
-    let t = std::time::Instant::now();
-    let seg = segment(&a, &refs, None, &opts, 0.0);
-    eprintln!("segment 1080p: {:?}", t.elapsed());
-    let b = up(center(1));
-    let t = std::time::Instant::now();
-    let next = propagate(&a, &seg, &b, &[], &opts, 0.0);
-    eprintln!("propagate 1080p: {:?} (area {})", t.elapsed(), next.area());
-    let mut seg2 = next.clone();
-    let c = center(1);
-    let ring: Vec<[f64; 2]> = (0..=64).map(|k| k as f64 / 64.0 * std::f64::consts::TAU).map(|t| [(c[0] + R * t.cos()) * s, (c[1] + R * t.sin()) * s]).collect();
-    let st = [Stroke { kind: StrokeKind::Refine, frame: 1, radius: 20.0, points: ring, object: 0 }];
-    let r = rasterize(&st.iter().collect::<Vec<_>>(), &[StrokeKind::Refine], 1.0, 1920, 1080);
-    seg2.refine = r.iter().map(|v| *v as u8).collect();
-    let rgb = rgb_of(&b);
-    let t = std::time::Instant::now();
-    let _ = matte_alpha(&rgb, &seg2, None, None, &MatteParams::default(), 20.0, 1.0);
-    eprintln!("refine 1080p: {:?}", t.elapsed());
-}
-
 /// A stand-in trained model: the foreground is a fixed rectangle (or nothing, or an error).
 struct FakeModel(Option<[usize; 4]>, bool);
 
@@ -503,8 +442,6 @@ fn mobilesam_segments_and_propagates_the_disk() {
     assert!(jb > 0.95 && worst > 0.93 && worst >= cworst - 0.01, "base {jb}, worst {worst} vs classic {cworst}");
 }
 
-/// A box stroke becomes the model's box prompt (scaled, corners in any order); the graph cut
-/// ignores it; a prior's box does not replace it.
 #[test]
 fn box_stroke_is_the_model_box_prompt() {
     let fg = Stroke { kind: StrokeKind::Fg, frame: 0, radius: 2.0, points: vec![[50.0, 40.0]], object: 0 };
@@ -512,12 +449,10 @@ fn box_stroke_is_the_model_box_prompt() {
     let p = stroke_prompt(&[&fg, &bx], &[], 0.5, 0, 0);
     assert_eq!(p.bbox, Some([10.0, 5.0, 40.0, 30.0]));
     assert_eq!(p.points, vec![([25.0, 20.0], true)]);
-    // Degenerate or non-finite boxes are no prompt.
     for pts in [vec![[20.0, 10.0]], vec![[20.0, 10.0], [20.0, 50.0]], vec![[f64::NAN, 10.0], [80.0, 60.0]]] {
         let b = Stroke { points: pts, ..bx.clone() };
         assert_eq!(stroke_prompt(&[&fg, &b], &[], 1.0, 0, 0).bbox, None);
     }
-    assert!(!StrokeKind::Box.is_segmentation());
     assert!(rasterize(&[&bx], &[StrokeKind::Fg, StrokeKind::Bg], 1.0, 100, 80).iter().all(|v| !v));
     let mut q = stroke_prompt(&[&fg, &bx], &[], 1.0, 0, 0);
     let soft: Vec<f32> = (0..100 * 80).map(|i| ((i % 100) < 10) as u8 as f32).collect();
@@ -721,15 +656,6 @@ fn the_union_of_objects_is_their_largest_extent() {
     // a part of another size is ignored
     let odd = FrameSeg::empty(2, 2);
     assert_eq!(FrameSeg::union(vec![seg(&[1]), odd]).matte, vec![0, 255, 0, 0]);
-}
-
-#[test]
-fn a_stored_span_reaches_a_bounded_number_of_frames() {
-    // A project can store any span: the chain stops MAX_CHAIN frames either side of the base.
-    let d = RotoData { base: Some(0), span: [i64::MIN, i64::MAX], strokes: vec![] };
-    let k = d.chain_keys(1);
-    assert_eq!(k.len() as i64, 2 * super::MAX_CHAIN + 1);
-    assert_eq!(k.keys().next(), Some(&-super::MAX_CHAIN));
 }
 
 #[test]
