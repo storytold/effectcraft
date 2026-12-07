@@ -365,6 +365,7 @@ impl Session {
         self.sanitize_after_replacement(edited.as_ref());
         self.bump();
         crate::commands::keep_crypto_probe(self, probe, &cur);
+        self.plugin_instances_stale();
         true
     }
 }

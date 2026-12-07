@@ -171,6 +171,7 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.redo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -192,6 +193,7 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.undo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -213,6 +215,13 @@ impl Session {
         if was_saved {
             self.mark_saved();
         }
+    }
+
+    /// The project was replaced by an older state (undo, redo, a history jump, a rolled-back
+    /// batch): it may hold plug-in instances in the shape they had before the last upgrade, so the
+    /// next command upgrades them again.
+    pub(crate) fn plugin_instances_stale(&mut self) {
+        self.plugins_seen = usize::MAX;
     }
 
     pub fn is_dirty(&self) -> bool {

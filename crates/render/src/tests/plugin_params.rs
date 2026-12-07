@@ -20,8 +20,13 @@ impl EffectPlugin for Painter {
 
     fn render(&self, frame: &mut PluginFrame, params: &PluginParams, _time: f64) -> Result<(), String> {
         let c = params.color("tint");
+        // The point's x as a fraction of the frame width.
+        let x = params.point("origin")[0] / f64::from(frame.width);
         let px = [params.f("gain") as f32, if params.b("enabled") { 0.25 } else { 0.0 }, c[2] as f32, 1.0];
         frame.pixels.fill(px);
+        for p in frame.pixels.iter_mut() {
+            p[3] = (x as f32).clamp(0.0, 1.0);
+        }
         Ok(())
     }
 }
@@ -30,7 +35,8 @@ fn manifest() -> PluginManifest {
     let params = serde_json::json!([
         {"id": "gain", "name": "Gain", "type": "slider", "default": 0.5, "min": 0.0, "max": 1.0},
         {"id": "enabled", "name": "Enabled", "type": "checkbox", "default": true},
-        {"id": "tint", "name": "Tint", "type": "color", "default": [0.2, 0.4, 0.6, 1.0]}
+        {"id": "tint", "name": "Tint", "type": "color", "default": [0.2, 0.4, 0.6, 1.0]},
+        {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]}
     ]);
     PluginManifest {
         api: 2,
@@ -79,5 +85,6 @@ fn plugin_parameters_missing_from_an_old_instance_render_with_their_defaults() {
     let (old, c2) = scene(true);
     let want = centre(&fresh, c1);
     assert!(want[0] > 0.0 && want[1] > 0.0 && want[2] > 0.0, "the defaults paint something: {want:?}");
+    assert!((want[3] - 0.5).abs() < 0.01, "the point default is half the frame width: {want:?}");
     assert_eq!(centre(&old, c2), want);
 }

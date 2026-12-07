@@ -299,6 +299,14 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
     for ps in &spec.params {
         // Locate the stored property: at its spec path, under an old id, or at top level
         // before it moved into a twirl-down group.
+        // A plug-in parameter whose id is back with another kind (a slider dropped in one
+        // version, a point added under its id in the next): the stale value is replaced by the
+        // new kind's default.
+        if !spec.id.starts_with("ec.")
+            && prop_at(g, ps.id).is_some_and(|pr| std::mem::discriminant(&pr.value) != std::mem::discriminant(&ps.default))
+        {
+            take_at(g, ps.id);
+        }
         let found = prop_at(g, ps.id).is_some();
         if !found {
             // A parameter renamed within its group keeps its place, so expressions that address
@@ -708,6 +716,66 @@ mod tests {
                 assert_eq!(prop_at(&mut g, ps.id).map(|p| p.value.clone()), Some(old), "{} {}", spec.id, ps.id);
             }
         }
+    }
+
+    /// #4210: an instance of a plug-in effect gets the parameters its plug-in gained, hides the
+    /// ones it dropped (a layer parameter's source companion is not one of them) and shows them
+    /// again when they return; a returning id of another kind starts from its new default.
+    #[test]
+    fn upgrade_of_a_plugin_instance_adds_new_params_hides_dropped_ones_and_replaces_a_changed_kind() {
+        use crate::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+        struct P(PluginManifest);
+        impl EffectPlugin for P {
+            fn manifest(&self) -> &PluginManifest {
+                &self.0
+            }
+            fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+                Ok(())
+            }
+        }
+        let params = serde_json::json!([
+            {"id": "gain", "name": "Gain", "type": "slider", "default": 7.0, "min": 0.0, "max": 10.0},
+            {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]},
+            {"id": "other", "name": "Other", "type": "layer"}
+        ]);
+        let m = PluginManifest {
+            api: 2,
+            id: "org.test.effects.migrate-plugin-4210".into(),
+            name: "Migrate".into(),
+            category: "Test Plug-ins".into(),
+            version: "2".into(),
+            author: String::new(),
+            description: String::new(),
+            params: serde_json::from_value(params).unwrap(),
+        };
+        let spec = register_plugin(std::sync::Arc::new(P(m))).unwrap();
+        let mut next = 1;
+        let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
+        // Saved by an older version: no Gain, a retired Retired, and Origin as a number.
+        take_at(&mut g, "gain").unwrap();
+        take_at(&mut g, "origin").unwrap();
+        g.children.push(effectcraft_project::Property::new(900, "retired", "Retired", Value::Scalar(9.0)).with_ui(ParamUi::Number).into());
+        g.children.push(effectcraft_project::Property::new(901, "origin", "Origin", Value::Scalar(3.0)).with_ui(ParamUi::Number).into());
+        assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
+        assert_eq!(prop_at(&mut g, "gain").unwrap().value, Value::Scalar(7.0));
+        let origin = prop_at(&mut g, "origin").unwrap();
+        assert_eq!((&origin.value, &origin.ui), (&Value::Vec2([50.0, 25.0]), &ParamUi::Point));
+        let retired = prop_at(&mut g, "retired").unwrap();
+        assert_eq!((&retired.value, &retired.ui), (&Value::Scalar(9.0), &ParamUi::Hidden));
+        assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Hidden), "the companion stays");
+        assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]), "a second upgrade changes nothing");
+        // A later version has Retired back: it shows again.
+        let again = EffectSpec {
+            id: spec.id,
+            name: spec.name,
+            category: spec.category,
+            params: vec![ParamSpec { id: "retired", name: "Retired", default: Value::Scalar(1.0), ui: ParamUi::Number }],
+            render: spec.render,
+            gpu: false,
+            float: true,
+        };
+        upgrade_instance(&again, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
+        assert_eq!(prop_at(&mut g, "retired").unwrap().ui, ParamUi::Number);
     }
 
     #[test]

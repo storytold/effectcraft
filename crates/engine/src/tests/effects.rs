@@ -1548,6 +1548,8 @@ fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
         p.next_id = next;
         p.comp_mut(cid).unwrap().layer_mut(LayerId(a)).unwrap().props.sub_mut("effects").unwrap().children.push(g.into());
     }
+    // (an edit made before the helper started: its undo step holds the old shape)
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/gain", "value": 4.0})).unwrap();
     s.mark_saved();
     let undo_steps = s.history.undo.len();
     let uid = layer(&s, a).effects().unwrap().groups().next().unwrap().uid;
@@ -1556,7 +1558,7 @@ fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
     s.execute("effect.helpers.scan", json!({})).unwrap();
 
     let g = effect_group(&s, a, uid);
-    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(3.0), "a saved value stays");
+    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(4.0), "a saved value stays");
     assert_eq!(g.get("origin").unwrap().value, KV::Vec2([100.0, 50.0]), "a new point starts at its default on the layer");
     assert_eq!(g.get("mode").unwrap().value, KV::Enum(1));
     assert!(matches!(g.get("mode").unwrap().ui, ParamUi::Popup { .. }));
@@ -1567,4 +1569,11 @@ fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
     let revision = s.revision;
     s.execute("effect.helpers.list", json!({})).unwrap();
     assert_eq!(s.revision, revision, "nothing more to upgrade");
+    // Undo goes back to the step from before the helper started; the instance still has the
+    // new parameters.
+    s.execute("edit.undo", json!({})).unwrap();
+    let g = effect_group(&s, a, uid);
+    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(3.0));
+    assert_eq!(g.get("origin").unwrap().value, KV::Vec2([100.0, 50.0]), "undo does not bring the old shape back");
+    assert!(g.get("mode").is_some());
 }
