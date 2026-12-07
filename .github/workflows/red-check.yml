@@ -1,0 +1,41 @@
+name: Red check
+
+# A bug fix's new or changed tests must fail without the fix (AGENTS.md, docs/testing.md). On a
+# pull request labelled `bug` or titled `fix(…)`/`fix:`, `cargo xtask red-check` puts the pull
+# request's test code on the base tree (the fix left out), runs only the new or changed tests there,
+# and passes when at least one of them fails. A change to tests and docs alone is skipped. Tests
+# that do not build without the fix are reported for a reviewer to judge (exit 2), not counted as
+# proof. Advisory: not a required check.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, labeled, edited]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: red-check-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  red-check:
+    if: >-
+      contains(github.event.pull_request.labels.*.name, 'bug')
+      || startsWith(github.event.pull_request.title, 'fix(')
+      || startsWith(github.event.pull_request.title, 'fix:')
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      # The checkout is the PR's merge commit: its first parent is the base, so the change is
+      # HEAD^1..HEAD, as in ci.yml's affected gate.
+      command: git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask red-check --base HEAD^1
+      dev-strip: true
+      dev-debug: "0"
+      packages: >-
+        pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
+        libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
+        libgl1-mesa-dev libasound2-dev
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
