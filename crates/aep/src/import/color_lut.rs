@@ -9,14 +9,16 @@
 //!
 //! - The cube is sampled on a grid as large as the profile's CLUT, red fastest (the CLUT stores the
 //!   first input channel slowest, the pipeline evaluates it either way). The whole pipeline is
-//!   sampled at the grid nodes. With identity curves and a cubic grid the nodes are the CLUT's own
-//!   and the cube is exact; with any other curve the result is an approximation, which is reported.
+//!   sampled at the grid nodes, so a matrix after the CLUT is part of the cube and outputs outside
+//!   0..1 are kept (the effect's reader takes them). With identity curves and a cubic grid the
+//!   cube holds the pipeline's own values at the CLUT's nodes and is exact; with any other curve
+//!   the result is an approximation, which is reported.
 //! - No `sdat`, or one with nothing after the header: no LUT is set, the effect arrives empty (as in
 //!   After Effects it does nothing).
 //! - A profile that cannot be read stays a placeholder (the caller keeps the effect's name and
 //!   reports why).
 
-use craft_cms::lutfile::{LutFile, write_cube};
+use craft_cms::lutfile::{LutFile, MAX_SIZE, write_cube};
 use craft_cms::pipeline::{Pipeline, Stage};
 use craft_cms::{ColorSpace, Curve, Profile, ProfileClass};
 
@@ -75,11 +77,22 @@ fn decode(sdat: &[u8]) -> Result<Option<ColorLut>, String> {
     };
     let title: String = profile.description.chars().filter(|c| !c.is_control()).collect();
     let title = if title.trim().is_empty() { "Apply Color LUT" } else { title.trim() };
-    let lut = LutFile::from_fn(title, size, |rgb| {
-        let mut out = [0.0f32; 3];
-        // (The only error is a slice of the wrong length: the pipeline has 3 inputs and outputs.)
-        pipeline.eval(&rgb, &mut out).map_or(rgb, |()| out)
-    })
-    .map_err(|e| format!("its color profile's table does not fit a cube ({e})"))?;
+    // (`LutFile::from_fn` would clamp every sample to 0..1: the pipeline's matrix can give more.)
+    if !(2..=MAX_SIZE).contains(&size) {
+        return Err(format!("its color profile's table does not fit a cube (unsupported LUT size {size})"));
+    }
+    let last = (size - 1) as f32;
+    let mut data = Vec::with_capacity(3 * size.pow(3));
+    for b in 0..size {
+        for g in 0..size {
+            for r in 0..size {
+                let rgb = [r as f32 / last, g as f32 / last, b as f32 / last];
+                let mut out = [0.0f32; 3];
+                // (The only error is a slice of the wrong length: the pipeline has 3 inputs and outputs.)
+                data.extend(pipeline.eval(&rgb, &mut out).map_or(rgb, |()| out));
+            }
+        }
+    }
+    let lut = LutFile { title: title.to_string(), size, data, domain_min: [0.0; 3], domain_max: [1.0; 3] };
     Ok(Some(ColorLut { cube: write_cube(&lut), size, approximate }))
 }

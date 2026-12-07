@@ -56,10 +56,22 @@ fn curve(gamma: Option<f64>) -> Vec<u8> {
 /// The sequence data of an instance: the header and an ICC v4 device link profile (RGB to RGB)
 /// whose AToB0 is a `mAB ` table with a `grid`^3 CLUT of 16-bit values (the first input channel
 /// slowest, as ICC stores it; `node` gives the output of node `[r, g, b]` in 0..1), identity B
-/// curves and A curves that are the identity or a gamma.
-fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>) -> Vec<u8> {
+/// curves and A curves that are the identity or a gamma. With `scale` the table also has an
+/// identity M curves stage and a matrix that multiplies every channel by it (after the CLUT).
+fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>, scale: Option<f64>) -> Vec<u8> {
     let b_curves: Vec<u8> = (0..3).flat_map(|_| curve(None)).collect();
-    let clut_at = 32 + b_curves.len();
+    // The matrix (nine s15Fixed16 numbers, then the three offsets) and the M curves.
+    let mut matrix = Vec::new();
+    let mut m_curves = Vec::new();
+    if let Some(scale) = scale {
+        for k in 0..12 {
+            let v = if k % 4 == 0 && k < 9 { scale } else { 0.0 };
+            matrix.extend(((v * 65536.0).round() as i32).to_be_bytes());
+        }
+        m_curves = (0..3).flat_map(|_| curve(None)).collect();
+    }
+    let (matrix_at, m_curves_at) = (32 + b_curves.len(), 32 + b_curves.len() + matrix.len());
+    let clut_at = m_curves_at + m_curves.len();
     let mut clut = vec![0u8; 20];
     clut[..3].fill(u8::try_from(grid).expect("fits"));
     clut[16] = 2;
@@ -76,12 +88,15 @@ fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma:
     let a_at = clut_at + clut.len();
     let a_curves: Vec<u8> = (0..3).flat_map(|_| curve(a_gamma)).collect();
     // The table: signature, the channel counts, then the offsets of the B curves, the matrix, the
-    // M curves, the CLUT and the A curves (no matrix and M curves here).
+    // M curves, the CLUT and the A curves (no matrix and M curves unless `scale` is given).
     let mut table = b"mAB \0\0\0\0\x03\x03\0\0".to_vec();
-    for at in [32, 0, 0, clut_at, a_at] {
+    let (matrix_off, m_curves_off) = if scale.is_some() { (matrix_at, m_curves_at) } else { (0, 0) };
+    for at in [32, matrix_off, m_curves_off, clut_at, a_at] {
         table.extend(be32(at));
     }
     table.extend(b_curves);
+    table.extend(matrix);
+    table.extend(m_curves);
     table.extend(clut);
     table.extend(a_curves);
     let mut profile = vec![0u8; 128];
@@ -123,7 +138,7 @@ fn turned(node: [usize; 3]) -> [f64; 3] {
 
 #[test]
 fn apply_color_lut_arrives_with_the_lut_the_file_embeds() {
-    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, None))));
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, None, None))));
     let lut = parse_cube(&cube).expect("a cube file");
     assert_eq!(lut.size, 3);
     // Red fastest, then green, then blue: row r + 3 g + 9 b holds the output of node [r, g, b].
@@ -148,12 +163,30 @@ fn apply_color_lut_arrives_with_the_lut_the_file_embeds() {
 fn apply_color_lut_with_input_curves_is_sampled_through_them_and_reported() {
     // A gamma 2 curve in front of the table: input 0.5 reaches the table as 0.25, so the middle
     // row of the cube holds 0.25 where the table's own middle node would give 0.5.
-    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, Some(2.0)))));
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, Some(2.0), None))));
     let lut = parse_cube(&cube).expect("a cube file");
     let middle = &lut.data[3 * (1 + 3 + 9)..][..3];
     assert!(middle.iter().all(|v| (v - 0.25).abs() < 1e-3), "{middle:?}");
     let found = losses(&r, LossCategory::Effects, MATCH_NAME);
     assert!(found.len() == 1 && found[0].contains("only approximates"), "{found:?}");
+}
+
+#[test]
+fn apply_color_lut_keeps_outputs_beyond_one_from_a_matrix() {
+    // The identity table followed by a matrix that doubles every channel: white comes out as 2, and
+    // the cube keeps it where a clamp to 0..1 would store 1.
+    let identity = |n: [usize; 3]| n.map(|i| i as f64 / 2.0);
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, identity, None, Some(2.0)))));
+    let lut = parse_cube(&cube).expect("a cube file");
+    let white = &lut.data[3 * 26..][..3];
+    assert!(white.iter().all(|v| (v - 2.0).abs() < 1e-3), "{white:?}");
+    let middle = &lut.data[3 * (1 + 3 + 9)..][..3];
+    assert!(middle.iter().all(|v| (v - 1.0).abs() < 1e-3), "{middle:?}");
+    // Through the effect's own reader, between nodes: input 0.75 is halfway from 1 to 2 (per channel).
+    let out = effectcraft_effects::load_lut(&cube).expect("the effect reads the text").apply([0.75, 0.75, 0.75]);
+    assert!(out.iter().all(|v| (v - 1.5).abs() < 1e-3), "{out:?}");
+    // The identity curves make the cube exact: nothing is reported.
+    assert!(losses(&r, LossCategory::Effects, MATCH_NAME).is_empty());
 }
 
 #[test]
