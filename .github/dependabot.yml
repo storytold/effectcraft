@@ -18,6 +18,7 @@ updates:
       - dependency-name: "emath"
       - dependency-name: "winit"
       - dependency-name: "hayro*"
+      - dependency-name: "linesweeper"
     # Patch bumps in one PR; a minor or major bump (breaking for 0.x crates) gets a PR of its own.
     groups:
       cargo-patch:
