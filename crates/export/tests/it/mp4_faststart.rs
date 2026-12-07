@@ -128,3 +128,38 @@ fn h264_mp4_written_to_disk_with_audio_has_the_index_first() {
     assert_eq!(bytes.len() as u64, report.bytes, "the report counts the bytes of the finished file");
     assert_fast_start(&bytes, report.frames as usize, true, true);
 }
+
+/// Only an MP4 reads its output back (to put the index first): a MOV overwrites an existing
+/// file that allows writing but not reading, as before.
+#[cfg(unix)]
+#[test]
+fn mov_overwrites_an_existing_write_only_file() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = out_dir("mp4_faststart_write_only");
+    let (p, cid) = project(None);
+    let om = OutputModule::for_format(OutputFormat::ProRes);
+    let path = dir.join("write-only.mov").to_string_lossy().to_string();
+    std::fs::write(&path, b"old").expect("existing file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).expect("chmod");
+    if std::fs::File::open(&path).is_ok() {
+        return; // a user that ignores file modes (root) cannot show the difference
+    }
+    let pool = MediaPool::new();
+    let settings = settings();
+    let job = Job {
+        project: &p,
+        footage: &pool,
+        expr: None,
+        accel: None,
+        comp: cid,
+        settings: &settings,
+        output: &om,
+        path: &path,
+        sink: None,
+        options: Default::default(),
+        nested_switches: true,
+    };
+    let report = export(&job, &mut |_| true).expect("export onto a write-only file");
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
+    assert_eq!(std::fs::metadata(&path).expect("render").len(), report.bytes);
+}

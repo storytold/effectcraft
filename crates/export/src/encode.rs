@@ -402,7 +402,7 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let mut file = job.timed(Stage::Write, || if brand == Brand::Mp4 { job.create_readable(&path) } else { job.create(&path) })?;
     let opts = WriterOptions::new(brand);
     let movie_ts = opts.movie_timescale.max(1) as i128;
     let t = Instant::now();
