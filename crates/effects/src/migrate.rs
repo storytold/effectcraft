@@ -141,6 +141,8 @@ pub fn legacy_default(effect: &str, param: &str) -> Option<Value> {
         ("ec.distort.ripple", "conversion") => Value::Enum(1),
         ("ec.distort.displacementmap", "expandOutput") => Value::Bool(false),
         ("ec.distort.magnify", "scaling") => Value::Enum(1),
+        // Page Curl folded along Fold Direction before Controls (now Bottom Right Corner) came.
+        ("ec.distort.ccpageturn", "controls") => Value::Enum(0),
         ("ec.color.photofilter", "filter") => Value::Enum(crate::color_fx::PHOTO_FILTER_CUSTOM),
         ("ec.color.colorbalance", "preserveLuminosity") => Value::Bool(false),
         ("ec.color.leavecolor", "matchColors") => Value::Enum(1),

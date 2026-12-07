@@ -93,7 +93,8 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
     ("ec.distort.wavewarp", "antialiasing", Added::Default),
     ("ec.distort.turbulentdisplace", "antialiasing", Added::Default),
     ("ec.distort.ccbendit", "distort", Added::Default),
-    ("ec.distort.ccpageturn", "controls", Added::Default),
+    // Classic UI in an old project; a new instance defaults to Bottom Right Corner (#4331).
+    ("ec.distort.ccpageturn", "controls", Added::Legacy),
     ("ec.distort.ccpageturn", "backPage", Added::Default),
     ("ec.distort.ccblobbylize", "using", Added::Default),
     ("ec.distort.ccslant", "setColor", Added::Default),
@@ -514,7 +515,13 @@ mod tests {
     fn added_parameters_at_their_old_value_are_left_out() {
         let size = [320.0, 180.0];
         for effect in ["ec.generate.ccgluegun", "ec.distort.warpstabilizer", "ec.transition.cardwipe", "ec.distort.ccpageturn"] {
-            let text = effect_text(&instance(effect, size), size);
+            let mut g = instance(effect, size);
+            for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect && matches!(r.2, Added::Legacy)) {
+                if let (Some(p), Some(old)) = (g.prop_mut(path), effectcraft_effects::migrate::legacy_default(effect, path)) {
+                    p.value = old;
+                }
+            }
+            let text = effect_text(&g, size);
             for &(_, path, _) in ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect) {
                 let leaf = path.rsplit('/').next().unwrap_or(path);
                 assert!(!text.contains(&format!("match_id: {leaf:?}")), "{effect}: {path} kept");
