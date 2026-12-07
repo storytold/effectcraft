@@ -102,6 +102,22 @@ pub(crate) fn import_effects<'f, 'a>(
         }
         let params = defs.params(&fx);
         report_records_without_definition(&fx, &params, cx, &shown, col);
+        // Apply Color LUT carries its LUT in the instance's `sdat`: one that cannot be read leaves
+        // the effect a placeholder, as an effect without a counterpart.
+        let mut color_lut = None;
+        let found = match found {
+            Some((map, _)) if map.extra == Extra::ColorLut => match crate::import::color_lut::read(&fx) {
+                Ok(lut) => {
+                    color_lut = lut;
+                    found
+                }
+                Err(why) => {
+                    col.lose_with(LossCategory::Effects, || format!("{}: {why}", lost()));
+                    None
+                }
+            },
+            other => other,
+        };
         let Some((map, spec)) = found else {
             // No counterpart: kept as a placeholder that renders nothing, for expressions (#3087).
             let mut group = crate::import::placeholder::placeholder(&fx, &params, cx, &shown, ids, refs, col);
@@ -118,6 +134,8 @@ pub(crate) fn import_effects<'f, 'a>(
             crate::import::lumetri::import_lumetri(&fx, &params, cx, &shown, ParamOut { group: &mut group, refs: &mut *refs, col: &mut *col });
         } else if map.extra == Extra::Cryptomatte {
             import_cryptomatte(&fx, &params, cx, &shown, &mut group, col);
+        } else if map.extra == Extra::ColorLut {
+            import_color_lut(color_lut, &lost(), &mut group, col);
         } else {
             for p in &params {
                 import_param(&fx, map, p, cx, &shown, ParamOut { group: &mut group, refs: &mut *refs, col: &mut *col });
@@ -134,6 +152,20 @@ pub(crate) fn import_effects<'f, 'a>(
         }
         col.imported.effects = col.imported.effects.saturating_add(1);
         target.children.push(Node::Group(group));
+    }
+}
+
+/// Apply Color LUT: the decoded LUT as the effect's inline `.cube` text (none set: the effect stays
+/// empty); `here` names the effect for the report.
+fn import_color_lut(lut: Option<crate::import::color_lut::ColorLut>, here: &str, group: &mut PropGroup, col: &mut Collector) {
+    let Some(lut) = lut else { return };
+    if lut.resampled {
+        col.lose_with(LossCategory::Effects, || {
+            format!("{here}: the LUT's input curves are not the identity, so it is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size)
+        });
+    }
+    if let Some(prop) = group.prop_mut("lut") {
+        prop.value = Value::Str(lut.cube);
     }
 }
 
