@@ -2631,7 +2631,6 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
- "proptest",
  "serde",
 ]
 
@@ -2762,7 +2761,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-render",
- "effectcraft-text",
  "effectcraft-time",
  "js-sys",
  "log",
@@ -2822,14 +2820,12 @@ dependencies = [
  "effectcraft-keyframe",
  "effectcraft-project",
  "effectcraft-time",
- "filmcraft-color",
  "filmcraft-geom",
  "filmcraft-interchange",
  "filmcraft-media",
  "filmcraft-project",
  "filmcraft-time",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2902,7 +2898,6 @@ dependencies = [
  "image",
  "log",
  "rayon",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -2960,7 +2955,6 @@ dependencies = [
  "effectcraft-effects",
  "effectcraft-keyframe",
  "effectcraft-project",
- "effectcraft-raster",
  "serde_json",
  "wasmi",
 ]
@@ -3131,7 +3125,6 @@ dependencies = [
  "craft-window",
  "effectcraft-color",
  "effectcraft-engine",
- "effectcraft-geom",
  "effectcraft-gpu",
  "effectcraft-host",
  "effectcraft-keyframe",

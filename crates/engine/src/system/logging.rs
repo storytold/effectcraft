@@ -13,7 +13,7 @@
 //! every EffectCraft record to `Logs/EffectCraft Log.txt`, across launches.
 //!
 //! Frontends call [`install`] (or [`install_with`] for another default, as the CLI does with `warn`)
-//! once at startup and the desktop app [`attach_session_log`] once the settings folder is known; records logged before that are kept (up to [`MAX_PENDING`]) and
+//! once at startup and the desktop app [`attach_session_log_with_header`] once the settings folder is known; records logged before that are kept (up to [`MAX_PENDING`]) and
 //! written first. Writing never panics: a file that can't be created or written leaves standard
 //! error as the only sink. Never log the control-channel token.
 
@@ -230,12 +230,6 @@ fn create_session_file(path: &Path) -> std::io::Result<File> {
     std::fs::OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// Rotate the session logs in `dir` (the `Logs` folder, see [`log_dir`]) and write records to
-/// a fresh `effectcraft.log` there, first the ones logged so far; returns its path.
-pub fn attach_session_log(dir: &Path) -> Result<PathBuf, String> {
-    attach_session_log_with_header(dir, "")
-}
-
 /// Open a session log with a bounded, unfiltered identity header before buffered records.
 /// A crash reporter can then recognize this run even with logging disabled or verbose startup.
 pub fn attach_session_log_with_header(dir: &Path, header: &str) -> Result<PathBuf, String> {
@@ -249,7 +243,7 @@ pub fn attach_session_log_with_header(dir: &Path, header: &str) -> Result<PathBu
     Ok(path)
 }
 
-/// This run's session log (once [`attach_session_log`] succeeded).
+/// This run's session log (once [`attach_session_log_with_header`] succeeded).
 pub fn session_file() -> Option<PathBuf> {
     SESSION.lock().unwrap_or_else(PoisonError::into_inner).path.clone()
 }

@@ -241,6 +241,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-#[allow(dead_code)]
-fn unused(_: &Comp) {}

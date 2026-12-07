@@ -671,10 +671,6 @@ pub fn upgrade_shape_contents(ids: &mut Ids, contents: &mut PropGroup) -> bool {
 
 // ---------------------------------------------------------------- camera / light / 3D
 
-pub fn camera_options(ids: &mut Ids, zoom: f64) -> PropGroup {
-    camera_options_for(ids, zoom, zoom * 36.0 / 50.0)
-}
-
 /// Camera Options for a comp `comp_w` wide (aperture from the 50 mm preset: 25.3 mm at 1920 px).
 pub fn camera_options_for(ids: &mut Ids, zoom: f64, comp_w: f64) -> PropGroup {
     let dof = ids.prop("dof", "Depth of Field", Value::Bool(false)).with_ui(ParamUi::Checkbox);
