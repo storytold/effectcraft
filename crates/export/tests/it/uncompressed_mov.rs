@@ -150,9 +150,10 @@ fn check(name: &str, channels: Channels) {
         assert_eq!(got.len() as u64, FRAMES);
         want_rgba.truncate(got.len());
         assert!(got == want_rgba, "ffmpeg decodes the rendered frames exactly");
-        let s = ffprobe_streams(&path).unwrap_or_default();
-        let fmt = if alpha { "argb" } else { "rgb24" };
-        assert_eq!(s.trim(), format!("rawvideo|video|raw |{W}|{H}|{fmt}"), "{s}");
+        if let Some(s) = ffprobe_streams(&path) {
+            let fmt = if alpha { "argb" } else { "rgb24" };
+            assert_eq!(s.trim(), format!("rawvideo|video|raw |{W}|{H}|{fmt}"), "{s}");
+        }
     } else {
         crate::ffmpeg_skip("ffmpeg not found: skipping oracle decode");
     }

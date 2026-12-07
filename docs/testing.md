@@ -106,6 +106,9 @@ Run the full `cargo xtask ci` before a release.
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped. Without them (or a codec a check needs) those checks
   skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead.
+- **Media** (`crates/media/tests`): the footage, downmix and open-in-place tests decode movies
+  that `ffmpeg` makes on the fly, so they skip the same way without it (or without an H.264
+  encoder) and honour `EFFECTCRAFT_FFMPEG_REQUIRED` too.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.

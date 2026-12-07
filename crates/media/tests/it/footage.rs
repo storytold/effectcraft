@@ -42,6 +42,17 @@ fn h264_encoder() -> Option<&'static str> {
     })
 }
 
+/// Skips a check that needs `what` from ffmpeg (an encoder [`h264_encoder`] did not find),
+/// naming the real gap: ffmpeg missing altogether, or this build lacking `what`.
+#[track_caller]
+fn encoder_skip(what: &str) {
+    if have_ffmpeg() {
+        crate::ffmpeg_skip(&format!("ffmpeg has no {what}: skipping"));
+    } else {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
+    }
+}
+
 /// Run ffmpeg to produce `name` (once; written to a temp name and renamed so concurrent test
 /// processes never see a partial file). `None` when ffmpeg is unavailable.
 fn ffmpeg_fixture(name: &str, args: &[&str]) -> Option<PathBuf> {
@@ -98,7 +109,7 @@ fn h264_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
     let Some(enc) = h264_encoder() else {
-        crate::ffmpeg_skip("ffmpeg has no H.264 encoder: skipping");
+        encoder_skip("H.264 encoder");
         return None;
     };
     let mut args: Vec<&'static str> = vec![
@@ -327,7 +338,7 @@ fn aac_44k_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
     let Some(enc) = h264_encoder() else {
-        crate::ffmpeg_skip("ffmpeg has no H.264 encoder: skipping");
+        encoder_skip("H.264 encoder");
         return None;
     };
     try_ffmpeg_fixture(
@@ -1470,7 +1481,7 @@ fn the_h264_fixture_options_fit_the_picked_encoder() {
 fn h264_bframe_route_backward_seek_cancel_color_and_draft() {
     use std::sync::atomic::AtomicBool;
     if h264_encoder() != Some("libx264") {
-        crate::ffmpeg_skip("ffmpeg has no libx264: skipping");
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1612,7 +1623,7 @@ fn vp9_webm_route_backward_seek_cancel_and_draft() {
 #[test]
 fn draft_and_full_quality_cache_do_not_bleed() {
     if h264_encoder() != Some("libx264") {
-        crate::ffmpeg_skip("ffmpeg has no libx264: skipping");
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1638,7 +1649,7 @@ fn draft_and_full_quality_cache_do_not_bleed() {
 #[test]
 fn rotated_mp4_matches_reference_orientation() {
     if h264_encoder() != Some("libx264") {
-        crate::ffmpeg_skip("ffmpeg has no libx264: skipping");
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
