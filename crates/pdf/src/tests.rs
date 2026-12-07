@@ -351,6 +351,30 @@ fn predictor_overflow_and_empty_rows_decode_to_nothing() {
 }
 
 #[test]
+fn predictor_2_undoes_sub_byte_samples() {
+    // Samples are packed high bits first, add the sample a pixel to the left modulo 2^bpc, and
+    // every row starts on a byte boundary; the padding bits after a row's last sample stay.
+    for (parms, data, expected) in [
+        // 1 bit, 3 columns: differences 1 1 0 → 1 0 0, padding bit 1 kept; two rows.
+        ("/BitsPerComponent 1 /Columns 3", vec![0b1100_0001, 0b1100_0000], vec![0b1000_0001, 0b1000_0000]),
+        // 1 bit, RGB, 3 columns (9 bits): 101 111 011 → 101 010 001.
+        ("/BitsPerComponent 1 /Colors 3 /Columns 3", vec![0b1011_1101, 0b1000_0000], vec![0b1010_1000, 0b1000_0000]),
+        // 2 bits, 3 columns: 3 3 2 → 3 2 0.
+        ("/BitsPerComponent 2 /Columns 3", vec![0b1111_1000], vec![0b1110_0000]),
+        // 2 bits, RGB, 2 columns (12 bits): 1 2 3 3 3 1 → 1 2 3 0 1 0.
+        ("/BitsPerComponent 2 /Colors 3 /Columns 2", vec![0b0110_1111, 0b1101_0000], vec![0b0110_1100, 0b0100_0000]),
+        // 4 bits, 3 columns, two rows: F 2 3 → F 1 4, and 1 1 1 → 1 2 3.
+        ("/BitsPerComponent 4 /Columns 3", vec![0xF2, 0x30, 0x11, 0x10], vec![0xF1, 0x40, 0x12, 0x30]),
+        // 4 bits, RGB, 2 columns: 1 2 3 F F F → 1 2 3 0 1 2.
+        ("/BitsPerComponent 4 /Colors 3 /Columns 2", vec![0x12, 0x3F, 0xFF], vec![0x12, 0x30, 0x12]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected), "{parms}");
+    }
+}
+
+#[test]
 fn run_length_chain_is_bounded() {
     // Each stage expands repetitions of 0x81, which is itself an RL repeat code.
     let raw = [0x81, 0x81, 128];
