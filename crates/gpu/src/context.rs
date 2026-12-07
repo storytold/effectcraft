@@ -1967,6 +1967,12 @@ impl<'g> Enc<'g> {
         }
     }
 
+    /// Dispatches recorded since the last submit.
+    #[cfg(test)]
+    pub(crate) fn pending_dispatches(&self) -> usize {
+        self.pending
+    }
+
     /// Whether a dispatch since the last call named a kernel the device doesn't have (one
     /// that failed to build): its output is wrong, and the effect must render on the CPU.
     pub(crate) fn take_missing(&mut self) -> bool {
