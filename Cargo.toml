@@ -79,7 +79,8 @@ rayon = "1"
 # std::time::Instant/SystemTime on native; the browser clock on wasm32 (std's panic there).
 web-time = "1"
 gif = "0.14"
-proptest = "1"
+# Only `proptest!`, `prop_assert!` and the prelude strategies are used: no forked or timed-out cases, no `bits` strategies.
+proptest = { version = "1", default-features = false, features = ["std"] }
 
 # scripting (expressions)
 boa_engine = { version = "0.22", default-features = false }
