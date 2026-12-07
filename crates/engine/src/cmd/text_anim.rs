@@ -335,9 +335,23 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         let anims_json = preset.get("animators").and_then(Value::as_array).cloned().unwrap_or_default();
         let anims = l.props.group_mut("text/animators").ok_or_else(|| bad(C, "not a text layer"))?;
         let mut uids = Vec::new();
+        let mut expr_animator_names = Vec::new();
         for a in &anims_json {
-            let aname = a.get("name").and_then(Value::as_str).unwrap_or("Animator");
-            let mut g = build::text_animator(&mut ids, aname, vec![]);
+            let base_name = a.get("name").and_then(Value::as_str).unwrap_or("Animator");
+            let mut aname = base_name.to_string();
+            if preset.get("expr").is_some() && anims.groups().any(|existing| existing.name == aname) {
+                let mut suffix = 2;
+                loop {
+                    let candidate = format!("{base_name} {suffix}");
+                    if !anims.groups().any(|existing| existing.name == candidate) {
+                        aname = candidate;
+                        break;
+                    }
+                    suffix += 1;
+                }
+                expr_animator_names.push((base_name.to_string(), aname.clone()));
+            }
+            let mut g = build::text_animator(&mut ids, &aname, vec![]);
             let ease = a.get("ease").and_then(Value::as_bool).unwrap_or(false);
             if let Some(Value::Object(props)) = a.get("properties") {
                 for (m, v) in props {
@@ -383,10 +397,13 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         }
         if let Some(Value::Object(exprs)) = preset.get("expr") {
             for (path, text) in exprs {
-                if let Some(body) = text.as_str().filter(|t| !t.trim().is_empty())
+                if let Some(mut body) = text.as_str().filter(|t| !t.trim().is_empty()).map(str::to_string)
                     && let Some(pr) = l.props.prop_mut(path)
                     && !pr.static_only
                 {
+                    for (base_name, unique_name) in &expr_animator_names {
+                        body = body.replace(&format!("\"{base_name}\""), &format!("\"{unique_name}\""));
+                    }
                     pr.expr = Some(Expression { text: body.to_string(), enabled: true });
                 }
             }

@@ -102,7 +102,9 @@ fn typewriter_cursor_preset_types_and_blinks_with_expressions() {
     s.execute("layer.setText", json!({"layer": layer, "range": [5, 11], "fill": "#0000ff"})).unwrap();
     s.execute("time.set", json!({"time": 0.0})).unwrap();
     s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
-    s.execute("prop.set", json!({"layer": layer, "path": "text/animators/#2/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    s.execute("keys.set", json!({"layer": layer, "path": "text/animators/#1/selectors/rangeSelector/start", "time": 0.0, "value": 100})).unwrap();
+    s.execute("prop.set", json!({"layer": layer, "path": "text/animators/#4/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
 
     let cov = |px: &Frame| px.iter().filter(|p| p[3] > 0.5).count();
     let has_red = |px: &Frame| px.iter().any(|p| p[3] > 0.5 && p[0] > 0.7 && p[2] < 0.2);
@@ -126,6 +128,8 @@ fn typewriter_cursor_preset_types_and_blinks_with_expressions() {
     assert!(has_green(&f_done_on), "cursor uses its selected color instead of the last character's color");
     assert!(has_red(&f_done_on) && has_blue(&f_done_on), "cursor color leaves the text's color runs unchanged");
 
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
     s.execute("edit.undo", json!({})).unwrap();
     let l = &s.active_comp().unwrap().layers[0];
