@@ -9,7 +9,7 @@
 //! Screen Softness, and Colorama with Interpolate Palette off run on the CPU.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
-use effectcraft_effects::EffectCtx;
+use effectcraft_effects::{EffectCtx, tint_offset};
 
 use crate::context::{Enc, GpuImage, Params};
 use crate::effects::{GBuf, gaussian_blur, rgb};
@@ -143,12 +143,6 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-/// color3::tint_offset.
-fn tint_offset(c: [f32; 4]) -> [f32; 3] {
-    let l = (c[0] + c[1] + c[2]) / 3.0;
-    [c[0] - l, c[1] - l, c[2] - l]
-}
-
 fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let f = |k: &str| (pr.f(k) / 100.0) as f32;
@@ -264,24 +258,6 @@ pub(crate) const DILATE_X: [u32; 4] = [1, 2, 2, 2];
 
 // Key Light
 
-/// keylight::primary.
-fn primary(s: [f32; 3]) -> [u32; 3] {
-    let pi: usize = if s[1] >= s[0] && s[1] >= s[2] {
-        1
-    } else if s[2] >= s[0] {
-        2
-    } else {
-        0
-    };
-    let (a, b) = match pi {
-        0 => (1, 2),
-        1 => (0, 2),
-        _ => (0, 1),
-    };
-    let ix = if s[a] >= s[b] { [pi, a, b] } else { [pi, b, a] };
-    ix.map(|i| i as u32)
-}
-
 fn neutralise(c: [f32; 3], bias: [f32; 3]) -> [f32; 3] {
     let l = luminance(bias[0], bias[1], bias[2]).max(1e-4);
     [0, 1, 2].map(|i| c[i] * l / bias[i].max(1e-4))
@@ -300,8 +276,8 @@ fn key_light(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let sc = pr.color("screenColour");
     let screen = [sc[0], sc[1], sc[2]];
-    let ix = primary(screen);
-    let (pi, o1, o2) = (ix[0] as usize, ix[1] as usize, ix[2] as usize);
+    let (pi, o1, o2) = effectcraft_effects::keylight::primary(screen);
+    let ix = [pi as u32, o1 as u32, o2 as u32];
     let gain = pr.f("screenGain") as f32 / 100.0;
     let bal = pr.f("screenBalance") as f32 / 100.0;
     let dbias = pr.color("despillBias");
