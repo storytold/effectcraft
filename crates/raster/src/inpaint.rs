@@ -1173,6 +1173,11 @@ pub struct CpuFill;
 
 impl FillBackend for CpuFill {}
 
+/// Fill one frame with Edge Blend and make filled pixels opaque for the output.
+pub fn edge_blend_frame(backend: &dyn FillBackend, image: &Image, hole: &[bool]) -> Image {
+    opaque_fill(backend.membrane(image, hole), hole)
+}
+
 /// Holds the propagated frames between the parallel propagation pass and the sequential
 /// synthesis pass. Native builds spill them beside the input, so a whole range is never
 /// resident at once (#2570); wasm keeps them in memory (it has no shared file system).
@@ -1358,7 +1363,7 @@ pub fn fill_sequence_with(
                 return None;
             }
             let hl = input.holes[i].to_vec();
-            let img = opaque_fill(backend.membrane(&f, &hl), &hl);
+            let img = edge_blend_frame(backend, &f, &hl);
             if let Some(cb) = sink.as_mut()
                 && cb(i, &img).is_err()
             {
