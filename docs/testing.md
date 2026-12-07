@@ -73,14 +73,23 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 
 ## Affected-only CI
 
-Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request CI
+runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
 duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
-adding the label starts the analysis and later pushes re-run it. Pushes to main run the
-full `cargo xtask ci`, which is also the required check before a release and what affected mode
-falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
-tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
-Both run the audio backend check first, and both flags combine with `--affected`.
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the full
+`cargo xtask ci`, which is also the required check before a release and what affected mode falls
+back to when a workspace-wide input changed. `--tests` (the tests) and `--lint` (every other check;
+clippy still checks the test targets) split the gates in two; both run the audio backend check
+first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` leg (affected-only
+on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
+`gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
+more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
+main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
+inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
+`--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
+full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
+together.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
