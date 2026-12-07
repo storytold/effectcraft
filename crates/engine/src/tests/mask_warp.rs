@@ -1,11 +1,14 @@
 //! Mask tracking, Mask Interpolation and the Warp Stabilizer end to end through the commands, on
 //! synthetic footage generated in-test (a rotating/scaling textured patch, a shaky camera).
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+
 use effectcraft_keyframe::{Keyframe, ShapePath, Value as KV};
 use effectcraft_path::interp::paths_cross;
-use effectcraft_project::{LayerId, Uid};
+use effectcraft_project::{Footage, ItemId, LayerId, Uid};
 use effectcraft_raster::Image;
-use effectcraft_render::RenderOpts;
+use effectcraft_render::{FootageSource, LayerCache, RenderOpts};
 use effectcraft_time::Tick;
 use effectcraft_track::Homography;
 use serde_json::json;
@@ -29,6 +32,61 @@ fn new_mask(s: &mut Session, layer: LayerId, path: &ShapePath) -> Uid {
     let outs: Vec<[f64; 2]> = path.out_tangents.clone();
     let r = s.execute("mask.new", json!({"layer": layer.0, "vertices": path.vertices, "inTangents": ins, "outTangents": outs, "closed": true})).unwrap();
     r["mask"].as_u64().unwrap()
+}
+
+/// Footage whose frame `frame`, read by a background job, waits for [`Hold::release`], so a test
+/// can stop that job while it is known to be running.
+struct Hold {
+    inner: Arc<dyn FootageSource>,
+    frame: u32,
+    test_thread: std::thread::ThreadId,
+    reached: AtomicBool,
+    open: Mutex<bool>,
+    opened: Condvar,
+}
+
+impl FootageSource for Hold {
+    fn frame(&self, item: ItemId, footage: &Footage, t: Tick) -> Option<Arc<Image>> {
+        let f = (t.seconds() * FPS as f64).round() as u32;
+        if f == self.frame && std::thread::current().id() != self.test_thread && !self.reached.swap(true, Ordering::SeqCst) {
+            let mut open = self.open.lock().unwrap();
+            while !*open {
+                open = self.opened.wait(open).unwrap();
+            }
+        }
+        self.inner.frame(item, footage, t)
+    }
+}
+
+impl Hold {
+    /// Wait until the job is held at the frame.
+    fn wait(&self) {
+        let t0 = std::time::Instant::now();
+        while !self.reached.load(Ordering::SeqCst) {
+            assert!(t0.elapsed().as_secs() < 60, "the job never read frame {}", self.frame);
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+
+    fn release(&self) {
+        *self.open.lock().unwrap() = true;
+        self.opened.notify_all();
+    }
+}
+
+/// Hold the next analysis at `frame`. The layer cache is emptied so the job reads its frames.
+fn hold_at(s: &mut Session, frame: u32) -> Arc<Hold> {
+    let hold = Arc::new(Hold {
+        inner: s.footage.clone(),
+        frame,
+        test_thread: std::thread::current().id(),
+        reached: AtomicBool::new(false),
+        open: Mutex::new(false),
+        opened: Condvar::new(),
+    });
+    s.footage = hold.clone();
+    s.layer_cache = Arc::new(LayerCache::default());
+    hold
 }
 
 #[test]
@@ -87,11 +145,14 @@ fn track_mask_in_background_and_cancel() {
     let (mut s, clip, _) = setup(patch_frames(rotating_pose));
     let uid = new_mask(&mut s, clip, &ShapePath::rect(rotating_pose(0).0, 60.0, 60.0));
     s.execute("time.set", json!({"time": 0})).unwrap();
+    let hold = hold_at(&mut s, 5);
     let r = s.execute("track.mask", json!({"layer": clip.0, "mask": uid, "method": "perspective"})).unwrap();
     assert_eq!(r["running"], true);
     // The analysis keeps running in the background; Stop keeps what was tracked.
+    hold.wait();
     assert!(s.is_enabled("track.stop"));
-    s.execute("track.stop", json!({})).unwrap();
+    assert_eq!(s.execute("track.stop", json!({})).unwrap()["stopped"], true);
+    hold.release();
     let t0 = std::time::Instant::now();
     while s.mask_job.is_some() {
         assert!(t0.elapsed().as_secs() < 60);
@@ -424,16 +485,36 @@ fn warp_analysis_invalidates_and_cancels() {
     // Cancel: nothing is written.
     s.execute("effect.apply", json!({"effect": "ec.distort.warpstabilizer", "layers": [clip.0]})).unwrap();
     let fx2 = s.active_comp().unwrap().layer(clip).unwrap().effects().unwrap().groups().nth(1).unwrap().uid;
+    let hold = hold_at(&mut s, 5);
     let r = s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx2})).unwrap();
     assert_eq!(r["running"], true);
     assert!(s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx})).is_err(), "one analysis at a time");
-    s.execute("warp.cancel", json!({})).unwrap();
+    hold.wait();
+    assert_eq!(s.execute("warp.cancel", json!({})).unwrap()["stopped"], true);
+    hold.release();
     while s.warp_job.is_some() {
         std::thread::sleep(std::time::Duration::from_millis(2));
         s.poll_warp(false);
     }
     let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
     assert_eq!(st["analyzed"], false, "{st}");
+    // Cancel after the last frame, before the finished analysis is written: nothing is written.
+    let steps = s.history.undo.len();
+    let hold = hold_at(&mut s, 5);
+    s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    hold.wait();
+    hold.release();
+    let t0 = std::time::Instant::now();
+    while !s.warp_job.as_ref().unwrap().is_finished() {
+        assert!(t0.elapsed().as_secs() < 60, "the analysis never finished");
+        std::thread::yield_now();
+    }
+    s.warp_job.as_ref().unwrap().shared.cancel.store(true, Ordering::Relaxed);
+    assert!(s.poll_warp(false));
+    assert!(s.warp_job.is_none());
+    let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    assert_eq!(st["analyzed"], false, "{st}");
+    assert_eq!(s.history.undo.len(), steps, "no undo step");
     // Time Remap changes invalidate too.
     s.execute("layer.enableTimeRemap", json!({"layers": [clip.0]})).unwrap();
     assert_eq!(s.execute("warp.status", json!({"layer": clip.0, "effect": fx})).unwrap()["analyzed"], false);

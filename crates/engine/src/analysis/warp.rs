@@ -351,7 +351,7 @@ impl Session {
         let st = job.progress();
         let result = lock(&job.shared.result).take();
         match (result, &st.error) {
-            (Some(a), None) if !st.cancelled => {
+            (Some(a), None) if !st.cancelled && !job.shared.cancel.load(Ordering::Relaxed) => {
                 let json = a.to_json();
                 let (cid, lid, uid, key) = (job.comp, job.layer, job.effect, job.key.clone());
                 let r = self.edit("Warp Stabilizer Analysis", None, |p, _| {
