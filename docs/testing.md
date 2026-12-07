@@ -21,8 +21,8 @@ cargo xtask aep-corpus
 EFFECTCRAFT_AEP_FIXTURES=corpus/aep EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1 cargo test -p effectcraft-aep
 ```
 
-The PR gate (ci.yml) fetches the corpus this way, caches it under the pin and sets both variables,
-so the corpus tests run on every pull request.
+The PR gate (ci.yml) and the macOS leg on main (ci-macos.yml) fetch the corpus this way, cache it
+under the pin and set both variables, so the corpus tests run on every pull request and on macOS.
 
 The container and typed-view tests are in `craft-aep` ([storytold/craft-libs](https://github.com/storytold/craft-libs)),
 which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_REQUIRED`).
@@ -30,9 +30,9 @@ which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_R
 The `dev` profile keeps debug info to line tables (fast builds, readable backtraces). To debug
 interactively — local variables, parameters, column breakpoints — build with the `dev-full`
 profile: `cargo run --profile dev-full -p effectcraft -- --demo` (see `CONTRIBUTING.md`).
-The CI gate builds its tests without debug info or symbols (`dev-debug`/`dev-strip` in
-`.github/workflows/ci.yml`): a failing test still names its file and line, but backtrace frames
-there have no names; reproduce locally for a readable backtrace.
+The CI gate and the macOS leg build their tests without debug info or symbols (`dev-debug`/`dev-strip`
+in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing test still names its file
+and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
@@ -61,7 +61,9 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 ## Affected-only CI
 
 Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
+CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the
 full `cargo xtask ci`, which is also the required check before a release and what affected mode
 falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
 tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
