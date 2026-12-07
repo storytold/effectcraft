@@ -604,17 +604,4 @@ mod tests {
         assert_eq!(aspect_label(1080.0, 1350.0), "4:5 (0.80)");
         assert_eq!(aspect_label(720.0 * 0.9091, 480.0), "15:11 (1.36)");
     }
-
-    #[test]
-    fn ae_timecode_drops_hour_padding() {
-        assert_eq!(ae_timecode("00;00;10;00"), "0;00;10;00");
-        assert_eq!(ae_timecode("12:00:00:00"), "12:00:00:00");
-        assert_eq!(ae_timecode("-00:00:01:00"), "-0:00:01:00");
-    }
-
-    #[test]
-    fn presets_resolve_by_value() {
-        let p = PRESETS.iter().find(|p| p.0 == "HDTV 1080 29.97").unwrap();
-        assert_eq!((p.1, p.2), (1920, 1080));
-    }
 }

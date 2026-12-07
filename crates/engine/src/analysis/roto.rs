@@ -18,7 +18,7 @@
 
 use crate::offload::JobKind;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::object_matte as om;
@@ -32,6 +32,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 
 use crate::analysis::frames_key::{self, Era};
+use crate::analysis::job::{Job, Progress, Shared};
 use crate::tracking::lock;
 use crate::{Event, Services, Session, doc_path::StoredPaths};
 
@@ -141,20 +142,26 @@ impl RotoProgress {
     }
 }
 
+impl Progress for RotoProgress {
+    fn finished(&self) -> bool {
+        self.finished
+    }
+}
+
+/// A Roto Brush job's results.
 #[derive(Default)]
-pub struct RotoShared {
-    pub cancel: AtomicBool,
-    pub state: Mutex<RotoProgress>,
+pub struct RotoOut {
     frozen: Mutex<Option<FrozenCache>>,
     /// The tracker's frames, as the saved tracking (JSON) to store with the instance.
     saved: Mutex<Option<String>>,
 }
 
-pub struct RotoJob {
-    pub shared: Arc<RotoShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    pub comp: ItemId,
-    pub layer: LayerId,
+pub type RotoShared = Shared<RotoProgress, RotoOut>;
+
+pub type RotoJob = Job<RotoProgress, RotoOut, RotoInfo>;
+
+/// The effect a [`RotoJob`] works on, and what it was started from.
+pub struct RotoInfo {
     pub effect: Uid,
     pub task: RotoTask,
     /// What the job was started from: the strokes (Roto Brush) or the prompt (Object Matte); a
@@ -162,15 +169,6 @@ pub struct RotoJob {
     strokes: String,
     /// The job works on an Object Matte.
     pub object_matte: bool,
-}
-
-impl RotoJob {
-    pub fn is_finished(&self) -> bool {
-        lock(&self.shared.state).finished
-    }
-    pub fn progress(&self) -> RotoProgress {
-        lock(&self.shared.state).clone()
-    }
 }
 
 pub(crate) fn is_roto(g: &PropGroup) -> bool {
@@ -197,7 +195,7 @@ fn guard_of(g: &PropGroup) -> String {
     if is_object_matte(g) { om_prompt(g) } else { str_of(g, fx::STROKES) }
 }
 
-fn str_of(g: &PropGroup, m: &str) -> String {
+pub(crate) fn str_of(g: &PropGroup, m: &str) -> String {
     match g.get(m).map(|p| &p.value) {
         Some(Value::Str(s)) => s.clone(),
         _ => String::new(),
@@ -614,7 +612,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
             return;
         }
         // The frames it followed replace the saved tracking (see `poll_roto_job`): none if it failed.
-        *lock(&shared.saved) = Some(match &result {
+        *lock(&shared.out.saved) = Some(match &result {
             Ok(_) => fx::tracks_of(&chain).map(|t| t.to_json()).unwrap_or_default(),
             Err(_) => String::new(),
         });
@@ -628,7 +626,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         }
     } else if w.task == RotoTask::Propagate && !w.object_matte {
         // With the classic engine, Propagate leaves no saved tracking behind.
-        *lock(&shared.saved) = Some(String::new());
+        *lock(&shared.out.saved) = Some(String::new());
     }
     // Freezing again keeps the frames frozen already (resolved once: it reads the whole frozen cache).
     let kept = if w.task == RotoTask::Freeze && !w.object_matte { fx::applying_frozen(&w.params, w.size, w.fps) } else { None };
@@ -688,7 +686,7 @@ async fn run_work(mut w: Work, shared: &RotoShared) {
         crate::offload::report(s.done, s.total);
     }
     if w.task == RotoTask::Freeze {
-        *lock(&shared.frozen) = Some(frozen);
+        *lock(&shared.out.frozen) = Some(frozen);
     }
     let mut s = lock(&shared.state);
     s.elapsed = t0.elapsed().as_secs_f64();
@@ -824,11 +822,7 @@ impl Session {
                 return Err("a Roto Brush job is already running".into());
             }
             self.stop_roto();
-            if let Some(mut j) = self.roto_job.take()
-                && let Some(t) = j.thread.take()
-            {
-                let _ = t.join();
-            }
+            Job::finish(&mut self.roto_job);
         }
         self.poll_roto_job();
         self.roto_pending.retain(|x| *x != (comp, layer, effect));
@@ -895,31 +889,15 @@ impl Session {
             })?;
             return Ok(n);
         }
-        let wait = wait || cfg!(target_arch = "wasm32");
-        let shared = Arc::new(RotoShared::default());
+        let job = RotoJob::new(comp, layer, RotoInfo { effect, task, strokes, object_matte });
         {
             // Known before the worker starts (the progress shows at once).
-            let mut st = lock(&shared.state);
+            let mut st = lock(&job.shared.state);
             st.task = Some(task);
             st.total = n as u64;
             st.object_matte = object_matte;
         }
-        let thread = if wait {
-            crate::offload::run_or_queue({
-                let sh = shared.clone();
-                async move { run_work(work, &sh).await }
-            });
-            None
-        } else {
-            let sh = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("roto".into())
-                    .spawn(move || effectcraft_render::passes::block_on(run_work(work, &sh)))
-                    .map_err(|e| e.to_string())?,
-            )
-        };
-        self.roto_job = Some(RotoJob { shared, thread, comp, layer, effect, task, strokes, object_matte });
+        self.roto_job = Some(job.start("roto", wait, |sh| async move { run_work(work, &sh).await })?);
         self.events.push(Event::ProjectChanged { revision: self.revision });
         self.poll_roto_job();
         Ok(n)
@@ -938,15 +916,10 @@ impl Session {
 
     /// Finish a done job: Freeze writes the frozen mattes (one undo step).
     fn poll_roto_job(&mut self) -> bool {
-        let Some(job) = &self.roto_job else { return false };
-        if !job.is_finished() {
+        if !self.roto_job.as_ref().is_some_and(RotoJob::is_finished) {
             return false;
         }
-        let Some(mut job) = self.roto_job.take() else { return false };
-        if let Some(t) = job.thread.take() {
-            let _ = t.join();
-        }
-        let st = job.progress();
+        let Some((job, st)) = Job::finish(&mut self.roto_job) else { return false };
         let name = if job.object_matte { "Object Matte" } else { "Roto Brush" };
         if let Some(e) = &st.error {
             self.events.push(Event::Toast { message: format!("{name}: {e}"), error: true });
@@ -963,14 +936,14 @@ impl Session {
                 let verb = if job.object_matte { "tracked" } else { "propagated" };
                 self.events.push(Event::Toast { message: format!("{name}: {verb} {} frame(s) in {:.1} s", st.done, st.elapsed), error: false });
                 // The frames the tracker followed are saved with the instance.
-                if let Some(json) = lock(&job.shared.saved).take() {
+                if let Some(json) = lock(&job.shared.out.saved).take() {
                     self.save_tracks(job.comp, job.layer, job.effect, &job.strokes, json);
                 }
                 // Rendered frames depend on the cache: redraw.
                 self.bump();
             }
             RotoTask::Freeze => {
-                let Some(fc) = lock(&job.shared.frozen).take() else { return true };
+                let Some(fc) = lock(&job.shared.out.frozen).take() else { return true };
                 let (cid, lid, uid, strokes) = (job.comp, job.layer, job.effect, job.strokes.clone());
                 let what = if job.object_matte { "prompt" } else { "strokes" };
                 let r = self.edit("Freeze", None, |p, _| {

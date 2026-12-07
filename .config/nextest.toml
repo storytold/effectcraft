@@ -2,15 +2,34 @@
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
 
+# The JUnit report (`target/nextest/<profile>/junit.xml`, so `default` here and `ci-retry` below) gives
+# `cargo xtask test-budget` each package's test count and runtime, checked against
+# `.config/test-budget.toml`. Every profile the gate selects needs a `junit` table.
+[profile.default.junit]
+path = "junit.xml"
+
 [test-groups]
 gpu = { max-threads = 1 }
 
-# Coverage runs each test in a separate process, so the GPU suite's in-process lock
-# cannot protect software adapters from competing devices and readback timeouts.
-# UI harnesses can create a device lazily when rendering a screenshot, so include
-# the whole UI package instead of an incomplete list of GPU-named tests.
+# Tests that make a wgpu device share one slot: nextest runs each test in its own process, so the
+# in-process GPU locks cannot keep software adapters from competing and timing out on readback.
+# The group is chosen by package and module, never by test name, so renaming a test cannot move it
+# out: effectcraft-gpu and effectcraft-sam2; the CLI's `cli::gpu_adapter` module; in ui-egui's library the
+# display-pass and frame-cache modules; in its `it` binary every module with a test that makes a
+# device (`gpu_test`: `.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`), counting tests
+# that render only when a snapshot variable is set or that are #[ignore]d. Their plain-harness tests
+# run one at a time too, which costs about 300 s of serial time beside the ~650 s gate.
+# The one exception is ui_crypto_pick: its 39 other tests take ~350 s, so only its GPU test is named.
+# `gpu_test::lock` fails a test that takes it outside this group, so for the tests that take it (the
+# ui-egui device tests do), one added to another module, or that one test renamed, fails at once: add
+# its module here. A device test that takes no `gpu_test::lock` gets no such check.
 [[profile.default.overrides]]
-filter = 'package(effectcraft-gpu) | package(effectcraft-ui-egui) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))'
+filter = '''
+package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter::/))
+| (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu|frames)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_3d|ui_blank_context_menus|ui_camera_tracker|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_font_search|ui_gpu|ui_graph_theme|ui_guide_layers|ui_layer_source_picker|ui_marker_names|ui_media_browser_cache|ui_media_browser_copy_path|ui_menus|ui_panels|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_script_console|ui_scriptui|ui_tabs|ui_theme_favorites|ui_viewer|ui_viewers|ui_visual_review|ui_web_gpu_storage|ui_web_job_gpu|ui_workflow_selection|viewer_geometry)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^ui_crypto_pick::picks_on_the_gpu_viewer/))
+'''
 test-group = 'gpu'
 
 # This sub-second test can stall indefinitely. Keep its assertions and surface the last
@@ -19,3 +38,13 @@ test-group = 'gpu'
 filter = 'binary_id(=effectcraft-export::it) & test(=roundtrip::prores_mov_roundtrip)'
 slow-timeout = { period = "60s", terminate-after = 2, on-timeout = "fail" }
 failure-output = "immediate"
+
+# For the pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`): a failed
+# test reruns once, and a pass on the rerun is reported as flaky in the JUnit file
+# (target/nextest/ci-retry/junit.xml) so it can be recorded, not hidden. Pushes to main and the
+# nightly keep the default profile, with no retries: main is where a flake shows up.
+[profile.ci-retry]
+retries = 1
+
+[profile.ci-retry.junit]
+path = "junit.xml"

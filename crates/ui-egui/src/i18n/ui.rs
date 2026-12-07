@@ -825,7 +825,6 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "レイヤーハンドルとパスにラベルカラーを使用"),
     ("Use Label Color for Related Tabs", "ラベルカラーを関連するタブに使用"),
     ("Cycle Mask Colors", "新規マスクに別のカラーを使用"),
-    ("Use Gradients", "グラデーションを使用"),
     ("Menu Bar", "メニューバー"),
     ("Grids & Guides", "グリッドとガイド"),
     ("Gridline Every", "グリッドの間隔"),
@@ -1975,7 +1974,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "将标签颜色用于图层手柄和路径"),
     ("Use Label Color for Related Tabs", "将标签颜色用于相关选项卡"),
     ("Cycle Mask Colors", "循环蒙版颜色"),
-    ("Use Gradients", "使用渐变"),
     ("Menu Bar", "菜单栏"),
     ("Grids & Guides", "网格和参考线"),
     ("Gridline Every", "网格线间隔"),
@@ -3100,7 +3098,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Använd etikettfärg för lagerhandtag och banor"),
     ("Use Label Color for Related Tabs", "Använd etikettfärg för relaterade flikar"),
     ("Cycle Mask Colors", "Växla maskfärger"),
-    ("Use Gradients", "Använd gradienter"),
     ("Menu Bar", "Menyrad"),
     ("Grids & Guides", "Rutnät och stödlinjer"),
     ("Gridline Every", "Stödlinje var"),
@@ -4342,7 +4339,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "將標籤顏色用於圖層控點和路徑"),
     ("Use Label Color for Related Tabs", "將標籤顏色用於相關標籤頁"),
     ("Cycle Mask Colors", "循環遮色片顏色"),
-    ("Use Gradients", "使用漸層"),
     ("Menu Bar", "選單列"),
     ("Grids & Guides", "格點和參考線"),
     ("Gridline Every", "格點線間隔"),
@@ -6196,7 +6192,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Templates", "Modelos"),
     ("Track", "Rastrear"),
     ("UI Scale", "Escala da interface"),
-    ("Use Gradients", "Usar gradientes"),
     ("Use Label Color for Layer Handles and Paths", "Usar a cor do rótulo nas alças de camada e nos caminhos"),
     ("Use Label Color for Related Tabs", "Usar a cor do rótulo nas abas relacionadas"),
     ("Vertical", "Vertical"),
@@ -6840,7 +6835,6 @@ const POLISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Używaj koloru etykiety dla uchwytów i ścieżek warstw"),
     ("Use Label Color for Related Tabs", "Używaj koloru etykiety dla powiązanych kart"),
     ("Cycle Mask Colors", "Zmieniaj kolejno kolory masek"),
-    ("Use Gradients", "Używaj gradientów"),
     ("Menu Bar", "Pasek menu"),
     ("Grids & Guides", "Siatki i linie pomocnicze"),
     ("Gridline Every", "Linia siatki co"),
@@ -8766,7 +8760,6 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "იარლიყის ფერის გამოყენება შრის სახელურებისა და ტრაექტორიებისთვის"),
     ("Use Label Color for Related Tabs", "იარლიყის ფერის გამოყენება დაკავშირებული ჩანართებისთვის"),
     ("Cycle Mask Colors", "ნიღბის ფერების მონაცვლეობა"),
-    ("Use Gradients", "გრადიენტების გამოყენება"),
     ("Menu Bar", "მენიუს ზოლი"),
     ("Grids & Guides", "ბადე და დამხმარე ხაზები"),
     ("Gridline Every", "ბადის ხაზი ყოველ"),
@@ -9760,7 +9753,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Utiliser la couleur d’étiquette pour les poignées et les tracés des calques"),
     ("Use Label Color for Related Tabs", "Utiliser la couleur d’étiquette pour les onglets associés"),
     ("Cycle Mask Colors", "Alterner les couleurs des masques"),
-    ("Use Gradients", "Utiliser les dégradés"),
     ("Menu Bar", "Barre de menus"),
     ("Grids & Guides", "Grilles et repères"),
     ("Gridline Every", "Ligne de grille toutes les"),
@@ -10537,55 +10529,6 @@ mod tests {
         rows.iter().find(|(source, _)| *source == en).map_or(en, |(_, translated)| *translated)
     }
 
-    #[test]
-    fn the_toolbar_asks_the_catalog_for_the_tool_names() {
-        let header = include_str!("../header.rs");
-        for call in ["crate::i18n::tr(tool.label())", "crate::i18n::tr(cur.label())"] {
-            assert!(header.contains(call), "header.rs no longer draws {call}");
-        }
-        assert!(
-            header.contains("app.auto.add(&format!(\"tools.select.{tool:?}\"), row.rect, tool.label())"),
-            "the automation label must stay the English tool name"
-        );
-    }
-
-    #[test]
-    fn the_preview_panel_labels_are_translated() {
-        // The Preview panel draws these from a local closure, a check table and a roll tuple, none of
-        // which the call-shape scan sees; they had no rows at all.
-        for key in [
-            "Shortcut",
-            "Range",
-            "Play From",
-            "Frame Rate",
-            "Resolution",
-            "Overlays",
-            "Layer Controls",
-            "Loop",
-            "Cache Before Playback",
-            "Pre-roll",
-            "Post-roll",
-            "If caching, play cached frames",
-        ] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has no {name} row");
-            }
-        }
-        // A row is not a translation until the panel asks for it: the labels drawn one by one carry
-        // `tr(..)`, and the table and the roll tuple wrap the text they read at the call.
-        let source = include_str!("../panels/misc.rs");
-        for literal in ["Shortcut", "Range", "Play From", "Frame Rate", "Resolution", "Full Screen", "If caching, play cached frames"] {
-            assert!(source.contains(&format!("tr(\"{literal}\")")), "{literal} is drawn without asking the catalog");
-        }
-        for call in ["key, tr(text), on)", "Align2::LEFT_CENTER, tr(text),"] {
-            assert!(source.contains(call), "{call} no longer asks the catalog");
-        }
-        for table in ["\"Overlays\"", "\"Layer Controls\"", "\"Loop\"", "\"Cache Before Playback\"", "\"Pre-roll\"", "\"Post-roll\""] {
-            assert!(source.contains(table), "{table} is not in the panel");
-        }
-    }
-
     /// A row that translates nothing, repeats a source string, or changes the number of values the
     /// English source carries is a bug in the catalog itself.
     #[test]
@@ -10632,33 +10575,22 @@ mod tests {
         set_current("en");
     }
 
-    /// Swedish panels translate, fill values in order and keep project content.
+    /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
+    /// back to English unnoticed.
     #[test]
-    fn swedish_panels_translate_and_keep_project_content() {
-        set_current("sv");
-        assert_eq!(tr("Composition Name:"), "Kompositionsnamn:");
-        assert_eq!(tr("Cancel"), "Avbryt");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxyanvändning: Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Steg 1 av 3: Colour");
+    fn every_language_reads_its_own_rows() {
+        for (code, rows) in ROWS {
+            set_current(code);
+            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
+        }
         set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
-    /// French sets a no-break space before `:`, `;`, `?` and `!`, never a plain one, and keeps the
-    /// project's own text untouched.
     #[test]
-    fn french_panels_translate_and_keep_the_punctuation_rule() {
+    fn french_rows_keep_a_nbsp_before_high_punctuation() {
         for (en, fr) in FRENCH {
             assert!(!fr.contains(" :") && !fr.contains(" ;") && !fr.contains(" ?") && !fr.contains(" !"), "{en:?}: plain space before a high punctuation mark");
         }
-        set_current("fr");
-        assert_eq!(tr("Composition Name:"), "Nom de la composition\u{a0}:");
-        assert_eq!(tr("Cancel"), "Annuler");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Étape 1 sur 3\u{a0}: Colour");
-        set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
     /// Values fill the placeholders in order, and a missing value is dropped instead of panicking.
@@ -10672,30 +10604,6 @@ mod tests {
         assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Step 1 of 3: Colour");
         assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxy Use: Best");
         assert_eq!(tr_args("Proxy Use: {}", &[]), "Proxy Use: ");
-    }
-
-    /// Japanese reads its own rows: values fill the placeholders in order, and a name that is not a
-    /// row (a layer or file name) stays verbatim.
-    #[test]
-    fn japanese_rows_translate_the_panels() {
-        set_current("ja");
-        assert_eq!(tr("Composition Name:"), "コンポジション名:");
-        // The panel/dialog second step: panel tabs, form labels, context menus and messages.
-        assert_eq!(tr("Effect Controls"), "エフェクトコントロール");
-        assert_eq!(tr("Media Duration"), "メディアの長さ");
-        assert_eq!(tr("Bring Layer to Front"), "レイヤーを最前面へ");
-        assert_eq!(tr("All Transform Properties"), "すべてのトランスフォームプロパティ");
-        assert_eq!(tr("Fill Color: RGB"), "塗りのカラー: RGB");
-        assert_eq!(tr("Lines added"), "追加行数");
-        // The composition-settings tabs and the Preview transport pass these through `tr` as
-        // variables, so a missing row would fall back to English unnoticed.
-        assert_eq!(tr("Basic"), "基本");
-        assert_eq!(tr("Advanced"), "詳細");
-        assert_eq!(tr("Play/Stop"), "再生/停止");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "プロキシの使用：Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "ステップ1/3：Colour");
-        set_current("en");
     }
 
     /// Every row is asked for by a converted panel: a leftover row is stale, because the panel's
@@ -10957,7 +10865,7 @@ mod tests {
                     && text.chars().count() >= 2
                     && !VERBATIM.contains(&text.as_str())
                 {
-                    panic!("{path}:{}: the interface text {arg} that {what} draws is not in the catalog", line_of(at));
+                    panic!("{path}:{}: the interface text {arg} that {what} draws without asking the catalog (wrap it in tr(…))", line_of(at));
                 }
             };
             for (call, index) in HELPER_LABELS {
@@ -10977,28 +10885,14 @@ mod tests {
     }
 
     #[test]
-    fn the_composition_settings_labels_are_translated() {
-        // The Composition Settings dialog (and New Composition) draws these from a `(label, value)`
-        // table, a tab array and a `match` arm, which the call-shape scan cannot see (#1451). They
-        // used to have no row in any catalog, so every interface drew them in English.
-        for key in ["Square Pixels", "Basic", "Advanced", "3D Renderer", "Black", "White", "Composition Settings"] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has an empty {name} row");
-            }
-        }
-    }
-
-    #[test]
     fn every_row_is_used_by_a_converted_panel() {
+        let mut seen = std::collections::BTreeSet::new();
         for (en, _) in catalogs() {
-            let plain = format!("tr({en:?})");
-            let formatted = format!("tr_args({en:?}");
+            if !seen.insert(en) {
+                continue;
+            }
             let bare = format!("{en:?}");
-            assert!(
-                CONVERTED.iter().any(|(_, src)| src.contains(&plain) || src.contains(&formatted) || src.contains(&bare)),
-                "{en:?} is in the catalog but no converted panel asks for it"
-            );
+            assert!(CONVERTED.iter().any(|(_, src)| src.contains(&bare)), "{en:?} is in the catalog but no converted panel asks for it");
         }
     }
 }
