@@ -61,7 +61,7 @@ falls back to when a workspace-wide input changed. `--tests` (audio backend and 
 (every other check) split the gates in two; both flags combine with `--affected`. CI runs `--lint` on
 the `lint` leg (affected-only on pull requests) and every test on six `test <k>/6` legs: shards 1-5
 split the nextest tests by name hash, shard 6 runs the audio-backend probe, the GPU library suite, the
-translation report and the doctests. A pull request that changes only Markdown runs no test shards.
+translation report and the doctests. A Markdown-only pull request still runs them: tests read `README.md` and `docs/effects.md`.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main

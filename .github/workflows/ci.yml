@@ -49,8 +49,6 @@ jobs:
         if [ -n "$bin" ]; then (cd "$(dirname "$manifest")" && "$bin" missing_translations_report --include-ignored --nocapture) || status=$?; else echo "::error::no effectcraft-ui-egui lib test binary"; status=1; fi
         cargo test --workspace --doc --no-fail-fast || status=$?
         exit "$status"
-      # A pull request that changes only Markdown outside the code directories runs no test shards.
-      markdown-only-skips-tests: true
       lint-command: >-
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
