@@ -1,5 +1,4 @@
-//! Timeline documents → compositions (File ▸ Import ▸ Adobe Premiere Pro Project / Timeline
-//! Interchange…).
+//! Timeline documents → compositions (File ▸ Import ▸ Timeline Interchange File…).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
