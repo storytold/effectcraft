@@ -161,16 +161,27 @@ fn assert_direct_renders_are_finite(id: &str, vals: &[(&str, Value)]) {
     }
 }
 
+/// #3821: huge Offset Turbulence at Sub Scaling 10 % and Complexity 20, where octave lattice
+/// coordinates used to overflow to infinity (NaN noise). Both sides must stay finite. CPU and GPU
+/// are compared only with both axes huge: every octave's lattice coordinate is then clamped to
+/// `LATTICE_COORDINATE_MAX` on both sides, so they agree whatever the GPU's division rounding.
+/// With one axis ordinary, octaves of frequency 10^7 and up turn the few ulp WGSL allows a GPU's
+/// `/` into whole lattice cells, and Metal differs from the CPU there at offset 0 too.
 #[test]
 fn fractal_noise_huge_offset() {
-    for x in [1e25, -1e25] {
-        let huge = [("subSettings/subScaling", n(10.0)), ("complexity", n(20.0)), ("transform/offset", pt(x, 0.0))];
-        let cases = [
+    let cases = |offset: Value| {
+        let huge = [("subSettings/subScaling", n(10.0)), ("complexity", n(20.0)), ("transform/offset", offset)];
+        [
             ("ec.noise.fractal", huge.to_vec()),
             ("ec.noise.fractal", [huge.as_slice(), &[("transform/perspectiveOffset", on()), ("fractalType", e(4))]].concat()),
             ("ec.noise.turbulent", [huge.as_slice(), &[("evolutionOptions/turbulenceFactor", n(10.0))]].concat()),
-        ];
-        for (id, vals) in cases {
+        ]
+    };
+    for x in [1e25, -1e25] {
+        for (id, vals) in cases(pt(x, 0.0)) {
+            assert_direct_renders_are_finite(id, &vals);
+        }
+        for (id, vals) in cases(pt(x, -x)) {
             assert_direct_renders_are_finite(id, &vals);
             effect_case(id, &vals);
         }
