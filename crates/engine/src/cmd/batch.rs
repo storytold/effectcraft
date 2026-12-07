@@ -68,6 +68,13 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
+    let was_clean = Arc::ptr_eq(&project, &s.saved_project);
+    // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
+    // step that replaces the project without an undo step (a plug-in load upgrading the project's
+    // plug-in instances) moves it along.
+    let mut snap = project.clone();
+    let undo_top = |s: &Session| (s.history.undo.len(), s.history.undo.last().map(|(_, p)| Arc::as_ptr(p)));
+    let top_before = undo_top(s);
     // Rolled-back steps may have queued events (an `OpenComp`, a Toast) for the state that is
     // about to be dropped: the UI must not act on them.
     let event_mark = s.events.len();
@@ -86,7 +93,12 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.execute_checked(id, params)
         };
         match run(s, &results) {
-            Ok(r) => results.push(r),
+            Ok(r) => {
+                results.push(r);
+                if undo_top(s) == top_before {
+                    snap = s.project.clone();
+                }
+            }
             Err(e) => {
                 let id = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str).unwrap_or("?");
                 let note = if atomic {
@@ -99,6 +111,11 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
+                    // A plug-in upgrade of a saved project that the rollback undoes is no change:
+                    // the restored project is the saved one again.
+                    if was_clean && s.saved_by_plugin_upgrade.as_ref().is_some_and(|u| Arc::ptr_eq(u, &s.saved_project)) {
+                        s.saved_project = project.clone();
+                    }
                     s.project = project;
                     s.history = history;
                     s.state = state;
@@ -109,14 +126,14 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     s.bump();
                     "; the batch was rolled back (nothing changed)".to_string()
                 } else {
-                    fold(s, &project, &label);
+                    fold(s, &snap, &label);
                     format!("; steps 1–{i} were applied")
                 };
                 return Err(EngineError::Other(format!("step {} ({id}): {e}{note}", i + 1)));
             }
         }
     }
-    fold(s, &project, &label);
+    fold(s, &snap, &label);
     Ok(json!({"steps": results.len(), "results": results}))
 }
 

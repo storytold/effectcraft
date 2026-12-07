@@ -210,10 +210,18 @@ impl Session {
         self.plugins_seen = n;
         let Some(p) = upgrade_plugin_effects(&self.project) else { return };
         let was_saved = !self.is_dirty();
-        self.project = Arc::new(p);
+        let old = std::mem::replace(&mut self.project, Arc::new(p));
+        // History identifies a state by its `Arc`: branches growing from the replaced state
+        // follow it, or the next edit would prune them.
+        for b in &mut self.history.branches {
+            if Arc::ptr_eq(&b.parent, &old) {
+                b.parent = self.project.clone();
+            }
+        }
         self.bump();
         if was_saved {
             self.mark_saved();
+            self.saved_by_plugin_upgrade = Some(self.saved_project.clone());
         }
     }
 
@@ -232,6 +240,7 @@ impl Session {
     pub fn mark_saved(&mut self) {
         self.saved_project = self.project.clone();
         self.saved_revision = self.revision;
+        self.saved_by_plugin_upgrade = None;
     }
 
     /// The project has changes its file doesn't (a session restored with unsaved changes): it

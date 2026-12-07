@@ -228,7 +228,9 @@ fn remap_enum(v: &mut Value, old: &[String], new: &[String], fx: &str, pid: &str
 
 /// Refresh a stored property from its spec: name, UI hints, popup values by label.
 fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
-    if USER_EDITED_CATEGORIES.contains(&spec.category) {
+    // Only built-in controls: a plug-in may declare this category too, and its dropped parameter
+    // must show again when it returns.
+    if spec.id.starts_with("ec.") && USER_EDITED_CATEGORIES.contains(&spec.category) {
         return;
     }
     pr.name = ps.name.to_string();
@@ -774,6 +776,30 @@ mod tests {
         };
         upgrade_instance(&again, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
         assert_eq!(prop_at(&mut g, "retired").unwrap().ui, ParamUi::Number);
+    }
+
+    /// #4210: a plug-in in the category of the built-in expression controls shows a parameter
+    /// again when it returns; the built-in ones keep the control as the user left it.
+    #[test]
+    fn a_returning_plugin_parameter_shows_again_in_the_expression_controls_category() {
+        let render = find("ec.blur.gaussian").unwrap().render;
+        let with = |id: &'static str| EffectSpec {
+            id,
+            name: "Controls",
+            category: "Expression Controls",
+            params: vec![ParamSpec { id: "kept", name: "Kept", default: Value::Scalar(1.0), ui: ParamUi::Number }],
+            render,
+            gpu: false,
+            float: true,
+        };
+        for (id, shown) in [("org.test.expression-controls-4210", ParamUi::Number), ("ec.test.expression-controls", ParamUi::Hidden)] {
+            let spec = with(id);
+            let mut next = 1;
+            let mut g = instantiate(&spec, &mut Ids(&mut next), spec.name, [100.0, 50.0]);
+            prop_at(&mut g, "kept").unwrap().ui = ParamUi::Hidden;
+            upgrade_instance(&spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]);
+            assert_eq!(prop_at(&mut g, "kept").unwrap().ui, shown, "{id}");
+        }
     }
 
     #[test]
