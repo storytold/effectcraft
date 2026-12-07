@@ -23,7 +23,8 @@
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
 //! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
 //! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
-//!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI,
+//!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI
+//!   (not on one of several `--shard` legs, whose report holds only part of each package's tests),
 //!   and its lint part checks that the file parses.
 //! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
 //!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
@@ -636,6 +637,13 @@ impl TestPlan {
         self.shard.is_none_or(|s| s.k == s.n)
     }
 
+    /// Whether this leg checks the test budget against its nextest report. On one of several shards
+    /// the report holds only that leg's share of each package's tests, so a rise would read as under
+    /// budget; the check runs only where the leg runs every nextest test (unsharded or `1/1`).
+    fn checks_budget(&self) -> bool {
+        self.nextest && self.shard.is_none_or(|s| s.n == 1)
+    }
+
     /// `--workspace`, unless `cargo test` runs a package selection.
     fn build_selection(&self) -> Vec<String> {
         if self.packages.is_empty() || self.nextest {
@@ -753,8 +761,10 @@ impl TestPlan {
         if self.nextest_share().is_some() {
             let started = std::time::SystemTime::now();
             runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
-            if self.nextest {
+            if self.checks_budget() {
                 runs.push(test_budget::gate_check(started));
+            } else if let Some(s) = self.shard.filter(|_| self.nextest) {
+                println!("ci: test budget not checked on shard {}/{}: its report holds only part of each package's tests", s.k, s.n);
             }
         }
         if self.runs_rest() {

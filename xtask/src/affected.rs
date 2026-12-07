@@ -876,6 +876,24 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     #[test]
+    fn the_test_budget_is_checked_only_on_a_leg_that_runs_every_nextest_test() {
+        // A shard's JUnit report holds only its share of each package's tests, so the budget would
+        // read a rise as under budget: one of several legs skips the check, an unsharded or 1/1 leg keeps it.
+        let budget = |shard: Option<(u32, u32)>, nextest: bool| {
+            let mut plan = test_plan(&[], &[], nextest, true);
+            plan.shard = shard.map(|(k, n)| crate::Shard { k, n });
+            plan.checks_budget()
+        };
+        assert!(budget(None, true));
+        assert!(budget(Some((1, 1)), true));
+        for (k, n) in [(1, 2), (2, 2), (3, 6), (6, 6)] {
+            assert!(!budget(Some((k, n)), true), "{k}/{n}");
+        }
+        // the budget reads nextest's report, which cargo test does not write
+        assert!(!budget(None, false));
+    }
+
+    #[test]
     fn a_shard_without_nextest_fails_the_dry_run_with_the_run_error() {
         let mut shard_plan = test_plan(&["effectcraft-engine", "effectcraft-ui-egui"], &[], false, true);
         shard_plan.shard = Some(crate::Shard { k: 1, n: 2 });

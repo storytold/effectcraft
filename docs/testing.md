@@ -168,7 +168,9 @@ sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on
 main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
 the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
 `default` when unset) for the crates the run tested. When that report is missing the check prints a
-warning and checks nothing. The lint leg checks that the budget file parses:
+warning and checks nothing. One of several `--shard` legs skips the check with a notice: its report
+holds only its share of each crate's tests, so a rise would pass as under budget (an unsharded or
+`1/1` leg still checks). The lint leg checks that the budget file parses:
 
 - the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
   runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
