@@ -1370,7 +1370,7 @@ fn bench_ops(args: &Args) -> Result<(), Failure> {
     Ok(())
 }
 
-// ---------------------------------------------------------------- benchmark helpers
+// benchmark helpers
 
 use effectcraft_engine::Session;
 use effectcraft_engine::project::ItemId;

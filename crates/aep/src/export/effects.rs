@@ -36,7 +36,7 @@ use effectcraft_project::{GroupKind, Layer, LayerId, Node, ParamUi, PropGroup, P
 
 use crate::export::fx_defs::{FX_DEFS, FxDef, PDef};
 use crate::export::keys::{fill_key_list, replace_cdat, spatial_record, timed_keys};
-use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, LIMIT};
+use crate::export::plan::{CompPlan, EaseSlot, KeyPlan, sane};
 use crate::export::report::{Collector, LossCategory};
 use crate::export::synth::{NO_NAME, is_tdmn, tdmn, tdmn_name, tdsn, utf8_in};
 use crate::export::tree::{R, child_data, child_mut, data_mut, kids_mut, list_mut, put, put_f64, put_u8, put_u32, tpl};
@@ -142,11 +142,6 @@ pub(crate) enum LayerPick {
     Layer(LayerId),
 }
 
-fn sane(v: f64) -> Option<f64> {
-    (v.is_finite() && v.abs() <= LIMIT).then_some(v)
-}
-
-// ---------------------------------------------------------------------------------------------
 // The parameter definitions of the prototypes (read once from the embedded effect template).
 
 /// One parameter definition of a prototype instance (`pard`, `pdnm`).
@@ -233,7 +228,6 @@ fn defs() -> &'static HashMap<String, HashMap<u16, ParDef>> {
     DEFS.get_or_init(|| FX_DEFS.iter().map(|fx| (fx.match_name.to_string(), ParDef::of_effect(fx))).collect())
 }
 
-// ---------------------------------------------------------------------------------------------
 // Planning.
 
 /// The stored components of an EffectCraft value, `None` when it does not fit.
@@ -821,7 +815,6 @@ fn plan_keys(pin: ParamIn<'_>, cp: &CompPlan, what: &str, col: &mut Collector) -
     out
 }
 
-// ---------------------------------------------------------------------------------------------
 // Emit.
 
 /// The effect prototypes, built in code ([`FxProtos::build`]).

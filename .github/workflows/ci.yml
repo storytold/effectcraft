@@ -24,8 +24,9 @@ concurrency:
 jobs:
   # Whether this run is a full gate. Pushes to main, the nightly run and manual runs always are; a
   # pull request is when it carries `full-ci` or changes a workspace-wide input: the paths for which
-  # `cargo xtask ci --affected` falls back to the full CI (`full_ci_reason` in xtask/src/affected.rs;
-  # keep the two lists the same).
+  # `cargo xtask ci --affected` falls back to the full CI (`FULL_CI_PATHS` in xtask/src/affected.rs),
+  # and every workspace member's manifest, whose feature and dependency edits unify across the
+  # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
   full-gate:
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
@@ -40,6 +41,8 @@ jobs:
         .github/workflows/ci.yml
         .cargo/*
         xtask/*
+        crates/*/Cargo.toml
+        apps/*/Cargo.toml
 
   # Whether a pull request's affected tests are many. A change to any library crate reaches the
   # engine and ui-egui through their dependents: `cargo xtask ci --affected` selects 8-29 crates
@@ -74,11 +77,14 @@ jobs:
       # packages' on a pull request) by name hash, and when the effectcraft-gpu library suite runs, the
       # last leg runs it in one process with the translation report and the doctests; otherwise every
       # leg runs a nextest share and the last also the rest. `gate (<os>)` passes only when every leg
-      # did. Shard 1 saves the cache on main, with the build units xtask records.
+      # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
+      # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
+      # the GPU tests instead of skipping them.
       test-shards: >-
         ${{ (github.event_name != 'pull_request' || needs.full-gate.outputs.matched != 'false') && 6
         || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
       shard-command: >-
+        export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1 --shard "$GATE_SHARD/$GATE_SHARDS"'
         || 'cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"' }}
