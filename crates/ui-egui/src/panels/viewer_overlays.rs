@@ -588,8 +588,9 @@ pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]
 pub(crate) enum Drag {
-    /// A motion-path keyframe: its value moves with the pointer (parent space).
-    Key { layer: LayerId, prop: u64, time: Tick, start: [f64; 3], press: [f64; 2], inv: Mat3, axes: Option<[u64; 2]> },
+    /// A motion-path keyframe: its value moves with the pointer (parent space). The other selected
+    /// Position keys (`followers`) move by the same comp-space offset.
+    Key { layer: LayerId, prop: u64, time: Tick, start: [f64; 3], press: [f64; 2], inv: Mat3, axes: Option<[u64; 2]>, followers: Vec<KeyFollower> },
     /// A spatial tangent handle of a motion-path key.
     KeyTangent { layer: LayerId, prop: u64, time: Tick, out: bool, key: [f64; 3], inv: Mat3 },
     /// Free transform: 0 move, 1 scale (anchor, axes), 2 rotate about `anchor`.
@@ -602,8 +603,59 @@ pub(crate) enum Drag {
     Roi { start: [f64; 2], keep: [Option<f64>; 2] },
 }
 
+/// A selected Position key (or X / Y Position key, `axis` 0 / 1) dragged along with the grabbed
+/// motion-path key (#4156): its value at the press (`start[0]` alone for an axis key) and its
+/// layer's comp → parent matrix.
+#[derive(Clone, Debug)]
+pub(crate) struct KeyFollower {
+    layer: LayerId,
+    prop: u64,
+    time: Tick,
+    start: [f64; 3],
+    inv: Mat3,
+    axis: Option<usize>,
+}
+
+impl KeyFollower {
+    /// The key's value after the comp-space move `delta`.
+    fn moved(&self, delta: [f64; 2]) -> serde_json::Value {
+        let d = self.inv.apply_vec(gv2(delta[0], delta[1]));
+        match self.axis {
+            Some(0) => json!(self.start[0] + d.x),
+            Some(_) => json!(self.start[0] + d.y),
+            None => json!([self.start[0] + d.x, self.start[1] + d.y, self.start[2]]),
+        }
+    }
+}
+
+/// The selected Position keys of unlocked 2D layers, except `grabbed`: what a drag of one key of
+/// the motion path takes along with it. With separated dimensions these are X and Y Position keys.
+fn selected_position_keys(app: &EffectcraftApp, ectx: &EvalCtx, grabbed: &[KeyRef]) -> Vec<KeyFollower> {
+    let mut out: Vec<KeyFollower> = vec![];
+    for k in app.session.state.selected_keys.iter().filter(|k| !grabbed.contains(k)) {
+        let Some(l) = ectx.comp.layer(k.layer).filter(|l| !l.switches.locked && !l.is_3d()) else { continue };
+        let Some(tr) = l.transform() else { continue };
+        let Some(pos) = tr.get("position") else { continue };
+        let sep = tr.get("positionX").zip(tr.get("positionY"));
+        let axis = match sep {
+            Some((x, _)) if k.prop == x.uid => Some(0),
+            Some((_, y)) if k.prop == y.uid => Some(1),
+            Some(_) => continue,
+            None if k.prop == pos.uid => None,
+            None => continue,
+        };
+        let Some(key) = l.props.find(k.prop).and_then(|p| p.keys.iter().find(|key| key.time == k.time)) else { continue };
+        let Some(inv) = parent_to_comp(ectx, l).inverse() else { continue };
+        let start = if axis.is_some() { [key.value.as_f64(), 0.0, 0.0] } else { key.value.as_vec3() };
+        if !out.iter().any(|f| f.layer == k.layer && f.prop == k.prop && f.time == k.time) {
+            out.push(KeyFollower { layer: k.layer, prop: k.prop, time: k.time, start, inv, axis });
+        }
+    }
+    out
+}
+
 /// Start a motion-path drag at `press` (keys before tangents), selecting the key.
-pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
+pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[KeyHit], press: Pos2, cpt: [f64; 2], shift: bool) -> Option<Drag> {
     let h = hits
         .iter()
         .rev()
@@ -624,7 +676,9 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, hits: &[KeyHit], press: P
                 let _ = app.session.execute("keys.select", json!({"keys": h.select_entries(), "add": shift}));
             }
             let axes = h.axes.map(|a| a.map(|(uid, _)| uid));
-            Some(Drag::Key { layer: h.layer, prop: h.prop, time: h.time, start: h.value, press: cpt, inv, axes })
+            // The other selected Position keys follow the grabbed one.
+            let followers = selected_position_keys(app, ectx, &h.key_refs());
+            Some(Drag::Key { layer: h.layer, prop: h.prop, time: h.time, start: h.value, press: cpt, inv, axes, followers })
         }
     }
 }
@@ -690,7 +744,7 @@ pub(crate) fn update(
     snap: &mut dyn FnMut(&EffectcraftApp, [f64; 2], LayerId) -> [f64; 2],
 ) -> Option<Drag> {
     match d.clone() {
-        Drag::Key { layer, prop, time, start, press, inv, axes } => {
+        Drag::Key { layer, prop, time, start, press, inv, axes, followers } => {
             // Snap the key's on-screen position like a layer drag.
             let start_c = inv.inverse().map(|m| m.apply(gv2(start[0], start[1]))).map(|v| [v.x, v.y]).unwrap_or([start[0], start[1]]);
             let mut target = [start_c[0] + cpt[0] - press[0], start_c[1] + cpt[1] - press[1]];
@@ -698,11 +752,14 @@ pub(crate) fn update(
             target = [target[0] + s[0], target[1] + s[1]];
             let p = inv.apply(gv2(target[0], target[1]));
             let edits = match axes {
-                Some([ux, uy]) => vec![(ux, json!(p.x)), (uy, json!(p.y))],
-                None => vec![(prop, json!([p.x, p.y, start[2]]))],
+                Some([ux, uy]) => vec![(layer, ux, time, json!(p.x)), (layer, uy, time, json!(p.y))],
+                None => vec![(layer, prop, time, json!([p.x, p.y, start[2]]))],
             };
-            for (uid, v) in edits {
-                let r = app.session.execute("keys.set", json!({"layer": layer.0, "prop": uid, "time": time.seconds(), "value": v, "merge": merge}));
+            // Every selected Position key moves by the grabbed key's snapped offset.
+            let delta = [target[0] - start_c[0], target[1] - start_c[1]];
+            let follows = followers.iter().map(|f| (f.layer, f.prop, f.time, f.moved(delta)));
+            for (l, uid, t, v) in edits.into_iter().chain(follows) {
+                let r = app.session.execute("keys.set", json!({"layer": l.0, "prop": uid, "time": t.seconds(), "value": v, "merge": merge}));
                 if let Err(e) = r {
                     app.ui.status = e.to_string();
                 }
