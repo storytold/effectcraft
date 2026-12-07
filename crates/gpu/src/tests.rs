@@ -815,6 +815,33 @@ fn box_passes_with_a_radius_far_past_the_image_match_cpu() {
     }
 }
 
+/// #3460: the vertical pass takes the whole column as one block only once the radius covers it
+/// (r + 1 >= height) without Repeat Edge Pixels; below that, and with repeated edges, it restarts
+/// its sum where the CPU's 256-row blocks do. 257 rows put a CPU block start on the last row, and
+/// a huge top row makes a single block's `sum - top row` there differ from the CPU's fresh sum by
+/// far more than the tolerance, so moving the switch below r = height - 1 fails here.
+#[test]
+fn box_blur_matches_cpu_where_one_vertical_block_takes_over() {
+    let Some(g) = gpu() else { return };
+    let mut img = pattern(9, 8, 257);
+    for x in 0..img.width {
+        img.set(x, 0, [1e8, 1e8, 1e8, 1e8]);
+    }
+    let up = g.ctx.upload_image(&img).expect("upload");
+    let tol = if on_llvmpipe() { 0.0 } else { tolerance(BitDepth::Bpc32) };
+    for repeat in [false, true] {
+        for r in [img.height as usize - 2, img.height as usize - 1, img.height as usize] {
+            let mut e = crate::context::Enc::new(&g.ctx);
+            let out = crate::effects::box_passes(&mut e, &up, &[], &[r], repeat);
+            let got = e.download(&out).expect("download");
+            let want = effectcraft_raster::box_blur(&img, 0, r, 1, repeat);
+            assert_eq!((got.width, got.height), (want.width, want.height));
+            let d = diff(&want, &got, tol);
+            assert_eq!(d.over, 0, "r {r} repeat {repeat}: max {} at {:?} on {}", d.max, d.worst, g.ctx.name);
+        }
+    }
+}
+
 /// #3460: Gaussian Blur's highest Blurriness, 30000, renders the same on the GPU as on the CPU,
 /// with the padding cut to the effect pixel budget and with Repeat Edge Pixels.
 #[test]
