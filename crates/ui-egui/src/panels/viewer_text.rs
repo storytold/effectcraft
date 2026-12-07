@@ -22,8 +22,9 @@ use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::text::kurbo::Point;
 use effectcraft_engine::text::{TextLayout, layout_doc};
 use egui::{Color32, Pos2, Rect, Stroke, StrokeKind, vec2};
-use serde_json::{Value, json};
+use serde_json::json;
 
+use super::panel_kit::exec;
 use super::viewer::ViewerMap;
 use crate::EffectcraftApp;
 use crate::dock::PanelKind;
@@ -768,16 +769,6 @@ fn text_layer_at(app: &EffectcraftApp, ectx: &EvalCtx, map: &ViewerMap, s: Pos2,
         }
     }
     topmost
-}
-
-fn exec(app: &mut EffectcraftApp, id: &str, p: Value) -> Option<Value> {
-    match app.session.execute(id, p) {
-        Ok(v) => Some(v),
-        Err(e) => {
-            app.ui.status = e.to_string();
-            None
-        }
-    }
 }
 
 /// The panels a text edit stays open across: the viewers, and Character, Paragraph and

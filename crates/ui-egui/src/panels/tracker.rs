@@ -694,23 +694,6 @@ pub struct Drag {
 
 const TRACK_COL: Color32 = Color32::from_rgb(0xf0, 0xc8, 0x3c);
 
-fn quad_contains(q: &[Pos2; 4], p: Pos2) -> bool {
-    let mut sign = 0.0f32;
-    for i in 0..4 {
-        let (a, b) = (q[i], q[(i + 1) % 4]);
-        let c = (b.x - a.x) * (p.y - a.y) - (b.y - a.y) * (p.x - a.x);
-        if c.abs() < 1e-6 {
-            continue;
-        }
-        if sign == 0.0 {
-            sign = c.signum();
-        } else if c.signum() != sign {
-            return false;
-        }
-    }
-    true
-}
-
 /// Draw the current track's points (layer → comp matrix `m`) and return their hit areas, from the
 /// most to the least specific.
 pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, m: &Mat3, layer: &Layer, tracker: Uid, comp_time: Tick) -> Vec<Hit> {
@@ -763,7 +746,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
         // Zoomed out the feature region can be smaller than the attach point's grab area: keep the
         // grab to the region's inner half so the rest of it still grabs the point.
         let fr = Rect::from_points(&fq);
-        let grab = if quad_contains(&fq, a) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
+        let grab = if super::viewer_overlays::point_in_quad(a, &fq) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
         let hr = Rect::from_center_size(a, vec2(grab, grab));
         hits.push(Hit { point: n, part: Part::Attach, rect: hr, quad: None });
         app.auto.add(&format!("viewer.track.{n}.attach"), hr, "Attach Point");
@@ -799,7 +782,7 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
 pub fn hit_at(hits: &[Hit], pos: Pos2) -> Option<Hit> {
     hits.iter()
         .find(|h| match h.quad {
-            Some(q) => quad_contains(&q, pos),
+            Some(q) => super::viewer_overlays::point_in_quad(pos, &q),
             None => h.rect.contains(pos),
         })
         .copied()

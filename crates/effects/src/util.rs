@@ -971,6 +971,24 @@ pub(crate) fn fnv(h: &mut u64, bytes: &[u8]) {
     }
 }
 
+pub(crate) type JsonCache<T> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<T>>>>;
+
+pub(crate) fn parsed<T>(cache: &JsonCache<T>, j: &str, cap: usize, parse: impl FnOnce(&str) -> Option<T>) -> Option<std::sync::Arc<T>> {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    fnv(&mut h, j.as_bytes());
+    let c = cache.get_or_init(Default::default);
+    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
+        return Some(d.clone());
+    }
+    let d = std::sync::Arc::new(parse(j)?);
+    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > cap {
+        m.clear();
+    }
+    m.insert(h, d.clone());
+    Some(d)
+}
+
 pub(crate) fn f(params: &Params, id: &str) -> f64 {
     param(params, id).map(Value::as_f64).unwrap_or(0.0)
 }

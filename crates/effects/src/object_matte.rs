@@ -322,22 +322,8 @@ pub fn frozen_alpha(params: &Params, layer_size: [f64; 2], fps: f64, f: i64, w: 
 
 /// The parsed Frozen parameter (parsed once per content).
 fn frozen_cache(j: &str) -> Option<Arc<FrozenCache>> {
-    use std::collections::HashMap;
-    use std::sync::{Mutex, OnceLock};
-    static C: OnceLock<Mutex<HashMap<u64, Arc<FrozenCache>>>> = OnceLock::new();
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    static C: crate::util::JsonCache<FrozenCache> = std::sync::OnceLock::new();
+    crate::util::parsed(&C, j, 8, FrozenCache::from_json)
 }
 
 /// Segmentation settings at `scale` (Roto Brush's defaults).

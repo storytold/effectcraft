@@ -7,7 +7,7 @@
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, f4, gaussian_blur};
+use crate::effects::{GBuf, f4, gaussian_blur, run};
 
 /// Compute entry points in `fx_extra.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxe_circle", "fxe_ellipse", "fxe_iris", "fxe_alpha", "fxe_bevel_alpha", "fxe_bevel_edges"];
@@ -33,14 +33,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.obsolete.gaussianlegacy" => gaussian_legacy(e, ctx, b),
         _ => None,
     }
-}
-
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&crate::context::GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
 }
 
 // Circle (generate::circle)

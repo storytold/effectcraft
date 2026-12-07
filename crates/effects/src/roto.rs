@@ -36,7 +36,7 @@ use effectcraft_track::roto::{self as rb, Gmm, RotoData, SegOpts, rle};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
-use crate::util::{b, e, f, fnv, s};
+use crate::util::{JsonCache, b, e, f, fnv, parsed, s};
 use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
 
 pub use effectcraft_track::roto::{FrameSeg, Stroke, StrokeKind};
@@ -111,21 +111,8 @@ pub fn specs() -> Vec<EffectSpec> {
 
 /// The instance's strokes (parsed once per content).
 pub fn data(params: &Params) -> Arc<RotoData> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<RotoData>>>> = OnceLock::new();
-    let j = s(params, STROKES);
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return d.clone();
-    }
-    let d = Arc::new(RotoData::from_json(j));
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 64 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    d
+    static C: JsonCache<RotoData> = OnceLock::new();
+    parsed(&C, s(params, STROKES), 64, |j| Some(RotoData::from_json(j))).unwrap_or_default()
 }
 
 /// Segmentation settings at `scale` (pixels per layer pixel).
@@ -990,27 +977,13 @@ pub fn is_frozen(params: &Params) -> bool {
     !s(params, FROZEN).is_empty()
 }
 
-type FrozenParsed = Mutex<HashMap<u64, Arc<FrozenCache>>>;
-
 fn frozen(params: &Params) -> Option<Arc<FrozenCache>> {
-    static C: OnceLock<FrozenParsed> = OnceLock::new();
+    static C: JsonCache<FrozenCache> = OnceLock::new();
     let j = s(params, FROZEN);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(FrozenCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, FrozenCache::from_json)
 }
 
 // saved tracking
@@ -1083,24 +1056,12 @@ pub fn tracks_key(keys: &BTreeMap<i64, u64>) -> String {
 
 /// The saved tracking of `params`, parsed once per content.
 fn saved_tracks(params: &Params) -> Option<Arc<TrackCache>> {
-    static C: OnceLock<Mutex<HashMap<u64, Arc<TrackCache>>>> = OnceLock::new();
+    static C: JsonCache<TrackCache> = OnceLock::new();
     let j = s(params, TRACKED);
     if j.is_empty() {
         return None;
     }
-    let mut h = 0xcbf2_9ce4_8422_2325;
-    fnv(&mut h, j.as_bytes());
-    let c = C.get_or_init(Default::default);
-    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
-        return Some(d.clone());
-    }
-    let d = Arc::new(TrackCache::from_json(j)?);
-    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
-    if m.len() > 8 {
-        m.clear();
-    }
-    m.insert(h, d.clone());
-    Some(d)
+    parsed(&C, j, 8, TrackCache::from_json)
 }
 
 /// A saved tracking that applies to a chain: its frames, keyed under the model that made them.

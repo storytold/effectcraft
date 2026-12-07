@@ -568,7 +568,7 @@ pub(crate) fn draw_free_transform(
     Some(f)
 }
 
-fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
+pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
     let mut sign = 0.0f32;
     for i in 0..4 {
         let (a, b) = (q[i], q[(i + 1) % 4]);

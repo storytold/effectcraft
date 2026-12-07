@@ -13,6 +13,7 @@
 
 use std::f64::consts::PI;
 
+use effectcraft_color::space::mul as mm;
 use effectcraft_color::{BlendMode, blend_pixel, luminance};
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
@@ -305,16 +306,6 @@ pub fn rotation(tilt: f64, pan: f64, roll: f64) -> [[f64; 3]; 3] {
     let ry = [[b.cos(), 0.0, b.sin()], [0.0, 1.0, 0.0], [-b.sin(), 0.0, b.cos()]];
     let rz = [[c.cos(), -c.sin(), 0.0], [c.sin(), c.cos(), 0.0], [0.0, 0.0, 1.0]];
     mm(&ry, &mm(&rx, &rz))
-}
-
-fn mm(a: &[[f64; 3]; 3], b: &[[f64; 3]; 3]) -> [[f64; 3]; 3] {
-    let mut o = [[0.0; 3]; 3];
-    for i in 0..3 {
-        for j in 0..3 {
-            o[i][j] = (0..3).map(|k| a[i][k] * b[k][j]).sum();
-        }
-    }
-    o
 }
 
 #[inline]
