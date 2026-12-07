@@ -22,6 +22,7 @@ mod mask_feather;
 mod motion_tile;
 mod nested;
 mod paint;
+mod plugin_params;
 mod proxy_cache;
 mod raster_clip;
 mod remap;

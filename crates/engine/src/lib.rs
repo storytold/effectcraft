@@ -223,6 +223,9 @@ pub struct Session {
     /// External effect helpers (native hosts link `effectcraft-helper-host`):
     /// `effect.helpers.list`, `effect.helpers.scan`, `effect.helpers.load`.
     pub helpers: Option<HelperHooks>,
+    /// How many plug-in effects were registered when the open project's plug-in instances were
+    /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]).
+    plugins_seen: usize,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -423,6 +426,7 @@ impl Default for Session {
             script: None,
             plugin_loader: None,
             helpers: None,
+            plugins_seen: 0,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),

@@ -1,0 +1,83 @@
+//! Plug-in effects through the renderer: an instance saved before its plug-in gained parameters.
+
+use std::sync::Arc;
+
+use effectcraft_color::Label;
+use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+use effectcraft_project::build::{self, Ids};
+use effectcraft_project::{Comp, GroupKind, ItemId, ItemKind, LayerSource, Project, Solid};
+use effectcraft_time::{FrameRate, Tick};
+
+/// Paints every pixel from its three parameters, so a frame shows what the plug-in read.
+struct Painter {
+    m: PluginManifest,
+}
+
+impl EffectPlugin for Painter {
+    fn manifest(&self) -> &PluginManifest {
+        &self.m
+    }
+
+    fn render(&self, frame: &mut PluginFrame, params: &PluginParams, _time: f64) -> Result<(), String> {
+        let c = params.color("tint");
+        let px = [params.f("gain") as f32, if params.b("enabled") { 0.25 } else { 0.0 }, c[2] as f32, 1.0];
+        frame.pixels.fill(px);
+        Ok(())
+    }
+}
+
+fn manifest() -> PluginManifest {
+    let params = serde_json::json!([
+        {"id": "gain", "name": "Gain", "type": "slider", "default": 0.5, "min": 0.0, "max": 1.0},
+        {"id": "enabled", "name": "Enabled", "type": "checkbox", "default": true},
+        {"id": "tint", "name": "Tint", "type": "color", "default": [0.2, 0.4, 0.6, 1.0]}
+    ]);
+    PluginManifest {
+        api: 2,
+        id: "org.test.render.new-params-4210".into(),
+        name: "New Params".into(),
+        category: "Test Plug-ins".into(),
+        version: "2".into(),
+        author: String::new(),
+        description: String::new(),
+        params: serde_json::from_value(params).unwrap(),
+    }
+}
+
+/// A white solid with one instance of the plug-in; `saved_before_the_parameters` drops every
+/// parameter from the instance, as a project saved with an older version of the plug-in has it.
+fn scene(saved_before_the_parameters: bool) -> (Project, ItemId) {
+    let spec = effectcraft_effects::find("org.test.render.new-params-4210").unwrap();
+    let mut p = Project::default();
+    let comp = Comp::new(200, 100, FrameRate::FPS_30, Tick::from_seconds_f64(2.0));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 200, height: 100, pixel_aspect: 1.0 }));
+    let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (200, 100), None);
+    let mut next = p.next_id;
+    let mut g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [200.0, 100.0]);
+    if saved_before_the_parameters {
+        g.children.clear();
+    }
+    assert!(matches!(g.kind, GroupKind::Effect { .. }));
+    p.next_id = next;
+    l.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.comp_mut(cid).unwrap().layers.push(l);
+    (p, cid)
+}
+
+fn centre(p: &Project, cid: ItemId) -> [f32; 4] {
+    let mut r = crate::Renderer::new(p, &crate::NoFootage, crate::RenderOpts::default());
+    r.comp_frame(cid, Tick::ZERO).get(100, 50)
+}
+
+/// A parameter the saved instance does not have reads as the plug-in's default, not 0: a project
+/// saved with an older helper renders like a freshly applied effect (#4210).
+#[test]
+fn plugin_parameters_missing_from_an_old_instance_render_with_their_defaults() {
+    register_plugin(Arc::new(Painter { m: manifest() })).unwrap();
+    let (fresh, c1) = scene(false);
+    let (old, c2) = scene(true);
+    let want = centre(&fresh, c1);
+    assert!(want[0] > 0.0 && want[1] > 0.0 && want[2] > 0.0, "the defaults paint something: {want:?}");
+    assert_eq!(centre(&old, c2), want);
+}

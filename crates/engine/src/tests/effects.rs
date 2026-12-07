@@ -1492,3 +1492,79 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
+
+/// #4210: effect helpers register their effects after the project is open (Scan for Effect
+/// Helpers). An instance the project saved before the helper gained parameters then gets them at
+/// their defaults, keeps the values it has, and hides the one the helper dropped, without making
+/// the saved project modified or adding an undo step.
+#[test]
+fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
+    use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_project::build::Ids;
+    use effectcraft_project::{GroupKind, ParamUi};
+
+    const ID: &str = "org.test.engine.helper-new-params-4210";
+    struct Helper(PluginManifest);
+    impl EffectPlugin for Helper {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    // The helper's newer version: Gain stays, Origin and Mode are new, Retired is gone.
+    fn scan(_: bool) -> serde_json::Value {
+        let params = json!([
+            {"id": "gain", "name": "Gain", "type": "slider", "default": 7.0, "min": 0.0, "max": 10.0},
+            {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]},
+            {"id": "mode", "name": "Mode", "type": "popup", "options": ["A", "B"], "default": 1}
+        ]);
+        let m = PluginManifest {
+            api: 2,
+            id: ID.into(),
+            name: "Helper Fx".into(),
+            category: "Test Plug-ins".into(),
+            version: "2".into(),
+            author: String::new(),
+            description: String::new(),
+            params: serde_json::from_value(params).unwrap(),
+        };
+        register_plugin(std::sync::Arc::new(Helper(m))).unwrap();
+        json!({"paths": [], "helpers": [], "loaded": [ID], "errors": []})
+    }
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(crate::HelperHooks { scan, load: |_| Ok(json!({"loaded": [], "errors": []})), list: || json!({"helpers": [], "blocked": []}) });
+    // The project as the older helper version saved it: Gain (changed to 3) and Retired (9).
+    let cid = s.active_comp_id().unwrap();
+    {
+        let p = std::sync::Arc::make_mut(&mut s.project);
+        let mut next = p.next_id;
+        let mut g = Ids(&mut next).group(ID, "Helper Fx");
+        g.kind = GroupKind::Effect { effect: ID.to_string() };
+        let slider = |ids: &mut Ids, id: &str, v: f64| ids.prop(id, id, KV::Scalar(v)).with_ui(ParamUi::Number);
+        g.children.push(slider(&mut Ids(&mut next), "gain", 3.0).into());
+        g.children.push(slider(&mut Ids(&mut next), "retired", 9.0).into());
+        p.next_id = next;
+        p.comp_mut(cid).unwrap().layer_mut(LayerId(a)).unwrap().props.sub_mut("effects").unwrap().children.push(g.into());
+    }
+    s.mark_saved();
+    let undo_steps = s.history.undo.len();
+    let uid = layer(&s, a).effects().unwrap().groups().next().unwrap().uid;
+    assert!(effect_group(&s, a, uid).get("origin").is_none(), "the helper is not running yet");
+
+    s.execute("effect.helpers.scan", json!({})).unwrap();
+
+    let g = effect_group(&s, a, uid);
+    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(3.0), "a saved value stays");
+    assert_eq!(g.get("origin").unwrap().value, KV::Vec2([100.0, 50.0]), "a new point starts at its default on the layer");
+    assert_eq!(g.get("mode").unwrap().value, KV::Enum(1));
+    assert!(matches!(g.get("mode").unwrap().ui, ParamUi::Popup { .. }));
+    let retired = g.get("retired").unwrap();
+    assert_eq!((&retired.value, &retired.ui), (&KV::Scalar(9.0), &ParamUi::Hidden), "a dropped parameter keeps its value but is hidden");
+    assert!(!s.is_dirty(), "the saved project stays saved");
+    assert_eq!(s.history.undo.len(), undo_steps, "no undo step");
+    let revision = s.revision;
+    s.execute("effect.helpers.list", json!({})).unwrap();
+    assert_eq!(s.revision, revision, "nothing more to upgrade");
+}

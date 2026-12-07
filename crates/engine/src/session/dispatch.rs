@@ -31,6 +31,9 @@ impl Session {
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
         let r = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params));
+        // Helpers and plug-ins register their effects after a project opened (Scan for Effect
+        // Helpers, Load Effect Plug-in): the instances the project already has get their parameters.
+        self.upgrade_new_plugin_effects();
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {

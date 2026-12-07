@@ -243,6 +243,9 @@ fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
             }
             pr.ui = ps.ui.clone();
         }
+        // A plug-in parameter hidden when its plug-in dropped it shows again when the plug-in
+        // (an older or newer helper) has it.
+        (ParamUi::Hidden, ui) if !spec.id.starts_with("ec.") => pr.ui = ui.clone(),
         // A parameter that became internal (superseded by a new one) is hidden.
         (_, ParamUi::Hidden) => pr.ui = ParamUi::Hidden,
         // A path typed as text, or set only by commands, that got a Choose… button (Apply Color
@@ -383,6 +386,18 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
     }
     if !USER_EDITED_CATEGORIES.contains(&spec.category) && spec.params.iter().any(|p| p.id.contains('/')) {
         names(g);
+    }
+    // A plug-in (its ids never start with `ec.`) that dropped a parameter: the instance keeps the
+    // saved value and keys, but the control is hidden, as for a parameter that became internal.
+    if !spec.id.starts_with("ec.") {
+        let kept = |id: &str| spec.params.iter().any(|ps| ps.id == id || (matches!(ps.ui, ParamUi::Layer) && layer_source_id(ps.id) == id));
+        for c in &mut g.children {
+            if let Node::Prop(pr) = c
+                && !kept(&pr.match_id)
+            {
+                pr.ui = ParamUi::Hidden;
+            }
+        }
     }
     *g != before
 }
