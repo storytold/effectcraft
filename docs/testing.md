@@ -61,7 +61,9 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 ## Affected-only CI
 
 Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
+CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the
 full `cargo xtask ci`, which is also the required check before a release and what affected mode
 falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
 tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
