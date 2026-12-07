@@ -907,6 +907,8 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
 /// as Reveal in Finder does for footage.
 fn reveal_output(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.revealOutput";
+    // `execute` skips `enabled()` when an `item` is given, so the run checks the host too.
+    desktop_reveal().map_err(|e| bad(C, e))?;
     let i = item_index(s, p, C)?;
     let it = s.project.render_queue.get(i).ok_or_else(|| bad(C, "no such render queue item"))?;
     let rendered = it.last_output.is_some();
@@ -924,9 +926,16 @@ fn reveal_output(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"url": url, "path": path}))
 }
 
-/// Reveal needs an item; unlike edits it works while the queue renders.
+/// Reveal needs an item and a local file system; unlike edits it works while the queue renders.
 fn has_any_item(s: &Session) -> std::result::Result<(), String> {
+    desktop_reveal()?;
     if s.project.render_queue.is_empty() { Err("the render queue is empty".into()) } else { Ok(()) }
+}
+
+/// The web build keeps renders in browser storage and offers them as downloads: there is no
+/// folder to show.
+fn desktop_reveal() -> std::result::Result<(), String> {
+    if cfg!(target_arch = "wasm32") { Err("Reveal is available in the desktop app".into()) } else { Ok(()) }
 }
 
 /// `item?|index?`, else the last item (the queue's newest entry).
