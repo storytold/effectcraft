@@ -714,3 +714,18 @@ fn a_lookup_during_or_before_an_invalidation_does_not_cache() {
         assert!(may_cache(after) || faces_generation() != after, "a lookup that starts afterwards may cache");
     }
 }
+
+/// The disk cache keys frames and layers by the fonts added at run time (#3998 review): a font
+/// file that adds faces changes the fingerprint, one that is not a font leaves it.
+#[test]
+fn added_fonts_change_the_fingerprint() {
+    let before = added_fonts_fingerprint();
+    assert!(add_font_data(b"not a font".to_vec()).is_empty());
+    // (other tests add fonts concurrently: only a font of this test is known to change it)
+    let not_a_font = added_fonts_fingerprint();
+    assert_eq!(add_font_data(test_font("Fingerprint Test")).len(), 1);
+    let after = added_fonts_fingerprint();
+    assert_ne!(after, 0);
+    assert_ne!(after, before);
+    assert_ne!(after, not_a_font);
+}

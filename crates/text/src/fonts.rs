@@ -419,12 +419,31 @@ pub fn add_font_data(data: Vec<u8>) -> Vec<FaceId> {
     let names = read_faces_bytes(&data);
     let mut d = db().write().unwrap_or_else(std::sync::PoisonError::into_inner);
     let ids: Vec<FaceId> = names.into_iter().map(|n| push(&mut d, info_from(n, FaceData::Shared(data.clone()), "user"))).collect();
+    if !ids.is_empty() {
+        // (under the list's lock, which every add takes: the faces and the fingerprint that names
+        // them arrive together)
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        ADDED_FONTS.load(std::sync::atomic::Ordering::SeqCst).hash(&mut h);
+        data.hash(&mut h);
+        ADDED_FONTS.store(h.finish() | 1, std::sync::atomic::Ordering::SeqCst);
+    }
     drop(d);
     if !ids.is_empty() {
         faces_added();
     }
     ids
 }
+
+/// A fingerprint of the font files given to [`add_font_data`], in the order given; 0 without
+/// any. The disk cache's frame and layer keys include it, so pixels drawn with those fonts and
+/// without them are not taken for each other: on the web a session's text can be drawn before a
+/// font is added, and its frame workers get the page's fonts in the page's order.
+pub fn added_fonts_fingerprint() -> u64 {
+    ADDED_FONTS.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+static ADDED_FONTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Forget what was worked out without the faces just added (#3996): a script's usual families
 /// (a new face can belong to one), the fallback searches (one that found nothing may find the new

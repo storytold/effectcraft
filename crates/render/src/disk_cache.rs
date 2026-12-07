@@ -2030,7 +2030,17 @@ pub fn layer_disk_key(key: u64) -> u128 {
     h.write(LAYER_ENTRY_VERSION);
     h.write(RENDER_VERSION.as_bytes());
     h.write_u64(key);
+    write_added_fonts(&mut h);
     h.finish()
+}
+
+/// The fonts added at run time (web `addFont`), when there are any: text drawn with them differs
+/// from text drawn without them under the same project. Without any, keys stay as they were.
+fn write_added_fonts(h: &mut Hash128) {
+    let f = effectcraft_text::fonts::added_fonts_fingerprint();
+    if f != 0 {
+        h.write_u64(f);
+    }
 }
 
 /// Content key of a composition's pixels, from the project in memory alone (no file is looked
@@ -2105,6 +2115,7 @@ pub fn frame_key(content: u128, frame: i64, scale_milli: u32, view: u64) -> u128
     h.write_u64(frame as u64);
     h.write_u64(scale_milli as u64);
     h.write_u64(view);
+    write_added_fonts(&mut h);
     h.finish()
 }
 
