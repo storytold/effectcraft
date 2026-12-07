@@ -35,6 +35,14 @@
 //! `Face Measurements` / `Face Track Points` are EffectCraft's own effects, so their wording is
 //! ours.
 //!
+//! The German names come from the installed After Effects 2026 (26.5) German interface, its 21
+//! category folder names included; a row whose translation repeats the English name is a name
+//! that interface leaves in English (the `CC`, `VR` and `OCIO` sets and the brand names), not a
+//! missing row. The rows the naming cleanup renamed (the `CC` series, Key Light, Mocha shape and
+//! Lumetri) repeat EffectCraft's descriptive English name in German as well: the interface leaves
+//! the `CC` series and the brand names in English anyway, so `Lumetri-Farbe` was the only German
+//! wording the cleanup gave up.
+//!
 //! The Traditional Chinese names for Taiwan are written from the meaning of the English ones, with
 //! the terms Taiwan's creative software uses (`圖層`, `遮罩`, `筆刷`, `雜訊`, `發光`, `漸層`); they
 //! are not converted from the Simplified table. Brand and coined names (`Cryptomatte`,
@@ -89,6 +97,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
     static TRADITIONAL: Catalog = Catalog { rows: TRADITIONAL_CHINESE, categories: TRADITIONAL_CHINESE_CATEGORIES, index: OnceLock::new() };
     static JAPANESE: Catalog = Catalog { rows: JAPANESE_EFFECTS, categories: JAPANESE_CATEGORIES, index: OnceLock::new() };
     static GEORGIAN_CATALOG: Catalog = Catalog { rows: GEORGIAN, categories: GEORGIAN_CATEGORIES, index: OnceLock::new() };
+    static GERMAN_CATALOG: Catalog = Catalog { rows: GERMAN, categories: GERMAN_CATEGORIES, index: OnceLock::new() };
     static SWEDISH_CATALOG: Catalog = Catalog { rows: SWEDISH, categories: SWEDISH_CATEGORIES, index: OnceLock::new() };
     static FRENCH_CATALOG: Catalog = Catalog { rows: FRENCH, categories: FRENCH_CATEGORIES, index: OnceLock::new() };
     match language {
@@ -98,6 +107,7 @@ fn catalog(language: &str) -> Option<&'static Catalog> {
         // this one catalog instead of inventing a second mechanism.
         "ja" => Some(&JAPANESE),
         "ka" => Some(&GEORGIAN_CATALOG),
+        "de" => Some(&GERMAN_CATALOG),
         "sv" => Some(&SWEDISH_CATALOG),
         "fr" => Some(&FRENCH_CATALOG),
         _ => None,
@@ -1129,6 +1139,321 @@ const JAPANESE_EFFECTS: &[Row] = &[
     ("ec.vr.spheretoplane", "VR Sphere to Plane", "VR 球体から平面"),
 ];
 
+/// German (`de`): one row per effect in the registry, read from the installed After Effects 2026
+/// (26.5) German interface (its generated Effect menu and its Effects & Presets panel). A row
+/// whose translation repeats the English name is a name that interface leaves in English (brands
+/// and the `CC`, `VR` and `OCIO` sets), not a missing row.
+const GERMAN: &[Row] = &[
+    ("ec.3d.channelextract", "3D Channel Extract", "3D-Kanal extrahieren"),
+    ("ec.3d.cryptomatte", "Cryptomatte", "Cryptomatte"),
+    ("ec.3d.depthmatte", "Depth Matte", "Tiefenmaske"),
+    ("ec.3d.depthoffield", "Depth of Field", "Tiefenschärfe"),
+    ("ec.3d.extractor", "EXtractoR", "EXtractoR"),
+    ("ec.3d.fog3d", "Fog 3D", "3D-Nebel"),
+    ("ec.3d.identifier", "IDentifier", "IDentifier"),
+    ("ec.3d.idmatte", "ID Matte", "ID-Maske"),
+    ("ec.3d.instance3d", "3D Layer Instance", "3D-Ebenen-Instanz"),
+    ("ec.audio.backwards", "Backwards", "Rückwärts"),
+    ("ec.audio.basstreble", "Bass & Treble", "Bässe und Höhen"),
+    ("ec.audio.compressor", "Compressor", "Kompressor"),
+    ("ec.audio.delay", "Delay", "Verzögerung"),
+    ("ec.audio.distortion", "Distortion", "Verzerrung"),
+    ("ec.audio.flangechorus", "Flange & Chorus", "Flanger und Chorus"),
+    ("ec.audio.gate", "Gate", "Gate"),
+    ("ec.audio.highlowpass", "High-Low Pass", "Hochpass/Tiefpass"),
+    ("ec.audio.modulator", "Modulator", "Modulator"),
+    ("ec.audio.parametriceq", "Parametric EQ", "Parametrischer Equalizer"),
+    ("ec.audio.reverb", "Reverb", "Hall"),
+    ("ec.audio.stereomixer", "Stereo Mixer", "Stereo-Mischpult"),
+    ("ec.audio.tone", "Tone", "Ton"),
+    ("ec.blur.bilateral", "Bilateral Blur", "Beidseitiger Weichzeichner"),
+    ("ec.blur.cameralens", "Camera Lens Blur", "Kameralinsen-Weichzeichner"),
+    ("ec.blur.camerashakedeblur", "Camera-Shake Deblur", "Schärfen von Kamerawacklern"),
+    ("ec.blur.cccross", "Cross Blur", "Cross Blur"),
+    ("ec.blur.ccradial", "Variable Radial Blur", "Variable Radial Blur"),
+    ("ec.blur.ccradialfast", "Fast Radial Blur", "Fast Radial Blur"),
+    ("ec.blur.ccvector", "Vector Blur", "Vector Blur"),
+    ("ec.blur.channel", "Channel Blur", "Kanal-Weichzeichner"),
+    ("ec.blur.compound", "Compound Blur", "Ebenenübergreifender Weichzeichner"),
+    ("ec.blur.directional", "Directional Blur", "Richtungsunschärfe"),
+    ("ec.blur.fastbox", "Fast Box Blur", "Feld schnell weichzeichnen"),
+    ("ec.blur.gaussian", "Gaussian Blur", "Gaußscher Weichzeichner"),
+    ("ec.blur.radial", "Radial Blur", "Radialer Weichzeichner"),
+    ("ec.blur.reduceflicker", "Reduce Interlace Flicker", "Halbbildflimmern reduzieren"),
+    ("ec.blur.sharpen", "Sharpen", "Scharfzeichner"),
+    ("ec.blur.smart", "Smart Blur", "Selektiver Weichzeichner"),
+    ("ec.blur.unsharp", "Unsharp Mask", "Unscharf maskieren"),
+    ("ec.channel.arithmetic", "Arithmetic", "Arithmetik"),
+    ("ec.channel.blend", "Blend", "Überblenden"),
+    ("ec.channel.calculations", "Calculations", "Berechnungen"),
+    ("ec.channel.cccomposite", "Source Composite", "Source Composite"),
+    ("ec.channel.combiner", "Channel Combiner", "Kanäle kombinieren"),
+    ("ec.channel.compoundarithmetic", "Compound Arithmetic", "Ebenenübergreifende Berechnung"),
+    ("ec.channel.invert", "Invert", "Umkehren"),
+    ("ec.channel.minimax", "Minimax", "Min-Max"),
+    ("ec.channel.removecolormatting", "Remove Color Matting", "Farbmaske entfernen"),
+    ("ec.channel.setchannels", "Set Channels", "Kanäle festlegen"),
+    ("ec.channel.setmatte", "Set Matte", "Maske festlegen"),
+    ("ec.channel.shiftchannels", "Shift Channels", "Kanäle vertauschen"),
+    ("ec.channel.solidcomposite", "Solid Composite", "Kombination mit Farbfläche"),
+    ("ec.color.autocolor", "Auto Color", "Auto-Farbe"),
+    ("ec.color.autocontrast", "Auto Contrast", "Auto-Kontrast"),
+    ("ec.color.autolevels", "Auto Levels", "Auto-Tonwertkorrektur"),
+    ("ec.color.blackwhite", "Black & White", "Schwarz und Weiß"),
+    ("ec.color.brightnesscontrast", "Brightness & Contrast", "Helligkeit und Kontrast"),
+    ("ec.color.broadcast", "Broadcast Colors", "Sendefähige Farben"),
+    ("ec.color.cccolorneutralizer", "Color Neutralizer", "Color Neutralizer"),
+    ("ec.color.cccoloroffset", "Channel Offset", "Channel Offset"),
+    ("ec.color.cckernel", "Convolution Kernel", "Convolution Kernel"),
+    ("ec.color.cctoner", "Multi-Tone Tint", "Multi-Tone Tint"),
+    ("ec.color.changecolor", "Change Color", "Farbe ändern"),
+    ("ec.color.changetocolor", "Change to Color", "In Farbe ändern"),
+    ("ec.color.channelmixer", "Channel Mixer", "Kanalmixer"),
+    ("ec.color.colorama", "Colorama", "Colorama"),
+    ("ec.color.colorbalance", "Color Balance", "Farbbalance"),
+    ("ec.color.colorbalancehls", "Color Balance (HLS)", "Farbbalance (HLS)"),
+    ("ec.color.colorlink", "Color Link", "Farbverknüpfung"),
+    ("ec.color.colorstabilizer", "Color Stabilizer", "Farbstabilisierung"),
+    ("ec.color.curves", "Curves", "Kurven"),
+    ("ec.color.equalize", "Equalize", "Tonwertangleichung"),
+    ("ec.color.exposure", "Exposure", "Belichtung"),
+    ("ec.color.gammapedestalgain", "Gamma/Pedestal/Gain", "Gamma/Pedestal/Zuwachs"),
+    ("ec.color.huesaturation", "Hue/Saturation", "Farbton/Sättigung"),
+    ("ec.color.leavecolor", "Leave Color", "Farbe übrig lassen"),
+    ("ec.color.levels", "Levels", "Tonwertkorrektur"),
+    ("ec.color.levelsic", "Levels (Individual Controls)", "Tonwerte (individuelle Steuerung)"),
+    ("ec.color.lumetri", "Color Grading", "Color Grading"),
+    ("ec.color.ociocdl", "OCIO CDL Transform", "OCIO-CDL-Transformation"),
+    ("ec.color.ociocolorspace", "OCIO Color Space Transform", "OCIO-Farbraumtransformation"),
+    ("ec.color.ociodisplay", "OCIO Display Transform", "OCIO-Anzeige-Transformation"),
+    ("ec.color.ociofile", "OCIO File Transform", "OCIO-Dateitransformation"),
+    ("ec.color.ociolook", "OCIO Look Transform", "OCIO-Look-Transformation"),
+    ("ec.color.photofilter", "Photo Filter", "Fotofilter"),
+    ("ec.color.psarbitrarymap", "PS Arbitrary Map", "PS-Gradationskurven"),
+    ("ec.color.selectivecolor", "Selective Color", "Selektive Farbe"),
+    ("ec.color.shadowhighlight", "Shadow/Highlight", "Schatten/Glanzlicht"),
+    ("ec.color.tint", "Tint", "Färbung"),
+    ("ec.color.tritone", "Tritone", "Tritonus"),
+    ("ec.color.vibrance", "Vibrance", "Dynamik"),
+    ("ec.color.videolimiter", "Video Limiter", "Videobegrenzer"),
+    ("ec.control.angle", "Angle Control", "Einstellungen für Winkel"),
+    ("ec.control.checkbox", "Checkbox Control", "Einstellungen für Kontrollkästchen"),
+    ("ec.control.color", "Color Control", "Einstellungen für Farben"),
+    ("ec.control.dropdown", "Dropdown Menu Control", "Dropdown-Menüsteuerung"),
+    ("ec.control.layer", "Layer Control", "Einstellungen für Ebenen"),
+    ("ec.control.point", "Point Control", "Einstellungen für Punkte"),
+    ("ec.control.point3d", "3D Point Control", "3D-Punkt-Steuerung"),
+    ("ec.control.slider", "Slider Control", "Einstellungen für Schieberegler"),
+    ("ec.control.stereo3d", "Stereo 3D Controls", "Stereoskopische 3D-Steuerelemente"),
+    ("ec.distort.bezierwarp", "Bezier Warp", "Bézier-Verkrümmung"),
+    ("ec.distort.bulge", "Bulge", "Komplexes Wölben"),
+    ("ec.distort.ccbender", "Flexible Bend", "Flexible Bend"),
+    ("ec.distort.ccbendit", "Two-Point Bend", "Two-Point Bend"),
+    ("ec.distort.ccblobbylize", "Organic Displacement", "Organic Displacement"),
+    ("ec.distort.ccflomotion", "Dual Lens Warp", "Dual Lens Warp"),
+    ("ec.distort.ccgriddler", "Tile Grid", "Tile Grid"),
+    ("ec.distort.cclens", "Lens Distortion", "Lens Distortion"),
+    ("ec.distort.ccpageturn", "Page Curl", "Page Curl"),
+    ("ec.distort.ccpowerpin", "Perspective Pin", "Perspective Pin"),
+    ("ec.distort.ccripplepulse", "Pulsed Ripple", "Pulsed Ripple"),
+    ("ec.distort.ccslant", "Slant", "Slant"),
+    ("ec.distort.ccsmear", "Directional Smear", "Directional Smear"),
+    ("ec.distort.ccsplit", "Split Warp", "Split Warp"),
+    ("ec.distort.ccsplit2", "Dual Split Warp", "Dual Split Warp"),
+    ("ec.distort.cctiler", "Scaled Tiles", "Scaled Tiles"),
+    ("ec.distort.cornerpin", "Corner Pin", "Eckpunkte verschieben"),
+    ("ec.distort.displacementmap", "Displacement Map", "Versetzen"),
+    ("ec.distort.liquify", "Liquify", "Verflüssigen"),
+    ("ec.distort.magnify", "Magnify", "Zoomen"),
+    ("ec.distort.meshwarp", "Mesh Warp", "Gitter-Verkrümmung"),
+    ("ec.distort.mirror", "Mirror", "Spiegeln"),
+    ("ec.distort.offset", "Offset", "Versatz"),
+    ("ec.distort.opticscompensation", "Optics Compensation", "Optikkompensation"),
+    ("ec.distort.polar", "Polar Coordinates", "Polarkoordinaten"),
+    ("ec.distort.puppet", "Puppet", "Marionette"),
+    ("ec.distort.reshape", "Reshape", "Umformen"),
+    ("ec.distort.ripple", "Ripple", "Kräuseln"),
+    ("ec.distort.rollingshutterrepair", "Rolling Shutter Repair", "Rolling-Shutter-Reparatur"),
+    ("ec.distort.smear", "Smear", "Schmieren"),
+    ("ec.distort.spherize", "Spherize", "Wölben"),
+    ("ec.distort.transform", "Transform", "Transformieren"),
+    ("ec.distort.turbulentdisplace", "Turbulent Displace", "Turbulentes Versetzen"),
+    ("ec.distort.twirl", "Twirl", "Strudel"),
+    ("ec.distort.twirllegacy", "Twirl (Legacy)", "Strudel (veraltet)"),
+    ("ec.distort.upscale", "Detail-preserving Upscale", "Details erhalten (Vergrößerung)"),
+    ("ec.distort.warp", "Warp", "Verkrümmen"),
+    ("ec.distort.warpstabilizer", "Warp Stabilizer", "Verkrümmungsstabilisierung"),
+    ("ec.distort.wavewarp", "Wave Warp", "Komplexe Wellen"),
+    ("ec.generate.advancedlightning", "Advanced Lightning", "Gewitter"),
+    ("ec.generate.audiospectrum", "Audio Spectrum", "Audiospektrum"),
+    ("ec.generate.audiowaveform", "Audio Waveform", "Audio-Wellenform"),
+    ("ec.generate.beam", "Beam", "Strahl"),
+    ("ec.generate.ccgluegun", "Paint Beads", "Paint Beads"),
+    ("ec.generate.cclightburst", "Radial Light Burst", "Radial Light Burst"),
+    ("ec.generate.cclightrays", "Light Rays", "Light Rays"),
+    ("ec.generate.cclightsweep", "Light Sweep", "Light Sweep"),
+    ("ec.generate.ccthreads", "Woven Threads", "Woven Threads"),
+    ("ec.generate.cellpattern", "Cell Pattern", "Zellmuster"),
+    ("ec.generate.checkerboard", "Checkerboard", "Schachbrett"),
+    ("ec.generate.circle", "Circle", "Kreis"),
+    ("ec.generate.ellipse", "Ellipse", "Ellipse"),
+    ("ec.generate.eyedropperfill", "Eyedropper Fill", "Pipettenfüllung"),
+    ("ec.generate.fill", "Fill", "Füllen"),
+    ("ec.generate.fourcolor", "4-Color Gradient", "4-Farben-Verlauf"),
+    ("ec.generate.fractal", "Fractal", "Fraktal"),
+    ("ec.generate.gradientramp", "Gradient Ramp", "Verlauf"),
+    ("ec.generate.grid", "Grid", "Raster"),
+    ("ec.generate.lensflare", "Lens Flare", "Blendenflecke"),
+    ("ec.generate.paintbucket", "Paint Bucket", "Füllwerkzeug"),
+    ("ec.generate.radiowaves", "Radio Waves", "Radiowellen"),
+    ("ec.generate.scribble", "Scribble", "Kritzeln"),
+    ("ec.generate.stroke", "Stroke", "Kontur"),
+    ("ec.generate.vegas", "Vegas", "Vegas"),
+    ("ec.generate.writeon", "Write-on", "Malen animieren"),
+    ("ec.key.advancedspill", "Advanced Spill Suppressor", "Erweiterte Key-Farbenunterdrückung"),
+    ("ec.key.ccsimplewireremoval", "Line Removal", "Line Removal"),
+    ("ec.key.colordifference", "Color Difference Key", "Farbdifferenz-Key"),
+    ("ec.key.colorkey", "Color Key", "Color-Key"),
+    ("ec.key.colorrange", "Color Range", "Farbbereich"),
+    ("ec.key.differencematte", "Difference Matte", "Differenzmaske"),
+    ("ec.key.extract", "Extract", "Extrahieren"),
+    ("ec.key.innerouter", "Inner/Outer Key", "Innerer/Äußerer Key"),
+    ("ec.key.keycleaner", "Key Cleaner", "Key-Reinigung"),
+    ("ec.key.linearcolor", "Linear Color Key", "Linearer Color-Key"),
+    ("ec.key.luma", "Luma Key", "Luminanz-Key"),
+    ("ec.key.screen", "Screen Key", "Screen-Key"),
+    ("ec.key.spill", "Spill Suppressor", "Key-Farbe unterdrücken"),
+    ("ec.key.unmult", "Unmult", "Unmult"),
+    ("ec.keying.keylight", "Screen Color Key", "Screen Color Key"),
+    ("ec.matte.mattechoker", "Matte Choker", "Maske unterfüllen"),
+    ("ec.matte.objectmatte", "Object Matte", "Objektmaske"),
+    ("ec.matte.refinehard", "Refine Hard Matte", "Harte Maske verbessern"),
+    ("ec.matte.refinesoft", "Refine Soft Matte", "Weiche Maske verbessern"),
+    ("ec.matte.rotobrush", "Roto Brush & Refine Edge", "Roto-Pinsel und Maske verbessern"),
+    ("ec.matte.simplechoker", "Simple Choker", "Maske vergrößern/verkleinern"),
+    ("ec.noise.addgrain", "Add Grain", "Korn hinzufügen"),
+    ("ec.noise.curlnoise", "Curl Noise", "Curl Noise"),
+    ("ec.noise.dustscratches", "Dust & Scratches", "Staub und Kratzer"),
+    ("ec.noise.fractal", "Fractal Noise", "Fraktales Rauschen"),
+    ("ec.noise.matchgrain", "Match Grain", "Korn anpassen"),
+    ("ec.noise.median", "Median", "Median"),
+    ("ec.noise.medianlegacy", "Median (Legacy)", "Median (veraltet)"),
+    ("ec.noise.noise", "Noise", "Rauschen"),
+    ("ec.noise.noisealpha", "Noise Alpha", "Rauschen Alpha"),
+    ("ec.noise.noisehls", "Noise HLS", "Rauschen HLS"),
+    ("ec.noise.noisehlsauto", "Noise HLS Auto", "Rauschen HLS Auto"),
+    ("ec.noise.removegrain", "Remove Grain", "Korn reduzieren"),
+    ("ec.noise.turbulent", "Turbulent Noise", "Turbulentes Rauschen"),
+    ("ec.obsolete.basic3d", "Basic 3D", "3D-Effekte"),
+    ("ec.obsolete.basictext", "Basic Text", "Einfacher Text"),
+    ("ec.obsolete.gaussianlegacy", "Gaussian Blur (Legacy)", "Gaußscher Weichzeichner (veraltet)"),
+    ("ec.obsolete.lightning", "Lightning", "Blitz"),
+    ("ec.obsolete.mochashape", "Tracked Shape Matte", "Tracked Shape Matte"),
+    ("ec.obsolete.pathtext", "Path Text", "Pfadtext"),
+    ("ec.paint.paint", "Paint", "Malen"),
+    ("ec.perspective.3dglasses", "3D Glasses", "3D-Brille"),
+    ("ec.perspective.bevelalpha", "Bevel Alpha", "Alpha abschrägen"),
+    ("ec.perspective.beveledges", "Bevel Edges", "Kanten abschrägen"),
+    ("ec.perspective.cameratracker", "3D Camera Tracker", "3D-Kameratracker"),
+    ("ec.perspective.cccylinder", "Cylinder Wrap", "Cylinder Wrap"),
+    ("ec.perspective.ccenvironment", "Environment Map", "Environment Map"),
+    ("ec.perspective.ccsphere", "Sphere Wrap", "Sphere Wrap"),
+    ("ec.perspective.ccspotlight", "Surface Spotlight", "Surface Spotlight"),
+    ("ec.perspective.dropshadow", "Drop Shadow", "Schlagschatten"),
+    ("ec.perspective.radialshadow", "Radial Shadow", "Radialer Schatten"),
+    ("ec.sim.carddance", "Card Dance", "Kartentanz"),
+    ("ec.sim.caustics", "Caustics", "Kaustik"),
+    ("ec.sim.ccballaction", "Ball Grid", "Ball Grid"),
+    ("ec.sim.ccbubbles", "Bubbles", "Bubbles"),
+    ("ec.sim.ccdrizzle", "Water Ripples", "Water Ripples"),
+    ("ec.sim.cchair", "Surface Fibers", "Surface Fibers"),
+    ("ec.sim.ccmrmercury", "Liquid Particles", "Liquid Particles"),
+    ("ec.sim.ccparticlesystems2", "Particle Emitter 2D", "Particle Emitter 2D"),
+    ("ec.sim.ccparticleworld", "Particle Emitter 3D", "Particle Emitter 3D"),
+    ("ec.sim.ccpixelpolly", "Pixel Shatter", "Pixel Shatter"),
+    ("ec.sim.ccrainfall", "Rainfall", "Rainfall"),
+    ("ec.sim.ccscatterize", "Pixel Scatter", "Pixel Scatter"),
+    ("ec.sim.ccsnowfall", "Snowfall", "Snowfall"),
+    ("ec.sim.ccstarburst", "Starfield", "Starfield"),
+    ("ec.sim.foam", "Foam", "Schaum"),
+    ("ec.sim.particleplayground", "Particle Playground", "Partikelsimulation"),
+    ("ec.sim.shatter", "Shatter", "Zertrümmern"),
+    ("ec.sim.waveworld", "Wave World", "Wellenwelt"),
+    ("ec.stylize.brushstrokes", "Brush Strokes", "Pinselstriche"),
+    ("ec.stylize.cartoon", "Cartoon", "Zeichentrick"),
+    ("ec.stylize.ccblockload", "Block Reveal", "Block Reveal"),
+    ("ec.stylize.ccburnfilm", "Film Burn", "Film Burn"),
+    ("ec.stylize.ccglass", "Glass Relief", "Glass Relief"),
+    ("ec.stylize.cchextile", "Hexagonal Tiles", "Hexagonal Tiles"),
+    ("ec.stylize.cckaleida", "Kaleidoscope", "Kaleidoscope"),
+    ("ec.stylize.ccmrsmoothie", "Palette Map", "Palette Map"),
+    ("ec.stylize.ccplastic", "Plastic Shading", "Plastic Shading"),
+    ("ec.stylize.ccrepetile", "Edge Tile Repeat", "Edge Tile Repeat"),
+    ("ec.stylize.ccthreshold", "Channel Threshold", "Channel Threshold"),
+    ("ec.stylize.ccthresholdrgb", "RGB Threshold", "RGB Threshold"),
+    ("ec.stylize.ccvignette", "Vignette", "Vignette"),
+    ("ec.stylize.coloremboss", "Color Emboss", "Farbrelief"),
+    ("ec.stylize.emboss", "Emboss", "Relief"),
+    ("ec.stylize.findedges", "Find Edges", "Konturen finden"),
+    ("ec.stylize.glow", "Glow", "Leuchten"),
+    ("ec.stylize.mosaic", "Mosaic", "Mosaik"),
+    ("ec.stylize.motiontile", "Motion Tile", "Motion Tile"),
+    ("ec.stylize.posterize", "Posterize", "Tontrennung"),
+    ("ec.stylize.roughenedges", "Roughen Edges", "Kanten aufrauen"),
+    ("ec.stylize.scatter", "Scatter", "Streuen"),
+    ("ec.stylize.strobe", "Strobe Light", "Stroboskop"),
+    ("ec.stylize.texturize", "Texturize", "Mit Struktur versehen"),
+    ("ec.stylize.threshold", "Threshold", "Schwellenwert"),
+    ("ec.text.numbers", "Numbers", "Zahlen"),
+    ("ec.text.timecode", "Timecode", "Timecode"),
+    ("ec.time.ccforcemotionblur", "Temporal Motion Blur", "Temporal Motion Blur"),
+    ("ec.time.ccwidetime", "Temporal Blend", "Temporal Blend"),
+    ("ec.time.echo", "Echo", "Echo"),
+    ("ec.time.pixelmotionblur", "Pixel Motion Blur", "Pixel-Bewegungsunschärfe"),
+    ("ec.time.posterizetime", "Posterize Time", "Zeittrennung"),
+    ("ec.time.timedifference", "Time Difference", "Zeitverschiebung"),
+    ("ec.time.timedisplacement", "Time Displacement", "Zeitlich versetzen"),
+    ("ec.time.timewarp", "Timewarp", "Zeitverkrümmung"),
+    ("ec.transition.blockdissolve", "Block Dissolve", "Blockauflösung"),
+    ("ec.transition.cardwipe", "Card Wipe", "Kartenblende"),
+    ("ec.transition.ccglasswipe", "Glass Wipe", "Glass Wipe"),
+    ("ec.transition.ccgridwipe", "Grid Wipe", "Grid Wipe"),
+    ("ec.transition.ccimagewipe", "Luminance Image Wipe", "Luminance Image Wipe"),
+    ("ec.transition.ccjaws", "Serrated Wipe", "Serrated Wipe"),
+    ("ec.transition.cclightwipe", "Light Wipe", "Light Wipe"),
+    ("ec.transition.cclinesweep", "Line Sweep", "Line Sweep"),
+    ("ec.transition.ccradialscalewipe", "Radial Scale Wipe", "Radial Scale Wipe"),
+    ("ec.transition.ccscalewipe", "Scale Wipe", "Scale Wipe"),
+    ("ec.transition.cctwister", "Twist Wipe", "Twist Wipe"),
+    ("ec.transition.ccwarpomatic", "Warp Dissolve", "Warp Dissolve"),
+    ("ec.transition.gradientwipe", "Gradient Wipe", "Gradationsblende"),
+    ("ec.transition.iriswipe", "Iris Wipe", "Irisblende"),
+    ("ec.transition.linearwipe", "Linear Wipe", "Lineare Blende"),
+    ("ec.transition.radialwipe", "Radial Wipe", "Radiales Wischen"),
+    ("ec.transition.venetian", "Venetian Blinds", "Jalousien"),
+    ("ec.utility.applylut", "Apply Color LUT", "Farb-LUT anwenden"),
+    ("ec.utility.ccoverbrights", "Out-of-Range Display", "Out-of-Range Display"),
+    ("ec.utility.cineon", "Cineon Converter", "Cineon-Konverter"),
+    ("ec.utility.colorprofileconverter", "Color Profile Converter", "Farbprofil konvertieren"),
+    ("ec.utility.facemeasurements", "Face Measurements", "Gesichtsmessungen"),
+    ("ec.utility.facetrackpoints", "Face Track Points", "Gesichtsverfolgungspunkte"),
+    ("ec.utility.growbounds", "Grow Bounds", "Grenzen erweitern"),
+    ("ec.utility.hdrcompander", "HDR Compander", "HDR komprimieren und erweitern"),
+    ("ec.utility.hdrcompression", "HDR Highlight Compression", "Helligk. in HDR-Bildern kompr."),
+    ("ec.vr.blur", "VR Blur", "VR: Weichzeichnen"),
+    ("ec.vr.chromaticaberrations", "VR Chromatic Aberrations", "VR: Chromatische Aberrationen"),
+    ("ec.vr.colorgradients", "VR Color Gradients", "VR: Farbverläufe"),
+    ("ec.vr.converter", "VR Converter", "VR: Konverter"),
+    ("ec.vr.denoise", "VR De-Noise", "VR: Rauschunterdrückung"),
+    ("ec.vr.digitalglitch", "VR Digital Glitch", "VR: Digitale Störung"),
+    ("ec.vr.fractalnoise", "VR Fractal Noise", "VR: Fraktales Rauschen"),
+    ("ec.vr.glow", "VR Glow", "VR: Leuchten"),
+    ("ec.vr.planetosphere", "VR Plane to Sphere", "VR: Ebene zu Sphäre"),
+    ("ec.vr.rotatesphere", "VR Rotate Sphere", "VR: Sphäre drehen"),
+    ("ec.vr.sharpen", "VR Sharpen", "VR: Scharfzeichnen"),
+    ("ec.vr.spheretoplane", "VR Sphere to Plane", "VR: Sphäre zu Ebene"),
+];
+
 /// The 21 category folder names in Traditional Chinese, written from the English source with the
 /// vocabulary Taiwan's creative software uses; the labels stay distinct so the Effect menu shows
 /// one folder per category.
@@ -1520,6 +1845,31 @@ const GEORGIAN_CATEGORIES: &[(&str, &str)] = &[
     ("Time", "დრო"),
     ("Transition", "გადასვლა"),
     ("Utility", "დამხმარე"),
+];
+
+/// German (`de`) category labels, keyed by the registry's English category.
+const GERMAN_CATEGORIES: &[(&str, &str)] = &[
+    ("3D Channel", "3D-Kanal"),
+    ("Audio", "Audio"),
+    ("Blur & Sharpen", "Weich- und Scharfzeichnen"),
+    ("Channel", "Kanäle"),
+    ("Color Correction", "Farbkorrektur"),
+    ("Distort", "Verzerrung"),
+    ("Expression Controls", "Einstellungen für Expressions"),
+    ("Generate", "Generieren"),
+    ("Immersive Video", "Immersives Video"),
+    ("Keying", "Keys"),
+    ("Matte", "Maske"),
+    ("Noise & Grain", "Rauschen und Korn"),
+    ("Obsolete", "Veraltet"),
+    ("Paint", "Malen"),
+    ("Perspective", "Perspektive"),
+    ("Simulation", "Simulation"),
+    ("Stylize", "Stilisieren"),
+    ("Text", "Text"),
+    ("Time", "Zeit"),
+    ("Transition", "Übergänge"),
+    ("Utility", "Dienstprogramm"),
 ];
 
 /// French (`fr`): one row per effect, ids from [`SIMPLIFIED_CHINESE`]. Written from the meaning of the
@@ -2265,12 +2615,14 @@ mod tests {
         }
     }
 
-    /// Every row names an effect in the registry and still carries its English name, so a rename
-    /// or a removal fails here rather than attaching a translation to a different effect.
+    /// Every complete catalog has one row per effect in the registry, and that row still carries
+    /// the registry's English name, so a new effect, a rename or a removal fails here rather
+    /// than drawing an English name or attaching a translation to a different effect.
     #[test]
     fn every_row_names_a_registry_effect() {
         let registry = effects::registry();
         for (language, rows) in COMPLETE {
+            assert_eq!(rows.len(), registry.len(), "{language}: the catalog has {} rows for {} effects", rows.len(), registry.len());
             for (id, english, translated) in *rows {
                 let Some(spec) = registry.iter().find(|spec| spec.id == *id) else {
                     panic!("{language} row {id} ({english}) is not an effect in the registry");
@@ -2310,7 +2662,7 @@ mod tests {
     /// The languages whose tables are complete: one row per effect in the registry and one row
     /// per category when they were written. A new effect without a row draws its English name (as
     /// in every language), so it does not block other work; the rows are guarded like [`PARTIAL`]'s.
-    const COMPLETE: &[(&str, &[Row])] = &[("zh-hans", SIMPLIFIED_CHINESE), ("zh-hant", TRADITIONAL_CHINESE)];
+    const COMPLETE: &[(&str, &[Row])] = &[("zh-hans", SIMPLIFIED_CHINESE), ("zh-hant", TRADITIONAL_CHINESE), ("de", GERMAN)];
 
     /// The languages whose tables are being filled in: guarded row by row.
     const PARTIAL: &[(&str, &[Row])] = &[("ja", JAPANESE_EFFECTS), ("ka", GEORGIAN), ("sv", SWEDISH), ("fr", FRENCH)];
@@ -2341,6 +2693,9 @@ mod tests {
     #[test]
     fn every_category_row_names_a_category() {
         let categories = effects::categories();
+        for category in &categories {
+            assert!(SIMPLIFIED_CHINESE_CATEGORIES.iter().any(|(english, _)| english == category), "no catalog row for category {category}");
+        }
         for (language, rows) in [
             ("zh-hans", SIMPLIFIED_CHINESE_CATEGORIES),
             ("zh-hant", TRADITIONAL_CHINESE_CATEGORIES),
@@ -2348,6 +2703,7 @@ mod tests {
             ("ka", GEORGIAN_CATEGORIES),
             ("sv", SWEDISH_CATEGORIES),
             ("fr", FRENCH_CATEGORIES),
+            ("de", GERMAN_CATEGORIES),
         ] {
             for (english, translated) in rows {
                 assert!(categories.contains(english), "{language} lists {english}, which is not a category");
@@ -2416,6 +2772,19 @@ mod tests {
         assert_eq!(category("Blur & Sharpen"), "Oskärpa och skärpa");
         assert!(matches("ec.blur.gaussian", "Gaussian Blur", "gaussisk"));
         assert!(matches("ec.blur.gaussian", "Gaussian Blur", "blur"));
+        set_current("en");
+    }
+
+    /// German (`de`) is a complete catalog: a row draws its German name, a repeated instance keeps
+    /// the index the engine appends, and an id without a row falls back to the registry's name.
+    #[test]
+    fn german_rows_draw_and_the_registry_name_is_the_fallback() {
+        let translated = GERMAN.iter().find(|(id, _, _)| *id == "ec.blur.gaussian").expect("a German row for ec.blur.gaussian").2;
+        set_current("de");
+        assert_eq!(name("ec.blur.gaussian", "Gaussian Blur").as_str(), translated);
+        assert_eq!(group("ec.blur.gaussian", "Gaussian Blur 2"), format!("{translated} 2"));
+        assert_eq!(category("Blur & Sharpen").as_str(), "Weich- und Scharfzeichnen");
+        assert_eq!(name("ec.unknown.effect", "Mystery"), "Mystery");
         set_current("en");
     }
 
