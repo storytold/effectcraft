@@ -160,7 +160,9 @@ pub(crate) fn import_effects<'f, 'a>(
 fn import_color_lut(lut: Option<crate::import::color_lut::ColorLut>, here: &str, group: &mut PropGroup, col: &mut Collector) {
     let Some(lut) = lut else { return };
     if let Some(why) = lut.approximate {
-        col.lose_with(LossCategory::Effects, || format!("{here}: {why}, so the LUT is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size));
+        col.lose_with(LossCategory::Effects, || {
+            format!("{here}: {why}, so the LUT is sampled on a {0}x{0}x{0} grid and only approximates the original", lut.size)
+        });
     }
     if let Some(prop) = group.prop_mut("lut") {
         prop.value = Value::Str(lut.cube);
@@ -626,7 +628,7 @@ fn import_extra(fx: &AepEffect<'_, '_>, extra: Extra, p: &EffectParam<'_, '_>, h
             },
             None => col.lose_with(LossCategory::Effects, || format!("{here}: the Channel Info data is not in the sampled layout, the object ID channel used")),
         },
-        Extra::None | Extra::Lumetri | Extra::Cryptomatte => {}
+        Extra::None | Extra::Lumetri | Extra::Cryptomatte | Extra::ColorLut => {}
     }
 }
 
