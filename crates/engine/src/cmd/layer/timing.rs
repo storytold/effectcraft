@@ -67,6 +67,11 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
                     if in_delta.is_some() || out_delta.is_some() {
                         if let Some(d) = in_delta {
                             l.in_point = (l.in_point + d).max(Tick::ZERO.min(l.in_point));
+                            // With the Out point moving too, the In point may pass the old Out
+                            // point, but not the furthest the Out point can reach.
+                            if out_delta.is_some() {
+                                l.in_point = l.in_point.min(comp_dur.max(l.out_point) - fd);
+                            }
                         }
                         if let Some(d) = out_delta {
                             l.out_point = (l.out_point + d).min(comp_dur.max(l.out_point));

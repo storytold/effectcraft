@@ -206,8 +206,7 @@ fn layer_timing_with_in_and_out_in_one_call_reads_back_exactly_what_was_set() {
     s.execute("layer.timing", json!({"layers": [ids[0]], "out": 43.0 / 30.0})).unwrap();
     s.execute("layer.timing", json!({"layers": [ids[0]], "start": 0.0, "in": 605.0 / 30.0, "out": 21.0})).unwrap();
     assert_times(&s, ids[0], (0.0, 605.0 / 30.0, 21.0));
-    // The other way round: a window moved earlier. The Out point must not be clamped against the
-    // old In point.
+    // A window moved earlier keeps both values as well.
     s.execute("layer.timing", json!({"layers": [ids[1]], "in": 8.0, "out": 9.0})).unwrap();
     s.execute("layer.timing", json!({"layers": [ids[1]], "in": 1.0, "out": 2.0})).unwrap();
     assert_times(&s, ids[1], (0.0, 1.0, 2.0));
@@ -229,6 +228,9 @@ fn layer_timing_with_in_and_out_deltas_in_one_call_moves_both_points_by_their_de
     // And the window moving earlier.
     s.execute("layer.timing", json!({"layers": [ids[1]], "inDelta": -5.0, "outDelta": -5.0})).unwrap();
     assert_times(&s, ids[1], (0.0, 1.0, 2.0));
+    // The In point still stops one frame before the end of the comp.
+    s.execute("layer.timing", json!({"layers": [ids[2]], "inDelta": 100.0, "outDelta": 1.0})).unwrap();
+    assert_times(&s, ids[2], (0.0, 10.0 - 1.0 / 30.0, 10.0));
 }
 
 #[test]
