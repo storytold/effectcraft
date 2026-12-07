@@ -14,6 +14,8 @@
 //! - `ico <out.ico> <in.png>…`: pack PNGs into a Windows `.ico` (used by `packaging/icons.sh`).
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
 //!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
+//!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
+//!   adapter fails the GPU tests instead of passing them as skips (`ci_required_env`).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
@@ -231,7 +233,26 @@ fn assets() -> Result<(), String> {
     }
 }
 
+/// Variables that turn a test's skip into a failure, set for every command xtask runs on CI.
+/// GitHub Actions and most CI services set `CI`. A variable the job sets itself wins, so a
+/// workflow can still opt a runner out (`EFFECTCRAFT_REQUIRE_GPU=0`).
+///
+/// Not here: `EFFECTCRAFT_FFMPEG_REQUIRED` (the Linux gate installs no FFmpeg; the nightly sets it),
+/// `EFFECTCRAFT_AEP_FIXTURES_REQUIRED` (only jobs that fetch the corpus can satisfy it, so ci.yml
+/// sets it) and `CRAFT_FONTS_REQUIRED` (the shared gate sets it when it checks out craft-fonts).
+const CI_REQUIRED_ENV: &[(&str, &str)] = &[("EFFECTCRAFT_REQUIRE_GPU", "1")];
+
+/// The `CI_REQUIRED_ENV` entries to add, given a lookup of xtask's own environment.
+fn ci_required_env(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<(&'static str, &'static str)> {
+    let on_ci = var("CI").is_some_and(|v| !v.is_empty() && v != "false" && v != "0");
+    if !on_ci {
+        return vec![];
+    }
+    CI_REQUIRED_ENV.iter().copied().filter(|(k, _)| var(k).is_none()).collect()
+}
+
 fn run(cmd: &mut Command) -> Result<(), String> {
+    cmd.envs(ci_required_env(|k| std::env::var_os(k)));
     eprintln!("$ {cmd:?}");
     let st = cmd.status().map_err(|e| e.to_string())?;
     if st.success() { Ok(()) } else { Err(format!("failed: {cmd:?}")) }
@@ -651,6 +672,9 @@ fn main() -> ExitCode {
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
+            for (k, v) in ci_required_env(|k| std::env::var_os(k)) {
+                println!("ci: CI is set, so {k}={v}: tests that would skip without it fail instead");
+            }
             let part = Part::from_args(&rest);
             match part {
                 Err(e) => Err(e),
@@ -701,6 +725,37 @@ mod tests {
     fn alsa_missing_appends_pkg_config_s_own_detail() {
         let e = audio_backend_missing_hint(Some("Package 'alsa' not found"));
         assert!(e.contains("pkg-config said: Package 'alsa' not found"), "detail lost:\n{e}");
+    }
+}
+
+#[cfg(test)]
+mod ci_env_tests {
+    use super::ci_required_env;
+    use std::ffi::OsString;
+
+    fn env(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
+        let vars: Vec<(String, OsString)> = vars.iter().map(|(k, v)| (k.to_string(), OsString::from(v))).collect();
+        move |k| vars.iter().find(|(name, _)| name == k).map(|(_, v)| v.clone())
+    }
+
+    #[test]
+    fn ci_requires_a_gpu_unless_the_job_says_otherwise() {
+        // (environment, what xtask adds)
+        let cases: &[(&[(&str, &str)], &[(&str, &str)])] = &[
+            (&[], &[]),
+            (&[("CI", "true")], &[("EFFECTCRAFT_REQUIRE_GPU", "1")]),
+            (&[("CI", "1")], &[("EFFECTCRAFT_REQUIRE_GPU", "1")]),
+            (&[("CI", "")], &[]),
+            (&[("CI", "false")], &[]),
+            (&[("CI", "0")], &[]),
+            // the job's own choice wins
+            (&[("CI", "true"), ("EFFECTCRAFT_REQUIRE_GPU", "0")], &[]),
+            (&[("CI", "true"), ("EFFECTCRAFT_REQUIRE_GPU", "1")], &[]),
+            (&[("EFFECTCRAFT_REQUIRE_GPU", "1")], &[]),
+        ];
+        for (vars, want) in cases {
+            assert_eq!(ci_required_env(env(vars)), *want, "{vars:?}");
+        }
     }
 }
 

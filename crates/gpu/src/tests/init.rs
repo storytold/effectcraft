@@ -1,6 +1,8 @@
 //! Native constructor containment. Tiny original shaders; no frames or large allocations.
-//! Set EFFECTCRAFT_REQUIRE_GPU=1 for acceptance: unavailable adapters/devices then fail
-//! instead of taking the explicitly logged headless-CI skip path.
+//! Set EFFECTCRAFT_REQUIRE_GPU=1 for acceptance (CI does): an unavailable default adapter or
+//! device then fails instead of taking the explicitly logged headless-CI skip path. Tests of one
+//! backend (OpenGL, DirectX 12) still skip where the platform has no such adapter: macOS has no
+//! OpenGL backend, and that is no lost GPU.
 #![cfg(not(target_arch = "wasm32"))]
 
 use std::sync::Arc;
@@ -16,7 +18,6 @@ fn brief(message: impl std::fmt::Display) -> String {
 
 fn native_device(desc: wgpu::InstanceDescriptor, required: bool) -> Option<(wgpu::Adapter, wgpu::Device, wgpu::Queue)> {
     crate::tests::hold_gpu_lock();
-    let required = required || std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|value| value == "1");
     let instance = wgpu::Instance::new(desc);
     let adapter = match pollster::block_on(
         instance.request_adapter(&wgpu::RequestAdapterOptions { power_preference: wgpu::PowerPreference::HighPerformance, ..Default::default() }),
@@ -48,6 +49,11 @@ fn native_device(desc: wgpu::InstanceDescriptor, required: bool) -> Option<(wgpu
             None
         }
     }
+}
+
+/// Whether a missing default adapter or device fails the test (`EFFECTCRAFT_REQUIRE_GPU=1`).
+fn required_by_env() -> bool {
+    std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|value| value == "1")
 }
 
 fn count_host_errors(device: &wgpu::Device) -> Arc<AtomicUsize> {
@@ -94,7 +100,7 @@ fn valid_pipeline(device: &wgpu::Device) {
 
 #[test]
 fn scoped_module_and_pipeline_errors_preserve_outer_scope_and_host_handler() {
-    let Some((_, device, _queue)) = native_device(wgpu::InstanceDescriptor::new_without_display_handle().with_env(), false) else { return };
+    let Some((_, device, _queue)) = native_device(wgpu::InstanceDescriptor::new_without_display_handle().with_env(), required_by_env()) else { return };
     let host = count_host_errors(&device);
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
 
@@ -117,7 +123,7 @@ fn scoped_module_and_pipeline_errors_preserve_outer_scope_and_host_handler() {
 
 #[test]
 fn initialization_unwind_drains_all_scopes_before_the_next_operation() {
-    let Some((_, device, _queue)) = native_device(wgpu::InstanceDescriptor::new_without_display_handle().with_env(), false) else { return };
+    let Some((_, device, _queue)) = native_device(wgpu::InstanceDescriptor::new_without_display_handle().with_env(), required_by_env()) else { return };
     let host = count_host_errors(&device);
     let outer = device.push_error_scope(wgpu::ErrorFilter::Validation);
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
