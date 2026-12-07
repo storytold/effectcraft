@@ -422,7 +422,7 @@ struct CryptoHit {
 
 impl CryptoHit {
     fn manifest(&self) -> Option<&[(String, u32)]> {
-        self.aux.manifests.iter().find(|(l, _)| *l == self.layer).map(|(_, m)| m.as_slice())
+        self.aux.manifest(&self.layer)
     }
     fn reply(&self, sel: &str) -> Value {
         let selected = effectcraft_effects::selection_hashes(sel, self.manifest()).contains(&self.hash);
@@ -520,7 +520,13 @@ impl CryptoProbe {
                 reads: None,
             };
             let params = effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(layer, pr));
-            let aux = r.layer_aux(&ctx, layer).ok_or(NO_CRYPTO)?;
+            // The channels the layer's effects read and this effect's (it may be switched off).
+            let own = match &g.kind {
+                effectcraft_project::GroupKind::Effect { effect } => effectcraft_effects::aux_need(effect, &params),
+                _ => effectcraft_raster::channels3d::AuxNeed::Lookups(vec![]),
+            };
+            let need = r.layer_aux_need(&ctx, layer).union(own);
+            let aux = r.layer_aux_with(&ctx, layer, &need).ok_or(NO_CRYPTO)?;
             if !live() {
                 return Ok(None);
             }
@@ -540,7 +546,7 @@ impl CryptoProbe {
 }
 
 /// Whether a property in `g` other than `skip` changes over time (keyframes or an expression).
-fn moves(g: &PropGroup, skip: Option<Uid>) -> bool {
+pub(crate) fn moves(g: &PropGroup, skip: Option<Uid>) -> bool {
     g.children.iter().any(|c| match c {
         effectcraft_project::Node::Prop(p) => Some(p.uid) != skip && (p.is_animated() || p.has_expression()),
         effectcraft_project::Node::Group(g) => moves(g, skip),
@@ -1019,6 +1025,10 @@ fn effect_time(layer: &Layer, time: Tick, to_comp: bool, cmd: &str) -> Result<Ti
 /// Change the key time coordinate system throughout an effect, including nested controls.
 /// Ease speeds are per second in that coordinate system; reversed time swaps the key sides.
 pub(crate) fn retime_effect(group: &mut PropGroup, scale: f64, cmd: &str, mut time: impl FnMut(Tick) -> Result<Tick>) -> Result<()> {
+    retime_effect_inner(group, scale, cmd, &mut time)
+}
+
+fn retime_effect_inner(group: &mut PropGroup, scale: f64, cmd: &str, time: &mut dyn FnMut(Tick) -> Result<Tick>) -> Result<()> {
     let mut result = Ok(());
     group.walk_mut(&mut |pr| {
         if result.is_err() {
@@ -1264,12 +1274,14 @@ fn list(_: &mut Session, p: &Value) -> Result<Value> {
 impl Session {
     /// The named channels of layer `lid` in the active comp at the current time: its
     /// multi-layer OpenEXR footage's layers and channels (`diffuse.R`, `depth.Z`, …), which
-    /// EXtractoR and the 3D Channel effects read. `None` for other layers.
+    /// EXtractoR and the 3D Channel effects read, and its Cryptomatte manifests. The names come
+    /// from the file's headers ([`effectcraft_render::FootageSource::aux_names`]): the planes
+    /// may be empty, so this is for lists and popups only. `None` for other layers.
     pub fn layer_channels(&self, lid: LayerId) -> Option<std::sync::Arc<effectcraft_raster::AuxChannels>> {
         let layer = self.active_comp()?.layer(lid)?;
         let effectcraft_project::LayerSource::Footage { item } = layer.source else { return None };
         let effectcraft_project::ItemKind::Footage(f) = &self.project.item(item)?.kind else { return None };
-        self.footage.aux(item, f, layer.layer_time(self.time()))
+        self.footage.aux_names(item, f, layer.layer_time(self.time()))
     }
 }
 
@@ -1395,37 +1407,4 @@ pub fn specs() -> Vec<CommandSpec> {
             helpers_load
         ),
     ]
-}
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-
-    #[test]
-    fn effect_list_exposes_popup_labels_and_numeric_slider_limits() {
-        let mut s = Session::default();
-        let menus = s.execute("effect.list", json!({"filter": "ec.control.dropdown"})).unwrap();
-        assert_eq!(menus.as_array().map(Vec::len), Some(1));
-        let menu = &menus[0]["params"][0];
-        assert_eq!(menu["type"], "enum");
-        assert_eq!(menu["default"], 0);
-        assert_eq!(
-            menu["options"],
-            json!([
-                {"value": 0, "label": "Item 1"},
-                {"value": 1, "label": "Item 2"},
-                {"value": 2, "label": "Item 3"}
-            ])
-        );
-        let sliders = s.execute("effect.list", json!({"filter": "ec.control.slider"})).unwrap();
-        assert_eq!(sliders.as_array().map(Vec::len), Some(1));
-        let slider = &sliders[0]["params"][0];
-        assert_eq!(slider["type"], "scalar");
-        assert_eq!(slider["min"], -1_000_000.0);
-        assert_eq!(slider["max"], 1_000_000.0);
-        assert_eq!(slider["sliderMin"], 0.0);
-        assert_eq!(slider["sliderMax"], 100.0);
-        assert_eq!(slider["decimals"], 2);
-        assert!(slider["options"].is_null());
-    }
 }

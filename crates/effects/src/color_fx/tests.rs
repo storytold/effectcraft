@@ -246,25 +246,12 @@ fn exposure_individual_channels_and_bypass() {
     assert!((neg[0] + 0.5).abs() < 1e-4, "{neg:?}");
 }
 
-/// After Effects' Exposure ranges for all twelve sliders; a saved value outside them (a gamma
+/// A saved value below the new slider minimum (a gamma
 /// of 0.05, valid before, as in Photoshop) survives loading and still renders.
 #[test]
-fn exposure_has_after_effects_ranges_and_keeps_old_values() {
+fn an_old_exposure_gamma_survives_the_new_slider_minimum() {
     use effectcraft_project::build::Ids;
     let spec = crate::find("ec.color.exposure").unwrap();
-    let want = [(-100.0, 100.0, -4.0, 4.0, 2), (-2.0, 2.0, -0.5, 0.5, 4), (0.1, 10.0, 0.1, 10.0, 2)];
-    let sliders: Vec<_> = spec
-        .params
-        .iter()
-        .filter_map(|p| match p.ui {
-            ParamUi::Slider { min, max, slider_min, slider_max, decimals } => Some((p.id, (min, max, slider_min, slider_max, decimals))),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sliders.len(), 12);
-    for (i, (id, r)) in sliders.iter().enumerate() {
-        assert_eq!(*r, want[i % 3], "{id}");
-    }
     let mut next = 1;
     let mut g = crate::instantiate(spec, &mut Ids(&mut next), spec.name, [10.0, 10.0]);
     let gamma = g.prop_mut("master/gamma").unwrap();

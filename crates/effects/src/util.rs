@@ -3,8 +3,14 @@
 //! pickers, a small deterministic RNG and per-pixel helpers.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
+use effectcraft_keyframe::Value;
+use effectcraft_project::build::Ids;
+use effectcraft_project::{ParamUi, Property};
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
+
+use crate::warp_stab::param;
+use crate::{Buf, EffectCtx, Params};
 
 /// Below this many pixels, `Plane::transpose` and `Plane::map_rows` run on the calling thread:
 /// the rayon dispatch costs more than the work on small crops (the Match Grain sample boxes).
@@ -457,6 +463,84 @@ pub fn remap(src: &Image, clamp: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)
     out
 }
 
+/// [`remap`] with an optional Best Quality antialiasing pass: when `high`, every output pixel
+/// averages a 2x2 grid of sub-pixel samples (premultiplied), which smooths the jagged edges of
+/// steep warps. A pixel the warp leaves in place at its centre (a pinned edge, or outside the
+/// warp) keeps its exact value, as with `high` off. With `high` off this is exactly [`remap`].
+pub fn remap_q(src: &Image, clamp: bool, high: bool, f: impl Fn(f64, f64) -> Option<(f64, f64)> + Sync) -> Image {
+    if !high {
+        return remap(src, clamp, f);
+    }
+    let mut out = Image::new(src.width, src.height);
+    out.rows_mut().for_each(|(y, row)| {
+        for (x, px) in row.iter_mut().enumerate() {
+            let (cx, cy) = (x as f64 + 0.5, y as f64 + 0.5);
+            if let Some((sx, sy)) = f(cx, cy)
+                && (sx - cx).abs() < 1e-9
+                && (sy - cy).abs() < 1e-9
+            {
+                *px = src.get(x as i64, y as i64);
+                continue;
+            }
+            let mut acc = [0.0f32; 4];
+            for (ox, oy) in [(0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)] {
+                if let Some((sx, sy)) = f(x as f64 + ox, y as f64 + oy) {
+                    // Pixels the warp leaves alone keep their exact value.
+                    let (px_x, px_y) = (x as f64 + ox, y as f64 + oy);
+                    let (sx, sy) = if (sx - px_x).abs() < 1e-9 && (sy - px_y).abs() < 1e-9 { (x as f64 + 0.5, y as f64 + 0.5) } else { (sx, sy) };
+                    let s = sample(src, sx, sy, clamp);
+                    for (a, v) in acc.iter_mut().zip(s) {
+                        *a += v * 0.25;
+                    }
+                }
+            }
+            *px = acc;
+        }
+    });
+    out
+}
+
+/// The comp's first light as an effect with its own light settings uses it (buffer pixels).
+#[derive(Clone, Copy, Debug)]
+pub struct AeLight {
+    /// Colour x intensity.
+    pub color: [f32; 3],
+    /// A point or spot light (else parallel).
+    pub point: bool,
+    /// Position in buffer pixels.
+    pub pos: (f64, f64),
+    /// Height above the layer plane in buffer pixels.
+    pub height_px: f64,
+    /// Unit vector towards a parallel light (x, y in the image plane, z out of it).
+    pub to_light: [f64; 3],
+}
+
+/// Where an effect with a `Using` popup (Effect Light / AE Lights) takes its light from.
+pub enum LightSource {
+    /// The effect's own light controls.
+    Effect,
+    /// The comp's first light; `None` when the comp has none (the effect is unlit).
+    Comp(Option<AeLight>),
+}
+
+/// Resolve the light source selected by the popup `using_id` (1 = AE Lights).
+pub fn light_source(ctx: &crate::EffectCtx, b: &crate::Buf, using_id: &str) -> LightSource {
+    if ctx.params.e(using_id) != 1 {
+        return LightSource::Effect;
+    }
+    let light = ctx.env.host.and_then(|h| h.comp_scene()).and_then(|sc| sc.light).filter(|l| l.kind < 2);
+    LightSource::Comp(light.map(|l| {
+        let n = (l.dir[0] * l.dir[0] + l.dir[1] * l.dir[1] + l.dir[2] * l.dir[2]).sqrt().max(1e-9);
+        AeLight {
+            color: l.color,
+            point: l.kind == 1,
+            pos: (l.pos[0] * b.scale + b.offset[0], l.pos[1] * b.scale + b.offset[1]),
+            height_px: -l.pos[2] * b.scale,
+            to_light: [-l.dir[0] / n, -l.dir[1] / n, l.dir[2] / n],
+        }
+    }))
+}
+
 /// Layer rectangle in buffer pixels: (x0, y0, width, height).
 pub fn layer_rect(ctx: &crate::EffectCtx, b: &crate::Buf) -> (f64, f64, f64, f64) {
     layer_rect_at(ctx, b.offset, b.scale)
@@ -522,12 +606,44 @@ pub fn params_key(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64) -> u64 {
     params_key_except(ctx, b, salt, &[])
 }
 
+/// Whether a flattened parameter is one of the paths in `skip`.
+///
+/// [`crate::flatten_params`] gives a grouped parameter both its canonical path (for example
+/// `producer/position`) and a positional alias (for example `#1/position`). The aliases carry
+/// the same value, so skipping only the canonical path would still let the current producer
+/// position change a simulation key. Group metadata maps each alias back to its canonical path.
+fn skipped_param(ctx: &crate::EffectCtx, id: &str, skip: &[&str]) -> bool {
+    if skip.iter().any(|s| id.starts_with(s)) {
+        return true;
+    }
+    if !id.contains('#') {
+        return false;
+    }
+    let mut canonical = String::new();
+    let mut prefix = String::new();
+    for part in id.split('/') {
+        let group = part.strip_prefix('#').filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).and_then(|_| {
+            let metadata = format!("{prefix}{part}/@match");
+            match ctx.params.values.get(&metadata) {
+                Some(crate::Value::Str(group)) => Some(group.as_str()),
+                _ => None,
+            }
+        });
+        canonical.push_str(group.unwrap_or(part));
+        canonical.push('/');
+        prefix.push_str(part);
+        prefix.push('/');
+    }
+    canonical.pop();
+    skip.iter().any(|s| canonical.starts_with(s))
+}
+
 /// [`params_key`] without the parameters whose ids start with one of `skip` (ones that only
 /// change how the simulation is viewed, so animating them doesn't restart it).
 pub fn params_key_except(ctx: &crate::EffectCtx, b: &crate::Buf, salt: u64, skip: &[&str]) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
-    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skip.iter().any(|s| k.starts_with(s))).collect();
+    let mut keys: Vec<&String> = ctx.params.values.keys().filter(|k| !skipped_param(ctx, k, skip)).collect();
     keys.sort();
     for k in keys {
         k.hash(&mut h);
@@ -816,6 +932,77 @@ pub fn poly_point_at(pts: &[[f64; 2]], closed: bool, s: f64) -> ([f64; 2], [f64;
         rem -= l;
     }
     (pts[n - 1], [1.0, 0.0])
+}
+
+/// Premultiplied "over": `src` on top of `dst`.
+#[inline]
+pub(crate) fn over(dst: Px, src: Px) -> Px {
+    let k = 1.0 - src[3];
+    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
+}
+
+pub(crate) fn norm3(v: [f64; 3]) -> [f64; 3] {
+    let l = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt().max(1e-12);
+    [v[0] / l, v[1] / l, v[2] / l]
+}
+
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
+    match dim {
+        1 => (1.0, 0.0),
+        2 => (0.0, 1.0),
+        _ => (1.0, 1.0),
+    }
+}
+
+pub(crate) fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
+    b
+}
+
+pub(crate) fn hidden(ids: &mut Ids, m: &str, v: Value) -> Property {
+    let mut p = ids.prop(m, m, v).with_ui(ParamUi::Hidden);
+    p.static_only = true;
+    p
+}
+
+pub(crate) fn fnv(h: &mut u64, bytes: &[u8]) {
+    for b in bytes {
+        *h ^= *b as u64;
+        *h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+pub(crate) type JsonCache<T> = std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<u64, std::sync::Arc<T>>>>;
+
+pub(crate) fn parsed<T>(cache: &JsonCache<T>, j: &str, cap: usize, parse: impl FnOnce(&str) -> Option<T>) -> Option<std::sync::Arc<T>> {
+    let mut h = 0xcbf2_9ce4_8422_2325;
+    fnv(&mut h, j.as_bytes());
+    let c = cache.get_or_init(Default::default);
+    if let Some(d) = c.lock().unwrap_or_else(|e| e.into_inner()).get(&h) {
+        return Some(d.clone());
+    }
+    let d = std::sync::Arc::new(parse(j)?);
+    let mut m = c.lock().unwrap_or_else(|e| e.into_inner());
+    if m.len() > cap {
+        m.clear();
+    }
+    m.insert(h, d.clone());
+    Some(d)
+}
+
+pub(crate) fn f(params: &Params, id: &str) -> f64 {
+    param(params, id).map(Value::as_f64).unwrap_or(0.0)
+}
+pub(crate) fn e(params: &Params, id: &str) -> u32 {
+    param(params, id).map(Value::as_enum).unwrap_or(0)
+}
+pub(crate) fn b(params: &Params, id: &str) -> bool {
+    param(params, id).map(Value::as_bool).unwrap_or(false)
+}
+pub(crate) fn s<'a>(params: &'a Params, id: &str) -> &'a str {
+    match param(params, id) {
+        Some(Value::Str(s)) => s,
+        _ => "",
+    }
 }
 
 #[cfg(test)]
