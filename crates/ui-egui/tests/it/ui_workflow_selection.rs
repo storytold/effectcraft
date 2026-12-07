@@ -269,6 +269,22 @@ fn modal_blocks_clicks_on_underlying_timeline_layers() {
 }
 
 #[test]
+fn layer_style_escape_rolls_back_live_preview() {
+    let mut h = harness();
+    let id = h.state().session.active_comp().unwrap().layers[0].id;
+    h.state_mut().session.execute("layer.select", json!({"layers":[id.0]})).unwrap();
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "layer.style.dropShadow", json!({})).unwrap();
+    h.run_steps(3);
+    h.state_mut().session.execute("prop.set", json!({"layer":id.0,"path":"layerStyles/dropShadow/distance","value":25})).unwrap();
+    h.input_mut().events.push(Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(3);
+    assert!(h.state().dialog.is_none());
+    let styles = h.state_mut().session.execute("layer.style.list", json!({})).unwrap();
+    assert!(styles["styles"].as_array().unwrap().is_empty());
+}
+
+#[test]
 fn style_cancel_restores_checkpoint_with_bounded_history_and_reopened_scrub() {
     let mut h = harness();
     let id = h.state().session.active_comp().unwrap().layers[0].id;

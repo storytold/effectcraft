@@ -174,6 +174,10 @@ fn check(native_rate: u32, output_rate: u32) {
     assert!(mismatches.is_empty(), "production native MOV PCM export must preserve the native provider's selected sample positions: {mismatches:?}");
 }
 #[test]
+fn native_media_mov_pcm_work_area_preserves_44100_positions() {
+    check(44_100, 44_100);
+}
+#[test]
 fn native_media_mov_pcm_work_area_preserves_48000_positions() {
     check(48_000, 48_000);
 }

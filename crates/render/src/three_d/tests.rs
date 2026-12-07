@@ -690,11 +690,15 @@ fn fast_rectangle_bokeh_is_a_square_box() {
         push(&mut p, cid, s);
         render(&p, cid)
     };
-    let rect = spot(0, 0.0);
+    let (dec, rect) = (spot(8, 0.0), spot(0, 0.0));
     // Fast Rectangle: a box.
     let (x0, x1) = (0..W as i64).filter(|&x| rect.get(x, 50)[3] > 1e-4).fold((i64::MAX, 0), |(a, b), x| (a.min(x), b.max(x)));
     let y_extent = (0..H as i64).filter(|&y| rect.get(100, y)[3] > 1e-4).count() as i64;
     assert!(((x1 - x0 + 1) - y_extent).abs() <= 2, "square box {} vs {}", x1 - x0 + 1, y_extent);
+    // Highlight Gain brightens the blurred highlight.
+    let lit = spot(8, 100.0);
+    let sum = |img: &effectcraft_raster::Image| img.data.iter().map(|q| q[0]).sum::<f32>();
+    assert!(sum(&lit) > sum(&dec) * 1.5, "{} vs {}", sum(&lit), sum(&dec));
 }
 
 // ---------------------------------------------------------------- views
