@@ -73,7 +73,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-// ---------------------------------------------------------------- tiled item raster
+// tiled item raster
 
 /// Items with their integer pixel bounds, binned into tiles (sim::raster's bands, finer).
 pub(crate) struct Items {
@@ -245,7 +245,7 @@ pub(crate) fn sprite_layer(e: &mut Enc, src: &GpuImage, plan: &SpritePlan) -> Op
     ch.finish(e, src)
 }
 
-// ---------------------------------------------------------------- CC Bubbles / Mr. Mercury
+// CC Bubbles / Mr. Mercury
 
 fn bubbles(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let (w, h) = (b.img.width, b.img.height);
@@ -297,7 +297,7 @@ fn norm3(v: [f32; 3]) -> [f32; 3] {
     if l > 1e-9 { [v[0] / l, v[1] / l, v[2] / l] } else { [0.0, -1.0, 0.0] }
 }
 
-// ---------------------------------------------------------------- CC Drizzle
+// CC Drizzle
 
 fn drizzle(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -336,7 +336,7 @@ fn drizzle(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- Wave World (Height Map)
+// Wave World (Height Map)
 
 fn wave_height(e: &mut Enc, ctx: &EffectCtx, b: GBuf, st: &effectcraft_effects::Waves, depth: Option<&[f32]>) -> Option<GBuf> {
     let pr = ctx.params;
@@ -359,8 +359,6 @@ fn wave_height(e: &mut Enc, ctx: &EffectCtx, b: GBuf, st: &effectcraft_effects::
     e.pixels("fxm_wave", &p, &b.img, None, &out, Some(&buf));
     Some(GBuf { img: out, ..b })
 }
-
-// ---------------------------------------------------------------- pieces
 
 fn pieces(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Planning reads the layer (gradient maps and textures default to it).
@@ -430,8 +428,6 @@ pub(crate) fn piece_pass(e: &mut Enc, b: GBuf, plan: &effectcraft_effects::Piece
     let img = raster(e, items, 3, false, &front, back.as_ref(), p, w, h)?;
     Some(GBuf { img, ..b })
 }
-
-// ---------------------------------------------------------------- Caustics
 
 fn caustics(e: &mut Enc, ctx: &EffectCtx, b: GBuf, geo: &effectcraft_effects::Buf) -> Option<GBuf> {
     let st = effectcraft_effects::caustics_setup(ctx, geo);

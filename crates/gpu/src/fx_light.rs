@@ -7,7 +7,7 @@
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, rgb};
 
 /// Compute entry points in `fx_light.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["flt_rays", "flt_burst", "flt_sweep", "flt_wipe"];
@@ -34,11 +34,7 @@ fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>
     Some(b)
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
-// ---------------------------------------------------------------- CC Light Rays / Burst (generate2.rs)
+// CC Light Rays / Burst (generate2.rs)
 
 fn light_rays(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     // Not on the GPU path: Toward Center or Allow Brightening off; the CPU effect renders it.
@@ -79,7 +75,7 @@ fn light_burst(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "flt_burst", &p, b, None)
 }
 
-// ---------------------------------------------------------------- CC Light Sweep (generate2.rs)
+// CC Light Sweep (generate2.rs)
 
 fn light_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -99,7 +95,7 @@ fn light_sweep(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "flt_sweep", &p, b, Some(&soft))
 }
 
-// ---------------------------------------------------------------- CC Light Wipe (transition.rs)
+// CC Light Wipe (transition.rs)
 
 fn light_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;

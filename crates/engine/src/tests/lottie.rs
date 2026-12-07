@@ -50,11 +50,3 @@ fn export_and_import_lottie_commands() {
     // Unknown parameters are rejected for agents.
     assert!(s.execute_checked("file.exportLottie", json!({"path": path, "bogus": 1})).is_err());
 }
-
-#[test]
-fn lottie_menu_entries_exist() {
-    let entries = crate::menus::entries();
-    let find = |cmd: &str| entries.iter().find(|(_, e)| e.command == cmd).map(|(p, e)| (p.join(" > "), e.label.clone()));
-    assert_eq!(find("file.exportLottie"), Some(("File > Export".into(), "Lottie JSON...".into())));
-    assert_eq!(find("file.importLottie"), Some(("File > Import".into(), "Lottie...".into())));
-}

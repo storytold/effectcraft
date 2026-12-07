@@ -8,12 +8,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, lerp3, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
 
 fn pct() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -36,7 +33,6 @@ fn map_ca(img: &mut Image, f: impl Fn([f32; 3], f32) -> ([f32; 3], f32) + Sync) 
     });
 }
 
-// ---------------------------------------------------------------------------------------------
 // Curves
 
 /// A tone curve through control points, interpolated with a monotone cubic (Fritsch–Carlson
@@ -208,9 +204,6 @@ fn curves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Levels (Individual Controls)
-
 /// Levels (Individual Controls) parameter ids: each channel's controls sit in its own
 /// twirl-down group (RGB, Red, Green, Blue, Alpha).
 const LV_IDS: [[&str; 5]; 5] = [
@@ -283,7 +276,6 @@ fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Histograms and automatic corrections
 
 const BINS: usize = 1024;
@@ -512,9 +504,6 @@ fn equalize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shadow/Highlight
-
 /// Shadow/Highlight's shadow and highlight amounts for `img` (Auto Amounts measures them).
 pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
     let (mut s_amt, mut h_amt) = (ctx.params.f("shadowAmount") as f32 / 100.0, ctx.params.f("highlightAmount") as f32 / 100.0);
@@ -579,7 +568,6 @@ fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Selective Color
 
 const SC_IDS: [[&str; 4]; 9] = [
@@ -658,7 +646,6 @@ fn selective_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Color Balance (HLS), Color Link, Broadcast Colors
 
 fn color_balance_hls(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -885,7 +872,6 @@ fn broadcast_colors(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Multi-Tone Tint, Channel Offset, Convolution Kernel
 
 fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {

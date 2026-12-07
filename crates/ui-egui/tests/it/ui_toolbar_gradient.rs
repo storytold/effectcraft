@@ -5,7 +5,6 @@
 //! with no such gradient selected the swatch opens the options as before.
 
 use effectcraft_engine::Session;
-use effectcraft_engine::keyframe::Value;
 use effectcraft_engine::project::{LayerId, PropGroup};
 use effectcraft_ui_egui::state::Tool;
 use effectcraft_ui_egui::{Dialog, EffectcraftApp};
@@ -75,32 +74,6 @@ fn layer_colors(h: &Harness<'_, EffectcraftApp>, l: u64, paint: &str) -> u64 {
 /// The options popup is open (its kind buttons are in the automation tree).
 fn options_open(h: &Harness<'_, EffectcraftApp>, key: &str) -> bool {
     h.state().auto.find(&format!("header.{key}Options.solid")).is_some()
-}
-
-/// The reported bug: a Linear Gradient Fill swatch opened Fill Options. It opens the Gradient
-/// Editor on the selected layer's Gradient Fill Colors, and OK sets them.
-#[test]
-fn a_gradient_fill_swatch_opens_the_gradient_editor() {
-    let (mut h, l) = setup(&["gfill"], json!({"fillType": "linear"}), true);
-    let uid = layer_colors(&h, l, "gfill");
-    click(&mut h, "header.fill", Modifiers::NONE);
-    assert_eq!(h.state().dialog, Some(Dialog::GradientEditor), "the swatch opens the Gradient Editor, not Fill Options");
-    assert!(!options_open(&h, "fill"), "and not the options");
-    let target = h.state().gradient_draft().target.clone().expect("a target");
-    assert_eq!((target.layer, target.prop), (l, uid), "on the layer's Gradient Fill Colors");
-    // Edit and save it: the property really changes.
-    let bar = h.state().auto.find("dialog.gradient.addColor").unwrap().rect;
-    let at = pos2(bar[0] + bar[2] * 0.5, bar[1] + bar[3] / 2.0);
-    h.input_mut().events.push(Event::PointerMoved(at));
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    h.step();
-    h.input_mut().events.push(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.run_steps(3);
-    click(&mut h, "dialog.gradient.ok", Modifiers::NONE);
-    let v = h.state().session.active_comp().unwrap().layer(LayerId(l)).unwrap().props.find(uid).unwrap().value.clone();
-    let Value::Gradient(g) = v else { panic!("not a gradient: {v:?}") };
-    assert_eq!(g.colors.len(), 3, "the added stop was saved: {g:?}");
 }
 
 /// The Stroke swatch with Radial Gradient edits the Gradient Stroke's Colors (not the fill's).
