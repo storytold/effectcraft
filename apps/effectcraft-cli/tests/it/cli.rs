@@ -696,7 +696,7 @@ fn render_fails_for_missing_footage_unless_allowed() {
     let imported = json!({"paths": [c]}).to_string();
     ok_json(&["run", "file.import", &imported, "comp.new", r#"{"name":"T","width":64,"height":36,"duration":1}"#, "--empty", "--save-as", p]);
     let summary = ok_json(&["exec", "project.summary", "--project", p]);
-    let footage = summary["items"].as_array().unwrap().iter().find(|i| i["type"] == "Footage").unwrap()["id"].as_u64().unwrap();
+    let footage = summary["items"].as_array().unwrap().iter().find(|i| i["name"] == "clip.png").unwrap()["id"].as_u64().unwrap();
     ok_json(&["run", "layer.addItem", &json!({"comp": "T", "item": footage}).to_string(), "--project", p, "--save"]);
     std::fs::remove_file(&clip).unwrap();
     let render = |extra: &[&str]| {
