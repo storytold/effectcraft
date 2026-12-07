@@ -1019,6 +1019,34 @@ fn a_box_over_both_columns_selects_the_rows_it_crosses_and_the_keys_inside() {
     assert_eq!(ls, [layers[0], layers[1]]);
 }
 
+/// A box selects its layers in stack order (top first) whichever way it was drawn, as After
+/// Effects orders a marquee selection (Adobe's Quick Offset notes, #1012); only Ctrl/Cmd-clicks
+/// give the selection another order.
+#[test]
+fn a_box_selects_layers_in_stack_order_either_way() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 4, "frameRate": 30})).unwrap();
+    for name in ["D", "C", "B", "A"] {
+        s.execute("layer.newSolid", json!({"name": name, "color": "#fff"})).unwrap();
+    }
+    // Stack order, top first: A, B, C, D.
+    let comp = s.active_comp().unwrap().clone();
+    let layers: Vec<u64> = comp.layers.iter().map(|l| l.id.0).collect();
+    let rows: Vec<Row> = layers.iter().map(|id| Row { layer: LayerId(*id), depth: 0, kind: RowKind::Layer }).collect();
+    let tm = TMap { x0: 205.0, start: 0.0, pps: 100.0 };
+    let view = marquee::View { tm, top: 0.0, graph_x0: 200.0, graph_on: false };
+    let go = |from: Pos2, to: Pos2| {
+        let (paint, sel) = marquee::Anchor::press(&view, 0.0, from).selection(&view, 0.0, to);
+        marquee::targets(&comp, &rows, &tm, 0.0, 20.0, paint, &sel).0
+    };
+    // Rows are 20 pt: B is y 20..40, D is y 60..80.
+    let up = go(pos2(10.0, 75.0), pos2(10.0, 25.0));
+    assert_eq!(up, [layers[1], layers[2], layers[3]], "bottom to top: B, C, D");
+    assert_eq!(go(pos2(10.0, 25.0), pos2(10.0, 75.0)), up, "top to bottom: the same");
+    s.execute("layer.select", json!({"layers": up})).unwrap();
+    assert_eq!(s.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>(), [layers[1], layers[2], layers[3]]);
+}
+
 /// #4342: the real outline elides nested Contents; dropping below Stroke still targets it.
 #[test]
 fn shape_item_drop_resolves_nested_outline_and_dispatches_move() {

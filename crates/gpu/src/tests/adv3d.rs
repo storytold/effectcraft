@@ -197,6 +197,110 @@ fn gpu_matches_cpu_shadow_catcher() {
     compare(&s, &g);
 }
 
+/// A lit, double-sided 32×32 quad filling an orthographic frame, with a one-texel normal map
+/// tilted along the tangent; `back` reverses its winding so the back face shows.
+fn normal_mapped_quad(back: bool) -> Scene {
+    let (w, h) = (32u32, 32u32);
+    let mut s = Scene { width: w, height: h, ssaa: 1, linear_io: true, ortho: true, cam_fwd: [0.0, 0.0, 1.0], ..Scene::default() };
+    s.clip = [[2.0 / w as f32, 0.0, 0.0, -1.0], [0.0, -2.0 / h as f32, 0.0, 1.0], [0.0, 0.0, -0.001, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    s.view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    s.materials = vec![adv::Material { base: [0.8, 0.6, 0.4, 1.0], double_sided: true, tex_normal: 0, ..adv::Material::default() }];
+    s.textures = vec![adv::TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
+    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    for (x, y) in [(0.0, 0.0), (32.0, 0.0), (32.0, 32.0), (0.0, 32.0)] {
+        s.vertices.push(adv::Vertex { pos: [x, y, 100.0], normal: [0.0, 0.0, -1.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], material: 0 });
+    }
+    s.indices = if back { vec![0, 1, 2, 0, 2, 3] } else { vec![0, 2, 1, 0, 3, 2] };
+    s.opaque_count = 6;
+    s.lights = vec![adv::Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir: [-0.6, 0.0, if back { -0.8 } else { 0.8 }],
+        color: [1.0; 3],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: -1,
+        shadow_darkness: 0.0,
+        shadow_diffusion: 0.0,
+    }];
+    s
+}
+
+#[test]
+fn gpu_matches_cpu_normal_mapped_back_faces() {
+    // Both backends reverse the whole tangent frame on a back face.
+    let Some(g) = gpu() else { return };
+    for back in [false, true] {
+        let s = normal_mapped_quad(back);
+        assert!(adv::raster::render(&s).color[16 * 32 + 16][0] > 0.05, "the quad is lit");
+        compare(&s, &g);
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_shadow_bias_on_normal_mapped_receivers() {
+    // The quad squarely faces a parallel light (geometric n·l = 1) and its normal map tilts
+    // the shading normal to n·l = 0.8. A caster 2 units in front sits between the geometric
+    // bias (1.5 texels) and the mapped one (2.4 texels), so the quad is in shadow on both
+    // backends only when the bias follows the geometric surface.
+    let Some(g) = gpu() else { return };
+    let mut s = normal_mapped_quad(false);
+    s.lights[0].dir = [0.0, 0.0, 1.0];
+    (s.lights[0].shadow, s.lights[0].shadow_darkness) = (0, 1.0);
+    s.shadows = vec![adv::ShadowMap {
+        view: [[1.0, 0.0, 0.0, -16.0], [0.0, 1.0, 0.0, -16.0], [0.0, 0.0, 1.0, 0.0]],
+        focal: 1.0,
+        ortho: true,
+        size: 64,
+        offset: 0,
+        bias: 1.5,
+        radius: 1.0,
+    }];
+    s.shadow_texels = vec![98.0; 64 * 64];
+    let c = adv::raster::render(&s).color[16 * 32 + 16];
+    assert!(c[..3].iter().all(|v| v.abs() < 1e-3), "lit through the caster {c:?}");
+    compare(&s, &g);
+}
+
+#[test]
+fn gpu_matches_cpu_with_receivers_far_off_the_shadow_maps() {
+    // Every shadow map's view moved far off the scene with a focal length that puts the
+    // receivers' map coordinates near `f32::MAX`: both backends shade them unshadowed.
+    let Some(g) = gpu() else { return };
+    let (p, cid) = scene_project();
+    for focal in [f32::MAX / 400.0, f32::MAX] {
+        let mut s = scene(&p, cid);
+        assert!(!s.shadows.is_empty());
+        for m in &mut s.shadows {
+            m.view[0][3] += 1.0e5;
+            m.focal = focal;
+        }
+        let gt = g.raster_3d(&s).expect("gpu raster");
+        assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "focal {focal}: every GPU pixel is finite");
+        compare(&s, &g);
+    }
+    // Every map's view moved 100 units along its x at focal `f32::MAX / 400`: on an
+    // orthographic map some receivers' map coordinates then lie between `f32::MAX / 8` and
+    // `f32::MAX`, finite while 8 times them, the jitter lattice, is not.
+    let mut s = scene(&p, cid);
+    for m in &mut s.shadows {
+        m.view[0][3] += 100.0;
+        m.focal = f32::MAX / 400.0;
+    }
+    let lattice_overflows = s
+        .shadows
+        .iter()
+        .filter(|m| m.ortho)
+        .any(|m| s.vertices.iter().filter_map(|vx| adv::shade::shadow_coord(m, vx.pos)).any(|(u, _, _)| u.is_finite() && !(u * 8.0).is_finite()));
+    assert!(lattice_overflows, "a receiver's map coordinate is finite and its jitter lattice is not");
+    let gt = g.raster_3d(&s).expect("gpu raster");
+    assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "light-space x 100: every GPU pixel is finite");
+    compare(&s, &g);
+}
+
 #[test]
 fn gpu_matches_cpu_wide_penumbrae() {
     // Both lights cast with wide Shadow Diffusion. Penumbrae cover much of the frame, so a

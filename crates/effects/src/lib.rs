@@ -34,10 +34,13 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
 mod matte;
+#[cfg(test)]
+mod tests_4368;
 
 mod file_cache;
 pub mod migrate;
@@ -97,7 +100,7 @@ pub use misc::{
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
-pub use stylize2::strobe_on;
+pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{four_color_jitter, four_color_softening, gen_mode};
@@ -113,7 +116,7 @@ pub use transition::{GridWipe, place_layer};
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
 pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, sub_scaling_ratio};
-pub use stylize3::{BumpLight, HexTile, bump_layer_id};
+pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
@@ -132,7 +135,7 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -546,6 +549,11 @@ pub trait EffectHost: Sync {
     /// Layer `id` of the same composition at comp time `comp_time` (seconds), like
     /// [`EffectHost::layer`] but at another time.
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {
+        None
+    }
+    /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
+    /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
+    fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
         None
     }
     /// Auxiliary 3D channels (depth, object / material IDs, normals, Cryptomatte, any named
@@ -1023,6 +1031,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("previewRegion", "Preview Region"),
     ("sampling", "Sampling"),
     ("temporalFiltering", "Temporal Filtering"),
+    // Add / Match / Remove Grain (`grain_shared`).
+    ("channelBalance", "Channel Balance"),
+    ("noiseSamplePoints", "Noise Sample Points"),
+    ("intensity", "Intensity"),
+    ("channelNoiseReduction", "Channel Noise Reduction"),
+    ("blendWithOriginal", "Blend with Original"),
+    ("colorMatching", "Color Matching"),
+    ("maskingLayer", "Masking Layer"),
     // Time: Timewarp.
     ("tuning", "Tuning"),
     ("motionBlur", "Motion Blur"),
@@ -1058,6 +1074,8 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("ground", "Ground"),
     ("geometric", "Geometric Distortion"),
     ("target", "Target Point"),
+    ("noise", "Noise"),
+    ("rotateProjection", "Rotate Projection"),
     ("simulation", "Simulation"),
     ("producer1", "Producer 1"),
     ("producer2", "Producer 2"),
@@ -1470,13 +1488,23 @@ pub const GPU_EFFECTS: &[&str] = &[
 /// Effects that can read [`EffectHost::comp_scene`] (the comp camera or the first comp light):
 /// their output changes when the camera, the lights or the layer's own transform move, so the
 /// renderer's layer cache folds the comp scene into the key for these.
-pub const READS_COMP_SCENE: &[&str] = &["ec.sim.carddance", "ec.sim.shatter", "ec.transition.cardwipe", "ec.sim.caustics", "ec.sim.ccparticleworld"];
+pub const READS_COMP_SCENE: &[&str] = &[
+    "ec.sim.carddance",
+    "ec.sim.shatter",
+    "ec.transition.cardwipe",
+    "ec.sim.caustics",
+    "ec.sim.ccparticleworld",
+    "ec.distort.ccblobbylize",
+    "ec.generate.ccgluegun",
+];
 
 /// Effects whose output depends on [`EffectCtx::time`] directly (not only through animated
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
     "ec.distort.wavewarp",
+    // Paint Beads' beads wobble with time.
+    "ec.generate.ccgluegun",
     "ec.distort.ripple",
     "ec.generate.radiowaves",
     "ec.stylize.scatter",

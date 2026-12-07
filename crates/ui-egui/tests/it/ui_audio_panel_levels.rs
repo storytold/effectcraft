@@ -1,7 +1,7 @@
 //! The Audio panel's level fields (#3227): they show the selected layer's Audio Levels at the
 //! current time, keyframes and expression included, as the Timeline does; typing into one on a
 //! keyframed property sets a key at the current time and leaves the static value alone, and with
-//! the Timeline's Link Channels on the other channel follows (#2485).
+//! the Timeline's Link Channels on (its default, #4077) the other channel follows (#2485).
 
 use effectcraft_engine::Session;
 use effectcraft_engine::project::LayerId;
@@ -51,8 +51,9 @@ fn sound_layer(s: &mut Session, levels: [f64; 2]) -> u64 {
     l
 }
 
-/// The harness with layer `l` selected and the Audio panel up.
-fn harness(mut s: Session, l: u64) -> Harness<'static, EffectcraftApp> {
+/// The harness with layer `l` selected and the Audio panel up, its Link Channels as a new project
+/// has it (on).
+fn linked_harness(mut s: Session, l: u64) -> Harness<'static, EffectcraftApp> {
     s.execute("layer.select", json!({"layers": [l]})).unwrap();
     let mut h = Harness::builder()
         .with_size(vec2(1600.0, 1000.0))
@@ -60,6 +61,16 @@ fn harness(mut s: Session, l: u64) -> Harness<'static, EffectcraftApp> {
         .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().show_panel(PanelKind::Audio);
     h.run_steps(4);
+    h
+}
+
+/// [`linked_harness`] with the channels unlinked, for tests about the fields themselves: typing
+/// or scrubbing one channel leaves the other alone.
+fn harness(s: Session, l: u64) -> Harness<'static, EffectcraftApp> {
+    let mut h = linked_harness(s, l);
+    let uid = levels(&h, l).uid;
+    h.state_mut().ui.timeline.toggle_link(uid, true);
+    h.run_steps(2);
     h
 }
 
@@ -143,17 +154,15 @@ fn static_levels_take_a_typed_value_without_a_key() {
     assert!(pr.keys.is_empty(), "no key on a static property");
 }
 
-/// With the Timeline's Link Channels on (#2485), typing into one channel moves the other by the
-/// same dB, as in the Timeline.
+/// With the Timeline's Link Channels on, as it starts (#2485, #4077), typing into one channel
+/// moves the other by the same dB, as in the Timeline.
 #[test]
 fn linked_levels_move_both_channels_by_the_same_db() {
     let mut s = Session::default();
     let l = sound_layer(&mut s, [-6.0, -12.0]);
-    let mut h = harness(s, l);
+    let mut h = linked_harness(s, l);
     let uid = levels(&h, l).uid;
-    h.state_mut().ui.timeline.toggle_link(uid, false);
-    h.run_steps(2);
-    assert!(h.state().ui.timeline.is_linked(uid, false));
+    assert!(h.state().ui.timeline.is_linked(uid, true), "linked by default");
     type_value(&mut h, LEFT, "-3");
     assert_eq!(levels(&h, l).value.components(), vec![-3.0, -9.0], "both rise 3 dB and keep their 6 dB balance");
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
@@ -295,15 +304,13 @@ fn two_scrubs_are_two_undo_steps() {
     assert!((left(&h) - first).abs() < 1e-9, "one Undo takes back the second scrub only: {start} / {first} / {second} -> {}", left(&h));
 }
 
-/// With Link Channels on, a scrub of Left moves Right by the same dB; Alt scrubs Left alone.
+/// With Link Channels on (the default), a scrub of Left moves Right by the same dB; Alt scrubs
+/// Left alone.
 #[test]
 fn a_linked_scrub_moves_both_channels_and_alt_moves_one() {
     let mut s = Session::default();
     let l = sound_layer(&mut s, [-6.0, -12.0]);
-    let mut h = harness(s, l);
-    let uid = levels(&h, l).uid;
-    h.state_mut().ui.timeline.toggle_link(uid, false);
-    h.run_steps(2);
+    let mut h = linked_harness(s, l);
     scrub_left(&mut h, Modifiers::NONE);
     let c = levels(&h, l).value.components();
     assert!(c[0] > -6.0, "the scrub raised Left: {c:?}");
@@ -330,6 +337,18 @@ fn typing_into_expression_driven_levels_sets_the_value_under_the_expression() {
     assert_eq!(levels(&h, l).value.components(), vec![-5.0, -12.0], "Left as typed, Right's own value under the expression kept");
     assert_eq!(label(&h, LEFT), db(5.0), "shown through the expression");
     assert_eq!(label(&h, RIGHT), db(-2.0));
+}
+
+/// With Link Channels on, a typed channel of expression-driven levels moves the other channel's
+/// value under the expression by the same dB as its own, so the stored balance is kept.
+#[test]
+fn typing_into_linked_expression_driven_levels_keeps_the_balance_under_the_expression() {
+    let mut s = effectcraft_host::session();
+    let l = sound_layer(&mut s, [-6.0, -12.0]);
+    s.execute("prop.setExpression", json!({"layer": l, "path": "audio/levels", "expression": "value + [10, 10]"})).unwrap();
+    let mut h = linked_harness(s, l);
+    type_value(&mut h, LEFT, "-5");
+    assert_eq!(levels(&h, l).value.components(), vec![-5.0, -11.0], "both rise 1 dB under the expression");
 }
 
 /// A narrow Audio panel (200-230 px) still shows the level fields, labelled "L" / "R", and keeps

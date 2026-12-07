@@ -336,7 +336,15 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     s.state.clip_is_keys = false;
     let comp = s.project.comp(cid).ok_or(crate::EngineError::NoComp)?;
-    let layers: Vec<Layer> = comp.layers.iter().filter(|l| ids.contains(&l.id)).cloned().collect();
+    // In selection order, not stack order: After Effects pastes the first layer selected on top.
+    let mut layers: Vec<Layer> = vec![];
+    for id in &ids {
+        if !layers.iter().any(|l| l.id == *id)
+            && let Some(l) = comp.layer(*id)
+        {
+            layers.push(l.clone());
+        }
+    }
     clear_clipboards(s);
     s.state.clipboard = layers;
     Ok(json!(s.state.clipboard.len()))
@@ -619,7 +627,9 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     let new = s.edit("Paste", None, |proj, st| {
         let mut next = proj.next_id;
         let comp = proj.comp_mut(cid).ok_or(crate::EngineError::NoComp)?;
-        let at = st.selected_layers.first().and_then(|id| comp.layers.iter().position(|l| l.id == *id)).unwrap_or(0);
+        // Above the topmost selected layer (the top of the stack without one), in copy order, as
+        // After Effects pastes: with layer 2 selected, three pasted layers become 2, 3 and 4.
+        let at = comp.layers.iter().position(|l| st.selected_layers.contains(&l.id)).unwrap_or(0);
         let mut created = vec![];
         let mut map = vec![];
         for (k, mut l) in clip.into_iter().enumerate() {
@@ -921,10 +931,7 @@ fn original_path(s: &Session) -> Option<String> {
 /// following links) whose name, and the name it links to, have a media extension the footage
 /// importer takes. Anything else (a folder or app bundle, a script, a shortcut) is refused.
 pub(crate) fn openable_original(path: &str) -> std::result::Result<(), String> {
-    let media = |p: &std::path::Path| {
-        let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
-        crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project") || matches!(ext.as_str(), "pdf" | "ai" | "eps")
-    };
+    let media = |p: &std::path::Path| crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project");
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let real = std::fs::canonicalize(path).map_err(|e| format!("cannot open “{name}”: {e}"))?;
     if !real.is_file() {
@@ -956,8 +963,24 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
         cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
-        cmd!("edit.cut", "Cut", ["Edit"], Some("Cmd+X"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, cut),
-        cmd!("edit.copy", "Copy", ["Edit"], Some("Cmd+C"), "{layers?} (keyframes, effects or shape items when they are selected)", layers_or_keys, copy),
+        cmd!(
+            "edit.cut",
+            "Cut",
+            ["Edit"],
+            Some("Cmd+X"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            cut
+        ),
+        cmd!(
+            "edit.copy",
+            "Copy",
+            ["Edit"],
+            Some("Cmd+C"),
+            "{layers?} (layers in selection order; keyframes, effects or shape items when they are selected)",
+            layers_or_keys,
+            copy
+        ),
         cmd!(
             "edit.copyWithPropertyLinks",
             "Copy with Property Links",
@@ -982,7 +1005,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste",
             ["Edit"],
             Some("Cmd+V"),
-            "{} (layers, keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
+            "{} (layers above the topmost selected layer, in copy order; keyframes at the CTI, effects, shape items into the selected shape layers, or property links / expressions)",
             has_clip,
             paste
         ),
@@ -1123,6 +1146,23 @@ mod tests {
         let r = s.execute("edit.editOriginal", json!({})).unwrap();
         assert_eq!(r["url"], url.as_str());
         assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
+    }
+
+    /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a
+    /// project file or a folder with such a name does not.
+    #[test]
+    fn edit_original_opens_vector_documents() {
+        let d = tmp("edit-original-vectors");
+        let files = ["page.pdf", "Logo.AI", "mark.Eps", "plate.epsf", "Preview.EPSI", "comp.ecproj"];
+        for f in files {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        std::fs::create_dir_all(d.join("folder.epsf")).unwrap();
+        let ok = |f: &str| super::openable_original(&d.join(f).to_string_lossy()).is_ok();
+        for f in &files[..5] {
+            assert!(ok(f), "{f}");
+        }
+        assert!(!ok("comp.ecproj") && !ok("folder.epsf") && !ok("missing.epsi"));
     }
 
     /// Only regular media files reach the system opener.
