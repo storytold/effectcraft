@@ -16,7 +16,7 @@
 //!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
-//! - `ci --tests --shard K/N`: one of N test legs' share of the tests (docs/testing.md).
+//! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -489,7 +489,12 @@ fn audio_backend() -> Result<(), String> {
 ///
 /// Each run goes ahead when an earlier one fails; the error names every run that failed.
 fn tests(shard: Option<Shard>) -> Result<(), String> {
-    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard }.run()
+    tests_plan(shard).run()
+}
+
+/// The whole workspace's tests, as `ci` runs them.
+fn tests_plan(shard: Option<Shard>) -> TestPlan {
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard }
 }
 
 pub fn has_nextest() -> bool {
@@ -517,10 +522,12 @@ pub struct TestPlan {
     pub shard: Option<Shard>,
 }
 
-/// `--shard K/N`: leg K of N that together run one gate's tests. Nextest splits its tests over the
-/// legs by name hash. The GPU library suite, which runs in one process, gets leg N to itself; the
-/// translation report and the doctests (seconds) run there too. Without the GPU suite, every leg
-/// runs a nextest share and leg N also runs the rest. Every leg works out the same split from the
+/// `--shard K/N` (or `--shard=K/N`): leg K of N that together run one gate's tests. Nextest splits
+/// its tests over the legs by name hash, `hash:K/N`. When the GPU library suite runs, it runs in one
+/// process on leg N with the translation report and the doctests (seconds), and nextest splits over
+/// legs 1 to N-1 instead, `hash:K/(N-1)`, so leg N runs no nextest tests. Without the GPU suite every
+/// leg runs a nextest share, and leg N also runs the rest. With N=1 the one leg runs everything, as an
+/// unsharded gate does (`hash:1/1` is every nextest test). Every leg works out the same split from the
 /// same plan, so any N gives each test to exactly one leg.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shard {
@@ -529,22 +536,38 @@ pub struct Shard {
     pub n: u32,
 }
 
+/// A number in `--shard`: decimal digits only, so `+2` and `-1` are refused.
+fn shard_number(t: &str) -> Option<u32> {
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) { t.parse().ok() } else { None }
+}
+
 impl Shard {
     pub fn parse(s: &str) -> Result<Shard, String> {
         let bad = || format!("--shard takes K/N with 1 <= K <= N, got `{s}`");
         let (k, n) = s.split_once('/').ok_or_else(bad)?;
-        let (k, n) = (k.parse().map_err(|_| bad())?, n.parse().map_err(|_| bad())?);
+        let (k, n) = (shard_number(k).ok_or_else(bad)?, shard_number(n).ok_or_else(bad)?);
         if k == 0 || k > n {
             return Err(bad());
         }
         Ok(Shard { k, n })
     }
 
+    /// The `--shard K/N` or `--shard=K/N` in `args`. A second one, or a `--shard` with no value, is an error.
     pub fn from_args(args: &[String]) -> Result<Option<Shard>, String> {
-        match args.iter().position(|a| a == "--shard") {
-            None => Ok(None),
-            Some(i) => Shard::parse(args.get(i + 1).ok_or("--shard needs K/N")?).map(Some),
+        let mut found = None;
+        for (i, arg) in args.iter().enumerate() {
+            let value = if arg == "--shard" {
+                args.get(i + 1).map(String::as_str).ok_or("--shard needs K/N")?
+            } else if let Some(value) = arg.strip_prefix("--shard=") {
+                value
+            } else {
+                continue;
+            };
+            if found.replace(Shard::parse(value)?).is_some() {
+                return Err("--shard given twice: pass one K/N".into());
+            }
         }
+        Ok(found)
     }
 
     /// The nextest partition this leg runs; None when the leg runs only the GPU suite and the rest.
@@ -642,14 +665,15 @@ impl TestPlan {
         c
     }
 
-    /// The commands `run` runs, for `ci --affected --dry-run`.
-    pub fn describe(&self) -> Vec<String> {
+    /// The commands `run` runs, for `ci --affected --dry-run`, or the error `run` gives instead.
+    pub fn describe(&self) -> Result<Vec<String>, String> {
+        self.check_shard()?;
         let mut v = vec![];
         if self.nextest_share().is_some() {
             v.push(shown(&self.test_command(false)));
         }
         if !self.runs_rest() {
-            return v;
+            return Ok(v);
         }
         let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
         if self.gpu_suite() {
@@ -661,14 +685,21 @@ impl TestPlan {
         if self.doctests {
             v.push(shown(&self.doctest_command(false)));
         }
-        v
+        Ok(v)
+    }
+
+    /// A shard needs nextest, which splits the tests; `cargo test` cannot, so every leg would run them all.
+    /// `describe` and `run` both check it first, so a dry run gives the error that a real run gives.
+    fn check_shard(&self) -> Result<(), String> {
+        if self.shard.is_some() && !self.nextest {
+            return Err("--shard needs cargo-nextest: cargo test cannot split the tests (install: cargo install cargo-nextest --locked)".into());
+        }
+        Ok(())
     }
 
     fn run(&self) -> Result<(), String> {
+        self.check_shard()?;
         if !self.nextest {
-            if self.shard.is_some() {
-                return Err("--shard needs cargo-nextest: cargo test cannot split the tests (install: cargo install cargo-nextest --locked)".into());
-            }
             println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
         }
         let record = unit_record();
@@ -900,7 +931,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
