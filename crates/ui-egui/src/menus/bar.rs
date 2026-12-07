@@ -9,15 +9,20 @@ fn plugins_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, clicked: &mut Optio
     if rows.is_empty() {
         return;
     }
-    ui.menu_button(crate::i18n::tr("Plugins"), |ui| {
+    let title = crate::i18n::tr("Plugins");
+    let button = ui.menu_button(title.to_string(), |ui| {
         for (id, label, _) in rows {
             let enabled = app.session.is_enabled(&id);
-            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+            let response = ui.add_enabled(enabled, egui::Button::new(label.as_str()));
+            // The automation interface lists the entry by its command id, as it does the engine's menus.
+            app.auto.add_response(&format!("menu.Plugins.{id}"), &response, &label);
+            if response.clicked() {
                 *clicked = Some((id, Value::Null));
                 ui.close();
             }
         }
     });
+    app.auto.add_response("menu.Plugins", &button.response, "Plugins");
 }
 
 /// The id under which [`menu_bar`] remembers which of its menus was open at the end of the last
