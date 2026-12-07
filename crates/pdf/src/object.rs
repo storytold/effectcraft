@@ -653,6 +653,9 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     }
     let g = |k: &str, d: f64| p.get(k).and_then(Obj::num).unwrap_or(d) as usize;
     let pred = g("Predictor", 1.0);
+    if pred == 2 {
+        return Some(tiff_undo(data, g("Colors", 1.0), g("BitsPerComponent", 8.0), g("Columns", 1.0)));
+    }
     if pred < 10 {
         return Some(data.to_vec());
     }
@@ -700,6 +703,44 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
         prev = cur;
     }
     Some(out)
+}
+
+/// TIFF predictor 2 (ISO 32000-1 §7.4.4.4): each sample adds the one a pixel to its left in the
+/// same row, modulo 2^`bpc`. Sub-byte samples are packed high bits first and each row starts on a
+/// byte boundary; depths other than 1, 2, 4, 8 and 16 bits pass through.
+fn tiff_undo(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
+    let Some(row) = columns.checked_mul(colors).and_then(|n| n.checked_mul(bpc)).and_then(|n| n.checked_add(7)).map(|n| n / 8).filter(|&n| n > 0) else {
+        return vec![];
+    };
+    let mut out = data.to_vec();
+    let step = colors * bpc / 8;
+    for r in out.chunks_mut(row) {
+        match bpc {
+            8 => {
+                for i in step..r.len() {
+                    r[i] = r[i].wrapping_add(r[i - step]);
+                }
+            }
+            16 => {
+                for i in (step..r.len().saturating_sub(1)).step_by(2) {
+                    let v = u16::from_be_bytes([r[i], r[i + 1]]).wrapping_add(u16::from_be_bytes([r[i - step], r[i - step + 1]]));
+                    r[i..i + 2].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = (1u8 << bpc) - 1;
+                // (byte, shift) of sample `s`; the padding bits after the last sample stay as they are.
+                let at = |s: usize| (s * bpc / 8, 8 - bpc - s * bpc % 8);
+                for s in colors..(r.len() * 8 / bpc).min(columns * colors) {
+                    let ((lb, ls), (cb, cs)) = (at(s - colors), at(s));
+                    let v = (r[cb] >> cs).wrapping_add(r[lb] >> ls) & mask;
+                    r[cb] = (r[cb] & !(mask << cs)) | (v << cs);
+                }
+            }
+            _ => break,
+        }
+    }
+    out
 }
 
 /// Every indirect object of a PDF file, plus the trailer dictionaries found.
