@@ -109,8 +109,10 @@ Run the full `cargo xtask ci` before a release.
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped. Without them (or a codec a check needs) those checks
   skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead. The PR gate has no ffmpeg:
-  `nightly-tests.yml` runs the export and media tests with it nightly, and the cfg(windows)
-  output-guard tests on Windows.
+  `nightly-tests.yml` runs the export and media tests with it nightly.
+- **Windows-only** (`crates/engine`): the cfg(windows) output-guard unit tests (overwrite
+  protection for drive-letter, UNC and `\\?\` paths naming a source file) compile on no Linux or
+  macOS leg; `nightly-tests.yml` runs them nightly on a Windows runner.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
