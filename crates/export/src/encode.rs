@@ -4,7 +4,7 @@
 
 use std::io::Write;
 
-use craft_media::isobmff::{Brand, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
@@ -198,8 +198,12 @@ fn field_info(fields: FieldRender) -> Option<FieldInfo> {
 
 /// Mark the frames of a QuickTime movie as interlaced when they were rendered as two fields.
 fn tag_fields(entry: &mut SampleEntry, fields: FieldRender) {
-    if let Some(v) = entry.video.as_mut() {
-        v.field_info = field_info(fields);
+    let Some(info) = field_info(fields) else { return };
+    if let CodecConfig::Unknown { raw, .. } = &mut entry.codec {
+        // A `raw ` entry is written verbatim, so its `fiel` box goes into the bytes.
+        raw.extend_from_slice(&[0, 0, 0, 10, b'f', b'i', b'e', b'l', info.fields, info.detail]);
+    } else if let Some(v) = entry.video.as_mut() {
+        v.field_info = Some(info);
     }
 }
 
