@@ -16,10 +16,11 @@
 //! - **proven** (0): at least one new or changed test passed on the head and failed on the base.
 //! - **skipped** (0): the change touches no non-test code, so there is no fix to prove.
 //! - **not proven** (1): every new or changed test that ran passed on the base, or there is none.
-//! - **inconclusive** (2): the tests do not build on the base (or on the head), or some of them did
-//!   not run. A test that needs a new function to compile may well catch the bug, but a build error
-//!   is not the asserted behaviour: the compiler output is printed for a reviewer to judge.
-//! - 3: the check itself failed (bad arguments, a git or cargo error, uncommitted changes).
+//! - **inconclusive** (2): the tests do not build on the base, or some of them did not run. A
+//!   test that needs a new function to compile may well catch the bug, but a build error is not
+//!   the asserted behaviour: the compiler output is printed for a reviewer to judge.
+//! - 3: the check itself failed (bad arguments, a git or cargo error, uncommitted changes, tests
+//!   that do not build on the head).
 //!
 //! The same tests run on the head first: a test that fails on the base but does not pass on the
 //! head (a flaky test, one that needs its own process or a GPU) proves nothing and counts as not run.
@@ -979,7 +980,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
             for l in &r.errors {
                 println!("    {l}");
             }
-            return Ok(Some((Verdict::Inconclusive, "the tests do not build on HEAD, so nothing can be compared".into())));
+            return Err(format!("the tests of {} {} do not build on HEAD, so nothing can be compared", key.0, key.1));
         }
         on_head.insert(key, r);
     }

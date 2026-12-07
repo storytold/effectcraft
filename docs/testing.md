@@ -144,10 +144,11 @@ pruned and replaced by the next run.
 - **skipped** (exit 0): the branch changes only tests and docs;
 - **not proven** (exit 1): every one that ran passes without the fix, or the branch adds no test;
 - **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
-  adds) or on `HEAD`, or some did not run (a test in a file the base lacks, a test that fails on
+  adds), or some did not run (a test in a file the base lacks, a test that fails on
   both sides). The compiler errors are printed; a reviewer judges whether the test would catch the
   bug, since a build error is not the behaviour it asserts;
-- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes).
+- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes,
+  tests that do not build on `HEAD`).
 
 `--dry-run` lists the tests it would run without building anything.
 
