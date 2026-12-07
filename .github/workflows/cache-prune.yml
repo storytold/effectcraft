@@ -32,7 +32,14 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
-          egress-policy: audit
+          # Only GitHub's REST API (the cache list and delete calls). The rest is the Ubuntu runner image's own traffic.
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+            github.com:443
       # A failed pass warns; the next run's prune deletes what it missed.
       - name: Prune replaced cache entries
         uses: storytold/craft-common-actions/actions/cache-prune@main
