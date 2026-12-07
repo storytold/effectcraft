@@ -775,6 +775,8 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Custom Layer is the last group, so its grade comes after the sharpening too.
     let custom_lut = custom_lut.as_ref();
     let lut_now = if sharpening { None } else { custom_lut };
+    // Show Mask draws the matte, not the grade: no Custom Layer on it.
+    let lut_after = if sharpening && !show_mask { custom_lut } else { None };
     map_colour(&mut b, |i, c| {
         let mut c = c;
         if let Some(m) = &mask {
@@ -839,7 +841,7 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let amount = sharpen + sec_sharpen * mask.as_ref().map(|m| m.data[i]).unwrap_or(0.0);
             let d = (luma.data[i] - blur.data[i]) * amount * 2.0;
             let mut c = c.map(|v| (v + d).max(0.0));
-            if let Some(l) = custom_lut {
+            if let Some(l) = lut_after {
                 c = l.apply(c).map(|v| v.max(0.0));
             }
             *px = premul(c, a);
