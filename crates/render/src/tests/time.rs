@@ -89,6 +89,24 @@ fn time_effects_keep_times_apart_across_a_frame_boundary() {
     assert!((a - 0.12).abs() < 0.01, "{a}");
 }
 
+/// #3396: on a stretched layer a hold still reads its own frame. The hold's layer time went to
+/// comp time and back, and both conversions truncate, so at 133.3 % the hold on frame 1 of a
+/// 30000/1001 fps layer came back one tick early and read frame 0's Hold key.
+#[test]
+fn posterize_time_holds_land_on_their_frames_on_a_stretched_layer() {
+    let rate = 30000.0 / 1001.0;
+    let (mut p, cid) = scene(Some(("ec.time.posterizetime", &[("frameRate", Value::Scalar(rate))])));
+    let comp = p.comp_mut(cid).unwrap();
+    comp.frame_rate = FrameRate::FPS_29_97;
+    let layer = &mut comp.layers[0];
+    layer.stretch = 133.3;
+    layer.props.prop_mut("masks/#1/opacity").unwrap().keys =
+        (0..30).map(|n| Keyframe::new(Tick::from_units(n * 1001, 30000), Value::Scalar(n as f64 * 4.0)).hold()).collect();
+    // Halfway through each of the layer's first 12 frames.
+    let held: Vec<i64> = (0..12).map(|n| (alpha(&render(&p, cid, (n as f64 + 0.5) / rate * 1.333, None)) * 25.0).round() as i64).collect();
+    assert_eq!(held, (0..12).collect::<Vec<i64>>());
+}
+
 #[test]
 fn echo_blends_neighbouring_frames() {
     let vals = [("echoTime", Value::Scalar(-0.1)), ("numberOfEchoes", Value::Scalar(2.0)), ("decay", Value::Scalar(0.5))];
