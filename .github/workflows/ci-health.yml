@@ -1,0 +1,68 @@
+name: CI health
+
+# Once a week, the numbers that say whether CI is healthy, as a comment on the one open "CI health"
+# issue (opened on the first run): red CI runs on main, flaky reports, pull request and merge-train
+# car gate times, and the Actions cache. It reads the Actions and issues APIs only; no code is checked out.
+on:
+  schedule:
+    - cron: "17 6 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  report:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Measure the last 7 days
+        run: |
+          set -euo pipefail
+          since=$(date -u -d '7 days ago' +%Y-%m-%d)
+          runs() { gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?created=%3E%3D$since&per_page=100$1" --paginate --jq '.workflow_runs[]'; }
+          # Minutes from start to end of the successful runs on stdin, as "p50 / p90 (n runs)".
+          times() {
+            jq -rs 'map(select(.conclusion == "success") | ((.updated_at | fromdate) - (.run_started_at | fromdate)) / 60) | sort
+              | if length == 0 then "none" else
+                "\(.[(length - 1) * 0.5 | floor] | round) / \(.[(length - 1) * 0.9 | floor] | round) min (\(length) runs)" end'
+          }
+          runs '&branch=main&event=push' > main.json
+          runs '&event=pull_request' > prs.json
+          red=$(jq -s 'map(select(.conclusion == "failure")) | length' main.json)
+          ended=$(jq -s 'map(select(.status == "completed" and .conclusion != "cancelled" and .conclusion != "skipped")) | length' main.json)
+          pr=$(jq -c 'select(.head_branch | startswith("integration-") | not)' prs.json | times)
+          car=$(jq -c 'select(.head_branch | startswith("integration-"))' prs.json | times)
+          flaky=$(gh issue list --state all --label ci-failure --search "flaky in:title updated:>=$since" --limit 500 --json title \
+            --jq 'map(select(.title | startswith("flaky: "))) | length')
+          opened=$(gh issue list --state all --label ci-failure --search "flaky in:title created:>=$since" --limit 500 --json title \
+            --jq 'map(select(.title | startswith("flaky: "))) | length')
+          cache=$(gh api "repos/$GH_REPO/actions/cache/usage" --jq '"\(.active_caches_size_in_bytes / 1e9 * 100 | round / 100) GB in \(.active_caches_count) entries (limit 10 GB)"')
+          {
+            echo "### CI health, $since to $(date -u +%Y-%m-%d)"
+            echo
+            echo "| Measure | Value |"
+            echo "|---|---|"
+            echo "| Red CI runs on main | $red of $ended |"
+            echo "| Flaky tests reported (\`flaky:\` issues updated / new) | $flaky / $opened |"
+            echo "| Pull request CI time, p50 / p90 | $pr |"
+            echo "| Merge-train car CI time, p50 / p90 | $car |"
+            echo "| Actions cache | $cache |"
+          } | tee report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Comment on the CI health issue
+        run: |
+          set -euo pipefail
+          number=$(gh issue list --state open --search '"CI health" in:title' --limit 50 --json number,title \
+            --jq 'map(select(.title == "CI health"))[0].number // empty')
+          if [ -z "$number" ]; then
+            gh issue create --title "CI health" --body "A weekly comment from .github/workflows/ci-health.yml: red main runs, flaky reports, CI times and cache use. What to do about each is in docs/ci-runbook.md."
+            number=$(gh issue list --state open --search '"CI health" in:title' --limit 50 --json number,title \
+              --jq 'map(select(.title == "CI health"))[0].number // empty')
+          fi
+          gh issue comment "$number" --body-file report.md

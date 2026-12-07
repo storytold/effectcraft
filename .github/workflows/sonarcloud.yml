@@ -20,6 +20,9 @@ concurrency:
 
 jobs:
   sonarcloud:
+    # Not on AutoCraft's merge-train cars: the car's gate is the landing check, and a coverage flake
+    # here would eject innocent PRs (docs/ci-runbook.md).
+    if: ${{ !startsWith(github.head_ref, 'integration-') }}
     # Track shared CI improvements on main.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
