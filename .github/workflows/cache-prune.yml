@@ -7,7 +7,7 @@ name: Cache prune
 # run still needs: the macOS gate's, which CI (macOS) then rebuilds from scratch.
 on:
   workflow_run:
-    workflows: [CI, CI (macOS), SonarCloud, Windows ARM64]
+    workflows: [CI, CI (macOS), SonarCloud, Windows ARM64, Nightly tests]
     types: [completed]
     branches: [main]
 
