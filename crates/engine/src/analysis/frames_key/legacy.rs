@@ -240,7 +240,14 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
     ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/maskLayer", Added::Default),
     ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/maskingMode", Added::Default),
     ("ec.noise.removegrain", "blendWithOriginal/maskingLayer/ifMaskSizeDiffers", Added::Default),
-    // #4368: Curl Noise's and Color Grading's missing After Effects controls.
+];
+
+/// More [`ADDED_SINCE_0_24`] rows (it is read with them): the controls Curl Noise and Color
+/// Grading gained in #4368, after keys were written as `frames/1` text. A `frames/1` key saved before then wrote these
+/// effects without them (and Curl Noise flat, [`REGROUPED_SINCE_0_24`]):
+/// [`before_regroup`] puts such an instance back.
+#[rustfmt::skip]
+const ADDED_SINCE_FRAMES_1: &[(&str, &str, Added)] = &[
     ("ec.noise.curlnoise", "inputNoise/source", Added::Default),
     ("ec.noise.curlnoise", "inputNoise/otherLayer", Added::Default),
     ("ec.noise.curlnoise", "inputNoise/sourceMapping", Added::Default),
@@ -287,7 +294,8 @@ const ADDED_SINCE_0_24: &[(&str, &str, Added)] = &[
     ("ec.color.lumetri", "customGrade/customLayer", Added::Default),
 ];
 
-/// The value an [`ADDED_SINCE_0_24`] parameter takes in a project saved before it existed.
+/// The value an [`ADDED_SINCE_0_24`] or [`ADDED_SINCE_FRAMES_1`] parameter takes in a project
+/// saved before it existed.
 #[derive(Clone, Copy)]
 enum Added {
     /// The parameter's default.
@@ -336,7 +344,7 @@ const REGROUPED_SINCE_0_24: &[(&str, &[Flat])] = &[
 pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     let GroupKind::Effect { effect } = &g.kind else { return format!("{g:?}") };
     let mut rows = SLIDERS_0_24.iter().filter(|r| r.0 == effect).peekable();
-    let mut added = ADDED_SINCE_0_24.iter().filter(|r| r.0 == effect).peekable();
+    let mut added = ADDED_SINCE_0_24.iter().chain(ADDED_SINCE_FRAMES_1).filter(|r| r.0 == effect).peekable();
     let regrouped = REGROUPED_SINCE_0_24.iter().find(|r| r.0 == effect).map(|r| r.1);
     let mut popups = POPUPS_0_24.iter().filter(|r| r.0 == effect).peekable();
     if rows.peek().is_none() && added.peek().is_none() && popups.peek().is_none() && regrouped.is_none() {
@@ -353,6 +361,37 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
             p.ui = ParamUi::Popup { options: options.iter().map(|o| o.to_string()).collect() };
         }
     }
+    format!("{:?}", as_saved(g, effect, layer_size, added, regrouped))
+}
+
+/// A Curl Noise or Color Grading instance as a `frames/1` key saved before #4368 wrote it: without
+/// the [`ADDED_SINCE_FRAMES_1`] controls that still hold their defaults, and a Curl Noise opened
+/// from a flat project flat again. `None` for any other effect (nothing to put back).
+pub(crate) fn before_regroup(g: &PropGroup, layer_size: [f64; 2]) -> Option<PropGroup> {
+    let GroupKind::Effect { effect } = &g.kind else { return None };
+    if !changed_since_frames_1(effect) {
+        return None;
+    }
+    let added = ADDED_SINCE_FRAMES_1.iter().filter(|r| r.0 == effect);
+    let regrouped = REGROUPED_SINCE_0_24.iter().find(|r| r.0 == effect).map(|r| r.1);
+    Some(as_saved(g.clone(), effect, layer_size, added, regrouped))
+}
+
+/// Whether instances of `effect` have changed shape since keys were first written as `frames/1`
+/// text ([`before_regroup`] has something to put back).
+pub(crate) fn changed_since_frames_1(effect: &str) -> bool {
+    ADDED_SINCE_FRAMES_1.iter().any(|r| r.0 == effect) || REGROUPED_SINCE_0_24.iter().any(|r| r.0 == effect)
+}
+
+/// `g` without the `added` parameters that still hold the value they take in a project saved
+/// before them, and with the controls of a `regrouped` effect back in their flat layout.
+fn as_saved<'a>(
+    mut g: PropGroup,
+    effect: &str,
+    layer_size: [f64; 2],
+    added: impl Iterator<Item = &'a (&'static str, &'static str, Added)>,
+    regrouped: Option<&[Flat]>,
+) -> PropGroup {
     let spec = effectcraft_effects::find(effect);
     let mut left_out = false;
     for &(_, path, was) in added {
@@ -389,7 +428,7 @@ pub(crate) fn effect_text(g: &PropGroup, layer_size: [f64; 2]) -> String {
     if let Some(flat) = regrouped.and_then(|controls| flat_layout(&g, controls)) {
         g = flat;
     }
-    format!("{g:?}")
+    g
 }
 
 fn unanimated(p: &Property) -> bool {

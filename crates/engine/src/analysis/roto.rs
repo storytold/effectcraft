@@ -224,7 +224,7 @@ fn saved_input_matches(p: &Project, comp: ItemId, layer: &Layer, uid: Uid, saved
     frames_key::key_matches(p, comp, layer, saved, |signature, era| match era {
         Era::Current => frames_key::input_key_of(signature, layer, uid),
         Era::Legacy => frames_key::legacy::input_key_of(signature, layer, uid, size()),
-    })
+    }) || frames_key::input_key_before_regroup(p, comp, layer, uid, size()).is_some_and(|k| k == saved)
 }
 
 /// Whether the imported freeze still matches the final effect stack after input sync.

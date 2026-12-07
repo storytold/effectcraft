@@ -140,6 +140,57 @@ fn legacy_roto_keys_survive_curl_noise_moving_into_groups() {
     }
 }
 
+/// [`CURL_0_24`] with the Roto Brush Input Key a `frames/1` key saved before #4368 has: the
+/// `frames/1` text of the project as saved (its Curl Noise flat, without the controls opening adds
+/// now), with the 3D Camera Tracker's stand-in solve cleared as the first edit clears it. #4368
+/// doesn't change that writer, only what opening a project does to the instance it writes.
+fn curl_with_a_frames_1_key() -> (String, String) {
+    let saved = Project::from_json(CURL_0_24).unwrap();
+    let mut cleared = saved.clone();
+    crate::analysis::camera_track::invalidate(&saved, &mut cleared);
+    let layer = cleared.comp(COMP).unwrap().layer(CLIP).unwrap();
+    let key = crate::analysis::frames_key::input_key(&cleared, COMP, layer, ROTO);
+    let mut v: serde_json::Value = serde_json::from_str(CURL_0_24).unwrap();
+    let fx = &mut v["items"]["2"]["kind"]["layers"][0]["props"]["children"];
+    let roto = fx.as_array_mut().unwrap().iter_mut().find(|c| c["match"] == "effects").unwrap()["children"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|g| g["uid"] == ROTO)
+        .unwrap();
+    let input = roto["children"].as_array_mut().unwrap().iter_mut().find(|c| c["match"] == INPUT_KEY).unwrap();
+    input["value"]["v"] = key.clone().into();
+    (v.to_string(), key)
+}
+
+/// #4368: a Roto Brush below a flat Curl Noise, keyed by the `frames/1` writer before Curl Noise
+/// moved into groups and gained controls, keeps its frozen matte after opening, edits and a save;
+/// a render-affecting change to the Curl Noise still clears it.
+#[test]
+fn frames_1_roto_keys_survive_curl_noise_moving_into_groups() {
+    let (json, key) = curl_with_a_frames_1_key();
+    let mut s = open(&json);
+    let before = saved(&s);
+    assert_eq!(before[2], ("saved frozen".into(), key.clone()));
+    // Opening moved the controls and added new ones: today's key for the stack is another.
+    let layer = s.project.comp(COMP).unwrap().layer(CLIP).unwrap();
+    assert_ne!(crate::roto::input_key(&s.project, COMP, layer, ROTO), key);
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before);
+    let mut s = open(&s.project.to_json());
+    add_to_render_queue(&mut s);
+    assert_eq!(saved(&s), before, "saved and reopened");
+
+    for (path, value) in [("effects/#4/curlNoise/curlGeneration/swirl", json!(50)), ("effects/#4/output/displacementAmount", json!(10))] {
+        s.execute_checked("prop.set", json!({"layer": CLIP.0, "path": path, "value": value})).unwrap();
+        let after = saved(&s);
+        assert_eq!(after[2].0, "", "{path} clears the frozen matte");
+        assert_ne!(after[2].1, key, "{path}");
+        s.execute_checked("edit.undo", json!({})).unwrap();
+        assert_eq!(saved(&s), before, "{path} undone");
+    }
+}
+
 /// Add Grain, Match Grain and Remove Grain as EffectCraft wrote them before #4368 gave them
 /// After Effects' missing controls (their shape is unchanged since 0.24.1).
 const GRAIN_0_24: &str = include_str!("fixtures/grain-0.24.json");
