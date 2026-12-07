@@ -42,6 +42,17 @@ fn h264_encoder() -> Option<&'static str> {
     })
 }
 
+/// Skips a check that needs `what` from ffmpeg (an encoder [`h264_encoder`] did not find),
+/// naming the real gap: ffmpeg missing altogether, or this build lacking `what`.
+#[track_caller]
+fn encoder_skip(what: &str) {
+    if have_ffmpeg() {
+        crate::ffmpeg_skip(&format!("ffmpeg has no {what}: skipping"));
+    } else {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
+    }
+}
+
 /// Run ffmpeg to produce `name` (once; written to a temp name and renamed so concurrent test
 /// processes never see a partial file). `None` when ffmpeg is unavailable.
 fn ffmpeg_fixture(name: &str, args: &[&str]) -> Option<PathBuf> {
@@ -59,7 +70,7 @@ fn try_ffmpeg_fixture(name: &str, args: &[&str]) -> Option<PathBuf> {
 
 fn ffmpeg_fixture_inner(name: &str, args: &[&str], must_succeed: bool) -> Option<PathBuf> {
     if !have_ffmpeg() {
-        eprintln!("ffmpeg not found: skipping");
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
     let out = fixtures().join(name);
@@ -75,7 +86,7 @@ fn ffmpeg_fixture_inner(name: &str, args: &[&str], must_succeed: bool) -> Option
         if must_succeed {
             panic!("ffmpeg failed for {name}");
         }
-        eprintln!("this ffmpeg build cannot make {name}: skipping");
+        crate::ffmpeg_skip(&format!("this ffmpeg build cannot make {name}: skipping"));
         return None;
     }
     if std::fs::rename(&tmp, &out).is_err() {
@@ -97,7 +108,10 @@ fn h264_video_options(enc: &str) -> Vec<&'static str> {
 fn h264_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
-    let enc = h264_encoder()?;
+    let Some(enc) = h264_encoder() else {
+        encoder_skip("H.264 encoder");
+        return None;
+    };
     let mut args: Vec<&'static str> = vec![
         "-f",
         "lavfi",
@@ -174,6 +188,7 @@ fn vp9_webm() -> Option<PathBuf> {
 fn png_sequence() -> Option<PathBuf> {
     // ffmpeg's image2 muxer writes seq_0001.png … seq_0010.png; generate into a temp dir and rename it.
     if !have_ffmpeg() {
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return None;
     }
     let dir = fixtures().join("seq");
@@ -322,7 +337,10 @@ fn h264_audio_samples() {
 fn aac_44k_mp4() -> Option<PathBuf> {
     // Made with whatever encoder this build has listed: a listed encoder can still fail at run
     // time (the hardware ones without their device), so this may skip rather than fail.
-    let enc = h264_encoder()?;
+    let Some(enc) = h264_encoder() else {
+        encoder_skip("H.264 encoder");
+        return None;
+    };
     try_ffmpeg_fixture(
         "aac_44k.mp4",
         &[
@@ -1463,6 +1481,7 @@ fn the_h264_fixture_options_fit_the_picked_encoder() {
 fn h264_bframe_route_backward_seek_cancel_color_and_draft() {
     use std::sync::atomic::AtomicBool;
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1604,6 +1623,7 @@ fn vp9_webm_route_backward_seek_cancel_and_draft() {
 #[test]
 fn draft_and_full_quality_cache_do_not_bleed() {
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(
@@ -1629,6 +1649,7 @@ fn draft_and_full_quality_cache_do_not_bleed() {
 #[test]
 fn rotated_mp4_matches_reference_orientation() {
     if h264_encoder() != Some("libx264") {
+        encoder_skip("libx264");
         return;
     }
     let Some(p) = try_ffmpeg_fixture(

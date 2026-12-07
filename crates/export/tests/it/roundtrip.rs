@@ -158,6 +158,7 @@ fn ffprobe(path: &Path) -> Option<String> {
         .args(["-v", "error", "-count_frames", "-show_entries", "stream=codec_name,width,height,nb_read_frames,pix_fmt", "-of", "compact=p=0:nk=1"])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     if !out.status.success() {
         panic!("ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
@@ -187,7 +188,7 @@ fn ffmpeg_check(path: &Path, tol: f32, trace: bool) {
         match ffmpeg_frame(path, k, trace) {
             Some(img) => check_frame(&img, k, tol),
             None => {
-                eprintln!("ffmpeg not found: skipping oracle decode");
+                crate::ffmpeg_skip("ffmpeg not found: skipping oracle decode");
                 return;
             }
         }
@@ -700,6 +701,8 @@ fn movies_carry_audio() {
             let s = String::from_utf8_lossy(&out.stdout);
             let want = if fmt == OutputFormat::H264 { "aac|48000|2" } else { "pcm_s16le|48000|2" };
             assert!(s.trim() == want, "{name}: {s}");
+        } else {
+            crate::ffmpeg_skip("ffprobe not found: skipping the audio stream check");
         }
         // Audio off.
         let om = OutputModule { audio: AudioOutput::Off, ..om };
@@ -729,7 +732,7 @@ fn movies_carry_resampled_footage_audio() {
     let d = out_dir("audio-44k");
     let clip = d.join("clip.mp4");
     let Some(enc) = h264_encoder() else {
-        eprintln!("ffmpeg has no H.264 encoder: skipping");
+        crate::ffmpeg_skip("ffmpeg has no H.264 encoder: skipping");
         return;
     };
     let made = Command::new("ffmpeg")
@@ -739,7 +742,7 @@ fn movies_carry_resampled_footage_audio() {
         .status()
         .is_ok_and(|s| s.success());
     if !made {
-        eprintln!("ffmpeg could not make the H.264 fixture: skipping");
+        crate::ffmpeg_skip("ffmpeg could not make the H.264 fixture: skipping");
         return;
     }
     let fps = FrameRate::new(30000, 1001);
@@ -818,7 +821,7 @@ fn webm_with_alpha() {
         assert!(img.get_pixel(2, 2)[3] < 20, "corner transparent");
         assert!(img.get_pixel(W / 2, H / 2)[3] > 235, "centre opaque");
     } else {
-        eprintln!("ffmpeg with libvpx not available: skipping alpha oracle");
+        crate::ffmpeg_skip("ffmpeg with libvpx not available: skipping alpha oracle");
     }
 }
 

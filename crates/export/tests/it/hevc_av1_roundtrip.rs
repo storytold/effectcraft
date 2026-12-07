@@ -114,7 +114,7 @@ fn have(tool: &str) -> bool {
 /// `codec|w|h|pix_fmt|frames` of the video stream, or `None` without ffprobe.
 fn ffprobe_video(path: &Path) -> Option<String> {
     if !have("ffprobe") {
-        eprintln!("ffprobe not found: skipping the oracle");
+        crate::ffmpeg_skip("ffprobe not found: skipping the oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -129,7 +129,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
     // container: pix_fmt and the counted frames come back unknown/N/A, describing the build
     // rather than our output. Skip the oracle, as when ffprobe is absent.
     if s.contains("|unknown|") || s.ends_with("|N/A") {
-        eprintln!("ffprobe cannot decode this codec here: skipping the oracle ({s})");
+        crate::ffmpeg_skip(&format!("ffprobe cannot decode this codec here: skipping the oracle ({s})"));
         return None;
     }
     Some(s)
@@ -138,7 +138,7 @@ fn ffprobe_video(path: &Path) -> Option<String> {
 /// Decode every frame with ffmpeg (no errors allowed) and check frames 0, 4, 5 and the last.
 fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     if !have("ffmpeg") {
-        eprintln!("ffmpeg not found: skipping the oracle decode");
+        crate::ffmpeg_skip("ffmpeg not found: skipping the oracle decode");
         return;
     }
     let dir = path.with_extension("ffmpeg");
@@ -153,7 +153,7 @@ fn ffmpeg_check(path: &Path, decoder: Option<&str>, tol: f32) {
     // Same as ffprobe: an ffmpeg without this codec's decoder cannot judge our output, so the
     // oracle skips instead of failing (the in-repo decode above already proved the frames).
     if !out.status.success() && err.contains("no decoder found") {
-        eprintln!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})");
+        crate::ffmpeg_skip(&format!("ffmpeg cannot decode this codec here: skipping the oracle decode ({err})"));
         return;
     }
     assert!(out.status.success() && err.is_empty(), "ffmpeg ({decoder:?}) failed on {}: {}", path.display(), err);
@@ -175,6 +175,7 @@ fn module(format: OutputFormat, keyint: u32) -> OutputModule {
 /// Key-frame flags of the MP4 video samples (via ffprobe), or `None` without it.
 fn ffprobe_keyframes(path: &Path) -> Option<Vec<bool>> {
     if !have("ffprobe") {
+        crate::ffmpeg_skip("ffprobe not found: skipping the key-frame oracle");
         return None;
     }
     let out = Command::new("ffprobe")
@@ -292,6 +293,8 @@ fn webm_low_bitrate_opus_modes() {
             let out =
                 Command::new("ffmpeg").args(["-v", "error", "-xerror", "-i"]).arg(&path).args(["-map", "0:a", "-f", "null", "-"]).output().expect("ffmpeg");
             assert!(out.status.success() && out.stderr.is_empty(), "{name}: {}", String::from_utf8_lossy(&out.stderr));
+        } else {
+            crate::ffmpeg_skip("ffmpeg not found: skipping the audio oracle");
         }
     }
 }
