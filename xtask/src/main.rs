@@ -588,7 +588,7 @@ impl TestPlan {
             v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
         }
         if self.includes("effectcraft-ui-egui") {
-            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --nocapture"));
+            v.push(format!("effectcraft-ui-egui lib test binary from `{build}` missing_translations_report --ignored --nocapture"));
         }
         if self.doctests {
             v.push(shown(&self.doctest_command(false)));
@@ -616,10 +616,11 @@ impl TestPlan {
             // GPU tests share one device, so reuse the selected build in one libtest process.
             runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
         }
-        // The test runs above hide a passing test's output, so the always-passing report runs again
-        // with --nocapture, from the binary already built.
         if self.includes("effectcraft-ui-egui") {
-            runs.push(lib_test_binary("effectcraft-ui-egui", &selection, record).and_then(|mut c| run(c.args(["missing_translations_report", "--nocapture"]))));
+            runs.push(
+                lib_test_binary("effectcraft-ui-egui", &selection, record)
+                    .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
+            );
         }
         if self.doctests {
             runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));

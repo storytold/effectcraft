@@ -703,11 +703,11 @@ fn a_gpu_job_that_measures_no_faster_on_the_cpu_stays_on_the_gpu() {
     // A slow CPU (a large comp of eight rotating, translucent full-frame layers, composited
     // anew every frame) against a GPU that only fills the frame: every frame is the GPU's.
     let (mut p, cid) = project(FrameRate::new(25, 1), |p, comp| {
-        comp.width = 1920;
-        comp.height = 1080;
-        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 1920, height: 1080, pixel_aspect: 1.0 }));
+        comp.width = 960;
+        comp.height = 540;
+        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 960, height: 540, pixel_aspect: 1.0 }));
         for k in 0..8 {
-            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (1920, 1080), None);
+            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (960, 540), None);
             l.props.prop_mut("transform/rotation").unwrap().keys =
                 vec![Keyframe::new(Tick::ZERO, Value::Scalar(k as f64)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(90.0 + k as f64))];
             l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);

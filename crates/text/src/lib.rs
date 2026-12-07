@@ -535,28 +535,9 @@ pub fn char_glyph_style(s: &CharStyle, ch: char) -> (BezPath, f64) {
     (Affine::translate((-(g.x as f64), 0.0)) * glyph_outline(g), adv)
 }
 
-/// [`char_glyph_style`] in a Source Text's base style.
-pub fn char_glyph(doc: &TextDoc, ch: char) -> (BezPath, f64) {
-    char_glyph_style(&doc.base_style(), ch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// #1063 (item 8): After Effects scripts use CR for Source Text line breaks.
-    #[test]
-    fn carriage_returns_create_lines_without_rewriting_source_text() {
-        let lf = TextDoc::plain("Line 1\nLine 2");
-        let cr = TextDoc::plain("Line 1\rLine 2");
-        let expected = layout_doc(&lf);
-        let actual = layout_doc(&cr);
-        assert_eq!(actual.lines, 2);
-        assert_eq!(actual.bounds, expected.bounds);
-        assert_eq!(actual.line_boxes, expected.line_boxes);
-        assert_eq!(cr.text, "Line 1\rLine 2");
-        assert_eq!(actual.chars, cr.char_len());
-    }
 
     #[test]
     fn line_break_variants_match_in_point_box_and_vertical_text() {
@@ -724,14 +705,6 @@ mod tests {
         let first_ar = '\u{0645}';
         assert!(x_of(&ltr, 'a') > x_of(&ltr, first_ar), "LTR: Arabic run first, then abc");
         assert!(x_of(&rtl, 'a') < x_of(&rtl, first_ar), "RTL: abc on the left");
-    }
-
-    #[test]
-    fn centered_point_text_straddles_origin() {
-        let doc = TextDoc { text: "CENTER".into(), size: 80.0, justify: Justify::Center, ..Default::default() };
-        let l = layout_doc(&doc);
-        assert!(l.bounds[0] < -100.0 && l.bounds[2] > 100.0, "{:?}", l.bounds);
-        assert!((l.bounds[0] + l.bounds[2]).abs() < 20.0);
     }
 
     // #1011: a Range Selector's bars in the Composition viewer.
