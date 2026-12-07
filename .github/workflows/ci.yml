@@ -24,8 +24,9 @@ concurrency:
 jobs:
   # Whether this run is a full gate. Pushes to main, the nightly run and manual runs always are; a
   # pull request is when it carries `full-ci` or changes a workspace-wide input: the paths for which
-  # `cargo xtask ci --affected` falls back to the full CI (`full_ci_reason` in xtask/src/affected.rs;
-  # keep the two lists the same).
+  # `cargo xtask ci --affected` falls back to the full CI (`FULL_CI_PATHS` in xtask/src/affected.rs),
+  # and every workspace member's manifest, whose feature and dependency edits unify across the
+  # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
   full-gate:
     uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
     with:
@@ -40,6 +41,8 @@ jobs:
         .github/workflows/ci.yml
         .cargo/*
         xtask/*
+        crates/*/Cargo.toml
+        apps/*/Cargo.toml
 
   gate:
     needs: full-gate
@@ -63,15 +66,34 @@ jobs:
       # `gpu` test group one at a time within each shard, and each shard is a runner of its own. Shard 6
       # runs the audio-backend probe, the effectcraft-gpu library suite in one process (to reuse its
       # device), the translation report and the doctests: together the rest of `cargo xtask ci --tests`.
+      #
+      # The leg that saves the cache (shard 1, on main) has CRAFT_CACHE_UNITS set: it appends the
+      # Cargo messages of its builds there, and the saved entry keeps only the units they name
+      # (actions/cache-trim, `cache-max-size`), as `cargo xtask ci` does on an unsharded leg. That
+      # includes xtask, which the setup's `cargo xtask aep-corpus` built.
+      #
+      # The shards run their tests outside xtask, so they set what `cargo xtask ci` sets on CI:
+      # EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails the GPU tests
+      # instead of skipping them.
       test-shards: >-
         ${{ (github.event_name != 'pull_request' || needs.full-gate.outputs.matched != 'false') && 6 || 0 }}
       shard-command: |
+        export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}"
+        units=${CRAFT_CACHE_UNITS:-}
+        if [ -n "$units" ]; then
+          cargo build --quiet --package xtask --bins --message-format=json-render-diagnostics >>"$units" || echo "::warning::xtask's build units are not recorded"
+        fi
         if [ "$GATE_SHARD" -lt "$GATE_SHARDS" ]; then
-          exec cargo nextest run --workspace --lib --bins --tests --no-fail-fast --partition "hash:$GATE_SHARD/$((GATE_SHARDS - 1))" -E 'not package(effectcraft-gpu)'
+          shard=(cargo nextest run --workspace --lib --bins --tests --no-fail-fast --partition "hash:$GATE_SHARD/$((GATE_SHARDS - 1))" -E 'not package(effectcraft-gpu)')
+          [ -n "$units" ] || exec "${shard[@]}"
+          # Cargo's messages go to the record, the rest of stdout passes through.
+          "${shard[@]}" --cargo-message-format json-render-diagnostics | awk -v units="$units" '/^\{"reason":/ { print >> units; next } { print; fflush() }'
+          exit
         fi
         status=0
         pkg-config --exists alsa || { echo "::error::pkg-config cannot find alsa (libasound2-dev)"; status=1; }
         tests=$(cargo test --workspace --lib --bins --tests --no-run --message-format=json-render-diagnostics) || exit
+        [ -z "$units" ] || grep '^{"reason":' <<<"$tests" >>"$units" || true
         lib() { jq -r --arg n "$1" 'select(.reason == "compiler-artifact" and .profile.test and .target.name == $n and (.target.kind | index("lib"))) | "\(.executable)\t\(.manifest_path)"' <<<"$tests" | head -n 1; }
         IFS=$'\t' read -r bin manifest <<<"$(lib effectcraft_gpu)"
         if [ -n "$bin" ]; then (cd "$(dirname "$manifest")" && "$bin") || status=$?; else echo "::error::no effectcraft-gpu lib test binary"; status=1; fi
