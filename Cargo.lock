@@ -3040,6 +3040,7 @@ name = "effectcraft-track"
 version = "0.26.0"
 dependencies = [
  "craft-mime",
+ "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-segment",
  "rayon",

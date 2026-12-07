@@ -337,13 +337,7 @@ fn options(s: &mut Session, p: &V) -> Result<V> {
     };
     let action = match str_p(p, "action") {
         None => None,
-        Some(a) => Some(match effectcraft_track::ConfidenceAction::from_name(a) {
-            Some(effectcraft_track::ConfidenceAction::Continue) => LowConfidence::Continue,
-            Some(effectcraft_track::ConfidenceAction::Stop) => LowConfidence::Stop,
-            Some(effectcraft_track::ConfidenceAction::Extrapolate) => LowConfidence::Extrapolate,
-            Some(effectcraft_track::ConfidenceAction::Adapt) => LowConfidence::Adapt,
-            None => return Err(bad("track.options", "action: continue|stop|extrapolate|adapt")),
-        }),
+        Some(a) => Some(LowConfidence::from_name(a).ok_or_else(|| bad("track.options", "action: continue|stop|extrapolate|adapt"))?),
     };
     let r = s.edit("Motion Tracker Options", None, |proj, _| {
         let g = tracker_mut(proj, cid, lid, uid)?;

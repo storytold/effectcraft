@@ -59,7 +59,7 @@ fn matte_of(img: &Image, f: impl Fn([f32; 3], f32) -> f32 + Sync) -> Plane {
 }
 
 /// Index of the largest component and the other two.
-fn primary(c: [f32; 4]) -> (usize, usize, usize) {
+pub fn primary(c: [f32; 4]) -> (usize, usize, usize) {
     if c[1] >= c[0] && c[1] >= c[2] {
         (1, 0, 2)
     } else if c[2] >= c[0] && c[2] >= c[1] {
