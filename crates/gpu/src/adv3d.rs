@@ -612,7 +612,7 @@ fn key_scene(k: &mut crate::deferred::Key, s: &Scene) {
     k.bytes(&s.indices.iter().flat_map(|i| i.to_le_bytes()).collect::<Vec<u8>>());
 }
 
-// ---------------------------------------------------------------- after the rasteriser
+// after the rasteriser
 
 /// Compute kernels of `adv3d.wgsl` (resolve, motion-blur accumulation, depth of field,
 /// encoding, compositing, wireframes) with their shared bind group layout and the placeholder

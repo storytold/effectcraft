@@ -1,4 +1,4 @@
-//! `cargo xtask ci --affected [--base REV] [--dry-run]`: the CI gates, run only for the crates a
+//! `cargo xtask ci --affected [--lint|--tests] [--base REV] [--dry-run]`: the CI gates, run only for the crates a
 //! change can affect (docs/testing.md).
 //!
 //! 1. Changed files: everything that differs from the base (default: the merge-base with `main`),
@@ -9,7 +9,7 @@
 //! 3. Affected = those packages, every package that depends on them (transitively, through
 //!    normal and build dependencies) and every package that has one of them as a dev-dependency.
 //! 4. Workspace-wide inputs (root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, the toolchain
-//!    file, `clippy.toml`, `.config/nextest.toml`) fall back to the full `cargo xtask ci`.
+//!    file, `clippy.toml`, `.config/nextest.toml`, the CI workflow) fall back to the full `cargo xtask ci`.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,6 +17,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use crate::Leg;
 
 /// A workspace package, as far as change mapping cares.
 #[derive(Debug, Clone, Default)]
@@ -43,6 +45,8 @@ pub fn full_ci_reason(path: &str) -> Option<&'static str> {
         "clippy.toml" => Some("clippy.toml changed"),
         // Test selection and required runner versions apply to the whole workspace.
         ".config/nextest.toml" => Some("nextest configuration changed"),
+        // The gate's runner packages, environment and build settings live here.
+        ".github/workflows/ci.yml" => Some("CI workflow changed"),
         _ if path.starts_with(".cargo/") => Some(".cargo/ changed"),
         _ if path.starts_with("xtask/") => Some("xtask changed"),
         _ => None,
@@ -279,9 +283,10 @@ fn first_few(files: &[String]) -> String {
     s
 }
 
-/// One CI step: label and the cargo invocation (None = an in-process check).
+/// One CI step: label, the CI leg that runs it, and the cargo invocation (None = an in-process check).
 struct Step {
     label: String,
+    leg: Leg,
     cmd: Option<Command>,
     check: Option<Box<dyn Fn() -> Result<(), String>>>,
 }
@@ -302,25 +307,40 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
 }
 
 fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
-    let mut v = vec![Step { label: "fmt".into(), cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
+    let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
-        v.push(Step { label: "audio backend".into(), cmd: None, check: Some(Box::new(crate::audio_backend)) });
+        v.push(Step { label: "audio backend".into(), leg: Leg::Both, cmd: None, check: Some(Box::new(crate::audio_backend)) });
         let n = aff.len();
-        v.push(Step { label: format!("clippy ({n})"), cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])), check: None });
+        v.push(Step {
+            label: format!("clippy ({n})"),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])),
+            check: None,
+        });
         let (has_lib, doctests) = test_targets(plan, pkgs);
         let selected: Vec<String> = aff.iter().map(|p| p.to_string()).collect();
-        v.push(Step { label: format!("tests ({n})"), cmd: None, check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))) });
+        v.push(Step {
+            label: format!("tests ({n})"),
+            leg: Leg::Tests,
+            cmd: None,
+            check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))),
+        });
     }
-    v.push(Step { label: "pdf-deps".into(), cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
-    v.push(Step { label: "lock-patches".into(), cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
-    v.push(Step { label: "layers".into(), cmd: None, check: Some(Box::new(crate::layers)) });
+    v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
+    v.push(Step { label: "lock-patches".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
+    v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)) });
     if plan.assets {
-        v.push(Step { label: "assets".into(), cmd: None, check: Some(Box::new(crate::assets)) });
+        v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)) });
     }
     let wasm: Vec<&String> = aff.iter().copied().filter(|a| crate::layer_of(a).is_some_and(|l| l <= 4) || crate::WEB_CRATES.contains(&a.as_str())).collect();
     if !wasm.is_empty() {
-        v.push(Step { label: format!("wasm ({})", wasm.len()), cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])), check: None });
+        v.push(Step {
+            label: format!("wasm ({})", wasm.len()),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])),
+            check: None,
+        });
     }
     v
 }
@@ -339,7 +359,7 @@ fn summary(times: &[(String, Duration, bool)]) {
     eprintln!("  {:<16} {:>8}", "total", fmt_dur(total));
 }
 
-pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let rev = match args.iter().position(|a| a == "--base") {
         Some(i) => Some(args.get(i + 1).map(String::as_str).ok_or("--base needs a revision")?),
@@ -358,7 +378,7 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
             return Ok(());
         }
         let t = Instant::now();
-        let r = crate::ci();
+        let r = crate::ci(part);
         summary(&[("full ci".into(), t.elapsed(), r.is_ok())]);
         return r;
     }
@@ -368,9 +388,11 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
     let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    let steps = steps(&plan, &pkgs, nextest);
+    let steps: Vec<Step> = steps(&plan, &pkgs, nextest).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
-    println!("  steps: {}{}", labels.join(", "), if plan.assets { "" } else { " (assets skipped: no asset changes)" });
+    // Only a part that runs lint steps would have run the assets check.
+    let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
+    println!("  steps: {}{assets_note}", labels.join(", "));
     if dry {
         return Ok(());
     }
@@ -467,13 +489,14 @@ mod tests {
     #[test]
     fn workspace_inputs_fall_back_to_full_ci() {
         let p = ws();
-        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml"] {
+        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml", ".github/workflows/ci.yml"] {
             let pl = plan(&files(&["crates/time/src/lib.rs", f]), &p);
             assert!(pl.full.is_some(), "{f}");
         }
         // a crate manifest is not workspace-wide
         assert_eq!(plan(&files(&["crates/time/Cargo.toml"]), &p).full, None);
         assert_eq!(full_ci_reason("docs/xtask.md"), None);
+        assert_eq!(full_ci_reason(".github/workflows/release.yml"), None);
     }
 
     #[test]
@@ -762,5 +785,10 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // without nextest: one cargo test step; an asset change adds the assets check
         let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
+        // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
+        let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
+        assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
+        assert_eq!(part(crate::Part::Lint), ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "assets", "wasm (5)"]);
+        assert_eq!(part(crate::Part::All), labels(&s));
     }
 }

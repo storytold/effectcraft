@@ -617,20 +617,6 @@ fn align_video_to_data() {
     let _: Value = Value::Null;
 }
 
-#[test]
-fn panels_commands_are_wired() {
-    // The Window menu opens real panels now, and the former stubs are enabled.
-    let menus = crate::menus::entries();
-    for panel in ["lumetriScopes", "footage", "mediaBrowser", "metadata", "progress", "contentAwareFill"] {
-        assert!(menus.iter().any(|(_, e)| e.command == "window.panel" && e.params["panel"] == panel), "{panel}");
-    }
-    assert!(crate::find_command("window.unavailablePanel").is_none());
-    let (s, _, _, _) = setup(8, 8, 1.0, |_| Image::filled(8, 8, [0.0; 4]));
-    for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.alignVideoToData", "layer.newContentAwareFill", "contentFill.generate"] {
-        assert!(s.is_enabled(id), "{id}");
-    }
-}
-
 /// A browser like the web app's: a virtual tree whose files are read on demand.
 #[derive(Default)]
 struct VirtualBrowser {

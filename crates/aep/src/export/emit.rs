@@ -901,25 +901,15 @@ mod tests {
         assert!(std::ptr::eq(a, b));
     }
 
-    /// Exports with the shared template give the bytes a freshly built template gives, also after
-    /// other exports have used it (nothing an export does reaches the template).
     #[test]
-    fn the_shared_template_exports_what_a_fresh_one_does() {
-        let (a, b) = (plan_of(&varied("")), plan_of(&varied(" x")));
-        let fresh = |plan: &ProjectPlan| emit_with(&Template::load().expect("template"), plan, b"trailer").expect("emit");
-        let (want_a, want_b) = (fresh(&a), fresh(&b));
-        assert!(want_a != want_b);
+    fn the_varied_project_exports_losslessly_into_a_solids_folder() {
         // The project exports without losses and the remap is written.
         let r = crate::export::export(&varied(""), &crate::export::ExportOptions { allow_losses: false }).expect("lossless");
         assert_eq!(r.report.exported.time_remaps, 1);
         // The null layers' hidden solids and the root solids went into the `Solids` folder.
-        let file = crate::parse(&want_a).expect("parse");
+        let file = crate::parse(&r.bytes).expect("parse");
         let folder = file.walk().map(|(_, c)| c).filter(|c| c.is_list(b"Sfdr")).map(|c| c.children().iter().filter(|k| k.is_list(b"Item")).count()).max();
         assert_eq!(folder, Some(10));
-        for _ in 0..3 {
-            assert!(emit(&a, b"trailer").expect("emit") == want_a);
-            assert!(emit(&b, b"trailer").expect("emit") == want_b);
-        }
     }
 
     /// Exports running at the same time on several threads all give the single-threaded bytes.

@@ -20,7 +20,7 @@ use effectcraft_raster::channels3d::BACKGROUND_DEPTH;
 use effectcraft_raster::{AuxChannels, Image};
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, op};
 
 pub(crate) mod matte_cache;
 
@@ -58,12 +58,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
-}
-
 /// Pack up to four aux planes (aux resolution; `None` planes are 0, alpha defaults to 1 = inside)
 /// and upload them.
 fn aux_texture(e: &mut Enc, a: &AuxChannels, planes: [Option<&[f32]>; 4]) -> Option<GpuImage> {
@@ -97,7 +91,7 @@ fn point(e: &mut Enc, p: &Params, b: GBuf, plane: &GpuImage) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- 3D Channel Extract
+// 3D Channel Extract
 
 fn channel_extract(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
     let pr = ctx.params;
@@ -146,7 +140,7 @@ fn channel_extract(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Op
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- Depth Matte / Fog 3D
+// Depth Matte / Fog 3D
 
 fn depth_plane(e: &mut Enc, b: &GBuf, a: &AuxChannels) -> Option<GpuImage> {
     let z = a.depth()?;
@@ -193,8 +187,6 @@ fn fog(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
     point(e, &p, b, &merged)
 }
 
-// ---------------------------------------------------------------- Depth of Field
-
 fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<GBuf> {
     let pr = ctx.params;
     if a.depth().is_none() {
@@ -230,7 +222,7 @@ fn depth_of_field(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Opt
     Some(GBuf { img: out, ..b })
 }
 
-// ---------------------------------------------------------------- ID Matte / IDentifier
+// ID Matte / IDentifier
 
 fn id_plane(a: &AuxChannels, which: u32) -> Option<&[f32]> {
     if which == 1 { a.material_id() } else { a.object_id() }
@@ -268,8 +260,6 @@ fn identifier(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &AuxChannels) -> Option<
     p.f[0] = [pr.f("id").round() as f32, max_id, 0.0, 0.0];
     point(e, &p, b, &plane)
 }
-
-// ---------------------------------------------------------------- Cryptomatte
 
 fn cryptomatte(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: &Arc<AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;
@@ -331,8 +321,6 @@ fn upload_plane(e: &Enc, p: &CryptoPlane) -> Option<GpuImage> {
 /// The Cryptomatte planes uploaded so far (output, width, height, bytes; tests).
 #[cfg(test)]
 pub(crate) static PLANE_UPLOADS: std::sync::Mutex<Vec<(CryptoOutput, u32, u32, usize)>> = std::sync::Mutex::new(Vec::new());
-
-// ---------------------------------------------------------------- EXtractoR
 
 fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> Option<GBuf> {
     let pr = ctx.params;

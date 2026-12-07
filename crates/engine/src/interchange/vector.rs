@@ -123,7 +123,7 @@ fn shape_items(ids: &mut Ids, s: &effectcraft_svg::Shape, m: Affine) -> Vec<Prop
 }
 
 /// Set a child property's value if present.
-fn set(g: &mut PropGroup, k: &str, v: Value) {
+pub(crate) fn set(g: &mut PropGroup, k: &str, v: Value) {
     if let Some(p) = g.get_mut(k) {
         p.value = v;
     }

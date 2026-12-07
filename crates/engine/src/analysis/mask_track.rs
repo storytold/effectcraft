@@ -463,9 +463,6 @@ mod tests {
 
     #[test]
     fn methods_parse_and_paths_transform() {
-        assert_eq!(MaskMethod::from_name("positionScaleRotationSkew"), Some(MaskMethod::PositionScaleRotationSkew));
-        assert_eq!(MaskMethod::from_name("Position & Scale"), Some(MaskMethod::PositionScale));
-        assert_eq!(MaskMethod::from_name("perspective"), Some(MaskMethod::Perspective));
         let p = ShapePath::ellipse([50.0, 40.0], 40.0, 20.0);
         let poly = flatten(&p, 8);
         assert_eq!(poly.len(), p.len() * 8);

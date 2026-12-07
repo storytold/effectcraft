@@ -368,7 +368,10 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
     println!("serving {} on http://127.0.0.1:{port}/", dir.display());
     for stream in listener.incoming().flatten() {
         let dir = dir.to_path_buf();
-        std::thread::spawn(move || {
+        // A client that connects and sends nothing gives its thread back after the timeout.
+        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(10)));
+        // Out of threads: drop this connection rather than panic the server.
+        let _ = std::thread::Builder::new().spawn(move || {
             let mut stream = stream;
             let mut line = String::new();
             let mut reader = BufReader::new(match stream.try_clone() {
@@ -385,8 +388,7 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
                 }
             }
             let path = line.split_whitespace().nth(1).unwrap_or("/").split(['?', '#']).next().unwrap_or("/").to_string();
-            let rel = if path == "/" { "index.html".to_string() } else { path.trim_start_matches('/').replace("..", "") };
-            let file = dir.join(&rel);
+            let file = served_file(&dir, &path);
             let (status, body) = match std::fs::read(&file) {
                 Ok(b) => ("200 OK", b),
                 Err(_) => ("404 Not Found", b"not found".to_vec()),
@@ -412,6 +414,13 @@ fn serve_dir(dir: &std::path::Path, port: u16) -> Result<(), String> {
         });
     }
     Ok(())
+}
+
+/// The file under `dir` a request for `path` serves: only its normal components are kept (no
+/// `..`, root, drive or empty ones), so the result stays inside `dir`.
+fn served_file(dir: &std::path::Path, path: &str) -> std::path::PathBuf {
+    let parts: Vec<&str> = path.split(['/', '\\']).filter(|c| !c.is_empty() && *c != "." && *c != ".." && !c.contains(':')).collect();
+    if parts.is_empty() { dir.join("index.html") } else { parts.iter().fold(dir.to_path_buf(), |p, c| p.join(c)) }
 }
 
 /// The guidance printed when the ALSA pkg-config package is missing. Split out so the tests can
@@ -497,10 +506,10 @@ fn tests_for(packages: &[String], nextest: bool, has_lib: bool, doctests: bool) 
         // GPU tests share one device, so reuse the selected build in one libtest process.
         runs.push(lib_test_binary("effectcraft-gpu", &selection).and_then(|mut c| run(&mut c)));
     }
-    // The test runs above hide a passing test's output, so the always-passing report runs again
-    // with --nocapture, from the binary already built.
     if includes("effectcraft-ui-egui") {
-        runs.push(lib_test_binary("effectcraft-ui-egui", &selection).and_then(|mut c| run(c.args(["missing_translations_report", "--nocapture"]))));
+        runs.push(
+            lib_test_binary("effectcraft-ui-egui", &selection).and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
+        );
     }
     if doctests {
         runs.push(run(Command::new(cargo).arg("test").args(&selection).args(["--doc", "--no-fail-fast"])));
@@ -572,20 +581,62 @@ fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, Strin
 
 type Stage = fn() -> Result<(), String>;
 
+/// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
+/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
+/// of them everything. Both run the audio backend check first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    All,
+    Lint,
+    Tests,
+}
+
+impl Part {
+    pub fn from_args(args: &[String]) -> Result<Part, String> {
+        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
+            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
+            (true, false) => Ok(Part::Lint),
+            (false, true) => Ok(Part::Tests),
+            (false, false) => Ok(Part::All),
+        }
+    }
+
+    /// Whether this part runs a step of `leg`.
+    pub fn runs(self, leg: Leg) -> bool {
+        match self {
+            Part::All => true,
+            Part::Lint => leg != Leg::Tests,
+            Part::Tests => leg != Leg::Lint,
+        }
+    }
+}
+
+/// The CI leg a gate step belongs to: `Tests` runs on `gate`, `Lint` on `lint`, `Both` on each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leg {
+    Lint,
+    Tests,
+    Both,
+}
+
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci() -> Result<(), String> {
-    let stages: [(&str, Stage); 9] = [
-        ("audio backend", audio_backend),
-        ("fmt", || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", tests),
-        ("pdf-deps", || pdf_deps::run(&root())),
-        ("lock-patches", || lock_patches::run(&root())),
-        ("layers", layers),
-        ("assets", assets),
-        ("wasm", wasm),
+fn ci(part: Part) -> Result<(), String> {
+    let stages: [(&str, Leg, Stage); 9] = [
+        ("audio backend", Leg::Both, audio_backend),
+        ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
+        ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("tests", Leg::Tests, tests),
+        ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
+        ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
+        ("layers", Leg::Lint, layers),
+        ("assets", Leg::Lint, assets),
+        ("wasm", Leg::Lint, wasm),
     ];
-    let failed: Vec<&str> = stages.iter().filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name)).collect();
+    let failed: Vec<&str> = stages
+        .iter()
+        .filter(|(_, leg, _)| part.runs(*leg))
+        .filter_map(|(name, _, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
+        .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
 
@@ -600,7 +651,12 @@ fn main() -> ExitCode {
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
-            if rest.iter().any(|a| a == "--affected") { affected::run(&root(), &rest) } else { ci() }
+            let part = Part::from_args(&rest);
+            match part {
+                Err(e) => Err(e),
+                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
+                Ok(part) => ci(part),
+            }
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -613,7 +669,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
@@ -645,5 +701,20 @@ mod tests {
     fn alsa_missing_appends_pkg_config_s_own_detail() {
         let e = audio_backend_missing_hint(Some("Package 'alsa' not found"));
         assert!(e.contains("pkg-config said: Package 'alsa' not found"), "detail lost:\n{e}");
+    }
+}
+
+#[cfg(test)]
+mod serve_tests {
+    #[test]
+    fn served_files_stay_inside_the_served_folder() {
+        let dir = std::path::Path::new("/srv/dist");
+        for p in ["/..//etc/passwd", "/....//....//etc/passwd", "//etc/passwd", "/..\\..\\x", "/C:/Windows/win.ini", "/a/../../b"] {
+            let f = super::served_file(dir, p);
+            assert!(f.starts_with(dir) && f.components().count() > dir.components().count(), "{p} -> {}", f.display());
+            assert!(!f.components().any(|c| matches!(c, std::path::Component::ParentDir)), "{p} -> {}", f.display());
+        }
+        assert_eq!(super::served_file(dir, "/"), dir.join("index.html"));
+        assert_eq!(super::served_file(dir, "/pkg/app.wasm"), dir.join("pkg").join("app.wasm"));
     }
 }
