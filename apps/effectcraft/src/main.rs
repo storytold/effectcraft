@@ -362,16 +362,11 @@ fn install_file_dialogs(app: &mut EffectcraftApp) -> Option<std::sync::mpsc::Rec
 fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
     // A Nightly session starts no external helper from an inherited environment variable: the
     // Launcher owns that session, and a stable shell's opt-in must not reach it.
-    if !stable_services() || session.helpers.is_none() || std::env::var_os("EFFECTCRAFT_HELPERS").is_none_or(|v| v != "1") {
+    if !stable_services() {
         return;
     }
-    match session.execute("effect.helpers.scan", json!({})) {
-        Ok(r) => {
-            for e in r["errors"].as_array().into_iter().flatten() {
-                log::warn!("effect helpers: {}", e.as_str().unwrap_or("error"));
-            }
-        }
-        Err(e) => log::warn!("effect helpers: {e}"),
+    for e in effectcraft_host::start_helpers_if_opted_in(session) {
+        log::warn!("effect helpers: {e}");
     }
 }
 

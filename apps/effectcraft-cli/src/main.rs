@@ -21,6 +21,7 @@
 //!     (a relative --out is relative to the working directory; --queue outputs follow the project's own settings)
 //!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
+//!     [--allow-missing-effects]  render although the project uses effects that are not installed (default: exit 1)
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
 //! effectcraft-cli render-frame --template T.ectemplate [--values V.json] [--time S] [--out F.png]
 //! effectcraft-cli render F.ecproj --queue                    render the project's Render Queue
@@ -129,6 +130,9 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            a relative --out is relative to the working directory
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
+                                           --allow-missing-effects: render although the project uses effects
+                                           that are not installed (default: exit 1 naming them; EFFECTCRAFT_HELPERS=1
+                                           starts the external effect helpers first)
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -241,6 +245,7 @@ const FLAGS: &[&str] = &[
     "--headless",
     "--keep-going",
     "--progress",
+    "--allow-missing-effects",
 ];
 
 struct Args {
@@ -538,6 +543,11 @@ fn wired_session(autosave: bool, gpu: bool) -> Result<effectcraft_engine::Sessio
         s.accel = Some(std::sync::Arc::new(g));
     } else {
         s.accel_note = Some("headless: renders on the CPU unless started with --gpu".into());
+    }
+    // `EFFECTCRAFT_HELPERS=1` starts the effect helpers as it does for the desktop app, so a
+    // project that uses their effects renders them without a scan command first.
+    for e in effectcraft_host::start_helpers_if_opted_in(&mut s) {
+        note!("effect helpers: {e}");
     }
     Ok(s)
 }
@@ -1101,6 +1111,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
             r["outputModuleSummary"].as_str().unwrap_or("")
         );
     }
+    refuse_missing_effects(&s, args)?;
     let attempted: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
     s.execute("renderQueue.render", json!({"wait": false})).map_err(err)?;
     let tty = std::io::IsTerminal::is_terminal(&std::io::stderr());
@@ -1160,6 +1171,22 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if json_out {
         emit(&json!({"rendered": results}), true);
     }
+    Ok(())
+}
+
+/// A render skips an effect nothing provides without an error: refuse that unless it is asked for.
+fn refuse_missing_effects(s: &effectcraft_engine::Session, args: &Args) -> Result<(), Failure> {
+    let missing = s.queued_missing_effects();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let list = missing.join(", ");
+    if !args.flag("--allow-missing-effects") {
+        return Err(Failure::Error(format!(
+            "render: the project uses effects that are not installed, so they would be left out: {list}. If they come from an external effect helper, set EFFECTCRAFT_HELPERS=1 to start the helpers. Effects that an After Effects import could not convert are listed here too. Pass --allow-missing-effects to render without them"
+        )));
+    }
+    note!("warning: rendering without effects that are not installed: {list}");
     Ok(())
 }
 

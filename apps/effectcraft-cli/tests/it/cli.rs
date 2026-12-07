@@ -1144,6 +1144,84 @@ solid.property("ADBE Transform Group").property("ADBE Opacity").addToMotionGraph
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #4204: a project that uses an effect nothing provides (a helper that is not started, a plug-in
+/// that is gone) renders that effect as nothing. `render` says so and exits 1 instead of
+/// finishing quietly; `--allow-missing-effects` renders anyway and warns on stderr.
+#[test]
+fn render_refuses_effects_that_are_not_installed_unless_allowed() {
+    let root = tmp("render-missing-effect");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let project = root.join("x.ecproj");
+    let p = project.to_str().unwrap();
+    ok_json(&[
+        "run",
+        "comp.new",
+        r#"{"name":"T","width":64,"height":36,"duration":1}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "effect.apply",
+        r#"{"effect":"Gaussian Blur"}"#,
+        "--empty",
+        "--save-as",
+        p,
+    ]);
+    // The same project as one made with an effect this install does not have.
+    let saved = std::fs::read_to_string(&project).unwrap();
+    assert!(saved.contains("ec.blur.gaussian"), "the saved project names the effect");
+    std::fs::write(&project, saved.replace("ec.blur.gaussian", "vendor.helper.gone")).unwrap();
+    let out = root.join("out.gif");
+    let render = |extra: &[&str]| {
+        let mut args =
+            vec!["render", "--project", p, "--format", "gif", "--start", "0", "--end", "0.1", "--resolution", "quarter", "--out", out.to_str().unwrap()];
+        args.extend_from_slice(extra);
+        bin().args(&args).arg("--json").output().unwrap()
+    };
+    let refused = render(&[]);
+    assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
+    let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
+    let error = reply["error"].as_str().unwrap();
+    assert!(error.contains("vendor.helper.gone") && error.contains("--allow-missing-effects"), "{error}");
+    assert!(!out.exists(), "a refused render writes nothing");
+    let allowed = render(&["--allow-missing-effects"]);
+    assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
+    assert!(String::from_utf8_lossy(&allowed.stderr).contains("vendor.helper.gone"), "the warning names the effect");
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// #4204: `EFFECTCRAFT_HELPERS=1` starts the effect helpers in a CLI session as it does at the
+/// desktop app's launch (`docs/external-helpers.md`). A helper that cannot start is reported on
+/// stderr, which shows the scan ran; without the variable nothing starts.
+#[test]
+fn effectcraft_helpers_starts_the_effect_helpers_in_the_cli() {
+    let root = tmp("helpers-env");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    // An explicit helper path is used whatever its name; this file is no program.
+    let broken = root.join("effectcraft-helper-broken");
+    std::fs::write(&broken, "not a program").unwrap();
+    let stderr = |opt_in: Option<&str>| {
+        let mut command = bin();
+        command
+            .args(["info", "--empty"])
+            .env("EFFECTCRAFT_CONFIG_DIR", root.join("config"))
+            .env("EFFECTCRAFT_HELPER_PATH", &broken)
+            .env_remove("EFFECTCRAFT_HELPERS");
+        if let Some(value) = opt_in {
+            command.env("EFFECTCRAFT_HELPERS", value);
+        }
+        let out = command.output().unwrap();
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stderr).into_owned()
+    };
+    assert!(!stderr(None).contains("effectcraft-helper-broken"), "no opt-in, no scan");
+    assert!(!stderr(Some("0")).contains("effectcraft-helper-broken"), "only 1 opts in");
+    let scanned = stderr(Some("1"));
+    assert!(scanned.contains("effect helpers:") && scanned.contains("effectcraft-helper-broken"), "{scanned}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Tests that make a GPU adapter, in their own module so the nextest `gpu` group can pick them
 /// by module (.config/nextest.toml).
 mod gpu_adapter {

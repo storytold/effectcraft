@@ -869,6 +869,8 @@ effectcraft-cli exec file.exportLottie '{"comp":"Main","path":"main.json","inclu
 effectcraft-cli exec file.importLottie '{"path":"anim.json"}' main.ecproj --save
 effectcraft-cli render main.ecproj --comp Main --out main.mov --format prores --progress   # progress lines on stderr for a program that reads them
 effectcraft-cli render main.ecproj --comp Main --out 'main_[#####].exr' --exr-compression piz --exr-depth half   # half-float PIZ OpenEXR frames
+EFFECTCRAFT_HELPERS=1 effectcraft-cli render main.ecproj --comp Main --out main.mov   # starts the external effect helpers first
+effectcraft-cli render main.ecproj --comp Main --out main.mov --allow-missing-effects   # renders although an effect is not installed
 ```
 
 Runs that save over the project they opened (`--save`, or `--save-as` the same file) take turns, so
@@ -878,6 +880,12 @@ the first one saved. A crash releases the lock, and the empty file left behind i
 CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run without `--save`
 don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be
 taken, the run warns on stderr and saves anyway.
+
+`render` exits 1 when the project uses an effect that is not installed, naming it, instead of leaving it out
+of the picture; effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are
+started first (`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed, so
+projects from such imports need `--allow-missing-effects`. `--allow-missing-effects` renders anyway and warns on stderr. Only `render` checks
+this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
 argument at 128 KiB). `run --args-file F` reads the same `<id> <json>` arguments one per line;

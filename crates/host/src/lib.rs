@@ -167,6 +167,24 @@ fn helper_hooks() -> Option<effectcraft_engine::HelperHooks> {
     None
 }
 
+/// Start the external effect helpers now when the user opted in with `EFFECTCRAFT_HELPERS=1`.
+/// Helpers are native programs, so only an environment variable, which writing to the settings
+/// folder can't set, starts them without a request (`docs/external-helpers.md`). The desktop app
+/// and the CLI share this. Returns what the scan reported as errors.
+pub fn start_helpers_if_opted_in(s: &mut Session) -> Vec<String> {
+    start_helpers_when(s, std::env::var_os("EFFECTCRAFT_HELPERS").is_some_and(|v| v == "1"))
+}
+
+fn start_helpers_when(s: &mut Session, opted_in: bool) -> Vec<String> {
+    if !opted_in || s.helpers.is_none() {
+        return Vec::new();
+    }
+    match s.execute("effect.helpers.scan", serde_json::json!({})) {
+        Ok(r) => r["errors"].as_array().into_iter().flatten().map(|e| e.as_str().unwrap_or("error").to_string()).collect(),
+        Err(e) => vec![e.to_string()],
+    }
+}
+
 /// Stop the external effect helpers (when the app quits).
 pub fn stop_helpers() {
     #[cfg(not(target_arch = "wasm32"))]
