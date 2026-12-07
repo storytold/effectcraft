@@ -61,7 +61,9 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 ## Affected-only CI
 
 Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
+CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the
 full `cargo xtask ci`, which is also the required check before a release and what affected mode
 falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
 tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
@@ -87,6 +89,15 @@ nextest plus doctests when installed, otherwise cargo test plus doctests. GPU te
 libtest process, and the translation report reruns with visible output when ui-egui is affected.
 The audio-backend probe runs before building affected crates.
 
+With nextest, the test build covers the whole workspace, as on main, and only the affected
+packages' tests run (a nextest `package()` filter, and a doctest name filter on their directories).
+Cargo unifies features over the packages it builds, so a package subset would turn off features other
+members' dev-dependencies enable (ui-egui's `test-support`, codec and fixture features), test the
+crates without them and rebuild them and everything above them; with main's cached build, unchanged
+crates are fresh, so the wider build costs nothing. Clippy checks only the affected packages: the
+lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
+commands.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -98,14 +109,18 @@ test policy, so they run the full CI instead and say why. Changes no crate reads
 `README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
-sources is not detected, and building a subset of packages can unify features differently from the
-whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
+sources is not detected, and without nextest `cargo test` builds only the affected packages, which can
+unify features differently from the whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
 
 Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
 rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
+On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
+appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
+binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
+build used.
 
 ## What the tests cover
 
