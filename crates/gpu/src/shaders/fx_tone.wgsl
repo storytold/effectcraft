@@ -1,6 +1,7 @@
 // GPU effects (tonal and colour correction family): see src/fx_tone.rs. Each operation mirrors
-// the CPU effect in effectcraft-effects operation for operation. Every name here is prefixed
-// `fxt_` (the family files share one module).
+// the CPU effect in effectcraft-effects operation for operation, except Levels' overflow handling
+// (see the Levels helpers in common.wgsl). Every name here is prefixed `fxt_` (the family files
+// share one module).
 
 fn fxt_straight(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
@@ -50,7 +51,8 @@ fn fxt_level(o: u32, v: f32) -> f32 {
 }
 
 fn fxt_level_restraight(q: vec4<f32>, straight: vec3<f32>) -> vec3<f32> {
-    if (q.w <= 1e-6) {
+    // Written so a NaN alpha is transparent too, as in fxt_straight and the CPU's unpremul.
+    if (!(q.w > 1e-6)) {
         return vec3<f32>(0.0);
     }
     var c = straight;

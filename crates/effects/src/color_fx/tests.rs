@@ -554,13 +554,18 @@ fn levels_exact(v: f32, settings: [f32; 5]) -> f64 {
 #[test]
 fn levels_is_exact_where_only_an_intermediate_overflows() {
     let unclipped = (false, false);
-    for (v, settings) in [
-        (f32::MAX, [0.0, 0.5, 10.0, 0.0, 1.0]),
-        (-f32::MAX, [0.0, 0.5, 10.0, 0.0, 1.0]),
-        (f32::from_bits(0x7f3f_ffff), [0.0, 0.75, 10.0, 0.0, 1.0]),
-        (0.0071313, [0.0, 0.0, 0.1, 0.0, 0.001]),
-        (0.0071313, [0.0, 0.0, 0.1, 0.0, -0.001]),
-    ] {
+    // Each case overflows `f32` in the division or the power but not in the output. 0x7f40_0000
+    // is 1.5 × 2^127, the smallest input whose quotient by 0.75 (exactly 2^128) overflows.
+    let overflowing =
+        [(f32::MAX, [0.0, 0.5, 10.0, 0.0, 1.0]), (-f32::MAX, [0.0, 0.5, 10.0, 0.0, 1.0]), (f32::from_bits(0x7f40_0000), [0.0, 0.75, 10.0, 0.0, 1.0])];
+    // Just inside `f32`: 0x7f3f_ffff / 0.75 is 2^128 − (4/3)·2^104, which rounds to `f32::MAX`,
+    // and 7131.3^10 is about 2^127.9995.
+    let near_the_limit =
+        [(f32::from_bits(0x7f3f_ffff), [0.0, 0.75, 10.0, 0.0, 1.0]), (0.0071313, [0.0, 0.0, 0.1, 0.0, 0.001]), (0.0071313, [0.0, 0.0, 0.1, 0.0, -0.001])];
+    for (v, settings) in overflowing {
+        assert!(!level_f32(v, settings, unclipped).is_finite(), "{v} {settings:?}: no intermediate overflows");
+    }
+    for (v, settings) in overflowing.into_iter().chain(near_the_limit) {
         let want = levels_exact(v, settings);
         let got = level(v, settings, unclipped);
         assert!(got.is_finite() && got.abs() < f32::MAX, "{v} {settings:?}: {got}");

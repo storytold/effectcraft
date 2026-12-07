@@ -162,6 +162,54 @@ fn levels_channel_stage_reads_a_saturated_master_back_finite() {
     }
 }
 
+/// The channel stage reads the master stage back like the CPU's `unpremul`: an alpha that is not
+/// above 1e-6, NaN included, is transparent, so the pixel comes out transparent black.
+#[test]
+fn levels_channel_stage_gives_a_nan_alpha_pixel_transparent_black() {
+    for px in levels_first_pixel(&levels_controls("red", [0.0, 1.0, 2.0, 0.0, 1.0]), [0.2, 0.3, 0.4, f32::NAN]) {
+        assert!(px.iter().all(|v| *v == 0.0), "{px:?}");
+    }
+}
+
+/// An infinite curve saturates at ±`f32::MAX`, and Clip To Output bounds it to the output range.
+#[test]
+fn levels_maps_an_infinite_pixel_like_the_cpu() {
+    let infinite = [f32::INFINITY, f32::NEG_INFINITY, 0.5, 1.0];
+    let clip_both = |prefix: &str| {
+        let id = |s: &str| if prefix.is_empty() { format!("clip{s}") } else { format!("{prefix}Clip{s}") };
+        vec![(id("ToOutputBlack"), e(1)), (id("ToOutputWhite"), e(1))]
+    };
+    for values in [[0.0, 1.0, 1.0, 0.0, 1.0], [0.0, 0.5, 10.0, 0.0, 1.0], [0.0, 0.5, 0.5, 0.0, 1.0]] {
+        for [r, g, ..] in levels_first_pixel(&levels_controls("", values), infinite) {
+            assert!(r == f32::MAX && g == -f32::MAX, "{values:?}: {r:e} {g:e}");
+        }
+        for [r, g, ..] in levels_first_pixel(&[levels_controls("", values), clip_both("")].concat(), infinite) {
+            assert!(r == 1.0 && g == 0.0, "{values:?} clipped: {r} {g}");
+        }
+        // The RGB controls at identity with clipping off, so the infinity reaches the Red stage.
+        let master = levels_controls("", [0.0, 1.0, 1.0, 0.0, 1.0]);
+        for px in levels_first_pixel(&[master, levels_controls("red", values)].concat(), infinite) {
+            assert!(px.iter().all(|v| v.is_finite()), "red {values:?}: {px:?}");
+        }
+    }
+}
+
+/// Gamma 1 maps linearly even where the normalised input exceeds `f32::MAX`: an empty input
+/// range (1e-6), a pixel of 1e33 and an output range of 1e-30 give 1e33 / 1e-6 × 1e-30.
+#[test]
+fn levels_maps_gamma_one_linearly_beyond_the_input_quotient() {
+    let (v, d, span) = (1e33f32, 1e-6f32, 1e-30f32);
+    let want = f64::from(v) / f64::from(d) * f64::from(span);
+    let master = levels_controls("", [0.0, 1.0, 1.0, 0.0, 1.0]);
+    for prefix in ["", "red"] {
+        let controls = [master.clone(), levels_controls(prefix, [0.0, 0.0, 1.0, 0.0, f64::from(span)])].concat();
+        for [r, ..] in levels_first_pixel(&controls, [v, 0.5, 0.5, 1.0]) {
+            let err = ((f64::from(r) - want) / want).abs();
+            assert!(err < 4.0 * f64::from(f32::EPSILON), "{prefix}: {r:e} vs {want:e} ({err:e})");
+        }
+    }
+}
+
 #[test]
 fn hue_saturation_ranges() {
     effect_case("ec.color.huesaturation", &[("redsHue", n(40.0)), ("bluesSaturation", n(-60.0)), ("greensLightness", n(30.0))]);

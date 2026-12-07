@@ -270,6 +270,9 @@ fn level_f32(v: f32, [ib, iw, g, ob, ow]: [f32; 5], (clip_b, clip_w): (bool, boo
     ob + (ow - ob) * levels_gamma(t, g)
 }
 
+/// The Levels curve in `f32`, or, where `f32` overflows, in `f64` clamped to ±`f32::MAX`. With
+/// clipping off a NaN input stays NaN, except on the GPU (`levels_level` in common.wgsl), which
+/// gives Output Black for it when the output range is empty.
 fn level(v: f32, settings: [f32; 5], clip: (bool, bool)) -> f32 {
     let mapped = level_f32(v, settings, clip);
     if mapped.is_finite() || v.is_nan() { mapped } else { level_beyond_f32(v, settings, clip) }
