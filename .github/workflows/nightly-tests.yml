@@ -33,10 +33,9 @@ jobs:
       # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
       dev-strip: true
       dev-debug: "0"
-      # Its own dependency-cache name, so this smaller build never replaces the gate's, and it
-      # saves no entry: one run a day would keep 1-2.5 GB of the repository's 10 GB cache budget
-      # and push out the entries pull requests restore.
-      cache-name: nightly-ffmpeg
+      # Restores main's workspace-crates entry read-only and saves nothing: one run a day would keep
+      # 1-2.5 GB of the repository's 10 GB cache budget and push out the entries pull requests restore.
+      cache-workspace-crates: true
       cache-save: false
 
   windows:
