@@ -149,6 +149,14 @@ fn run(job: CryptoProbeJob, done: Done) {
     job();
 }
 
+impl EffectcraftApp {
+    /// Whether a probe is being built (for tests: whether a click could still be made).
+    #[doc(hidden)]
+    pub fn crypto_probe_building(&self) -> bool {
+        self.crypto_probe_busy.load(Ordering::Acquire)
+    }
+}
+
 /// Whether the probe `q` needs is built; if not and `start`, start building it unless one is
 /// being built (one at a time for the app). Asking changes nothing: only a build started here
 /// supersedes another.
