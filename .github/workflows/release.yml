@@ -13,6 +13,10 @@ on:
         description: "Version override for a test run, e.g. 0.2.0-rc.1 (empty: Cargo.toml)"
         type: string
         default: ""
+      draft_only:
+        description: "Stage signed release artifacts without pushing Flatpak registry tags"
+        type: boolean
+        default: false
 
 # Each job grants its own permissions.
 permissions: {}
@@ -37,9 +41,13 @@ jobs:
     uses: storytold/craft-common-actions/.github/workflows/release.yml@main
     with:
       dry-run: ${{ github.event_name == 'schedule' }}
+      # Only an explicit manual draft stages Flatpak locally; ordinary release pushes are unchanged.
+      stage-flatpak-oci: ${{ github.event_name == 'workflow_dispatch' && inputs.draft_only }}
       app-name: effectcraft
       app-title: EffectCraft
       macos-runner: macos-15
+      # Compile each target in parallel; package and sign the resulting universal app once.
+      macos-split-build: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
     secrets:
