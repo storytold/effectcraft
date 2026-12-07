@@ -64,9 +64,6 @@ impl TrackKind {
         }
         TrackKind::ALL.into_iter().find(|k| k.id() == n || k.label().to_ascii_lowercase().replace(' ', "") == n)
     }
-    pub fn is_corner_pin(self) -> bool {
-        matches!(self, TrackKind::Affine | TrackKind::Perspective)
-    }
     /// Number of track points for this type (Transform/Stabilize: 2 with rotation or scale).
     pub fn point_count(self, rotation_or_scale: bool) -> usize {
         match self {

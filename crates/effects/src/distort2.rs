@@ -19,23 +19,16 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::distort::spec;
 use crate::generate::value_noise_linear_z;
 use crate::util::{SRC_NAMES, Src, fit_layer, layer_cover_pad, layer_rect, lerp4, map_xy, pick, premul, remap, smoothstep, src_at, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, pt, slider};
 
 fn pct(max: f64) -> ParamUi {
     slider(0.0, max, 0.0, max.min(100.0), 1)
 }
 
-// ---------------------------------------------------------------- Turbulent Displace
+// Turbulent Displace
 
 /// Fractional-octave fBm of value noise in 0..1. Evolution (`z`) is linear: with the eased z of
 /// plain value noise a few degrees of Evolution barely moved the pattern (#943).
@@ -181,8 +174,6 @@ fn turbulent_displace(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Displacement Map
-
 fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let hs = src_at(ctx.params.e("useForHorizontal"));
     let vs = src_at(ctx.params.e("useForVertical"));
@@ -252,8 +243,6 @@ fn displacement_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Optics Compensation
-
 fn optics_compensation(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let fov = ctx.params.f("fieldOfView").clamp(0.0, 179.0).to_radians();
     if fov < 1e-6 {
@@ -317,8 +306,6 @@ fn optics_compensation(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Magnify
 
 fn magnify(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let square = ctx.params.e("shape") == 1;
@@ -417,7 +404,7 @@ const MAGNIFY_MODE_NAMES: [&str; 18] = [
     "Luminosity",
 ];
 
-// ---------------------------------------------------------------- grid rasteriser
+// grid rasteriser
 
 type Pt = (f64, f64);
 
@@ -490,18 +477,19 @@ pub fn parse_mesh(s: &str) -> Vec<(f64, f64)> {
         .collect()
 }
 
-fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
+pub fn mesh_grid(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> Option<(usize, usize, Vec<Pt>, Vec<Pt>)> {
+    let to_px = |p: [f64; 2]| (p[0] * scale + offset[0], p[1] * scale + offset[1]);
     let rows = ctx.params.f("rows").round().clamp(1.0, 31.0) as usize;
     let cols = ctx.params.f("columns").round().clamp(1.0, 31.0) as usize;
     let q = ctx.params.f("quality").round().clamp(1.0, 10.0) as usize;
     let offs = parse_mesh(ctx.params.s("mesh"));
     if offs.len() != (rows + 1) * (cols + 1) || offs.iter().all(|o| o.0 == 0.0 && o.1 == 0.0) {
-        return b;
+        return None;
     }
     let (lw, lh) = (ctx.layer_size[0], ctx.layer_size[1]);
     let vert = |i: usize, j: usize| {
         let o = offs[j * (cols + 1) + i];
-        b.to_px([i as f64 / cols as f64 * lw + o.0, j as f64 / rows as f64 * lh + o.1])
+        to_px([i as f64 / cols as f64 * lw + o.0, j as f64 / rows as f64 * lh + o.1])
     };
     let (nx, ny) = (cols * q, rows * q);
     let mut dest = Vec::with_capacity((nx + 1) * (ny + 1));
@@ -514,14 +502,19 @@ fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let x = (p00.0 * (1.0 - u) + p10.0 * u) * (1.0 - v) + (p01.0 * (1.0 - u) + p11.0 * u) * v;
             let y = (p00.1 * (1.0 - u) + p10.1 * u) * (1.0 - v) + (p01.1 * (1.0 - u) + p11.1 * u) * v;
             dest.push((x, y));
-            srcp.push(b.to_px([gi as f64 / nx as f64 * lw, gj as f64 / ny as f64 * lh]));
+            srcp.push(to_px([gi as f64 / nx as f64 * lw, gj as f64 / ny as f64 * lh]));
         }
     }
+    Some((nx, ny, dest, srcp))
+}
+
+fn mesh_warp(ctx: &EffectCtx, mut b: Buf) -> Buf {
+    let Some((nx, ny, dest, srcp)) = mesh_grid(ctx, b.offset, b.scale) else { return b };
     b.img = grid_warp(&b.img, b.img.width, b.img.height, nx, ny, &dest, &srcp);
     b
 }
 
-// ---------------------------------------------------------------- Bezier Warp
+// Bezier Warp
 
 fn bez(p0: [f64; 2], p1: [f64; 2], p2: [f64; 2], p3: [f64; 2], t: f64) -> [f64; 2] {
     let u = 1.0 - t;
@@ -568,7 +561,7 @@ pub fn bezier_grid(ctx: &EffectCtx, offset: [f64; 2], scale: f64) -> (usize, Vec
     (n, dest, srcp)
 }
 
-// ---------------------------------------------------------------- Two-Point Bend
+// Two-Point Bend
 
 fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let mut beta = ctx.params.f("bend").to_radians();
@@ -630,7 +623,7 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Lens Distortion
+// Lens Distortion
 
 fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
@@ -652,8 +645,6 @@ fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Page Curl
 
 /// Page Curl corner drag: where the fold line sits, measured from the dragged point toward the
 /// corner `len` pixels away, so that the corner lands on the dragged point once the page wraps
@@ -770,7 +761,7 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Scaled Tiles / Tile Grid
+// Scaled Tiles / Tile Grid
 
 fn cc_tiler(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = (ctx.params.f("scale") / 100.0).max(0.001);

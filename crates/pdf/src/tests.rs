@@ -340,6 +340,42 @@ fn predictor_overflow_and_empty_rows_decode_to_nothing() {
     ] {
         assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 12 {parms} >> >>"), &raw, 16), Some(vec![]));
     }
+    for parms in [format!("/Columns {} /Colors 2 /BitsPerComponent 8", usize::MAX), "/Columns 0".into()] {
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(vec![]));
+    }
+}
+
+#[test]
+fn predictor_2_keeps_short_rows_and_wide_columns() {
+    // A row longer than the data, and a short last row, are undone as far as they go.
+    for (parms, data, expected) in [("/Columns 1000000000000000", vec![1, 2, 3], vec![1, 3, 6]), ("/Columns 2", vec![10, 20, 30], vec![10, 30, 30])] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(expected));
+    }
+}
+
+#[test]
+fn predictor_2_undoes_sub_byte_samples() {
+    // Samples are packed high bits first, add the sample a pixel to the left modulo 2^bpc, and
+    // every row starts on a byte boundary; the padding bits after a row's last sample stay.
+    for (parms, data, expected) in [
+        // 1 bit, 3 columns: differences 1 1 0 → 1 0 0, padding bit 1 kept; two rows.
+        ("/BitsPerComponent 1 /Columns 3", vec![0b1100_0001, 0b1100_0000], vec![0b1000_0001, 0b1000_0000]),
+        // 1 bit, RGB, 3 columns (9 bits): 101 111 011 → 101 010 001.
+        ("/BitsPerComponent 1 /Colors 3 /Columns 3", vec![0b1011_1101, 0b1000_0000], vec![0b1010_1000, 0b1000_0000]),
+        // 2 bits, 3 columns: 3 3 2 → 3 2 0.
+        ("/BitsPerComponent 2 /Columns 3", vec![0b1111_1000], vec![0b1110_0000]),
+        // 2 bits, RGB, 2 columns (12 bits): 1 2 3 3 3 1 → 1 2 3 0 1 0.
+        ("/BitsPerComponent 2 /Colors 3 /Columns 2", vec![0b0110_1111, 0b1101_0000], vec![0b0110_1100, 0b0100_0000]),
+        // 4 bits, 3 columns, two rows: F 2 3 → F 1 4, and 1 1 1 → 1 2 3.
+        ("/BitsPerComponent 4 /Columns 3", vec![0xF2, 0x30, 0x11, 0x10], vec![0xF1, 0x40, 0x12, 0x30]),
+        // 4 bits, RGB, 2 columns: 1 2 3 F F F → 1 2 3 0 1 2.
+        ("/BitsPerComponent 4 /Colors 3 /Columns 2", vec![0x12, 0x3F, 0xFF], vec![0x12, 0x30, 0x12]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected), "{parms}");
+    }
 }
 
 #[test]
@@ -420,10 +456,23 @@ fn ascii85_and_hex_outputs_are_bounded() {
 
 #[test]
 fn predictors_and_normal_lzw_decode_within_limit() {
-    for predictor in [1, 12] {
-        let (data, expected) = if predictor == 12 { (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]) } else { (vec![10, 20], vec![10, 20]) };
+    for predictor in [1, 2, 12] {
+        let (data, expected) = match predictor {
+            12 => (vec![0, 10, 20, 2, 1, 2], vec![10, 20, 11, 22]),
+            2 => (vec![10, 20], vec![10, 30]),
+            _ => (vec![10, 20], vec![10, 20]),
+        };
         let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
         let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor {predictor} /Columns 2 >> >>");
+        assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
+    }
+    // TIFF differences restart each row, step by whole pixels, and carry across 16-bit samples.
+    for (parms, data, expected) in [
+        ("/Colors 3 /Columns 2", vec![1, 2, 3, 10, 20, 30, 5, 5, 5, 255, 1, 0], vec![1, 2, 3, 11, 22, 33, 5, 5, 5, 4, 6, 5]),
+        ("/BitsPerComponent 16 /Columns 2", vec![1, 255, 0, 2], vec![1, 255, 2, 1]),
+    ] {
+        let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
+        let dict = format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>");
         assert_eq!(bounded_filter(&dict, &raw, data.len()), Some(expected));
     }
     for early in [false, true] {

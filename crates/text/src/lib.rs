@@ -535,11 +535,6 @@ pub fn char_glyph_style(s: &CharStyle, ch: char) -> (BezPath, f64) {
     (Affine::translate((-(g.x as f64), 0.0)) * glyph_outline(g), adv)
 }
 
-/// [`char_glyph_style`] in a Source Text's base style.
-pub fn char_glyph(doc: &TextDoc, ch: char) -> (BezPath, f64) {
-    char_glyph_style(&doc.base_style(), ch)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
