@@ -1,5 +1,5 @@
-//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Adobe Premiere Pro Project /
-//! Timeline Interchange… and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
+//! Premiere Pro interop (`effectcraft-interchange`): File ▸ Import ▸ Timeline Interchange File…
+//! and File ▸ Export ▸ Adobe Premiere Pro Project…, through the public
 //! interchange formats Premiere reads and writes. Export writes Final Cut Pro XML (`.xml`) by
 //! default, which Premiere Pro imports (File ▸ Import); FCPXML, OpenTimelineIO and EDL on request.
 //! The native `.prproj` format has no public specification and is not read or written.
@@ -292,7 +292,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
             "file.importTimeline",
-            "Adobe Premiere Pro Project...",
+            "Timeline Interchange File...",
             ["File", "Import"],
             None,
             "{path (.xml Final Cut Pro XML from Premiere Pro or .fcpxml .otio .edl .aaf .omf), format?: auto|xml|fcpxml|otio|edl|aaf|omf, edlFrameRate?: number}",

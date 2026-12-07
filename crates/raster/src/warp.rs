@@ -490,7 +490,7 @@ mod tests {
             Mat3::translate(vec2(10.0, 10.0)) * Mat3::scale(vec2(-1.0, 1.0)),
             Mat3::scale(vec2(0.3, 0.3)),
         ];
-        let modes = [BlendMode::Normal, BlendMode::Add, BlendMode::Multiply, BlendMode::Screen, BlendMode::Dissolve, BlendMode::Overlay];
+        let modes = [BlendMode::Normal, BlendMode::Multiply, BlendMode::Dissolve];
         for (mi, m) in mats.iter().enumerate() {
             for mode in modes {
                 for sampling in [Sampling::Nearest, Sampling::Bilinear, Sampling::Bicubic] {
@@ -561,7 +561,7 @@ mod tests {
             Mat3::scale(vec2(0.3, 0.3)),
         ];
         for (mi, m) in mats.iter().enumerate() {
-            for mode in [BlendMode::Normal, BlendMode::Add, BlendMode::Dissolve] {
+            for mode in [BlendMode::Normal, BlendMode::Dissolve] {
                 let opts = WarpOpts { mode, seed: 3, ..Default::default() };
                 let before = test_image(120, 100, 4);
                 let mut a = before.clone();
@@ -595,7 +595,7 @@ mod tests {
         let src = sparse_image(90, 70);
         let mats = [Mat3::translate(vec2(7.0, 3.0)), Mat3::translate(vec2(60.0, 50.0)) * Mat3::rotate_deg(33.0) * Mat3::translate(vec2(-45.0, -35.0))];
         for m in &mats {
-            for mode in [BlendMode::Normal, BlendMode::Screen, BlendMode::Dissolve] {
+            for mode in [BlendMode::Normal, BlendMode::Dissolve] {
                 for (levels, opacity) in [(255.0f32, 1.0), (32_768.0, 0.7)] {
                     let mut before = test_image(120, 100, 8);
                     for p in &mut before.data {

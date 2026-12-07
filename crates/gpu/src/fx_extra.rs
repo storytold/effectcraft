@@ -7,7 +7,7 @@
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, f4, gaussian_blur, run};
 
 /// Compute entry points in `fx_extra.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxe_circle", "fxe_ellipse", "fxe_iris", "fxe_alpha", "fxe_bevel_alpha", "fxe_bevel_edges"];
@@ -35,19 +35,7 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel over the buffer.
-fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&crate::context::GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
-    let out = e.scratch(b.img.width, b.img.height);
-    e.pixels(entry, p, &b.img, aux, &out, data);
-    b.img = out;
-    Some(b)
-}
-
-fn f4(v: [f64; 4]) -> [f32; 4] {
-    v.map(|x| x as f32)
-}
-
-// ---------------------------------------------------------------- Circle (generate::circle)
+// Circle (generate::circle)
 
 fn circle(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -81,7 +69,7 @@ fn circle(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fxe_circle", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Ellipse (generate2::ellipse)
+// Ellipse (generate2::ellipse)
 
 fn ellipse(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -100,7 +88,7 @@ fn ellipse(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fxe_ellipse", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Iris Wipe (transition::iris_wipe)
+// Iris Wipe (transition::iris_wipe)
 
 fn iris_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -130,7 +118,7 @@ fn iris_wipe(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fxe_iris", &p, b, None, Some(&buf))
 }
 
-// ---------------------------------------------------------------- Bevels (perspective.rs)
+// Bevels (perspective.rs)
 
 /// perspective::light_dir.
 fn light_dir(angle_deg: f64, elevation_deg: f64) -> [f64; 3] {
@@ -176,7 +164,7 @@ fn bevel_edges(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, "fxe_bevel_edges", &p, b, None, None)
 }
 
-// ---------------------------------------------------------------- Gaussian Blur (Legacy) (obsolete.rs)
+// Gaussian Blur (Legacy) (obsolete.rs)
 
 fn gaussian_legacy(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let s = ctx.params.f("blurriness").max(0.0) * 0.5 * b.scale;
