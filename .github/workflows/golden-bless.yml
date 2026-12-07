@@ -78,7 +78,8 @@ jobs:
           set -euo pipefail
           for leg in legs/*; do echo "$leg: $(paste -sd ' | ' "$leg/runner.txt")"; done
           echo "Distinct CPU models: $(cat legs/*/runner.txt | grep -vi glibc | sort -u | wc -l)"
-          first="$(ls -d legs/* | head -n 1)"
+          legs=(legs/*)
+          first="${legs[0]}"
           status=0
           for leg in legs/*; do
             diff -r -x runner.txt "$first" "$leg" || status=1
