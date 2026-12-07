@@ -488,9 +488,7 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s_contrast = sec("correction/contrast", 0.0) / 100.0;
     let s_sharpen = sec("correction/sharpen", 0.0) / 100.0;
     let s_sat = sec("correction/saturation", 100.0) / 100.0;
-    // Wrap in f64: as f32, a large angle loses the fraction of a turn it adds.
-    let hue_deg = pr.get("hslSecondary/correction/hueShift").map(Value::as_f64).unwrap_or(0.0);
-    let s_hue = if hue_deg.is_finite() { ((hue_deg.rem_euclid(360.0) / 360.0) as f32).rem_euclid(1.0) } else { 0.0 };
+    let s_hue = hsl_hue_shift(pr);
     let s_wheel = pr.get("hslSecondary/correction/correctionWheel").map(|v| tint_offset(v.as_color())).unwrap_or([0.0; 3]);
     let show_mask = pr.b("hslSecondary/key/showMask");
     let sec_active =
@@ -712,6 +710,17 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
+/// Color Grading's HSL Secondary Hue Shift (an EffectCraft extra).
+pub(crate) const HSL_HUE_SHIFT: &str = "hslSecondary/correction/hueShift";
+
+/// The Hue Shift the render applies, as a fraction of a turn in 0..1: 0 for whole turns and
+/// non-finite values. Wrapped in f64, because as f32 a large angle loses the fraction of a turn
+/// it adds. GPU eligibility (`catalog::gpu_supported`) reads it too, so whole turns stay there.
+pub(crate) fn hsl_hue_shift(params: &crate::Params) -> f32 {
+    let deg = params.get(HSL_HUE_SHIFT).map(Value::as_f64).unwrap_or(0.0);
+    if deg.is_finite() { ((deg.rem_euclid(360.0) / 360.0) as f32).rem_euclid(1.0) } else { 0.0 }
+}
+
 pub fn specs() -> Vec<EffectSpec> {
     let grey = || col(0.5, 0.5, 0.5);
     // After Effects' valid ranges (a value past the slider's drag range is still kept: .aep
@@ -808,7 +817,7 @@ pub fn specs() -> Vec<EffectSpec> {
         p("hslSecondary/correction/sharpen", "Sharpen", num(0.0), bipolar()),
         p("hslSecondary/correction/saturation", "Saturation", num(100.0), sat()),
         // Not in After Effects: turns the keyed hue (an EffectCraft extra, last in Correction).
-        p("hslSecondary/correction/hueShift", "Hue Shift", num(0.0), ParamUi::Angle),
+        p(HSL_HUE_SHIFT, "Hue Shift", num(0.0), ParamUi::Angle),
         p("vignette/vignetteAmount", "Amount", num(0.0), slider(-5.0, 5.0, -5.0, 5.0, 2)),
         p("vignette/vignetteMidpoint", "Midpoint", num(50.0), pct()),
         p("vignette/vignetteRoundness", "Roundness", num(0.0), bipolar()),

@@ -3,7 +3,7 @@
 
 use effectcraft_keyframe::Value;
 
-use crate::tests::{c, effect_case, n};
+use crate::tests::{c, effect_case, effect_direct, n};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -174,5 +174,16 @@ fn key_light() {
     );
     for view in [1, 2, 4, 7, 9] {
         effect_case("ec.keying.keylight", &[screen.clone(), ("view", e(view)), ("screenMatte/screenShrinkGrow", n(1.0)), ("screenMatte/replaceMethod", e(1))]);
+    }
+}
+
+/// Color Grading's Hue Shift renders whole turns as no shift, so they stay on the GPU kernel
+/// (an adjustment layer would otherwise read the frame back for an equivalent setting).
+#[test]
+fn lumetri_whole_turn_hue_shift_stays_on_the_gpu() {
+    for deg in [360.0, -360.0, 720.0] {
+        for adjustment in [false, true] {
+            effect_direct("ec.color.lumetri", &[("hslSecondary/correction/hueShift", n(deg))], adjustment);
+        }
     }
 }

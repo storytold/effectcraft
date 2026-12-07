@@ -131,10 +131,13 @@ pub fn gpu_supported(id: &str, ctx: &crate::EffectCtx) -> bool {
     }
     let Some((_, controls)) = CPU_ONLY_CONTROLS.iter().find(|(e, _)| *e == id) else { return true };
     let Some(spec) = crate::find(id) else { return true };
-    spec.params
-        .iter()
-        .filter(|ps| controls.iter().any(|c| if c.ends_with('/') { ps.id.starts_with(c) } else { ps.id == *c }))
-        .all(|ps| ctx.params.get(ps.id).is_none_or(|v| *v == crate::default_value(ps, ctx.layer_size)))
+    spec.params.iter().filter(|ps| controls.iter().any(|c| if c.ends_with('/') { ps.id.starts_with(c) } else { ps.id == *c })).all(|ps| {
+        // A Hue Shift of whole turns renders as none (`color3::hsl_hue_shift`).
+        if ps.id == crate::color3::HSL_HUE_SHIFT {
+            return crate::color3::hsl_hue_shift(ctx.params) == 0.0;
+        }
+        ctx.params.get(ps.id).is_none_or(|v| *v == crate::default_value(ps, ctx.layer_size))
+    })
 }
 
 /// Implementation status of effect `id` (`Implemented` or `Partial: …`).
@@ -242,6 +245,11 @@ mod tests {
         };
         assert!(ok("ec.color.lumetri", &[]));
         assert!(!ok("ec.color.lumetri", &[("hslSecondary/correction/saturation", Value::Scalar(50.0))]));
+        // A Hue Shift of whole turns renders as no shift, so it stays on the GPU; any other angle doesn't.
+        for deg in [360.0, -360.0, 720.0] {
+            assert!(ok("ec.color.lumetri", &[("hslSecondary/correction/hueShift", Value::Scalar(deg))]), "{deg}");
+        }
+        assert!(!ok("ec.color.lumetri", &[("hslSecondary/correction/hueShift", Value::Scalar(120.0))]));
         assert!(!ok("ec.noise.addgrain", &[("preset", Value::Enum(2))]));
         // #1195: CC Particle World's motion trails (shutter samples) render on the CPU.
         {
