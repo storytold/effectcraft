@@ -146,6 +146,42 @@ appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU
 binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
 build used.
 
+## A bug fix's test fails without the fix
+
+`cargo xtask red-check [--base REV] [--dry-run] [--share-target]` (also `--base=REV`) checks that a fix's new or
+changed tests catch the bug. On a temporary worktree of the base tree (the merge-base of REV,
+default `origin/main`, and `HEAD`) it replaces the test code with the branch's: files under a
+`tests/` directory or named `tests.rs`, module files declared only for tests (`#[cfg(test)] mod
+x;`) and the modules below them, and in other Rust files every `#[cfg(test)]` item of a module
+(test modules and test-only hooks, at the top of the file or inside an inline `mod`, which it goes
+back into on the base). A `#[cfg(test)]` field, method or statement inside other code stays with
+that code. The rest of the code stays as on the base. It runs only the `#[test]`
+functions the branch adds or changes (attributes count, whitespace does not; a test a local macro
+generates is named by the first identifier of the call), each test binary on its own and by its
+exact path, first on `HEAD` and then on that tree, and prints how each did. `HEAD` and the base
+tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
+workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
+the next build of the checkout would take the base tree's as up to date. `--share-target` builds
+the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
+there afterwards (a CI job). The checkout
+must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
+pruned and replaced by the next run.
+
+- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix, a crash of
+  its test process included (one that fails on both, a flaky or isolation-sensitive test, counts
+  as not run);
+- **skipped** (exit 0): the branch changes only tests and docs;
+- **not proven** (exit 1): every one that ran passes without the fix, or the branch adds no test;
+- **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
+  adds), or some did not run (a test in a file the base lacks, a test that fails on
+  both sides). The compiler errors are printed; a reviewer judges whether the test would catch the
+  bug, since a build error is not the behaviour it asserts;
+- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes,
+  tests that do not build on `HEAD`).
+
+`--dry-run` lists the tests it would run without building anything.
+
 ## What the tests cover
 
 - **Engine commands** (`crates/engine/src/tests*.rs`): every command family, including undo and
