@@ -156,6 +156,15 @@ fn presets_apply_render_and_round_trip() {
     let b = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(1.0), opts));
     let c = cov(&s.render(cid, effectcraft_time::Tick::from_seconds_f64(3.0), opts));
     assert!(a < b && b < c, "{a} {b} {c}");
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    let layer = &s.active_comp().unwrap().layers[0];
+    let st = layer.props.prop("text/sourceText").unwrap();
+    assert!(st.has_expression(), "typewriterCursor sets sourceText expression");
+    assert_eq!(layer.props.group("text/animators/#1").unwrap().prop("selectors/rangeSelector/start").unwrap().keys.len(), 2);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert!(!s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap().has_expression());
+    s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "Typewriter"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "wiggly"})).unwrap();
     s.execute("layer.addTextSelector", json!({"layer": t, "kind": "expression"})).unwrap();
     s.execute("layer.enablePerChar3D", json!({"layer": t})).unwrap();
@@ -173,6 +182,7 @@ fn presets_apply_render_and_round_trip() {
 fn cached_text_presets_keep_the_catalog_and_application_independent() {
     let expected = [
         ("typewriter", "Typewriter"),
+        ("typewriterCursor", "Typewriter with Blinking Cursor"),
         ("fadeUpCharacters", "Fade Up Characters"),
         ("bounceInWords", "Bounce In Words"),
         ("trackingIn", "Tracking In"),

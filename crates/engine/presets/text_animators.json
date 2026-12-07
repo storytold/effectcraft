@@ -21,6 +21,37 @@
       ]
     },
     {
+      "id": "typewriterCursor",
+      "name": "Typewriter with Blinking Cursor",
+      "description": "Characters appear one at a time followed by a blinking cursor.",
+      "expr": {
+        "text/sourceText": "var chars = Array.from(String(value));\nvar p = 100;\nvar tEnd = 0;\ntry {\n  var st = thisLayer.text.animators(\"Typewriter Cursor\").selectors(\"Range Selector 1\").start;\n  p = st.value;\n  if (st.numKeys > 0) tEnd = st.key(st.numKeys).time;\n} catch (e) {}\nvar n = Math.floor(chars.length * clamp(p, 0, 100) / 100);\nvar blink = ((((time - tEnd) % 1) + 1) % 1) < 0.5 ? \"|\" : \"\";\nvar cursor = n < chars.length ? \"|\" : blink;\nvar cursorColor = thisLayer.text.animators(\"Cursor Color\").properties(\"Fill Color\").value;\ntext.sourceText.style.setText(cursor, n).setFillColor(cursorColor, n, 1)"
+      },
+      "animators": [
+        {
+          "name": "Typewriter Cursor",
+          "properties": {},
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "advanced/smoothness": 0 },
+              "keys": { "start": [[0, 0], [2, 100]] }
+            }
+          ]
+        },
+        {
+          "name": "Cursor Color",
+          "properties": { "fillColor": [1, 1, 1, 1] },
+          "selectors": [
+            {
+              "kind": "range",
+              "set": { "start": 0, "end": 0 }
+            }
+          ]
+        }
+      ]
+    },
+    {
       "id": "fadeUpCharacters",
       "name": "Fade Up Characters",
       "description": "Characters fade in while rising into place, left to right.",

@@ -91,3 +91,54 @@ fn every_behavior_preset_renders_and_moves() {
         s.execute("edit.undo", json!({})).unwrap();
     }
 }
+
+#[test]
+fn typewriter_cursor_preset_types_and_blinks_with_expressions() {
+    let mut s = effectcraft_host::session();
+    s.execute("comp.new", json!({"name": "TC", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
+    let layer = s.execute("layer.newText", json!({"text": "Hello World", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    // Give the two halves distinct fill colors so the test proves per-character colors survive.
+    s.execute("layer.setText", json!({"layer": layer, "range": [0, 5], "fill": "#ff0000"})).unwrap();
+    s.execute("layer.setText", json!({"layer": layer, "range": [5, 11], "fill": "#0000ff"})).unwrap();
+    s.execute("time.set", json!({"time": 0.0})).unwrap();
+    s.execute("layer.applyTextPreset", json!({"layer": layer, "preset": "typewriterCursor"})).unwrap();
+    s.execute("prop.set", json!({"layer": layer, "path": "text/animators/#2/properties/fillColor", "value": [0, 1, 0, 1]})).unwrap();
+
+    let cov = |px: &Frame| px.iter().filter(|p| p[3] > 0.5).count();
+    let has_red = |px: &Frame| px.iter().any(|p| p[3] > 0.5 && p[0] > 0.7 && p[2] < 0.2);
+    let has_blue = |px: &Frame| px.iter().any(|p| p[3] > 0.5 && p[2] > 0.7 && p[0] < 0.2);
+    let has_green = |px: &Frame| px.iter().any(|p| p[3] > 0.5 && p[1] > 0.7 && p[0] < 0.2 && p[2] < 0.2);
+
+    let f_start = frame(&s, 0.0).0;
+    let f_typing_off_phase = frame(&s, 0.6).0;
+    let f_typing_mid = frame(&s, 1.6).0;
+    let f_done_on = frame(&s, 2.1).0;
+    let f_done_off = frame(&s, 2.6).0;
+
+    assert!(cov(&f_start) > 0, "cursor is visible at t=0");
+    // While typing (even at t=0.6 during the blink off-phase), the cursor must remain solid:
+    // on a short 2-char string over 2s, both t=0.1 and t=0.6 have n=0 and must show "|".
+    assert!(cov(&f_typing_off_phase) > cov(&f_start), "typing progresses over time: {} -> {}", cov(&f_start), cov(&f_typing_off_phase));
+    assert!(has_red(&f_typing_mid) && has_blue(&f_typing_mid), "multi-color runs are preserved while typing");
+    assert!(has_red(&f_done_off) && has_blue(&f_done_off), "multi-color runs are preserved after typing finishes");
+    assert!(cov(&f_done_off) > cov(&f_typing_mid), "all characters are visible after typing finishes");
+    assert!(cov(&f_done_on) > cov(&f_done_off), "blinking cursor adds pixels when on after typing finishes");
+    assert!(has_green(&f_done_on), "cursor uses its selected color instead of the last character's color");
+    assert!(has_red(&f_done_on) && has_blue(&f_done_on), "cursor color leaves the text's color runs unchanged");
+
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    let l = &s.active_comp().unwrap().layers[0];
+    assert!(!l.props.prop("text/sourceText").unwrap().has_expression());
+    assert_eq!(l.props.group("text/animators").unwrap().groups().count(), 0);
+
+    // Verify cursor never blinks out before all characters are shown.
+    let mut s2 = effectcraft_host::session();
+    s2.execute("comp.new", json!({"name": "TC2", "width": 640, "height": 360, "frameRate": 30, "duration": 4})).unwrap();
+    let short = s2.execute("layer.newText", json!({"text": "AB", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s2.execute("time.set", json!({"time": 0.0})).unwrap();
+    s2.execute("layer.applyTextPreset", json!({"layer": short, "preset": "typewriterCursor"})).unwrap();
+    let f_short_on_phase = frame(&s2, 0.1).0;
+    let f_short_off_phase = frame(&s2, 0.6).0;
+    assert!(cov(&f_short_off_phase) > 0 && f_short_on_phase == f_short_off_phase, "cursor stays solid while characters remain");
+}

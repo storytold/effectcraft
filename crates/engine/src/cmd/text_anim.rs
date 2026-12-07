@@ -3,7 +3,7 @@
 
 use effectcraft_keyframe::{Keyframe, Value as KV};
 use effectcraft_project::build::{self, Ids};
-use effectcraft_project::{Layer, LayerSource, Node, PropGroup};
+use effectcraft_project::{Expression, Layer, LayerSource, Node, PropGroup};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 use std::sync::OnceLock;
@@ -381,6 +381,16 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
             uids.push(g.uid);
             anims.children.push(g.into());
         }
+        if let Some(Value::Object(exprs)) = preset.get("expr") {
+            for (path, text) in exprs {
+                if let Some(body) = text.as_str().filter(|t| !t.trim().is_empty())
+                    && let Some(pr) = l.props.prop_mut(path)
+                    && !pr.static_only
+                {
+                    pr.expr = Some(Expression { text: body.to_string(), enabled: true });
+                }
+            }
+        }
         proj.next_id = next;
         Ok(uids)
     })?;
@@ -484,7 +494,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Text Animation Preset",
             [],
             None,
-            "{layer?, preset: typewriter|fadeUpCharacters|bounceInWords|trackingIn|scramble|blurIn|jitter|dropInLines}",
+            "{layer?, preset: typewriter|typewriterCursor|fadeUpCharacters|bounceInWords|trackingIn|scramble|blurIn|jitter|dropInLines}",
             has_text_layer,
             apply_preset
         ),
