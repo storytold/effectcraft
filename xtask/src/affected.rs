@@ -541,6 +541,14 @@ mod tests {
     }
 
     #[test]
+    fn red_check_runs_on_an_unsharded_leg_or_the_first_shard_only() {
+        let leg = |k, n| red_check_leg(Some(crate::Shard { k, n }));
+        assert!(red_check_leg(None));
+        assert!(leg(1, 1) && leg(1, 4));
+        assert!(!leg(2, 4) && !leg(4, 4));
+    }
+
+    #[test]
     fn file_maps_to_innermost_package() {
         let mut p = ws();
         p.push(pkg("nested", "crates/time/nested", &[], &[]));
