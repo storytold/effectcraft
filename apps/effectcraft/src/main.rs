@@ -192,6 +192,26 @@ fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
 }
 
+/// Start what answers control requests: the Craft Link socket, which is always on, the
+/// token-authenticated TCP server when `--control` bound one, and the agents' link.
+fn attach_control(
+    app: effectcraft_ui_egui::EffectcraftApp,
+    ctx: &egui::Context,
+    tcp: Option<(std::net::TcpListener, String)>,
+    control_serving: Option<u16>,
+) -> effectcraft_ui_egui::EffectcraftApp {
+    if tcp.is_some() {
+        disable_app_nap();
+    }
+    let rx = control_server::start_with(None, tcp, ctx.clone());
+    let app = app.with_control(rx);
+    // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
+    // EffectCraft, the window serves agents and publishes where. Not in a Nightly session, which the
+    // launcher doesn't list. With `--control` the launch options manage the connection for the whole
+    // run instead.
+    if stable_services() { app.with_agents(agents(ctx, control_serving)) } else { app }
+}
+
 /// The window's agents link: the launcher's switch, the agent settings saved in the settings
 /// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
 fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
@@ -691,20 +711,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            let tcp = control_listener.zip(control_token);
-            if tcp.is_some() {
-                disable_app_nap();
-            }
-            // The Craft Link socket is always on; the token-authenticated TCP server joins it with `--control`.
-            let rx = control_server::start_with(None, tcp, cc.egui_ctx.clone());
-            app = app.with_control(rx);
-            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
-            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
-            // Nightly session, which the launcher doesn't list. With `--control` the launch options
-            // manage the connection for the whole run instead.
-            if stable_services() {
-                app = app.with_agents(agents(&cc.egui_ctx, control_serving));
-            }
+            let app = attach_control(app, &cc.egui_ctx, control_listener.zip(control_token), control_serving);
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
                 #[cfg(target_os = "macos")]
