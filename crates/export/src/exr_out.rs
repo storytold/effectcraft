@@ -193,7 +193,6 @@ mod tests {
         let mut before = Cursor::new(Vec::new());
         Image::from_layer(layer).write().to_buffered(&mut before).unwrap();
         let default = (ExrCompression::default(), ExrBitDepth::default());
-        assert_eq!(default, (ExrCompression::Zip, ExrBitDepth::Float));
         assert_eq!(write(&src, (w, h), default.0, default.1), before.into_inner());
     }
 

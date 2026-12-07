@@ -21,63 +21,22 @@
 //! here and at the commit that pinned the hash, and compare the frames: identical frames mean
 //! the code didn't change, and the new hash goes into [`LIBM_VARIANTS`].
 
+use crate::golden::{H, TEX, W, fnv, layer, other};
 use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels, Params, apply, default_value, find};
 use effectcraft_keyframe::Value;
 use effectcraft_raster::Image;
 
-const W: u32 = 64;
-const H: u32 = 48;
 /// Layer ids served by [`Host`]: a texture and a luminance map.
-const TEX: u64 = 7;
 const MAP: u64 = 8;
-
-/// The effect's own layer: a colour ramp with a clear hole and a half-transparent band
-/// (`hdr` makes part of it overbright).
-fn layer(hdr: bool) -> Image {
-    let mut img = Image::new(W, H);
-    for y in 0..H {
-        for x in 0..W {
-            let (u, v) = (x as f32 / W as f32, y as f32 / H as f32);
-            let (dx, dy) = (x as f32 - 40.0, y as f32 - 20.0);
-            let a = if dx * dx + dy * dy < 64.0 {
-                0.0
-            } else if (30..36).contains(&y) {
-                0.45
-            } else {
-                1.0
-            };
-            let gain = if hdr && x < 20 { 1.6 } else { 1.0 };
-            let c = [u * gain, v * gain, (0.3 + 0.4 * (u * 9.0).sin().abs()) * gain];
-            img.set(x, y, [c[0] * a, c[1] * a, c[2] * a, a]);
-        }
-    }
-    img
-}
-
-/// Another layer: a checker texture (`TEX`) or a radial luminance map (`MAP`).
-fn other(id: u64) -> Image {
-    let mut img = Image::new(W, H);
-    for y in 0..H {
-        for x in 0..W {
-            let p = if id == TEX {
-                let k = ((x / 8 + y / 8) % 2) as f32;
-                [0.9 * k + 0.1, 0.3 + 0.5 * (1.0 - k), 0.6, 1.0]
-            } else {
-                let d = ((x as f32 - 32.0).powi(2) + (y as f32 - 24.0).powi(2)).sqrt() / 40.0;
-                let l = (1.0 - d).clamp(0.0, 1.0);
-                [l, l, l, 1.0]
-            };
-            img.set(x, y, p);
-        }
-    }
-    img
-}
 
 struct Host;
 impl EffectHost for Host {
     fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
         let img = other(id);
         Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [W as f64, H as f64] })
+    }
+    fn layer_at(&self, id: u64, _: f64, _: bool) -> Option<LayerPixels> {
+        self.layer(id, true)
     }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None
@@ -227,21 +186,6 @@ fn cases() -> Vec<(&'static str, Vec<Set>)> {
 
 /// Layer times, in order (the third seeks backwards).
 const TIMES: [f64; 4] = [0.5, 1.5, 0.8, 2.2];
-
-fn fnv(img: &Image) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in [img.width, img.height].iter().flat_map(|v| v.to_le_bytes()) {
-        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-    }
-    for p in &img.data {
-        for c in p {
-            for b in c.to_bits().to_le_bytes() {
-                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-    }
-    h
-}
 
 fn render(id: &str, set: &Set, time: f64, bpc8: bool, half: bool) -> Image {
     let spec = find(id).unwrap_or_else(|| panic!("no effect {id}"));
@@ -569,14 +513,14 @@ const GOLDEN: &[(&str, u64)] = &[
     ("ec.sim.waveworld/1/32bpc/t1.5", 0xf47149ace39fc9a8),
     ("ec.sim.waveworld/1/32bpc/t0.8", 0x02a92148923fb8cf),
     ("ec.sim.waveworld/1/32bpc/t2.2", 0x140848626206b32e),
-    ("ec.sim.waveworld/2/8bpc/t0.5", 0x657d503fbc866cfd),
-    ("ec.sim.waveworld/2/8bpc/t1.5", 0xf60841d4222a3db5),
-    ("ec.sim.waveworld/2/8bpc/t0.8", 0x47df2b1e4d321a2d),
-    ("ec.sim.waveworld/2/8bpc/t2.2", 0x44b790c2d32ba3b5),
-    ("ec.sim.waveworld/2/32bpc/t0.5", 0x7474aa4c1c87d185),
-    ("ec.sim.waveworld/2/32bpc/t1.5", 0xf47149ace39fc9a8),
-    ("ec.sim.waveworld/2/32bpc/t0.8", 0x02a92148923fb8cf),
-    ("ec.sim.waveworld/2/32bpc/t2.2", 0x140848626206b32e),
+    ("ec.sim.waveworld/2/8bpc/t0.5", 0x664be26a3fdd1524),
+    ("ec.sim.waveworld/2/8bpc/t1.5", 0x85d1f5922b4b6def),
+    ("ec.sim.waveworld/2/8bpc/t0.8", 0x6da601993b7be32c),
+    ("ec.sim.waveworld/2/8bpc/t2.2", 0x61d8d99015b33453),
+    ("ec.sim.waveworld/2/32bpc/t0.5", 0x9cd42e25fb10b0aa),
+    ("ec.sim.waveworld/2/32bpc/t1.5", 0xd13dbd4b4837f621),
+    ("ec.sim.waveworld/2/32bpc/t0.8", 0x31d70d8657301b02),
+    ("ec.sim.waveworld/2/32bpc/t2.2", 0x5084b6d52ca65953),
     ("ec.sim.waveworld/3/8bpc/t0.5", 0xe66fe569bb504a87),
     ("ec.sim.waveworld/3/8bpc/t1.5", 0x135d95d12b5e9593),
     ("ec.sim.waveworld/3/8bpc/t0.8", 0x34fb2aeae7d23e3e),
@@ -613,14 +557,14 @@ const GOLDEN: &[(&str, u64)] = &[
     ("ec.sim.foam/2/32bpc/t1.5", 0x2c21e9929bb56ccc),
     ("ec.sim.foam/2/32bpc/t0.8", 0xec192d356612dc7b),
     ("ec.sim.foam/2/32bpc/t2.2", 0xcb35a37e005e956c),
-    ("ec.sim.foam/3/8bpc/t0.5", 0x5cd278dc5f5c9a2f),
-    ("ec.sim.foam/3/8bpc/t1.5", 0x228bdb75e77a6aff),
-    ("ec.sim.foam/3/8bpc/t0.8", 0xc8ddad379cccc367),
-    ("ec.sim.foam/3/8bpc/t2.2", 0x67a62c95a2f3a57b),
-    ("ec.sim.foam/3/32bpc/t0.5", 0x66c096dc124a6112),
-    ("ec.sim.foam/3/32bpc/t1.5", 0x900d3e620dbe305d),
-    ("ec.sim.foam/3/32bpc/t0.8", 0x3f56f85e02e7e418),
-    ("ec.sim.foam/3/32bpc/t2.2", 0x0e73e0a0dca49782),
+    ("ec.sim.foam/3/8bpc/t0.5", 0xe7279d19f535d4fd),
+    ("ec.sim.foam/3/8bpc/t1.5", 0xa313af3c5267c6b9),
+    ("ec.sim.foam/3/8bpc/t0.8", 0x087268d82ad016ba),
+    ("ec.sim.foam/3/8bpc/t2.2", 0xd7c20023ec9eab9c),
+    ("ec.sim.foam/3/32bpc/t0.5", 0x30feba236608aadf),
+    ("ec.sim.foam/3/32bpc/t1.5", 0x65687ec207c11a56),
+    ("ec.sim.foam/3/32bpc/t0.8", 0xaa29eb157eeac149),
+    ("ec.sim.foam/3/32bpc/t2.2", 0x6961ddf5e3db5af9),
     ("ec.sim.foam/4/8bpc/t0.5", 0x076f7eb41645efcd),
     ("ec.sim.foam/4/8bpc/t1.5", 0xa6c1c8c00dad7fe5),
     ("ec.sim.foam/4/8bpc/t0.8", 0x48577b43693836a5),

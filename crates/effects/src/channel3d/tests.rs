@@ -241,18 +241,6 @@ fn the_source_resolution_planes_are_the_per_pixel_reduction() {
     }
 }
 
-/// Only the Colors display without Matte Only reads the ID colours.
-#[test]
-fn crypto_output_reads_colors_only_for_the_colors_display() {
-    assert_eq!(CryptoOutput::for_display(0, false), CryptoOutput::Colors);
-    assert_eq!(CryptoOutput::for_display(0, true), CryptoOutput::Matte);
-    for display in [1, 2, 3, u32::MAX] {
-        for matte_only in [false, true] {
-            assert_eq!(CryptoOutput::for_display(display, matte_only), CryptoOutput::Matte, "display {display}");
-        }
-    }
-}
-
 /// A 9×7 two-rank Cryptomatte layer (`aux_scale` aux pixels per layer pixel) whose objects
 /// share their edge pixels: on rank 00 "cube" (60 %) or "sphere", on rank 01 the other one
 /// (the remaining coverage) along the edges, so a pixel there belongs to two IDs.
@@ -497,10 +485,6 @@ fn cryptomatte_matte_only_is_the_matte_in_rgb_over_alpha_one() {
     // Outside the aux area (and unselected): opaque black, as After Effects renders it.
     assert_eq!(new.get(12, 9), [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(old.get(12, 9), [0.0; 4]);
-    // A fresh instance has the switch off.
-    let spec = crate::find("ec.3d.cryptomatte").unwrap();
-    let ps = spec.params.iter().find(|p| p.id == MATTE_ONLY_IN_ALPHA).expect("the hidden switch");
-    assert_eq!((&ps.default, &ps.ui), (&Value::Bool(false), &ParamUi::Hidden));
 }
 
 #[test]

@@ -17,9 +17,11 @@ use std::io::{Seek, SeekFrom, Write};
 use craft_audio::opus::encoder as opus;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
-use effectcraft_time::{TICKS_PER_SECOND, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+use web_time::Instant;
 
 use crate::encode::{mix, pcm_bytes};
+use crate::pipeline::Stage;
 use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
 pub(crate) const OPUS_RATE: u32 = 48_000;
@@ -139,37 +141,38 @@ pub(crate) fn opus_error(e: opus::Error) -> ExportError {
     ExportError::Encode(format!("Opus: {e}"))
 }
 
-pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
-    if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
-        return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
-    }
-    let rate = job.settings.rate(comp);
-    let alpha = job.output.channels == Channels::Rgba;
-    let colour_channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-    let quality = job.output.quality.clamp(1, 100);
-    let fps = rate.as_f64().max(1.0);
-    let cfg = craft_video::vp9::EncoderConfig {
-        width: w,
-        height: h,
-        quality,
-        full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
-        target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
-        frame_rate: fps,
-        loop_filter: true,
-    };
-    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
-    let with_audio = wants_audio(job);
-    let opus_channels = if job.output.audio_channels == 1 { 1usize } else { 2 };
-    let mut opus = with_audio.then(|| opus_encoder(job)).transpose()?;
-    let total = st.total;
-    let frame_ms = |k: u64| -> i64 { ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64 };
-    let duration_ms = frame_ms(total) as f64;
+/// Milliseconds from the start to frame `k` at `rate`, rounded to nearest.
+pub(crate) fn frame_ms(rate: FrameRate, k: u64) -> i64 {
+    ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64
+}
 
-    let path = job.place(job.path, 1);
-    let mut file = job.create(&path)?;
-    // EBML header.
+/// The video TrackEntry body (track 1): codec id, optional CodecPrivate, default duration and
+/// size; `alpha` adds the alpha-mode flags.
+pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let mut v = vec![];
+    el_uint(&mut v, 0xD7, 1);
+    el_uint(&mut v, 0x73C5, 1);
+    el_uint(&mut v, 0x83, 1);
+    el_uint(&mut v, 0x9C, 0);
+    el_str(&mut v, 0x86, codec);
+    if let Some(p) = private {
+        el(&mut v, 0x63A2, p);
+    }
+    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
+    if alpha {
+        el_uint(&mut v, 0x55EE, 1);
+    }
+    let mut video = vec![];
+    el_uint(&mut video, 0xB0, w as u64);
+    el_uint(&mut video, 0xBA, h as u64);
+    if alpha {
+        el_uint(&mut video, 0x53C0, 1);
+    }
+    el(&mut v, 0xE0, &video);
+    v
+}
+
+pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
     let mut head = vec![];
     let mut eb = vec![];
     el_uint(&mut eb, 0x4286, 1);
@@ -192,25 +195,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     el_str(&mut info, 0x5741, "EffectCraft");
     el(&mut head, INFO, &info);
     let mut tracks = vec![];
-    let mut v = vec![];
-    el_uint(&mut v, 0xD7, 1);
-    el_uint(&mut v, 0x73C5, 1);
-    el_uint(&mut v, 0x83, 1);
-    el_uint(&mut v, 0x9C, 0);
-    el_str(&mut v, 0x86, "V_VP9");
-    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
-    if alpha {
-        el_uint(&mut v, 0x55EE, 1);
-    }
-    let mut video = vec![];
-    el_uint(&mut video, 0xB0, w as u64);
-    el_uint(&mut video, 0xBA, h as u64);
-    if alpha {
-        el_uint(&mut video, 0x53C0, 1);
-    }
-    el(&mut v, 0xE0, &video);
-    el(&mut tracks, TRACK_ENTRY, &v);
-    if let Some(o) = &opus {
+    el(&mut tracks, TRACK_ENTRY, video);
+    if let Some(o) = &audio.enc {
         let mut a = vec![];
         el_uint(&mut a, 0xD7, 2);
         el_uint(&mut a, 0x73C5, 2);
@@ -222,43 +208,105 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         el_uint(&mut a, 0x56BB, 80_000_000);
         let mut au = vec![];
         el_float(&mut au, 0xB5, OPUS_RATE as f64);
-        el_uint(&mut au, 0x9F, opus_channels as u64);
+        el_uint(&mut au, 0x9F, audio.channels as u64);
         el(&mut a, 0xE1, &au);
         el(&mut tracks, TRACK_ENTRY, &a);
     }
     el(&mut head, TRACKS, &tracks);
-    file.write_all(&head).map_err(io)?;
-    let mut seg_len = head.len() as u64 - seg_start;
+    (head, size_pos, seg_start)
+}
 
-    // Audio: mixed in blocks, encoded in 20 ms packets.
-    let (span_start, span_end) = job.settings.span(comp);
-    let mut cursor = span_start.to_units_floor(OPUS_RATE as i64);
-    let mut pcm_left: Vec<f32> = vec![];
-    let mut packets = 0u64;
-    let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| -> Result<()> {
-        let Some(enc) = opus.as_mut() else { return Ok(()) };
+pub(crate) fn finish_segment(job: &Cx, mut file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
+    let mut size = [0u8; 8];
+    size[0] = 0x01;
+    size[1..].copy_from_slice(&seg_len.to_be_bytes()[1..]);
+    job.timed(Stage::Write, || -> Result<u64> {
+        file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
+        file.write_all(&size).map_err(io)?;
+        file.seek(SeekFrom::End(0)).map_err(io)?;
+        file.finish()
+    })
+}
+
+pub(crate) struct OpusTrack {
+    enc: Option<opus::Encoder>,
+    channels: usize,
+    cursor: i64,
+    pcm: Vec<f32>,
+    packets: u64,
+}
+
+impl OpusTrack {
+    pub(crate) fn new(job: &Cx, with_audio: bool, start: Tick) -> Result<OpusTrack> {
+        let channels = if job.output.audio_channels == 1 { 1usize } else { 2 };
+        let enc = with_audio.then(|| opus_encoder(job)).transpose()?;
+        Ok(OpusTrack { enc, channels, cursor: start.to_units_floor(OPUS_RATE as i64), pcm: vec![], packets: 0 })
+    }
+
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>)) -> Result<()> {
+        let Some(enc) = self.enc.as_mut() else { return Ok(()) };
         let end = until.to_units_floor(OPUS_RATE as i64);
-        if end > cursor {
-            let n = (end - cursor) as usize;
-            let start = Tick(((cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
-            pcm_left.extend(mix(job, start, n, OPUS_RATE));
-            cursor = end;
+        if end > self.cursor {
+            let n = (end - self.cursor) as usize;
+            let start = Tick(((self.cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
+            self.pcm.extend(mix(job, start, n, OPUS_RATE));
+            self.cursor = end;
         }
-        let fs = craft_audio::opus::Encoder::FRAME_SIZE * opus_channels;
-        if finish && !pcm_left.is_empty() {
+        let fs = craft_audio::opus::Encoder::FRAME_SIZE * self.channels;
+        if finish && !self.pcm.is_empty() {
             // Pad the last packet (pre-skip + padding cover the encoder delay).
-            let pad = (fs - pcm_left.len() % fs) % fs + fs;
-            pcm_left.extend(std::iter::repeat_n(0.0, pad));
+            let pad = (fs - self.pcm.len() % fs) % fs + fs;
+            self.pcm.extend(std::iter::repeat_n(0.0, pad));
         }
         // Packets are read in place and the encoded samples dropped once: draining each packet
         // from the front would shift the rest of the batch's audio every 20 ms.
-        for packet in pcm_left.chunks_exact(fs) {
-            let pkt = enc.encode_float(packet).map_err(crate::webm::opus_error)?;
-            frames.push(Frame { ms: packets as i64 * 20, track: 2, key: true, prev_ms: None, data: pkt, alpha: None });
-            packets += 1;
+        for packet in self.pcm.chunks_exact(fs) {
+            push(self.packets as i64 * 20, enc.encode_float(packet).map_err(opus_error)?);
+            self.packets += 1;
         }
-        pcm_left.drain(..pcm_left.len() / fs * fs);
+        self.pcm.drain(..self.pcm.len() / fs * fs);
         Ok(())
+    }
+}
+
+pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
+        return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
+    }
+    let rate = job.settings.rate(comp);
+    let alpha = job.output.channels == Channels::Rgba;
+    let colour_channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let quality = job.output.quality.clamp(1, 100);
+    let fps = rate.as_f64().max(1.0);
+    let cfg = craft_video::vp9::EncoderConfig {
+        width: w,
+        height: h,
+        quality,
+        full_range: false,
+        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
+        frame_rate: fps,
+        loop_filter: true,
+    };
+    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
+    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let with_audio = wants_audio(job);
+    let (span_start, span_end) = job.settings.span(comp);
+    let mut audio = OpusTrack::new(job, with_audio, span_start)?;
+    let total = st.total;
+    let frame_ms = |k: u64| frame_ms(rate, k);
+    let duration_ms = frame_ms(total) as f64;
+
+    let path = job.place(job.path, 1);
+    // Each write is timed before its error is passed on: a failed export's line keeps the time.
+    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let v = video_track("V_VP9", None, rate, w, h, alpha);
+    let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
+    job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
+    let mut seg_len = head.len() as u64 - seg_start;
+
+    let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| {
+        audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
     let batch = batch_size();
@@ -270,6 +318,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let pixels: Vec<Vec<u8>> =
             job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
         let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
+        let t = Instant::now();
         for (j, px) in pixels.iter().enumerate() {
             let (color, a) = rayon::join(
                 || {
@@ -287,35 +336,35 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
         }
         drop(pixels);
+        job.add_time(Stage::Encode, t);
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        audio_until(t_end, &mut frames, end >= total)?;
-        let c = cluster(&mut frames);
-        file.write_all(&c).map_err(io)?;
-        seg_len += c.len() as u64;
+        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
+        job.timed(Stage::Write, || -> Result<()> {
+            let c = cluster(&mut frames);
+            file.write_all(&c).map_err(io)?;
+            seg_len += c.len() as u64;
+            Ok(())
+        })?;
         st.advance(end - i)?;
         i = end;
     }
     if total == 0 {
         let mut frames = vec![];
-        audio_until(span_end, &mut frames, true)?;
+        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
+            job.timed(Stage::Write, || -> Result<()> {
+                let c = cluster(&mut frames);
+                file.write_all(&c).map_err(io)?;
+                seg_len += c.len() as u64;
+                Ok(())
+            })?;
         }
     }
-    // Patch the Segment size.
-    let mut size = [0u8; 8];
-    size[0] = 0x01;
-    size[1..].copy_from_slice(&seg_len.to_be_bytes()[1..]);
-    file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
-    file.write_all(&size).map_err(io)?;
-    file.seek(SeekFrom::End(0)).map_err(io)?;
-    let bytes = file.finish()?;
-    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![] })
+    let bytes = finish_segment(job, file, size_pos, seg_len)?;
+    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
 
-// ---------------------------------------------------------------- audio-only outputs
+// audio-only outputs
 
 fn ieee_extended(v: f64) -> [u8; 10] {
     // 80-bit IEEE 754 extended precision (AIFF COMM sample rate).
@@ -356,7 +405,7 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        pcm.extend(pcm_bytes(&mix(job, t, k, sr), fmt, aiff));
+        pcm.extend(job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k, sr), fmt, aiff)));
         done += k;
         let now = (done as u64 * total_frames / n.max(1) as u64).min(total_frames);
         if now > reported && st.total > 0 {
@@ -428,11 +477,15 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
             out.push(0);
         }
     }
-    let path = job.place(job.path, out.len() as u64);
-    let mut file = job.create(&path)?;
-    file.write_all(&out).map_err(io)?;
-    let bytes = file.finish()?;
-    Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![] })
+    // Timed before the error is passed on: a failed export's line keeps the time.
+    let (path, bytes) = job.timed(Stage::Write, || -> Result<(String, u64)> {
+        let path = job.place(job.path, out.len() as u64);
+        let mut file = job.create(&path)?;
+        file.write_all(&out).map_err(io)?;
+        let bytes = file.finish()?;
+        Ok((path, bytes))
+    })?;
+    Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![], timing: Default::default() })
 }
 
 #[cfg(test)]

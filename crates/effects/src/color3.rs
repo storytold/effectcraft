@@ -7,16 +7,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, layer_rect, lerp, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
 fn bipolar() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -33,7 +26,7 @@ fn map_colour(b: &mut Buf, f: impl Fn(usize, [f32; 3]) -> [f32; 3] + Sync) {
     });
 }
 
-// ---------------------------------------------------------------- Change Color
+// Change Color
 
 /// Similarity mask (1 = matches) of colour `c` to `key`.
 #[inline]
@@ -101,7 +94,7 @@ fn change_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Video Limiter
+// Video Limiter
 
 const CLIP_LEVELS: [f32; 5] = [0.9, 0.95, 1.0, 1.05, 1.09];
 
@@ -154,8 +147,6 @@ fn video_limiter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Color Neutralizer
-
 fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
     let off: Vec<[f32; 3]> = pairs
@@ -170,6 +161,8 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let contrast = (ctx.params.f("contrast") / 100.0) as f32;
     let darks = (ctx.params.f("darks") / 100.0) as f32;
     let brights = (ctx.params.f("brights") / 100.0) as f32;
+    // View: Correction shows the colour shift being applied, as a deviation from mid grey.
+    let correction_view = ctx.params.e("view") == 1;
     map_colour(&mut b, |_, c| {
         let l = luminance(c[0], c[1], c[2]).clamp(0.0, 1.0);
         let ws = 1.0 - smoothstep(0.0, 0.5, l);
@@ -180,17 +173,24 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o = [0.0; 3];
         for k in 0..3 {
             let d = off[0][k] * ws + off[1][k] * wm + off[2][k] * wh;
+            if correction_view {
+                o[k] = (0.5 + d * keep).max(0.0);
+                continue;
+            }
             let mut v = c[k] + d * keep;
             v = 0.5 + (v - 0.5) * (1.0 + contrast);
             v += darks * 0.25 * (1.0 - l).powi(2) + brights * 0.25 * l * l;
             o[k] = v.max(0.0);
+        }
+        if correction_view {
+            return o;
         }
         [lerp(o[0], c[0], orig), lerp(o[1], c[1], orig), lerp(o[2], c[2], orig)]
     });
     b
 }
 
-// ---------------------------------------------------------------- PS Arbitrary Map
+// PS Arbitrary Map
 
 /// Parse a map string of 256 comma/space separated values (0..255, or 0..1 floats). An empty or
 /// malformed map is the identity.
@@ -225,7 +225,7 @@ fn arbitrary_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Color Grading
+// Color Grading
 
 /// Smooth tone-curve adjustment: offsets for shadows/midtones/highlights (each -1..1), with the
 /// end points fixed.
@@ -482,7 +482,6 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let vround = (pr.f("vignette/vignetteRoundness") / 100.0) as f32;
     let vfeather = (pr.f("vignette/vignetteFeather") / 100.0) as f32;
     let sharpen = (pr.f("creative/adjustments/sharpen") / 100.0) as f32;
-    // HSL Secondary.
     let sec = |id: &str, d: f64| pr.get(&format!("hslSecondary/{id}")).map(Value::as_f64).unwrap_or(d) as f32;
     let s_temp = sec("correction/temperature", 0.0) / 100.0;
     let s_tint = sec("correction/tint", 0.0) / 100.0;
@@ -847,6 +846,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("darks", "Darks", num(0.0), bipolar()),
                 p("brights", "Brights", num(0.0), bipolar()),
                 p("contrast", "Contrast", num(0.0), bipolar()),
+                p("view", "View", Value::Enum(0), popup(&["Final Output", "Correction"])),
             ],
             color_neutralizer,
         ),
