@@ -1,7 +1,8 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
+# main runs `cargo xtask ci`; a pull request runs `cargo xtask ci --affected` unless it is labelled
+# `full-ci`.
 on:
   push:
     branches: [main]
@@ -21,6 +22,12 @@ jobs:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # Pull requests run the gates for the crates the change can affect (docs/testing.md, "Affected-only CI"),
+      # against the base parent of the PR's merge commit. Pushes to main and the `full-ci` label run everything.
+      command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --base HEAD^1'
+        || 'cargo xtask ci' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers

@@ -53,9 +53,10 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 
 ## Affected-only CI
 
-Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. The full
-`cargo xtask ci` remains the required check before a release and when affected mode falls back
-because a workspace-wide input changed.
+Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
+CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
+full `cargo xtask ci`, which is also the required check before a release and what affected mode
+falls back to when a workspace-wide input changed.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -83,9 +84,9 @@ affected L0–L4 and web crates. Every step runs even when an earlier step fails
 names failed steps and includes timings.
 
 Changes to the root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, `rust-toolchain(.toml)`,
-`clippy.toml` or `.config/nextest.toml` can change every crate's build or test policy, so they run
-the full CI instead and say why. Changes no crate reads (most of `docs/`, `README.md`, `.github/`,
-`packaging/`) only get the cheap checks.
+`clippy.toml`, `.config/nextest.toml` or `.github/workflows/ci.yml` can change every crate's build or
+test policy, so they run the full CI instead and say why. Changes no crate reads (most of `docs/`,
+`README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
 sources is not detected, and building a subset of packages can unify features differently from the
