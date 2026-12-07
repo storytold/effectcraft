@@ -232,22 +232,6 @@ opt-level = 3
 [profile.dev.package.craft-media]
 opt-level = 3
 
-# FilmCraft codec hot loops (same settings as FilmCraft's own workspace).
-[profile.dev.package.filmcraft-h264]
-opt-level = 3
-
-[profile.dev.package.filmcraft-hevc]
-opt-level = 3
-
-[profile.dev.package.filmcraft-vp9]
-opt-level = 3
-
-[profile.dev.package.filmcraft-dnx]
-opt-level = 3
-
-[profile.dev.package.filmcraft-av1]
-opt-level = 3
-
 [profile.release]
 lto = "thin"
 codegen-units = 1
