@@ -194,7 +194,7 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Parse a map string of 256 comma/space separated values (0..255, or 0..1 floats). An empty or
 /// malformed map is the identity.
-fn parse_map(s: &str) -> Vec<f32> {
+pub fn parse_map(s: &str) -> Vec<f32> {
     let vals: Vec<f32> = s.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<f32>().ok()).collect();
     if vals.len() < 2 {
         return (0..256).map(|i| i as f32 / 255.0).collect();
@@ -244,7 +244,7 @@ fn tone_curve(x: f32, s: f32, m: f32, h: f32) -> f32 {
 
 /// The colour part of a wheel/tint colour (offset from its own grey), 0 for neutral colours.
 #[inline]
-fn tint_offset(c: [f32; 4]) -> [f32; 3] {
+pub fn tint_offset(c: [f32; 4]) -> [f32; 3] {
     let l = (c[0] + c[1] + c[2]) / 3.0;
     [c[0] - l, c[1] - l, c[2] - l]
 }

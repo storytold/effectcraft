@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 
+use effectcraft_geom::signed_area;
 use effectcraft_keyframe::ShapePath;
 use kurbo::{Point, Vec2};
 
@@ -247,17 +248,6 @@ fn contours(field: &[f32], w: usize, h: usize, thr: f32) -> Vec<Vec<[f64; 2]>> {
         }
     }
     out
-}
-
-/// Shoelace area (positive = clockwise on screen with y down).
-pub fn signed_area(p: &[[f64; 2]]) -> f64 {
-    let n = p.len();
-    let mut a = 0.0;
-    for i in 0..n {
-        let (q, r) = (p[i], p[(i + 1) % n]);
-        a += q[0] * r[1] - r[0] * q[1];
-    }
-    a * 0.5
 }
 
 fn point_in_poly(p: [f64; 2], poly: &[[f64; 2]]) -> bool {
