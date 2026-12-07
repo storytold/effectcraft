@@ -498,6 +498,23 @@ fn warp_analysis_invalidates_and_cancels() {
     }
     let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
     assert_eq!(st["analyzed"], false, "{st}");
+    // Cancel after the last frame, before the finished analysis is written: nothing is written.
+    let steps = s.history.undo.len();
+    let hold = hold_at(&mut s, 5);
+    s.execute("warp.analyze", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    hold.wait();
+    hold.release();
+    let t0 = std::time::Instant::now();
+    while !s.warp_job.as_ref().unwrap().is_finished() {
+        assert!(t0.elapsed().as_secs() < 60, "the analysis never finished");
+        std::thread::yield_now();
+    }
+    s.warp_job.as_ref().unwrap().shared.cancel.store(true, Ordering::Relaxed);
+    assert!(s.poll_warp(false));
+    assert!(s.warp_job.is_none());
+    let st = s.execute("warp.status", json!({"layer": clip.0, "effect": fx2})).unwrap();
+    assert_eq!(st["analyzed"], false, "{st}");
+    assert_eq!(s.history.undo.len(), steps, "no undo step");
     // Time Remap changes invalidate too.
     s.execute("layer.enableTimeRemap", json!({"layers": [clip.0]})).unwrap();
     assert_eq!(s.execute("warp.status", json!({"layer": clip.0, "effect": fx})).unwrap()["analyzed"], false);
