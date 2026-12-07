@@ -366,8 +366,8 @@ impl Default for ViewerState {
 
 impl TimelineState {
     /// Whether property `uid`'s chain link (Constrain Proportions) is on. One that starts linked
-    /// (Scale, Mask Feather) records a click in `unlinked`; one that starts unlinked (shape Size,
-    /// Audio Levels) records it in `linked`.
+    /// (Scale, Mask Feather, Audio Levels) records a click in `unlinked`; one that starts unlinked
+    /// (shape Size) records it in `linked`. A uid in neither set has its default link.
     pub fn is_linked(&self, uid: u64, linked_by_default: bool) -> bool {
         if linked_by_default { !self.unlinked.contains(&uid) } else { self.linked.contains(&uid) }
     }
@@ -493,12 +493,12 @@ pub struct TimelineState {
     /// the others grow with their text, up to 8 lines.
     #[serde(default)]
     pub expr_lines: BTreeMap<u64, usize>,
-    /// Scale and Mask Feather properties whose chain link (Constrain Proportions, on by default)
-    /// was turned off.
+    /// Scale, Mask Feather and Audio Levels properties whose chain link (Constrain Proportions or
+    /// Link Channels, on by default) was turned off.
     #[serde(default)]
     pub unlinked: BTreeSet<u64>,
-    /// Shape Rectangle and Ellipse Path Size (#2489) and Audio Levels (#2485) properties whose
-    /// chain link (off by default) was turned on.
+    /// Shape Rectangle and Ellipse Path Size (#2489) properties whose chain link (off by default)
+    /// was turned on.
     #[serde(default)]
     pub linked: BTreeSet<u64>,
     /// The project (its epoch) `unlinked` and `linked` belong to.
@@ -847,6 +847,9 @@ pub struct UiState {
     /// Composition Mini-Flowchart popup position (open when set).
     #[serde(default)]
     pub mini_flowchart: Option<[f32; 2]>,
+    /// The open Mini-Flowchart's keyboard selection and expanded branches.
+    #[serde(default)]
+    pub mini_flow: crate::panels::precomp::MiniFlowState,
     /// Flowchart panel options (layers, effects, solids, direction, root comp).
     #[serde(default)]
     pub flowchart: crate::panels::flowchart::FlowOptions,
@@ -910,6 +913,7 @@ impl Default for UiState {
             layer_pan: [0.0, 0.0],
             anim_tools: AnimToolsState::default(),
             mini_flowchart: None,
+            mini_flow: Default::default(),
             flowchart: Default::default(),
             scopes: Default::default(),
         }

@@ -141,7 +141,7 @@ fn turbulent_displace(ctx: &EffectCtx, mut b: Buf) -> Buf {
             None => fbm(u, v, evo, s, oct, falloff) as f64 - 0.5,
         }
     };
-    b.img = remap(&b.img, false, |x, y| {
+    b.img = crate::util::remap_q(&b.img, false, ctx.params.e("antialiasing") == 1, |x, y| {
         let (u, v) = ((x - off.0) / size, (y - off.1) / size);
         let (dx, dy) = match kind {
             1 | 2 | 4 | 5 => {
@@ -578,6 +578,8 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = b.to_px(ctx.params.v2("start"));
     let e = b.to_px(ctx.params.v2("end"));
     let static_pre = ctx.params.e("renderPrestart") == 1;
+    // Distort: Preserve Length keeps each fibre's own length (the outer edge no longer stretches).
+    let keep_len = ctx.params.e("distort") == 1;
     let l = ((e.0 - s.0).powi(2) + (e.1 - s.1).powi(2)).sqrt();
     if l < 1e-6 {
         return b;
@@ -602,13 +604,16 @@ fn bend_it(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let (dx, dy) = (lx, ly - rho);
         let th = dx.atan2(-dy);
         if (0.0..=beta).contains(&th) {
-            cands[1] = Some((rho * th, rho - (dx * dx + dy * dy).sqrt()));
+            let r = (dx * dx + dy * dy).sqrt();
+            cands[1] = Some((if keep_len { r * th } else { rho * th }, rho - r));
         }
         // Rigid continuation beyond the end.
         let (ex, ey) = (lx - pe.0, ly - pe.1);
         let u2 = ex * t.0 + ey * t.1;
         if u2 >= 0.0 {
-            cands[0] = Some((l + u2, ex * nn.0 + ey * nn.1));
+            let w2 = ex * nn.0 + ey * nn.1;
+            let base = if keep_len { (rho - w2).max(0.0) * beta } else { l };
+            cands[0] = Some((base + u2, w2));
         }
         if lx < 0.0 && static_pre {
             cands[2] = Some((lx, ly));
@@ -650,12 +655,68 @@ fn cc_lens(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 // ---------------------------------------------------------------- Page Curl
 
+/// Page Curl corner drag: where the fold line sits, measured from the dragged point toward the
+/// corner `len` pixels away, so that the corner lands on the dragged point once the page wraps
+/// around a curl of radius `r`. Page material `u` pixels past the fold lands at `PI r - u` on
+/// the flat back page, or at `r sin(u / r)` (above the fold) while it is still on the curl.
+pub(crate) fn corner_fold_offset(len: f64, r: f64) -> f64 {
+    if !(len.is_finite() && r.is_finite()) || r <= 0.0 {
+        return len * 0.5;
+    }
+    if len >= PI * r {
+        return (len - PI * r) * 0.5;
+    }
+    // The corner is still on the curl: solve s + r sin((len - s) / r) = 0 for s in
+    // [len - PI r, 0], where the left side goes from negative to non-negative.
+    let g = |s: f64| s + r * ((len - s) / r).sin();
+    let (mut lo, mut hi) = (len - PI * r, 0.0);
+    for _ in 0..60 {
+        let mid = 0.5 * (lo + hi);
+        if g(mid) < 0.0 {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    0.5 * (lo + hi)
+}
+
 fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let f = b.to_px(ctx.params.v2("foldPosition"));
-    let phi = ctx.params.f("foldDirection").to_radians();
+    let mut f = b.to_px(ctx.params.v2("foldPosition"));
+    let mut phi = ctx.params.f("foldDirection").to_radians();
     let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
-    let lam = ctx.params.f("lightDirection").to_radians();
     let render = ctx.params.e("render");
+    // Controls: Classic UI takes Fold Position / Direction as set; a corner mode treats Fold
+    // Position as where that corner of the page has been dragged to: the fold line is placed so
+    // that, after the page wraps around the curl of radius `r`, the corner lands exactly on
+    // that point, and the corner side lifts.
+    let corner = match ctx.params.e("controls") {
+        1 => Some((0.0, 0.0)),
+        2 => Some((1.0, 0.0)),
+        3 => Some((0.0, 1.0)),
+        4 => Some((1.0, 1.0)),
+        _ => None,
+    };
+    if let Some((cx, cy)) = corner {
+        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+        let c = (lx + cx * lw, ly + cy * lh);
+        let (vx, vy) = (c.0 - f.0, c.1 - f.1);
+        let len = (vx * vx + vy * vy).sqrt();
+        if len > 1e-6 {
+            // n = (-sin phi, cos phi) must point from the dragged point to the corner.
+            let (nx, ny) = (vx / len, vy / len);
+            phi = (-nx).atan2(ny);
+            let s = corner_fold_offset(len, r);
+            f = (f.0 + s * nx, f.1 + s * ny);
+        } else {
+            // The corner has not moved: the page lies flat, so there is no back page to show.
+            if render == 1 {
+                b.img.data.iter_mut().for_each(|p| *p = [0.0; 4]);
+            }
+            return b;
+        }
+    }
+    let lam = ctx.params.f("lightDirection").to_radians();
     let bo = (ctx.params.f("backPageOpacity") / 100.0) as f32;
     let paper = ctx.params.color("paperColor");
     // The fold travels along `fd`; the lifted part lies on the other side (toward `n`).
@@ -663,6 +724,8 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ldot = (n.0 * lam.sin() - n.1 * lam.cos()) as f32;
     let (show_front, show_back) = (render != 1, render != 2);
     let src = b.img.clone();
+    // Back Page: a chosen layer is what shows on the underside of the lifted page.
+    let back_layer = ctx.layer_param("backPage", true).map(|o| fit_layer(ctx, &b, &o, true));
     map_xy(&mut b.img, |x, y, _| {
         let (px, py) = (x as f64 + 0.5, y as f64 + 0.5);
         let d = (px - f.0) * n.0 + (py - f.1) * n.1;
@@ -691,7 +754,15 @@ fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 continue;
             }
             let (c, a) = unpremul(v);
-            let c = if back { [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + c[i] * bo) } else { c };
+            let c = match (&back_layer, back) {
+                (Some(bl), true) => {
+                    let bv = bl.sample_bilinear(px + k * n.0, py + k * n.1);
+                    let (bc, ba) = unpremul(bv);
+                    [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + (bc[i] * ba + c[i] * (1.0 - ba)) * bo)
+                }
+                (None, true) => [0, 1, 2].map(|i| paper[i] * (1.0 - bo) + c[i] * bo),
+                _ => c,
+            };
             return premul(c.map(|v| v * shade), a);
         }
         [0.0; 4]
@@ -766,6 +837,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("evolutionOptions/randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
                 p("pinning", "Pinning", Value::Enum(1), popup(&TURBULENT_PINNING)),
                 p("resizeLayer", "Resize Layer", Value::Bool(false), ParamUi::Checkbox),
+                p("antialiasing", "Antialiasing for Best Quality", Value::Enum(0), popup(&["Low", "High"])),
             ],
             turbulent_displace,
         ),
@@ -855,6 +927,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("start", "Start", pt(0.5, 0.2), ParamUi::Point),
                 p("end", "End", pt(0.5, 0.8), ParamUi::Point),
                 p("renderPrestart", "Render Prestart", Value::Enum(1), popup(&["None", "Static"])),
+                p("distort", "Distort", Value::Enum(0), popup(&["Normal", "Preserve Length"])),
             ],
             bend_it,
         ),
@@ -872,11 +945,18 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.distort.ccpageturn",
             "Page Curl",
             vec![
+                p(
+                    "controls",
+                    "Controls",
+                    Value::Enum(0),
+                    popup(&["Classic UI", "Top Left Corner", "Top Right Corner", "Bottom Left Corner", "Bottom Right Corner"]),
+                ),
                 p("foldPosition", "Fold Position", pt(0.7, 0.7), ParamUi::Point),
                 p("foldDirection", "Fold Direction", num(315.0), ParamUi::Angle),
                 p("foldRadius", "Fold Radius", num(20.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
                 p("lightDirection", "Light Direction", num(-45.0), ParamUi::Angle),
                 p("render", "Render", Value::Enum(0), popup(&["Front & Back Page", "Back Page", "Front Page"])),
+                p("backPage", "Back Page", Value::Layer(None), ParamUi::Layer),
                 p("backPageOpacity", "Back Opacity", num(75.0), pct(100.0)),
                 p("paperColor", "Paper Color", col(1.0, 1.0, 1.0), ParamUi::Color),
             ],

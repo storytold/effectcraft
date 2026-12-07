@@ -1,13 +1,24 @@
 # MCP conventions
 
-Run `effectcraft-cli mcp` for a headless session, or `effectcraft-cli mcp --bridge 9877`
-to use the desktop app's control channel. Existing ports are unchanged.
+Run `effectcraft-cli mcp`: it reaches the open EffectCraft window while the ArtCraft Launcher's
+Settings › AI agents switch lets agents use EffectCraft, runs headless while it doesn't, and
+follows the closed-app choice while it does and EffectCraft is closed
+([agents.md](agents.md#agents-in-the-open-window)). `--headless` always runs headless, and
+`--when-closed launch|headless|error` chooses what happens while EffectCraft is closed.
+`effectcraft-cli mcp --bridge 9877` (deprecated) still drives a desktop app started with
+`--control 9877`.
+
+`agent_folders` (no arguments) names the folders the session's file commands may use:
+`read_folder` and `write_folder`, or `unrestricted: true` for the deprecated `--bridge` started
+without automation roots.
 
 ## Confining file access
 
-`--automation-read-root DIR` and `--automation-write-root DIR` (each repeatable, as in
-PhotoCraft) confine what the agent can reach: files are read only under a read or write root and
-written only under a write root; with no write root nothing is written. Every engine command
+`--automation-read-root DIR` and `--automation-write-root DIR` (as in PhotoCraft; read roots are
+repeatable, and several write roots need `--headless`, since plain `mcp` takes one) confine what the agent can reach: files are read only under a read or write root and
+written only under a write root; with no write root nothing is written. A session without a window
+is always confined, as in every Craft app: a direction without a root (or, on plain `mcp`, without
+an agent folder) grants nothing, so `mcp --headless` without roots opens and saves no file. Every engine command
 (`execute_command`, `command_run`, each `batch` step) is checked before it runs: its file
 parameters must be absolute paths inside the roots (symbolic links resolved, no `..`), and so must
 any other absolute path in its parameters. Save, Increment and Save and rendering the Render
@@ -18,7 +29,8 @@ session the footage a project names, and what an imported file pulls in, is read
 roots too: footage outside them shows as missing (#2131). Scripts
 (`run_script`, `file.runScript`…), Execute File, Reveal in Finder, `$N` references to file paths
 in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, `ui_drag`,
-`ui_set`, `script_ui`, `control`) are refused while confined. Without the flags nothing changes.
+`ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`
+without roots leaves file access to the app it drives.
 
 The server provides the same core conventions as FilmCraft #28:
 

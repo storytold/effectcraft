@@ -19,8 +19,14 @@ impl Session {
         std::mem::replace(self.project.write(), project)
     }
 
-    /// Run a command by id.
+    /// Run a command by id. With a [`Session::command_gate`], the gate checks it first; the
+    /// commands it runs in turn are part of it and aren't checked again.
     pub fn execute(&mut self, id: &str, params: Value) -> Result<Value> {
+        if let Some(gate) = self.command_gate.take() {
+            let r = gate(self, id, &params).map_err(EngineError::Other).and_then(|()| self.execute(id, params));
+            self.command_gate = Some(gate);
+            return r;
+        }
         let origin = if self.running_for_script() { craft_command::Origin::Script } else { craft_command::Origin::Execute };
         self.execute_as(id, params, origin)
     }
@@ -262,6 +268,31 @@ impl Session {
         self.script_calls.0 = self.script_calls.0.saturating_add(1);
         let r = self.execute(id, params);
         self.script_calls.0 = self.script_calls.0.saturating_sub(1);
+        r
+    }
+
+    /// Runs the [`Session::command_gate`] on a command that doesn't go through
+    /// [`Session::execute`] (the UI's own ids); `Ok` without a gate.
+    pub fn check_gate(&mut self, id: &str, params: &Value) -> std::result::Result<(), String> {
+        let Some(gate) = self.command_gate.take() else { return Ok(()) };
+        let r = gate(self, id, params);
+        self.command_gate = Some(gate);
+        r
+    }
+
+    /// Runs `f` without the [`Session::command_gate`] and the agent's footage wrapper
+    /// ([`Session::agent_footage`]): work the app does on its own (a Watch Folder's poll, the
+    /// reload of a changed project), not for the agent whose request or input is being handled.
+    pub fn without_gate<R>(&mut self, f: impl FnOnce(&mut Session) -> R) -> R {
+        let gate = self.command_gate.take();
+        let footage = self.agent_footage.take();
+        let r = f(self);
+        if self.command_gate.is_none() {
+            self.command_gate = gate;
+        }
+        if self.agent_footage.is_none() {
+            self.agent_footage = footage;
+        }
         r
     }
 

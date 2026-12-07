@@ -128,6 +128,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("motionBlurLevels", "Motion Blur Levels", num(8.0), slider(2.0, 64.0, 2.0, 32.0, 0)),
                 p("overrideShutterAngle", "Override Shutter Angle", Value::Bool(true), ParamUi::Checkbox),
                 p("shutterAngle", "Shutter Angle", num(180.0), slider(0.0, 3600.0, 0.0, 360.0, 1)),
+                p("shutterPhase", "Shutter Phase", num(0.0), slider(-3600.0, 3600.0, -360.0, 360.0, 1)),
                 p("nativeMotionBlur", "Native Motion Blur", Value::Enum(0), popup(&["Off", "On"])),
             ],
             force_motion_blur,
@@ -1001,7 +1002,9 @@ fn force_motion_blur(ctx: &EffectCtx, b: Buf) -> Buf {
     let n = ctx.params.f("motionBlurLevels").round().clamp(2.0, 64.0) as usize;
     let angle = if ctx.params.b("overrideShutterAngle") { ctx.params.f("shutterAngle") } else { 180.0 };
     let span = angle.clamp(0.0, 3600.0) / 360.0 / ctx.fps();
-    let times: Vec<f64> = (0..n).map(|i| ctx.time + span * i as f64 / n as f64).collect();
+    // Shutter Phase moves the shutter's opening relative to the frame.
+    let start = ctx.time + ctx.params.f("shutterPhase").clamp(-3600.0, 3600.0) / 360.0 / ctx.fps();
+    let times: Vec<f64> = (0..n).map(|i| start + span * i as f64 / n as f64).collect();
     mean_of(ctx, b, &times)
 }
 

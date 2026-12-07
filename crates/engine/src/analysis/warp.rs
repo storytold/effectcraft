@@ -96,6 +96,8 @@ pub(crate) struct WarpWork {
     pub effect_index: usize,
     pub size: [f64; 2],
     pub detailed: bool,
+    /// Fast Analysis was on.
+    pub fast: bool,
     /// Comp times of the analysed frames.
     pub times: Vec<Tick>,
 }
@@ -185,7 +187,7 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
         s.step = 1;
         s.total = w.times.len() as u64;
     }
-    let mut an = Analyzer::new(w.size, AnalyzeOpts { detailed: w.detailed });
+    let mut an = Analyzer::new(w.size, AnalyzeOpts { detailed: w.detailed, fast: w.fast });
     let mut next = frame_at(w.times[0]).await;
     for k in 0..w.times.len() {
         if shared.cancel.load(Ordering::Relaxed) {
@@ -292,6 +294,7 @@ impl Session {
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
         let detailed = g.prop("advanced/detailedAnalysis").is_some_and(|p| p.value.as_bool());
+        let fast = g.prop("advanced/fastAnalysis").is_some_and(|p| p.value.as_bool());
         let n = times.len();
         let work = WarpWork {
             project: self.project.clone(),
@@ -303,6 +306,7 @@ impl Session {
             effect_index: index,
             size,
             detailed,
+            fast,
             times,
         };
         let key = frames_key::analysis_key(&self.project, comp, l, effect);
