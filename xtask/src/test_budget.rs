@@ -12,9 +12,10 @@
 //! sets it, main, the nightly run) reads the working tree's file. `TEST_BUDGET_ACCEPT=true` accepts a
 //! rise: the check prints the new numbers to paste into the file instead of failing.
 //! `TEST_BUDGET_RED_PROVEN=<n>` accepts a count rise of exactly n with no runtime rise: n is the
-//! number of new tests `cargo xtask red-check` proved fail without the fix. No workflow sets these
-//! three variables yet; the CI change that passes the `test-budget` label, the base and red-check's
-//! count is its own pull request. Decreases always pass, with a hint to lower the budget.
+//! number of new tests `cargo xtask red-check` proved fail without the fix; on a bug fix's pull
+//! request `RED_CHECK=true ci --affected` runs red-check after the tests and passes its count in-process
+//! instead. ci.yml sets `TEST_BUDGET_ACCEPT` from the `test-budget` label. Decreases always pass, with
+//! a hint to lower the budget.
 //!
 //! The report is nextest's JUnit file for the profile the run used (`NEXTEST_PROFILE`, as nextest
 //! reads it, or `--profile`; `default` otherwise): `target/nextest/<profile>/junit.xml` under the
@@ -37,6 +38,15 @@ static BASE: OnceLock<String> = OnceLock::new();
 /// Hold this run to `sha`'s budget file (`ci --affected` sets its base).
 pub fn set_base(sha: &str) {
     let _ = BASE.set(sha.to_string());
+}
+
+/// The new tests the gate's own red-check proved fail without the fix (`RED_CHECK=true ci --affected`);
+/// it takes the place of `TEST_BUDGET_RED_PROVEN`.
+static RED_PROVEN: OnceLock<u64> = OnceLock::new();
+
+/// Accept a count rise of exactly `n` new tests, which red-check proved fail without the fix.
+pub fn set_red_proven(n: u64) {
+    let _ = RED_PROVEN.set(n);
 }
 
 /// One package's measured or budgeted numbers.
@@ -181,9 +191,11 @@ pub struct Acceptance {
 impl Acceptance {
     fn from_env() -> Acceptance {
         let red = std::env::var("TEST_BUDGET_RED_PROVEN").ok();
-        let red_proven = red_proven(red.as_deref()).unwrap_or_else(|bad| {
-            warn(&format!("TEST_BUDGET_RED_PROVEN={bad:?} is not a whole number, so no rise counts as red-check proven"));
-            0
+        let red_proven = RED_PROVEN.get().copied().unwrap_or_else(|| {
+            red_proven(red.as_deref()).unwrap_or_else(|bad| {
+                warn(&format!("TEST_BUDGET_RED_PROVEN={bad:?} is not a whole number, so no rise counts as red-check proven"));
+                0
+            })
         });
         Acceptance { label: std::env::var("TEST_BUDGET_ACCEPT").is_ok_and(|v| matches!(v.trim(), "true" | "1")), red_proven, report_only: false }
     }

@@ -20,7 +20,9 @@
 //!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
 //!   GPU tests do not read it and still skip (`ci_required_env`).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
-//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
+//!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md. With
+//!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
+//!   `red-check` against REV.
 //! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
 //!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI,
 //!   and its lint part checks that the file parses.
@@ -648,9 +650,6 @@ impl TestPlan {
         let record = record.as_deref();
         let started = std::time::SystemTime::now();
         let mut runs = vec![run_recorded(&mut self.test_command(record.is_some()), record)];
-        if self.nextest {
-            runs.push(test_budget::gate_check(started));
-        }
         let selection = self.build_selection();
         if self.nextest && self.includes("effectcraft-gpu") {
             // GPU tests share one device, so reuse the selected build in one libtest process.
@@ -664,6 +663,14 @@ impl TestPlan {
         }
         if self.doctests {
             runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+        }
+        // Last: its base tree builds in this target directory. Its count of proven new tests then
+        // reaches the budget check.
+        if let Some(r) = red_check::gate() {
+            runs.push(r.map(test_budget::set_red_proven));
+        }
+        if self.nextest {
+            runs.push(test_budget::gate_check(started));
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }

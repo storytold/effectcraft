@@ -398,6 +398,12 @@ fn summary(times: &[(String, Duration, bool)]) {
     eprintln!("  {:<16} {:>8}", "total", fmt_dur(total));
 }
 
+/// Whether this leg runs red-check (`RED_CHECK=true`): an unsharded leg does, and of a sharded gate's
+/// legs (`GATE_SHARD`, 1..N) only the first, so only one of them builds the base tree.
+fn red_check_leg(shard: Option<&str>) -> bool {
+    shard.map(str::trim).is_none_or(|k| k.is_empty() || k == "1")
+}
+
 pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let rev = match args.iter().position(|a| a == "--base") {
@@ -407,12 +413,21 @@ pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String
     let (sha, why) = base(root, rev)?;
     // A pull request is held to its base's test budget, not one it raises itself.
     crate::test_budget::set_base(&sha);
+    // A bug fix's pull request (ci.yml): its new tests must fail without the fix.
+    let red_check = std::env::var("RED_CHECK").is_ok_and(|v| matches!(v.trim(), "true" | "1")) && part.runs(Leg::Tests);
+    let red_leg = red_check_leg(std::env::var("GATE_SHARD").ok().as_deref());
+    if red_check && red_leg {
+        crate::red_check::set_gate_base(&sha);
+    }
     let files = changed_files(root, &sha)?;
     let md = crate::metadata()?;
     let pkgs = packages(root, &md, &files);
     let plan = plan(&files, &pkgs);
     let short_sha = sha.get(..9).unwrap_or(&sha);
     println!("ci --affected: base {short_sha} ({why}), {} changed file(s)", files.len());
+    if red_check {
+        println!("  red-check: {}", if red_leg { "after the tests" } else { "on the first test leg, not this one" });
+    }
     if let Some(reason) = &plan.full {
         println!("  full CI: {reason}");
         if dry {

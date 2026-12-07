@@ -1035,7 +1035,7 @@ fn ensure_clean(root: &Path) -> Result<(), String> {
 pub fn main(args: &[String]) -> ExitCode {
     match run(args) {
         Ok(None) => ExitCode::SUCCESS,
-        Ok(Some((v, why))) => {
+        Ok(Some((v, why, _))) => {
             let line = format!("red-check: {}: {why}", v.word());
             if v.exit_code() == 0 {
                 println!("{line}");
@@ -1051,9 +1051,9 @@ pub fn main(args: &[String]) -> ExitCode {
     }
 }
 
-/// Runs in the checkout the command is started from (its `HEAD` is the change to check). `None`
-/// for a dry run.
-fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
+/// Runs in the checkout the command is started from (its `HEAD` is the change to check): the
+/// verdict, its reason and how many tests it proved fail without the fix. `None` for a dry run.
+fn run(args: &[String]) -> Result<Option<(Verdict, String, u64)>, String> {
     let a = parse_args(args)?;
     let top = PathBuf::from(git(Path::new("."), &["rev-parse", "--show-toplevel"])?.trim());
     let root = top.as_path();
@@ -1068,13 +1068,17 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
         println!("  note: {n}");
     }
     if !p.code_changed {
-        return Ok(Some((Verdict::Skipped, "the change touches only tests and docs, so there is no fix to prove".into())));
+        return Ok(Some((Verdict::Skipped, "the change touches only tests and docs, so there is no fix to prove".into(), 0)));
     }
     if p.tests.is_empty() {
         return Ok(Some(if p.unrunnable.is_empty() {
-            (Verdict::NotProven, "the change adds or changes no test; a bug fix should come with one that fails without it".into())
+            (Verdict::NotProven, "the change adds or changes no test; a bug fix should come with one that fails without it".into(), 0)
         } else {
-            (Verdict::Inconclusive, "the new or changed tests need code the base does not have, so none of them can run there; a reviewer should judge".into())
+            (
+                Verdict::Inconclusive,
+                "the new or changed tests need code the base does not have, so none of them can run there; a reviewer should judge".into(),
+                0,
+            )
         }));
     }
     println!("  new or changed tests:");
@@ -1106,7 +1110,7 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
         return Ok(None);
     }
     if runs.is_empty() {
-        return Ok(Some((Verdict::Inconclusive, "none of the new or changed tests is in a test binary this check runs; a reviewer should judge".into())));
+        return Ok(Some((Verdict::Inconclusive, "none of the new or changed tests is in a test binary this check runs; a reviewer should judge".into(), 0)));
     }
     ensure_clean(root)?;
 
@@ -1223,12 +1227,81 @@ fn run(args: &[String]) -> Result<Option<(Verdict, String)>, String> {
             count(Outcome::Ignored)
         ),
     };
-    Ok(Some((v, why)))
+    Ok(Some((v, why, count(Outcome::Failed) as u64)))
+}
+
+/// The base `RED_CHECK=true cargo xtask ci --affected` checks the change against, set on the one test
+/// leg that runs red-check; unset, the gate runs none.
+static GATE_BASE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Run red-check after this process's tests, against `sha`.
+pub fn set_gate_base(sha: &str) {
+    let _ = GATE_BASE.set(sha.to_string());
+}
+
+/// How red-check's result counts in the CI gate.
+#[derive(Debug, PartialEq)]
+pub enum Gate {
+    /// Proven or skipped: passes; `proven` new tests fail without the fix.
+    Pass { proven: u64 },
+    /// Not proven: fails the gate.
+    Fail(String),
+    /// Inconclusive, or the check itself failed: passes with a warning for a reviewer.
+    Warn { title: &'static str, why: String },
+}
+
+/// Only "not proven" fails the gate. "Inconclusive" (a test that needs the fix to compile, a test
+/// that did not run) and a check that could not run are for a reviewer to judge, so they warn.
+pub fn gate_result(r: Result<Option<(Verdict, String, u64)>, String>) -> Gate {
+    match r {
+        Ok(None) => Gate::Pass { proven: 0 },
+        Ok(Some((Verdict::Proven | Verdict::Skipped, _, proven))) => Gate::Pass { proven },
+        Ok(Some((Verdict::NotProven, why, _))) => Gate::Fail(format!("red-check: not proven: {why}")),
+        Ok(Some((Verdict::Inconclusive, why, _))) => {
+            Gate::Warn { title: "Red check inconclusive", why: format!("{why}. A reviewer judges whether the new tests catch the bug") }
+        }
+        Err(e) => Gate::Warn { title: "Red check could not run", why: format!("{e}. See the gate log") },
+    }
+}
+
+/// The gate's red-check, after the tests, when `set_gate_base` named a base: Ok with the number of
+/// new tests it proved fail without the fix, or Err when it proved none. The base tree builds in
+/// the tests' target directory (`--share-target`), so nothing may build there afterwards.
+pub fn gate() -> Option<Result<u64, String>> {
+    let base = GATE_BASE.get()?;
+    println!("\nred-check: the new or changed tests must fail without the fix (docs/testing.md)");
+    let r = run(&["--base".into(), base.clone(), "--share-target".into()]);
+    if let Ok(Some((v, why, _))) = &r {
+        println!("red-check: {}: {why}", v.word());
+    }
+    Some(match gate_result(r) {
+        Gate::Pass { proven } => Ok(proven),
+        Gate::Fail(e) => Err(e),
+        Gate::Warn { title, why } => {
+            if std::env::var_os("GITHUB_ACTIONS").is_some() {
+                println!("::warning title={title}::{}", why.replace('%', "%25").replace('\r', "%0D").replace('\n', "%0A"));
+            } else {
+                eprintln!("warning: {title}: {why}");
+            }
+            Ok(0)
+        }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_not_proven_fails_the_gate() {
+        let v = |v: Verdict, n: u64| gate_result(Ok(Some((v, "why".into(), n))));
+        assert_eq!(v(Verdict::Proven, 2), Gate::Pass { proven: 2 });
+        assert_eq!(v(Verdict::Skipped, 0), Gate::Pass { proven: 0 });
+        assert!(matches!(v(Verdict::NotProven, 0), Gate::Fail(_)));
+        // a test that needs the fix to compile, and a check that could not run, are for a reviewer
+        assert!(matches!(v(Verdict::Inconclusive, 0), Gate::Warn { .. }));
+        assert!(matches!(gate_result(Err("git: bad revision".into())), Gate::Warn { .. }));
+    }
 
     const FILE: &str = r##"use std::sync::Mutex;
 

@@ -166,8 +166,9 @@ warning and checks nothing. The lint leg checks that the budget file parses:
 - `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
   the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
   the former); the check then prints the entries to paste into the file. ci.yml sets the first from
-  a maintainer's `test-budget` label, and adding or removing the label re-runs the gate; no
-  workflow sets the second yet;
+  a maintainer's `test-budget` label, and adding or removing the label re-runs the gate; on a bug
+  fix's pull request the gate's own red-check passes its count in-process instead of the second
+  (below);
 - a decrease passes and prints the entries to lower.
 - with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
   fail.
@@ -213,6 +214,15 @@ pruned and replaced by the next run.
   tests that do not build on `HEAD`).
 
 `--dry-run` lists the tests it would run without building anything.
+
+In CI, ci.yml sets `RED_CHECK=true` on a pull request labelled `bug` or titled `fix(…)`, `fix:` or
+`fix!:`, unless a maintainer added `red-check-exempt` (a fix whose test cannot fail on the base, such
+as a race forced N/N). `cargo xtask ci --affected` then runs red-check against its own base after the
+tests, with `--share-target`, on the unsharded test leg or on leg 1 of a sharded gate. Only "not
+proven" fails the gate; "inconclusive" and a check that could not run pass with a warning
+annotation giving the reason. The number of tests it proves goes to the test budget, which accepts
+a count rise of exactly that many. Adding or removing either label re-runs the gate; a run with the
+`full-ci` label does not run red-check.
 
 ## What the tests cover
 
