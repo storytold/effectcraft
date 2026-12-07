@@ -18,7 +18,7 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
 use effectcraft_project::{Node, ParamUi, PropGroup, Property};
 
-use crate::{EffectSpec, ParamSpec, default_value, group_name, layer_source_id};
+use crate::{EffectSpec, ParamSpec, default_value, group_name, layer_source_id, nested_group};
 
 /// Parameter ids renamed since they were first saved: `(effect id, old id, new id)`. The new id
 /// is a spec id (it may include twirl-down group segments, `group/param`).
@@ -216,21 +216,6 @@ fn prop_at<'a>(g: &'a mut PropGroup, id: &str) -> Option<&'a mut Property> {
     }
 }
 
-fn group_at<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&'a mut PropGroup> {
-    let (first, rest) = match path.split_once('/') {
-        Some((a, b)) => (a, Some(b)),
-        None => (path, None),
-    };
-    if g.sub(first).is_none() {
-        g.children.push(ids.group(first, group_name(first)).into());
-    }
-    let sub = g.sub_mut(first)?;
-    match rest {
-        Some(r) => group_at(sub, ids, r),
-        None => Some(sub),
-    }
-}
-
 /// Remap one stored popup value from `old` option labels to `new` ones.
 fn remap_enum(v: &mut Value, old: &[String], new: &[String], fx: &str, pid: &str) {
     let Value::Enum(i) = v else { return };
@@ -344,7 +329,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 Some(i) if i <= sub.children.len() => sub.children.insert(i, pr.into()),
                 _ => sub.children.push(pr.into()),
             };
-            match path.and_then(|path| group_at(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path)) {
                 Some(sub) => at(sub),
                 None => at(g),
             }
@@ -366,7 +351,7 @@ pub fn upgrade_instance(spec: &EffectSpec, g: &mut PropGroup, ids: &mut Ids, lay
                 src.hold_only = true;
                 src
             });
-            match path.and_then(|path| group_at(g, ids, path)) {
+            match path.and_then(|path| nested_group(g, ids, path)) {
                 Some(sub) => sub.children.push(src.into()),
                 None => g.children.push(src.into()),
             }
@@ -692,6 +677,21 @@ mod tests {
             assert!(matches(&img), "layout {lay}: the saved project renders differently from before");
             let (cpu, img) = render(&fresh);
             assert!(cpu && !matches(&img), "layout {lay}: a new instance places the picture on each eye");
+        }
+    }
+
+    #[test]
+    fn every_legacy_default_is_what_an_old_save_gets() {
+        let mut next = 1;
+        for spec in crate::registry() {
+            for ps in &spec.params {
+                let Some(old) = legacy_default(spec.id, ps.id) else { continue };
+                let mut g = instantiate(spec, &mut Ids(&mut next), spec.name, SIZE);
+                let fresh = take_at(&mut g, ps.id).map(|p| p.value).unwrap_or_else(|| panic!("{} {}", spec.id, ps.id));
+                assert_eq!(std::mem::discriminant(&fresh), std::mem::discriminant(&old), "{} {}", spec.id, ps.id);
+                upgrade_instance(spec, &mut g, &mut Ids(&mut next), SIZE);
+                assert_eq!(prop_at(&mut g, ps.id).map(|p| p.value.clone()), Some(old), "{} {}", spec.id, ps.id);
+            }
         }
     }
 

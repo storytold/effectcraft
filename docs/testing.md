@@ -21,8 +21,8 @@ cargo xtask aep-corpus
 EFFECTCRAFT_AEP_FIXTURES=corpus/aep EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1 cargo test -p effectcraft-aep
 ```
 
-The PR gate (ci.yml) fetches the corpus this way, caches it under the pin and sets both variables,
-so the corpus tests run on every pull request.
+The PR gate (ci.yml) and the macOS leg on main (ci-macos.yml) fetch the corpus this way, cache it
+under the pin and set both variables, so the corpus tests run on every pull request and on macOS.
 
 The container and typed-view tests are in `craft-aep` ([storytold/craft-libs](https://github.com/storytold/craft-libs)),
 which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_REQUIRED`).
@@ -30,9 +30,9 @@ which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_R
 The `dev` profile keeps debug info to line tables (fast builds, readable backtraces). To debug
 interactively — local variables, parameters, column breakpoints — build with the `dev-full`
 profile: `cargo run --profile dev-full -p effectcraft -- --demo` (see `CONTRIBUTING.md`).
-The CI gate builds its tests without debug info or symbols (`dev-debug`/`dev-strip` in
-`.github/workflows/ci.yml`): a failing test still names its file and line, but backtrace frames
-there have no names; reproduce locally for a readable backtrace.
+The CI gate and the macOS leg build their tests without debug info or symbols (`dev-debug`/`dev-strip`
+in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing test still names its file
+and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
@@ -41,14 +41,27 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI adapter tests, the ui-egui lib unit tests the filter names (`display_gpu::tests` and two
-`frames::tests`), and the ui-egui tests that use `gpu_test` (`.wgpu()`, `wgpu_setup`,
-`Gpu::headless`, `render_serialized`). Their process-local mutexes cannot coordinate nextest's
-separate processes; competing software devices can time out during readback. A ui-egui `it` test
-that can make a device (even only when a snapshot variable is set, or `#[ignore]`d) goes in that
-filter: by module when most of its tests do, by name otherwise. `gpu_test::lock` fails a test that
-takes it outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
-library suite in one process to reuse its device. Group limits apply within one nextest invocation,
+CLI's `cli::gpu_adapter` module, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
+`render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
+competing software devices can time out during readback. The filter names modules, not tests, so
+renaming a test cannot move it out of the group; the one named test is
+`ui_crypto_pick::picks_on_the_gpu_viewer`, whose module's other tests are too slow to serialise.
+A ui-egui `it` test that can make a device (even only when a snapshot variable is set, or
+`#[ignore]`d) in a module not yet listed adds its module to that filter. `gpu_test::lock` fails a
+test that takes it outside the group; a device test that does not take it gets no such check. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
+library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
+and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
+value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
+loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
+with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
+`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
+initialization test ignores it on macOS, which has no OpenGL backend.
+
+The `ci-retry` nextest profile reruns a failed test once and writes
+`target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
+pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`); main and the nightly keep the
+default profile with no retries. Group limits apply within one nextest invocation,
 not across separate invocations, and cannot prevent timeouts from other host workloads.
 
 Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
@@ -61,7 +74,9 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 ## Affected-only CI
 
 Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. Pushes to main run the
+CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the
 full `cargo xtask ci`, which is also the required check before a release and what affected mode
 falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
 tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
@@ -87,6 +102,15 @@ nextest plus doctests when installed, otherwise cargo test plus doctests. GPU te
 libtest process, and the translation report reruns with visible output when ui-egui is affected.
 The audio-backend probe runs before building affected crates.
 
+With nextest, the test build covers the whole workspace, as on main, and only the affected
+packages' tests run (a nextest `package()` filter, and a doctest name filter on their directories).
+Cargo unifies features over the packages it builds, so a package subset would turn off features other
+members' dev-dependencies enable (ui-egui's `test-support`, codec and fixture features), test the
+crates without them and rebuild them and everything above them; with main's cached build, unchanged
+crates are fresh, so the wider build costs nothing. Clippy checks only the affected packages: the
+lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
+commands.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -94,18 +118,24 @@ names failed steps and includes timings.
 
 Changes to the root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, `rust-toolchain(.toml)`,
 `clippy.toml`, `.config/nextest.toml` or `.github/workflows/ci.yml` can change every crate's build or
-test policy, so they run the full CI instead and say why. Changes no crate reads (most of `docs/`,
+test policy, so they run the full CI instead and say why. So does a workspace member's `Cargo.toml`:
+Cargo unifies features across the workspace, so a feature or dependency edit there can change how
+crates that do not depend on that member build and behave, with no `Cargo.lock` change. Changes no crate reads (most of `docs/`,
 `README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
-sources is not detected, and building a subset of packages can unify features differently from the
-whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
+sources is not detected, and without nextest `cargo test` builds only the affected packages, which can
+unify features differently from the whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
 
 Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
 rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
+On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
+appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
+binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
+build used.
 
 ## Test budget
 

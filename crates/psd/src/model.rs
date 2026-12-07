@@ -234,9 +234,6 @@ pub struct Layer {
 }
 
 impl Layer {
-    pub fn is_group(&self) -> bool {
-        matches!(self.section, Section::OpenFolder | Section::ClosedFolder)
-    }
     pub fn blend_key(&self) -> &str {
         std::str::from_utf8(&self.blend).unwrap_or("norm")
     }

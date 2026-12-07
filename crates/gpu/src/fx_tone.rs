@@ -13,7 +13,7 @@ use effectcraft_color::rgb_to_hsl;
 use effectcraft_effects::EffectCtx;
 
 use crate::context::{Enc, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, op, rgb};
 
 /// Compute entry points in `fx_tone.wgsl`.
 pub(crate) const KERNELS: &[&str] = &["fxt_point"];
@@ -97,10 +97,6 @@ fn shadow_highlight(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, &p, GBuf { img: out, ..b }, None)
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
-}
-
 /// Hue/Saturation with colour ranges (Channel Control); Master and Colorize alone run in the
 /// base `pointwise` kernel.
 pub(crate) fn hue_saturation(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -150,28 +146,11 @@ pub(crate) fn levels(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     run(e, &op(15), b, Some(data))
 }
 
-fn op(code: u32) -> Params {
-    let mut p = Params::default();
-    p.u[0][0] = code;
-    p
-}
-
 fn run(e: &mut Enc, p: &Params, b: GBuf, data: Option<Vec<f32>>) -> Option<GBuf> {
     let buf = data.map(|d| e.data(&d));
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels("fxt_point", p, &b.img, None, &out, buf.as_ref());
     Some(GBuf { img: out, ..b })
-}
-
-/// color3::parse_map.
-fn parse_map(s: &str) -> Vec<f32> {
-    let vals: Vec<f32> = s.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<f32>().ok()).collect();
-    if vals.len() < 2 {
-        return (0..256).map(|i| i as f32 / 255.0).collect();
-    }
-    let max = vals.iter().cloned().fold(0.0f32, f32::max);
-    let k = if max > 1.0 { 1.0 / 255.0 } else { 1.0 };
-    vals.iter().map(|v| (v * k).clamp(0.0, 1.0)).collect()
 }
 
 /// Piecewise-linear lookup in the CPU effect's f64 phase domain. Store the
@@ -369,7 +348,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[2] = [k[8], scale, offset, 0.0];
         }
         "ec.color.psarbitrarymap" => {
-            let map = parse_map(pr.s("map"));
+            let map = effectcraft_effects::parse_map(pr.s("map"));
             let table = arbitrary_map_table(&map, pr.f("phase"))?;
             p.u[0] = [12, pr.b("applyPhaseMapToAlpha") as u32, (table.len() / 3) as u32, 0];
             data = Some(table);

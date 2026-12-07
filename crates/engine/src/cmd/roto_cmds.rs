@@ -113,7 +113,7 @@ fn object_matte_p(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId,
 }
 
 /// The instance of a kind (`is`) targeted by `p`; `None` when there is none.
-fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGroup) -> bool) -> Result<Option<(ItemId, LayerId, Uid)>> {
+pub(super) fn instance_lookup(s: &Session, p: &Value, cmd: &str, is: fn(&PropGroup) -> bool) -> Result<Option<(ItemId, LayerId, Uid)>> {
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let candidates: Vec<LayerId> = match p.get("layer") {

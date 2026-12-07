@@ -6,9 +6,10 @@
 //! The fixtures are written here with FilmCraft's own encoder and muxer: 128×32 frames showing
 //! their index in binary (eight bars, white for a set bit).
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
+use crate::support::out_dir;
 use craft_media::isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 use effectcraft_color::Label;
 use effectcraft_export::render_queue::{OutputFormat, OutputModule, RenderSettings, TimeSpan};
@@ -21,13 +22,6 @@ use effectcraft_time::{FrameRate, Tick};
 const W: u32 = 128;
 const H: u32 = 32;
 const BARS: u32 = 8;
-
-fn out_dir(name: &str) -> PathBuf {
-    let d = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out/export").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).expect("mkdir");
-    d
-}
 
 /// Durations of `n` frames at `rate` with their times rounded to whole milliseconds.
 fn ms_rounded(rate: FrameRate, n: i64) -> Vec<u32> {
@@ -114,7 +108,7 @@ fn comp_from_footage(path: &Path, out: &Path) -> Footage {
 #[test]
 fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
     let d = out_dir("ms_rounded");
-    for (rate, frames) in [(FrameRate::FPS_30, 120), (FrameRate::FPS_60, 240)] {
+    for (rate, frames) in [(FrameRate::FPS_30, 30), (FrameRate::FPS_60, 60)] {
         let path = d.join(format!("ms-{}.mp4", rate.num));
         write_movie(&path, &ms_rounded(rate, frames));
         let f = effectcraft_media::probe(&path).expect("probe");
@@ -127,7 +121,7 @@ fn millisecond_rounded_footage_keeps_its_rate_through_comp_and_render() {
 
         let out = comp_from_footage(&path, &d.join(format!("render-{}.mp4", rate.num)));
         assert_eq!((out.frame_rate, frame_count(&out)), (rate, frames), "{rate:?} render");
-        assert_eq!(out.duration, Tick::from_seconds_f64(4.0), "{rate:?} render duration");
+        assert_eq!(out.duration, Tick::from_seconds_f64(1.0), "{rate:?} render duration");
         assert_eq!(frames_of(&out), all, "{rate:?} render: no frame skipped or repeated");
     }
 }

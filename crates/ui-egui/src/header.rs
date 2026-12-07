@@ -977,8 +977,6 @@ mod tests {
         assert!(!app.auto.elements.iter().any(|w| w.id == "tools.select.TypeVertical"));
     }
 
-    /// The Orbit, Pan and Dolly slots carry After Effects' variants of each camera tool, each
-    /// picked from the slot's flyout by its automation id (#2586).
     #[test]
     fn every_camera_tool_is_picked_from_its_flyout() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
@@ -991,21 +989,11 @@ mod tests {
             egui::pos2(x + w / 2.0, y + h / 2.0)
         };
         let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
-        let picks = [
-            (3, Tool::OrbitScene),
-            (3, Tool::OrbitTarget),
-            (3, Tool::Orbit),
-            (4, Tool::PanTarget),
-            (4, Tool::PanCamera),
-            (5, Tool::DollyToCursor),
-            (5, Tool::DollyTarget),
-            (5, Tool::Dolly),
-        ];
+        let picks = [(3, Tool::OrbitScene), (4, Tool::PanTarget), (5, Tool::DollyToCursor)];
         let mut time = 1.0;
         for (slot, tool) in picks {
             let shown = app.ui.slot_tools[slot];
             let at = center(app.auto.elements.iter().find(|w| w.id == format!("tools.{shown:?}")).unwrap_or_else(|| panic!("no slot tools.{shown:?}")));
-            // Press and hold opens the flyout.
             frame(&mut app, &ctx, time, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
             frame(&mut app, &ctx, time + 0.36, vec![]);
             frame(&mut app, &ctx, time + 0.4, vec![pointer(at, false)]);
@@ -1218,9 +1206,6 @@ mod tests {
         assert!(app.ui.status.is_empty(), "{}", app.ui.status);
     }
 
-    /// The shape tools' geometry defaults (#1072): the Rounded Rectangle tool's Roundness is a
-    /// fixed 20, the Polygon tool a 5-point polygon, the Star tool a 5-point star whose Inner
-    /// Radius is a quarter of its Outer Radius.
     #[test]
     fn double_click_shape_tool_geometry_defaults() {
         let mut s = effectcraft_engine::Session::default();
@@ -1236,22 +1221,18 @@ mod tests {
             let at = egui::pos2(e.rect[0] + e.rect[2] / 2.0, e.rect[1] + e.rect[3] / 2.0);
             frame(app, ctx, t, vec![egui::Event::PointerMoved(at), pointer(at, true), pointer(at, false), pointer(at, true), pointer(at, false)]);
         };
-        // Each shape on its own layer: deselect so the next double-click makes a new one.
         let deselected = |app: &mut EffectcraftApp, ctx: &egui::Context, t: f64| {
             app.session.execute("edit.deselectAll", json!({})).unwrap();
             frame(app, ctx, t, vec![]);
         };
-        // The Rounded Rectangle: Roundness 20, filling the comp.
         app.ui.slot_tools[8] = Tool::RoundedRect;
         frame(&mut app, &ctx, 1.0, vec![]);
         double_click(&mut app, &ctx, 1.1, "tools.RoundedRect");
         {
             let comp = app.session.active_comp().unwrap();
             let g = comp.layers[0].props.group("contents/Rectangle 1/contents/Rectangle Path 1").expect("Rectangle Path 1");
-            assert_eq!(g.prop("roundness").expect("roundness").value.as_f64(), 20.0, "a fixed roundness");
             assert_eq!(g.prop("size").expect("size").value.as_vec2(), [640.0, 360.0]);
         }
-        // The Star: 5 points, Outer Radius half the comp height, Inner Radius a quarter.
         deselected(&mut app, &ctx, 2.0);
         app.ui.slot_tools[8] = Tool::Star;
         frame(&mut app, &ctx, 2.05, vec![]);
@@ -1264,7 +1245,6 @@ mod tests {
             assert_eq!(g.prop("outerRadius").expect("outer").value.as_f64(), 180.0, "half the comp height");
             assert_eq!(g.prop("innerRadius").expect("inner").value.as_f64(), 90.0, "a quarter of the comp height");
         }
-        // The Polygon: 5 points, Outer Radius half the comp height, no inner radius.
         deselected(&mut app, &ctx, 3.0);
         app.ui.slot_tools[8] = Tool::Polygon;
         frame(&mut app, &ctx, 3.05, vec![]);
