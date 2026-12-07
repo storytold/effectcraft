@@ -2514,6 +2514,7 @@ name = "effectcraft-aep"
 version = "0.26.0"
 dependencies = [
  "craft-aep",
+ "craft-cms",
  "craft-mime",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2997,6 +2998,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "ndarray",
  "rayon",
+ "sha2",
 ]
 
 [[package]]
@@ -3038,6 +3040,7 @@ name = "effectcraft-track"
 version = "0.26.0"
 dependencies = [
  "craft-mime",
+ "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-segment",
  "rayon",
@@ -3098,6 +3101,7 @@ dependencies = [
 name = "effectcraft-web"
 version = "0.26.0"
 dependencies = [
+ "crc32fast",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",

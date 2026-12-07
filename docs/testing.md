@@ -41,14 +41,27 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI adapter tests, the ui-egui lib unit tests the filter names (`display_gpu::tests` and two
-`frames::tests`), and the ui-egui tests that use `gpu_test` (`.wgpu()`, `wgpu_setup`,
-`Gpu::headless`, `render_serialized`). Their process-local mutexes cannot coordinate nextest's
-separate processes; competing software devices can time out during readback. A ui-egui `it` test
-that can make a device (even only when a snapshot variable is set, or `#[ignore]`d) goes in that
-filter: by module when most of its tests do, by name otherwise. `gpu_test::lock` fails a test that
-takes it outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
-library suite in one process to reuse its device. Group limits apply within one nextest invocation,
+CLI's `cli::gpu_adapter` module, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
+`render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
+competing software devices can time out during readback. The filter names modules, not tests, so
+renaming a test cannot move it out of the group; the one named test is
+`ui_crypto_pick::picks_on_the_gpu_viewer`, whose module's other tests are too slow to serialise.
+A ui-egui `it` test that can make a device (even only when a snapshot variable is set, or
+`#[ignore]`d) in a module not yet listed adds its module to that filter. `gpu_test::lock` fails a
+test that takes it outside the group; a device test that does not take it gets no such check. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
+library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
+and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
+value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
+loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
+with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
+`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
+initialization test ignores it on macOS, which has no OpenGL backend.
+
+The `ci-retry` nextest profile reruns a failed test once and writes
+`target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
+pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`); main and the nightly keep the
+default profile with no retries. Group limits apply within one nextest invocation,
 not across separate invocations, and cannot prevent timeouts from other host workloads.
 
 Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
@@ -60,14 +73,23 @@ A ui-egui integration test that builds the app in an `egui_kittest::Harness` ins
 
 ## Affected-only CI
 
-Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request
-CI runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request CI
+runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
 duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
-adding the label starts the analysis and later pushes re-run it. Pushes to main run the
-full `cargo xtask ci`, which is also the required check before a release and what affected mode
-falls back to when a workspace-wide input changed. CI splits each run in two legs, `--tests` (the
-tests) on `gate` and `--lint` (every other check; clippy still checks the test targets) on `lint`.
-Both run the audio backend check first, and both flags combine with `--affected`.
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the full
+`cargo xtask ci`, which is also the required check before a release and what affected mode falls
+back to when a workspace-wide input changed. `--tests` (the tests) and `--lint` (every other check;
+clippy still checks the test targets) split the gates in two; both run the audio backend check
+first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` leg (affected-only
+on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
+`gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
+more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
+main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
+inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
+`--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
+full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
+together.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -116,7 +138,9 @@ names failed steps and includes timings.
 
 Changes to the root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, `rust-toolchain(.toml)`,
 `clippy.toml`, `.config/nextest.toml` or `.github/workflows/ci.yml` can change every crate's build or
-test policy, so they run the full CI instead and say why. Changes no crate reads (most of `docs/`,
+test policy, so they run the full CI instead and say why. So does a workspace member's `Cargo.toml`:
+Cargo unifies features across the workspace, so a feature or dependency edit there can change how
+crates that do not depend on that member build and behave, with no `Cargo.lock` change. Changes no crate reads (most of `docs/`,
 `README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
@@ -132,6 +156,42 @@ On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, a
 appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
 binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
 build used.
+
+## A bug fix's test fails without the fix
+
+`cargo xtask red-check [--base REV] [--dry-run] [--share-target]` (also `--base=REV`) checks that a fix's new or
+changed tests catch the bug. On a temporary worktree of the base tree (the merge-base of REV,
+default `origin/main`, and `HEAD`) it replaces the test code with the branch's: files under a
+`tests/` directory or named `tests.rs`, module files declared only for tests (`#[cfg(test)] mod
+x;`) and the modules below them, and in other Rust files every `#[cfg(test)]` item of a module
+(test modules and test-only hooks, at the top of the file or inside an inline `mod`, which it goes
+back into on the base). A `#[cfg(test)]` field, method or statement inside other code stays with
+that code. The rest of the code stays as on the base. It runs only the `#[test]`
+functions the branch adds or changes (attributes count, whitespace does not; a test a local macro
+generates is named by the first identifier of the call), each test binary on its own and by its
+exact path, first on `HEAD` and then on that tree, and prints how each did. `HEAD` and the base
+tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
+workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
+the next build of the checkout would take the base tree's as up to date. `--share-target` builds
+the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
+there afterwards (a CI job). The checkout
+must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
+pruned and replaced by the next run.
+
+- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix, a crash of
+  its test process included (one that fails on both, a flaky or isolation-sensitive test, counts
+  as not run);
+- **skipped** (exit 0): the branch changes only tests and docs;
+- **not proven** (exit 1): every one that ran passes without the fix, or the branch adds no test;
+- **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
+  adds), or some did not run (a test in a file the base lacks, a test that fails on
+  both sides). The compiler errors are printed; a reviewer judges whether the test would catch the
+  bug, since a build error is not the behaviour it asserts;
+- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes,
+  tests that do not build on `HEAD`).
+
+`--dry-run` lists the tests it would run without building anything.
 
 ## What the tests cover
 
