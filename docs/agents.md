@@ -887,8 +887,9 @@ Effects switch is off (after the render item's Effects setting, All On or All Of
 never inside their composition's time are not reported, and neither are effects in compositions that are not
 rendered. Effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are started first
 (`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed when the
-import kept it as a placeholder, so such projects need `--allow-missing-effects`; an effect the import did not keep at
-all (see the import report) is not reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
+import kept it as a placeholder. `render` needs `--allow-missing-effects` only when it reports such a placeholder (one
+in an unrendered composition does not); an effect the import did not keep at all (see the import report) is not
+reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
 Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
