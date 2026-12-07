@@ -509,6 +509,7 @@ pub fn placeholder(ui: &mut egui::Ui, rect: Rect, t: &Tokens, text: &str) {
 mod tests {
     use super::*;
     use PanelKind::*;
+    use craft_behavior::DockSide;
     use craft_behavior::dock::{Action, DockPlacement};
 
     fn apply(w: &mut Workspace, action: Action<PanelKind>) {
@@ -563,5 +564,20 @@ mod tests {
         apply(&mut w, Action::move_beside(Project, Properties, DockPlacement::tab(None)));
         assert_eq!(w.group_of(Project), vec![Properties, Align, Audio, EffectsPresets, Project]);
         assert_eq!(w.group_of(Preview), vec![Preview]);
+    }
+
+    #[test]
+    fn panels_split_off_and_join_tab_groups() {
+        let mut w = docked(hsplit(SplitSize::FixedFirst(300.0), tabs(&[Project, EffectControls], 0), tabs(&[Composition, Layer], 0)));
+        apply(&mut w, Action::move_beside(EffectControls, Composition, DockPlacement::Split(DockSide::End)));
+        assert_eq!(w.group_of(EffectControls), vec![EffectControls]);
+        assert_eq!(w.group_of(Project), vec![Project]);
+        apply(&mut w, Action::move_beside(EffectControls, Composition, DockPlacement::tab(Some(Layer))));
+        assert_eq!(w.group_of(Composition), vec![Composition, EffectControls, Layer]);
+        assert!(w.is_visible(EffectControls));
+        // A rejected move (onto itself, onto a closed panel) changes nothing.
+        let before = w.clone();
+        assert!(w.apply(Action::move_beside(Project, Info, DockPlacement::Split(DockSide::Start)), false, permissions).is_err());
+        assert_eq!(w, before);
     }
 }
