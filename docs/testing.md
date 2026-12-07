@@ -130,8 +130,9 @@ translation report and the doctests, and nextest splits over legs 1 to N-1 inste
 (`--partition hash:K/(N-1)`), so leg N runs no nextest tests. Otherwise every leg runs a nextest share
 and leg N also runs the rest. With N=1 the only leg runs everything, as an unsharded gate does
 (`hash:1/1` is every nextest test). Every leg works the split out from the same plan, so each test runs
-on exactly one leg. It needs nextest: without it a shard fails, and so does its dry run, with the same
-error. `cargo xtask ci --affected --tests --shard 2/4 --dry-run` shows one leg's commands.
+on exactly one leg. It needs nextest: without it a shard fails, even for a change that selects no
+tests, and so does its dry run, with the same error. `cargo xtask ci --affected --tests --shard 2/4
+--dry-run` shows one leg's commands, also when the change runs the full CI.
 
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
@@ -155,9 +156,10 @@ rebuild only the crates their changes reach; the `full-ci` label does not skip t
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
 On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
-appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
-binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
-build used.
+appends Cargo's JSON messages for every build that leg runs to that file (xtask and the tests; on
+a leg that runs them, also the GPU and translation binaries' lookups and the doctests), so
+actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
+1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
 
 ## A bug fix's test fails without the fix
 

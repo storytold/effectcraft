@@ -657,8 +657,9 @@ impl TestPlan {
         if self.nextest {
             c.args(["nextest", "run"]);
             // A selected package can have no tests, or only GPU tests that run separately, and a
-            // share of a few packages' tests can be empty.
-            if !self.packages.is_empty() || self.shard.is_some() {
+            // share of a few packages' tests can be empty. The whole workspace's tests, or a share of
+            // them, are never empty, so there an empty run still fails.
+            if !self.packages.is_empty() {
                 c.arg("--no-tests=pass");
             }
         } else {
@@ -754,8 +755,8 @@ impl TestPlan {
                 // GPU tests share one device, so reuse the selected build in one libtest process.
                 runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
             }
-            // The test runs above hide a passing test's output, so the always-passing report runs
-            // again with --nocapture, from the binary already built.
+            // The always-passing report is #[ignore]d, so no test run runs it; it runs here, from the
+            // binary already built, with --nocapture so its output shows.
             if self.includes("effectcraft-ui-egui") {
                 runs.push(
                     lib_test_binary("effectcraft-ui-egui", &selection, record)

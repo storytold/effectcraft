@@ -403,6 +403,10 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
         Some(i) => Some(args.get(i + 1).map(String::as_str).ok_or("--base needs a revision")?),
         None => None,
     };
+    // A shard fails without nextest even when the change selects no tests, as in the full CI.
+    if shard.is_some() {
+        crate::tests_plan(shard).check_shard()?;
+    }
     let (sha, why) = base(root, rev)?;
     let files = changed_files(root, &sha)?;
     let md = crate::metadata()?;
@@ -413,8 +417,13 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     if let Some(reason) = &plan.full {
         println!("  full CI: {reason}");
         if dry {
-            // The full run's tests step fails the same way on a shard without nextest.
-            return crate::tests_plan(shard).check_shard();
+            // The full run's test commands, for this leg when sharded.
+            if part.runs(Leg::Tests) {
+                for line in crate::tests_plan(shard).describe()? {
+                    println!("    tests: {line}");
+                }
+            }
+            return Ok(());
         }
         let t = Instant::now();
         let r = crate::ci(part, shard);
@@ -829,7 +838,9 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // The whole workspace includes the GPU suite: nextest over legs 1-5, the rest on leg 6.
         for k in 1..=5 {
             let shows = leg(&[], k, 6);
-            assert!(shows.contains(&format!("--partition hash:{k}/5")) && shows.contains("--no-tests=pass"), "{shows}");
+            assert!(shows.contains(&format!("--partition hash:{k}/5")), "{shows}");
+            // a share of the whole workspace's tests is never empty, so an empty one fails
+            assert!(!shows.contains("--no-tests=pass"), "{shows}");
             assert!(!shows.contains("effectcraft-gpu lib") && !shows.contains("--doc"), "{shows}");
         }
         let shows = leg(&[], 6, 6);
