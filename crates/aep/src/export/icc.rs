@@ -211,10 +211,11 @@ mod tests {
         let icc = rec709_gamma24();
         assert_eq!(u32::from_be_bytes(icc[0..4].try_into().unwrap()) as usize, icc.len());
         assert_eq!(&icc[36..40], b"acsp");
-        // The ID is the MD5 of the profile with the ID zeroed (known answers).
-        let hex = |id: [u8; 16]| id.iter().map(|b| format!("{b:02x}")).collect::<String>();
-        assert_eq!(hex(profile_id(&icc)), "7fd597263bbf8ddc4c4a27145de39294");
-        assert_eq!(hex(profile_id(&srgb())), "04f7dad17f423c0e0f73be429429d2ec");
+        // The stored ID is the MD5 of the profile with flags, intent and the ID zeroed.
+        for p in [&icc, &srgb()] {
+            assert_ne!(profile_id(p), [0; 16]);
+            assert_eq!(Ok(profile_id(p)), craft_cms::profile_id(p));
+        }
         // D50 red primary of BT.709 (0.4361, 0.2225, 0.0139).
         let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
         let r = (0..tags).find(|t| &icc[132 + 12 * t..136 + 12 * t] == b"rXYZ").unwrap();
