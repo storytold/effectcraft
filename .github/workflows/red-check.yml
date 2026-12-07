@@ -13,16 +13,20 @@ on:
 permissions:
   contents: read
 
+# Only adding the `bug` label or editing the title can change whether the check runs. Other label
+# and body edits get a group of their own, so they skip without cancelling a running check.
 concurrency:
-  group: red-check-${{ github.ref }}
+  group: red-check-${{ github.ref }}${{ ((github.event.action == 'labeled' && github.event.label.name != 'bug') || (github.event.action == 'edited' && github.event.changes.title == null)) && format('-skip-{0}', github.run_id) || '' }}
   cancel-in-progress: true
 
 jobs:
   red-check:
     if: >-
-      contains(github.event.pull_request.labels.*.name, 'bug')
+      (contains(github.event.pull_request.labels.*.name, 'bug')
       || startsWith(github.event.pull_request.title, 'fix(')
-      || startsWith(github.event.pull_request.title, 'fix:')
+      || startsWith(github.event.pull_request.title, 'fix:'))
+      && (github.event.action != 'labeled' || github.event.label.name == 'bug')
+      && (github.event.action != 'edited' || github.event.changes.title != null)
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       # The checkout is the PR's merge commit: its first parent is the base, so the change is
