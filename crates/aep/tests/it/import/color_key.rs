@@ -16,7 +16,7 @@ fn color_key(values: Vec<(usize, f64)>) -> Fx {
         defs: vec![
             other(K::Color, "Key Color", Default::Color([255, 0, 255, 0])),
             slider(K::IntSlider, "Color Tolerance", 0.0, (0.0, 255.0)),
-            slider(K::IntSlider, "Edge Thin", 0.0, (0.0, 5.0)),
+            slider(K::IntSlider, "Edge Thin", 0.0, (-5.0, 5.0)),
             slider(K::FixedSlider, "Edge Feather", 0.0, (0.0, 100.0)),
         ],
         values,
