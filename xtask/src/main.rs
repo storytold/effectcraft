@@ -1,4 +1,4 @@
-//! Workspace automation: `cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
+//! Workspace automation: `cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus|wasm|web|ico|ci>`.
 //!
 //! - `layers`: enforces the dependency layering of `docs/architecture.md` §1 (downward-only edges,
 //!   listed same-layer edges, no UI/OS crates below L5).
@@ -6,6 +6,8 @@
 //!   and the web app.
 //! - `web [--dev] [--serve PORT]`: build the web app (`apps/effectcraft-web`) into
 //!   `<target>/web/dist` with `wasm-bindgen` (docs/web.md); `--serve` serves it on localhost.
+//! - `test-binaries`: every crate's integration tests are one binary, `tests/it/main.rs`
+//!   (`test_binaries.rs`).
 //! - `lock-patches`: `Cargo.lock` records no unused `[patch]` entry (the Nix build cannot vendor one).
 //! - `assets`: every asset file (image, icon, font, LUT, audio, video…) has a complete
 //!   `<file>.attribution` sidecar and an entry in `ATTRIBUTION.md` (AGENTS.md §1).
@@ -13,7 +15,7 @@
 //!   `crates/aep/tests/fixtures/corpus.lock`, verify every file's SHA-256, install into `corpus/aep`.
 //! - `ico <out.ico> <in.png>…`: pack PNGs into a Windows `.ico` (used by `packaging/icons.sh`).
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
-//!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
+//!   PDF dependency policy, lock patches, layers, assets, test binaries, wasm. Everything builds in the dev profile.
 //!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
 //!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
 //!   GPU tests do not read it and still skip (`ci_required_env`).
@@ -32,6 +34,7 @@ mod ico;
 mod lock_patches;
 mod pdf_deps;
 mod red_check;
+mod test_binaries;
 mod version;
 
 use std::process::{Command, ExitCode};
@@ -805,7 +808,7 @@ pub enum Leg {
 
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part) -> Result<(), String> {
-    let stages: [(&str, Leg, Stage); 9] = [
+    let stages: [(&str, Leg, Stage); 10] = [
         ("audio backend", Leg::Both, audio_backend),
         ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
         ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
@@ -814,6 +817,7 @@ fn ci(part: Part) -> Result<(), String> {
         ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
         ("layers", Leg::Lint, layers),
         ("assets", Leg::Lint, assets),
+        ("test-binaries", Leg::Lint, test_binaries::run),
         ("wasm", Leg::Lint, wasm),
     ];
     let failed: Vec<&str> = stages
@@ -830,6 +834,7 @@ fn main() -> ExitCode {
         "layers" => layers(),
         "wasm" => wasm(),
         "assets" => assets(),
+        "test-binaries" => test_binaries::run(),
         "pdf-deps" => pdf_deps::run(&root()),
         "lock-patches" => lock_patches::run(&root()),
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
@@ -857,7 +862,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

@@ -359,6 +359,7 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
     v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))), shows: vec![] });
     v.push(Step { label: "lock-patches".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))), shows: vec![] });
     v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)), shows: vec![] });
+    v.push(Step { label: "test-binaries".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::test_binaries::run)), shows: vec![] });
     if plan.assets {
         v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)), shows: vec![] });
     }
@@ -902,16 +903,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true)), ["fmt", "pdf-deps", "lock-patches", "layers"]);
+        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true)), ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]);
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
         let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true);
-        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "wasm (1)"]);
+        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "test-binaries", "wasm (1)"]);
         let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
         assert!(!clippy.iter().any(|a| a == "--release" || a == "--profile"));
         assert!(clippy.windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         assert!(clippy.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
-        assert!(args(7).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        assert!(args(8).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         // --dry-run shows the test commands: the workspace build, the three packages' tests, the
         // translation report and the doctests of the two with doctests
         let shows = s.get(3).map(|s| s.shows.join("\n")).unwrap_or_default();
@@ -928,7 +929,10 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
         let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
         assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
-        assert_eq!(part(crate::Part::Lint), ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "assets", "wasm (5)"]);
+        assert_eq!(
+            part(crate::Part::Lint),
+            ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "test-binaries", "assets", "wasm (5)"]
+        );
         assert_eq!(part(crate::Part::All), labels(&s));
     }
 }
