@@ -61,6 +61,37 @@ pub struct HotSpec<'a> {
     pub suffix: &'a str,
 }
 
+const HOT_NUMBER_PAD: f32 = 4.0;
+const HOT_EDITOR_X_INSET: f32 = 2.0;
+const HOT_EDITOR_MIN_W: f32 = 54.0;
+const HOT_EDITOR_EXTRA_W: f32 = 24.0;
+
+/// The horizontal space of a hot number in the current pass, including its wider typing field.
+pub(crate) fn hot_number_width(ui: &Ui, id: egui::Id, value: f64, decimals: usize, suffix: &str, color: Color32) -> f32 {
+    let width = hot_number_text(ui, value, decimals, suffix, color).size().x;
+    let pass = ui.ctx().cumulative_pass_nr();
+    let editing = ui.data_mut(|data| {
+        if data.get_temp::<String>(id.with("editing")).is_some() {
+            return true;
+        }
+
+        let order = data.get_temp_mut_or_default::<TabOrder>(tab_order_id(ui));
+        let Some((from, back, at)) = order.pending else { return false };
+        if pass > at.saturating_add(2) {
+            return false;
+        }
+
+        let previous = if order.pass == pass { &order.last } else { &order.current };
+        let next = previous.iter().position(|field| *field == from).and_then(|i| if back { i.checked_sub(1) } else { i.checked_add(1) });
+        next.and_then(|i| previous.get(i)) == Some(&id)
+    });
+    if editing { (width + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W) - HOT_EDITOR_X_INSET } else { width + HOT_NUMBER_PAD }
+}
+
+fn hot_number_text(ui: &Ui, value: f64, decimals: usize, suffix: &str, color: Color32) -> std::sync::Arc<egui::Galley> {
+    ui.painter().layout_no_wrap(format!("{value:.decimals$}{suffix}"), Tokens::ui(12.0), color)
+}
+
 /// "Hot text": a blue number you drag horizontally to scrub, click to type. Tab / Shift+Tab
 /// while typing commits and types in the panel's next / previous one, as in After Effects.
 /// Typed text may be arithmetic, `960/2` or `*2` for twice the value ([`crate::num_math`]).
@@ -86,11 +117,10 @@ pub fn hot_number_step_at(
     if tab_stop(ui, id) && editing.is_none() {
         editing = Some(format!("{value:.decimals$}"));
     }
-    let text = format!("{value:.decimals$}{suffix}");
-    let galley = ui.painter().layout_no_wrap(text, Tokens::ui(12.0), t.hot_text);
-    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(4.0, 4.0));
+    let galley = hot_number_text(ui, value, decimals, suffix, t.hot_text);
+    let rect = Rect::from_min_size(rect_min, galley.size() + vec2(HOT_NUMBER_PAD, HOT_NUMBER_PAD));
     if let Some(mut buf) = editing {
-        let er = Rect::from_min_size(rect_min - vec2(2.0, 1.0), vec2((galley.size().x + 24.0).max(54.0), 18.0));
+        let er = Rect::from_min_size(rect_min - vec2(HOT_EDITOR_X_INSET, 1.0), vec2((galley.size().x + HOT_EDITOR_EXTRA_W).max(HOT_EDITOR_MIN_W), 18.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(er));
         // (Tab stays with the field: it moves to the next hot-text field, not the next widget.)
         let r = child.add(
@@ -1149,6 +1179,97 @@ pub fn menu_style(style: &mut egui::Style) {
     egui::containers::menu::menu_style(style);
     style.spacing.interact_size.y += style.spacing.item_spacing.y;
     style.spacing.item_spacing.y = 0.0;
+}
+
+/// How far the Left / Right Arrow keys move a focused column edge (points per press).
+pub const EDGE_KEY_STEP: f32 = 10.0;
+
+/// A column-resize edge: `full` cut to `clip`, sensing clicks and drags, with the part shown.
+/// `None` while none of it shows, except while it is dragged or has the focus: an edge moved out
+/// of `clip` keeps its drag or its keyboard, so the pointer or the arrow keys can bring it back.
+/// Such an edge's rect is empty (not positive): it takes no clicks and draws nothing outside
+/// `clip`, so callers register and paint it only while `edge.is_positive()`.
+pub fn resize_edge(ui: &Ui, full: Rect, clip: Rect, id: egui::Id) -> Option<(Response, Rect)> {
+    let edge = full.intersect(clip);
+    if edge.is_positive() || ui.ctx().is_being_dragged(id) || ui.memory(|m| m.has_focus(id)) {
+        Some((ui.interact(edge, id, Sense::click_and_drag()), edge))
+    } else {
+        None
+    }
+}
+
+/// A [`resize_edge`]'s cues: the resize cursor while hovered or dragged, and its line at `x`
+/// from `top` to `bottom` while hovered, dragged or focused (focused: twice as thick, in the
+/// text colour, which keeps 3:1 against the header in every theme), only where `edge` shows.
+pub fn resize_edge_cue(ui: &Ui, painter: &egui::Painter, resp: &Response, edge: Rect, x: f32, (top, bottom): (f32, f32), t: &Tokens) {
+    if resp.hovered() || resp.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeColumn);
+    }
+    if (resp.hovered() || resp.dragged() || resp.has_focus()) && edge.is_positive() && edge.x_range().contains(x) {
+        let stroke = if resp.has_focus() { Stroke::new(2.0, t.text) } else { Stroke::new(1.0, t.text_dim) };
+        painter.with_clip_rect(painter.clip_rect().intersect(edge)).line_segment([pos2(x, top), pos2(x, bottom)], stroke);
+    }
+}
+
+/// Name a [`resize_edge`] for assistive technology: a slider called `name` ("Resize the Name
+/// column") whose value is the column's `width`, with how the keyboard moves it.
+pub fn resize_edge_info(resp: &Response, name: &str, width: f32) {
+    resp.widget_info(|| egui::WidgetInfo::slider(true, f64::from(width), name));
+    crate::a11y::slider(resp, name, width, crate::i18n::tr("Left/Right arrow keys resize"));
+}
+
+/// How far a [`resize_edge`] moved this pass: the primary button's drag, a screen reader's
+/// increase and decrease requests, plus Left / Right Arrow while it has the focus
+/// ([`EDGE_KEY_STEP`] narrower or wider per request or press). A focused edge keeps the arrows
+/// (egui would move the focus with them); Tab and Escape still leave it.
+pub fn resize_edge_delta(ui: &Ui, resp: &Response) -> f32 {
+    let requests = ui.input(|i| {
+        i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Increment) as f32
+            - i.num_accesskit_action_requests(resp.id, egui::accesskit::Action::Decrement) as f32
+    });
+    let dragged = if resp.dragged_by(egui::PointerButton::Primary) { resp.drag_delta().x } else { 0.0 } + requests * EDGE_KEY_STEP;
+    if !resp.has_focus() {
+        return dragged;
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|i| {
+        (i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), i.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    dragged + (right as f32 - left as f32) * EDGE_KEY_STEP
+}
+
+/// The column that a focused header moves before, in the order of the shown columns.
+pub fn column_move_by_keys<'a>(ui: &Ui, resp: &Response, shown: &[&'a str], column: &str, t: &Tokens) -> Option<Option<&'a str>> {
+    ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(crate::i18n::tr("Left/Right arrow keys move the column")));
+    if !resp.has_focus() {
+        return None;
+    }
+
+    if resp.rect.is_positive() {
+        ui.painter().rect_stroke(resp.rect, 0.0, Stroke::new(1.0, t.text), StrokeKind::Inside);
+    }
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    let (left, right) = ui.input_mut(|input| {
+        (input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft), input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight))
+    });
+    let from = shown.iter().position(|id| *id == column)?;
+    let to = from.saturating_add_signed(right as isize - left as isize).min(shown.len().saturating_sub(1));
+    if to == from {
+        return None;
+    }
+
+    ui.data_mut(|d| d.insert_temp(resp.id.with("reveal-moved-column"), true));
+    Some(shown.get(if to < from { to } else { to + 1 }).copied())
+}
+
+/// Scrolled header offset after moving the focused column, sufficient to put it back in view.
+pub fn reveal_moved_column(ui: &Ui, id: egui::Id, full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
+    if !ui.data_mut(|d| d.remove_temp::<bool>(id.with("reveal-moved-column"))).unwrap_or(false) {
+        return scroll;
+    }
+
+    let delta = if full.min.x < clip.min.x { full.min.x - clip.min.x } else { (full.max.x - clip.max.x).clamp(0.0, full.min.x - clip.min.x) };
+    (scroll + delta).clamp(0.0, overflow)
 }
 
 /// `resp`'s context menu in the app's [`menu_style`] (its submenus inherit it).
