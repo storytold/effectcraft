@@ -445,11 +445,20 @@ fn edit(h: &mut Harness<'_, EffectcraftApp>, v: f64) {
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/blurriness", "value": v})).unwrap();
 }
 
-/// Let a probe still being built finish with nothing waiting on it.
+/// Let a probe still being built finish with nothing waiting on it, then run the passes in which
+/// a click wrongly kept would be made (the pass after the build ends makes waiting clicks).
 fn drain(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         h.step();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        if !h.state().crypto_probe_building() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!h.state().crypto_probe_building(), "the probe build never ended");
+    for _ in 0..10 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -1347,14 +1356,19 @@ fn held_session(tag: &str) -> (Harness<'static, EffectcraftApp>, Ids, std::sync:
     (h, ids, hold)
 }
 
-/// Lets the held builds go and runs passes for a second, then returns whether one said a pick
-/// wasn't made, and the undo labels.
+/// Lets the held builds go and runs passes until no build runs and nothing reads for 20 passes in
+/// a row (every waiting click made or dropped; a second at most), then returns whether one said a
+/// pick wasn't made, and the undo labels.
 fn let_go(h: &mut Harness<'static, EffectcraftApp>, hold: &std::sync::atomic::AtomicBool) -> (bool, Vec<String>) {
     hold.store(false, std::sync::atomic::Ordering::Release);
-    let mut said = false;
+    let (mut said, mut idle) = (false, 0);
     for _ in 0..200 {
         h.step();
         said |= h.state().ui.status.starts_with("Pick not made");
+        idle = if h.state().crypto_probe_building() || chip(h).as_deref() == Some(READING) { 0 } else { idle + 1 };
+        if idle == 20 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     (said, h.state().session.history.undo.iter().map(|(l, _)| l.clone()).collect())
