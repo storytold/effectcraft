@@ -20,7 +20,7 @@ use effectcraft_project::{Layer, Node, PropGroup};
 
 use crate::export::plan::CompPlan;
 use crate::export::report::{Collector, LossCategory};
-use crate::export::shapes::{Conv, Layout, RecVal, ShCx, build_record, c_color, c_popup, c_scalar, rec_value};
+use crate::export::shapes::{Conv, Layout, RecVal, ShCx, build_record, c_color, c_point, c_popup, c_scalar, rec_value};
 use crate::export::synth::{GROUP_END, is_tdmn};
 use crate::export::tree::{R, kids_mut, set_utf8, tpl};
 
@@ -61,14 +61,6 @@ fn c_vec3(v: &Value) -> Option<Vec<f64>> {
     }
 }
 
-fn c_vec2(v: &Value) -> Option<Vec<f64>> {
-    match v {
-        Value::Vec2(p) => Some(p.to_vec()),
-        Value::Vec3(p) => Some(vec![p[0], p[1]]),
-        _ => None,
-    }
-}
-
 fn c_bool(v: &Value) -> Option<Vec<f64>> {
     match v {
         Value::Bool(b) => Some(vec![if *b { 1.0 } else { 0.0 }]),
@@ -92,8 +84,8 @@ const PROPS: &[(&str, &str, Conv, Layout)] = &[
     ("strokeOpacity", "ADBE Text Stroke Opacity", c_scalar, Layout::One),
     ("strokeWidth", "ADBE Text Stroke Width", c_scalar, Layout::One),
     ("tracking", "ADBE Text Tracking Amount", c_scalar, Layout::One),
-    ("lineSpacing", "ADBE Text Line Spacing", c_vec2, Layout::Size),
-    ("blur", "ADBE Text Blur", c_vec2, Layout::Size),
+    ("lineSpacing", "ADBE Text Line Spacing", c_point, Layout::Size),
+    ("blur", "ADBE Text Blur", c_point, Layout::Size),
     ("characterOffset", "ADBE Text Character Offset", c_scalar, Layout::One),
 ];
 
