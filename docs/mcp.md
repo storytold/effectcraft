@@ -78,6 +78,18 @@ renders still report collisions. Preflight checks every configured overflow dest
 space can change during a render. A new item's default output name is numbered (`Main.mp4`,
 `Main_1.mp4`) when another item of the queue writes it.
 
+## Footage that cannot be read
+
+A render of a composition whose footage is missing, or that the session may not read (outside
+`--automation-read-root`), would otherwise write a file without that footage and report success.
+`renderQueue.render` over MCP and the CLI (`exec`, `run`, `render`) therefore fails such an item
+before anything is written, naming the files, and renders the rest of the queue. It checks the
+footage the item's composition uses, nested compositions included, as the render reads it (a
+proxy where Proxy Use selects it). `allowMissing: true` (`--allow-missing` for `render`) renders
+the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
+{"item": id, "render": true}`. The app's own Render button and scripts keep rendering with a
+placeholder, as After Effects does.
+
 ## Progress and cancellation
 
 Headless `command_run` / `execute_command` calls to `renderQueue.render` (unless `wait: false`)

@@ -633,6 +633,13 @@ impl Session {
     /// the project file. Other existing outputs keep the exporter's usual replacement policy.
     /// `wait`: block until done, otherwise render in the background and poll regularly.
     pub fn start_render(&mut self, wait: bool) -> Result<Vec<u64>, String> {
+        self.start_render_with(wait, true)
+    }
+
+    /// [`Session::start_render`]; without `allow_missing`, an item whose composition uses footage
+    /// that cannot be read (a file that is not there, or one outside the automation read roots)
+    /// is refused too, as it would render without that footage (#4365).
+    pub fn start_render_with(&mut self, wait: bool, allow_missing: bool) -> Result<Vec<u64>, String> {
         let offload = self.offload.clone().filter(|_| !wait);
         let wait = wait || (cfg!(target_arch = "wasm32") && offload.is_none());
         if self.is_rendering() {
@@ -642,7 +649,9 @@ impl Session {
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
         let (mut items, mut problems) = self.queued_outputs(&formats);
-        let refused = self.check_outputs(&items);
+        let replacing = self.check_outputs(&items);
+        let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
+        let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
         if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
@@ -671,7 +680,8 @@ impl Session {
             return Err(match refused.as_slice() {
                 [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
                 [only] => only.reason.clone(),
-                [first, ..] => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
