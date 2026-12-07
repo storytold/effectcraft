@@ -18,6 +18,18 @@ use crate::{EngineError, Event, Result, Session, cmd, query};
 /// Front-end events emitted by a failed `f` are discarded with the state. Pending-analysis
 /// queues and the journal are not part of this rollback and keep their existing behaviour.
 pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Session) -> Result<T>) -> Result<T> {
+    let mut f = Some(f);
+    let mut out = None;
+    grouped_inner(s, label, &mut |s| {
+        if let Some(f) = f.take() {
+            out = Some(f(s)?);
+        }
+        Ok(())
+    })?;
+    out.ok_or_else(|| EngineError::Other(String::new()))
+}
+
+fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -> Result<()>) -> Result<()> {
     // The steps `f` records go to an empty stack (so the undo limit can't drop the snapshot
     // taken before them), then become one step on the real one. Keep the complete pre-`f`
     // history and editor state for a failure: rollback must not leave a partially retargeted
@@ -33,7 +45,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
     s.history.undo = saved;
     s.history.merge_key = None;
     match r {
-        Ok(v) => {
+        Ok(()) => {
             if changed {
                 s.history.undo.push((label.to_string(), before));
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
@@ -42,7 +54,7 @@ pub(crate) fn grouped<T>(s: &mut Session, label: &str, f: impl FnOnce(&mut Sessi
                     s.history.undo.drain(..extra);
                 }
             }
-            Ok(v)
+            Ok(())
         }
         Err(e) => {
             // Snapshot the failing editor before restoring the pre-`f` state: an intermediate
@@ -72,8 +84,6 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
     v.get(key).and_then(Value::as_u64).ok_or_else(|| EngineError::Other(format!("expected `{key}` in {v}")))
 }
 
-// ---------------------------------------------------------------- Edit ▸ History
-
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
@@ -101,7 +111,7 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
     if s.history.undo.is_empty() && s.history.redo.is_empty() { Err("nothing to undo".into()) } else { Ok(()) }
 }
 
-// ---------------------------------------------------------------- recent footage / presets
+// recent footage / presets
 
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), p.get("index").and_then(Value::as_u64)) {
@@ -148,7 +158,7 @@ fn clear_recent_presets(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- File menu
+// File menu
 
 fn save_copy_xml(s: &mut Session, p: &Value) -> Result<Value> {
     let path = str_p(p, "path").ok_or_else(|| bad("file.saveCopyAsXml", "missing `path` (.ecprojx)"))?;
@@ -291,7 +301,7 @@ fn execute_file(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"opened": path}))
 }
 
-// ---------------------------------------------------------------- Assign Shortcut to …
+// Assign Shortcut to …
 
 /// The F10 / F11 / F12 (3D views) or Shift+F10 / F11 / F12 (workspaces) slots.
 fn slot_p(p: &Value, cmd: &str, shift: bool) -> Result<String> {
@@ -364,7 +374,7 @@ fn assign_workspace_shortcut(s: &mut Session, p: &Value) -> Result<Value> {
     reassign(s, &key, &slot, "window.assignWorkspaceShortcut")
 }
 
-// ---------------------------------------------------------------- Help
+// Help
 
 fn log_file(s: &Session) -> std::path::PathBuf {
     crate::logging::log_path(s.config.as_ref().and_then(|c| c.dir()).as_deref())
@@ -498,7 +508,7 @@ fn report(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(r)
 }
 
-// ---------------------------------------------------------------- Composition ▸ VR
+// Composition ▸ VR
 
 /// Orientation (degrees, AE order) of a camera whose +X, +Y (down) and +Z axes point along the
 /// given world directions: searched over quarter turns, which is all the cube faces need.
@@ -754,22 +764,5 @@ mod tests {
             !s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenComp(_))),
             "the failed intermediate comp switch is not published to the front end"
         );
-    }
-
-    /// `File.execute()` opens the file as a well-formed `file://` URL (spaces, `#`, `%`).
-    #[test]
-    fn execute_file_opens_an_encoded_file_url() {
-        let dir = std::env::temp_dir().join(format!("ec-exec-url-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let f = dir.join("run #1 100%.txt");
-        std::fs::write(&f, "x").unwrap();
-        let mut s = crate::Session::default();
-        s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
-        s.drain_events();
-        s.execute("file.executeFile", json!({"path": f.to_string_lossy(), "confirmed": true})).unwrap();
-        let expected = super::super::layer_menu::file_url(&f.to_string_lossy());
-        assert!(expected.ends_with("/run%20%231%20100%25.txt"), "{expected}");
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == expected)));
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

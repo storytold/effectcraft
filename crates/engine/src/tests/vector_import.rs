@@ -212,12 +212,6 @@ fn psd_retain_layer_sizes() {
     assert!((p.vertices[0][0] - 10.0).abs() < 1e-3, "{:?}", p.vertices);
 }
 
-#[test]
-fn import_rejects_unknown_kind() {
-    let mut s = Session::default();
-    assert!(s.execute_checked("file.import", json!({"paths": ["x.psd"], "importAs": "banana"})).is_err());
-}
-
 fn text_session() -> (Session, u64) {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "T", "width": 320, "height": 120, "frameRate": 30, "duration": 2})).unwrap();

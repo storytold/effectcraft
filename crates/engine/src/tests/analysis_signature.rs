@@ -8,9 +8,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::{GroupKind, ItemId, LayerId, Node, ParamUi, Project, PropGroup};
 use serde_json::json;
 
+use super::{COMP, open};
 use crate::Session;
 
-const COMP: ItemId = ItemId(2);
 const CLIP: LayerId = LayerId(3);
 const WARP: u64 = 26;
 const TRACKER: u64 = 54;
@@ -22,13 +22,6 @@ const ROTO: u64 = 86;
 const ANALYSED_0_24: &str = include_str!("fixtures/analysed-0.24.ecproj");
 const SIGNATURE_0_24: &str = "03efb7c4b0f27b65";
 const ROTO_INPUT_0_24: &str = "7b319ce93027617c";
-
-fn open(json: &str) -> Session {
-    let mut s = Session::default();
-    s.replace_project(Project::from_json(json).unwrap(), None);
-    s.open_comp(COMP);
-    s
-}
 
 /// The (data, key) of the Warp Stabilizer, the 3D Camera Tracker and the Roto Brush.
 fn saved(s: &Session) -> [(String, String); 3] {

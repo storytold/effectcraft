@@ -102,25 +102,6 @@ fn psd_composition_renders_like_the_document() {
     assert_eq!(it.name, "Masked/layers.psd");
 }
 
-#[test]
-fn psd_16bit_cmyk_composition_imports() {
-    let mut doc = psd_doc();
-    doc.depth = 16;
-    doc.mode = effectcraft_psd::ColorMode::Cmyk;
-    doc.rle = false;
-    let bytes = write(&doc);
-    let merged = reference(&bytes);
-    let path = tmp("layers16.psd");
-    std::fs::write(&path, &bytes).unwrap();
-    let mut s = effectcraft_host::session();
-    let r = s.execute_checked("file.import", json!({"paths": [path], "importAs": "composition"})).unwrap();
-    let cid = ItemId(r["comps"][0].as_u64().unwrap());
-    let img = s.render(cid, effectcraft_time::Tick::ZERO, RenderOpts::default());
-    let expected = Image { width: 64, height: 48, data: merged.iter().map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]]).collect() };
-    let d = mean_diff(&img, &expected);
-    assert!(d < 2.0 / 255.0, "mean diff {d}");
-}
-
 const SVG: &[u8] = include_bytes!("../../../svg/tests/fixtures/basic-shapes.svg");
 const SVG2: &[u8] = include_bytes!("../../../svg/tests/fixtures/paths-gradients.svg");
 

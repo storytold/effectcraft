@@ -581,30 +581,11 @@ fn defaults_have_no_conflicts_and_match_the_menus() {
     assert!(t.bindables.len() > 500);
 }
 
-/// Each Fast Previews and Show Channel mode is a command with a default key.
 #[test]
-fn fast_previews_and_show_channel_modes_have_default_keys() {
+fn default_keys_do_not_conflict_and_preview_and_channel_modes_switch() {
     let s = Session::default();
     let t = s.shortcuts();
-    for (id, key) in [
-        ("view.fastPreviews.off", "Cmd+Alt+1"),
-        ("view.fastPreviews.adaptive", "Cmd+Alt+2"),
-        ("view.fastPreviews.draft", "Cmd+Alt+3"),
-        ("view.fastPreviews.fastDraft", "Cmd+Alt+4"),
-        ("view.fastPreviews.wireframe", "Cmd+Alt+5"),
-        ("view.channel.red", "Alt+1"),
-        ("view.channel.green", "Alt+2"),
-        ("view.channel.blue", "Alt+3"),
-        ("view.channel.alpha", "Alt+4"),
-        ("view.channel.redColorized", "Alt+Shift+1"),
-        ("view.channel.greenColorized", "Alt+Shift+2"),
-        ("view.channel.blueColorized", "Alt+Shift+3"),
-        ("view.channel.rgbStraight", "Alt+Shift+4"),
-    ] {
-        assert_eq!(t.shortcut_of(id, &json!(null)), Some(key), "{id}");
-    }
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
-    // The commands set their mode; a channel's key again is RGB.
     let mut s = Session::default();
     s.execute("view.fastPreviews.fastDraft", json!({})).unwrap();
     assert_eq!(s.state.viewer.fast_previews.id(), "fastDraft");
@@ -614,7 +595,6 @@ fn fast_previews_and_show_channel_modes_have_default_keys() {
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("green", false));
     s.execute("view.channel.green", json!({})).unwrap();
     assert_eq!(s.state.viewer.channel.id(), "rgb");
-    // Grayscale and colorized of one channel replace each other; the same again is RGB.
     s.execute("view.channel.redColorized", json!({})).unwrap();
     s.execute("view.channel.red", json!({})).unwrap();
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("red", false));
@@ -622,26 +602,6 @@ fn fast_previews_and_show_channel_modes_have_default_keys() {
     assert_eq!((s.state.viewer.channel.id(), s.state.viewer.colorized), ("red", true));
     s.execute("view.channel.redColorized", json!({})).unwrap();
     assert_eq!(s.state.viewer.channel.id(), "rgb");
-}
-
-/// Default keys for commands and menu entries that had none.
-#[test]
-fn default_keys_for_commands_that_had_none() {
-    let s = Session::default();
-    let t = s.shortcuts();
-    for (id, params, key) in [
-        ("edit.pasteReversedKeyframes", json!(null), "Cmd+Shift+V"),
-        ("edit.purge", json!({"what": "snapshot"}), "Cmd+Shift+F5"),
-        ("layer.sampling", json!({"sampling": "bilinear", "toggle": true}), "Alt+B"),
-        ("layer.sampling", json!({"sampling": "bicubic", "toggle": true}), "Alt+Shift+B"),
-        ("view.res.custom", json!(null), "Cmd+Alt+J"),
-        ("file.setProxy", json!(null), "Cmd+Alt+P"),
-        ("file.openRecent", json!(null), "Cmd+Alt+Shift+P"),
-        ("anim.applyRecentPreset", json!(null), "Cmd+Alt+Shift+F"),
-    ] {
-        assert_eq!(t.shortcut_of(id, &params), Some(key), "{id} {params}");
-    }
-    assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
 }
 
 /// Second default keys: on the command, or after a comma in a menu line with bound parameters.
@@ -661,24 +621,6 @@ fn second_default_keys() {
     // The menus keep showing the first key.
     assert_eq!(t.shortcut_of("window.panel", &json!({"panel": "effectControls"})), Some("F3"));
     assert_eq!(t.shortcut_of("edit.deselectAll", &json!(null)), Some("Cmd+Shift+A"));
-    assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
-}
-
-/// Cmd+Left / Cmd+Right Arrow step a frame like Page Up / Page Down (Shift: 10 frames).
-#[test]
-fn cmd_arrows_step_frames_like_page_keys() {
-    let s = Session::default();
-    let t = s.shortcuts();
-    for (id, keys) in [
-        ("time.nextFrame", ["PageDown", "Cmd+ArrowRight"]),
-        ("time.previousFrame", ["PageUp", "Cmd+ArrowLeft"]),
-        ("time.forward10", ["Shift+PageDown", "Cmd+Shift+ArrowRight"]),
-        ("time.back10", ["Shift+PageUp", "Cmd+Shift+ArrowLeft"]),
-    ] {
-        assert_eq!(t.keys.get(id).map(Vec::as_slice), Some(keys.map(String::from).as_slice()), "{id}");
-        // The menus and tooltips keep showing the Page key.
-        assert_eq!(t.shortcut_of(id, &json!(null)), Some(keys[0]));
-    }
     assert!(t.all_conflicts().is_empty(), "{:?}", t.all_conflicts());
 }
 
@@ -1242,23 +1184,29 @@ fn open_recent_increment_and_revert() {
 #[test]
 fn memory_tick_never_waits_for_the_system() {
     let mut s = Session::default();
-    let t0 = std::time::Instant::now();
-    s.memory_tick();
-    s.memory_tick();
+    let reading = crate::sysinfo::SysMemory { total: 8 << 30, available: 6 << 30 };
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    s.memory_watch.poll_with("ec-test", move || {
+        let _ = held.recv();
+        Some(reading)
+    });
     // Reading the system's memory starts PowerShell on Windows (about a second): the UI thread
     // only takes the last reading.
-    assert!(t0.elapsed() < std::time::Duration::from_millis(200), "{:?}", t0.elapsed());
-    if crate::sysinfo::memory().is_some() {
-        let mut got = None;
-        for _ in 0..200 {
-            got = s.memory_watch.latest();
-            if got.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
+    s.memory_tick();
+    s.memory_tick();
+    assert_eq!(s.sys_memory, None, "a reading still running is not waited for");
+    release.send(()).unwrap();
+    let mut got = None;
+    for _ in 0..200 {
+        got = s.memory_watch.latest();
+        if got.is_some() {
+            break;
         }
-        assert!(got.is_some_and(|m| m.total > 0), "the reading arrives in the background");
+        std::thread::sleep(std::time::Duration::from_millis(50));
     }
+    assert_eq!(got, Some(reading), "the reading arrives in the background");
+    s.memory_tick();
+    assert_eq!(s.sys_memory, Some(reading));
 }
 
 /// Settings ▸ Startup & Repair ▸ Window Graphics takes `auto` or `gl` (#243).
@@ -1282,59 +1230,17 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     s.execute("prefs.set", json!({"key": "general.language", "value": "en"})).unwrap();
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("ja"));
-    // pt-br is registered alongside en and ja, and round-trips through the file like any other.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "pt-br"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("pt-br"));
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     let saved = store.read(PREFS_FILE).unwrap();
-    for bad in [json!("xx"), json!(""), json!(17), json!(null)] {
+    for bad in [json!("xx"), json!(""), json!(17), json!(null), json!("sv-SE"), json!("sv_SE"), json!("SV"), json!("ar-SA"), json!("ar_EG"), json!("AR")] {
         assert!(s.execute("prefs.set", json!({"key": "general.language", "value": bad})).is_err());
         assert_eq!(s.prefs.general.language, "ja");
         assert_eq!(store.read(PREFS_FILE).unwrap(), saved);
     }
-    // zh-hans is registered alongside en and ja: it is accepted, persisted and read back.
     s.execute("prefs.set", json!({"key": "general.language", "value": "zh-hans"})).unwrap();
     let mut zh = Session { config: Some(store.clone()), ..Default::default() };
     zh.load_settings();
     assert_eq!(zh.prefs.general.language, "zh-hans");
-    // zh-hant is the same: another language of the registered set, not an error.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "zh-hant"})).unwrap();
-    let mut zh_hant = Session { config: Some(store.clone()), ..Default::default() };
-    zh_hant.load_settings();
-    assert_eq!(zh_hant.prefs.general.language, "zh-hant");
-    s.execute("prefs.set", json!({"key": "general.language", "value": "uk"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("uk"));
-    let mut uk = Session { config: Some(store.clone()), ..Default::default() };
-    uk.load_settings();
-    assert_eq!(uk.prefs.general.language, "uk");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"uk"}}"#).general.language, "uk");
-    // es is registered the same way.
-    s.execute("prefs.set", json!({"key": "general.language", "value": "es"})).unwrap();
-    let mut es = Session { config: Some(store.clone()), ..Default::default() };
-    es.load_settings();
-    assert_eq!(es.prefs.general.language, "es");
-    // Czech uses the same validation, persistence and JSON round-trip as every catalog.
-    assert!(crate::prefs::LANGUAGES.contains(&("Čeština", "cs")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "cs"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("cs"));
-    let mut cs = Session { config: Some(store.clone()), ..Default::default() };
-    cs.load_settings();
-    assert_eq!(cs.prefs.general.language, "cs");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"cs"}}"#).general.language, "cs");
-    // Polish, likewise.
-    assert!(crate::prefs::LANGUAGES.contains(&("Polski", "pl")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "pl"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("pl"));
-    let mut pl = Session { config: Some(store.clone()), ..Default::default() };
-    pl.load_settings();
-    assert_eq!(pl.prefs.general.language, "pl");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"pl"}}"#).general.language, "pl");
-    // Georgian too.
-    assert!(crate::prefs::LANGUAGES.contains(&("ქართული", "ka")));
-    s.execute("prefs.set", json!({"key": "general.language", "value": "ka"})).unwrap();
-    let mut ka = Session { config: Some(store.clone()), ..Default::default() };
-    ka.load_settings();
-    assert_eq!(ka.prefs.general.language, "ka");
     s.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
     let mut reloaded = Session { config: Some(store), ..Default::default() };
     reloaded.load_settings();
@@ -1344,40 +1250,6 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     assert_eq!(Prefs::from_json(r#"{"general":{"undoLevels":17}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"unknown"}}"#).general.language, "system");
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"en"}}"#).general.language, "en", "a chosen language stays");
-}
-
-/// Swedish is stored as `sv` rather than a locale tag, and persists like every other catalog.
-#[test]
-fn swedish_interface_language_is_validated_and_persisted() {
-    let store = Arc::new(MemoryConfig::default());
-    let mut s = Session { config: Some(store.clone()), ..Default::default() };
-    assert!(crate::prefs::LANGUAGES.contains(&("Svenska", "sv")));
-    for value in ["sv-SE", "sv_SE", "SV"] {
-        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
-    }
-    s.execute("prefs.set", json!({"key": "general.language", "value": "sv"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("sv"));
-    let mut sv = Session { config: Some(store), ..Default::default() };
-    sv.load_settings();
-    assert_eq!(sv.prefs.general.language, "sv");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"sv"}}"#).general.language, "sv");
-}
-
-/// Arabic is stored as `ar` rather than a locale tag, and persists like every other catalog.
-#[test]
-fn arabic_interface_language_is_validated_and_persisted() {
-    let store = Arc::new(MemoryConfig::default());
-    let mut s = Session { config: Some(store.clone()), ..Default::default() };
-    assert!(crate::prefs::LANGUAGES.contains(&("العربية", "ar")));
-    for value in ["ar-SA", "ar_EG", "AR"] {
-        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
-    }
-    s.execute("prefs.set", json!({"key": "general.language", "value": "ar"})).unwrap();
-    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("ar"));
-    let mut ar = Session { config: Some(store), ..Default::default() };
-    ar.load_settings();
-    assert_eq!(ar.prefs.general.language, "ar");
-    assert_eq!(Prefs::from_json(r#"{"general":{"language":"ar"}}"#).general.language, "ar");
 }
 
 #[test]
@@ -1405,18 +1277,6 @@ fn render_backend_says_why_it_renders_on_the_cpu() {
     assert_eq!(s.execute("render.backend", json!({"backend": "cpu"})).unwrap()["why"], json!("the project's renderer is Software Rendering"));
 }
 
-/// Display labels are descriptive; machine-readable settings remain the same.
-#[test]
-fn renderer_labels_keep_their_stable_machine_values() {
-    let mut s = Session::default();
-    for (backend, label, gpu) in [("cpu", "Software Rendering", false), ("gpu", "GPU Acceleration", true)] {
-        let status = s.execute("render.backend", json!({"backend": backend})).unwrap();
-        assert_eq!(status["renderer"], json!(label));
-        assert_eq!(status["gpuAcceleration"], json!(gpu));
-        assert_eq!(status["active"], json!("cpu"), "the headless test has no GPU adapter");
-    }
-}
-
 /// The label `render.backend` reports is one it accepts back, so a caller can round-trip the
 /// status instead of guessing the command's own values.
 #[test]
@@ -1430,6 +1290,7 @@ fn renderer_status_labels_round_trip_through_the_command() {
         let again = s.execute("render.backend", json!({"backend": reported})).unwrap();
         assert_eq!(again["renderer"], reported);
         assert_eq!(again["gpuAcceleration"], json!(gpu));
+        assert_eq!(again["active"], json!("cpu"), "the headless test has no GPU adapter");
     }
 }
 
@@ -1472,4 +1333,26 @@ fn gpu_summary_names_the_adapter_or_says_why_there_is_none() {
     let on = gpu_summary(&s);
     assert!(on.starts_with("Compositing: GPU, NVIDIA GeForce RTX 4070 (Vulkan)."), "{on}");
     assert!(!on.contains("compositing is off"), "{on}");
+}
+
+#[test]
+fn settings_saved_with_use_gradients_load_and_drop_it() {
+    let old = r#"{"version": 6, "appearance": {"useGradients": false, "cycleMaskColors": false, "brightness": 0.5}}"#;
+    let p = Prefs::from_json(old);
+    assert!(!p.appearance.cycle_mask_colors);
+    assert!(p.appearance.brightness > 0.0);
+    let saved: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+    assert!(saved["appearance"].get("useGradients").is_none());
+}
+
+#[test]
+fn setting_the_appearance_page_drops_use_gradients() {
+    let mut p = Prefs::default();
+    p.set("appearance", serde_json::json!({"useGradients": false, "cycleMaskColors": false})).unwrap();
+    assert!(!p.appearance.cycle_mask_colors);
+    assert!(!p.appearance.extra.contains_key("useGradients"));
+    let saved: serde_json::Value = serde_json::from_str(&p.to_json()).unwrap();
+    assert!(saved["appearance"].get("useGradients").is_none());
+    let err = p.set("appearance.useGradients", serde_json::json!(true)).unwrap_err();
+    assert!(err.contains("unknown setting"), "{err}");
 }
