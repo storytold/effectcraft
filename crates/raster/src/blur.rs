@@ -237,8 +237,9 @@ pub fn gaussian_blur_unbounded_at(img: &Image, sigma_x: f64, sigma_y: f64, shift
 }
 
 /// Above this sigma (pixels) [`gaussian_blur_unbounded`] blurs as if it were this: far wider
-/// than any buffer ([`crate::MAX_PADDED_SIDE`]), and small enough for [`box_radii`]'s `i64`
-/// arithmetic (which overflows near 9e8).
+/// than any buffer ([`crate::MAX_PADDED_SIDE`]), so each pass keeps at most 30 000 / (2e7 + 1)
+/// of a line and a wider blur changes nothing visible. It sits below [`box_radii`]'s own cap,
+/// [`MAX_BOX_SIGMA`].
 const UNBOUNDED_SIGMA_MAX: f64 = 1e7;
 
 /// [`gaussian_blur`]'s box radii for `sigma` without the zero ones (each an identity), or

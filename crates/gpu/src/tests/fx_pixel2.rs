@@ -187,8 +187,28 @@ fn plane_blurs_too_wide_for_the_gpu_fall_back_to_the_cpu() {
     assert!(plane_blur_on_gpu(3840, 2160, 1000.0 / 3.0, 1000.0 / 3.0));
     assert!(plane_blur_on_gpu(3840, 2160, f64::NAN, f64::NAN));
     assert!(plane_blur_on_gpu(70, 44, 1e20, 1e20));
-    // Rows read in full plus both edges: 4096 × 1365 × 3 × 4098 reads, past 2^36 only with the edges.
-    assert!(!plane_blur_on_gpu(4096, 1365, 1e20, 0.0));
+    // Each pass reads a row blurred past its length in full plus both edge pixels, and the
+    // budget takes the tallest plane whose reads fit, not one row more.
+    use crate::fx_pixel2::{PLANE_BLUR_MAX_READS, plane_blur_reads};
+    let w = 4096;
+    let row = plane_blur_reads(w, 1, 1e20, 0.0);
+    assert!(row > 3.0 * f64::from(w) * f64::from(w), "{row}");
+    let fits = (PLANE_BLUR_MAX_READS / row).floor() as u32;
+    assert!(plane_blur_on_gpu(w, fits, 1e20, 0.0));
+    assert!(!plane_blur_on_gpu(w, fits + 1, 1e20, 0.0));
+}
+
+/// #3816: a plane too wide for the GPU blur declines before `fp2_plane` runs, so CC Vector
+/// Blur, Bump and CC Mr. Smoothie fall back to the CPU without recording work they discard.
+#[test]
+fn plane_too_wide_for_the_gpu_records_nothing() {
+    let Some(g) = gpu() else { return };
+    let (w, h, soft) = (3840, 2160, 1e20);
+    assert!(!crate::fx_pixel2::plane_blur_on_gpu(w, h, soft, soft));
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let img = e.zeros(w, h);
+    assert!(crate::fx_pixel2::plane(&mut e, &img, 0, 0, soft).is_none());
+    assert_eq!(e.pending_dispatches(), 0);
 }
 
 #[test]

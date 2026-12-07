@@ -89,8 +89,12 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
 }
 
 /// A one-value plane (x) of `img` (`fp2_plane` kind / property), softened by util::gauss_plane;
-/// `None` (the CPU renders it) when [`gauss_plane`] declines.
-fn plane(e: &mut Enc, img: &GpuImage, kind: u32, prop: u32, soft: f64) -> Option<GpuImage> {
+/// `None` (the CPU renders it), before any dispatch, when [`gauss_plane`] would decline.
+pub(crate) fn plane(e: &mut Enc, img: &GpuImage, kind: u32, prop: u32, soft: f64) -> Option<GpuImage> {
+    // Decline before the plane pass, so the CPU fallback doesn't pay for it.
+    if !plane_blur_on_gpu(img.width, img.height, soft, soft) {
+        return None;
+    }
     let mut p = Params::default();
     p.u[0] = [kind, prop, 0, 0];
     let pl = e.scratch(img.width, img.height);
@@ -103,12 +107,12 @@ fn plane(e: &mut Enc, img: &GpuImage, kind: u32, prop: u32, soft: f64) -> Option
 /// [`effectcraft_raster::blur::box_radii`]'s cap reads every line in full for every pixel:
 /// about 1.5e11 reads at 3840 × 2160. The widest blur the controls allow, Advanced Lightning's
 /// Glow Radius 1000 (sigma 333), reads about 3.3e10 there and stays on the GPU.
-const PLANE_BLUR_MAX_READS: f64 = (1u64 << 36) as f64;
+pub(crate) const PLANE_BLUR_MAX_READS: f64 = (1u64 << 36) as f64;
 
 /// Texture reads of [`gauss_plane`]'s box passes over a `width` × `height` plane: per pixel of a
 /// pass (zero radii aren't dispatched), the window's part inside the line plus the two edge
 /// pixels `fp2_box` reads to count the rest.
-fn plane_blur_reads(width: u32, height: u32, sx: f64, sy: f64) -> f64 {
+pub(crate) fn plane_blur_reads(width: u32, height: u32, sx: f64, sy: f64) -> f64 {
     let pixels = f64::from(width) * f64::from(height);
     [(sx, width), (sy, height)]
         .into_iter()
