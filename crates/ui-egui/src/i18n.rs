@@ -22,6 +22,12 @@ std::thread_local! {
     static TEST_ARABIC_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
 }
 
+/// Registers an Arabic menu catalog. Returns whether registration succeeded.
+#[allow(dead_code)]
+pub(crate) fn set_arabic_catalog(catalog: &'static [(&'static str, &'static str, &'static str)]) -> bool {
+    ARABIC_CATALOG.set(catalog).is_ok()
+}
+
 /// Whether an Arabic catalog has been loaded into the runtime.
 pub(crate) fn has_arabic_catalog() -> bool {
     #[cfg(test)]
