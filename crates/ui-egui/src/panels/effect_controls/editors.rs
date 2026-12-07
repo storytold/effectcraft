@@ -1,5 +1,6 @@
 use super::common::{Actions, gesture_key};
 use super::{Align2, Color32, EffectcraftApp, EvalCtx, Layer, PropGroup, Rect, Sense, Tokens, Value, fw, json, pos2, vec2, widgets};
+use crate::panels::fx_editors::graph_size;
 
 /// Warp Stabilizer's Analyze / Cancel buttons and analysis status.
 pub(super) fn warp_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, layer: &Layer, g: &PropGroup, r: Rect, actions: &mut Actions) {
@@ -103,7 +104,6 @@ pub(super) fn object_matte_editor(
     );
 }
 
-// ---------------------------------------------------------------------------------------------
 // Curves / Levels editors
 
 /// Height of the custom editor shown under an effect's header (0 when none).
@@ -112,7 +112,7 @@ pub(super) fn editor_height(effect: &str, g: &PropGroup, width: f32) -> f32 {
         crate::panels::fx_editors::GLOW | crate::panels::fx_editors::RESHAPE | crate::panels::fx_editors::EXTRACTOR => {
             crate::panels::fx_editors::header_height(effect, g, width)
         }
-        "ec.color.curves" => 34.0 + curves_size(width) + 26.0,
+        "ec.color.curves" => 34.0 + graph_size(width) + 26.0,
         effectcraft_engine::effects::warp_stab::ID => 50.0,
         effectcraft_engine::effects::camera_tracker::ID => crate::panels::camera_tracker_ui::editor_height(g),
         effectcraft_engine::effects::roto::ID | effectcraft_engine::effects::object_matte::ID => 50.0,
@@ -120,10 +120,6 @@ pub(super) fn editor_height(effect: &str, g: &PropGroup, width: f32) -> f32 {
         "ec.color.autolevels" | "ec.color.autocontrast" | "ec.color.autocolor" => 24.0 + 80.0 + 12.0,
         _ => 0.0,
     }
-}
-
-fn curves_size(width: f32) -> f32 {
-    (width - 72.0).clamp(120.0, 256.0)
 }
 
 /// Cached histogram of the displayed frame (recomputed when the frame changes).
@@ -233,7 +229,7 @@ pub(super) fn curves_editor(
     if rresp.clicked() {
         actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": prop.uid, "value": fw::CurvePoints::identity().format()})));
     }
-    let size = curves_size(r.width());
+    let size = graph_size(r.width());
     let gr = Rect::from_min_size(pos2(x0 + 8.0, r.min.y + 38.0), vec2(size, size));
     // Input/output gradients along the axes.
     let col = channel_color(ch);

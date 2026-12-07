@@ -25,8 +25,6 @@ pub fn sprite_plan(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
     }
 }
 
-// ------------------------------------------------------------------ specs
-
 pub fn specs() -> Vec<EffectSpec> {
     let transfer = || popup(&["Composite", "Lighten"]);
     vec![

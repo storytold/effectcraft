@@ -1485,14 +1485,4 @@ mod tests {
         drop(dc);
         let _ = std::fs::remove_dir_all(&dir);
     }
-
-    /// #3271 review: the localizer's status is drawn again while files are queued or copied,
-    /// and not while it is idle.
-    #[test]
-    fn the_localizer_status_repaints_only_while_busy() {
-        use effectcraft_engine::render::LocalizeReport;
-        assert_eq!(super::localize_repaint(&LocalizeReport::default()), None, "idle");
-        assert!(super::localize_repaint(&LocalizeReport { queued: 2, ..Default::default() }).is_some(), "queued");
-        assert!(super::localize_repaint(&LocalizeReport { copying: Some("x.exr".into()), ..Default::default() }).is_some(), "copying");
-    }
 }

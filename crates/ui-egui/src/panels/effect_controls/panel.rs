@@ -64,8 +64,6 @@ fn reveal_effect(ctx: &egui::Context, uid: u64) {
     ctx.request_repaint();
 }
 
-// ---------------------------------------------------------------------------------------------
-
 /// Open the rename field on effect `uid` (Enter with the effect selected). It takes the keyboard,
 /// its whole name selected, the pass it is first drawn.
 pub fn start_rename(ctx: &egui::Context, uid: u64, name: &str) {

@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use effectcraft_effects::warp_stab::{self, ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
-use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
 use serde::Serialize;
 
 use crate::analysis::frames_key;
+use crate::analysis::roto::str_of;
 use crate::tracking::lock;
 use crate::{Event, Session};
 
@@ -106,13 +106,6 @@ fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
 }
 
-fn str_of(g: &PropGroup, m: &str) -> String {
-    match g.get(m).map(|p| &p.value) {
-        Some(Value::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
-}
-
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
 /// Stabilizers that need (re-)analysis: cleared ones and newly applied, unanalysed ones.
 pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerId, Uid)> {
@@ -150,18 +143,6 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
-/// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
-    if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
-        let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
-    }
-    Some((Arc::new(buf.img.clone()), buf.offset))
-}
-
 async fn run_work(w: WarpWork, shared: &WarpShared) {
     let t0 = web_time::Instant::now();
     // A browser job worker's GPU (deferred readbacks): frames render in passes.
@@ -181,7 +162,7 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
     let ctx0 = EvalCtx::new(&w.project, w.comp, comp, Tick::ZERO);
     let ctx0 = EvalCtx { expr: w.expr.as_deref(), ..ctx0 };
     let ctx0 = &ctx0;
-    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
+    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| super::camera_track::input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
     {
         let mut s = lock(&shared.state);
         s.step = 1;
