@@ -770,6 +770,11 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
         m
     });
     let style = pr.e("hslSecondary/key/maskStyle");
+    let sec_sharpen = if show_mask { 0.0 } else { s_sharpen };
+    let sharpening = sharpen != 0.0 || (sec_sharpen != 0.0 && mask.is_some());
+    // Custom Layer is the last group, so its grade comes after the sharpening too.
+    let custom_lut = custom_lut.as_ref();
+    let lut_now = if sharpening { None } else { custom_lut };
     map_colour(&mut b, |i, c| {
         let mut c = c;
         if let Some(m) = &mask {
@@ -817,14 +822,13 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let k = if vig < 0.0 { 1.0 + vig * 0.2 * f } else { 1.0 };
             c = c.map(|v| if vig > 0.0 { v + (1.0 - v) * (vig * 0.2 * f).min(1.0) } else { v * k.max(0.0) });
         }
-        // Custom Layer: a final .cube grade.
-        if let Some(l) = &custom_lut {
+        // Custom Layer: a final .cube grade (after the sharpening below, when there is any).
+        if let Some(l) = lut_now {
             c = l.apply(c);
         }
         c.map(|v| v.max(0.0))
     });
-    let sec_sharpen = if show_mask { 0.0 } else { s_sharpen };
-    if sharpen != 0.0 || (sec_sharpen != 0.0 && mask.is_some()) {
+    if sharpening {
         let luma = Plane::luma(&b.img);
         let blur = gauss_plane(&luma, 1.0 * b.scale, 1.0 * b.scale);
         b.img.data.par_iter_mut().enumerate().for_each(|(i, px)| {
@@ -834,7 +838,11 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
             let amount = sharpen + sec_sharpen * mask.as_ref().map(|m| m.data[i]).unwrap_or(0.0);
             let d = (luma.data[i] - blur.data[i]) * amount * 2.0;
-            *px = premul(c.map(|v| (v + d).max(0.0)), a);
+            let mut c = c.map(|v| (v + d).max(0.0));
+            if let Some(l) = custom_lut {
+                c = l.apply(c).map(|v| v.max(0.0));
+            }
+            *px = premul(c, a);
         });
     }
     b
@@ -1402,6 +1410,37 @@ mod tests {
         let g = Image::filled(1, 1, [0.9, 0.2, 0.1, 1.0]);
         let o = run("ec.color.lumetri", &[("customGrade/customLayer", Value::Str(cube))], g).get(0, 0);
         assert!((o[0] - 0.1).abs() < 1e-3 && (o[2] - 0.9).abs() < 1e-3, "{o:?}");
+    }
+
+    /// The Custom Layer is the last group: Creative Sharpen comes before its grade, so a cube that
+    /// zeroes red leaves no red, even at a sharpened edge.
+    #[test]
+    fn lumetri_custom_layer_grades_after_the_sharpening() {
+        let mut cube = String::from(
+            "LUT_3D_SIZE 2
+",
+        );
+        for bb in 0..2 {
+            for g in 0..2 {
+                for _ in 0..2 {
+                    cube += &format!(
+                        "0 {g} {bb}
+"
+                    );
+                }
+            }
+        }
+        let mut edge = Image::filled(8, 8, [0.2, 0.2, 0.2, 1.0]);
+        for (i, px) in edge.data.iter_mut().enumerate() {
+            if i % 8 >= 4 {
+                *px = [0.8, 0.8, 0.8, 1.0];
+            }
+        }
+        let lut = ("customGrade/customLayer", Value::Str(cube));
+        let plain = run("ec.color.lumetri", &[lut.clone()], edge.clone());
+        let sharp = run("ec.color.lumetri", &[lut, ("creative/adjustments/sharpen", num(100.0))], edge);
+        assert!(plain.data.iter().zip(&sharp.data).any(|(a, b)| (a[1] - b[1]).abs() > 1e-3), "sharpened");
+        assert!(sharp.data.iter().all(|px| px[0].abs() < 1e-6), "{:?}", sharp.data);
     }
 
     /// #4368: a project saved before the new controls gets them at defaults that keep its look.
