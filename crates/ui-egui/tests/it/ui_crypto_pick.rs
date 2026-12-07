@@ -319,15 +319,19 @@ fn picks_what_the_viewer_shows(i: usize, size: egui::Vec2, ppp: f32, ec: f32) {
                 let scale = shown_scale(&h);
                 // Points next to cell edges, in the middle and at the far corner.
                 // (Cell edges far from the origin: 925, 1044 shows the 1/3 vs 0.333 rounding.)
+                // All hovered first, so they read one probe: checking one sets the Selection,
+                // an edit that drops the probe.
+                let mut hovered = vec![];
                 for p in [[36.6, 28.7], [37.4, 29.3], [959.7, 539.2], [1918.4, 1078.6], [74.1, 57.9], [925.4, 1044.4], [1110.6, 1043.6]] {
                     let Some(sp) = comp_to_screen(&h.ctx, [p[0] as f32, p[1] as f32]) else { continue };
                     if sp.x < area[0] + 4.0 || sp.y < area[1] + 40.0 || sp.x > area[0] + area[2] - 4.0 || sp.y > area[1] + area[3] - 4.0 {
                         continue;
                     }
                     let got = hover(&mut h, sp);
-                    let got = got.trim_end_matches(" (selected)").to_string();
                     // The comp point under the cursor, as the viewer maps it back.
-                    let q = to_comp(&h, sp);
+                    hovered.push((got.trim_end_matches(" (selected)").to_string(), to_comp(&h, sp)));
+                }
+                for (got, q) in hovered {
                     checked += 1;
                     // The named ID has the largest coverage of the shown pixel (a blended edge
                     // pixel of a proxy at Quarter has several). No ID named: the frame shows
@@ -342,7 +346,7 @@ fn picks_what_the_viewer_shows(i: usize, size: egui::Vec2, ppp: f32, ec: f32) {
             }
         }
         // Frames from Cache Frames When Idle (the first case): rendered on the grid the
-        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 20 from the
+        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 8 from the
         // idle cache is frame 0 as the viewer rendered it, and hovers there are right too.
         if i == 0 && !proxy {
             (h.state_mut().ui.viewer.zoom, h.state_mut().ui.viewer.pan) = (None, [0.0, 0.0]);
@@ -382,8 +386,10 @@ fn cpu_frame(h: &Harness<'_, EffectcraftApp>, f: i64) -> Option<([usize; 2], Vec
     }
 }
 
-/// At `res`, with the Colors display: frame 20 cached when idle against frame 0 rendered by the
-/// viewer (the footage is a still), then hovers on frame 20. Returns what is wrong.
+/// At `res`, with the Colors display: frame 8 cached when idle against frame 0 rendered by the
+/// viewer (the footage is a still), then hovers on frame 8. Returns what is wrong. Frame 8 is past
+/// the frames prefetch renders while stopped (at most 2 ahead × 3, so frames 1-5, at the viewer's
+/// scale), so only Cache Frames When Idle renders it; it is still near enough to cache quickly.
 fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res: Resolution) -> Vec<String> {
     let cid = h.state().session.active_comp_id().unwrap();
     let display = h.state().session.active_comp().unwrap().layers[0].effects().unwrap().groups().last().unwrap().get("display").unwrap().value.to_json();
@@ -397,22 +403,22 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
     for _ in 0..2000 {
         h.step();
         let key = h.state().shown_series(cid);
-        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 20, ..key }) {
+        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 8, ..key }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     h.state_mut().ui.cache_when_idle = false;
     let mut out = vec![];
-    match cpu_frame(h, 20) {
-        None => out.push(format!("{res:?}: frame 20 was never cached when idle")),
+    match cpu_frame(h, 8) {
+        None => out.push(format!("{res:?}: frame 8 was never cached when idle")),
         Some(c) if c.0 != shown.0 => out.push(format!("{res:?}: the idle cache rendered {:?}, the viewer {:?}", c.0, shown.0)),
         Some(c) if c.1 != shown.1 => out.push(format!("{res:?}: the idle-cached frame differs from the viewer's")),
         Some(_) => {}
     }
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/matteOnly", "value": true})).unwrap();
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/display", "value": display})).unwrap();
-    set_frame(h, 20);
+    set_frame(h, 8);
     settle(h);
     let scale = shown_scale(h);
     for p in [[959.7, 539.2], [925.4, 1044.4], [1110.6, 1043.6]] {
@@ -420,7 +426,7 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
         let got = hover(h, sp).trim_end_matches(" (selected)").to_string();
         let q = to_comp(h, sp);
         if !(got.starts_with('c') && largest(h, &got, q, scale)) {
-            out.push(format!("{res:?} idle-cached frame 20: at {q:?} hover {got:?} is not lit there"));
+            out.push(format!("{res:?} idle-cached frame 8: at {q:?} hover {got:?} is not lit there"));
         }
     }
     set_frame(h, 0);
@@ -445,11 +451,20 @@ fn edit(h: &mut Harness<'_, EffectcraftApp>, v: f64) {
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/blurriness", "value": v})).unwrap();
 }
 
-/// Let a probe still being built finish with nothing waiting on it.
+/// Let a probe still being built finish with nothing waiting on it, then run the passes in which
+/// a click wrongly kept would be made (the pass after the build ends makes waiting clicks).
 fn drain(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         h.step();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        if !h.state().crypto_probe_building() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!h.state().crypto_probe_building(), "the probe build never ended");
+    for _ in 0..10 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -1347,14 +1362,19 @@ fn held_session(tag: &str) -> (Harness<'static, EffectcraftApp>, Ids, std::sync:
     (h, ids, hold)
 }
 
-/// Lets the held builds go and runs passes for a second, then returns whether one said a pick
-/// wasn't made, and the undo labels.
+/// Lets the held builds go and runs passes until no build runs and nothing reads for 20 passes in
+/// a row (every waiting click made or dropped; a second at most), then returns whether one said a
+/// pick wasn't made, and the undo labels.
 fn let_go(h: &mut Harness<'static, EffectcraftApp>, hold: &std::sync::atomic::AtomicBool) -> (bool, Vec<String>) {
     hold.store(false, std::sync::atomic::Ordering::Release);
-    let mut said = false;
+    let (mut said, mut idle) = (false, 0);
     for _ in 0..200 {
         h.step();
         said |= h.state().ui.status.starts_with("Pick not made");
+        idle = if h.state().crypto_probe_building() || chip(h).as_deref() == Some(READING) { 0 } else { idle + 1 };
+        if idle == 20 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     (said, h.state().session.history.undo.iter().map(|(l, _)| l.clone()).collect())
