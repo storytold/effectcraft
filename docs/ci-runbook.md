@@ -58,8 +58,9 @@ Open a revert PR (`git revert <merge commit>`, or GitHub's Revert button) and me
 in a car of its own, so it lands in about one car's CI time. If the train itself is stuck, use
 break-glass.
 
-## CI health
+## Watching CI
 
-Every Monday `.github/workflows/ci-health.yml` comments on the open "CI health" issue: red runs on
-`main`, flaky reports, pull request and car CI times (p50 / p90) and Actions cache use. Nobody is
-assigned; whoever reads the numbers acts on them.
+There is no separate CI-health job: CI logic stays in the shared craft-common-actions workflows.
+A red run on `main` opens or comments on a `<workflow> is failing on main` issue (label `ci-failure`,
+`failure-issue.yml`).
+The open flaky tests are `gh issue list --label ci-failure --search 'flaky: in:title'`.
