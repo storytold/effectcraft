@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "content_fill_edge_blend.rs"]
+mod content_fill_edge_blend;
+
 const FPS: u32 = 25;
 
 /// Footage computed per frame.
