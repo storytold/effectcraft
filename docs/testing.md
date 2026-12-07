@@ -180,8 +180,9 @@ holds only its share of each crate's tests, so a rise would pass as under budget
   main and the nightly run);
 - `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
   the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
-  the former); the check then prints the entries to paste into the file. No workflow sets either
-  yet: passing the `test-budget` label and red-check's count to the gate is a separate CI change;
+  the former); the check then prints the entries to paste into the file. ci.yml sets the first from
+  a maintainer's `test-budget` label, and adding or removing the label re-runs the gate; no
+  workflow sets the second yet;
 - a decrease passes and prints the entries to lower.
 - with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
   fail.
