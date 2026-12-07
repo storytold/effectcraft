@@ -2,13 +2,14 @@ name: Cache prune
 
 # Deletes main's Actions cache entries that a newer entry of the same job replaced (craft-common-actions
 # actions/cache-prune), after every workflow on main that saves a large Rust cache. Without it the
-# replaced entries (gate after a lockfile change, the coverage build, the previous day's FreeBSD
-# build, an old AEP corpus) keep the repository over its 10 GB budget, and GitHub evicts the least
-# recently used entry a run still needs: the macOS gate's, which CI (macOS) then rebuilds from
-# scratch.
+# replaced entries (gate after a lockfile change, the coverage build, an old AEP corpus) keep the
+# repository over its 10 GB budget, and GitHub evicts the least recently used entry a run still
+# needs: the macOS gate's, which CI (macOS) then rebuilds from scratch. The FreeBSD, Windows ARM64
+# package and nightly-test entries are not kept at all: drop-caches.yml deletes them in their own
+# runs.
 on:
   workflow_run:
-    workflows: [CI, CI (macOS), SonarCloud, Windows ARM64, Nightly tests, FreeBSD]
+    workflows: [CI, CI (macOS), SonarCloud, Windows ARM64, Nightly tests]
     types: [completed]
     branches: [main]
 

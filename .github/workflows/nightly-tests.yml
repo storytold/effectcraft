@@ -33,10 +33,8 @@ jobs:
       # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
       dev-strip: true
       dev-debug: "0"
-      # Restores main's workspace-crates entry read-only and saves nothing: one run a day would keep
-      # 1-2.5 GB of the repository's 10 GB cache budget and push out the entries pull requests restore.
-      cache-workspace-crates: true
-      cache-save: false
+      # Its own dependency-cache entry, so this smaller build never replaces the gate's.
+      cache-name: nightly-ffmpeg
 
   windows:
     if: github.event_name != 'schedule' || github.repository == 'storytold/effectcraft'
@@ -47,5 +45,25 @@ jobs:
       # Built like ci.yml's gate: no debug info, stripped test binaries (smaller and faster to link).
       dev-strip: true
       dev-debug: "0"
-      # No Windows dependency entry is saved for it to restore, so it builds cold and saves nothing.
-      cache-save: false
+      cache-name: nightly-windows
+
+  # The shared gate saves on main and has no input to stop it. An entry used once a day is not
+  # worth its share of the repository's 10 GB cache budget, so each job's entry goes as soon as the
+  # job ends, and both jobs build without a saved cache.
+  drop-ffmpeg-cache:
+    needs: ffmpeg
+    if: always()
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '-gate-nightly-ffmpeg-'
+
+  drop-windows-cache:
+    needs: windows
+    if: always()
+    uses: ./.github/workflows/drop-caches.yml
+    permissions:
+      actions: write
+    with:
+      key-pattern: '-gate-nightly-windows-'
