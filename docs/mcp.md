@@ -88,7 +88,8 @@ footage the item's composition uses, nested compositions included, as the render
 proxy where Proxy Use selects it). `allowMissing: true` (`--allow-missing` for `render`) renders
 the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
 {"item": id, "render": true}`. The app's own Render button and scripts keep rendering with a
-placeholder, as After Effects does.
+placeholder, as After Effects does. `render_frame` and `render_preview` still return the frame
+with that footage left out.
 
 ## Progress and cancellation
 
