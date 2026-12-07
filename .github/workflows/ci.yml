@@ -38,10 +38,12 @@ jobs:
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
         || 'cargo xtask ci --lint' }}
-      # The gate's test binaries carry no debug info and no symbols (CARGO_PROFILE_TEST_DEBUG=0,
-      # CARGO_PROFILE_TEST_STRIP=symbols), as vectorcraft's and photocraft's do: the build directory
-      # drops from 14 to 6.6 GB and the rolling cache entry below is 2.3 GiB. A failing test still names
-      # its file and line; backtrace frames lose their names. Local builds keep Cargo.toml's line tables.
+      # `dev-strip` sets CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_TEST_STRIP=symbols, so the
+      # test binaries carry no debug info and no symbols, as vectorcraft's and photocraft's do.
+      # `dev-debug: "0"` sets CARGO_PROFILE_DEV_DEBUG=0, so the workspace crates built in the dev
+      # profile lose Cargo.toml's `line-tables-only` too. The build directory drops from 14 to 6.6 GB
+      # and the rolling cache entry below is 2.3 GiB. A failing test still names its file and line;
+      # backtrace frames lose their names. Local builds keep Cargo.toml's line tables.
       dev-strip: true
       dev-debug: "0"
       # The dependency cache also keeps the compiled workspace crates and their library and binary

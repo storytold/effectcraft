@@ -93,6 +93,11 @@ sources is not detected, and building a subset of packages can unify features di
 whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
 
+Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
+rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
+nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
+for a stale cached crate, so a failure that shows only there may be one.
+
 ## What the tests cover
 
 - **Engine commands** (`crates/engine/src/tests*.rs`): every command family, including undo and
