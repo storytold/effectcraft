@@ -107,6 +107,24 @@ rebuild only the crates their changes reach; the `full-ci` label does not skip t
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
 
+## A bug fix's test fails without the fix
+
+`cargo xtask red-check [--base REV]` checks that a fix's new or changed tests catch the bug. On a
+temporary worktree of the base tree (the merge-base of REV, default `origin/main`, and `HEAD`) it
+replaces the test code with the branch's: files under a `tests/` directory or named `tests.rs`, and
+in other Rust files every top-level `#[cfg(test)]` item (test modules and test-only hooks). The
+rest of the code stays as on the base. It runs only the `#[test]` functions the branch adds or
+changes and prints how each did there:
+
+- **proven** (exit 0): at least one of them fails without the fix;
+- **skipped** (exit 0): the branch changes only tests and docs;
+- **not proven** (exit 1): all of them pass without the fix, or the branch adds no test;
+- **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
+  adds), or none ran. The compiler errors are printed; a reviewer judges whether the test would
+  catch the bug, since a build error is not the behaviour it asserts.
+
+`--dry-run` lists the tests it would run without building anything.
+
 ## What the tests cover
 
 - **Engine commands** (`crates/engine/src/tests*.rs`): every command family, including undo and
