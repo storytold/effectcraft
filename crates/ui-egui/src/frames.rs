@@ -1555,12 +1555,18 @@ impl Frames {
         {
             // While a preview plays, only its comp's prefetch (and the viewer's frame) matters:
             // another comp's frames, or Cache Frames When Idle's, would take its lanes (#4185).
+            // Running background renders the preview is about to reach are spared so playback
+            // keeps their work instead of cancelling and re-rendering them.
             let only = q.only_cache_active_comp;
             drop_jobs(
                 &mut q,
                 &mut inf,
                 |j| !j.urgent && ((j.key.same_series(&p.series) && p.ahead(&j.key).is_none()) || (only && (j.background || j.key.comp != p.series.comp))),
-                |r| only && (r.background || r.key.comp != p.series.comp),
+                |r| {
+                    only && !r.urgent
+                        && !r.remote
+                        && (r.key.comp != p.series.comp || (r.background && !(r.key.same_series(&p.series) && p.ahead(&r.key).is_some())))
+                },
             );
         }
         // A lane more may composite: one that stopped at the limit starts again.

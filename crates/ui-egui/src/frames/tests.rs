@@ -1080,23 +1080,63 @@ fn a_published_frame_drops_its_replacement() {
     assert!(f.is_cached(&k));
 }
 
-/// #4185: starting a preview drops the other comps' frames and Cache Frames When Idle's, so the
-/// lanes render only the active comp's prefetch.
+/// #4185: starting a preview drops the other comps' queued frames and Cache Frames When Idle's,
+/// and spares running background renders of the playing series ahead of the playhead while calling
+/// off background renders behind it, of other series, or of other comps.
 #[test]
 fn a_playing_preview_drops_the_other_comps_frames() {
     let mut f = Frames::default();
     f.set_remote(Some(Arc::new(Idle)));
     let src = idle_source();
     f.focus_comp(Some(ItemId(1)));
-    f.request(&src, FrameKey { comp: 1, ..key(1, 1, 0) }, ItemId(1), Tick::ZERO, RenderOpts::default());
-    f.request_background(&src, FrameKey { comp: 1, ..key(1, 2, 0) }, ItemId(1), Tick::ZERO, RenderOpts::default());
-    f.request(&src, FrameKey { comp: 2, ..key(1, 3, 0) }, ItemId(2), Tick::ZERO, RenderOpts::default());
-    f.set_playhead(Some(playhead(0, false)));
+    f.request(&src, FrameKey { comp: 1, ..key(1, 5, 0) }, ItemId(1), Tick::ZERO, RenderOpts::default());
+    f.request_background(&src, FrameKey { comp: 1, ..key(1, 6, 0) }, ItemId(1), Tick::ZERO, RenderOpts::default());
+    f.request(&src, FrameKey { comp: 2, ..key(1, 7, 0) }, ItemId(2), Tick::ZERO, RenderOpts::default());
+    let running_ahead = Arc::new(AtomicBool::new(false));
+    let running_behind = Arc::new(AtomicBool::new(false));
+    let running_other_series = Arc::new(AtomicBool::new(false));
+    let running_other_comp = Arc::new(AtomicBool::new(false));
+    {
+        let mut q = f.queue.lock().unwrap();
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 8, 0) },
+            cancel: running_ahead.clone(),
+            urgent: false,
+            background: true,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, ..key(1, 1, 0) },
+            cancel: running_behind.clone(),
+            urgent: false,
+            background: true,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 1, scale: 500, ..key(1, 9, 0) },
+            cancel: running_other_series.clone(),
+            urgent: false,
+            background: true,
+            remote: false,
+        });
+        q.running_cancels.push(RunningCancel {
+            key: FrameKey { comp: 2, ..key(1, 4, 0) },
+            cancel: running_other_comp.clone(),
+            urgent: false,
+            background: false,
+            remote: false,
+        });
+    }
+    f.set_playhead(Some(playhead(3, false)));
     let q = f.queue.lock().unwrap();
     let queued: Vec<_> = q.jobs.iter().map(|j| (j.key.comp, j.key.frame, j.background)).collect();
-    assert_eq!(queued, [(1, 1, false)]);
+    assert_eq!(queued, [(1, 5, false)]);
     drop(q);
     assert_eq!((f.inflight_for(ItemId(1)), f.inflight_for(ItemId(2))), (1, 0));
+    assert!(!running_ahead.load(Ordering::Relaxed), "running idle-cache frame ahead of the playhead is spared");
+    assert!(running_behind.load(Ordering::Relaxed), "running idle-cache frame behind the playhead is called off");
+    assert!(running_other_series.load(Ordering::Relaxed), "running idle-cache frame of another series is called off");
+    assert!(running_other_comp.load(Ordering::Relaxed), "other comp's running frame is called off");
 }
 
 /// #4185 + #4248: suspending automatic preview caching during an export drops demoted
