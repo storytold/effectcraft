@@ -9,8 +9,9 @@
 //! frames every two seconds, inter frames between them: SimpleBlocks carry the key flag, inter
 //! BlockGroups a ReferenceBlock; the alpha stream's key frames line up with the colour stream's),
 //! Opus from `craft_audio::opus::Encoder` (SILK / hybrid / CELT, 48 kHz, 20 ms packets,
-//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float) and AIFF (big-endian PCM, 80-bit
-//! extended sample rate; AIFF-C `fl32` for float) follow their published file layouts.
+//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
+//! PCM, 80-bit extended sample rate; AIFF-C `fl32` for float; an error past 4 GiB, which AIFF
+//! cannot hold) follow their published file layouts.
 
 use std::io::{Seek, SeekFrom, Write};
 
@@ -405,21 +406,23 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         st.advance(st.total - reported)?;
     }
     let block_align = channels * bytes_per_sample;
-    let frames = (pcm.len() / block_align as usize) as u32;
+    let frames = (pcm.len() / usize::from(block_align)) as u64;
     let format = match fmt {
         AudioFormat::S16 => pcm_export::SampleFormat::Int16,
         AudioFormat::S24 => pcm_export::SampleFormat::Int24,
         AudioFormat::F32 => pcm_export::SampleFormat::Float32,
     };
-    let mut out = if aiff || fmt != AudioFormat::F32 {
-        // 32-bit float AIFF is AIFF-C `fl32`.
+    // "WAVE" + 16-byte `fmt ` chunk + data chunk header + padded samples.
+    let float_riff = 36 + pcm.len() as u64 + pcm.len() as u64 % 2;
+    let mut out = if aiff || fmt != AudioFormat::F32 || float_riff > u64::from(u32::MAX) {
+        // 32-bit float AIFF is AIFF-C `fl32`. A float WAV past 4 GiB is RF64 (with `cbSize` and `fact`).
         let container = if aiff { pcm_export::PcmContainer::Aiff } else { pcm_export::PcmContainer::Wav };
-        pcm_export::header(container, channels, sr, format, u64::from(frames)).map_err(ExportError::Encode)?
+        pcm_export::header(container, channels, sr, format, frames).map_err(ExportError::Encode)?
     } else {
         // WAVE_FORMAT_IEEE_FLOAT (3) with the plain 16-byte `fmt ` chunk (no cbSize, no `fact`).
         let mut out = vec![];
         out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&((36 + pcm.len() + pcm.len() % 2) as u32).to_le_bytes());
+        out.extend_from_slice(&(float_riff as u32).to_le_bytes());
         out.extend_from_slice(b"WAVEfmt ");
         out.extend_from_slice(&16u32.to_le_bytes());
         out.extend_from_slice(&3u16.to_le_bytes());
