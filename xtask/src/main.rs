@@ -582,20 +582,62 @@ fn lib_test_binary(package: &str, selection: &[String]) -> Result<Command, Strin
 
 type Stage = fn() -> Result<(), String>;
 
+/// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
+/// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
+/// of them everything. Both run the audio backend check first.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Part {
+    All,
+    Lint,
+    Tests,
+}
+
+impl Part {
+    pub fn from_args(args: &[String]) -> Result<Part, String> {
+        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
+            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
+            (true, false) => Ok(Part::Lint),
+            (false, true) => Ok(Part::Tests),
+            (false, false) => Ok(Part::All),
+        }
+    }
+
+    /// Whether this part runs a step of `leg`.
+    pub fn runs(self, leg: Leg) -> bool {
+        match self {
+            Part::All => true,
+            Part::Lint => leg != Leg::Tests,
+            Part::Tests => leg != Leg::Lint,
+        }
+    }
+}
+
+/// The CI leg a gate step belongs to: `Tests` runs on `gate`, `Lint` on `lint`, `Both` on each.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Leg {
+    Lint,
+    Tests,
+    Both,
+}
+
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
-fn ci() -> Result<(), String> {
-    let stages: [(&str, Stage); 9] = [
-        ("audio backend", audio_backend),
-        ("fmt", || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
-        ("clippy", || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
-        ("tests", tests),
-        ("pdf-deps", || pdf_deps::run(&root())),
-        ("lock-patches", || lock_patches::run(&root())),
-        ("layers", layers),
-        ("assets", assets),
-        ("wasm", wasm),
+fn ci(part: Part) -> Result<(), String> {
+    let stages: [(&str, Leg, Stage); 9] = [
+        ("audio backend", Leg::Both, audio_backend),
+        ("fmt", Leg::Lint, || run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
+        ("clippy", Leg::Lint, || run(Command::new(env!("CARGO")).args(["clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]))),
+        ("tests", Leg::Tests, tests),
+        ("pdf-deps", Leg::Lint, || pdf_deps::run(&root())),
+        ("lock-patches", Leg::Lint, || lock_patches::run(&root())),
+        ("layers", Leg::Lint, layers),
+        ("assets", Leg::Lint, assets),
+        ("wasm", Leg::Lint, wasm),
     ];
-    let failed: Vec<&str> = stages.iter().filter_map(|(name, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name)).collect();
+    let failed: Vec<&str> = stages
+        .iter()
+        .filter(|(_, leg, _)| part.runs(*leg))
+        .filter_map(|(name, _, stage)| stage().map_err(|e| eprintln!("ci: {name} failed: {e}")).err().map(|()| *name))
+        .collect();
     if failed.is_empty() { Ok(()) } else { Err(format!("ci failed: {}", failed.join(", "))) }
 }
 
@@ -610,7 +652,12 @@ fn main() -> ExitCode {
         "aep-corpus" => aep_corpus::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ci" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
-            if rest.iter().any(|a| a == "--affected") { affected::run(&root(), &rest) } else { ci() }
+            let part = Part::from_args(&rest);
+            match part {
+                Err(e) => Err(e),
+                Ok(part) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part),
+                Ok(part) => ci(part),
+            }
         }
         "audio-backend" => audio_backend(),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
@@ -623,7 +670,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
