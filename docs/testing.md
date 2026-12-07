@@ -45,7 +45,7 @@ Each crate with several integration-test files has one test binary, `tests/it/ma
 modules are the files in `tests/it/`. Run one file with `cargo test -p <crate> --test it <module>::`
 or `cargo nextest run -p <crate> -E 'binary(it) and test(/^<module>::/)'`.
 
-A ui-egui integration test that builds the app installs the headless runtime before its first frame:
+A ui-egui integration test that builds the app in an `egui_kittest::Harness` installs the headless runtime before its first frame:
 `.with_context_setup(effectcraft_ui_egui::framework::install_headless)` on the harness builder.
 
 ## Affected-only CI
