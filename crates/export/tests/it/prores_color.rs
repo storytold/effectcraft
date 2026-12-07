@@ -97,6 +97,7 @@ fn ffprobe_tags(path: &Path) -> Option<Vec<String>> {
         .args(["-v", "error", "-select_streams", "v:0", "-show_entries", "stream=color_primaries,color_transfer,color_space", "-of", "default=nw=1"])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     assert!(out.status.success(), "ffprobe rejected {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
     let text = String::from_utf8_lossy(&out.stdout).to_string();

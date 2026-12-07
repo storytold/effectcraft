@@ -155,11 +155,11 @@ fn hevc_decoder_available() -> bool {
 /// Decode the Annex-B stream with ffmpeg and require bit-exact equality and an empty stderr.
 fn check_ffmpeg(run: &Run, w: usize, h: usize, bd: u32, tag: &str) {
     if !ffmpeg_available() {
-        eprintln!("ffmpeg not found; skipping the ffmpeg oracle");
+        crate::ffmpeg_skip("ffmpeg not found; skipping the ffmpeg oracle");
         return;
     }
     if !hevc_decoder_available() {
-        eprintln!("ffmpeg has no HEVC decoder here; skipping the ffmpeg oracle");
+        crate::ffmpeg_skip("ffmpeg has no HEVC decoder here; skipping the ffmpeg oracle");
         return;
     }
     let dir = std::env::temp_dir();
@@ -219,10 +219,11 @@ fn intra_8bit_quality_and_decoders() {
 #[test]
 fn ffprobe_stream_info() {
     if !ffmpeg_available() {
+        crate::ffmpeg_skip("ffmpeg not found; skipping the ffprobe oracle");
         return;
     }
     if !hevc_decoder_available() {
-        eprintln!("ffmpeg has no HEVC decoder here; ffprobe cannot fully describe our stream, skipping");
+        crate::ffmpeg_skip("ffmpeg has no HEVC decoder here; ffprobe cannot fully describe our stream, skipping");
         return;
     }
     let (w, h) = (130, 72);

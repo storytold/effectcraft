@@ -140,7 +140,7 @@ fn ffmpeg_decodes_our_stream() {
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -301,7 +301,7 @@ fn ffmpeg_matches(w: usize, h: usize, frames: &[Vec<u8>], recon: &[[Vec<u8>; 3]]
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));

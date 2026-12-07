@@ -123,6 +123,7 @@ fn ffprobe_streams(path: &Path) -> Option<String> {
         ])
         .arg(path)
         .output()
+        .inspect_err(|_| crate::ffmpeg_skip("ffprobe not found: skipping the oracle"))
         .ok()?;
     assert!(out.status.success(), "ffprobe rejected {}", path.display());
     Some(String::from_utf8_lossy(&out.stdout).to_string())
@@ -153,7 +154,7 @@ fn check(name: &str, channels: Channels) {
         let fmt = if alpha { "argb" } else { "rgb24" };
         assert_eq!(s.trim(), format!("rawvideo|video|raw |{W}|{H}|{fmt}"), "{s}");
     } else {
-        eprintln!("ffmpeg not found: skipping oracle decode");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle decode");
     }
 }
 

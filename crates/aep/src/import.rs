@@ -245,15 +245,28 @@ mod tests {
         both(&write(&file).expect("write"), "synthetic");
     }
 
+    /// The `.<ext>` files of the fixture directory (`EFFECTCRAFT_AEP_FIXTURES`), sorted; none when
+    /// it is not set or holds none, unless `EFFECTCRAFT_AEP_FIXTURES_REQUIRED` is set, which fails
+    /// the test instead so a corpus run cannot pass by skipping.
+    fn fixture_files(ext: &str) -> Vec<std::path::PathBuf> {
+        let dir = std::env::var_os("EFFECTCRAFT_AEP_FIXTURES").filter(|d| !d.is_empty());
+        let mut paths: Vec<std::path::PathBuf> = dir
+            .and_then(|d| std::fs::read_dir(d).ok())
+            .map(|entries| entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == ext)).collect())
+            .unwrap_or_default();
+        paths.sort();
+        assert!(
+            !paths.is_empty() || std::env::var_os("EFFECTCRAFT_AEP_FIXTURES_REQUIRED").is_none_or(|v| v.is_empty()),
+            "no .{ext} fixture (EFFECTCRAFT_AEP_FIXTURES_REQUIRED is set; EFFECTCRAFT_AEP_FIXTURES = {:?})",
+            std::env::var_os("EFFECTCRAFT_AEP_FIXTURES")
+        );
+        paths
+    }
+
     /// Every `.aep` of the fixture directory (skipped without `EFFECTCRAFT_AEP_FIXTURES`).
     #[test]
     fn every_fixture_imports_the_same_through_the_index() {
-        let Some(dir) = std::env::var_os("EFFECTCRAFT_AEP_FIXTURES").filter(|d| !d.is_empty()) else { return };
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut paths: Vec<std::path::PathBuf> =
-            entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "aep")).collect();
-        paths.sort();
-        for path in paths {
+        for path in fixture_files("aep") {
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             both(&bytes, &path.display().to_string());
         }
@@ -291,12 +304,7 @@ mod tests {
     /// Every `.aepx` of the fixture directory (skipped without `EFFECTCRAFT_AEP_FIXTURES`).
     #[test]
     fn every_fixture_aepx_imports_the_same_through_the_index() {
-        let Some(dir) = std::env::var_os("EFFECTCRAFT_AEP_FIXTURES").filter(|d| !d.is_empty()) else { return };
-        let Ok(entries) = std::fs::read_dir(dir) else { return };
-        let mut paths: Vec<std::path::PathBuf> =
-            entries.filter_map(Result::ok).map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "aepx")).collect();
-        paths.sort();
-        for path in paths {
+        for path in fixture_files("aepx") {
             let bytes = std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
             let _ = both_aepx(&bytes, &path.display().to_string());
         }

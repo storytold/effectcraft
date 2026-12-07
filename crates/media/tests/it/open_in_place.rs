@@ -59,7 +59,7 @@ fn small_mp4() -> Option<PathBuf> {
         .unwrap();
     if !st.success() {
         let _ = std::fs::remove_file(&tmp);
-        eprintln!("this ffmpeg build cannot make in_place_small.mp4: skipping");
+        crate::ffmpeg_skip("this ffmpeg build cannot make in_place_small.mp4: skipping");
         return None;
     }
     std::fs::rename(&tmp, &out).unwrap();
@@ -103,7 +103,7 @@ fn a_long_movie_is_read_in_place_not_whole() {
         return;
     }
     let Some(small) = small_mp4() else {
-        eprintln!("ffmpeg not found: skipping");
+        crate::ffmpeg_skip("ffmpeg not found: skipping");
         return;
     };
     // The same movie with 256 MiB of padding after its boxes.

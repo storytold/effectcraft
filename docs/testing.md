@@ -104,7 +104,8 @@ Run the full `cargo xtask ci` before a release.
   with the hashes another macOS release's libm gives for unchanged code in `LIBM_VARIANTS`).
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
-  check; they are never linked or shipped.
+  check; they are never linked or shipped. Without them (or a codec a check needs) those checks
+  skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
