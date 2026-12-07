@@ -196,6 +196,12 @@ impl RenderPlan {
             discard_temp(&temp);
             return Err(e);
         }
+        // A cancel that arrives after the last batch, while the encode ends, still counts: the
+        // caller was told the result file stays as it was, and a short encode finishes in one batch.
+        if !keep_going() {
+            discard_temp(&temp);
+            return Err(RenderError::cancelled());
+        }
         match Published::replace(&temp, path, self.epoch) {
             Ok(()) => Ok(()),
             Err(e) => {
@@ -674,6 +680,34 @@ mod tests {
         let err = render_result(&mut session, LINK).unwrap_err();
         assert_eq!(err.code, "footage_missing");
         assert!(!result.exists());
+    }
+
+    /// The cancel flag is read once more when the encode ends. A comp that renders in one batch has
+    /// no other read after the cancel, and the result must not appear then.
+    #[test]
+    fn a_cancel_that_arrives_as_the_encode_ends_leaves_no_file() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = scratch("cancel-late");
+        let result = dir.join(format!("{LINK}.mov"));
+        let mut session = Session::default();
+        let comp = add_comp(&mut session);
+        bind(&mut session, LINK, comp, &result.to_string_lossy());
+        // Count the reads of an uncancelled encode, then cancel on the last one.
+        let reads = AtomicUsize::new(0);
+        prepare_render(&session, LINK, Some(1))
+            .unwrap()
+            .encode(&|| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                true
+            })
+            .unwrap();
+        let total = reads.load(Ordering::SeqCst);
+        std::fs::remove_file(&result).unwrap();
+        let seen = AtomicUsize::new(0);
+        let err = prepare_render(&session, LINK, Some(2)).unwrap().encode(&|| seen.fetch_add(1, Ordering::SeqCst) + 1 < total).unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert!(!result.exists());
+        assert!(crate::test_support::result_parts(&dir).is_empty());
     }
 
     #[test]
