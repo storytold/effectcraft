@@ -24,10 +24,17 @@ jobs:
     with:
       # Pull requests run the gates for the crates the change can affect (docs/testing.md, "Affected-only CI"),
       # against the base parent of the PR's merge commit. Pushes to main and the `full-ci` label run everything.
+      # The gate leg builds and runs the tests (`--tests`); the `lint (<os>)` leg beside it runs the other
+      # checks (`--lint`: fmt, clippy, pdf-deps, lock-patches, layers, assets, wasm), so together they are
+      # `cargo xtask ci`.
       command: >-
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
-        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --base HEAD^1'
-        || 'cargo xtask ci' }}
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1'
+        || 'cargo xtask ci --tests' }}
+      lint-command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
+        || 'cargo xtask ci --lint' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
