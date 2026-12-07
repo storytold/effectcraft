@@ -881,11 +881,15 @@ CLI runs take the lock: the desktop app, `mcp`, and a `file.save` step in a run 
 don't. OS locks can also be unreliable over network shares and synced folders. If the lock can't be
 taken, the run warns on stderr and saves anyway.
 
-`render` exits 1 when the project uses an effect that is not installed, naming it, instead of leaving it out
-of the picture; effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are
-started first (`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed, so
-projects from such imports need `--allow-missing-effects`. `--allow-missing-effects` renders anyway and warns on stderr. Only `render` checks
-this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
+`render` exits 1 when a queued composition, or a composition nested in it, uses an enabled effect that is
+not installed, naming it, instead of leaving it out of the picture. Effects that are turned off, on layers whose
+Effects switch is off (after the render item's Effects setting, All On or All Off, is applied), or on layers that are
+never inside their composition's time are not reported, and neither are effects in compositions that are not
+rendered. Effects from an external effect helper need `EFFECTCRAFT_HELPERS=1` so the helpers are started first
+(`docs/external-helpers.md`). An effect that an After Effects import could not convert counts as not installed when the
+import kept it as a placeholder, so such projects need `--allow-missing-effects`; an effect the import did not keep at
+all (see the import report) is not reported by `render`. `--allow-missing-effects` renders anyway and warns on stderr.
+Only `render` checks this; `render-frame`, `exec renderQueue.render` and `mcp` do not.
 
 A long `run` doesn't fit on a command line (Windows caps it at 32 767 characters, Linux one
 argument at 128 KiB). `run --args-file F` reads the same `<id> <json>` arguments one per line;

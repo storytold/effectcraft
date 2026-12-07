@@ -632,21 +632,36 @@ impl Session {
     /// The ids of the enabled effects that the next Render would run through and that nothing
     /// provides: a project made with a plug-in or external helper that is not loaded here. The
     /// render leaves such an effect out without an error. Looks at the queued items'
-    /// compositions and the compositions nested in them, on layers that draw effects.
+    /// compositions and the compositions nested in them, on layers that draw effects, with each
+    /// item's own Render Settings ▸ Effects (All On / All Off) applied as the render does.
     pub fn queued_missing_effects(&self) -> Vec<String> {
-        let mut stack: Vec<ItemId> = self.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.comp).collect();
-        let mut seen = std::collections::BTreeSet::new();
+        use effectcraft_project::render_queue::EffectsMode;
+        let mut stack: Vec<(ItemId, EffectsMode)> = self.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| (i.comp, i.settings.effects)).collect();
+        let mut seen: Vec<(ItemId, EffectsMode)> = Vec::new();
         let mut missing = std::collections::BTreeSet::new();
-        while let Some(id) = stack.pop() {
-            let Some(comp) = self.project.comp(id).filter(|_| seen.insert(id)) else { continue };
+        while let Some((id, mode)) = stack.pop() {
+            if seen.contains(&(id, mode)) {
+                continue;
+            }
+            seen.push((id, mode));
+            let Some(comp) = self.project.comp(id) else { continue };
             for layer in &comp.layers {
-                if let LayerSource::Comp { item } = layer.source {
-                    stack.push(item);
+                // A layer that is never inside its composition's time draws nothing, and neither
+                // does a composition nested in it.
+                if layer.in_point >= comp.duration || layer.out_point <= effectcraft_time::Tick::from_seconds_f64(0.0) {
+                    continue;
                 }
-                // The renderer runs no effect of a layer with its Effects switch off or that is
-                // never inside its composition's time.
-                let never_drawn = layer.in_point >= comp.duration || layer.out_point <= effectcraft_time::Tick::from_seconds_f64(0.0);
-                if !layer.switches.effects || never_drawn {
+                if let LayerSource::Comp { item } = layer.source {
+                    stack.push((item, mode));
+                }
+                // The renderer runs no effect of a layer with its Effects switch off (after the
+                // item's All On / All Off has been applied to it).
+                let effects_on = match mode {
+                    EffectsMode::Current => layer.switches.effects,
+                    EffectsMode::AllOn => true,
+                    EffectsMode::AllOff => false,
+                };
+                if !effects_on {
                     continue;
                 }
                 for g in layer.effects().into_iter().flat_map(|fx| fx.groups()).filter(|g| g.enabled) {
