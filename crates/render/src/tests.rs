@@ -12,6 +12,7 @@ mod aux_channels;
 mod collapse;
 mod color;
 mod drop_shadow_cover;
+mod fill_cover;
 mod footage_size;
 mod frame_blend;
 mod guides;
@@ -697,6 +698,34 @@ fn particle_systems_ii_and_mr_mercury_keep_a_burst_after_birth_rate_drops_to_zer
     }
 }
 
+/// A Particle Playground cannon-position expression reads the cannon's position at earlier
+/// times, so its layer cannot be served from a cache keyed only by the current value.
+#[test]
+fn particle_playground_with_a_cannon_position_expression_is_not_layer_cached() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    add_effect(
+        &mut p,
+        &mut l,
+        "ec.sim.particleplayground",
+        [200.0, 100.0],
+        &[("grid/particlesAcross", Value::Scalar(0.0)), ("grid/particlesDown", Value::Scalar(0.0)), ("cannon/particlesPerSecond", Value::Scalar(60.0))],
+    );
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_some(), "a static cannon position is cacheable");
+
+    let fx = p.comp_mut(cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.iter_mut().find_map(|c| match c {
+        effectcraft_project::Node::Group(g) => Some(g),
+        _ => None,
+    });
+    fx.unwrap().prop_mut("cannon/cannonPosition").unwrap().expr = Some(effectcraft_project::Expression { text: "time * 10".into(), enabled: true });
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_none(), "the cannon's parameter history is not cacheable");
+}
+
 /// A Birth Rate expression on any of the stepped particle systems keeps the layer out of the
 /// layer cache (its key can't see what the expression returned at earlier times); without one
 /// the layer is cached.
@@ -1084,6 +1113,56 @@ fn comp_frame_ends_the_frame_when_the_render_panics() {
     assert_eq!(a.ends.load(Ordering::SeqCst), 1);
 }
 
+/// Deferred readbacks whose every pass misses: a lost device can't settle them any more.
+struct MissingAccel {
+    lost: std::sync::atomic::AtomicBool,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::Accelerator for MissingAccel {
+    fn name(&self) -> String {
+        "missing".into()
+    }
+    fn comp_frame(&self, _r: &crate::Renderer, _comp: ItemId, _t: Tick) -> Option<crate::Image> {
+        Some(crate::Image::new(1, 1))
+    }
+    fn supports_effect(&self, _id: &str) -> bool {
+        false
+    }
+    fn effects(&self, _chain: &[crate::FxStep], _buf: &crate::Buf, _levels: Option<f32>) -> Option<crate::Buf> {
+        None
+    }
+    fn available(&self) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pass_missed(&self) -> bool {
+        true
+    }
+    fn miss_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.gate.clone())
+    }
+    fn settle(&self) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> {
+        (!self.lost.load(std::sync::atomic::Ordering::SeqCst)).then(|| Box::pin(std::future::ready(())) as _)
+    }
+}
+
+/// #3732 review: a deferred frame that goes to the CPU says whether a lost device sent it
+/// there, apart from passes that ran out on a healthy device.
+#[test]
+fn a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost() {
+    let (mut p, cid, comp) = setup();
+    let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let frame = |lost: bool| {
+        let a = MissingAccel { lost: lost.into(), gate: Default::default() };
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.accel = Some(&a);
+        crate::passes::block_on(crate::passes::comp_frame_noting_gpu_loss(&r, cid, Tick::ZERO)).1
+    };
+
+    assert!(frame(true), "a lost device's frame fell back");
+    assert!(!frame(false), "passes that ran out on a healthy device are no device loss");
+}
+
 /// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
 /// backend they name (in any case), and the older spellings still work.
 #[test]
@@ -1433,6 +1512,39 @@ fn timed_source_reads_preserve_other_layer_masks() {
     let timed = host.layer_at(other.id.0, 0.5, false).unwrap();
     assert_eq!(timed.buf.img.get(50, 50)[3], 1.0);
     assert_eq!(timed.buf.img.get(150, 50)[3], 0.0);
+}
+
+/// A layer parameter's Masks choice at another time (Match Grain's Source Frame): the layer
+/// with its masks as they are at that time, without its effects.
+#[test]
+fn layer_masks_at_reads_the_masks_of_that_time() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid, comp) = setup();
+    let mut owner = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut other = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+    add_effect_200(&mut p, &mut other, "ec.channel.invert", &[]);
+    let mut next = p.next_id;
+    let mut mask = build::mask(&mut Ids(&mut next), "Left", ShapePath::rect([50.0, 50.0], 80.0, 80.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    // Fully open at 0 s, closed at 1 s.
+    let key = |t: f64, v: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+    mask.get_mut("opacity").unwrap().keys = vec![key(0.0, 100.0), key(1.0, 0.0)];
+    other.props.sub_mut("masks").unwrap().children.push(mask.clone().into());
+    owner.props.sub_mut("masks").unwrap().children.push(mask.into());
+    p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
+    let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None };
+    for id in [other.id.0, owner.id.0] {
+        let open = host.layer_masks_at(id, 0.0).unwrap().buf.img;
+        assert_eq!(open.get(50, 50)[3], 1.0, "inside the mask at 0 s");
+        assert_eq!(open.get(150, 50)[3], 0.0, "outside the mask");
+        assert_eq!(host.layer_masks_at(id, 1.0).unwrap().buf.img.get(50, 50)[3], 0.0, "closed at 1 s");
+        assert!(host.layer_masks_at(id, f64::NAN).is_none());
+    }
+    // No effects: the other layer's Invert isn't applied.
+    assert_eq!(host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(50, 50), [0.0, 1.0, 0.0, 1.0]);
+    assert!(host.layer_masks_at(999, 0.0).is_none());
 }
 
 #[test]

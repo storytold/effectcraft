@@ -157,6 +157,10 @@ fn bend_it(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
 // ---------------------------------------------------------------- CC Page Turn (distort2::page_turn)
 
 fn page_turn(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a corner drag (Controls) or a Back Page layer; the CPU effect renders it.
+    if ctx.params.e("controls") != 0 || matches!(ctx.params.get("backPage"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
+        return None;
+    }
     let f = b.to_px(ctx.params.v2("foldPosition"));
     let phi = ctx.params.f("foldDirection").to_radians();
     let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);

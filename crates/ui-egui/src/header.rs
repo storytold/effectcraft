@@ -271,14 +271,14 @@ fn snapping_toggle(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painte
     let snap = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
     // The engine owns snapping (View ▸ Snapping); the checkbox mirrors it.
     app.ui.snapping = app.session.state.snapping;
-    let snap_resp = widgets::checkbox(ui, snap, app.ui.snapping, &t, egui::Id::unique("snapping"));
+    let label = p.text(pos2(snap.max.x + 4.0, cy), Align2::LEFT_CENTER, tr("Snapping"), Tokens::ui(12.0), t.text_dim);
+    let snap_resp = widgets::checkbox_labelled(ui, snap, label, app.ui.snapping, &t, egui::Id::unique("snapping"));
     crate::a11y::check_box(&snap_resp, tr("Snapping"), app.ui.snapping, true);
     if snap_resp.changed() {
         let _ = app.session.execute("view.snapping", serde_json::json!({}));
         app.ui.snapping = app.session.state.snapping;
     }
     app.auto.add("header.snapping", snap, "Snapping");
-    let label = p.text(pos2(snap.max.x + 4.0, cy), Align2::LEFT_CENTER, tr("Snapping"), Tokens::ui(12.0), t.text_dim);
     snapping_options(app, ui, Rect::from_min_size(pos2(label.max.x + 2.0, cy - 9.0), vec2(18.0, 18.0)));
     x
 }
@@ -797,11 +797,13 @@ fn puppet_options(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter
     p.text(pos2(x, cy), Align2::LEFT_CENTER, tr("Mesh:"), Tokens::ui(12.0), t.text_dim);
     x += 40.0;
     let show = Rect::from_min_size(pos2(x, cy - 10.0), vec2(20.0, 20.0));
-    if widgets::checkbox(ui, show, o.show_mesh, &t, egui::Id::unique("puppet-show-mesh")).changed() {
+    // The Expansion label starts 44 points past the box.
+    let right = show.max.x + 40.0;
+    let label = widgets::label_painter(p, right).text(pos2(show.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show"), Tokens::ui(12.0), t.text_dim);
+    if widgets::checkbox_labelled_within(ui, show, label, right, o.show_mesh, &t, egui::Id::unique("puppet-show-mesh")).changed() {
         let _ = app.session.execute("puppet.mesh", json!({"showMesh": !o.show_mesh}));
     }
     app.auto.add("header.puppet.showMesh", show, "Show mesh");
-    p.text(pos2(show.max.x + 2.0, cy), Align2::LEFT_CENTER, tr("Show"), Tokens::ui(12.0), t.text_dim);
     x = show.max.x + 44.0;
     for (label, key, v, range) in [("Expansion:", "expansion", o.expansion, (-100.0, 200.0)), ("Density:", "density", o.density, (0.0, 100.0))] {
         p.text(pos2(x, cy), Align2::LEFT_CENTER, label, Tokens::ui(12.0), t.text_dim);
@@ -973,6 +975,50 @@ mod tests {
         assert_eq!(app.ui.slot_tools[10], Tool::TypeVertical);
         frame(&mut app, &ctx, 2.1, vec![]);
         assert!(!app.auto.elements.iter().any(|w| w.id == "tools.select.TypeVertical"));
+    }
+
+    /// The Orbit, Pan and Dolly slots carry After Effects' variants of each camera tool, each
+    /// picked from the slot's flyout by its automation id (#2586).
+    #[test]
+    fn every_camera_tool_is_picked_from_its_flyout() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+        frame(&mut app, &ctx, 0.0, vec![]);
+        frame(&mut app, &ctx, 0.1, vec![]);
+        let center = |element: &crate::automation::Element| {
+            let [x, y, w, h] = element.rect;
+            egui::pos2(x + w / 2.0, y + h / 2.0)
+        };
+        let pointer = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() };
+        let picks = [
+            (3, Tool::OrbitScene),
+            (3, Tool::OrbitTarget),
+            (3, Tool::Orbit),
+            (4, Tool::PanTarget),
+            (4, Tool::PanCamera),
+            (5, Tool::DollyToCursor),
+            (5, Tool::DollyTarget),
+            (5, Tool::Dolly),
+        ];
+        let mut time = 1.0;
+        for (slot, tool) in picks {
+            let shown = app.ui.slot_tools[slot];
+            let at = center(app.auto.elements.iter().find(|w| w.id == format!("tools.{shown:?}")).unwrap_or_else(|| panic!("no slot tools.{shown:?}")));
+            // Press and hold opens the flyout.
+            frame(&mut app, &ctx, time, vec![egui::Event::PointerMoved(at), pointer(at, true)]);
+            frame(&mut app, &ctx, time + 0.36, vec![]);
+            frame(&mut app, &ctx, time + 0.4, vec![pointer(at, false)]);
+            frame(&mut app, &ctx, time + 0.45, vec![]);
+            let id = format!("tools.select.{tool:?}");
+            let row = center(app.auto.elements.iter().find(|w| w.id == id).unwrap_or_else(|| panic!("no {id}")));
+            frame(&mut app, &ctx, time + 0.6, vec![egui::Event::PointerMoved(row), pointer(row, true)]);
+            frame(&mut app, &ctx, time + 0.65, vec![pointer(row, false)]);
+            assert_eq!(app.ui.tool, tool, "{id}");
+            assert_eq!(app.ui.slot_tools[slot], tool);
+            frame(&mut app, &ctx, time + 0.7, vec![]);
+            time += 1.0;
+        }
     }
 
     /// Alt/Option-click cycles a Tools-bar flyout slot without opening the menu.

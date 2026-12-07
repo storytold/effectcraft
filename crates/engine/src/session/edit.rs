@@ -223,7 +223,7 @@ impl Session {
         self.drop_tasks();
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
-        upgrade_effects(&mut p);
+        let lost = upgrade_effects(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
@@ -232,14 +232,40 @@ impl Session {
         }
         self.drop_crypto_probe();
         self.layer_cache.clear();
+        // A project an agent opens reads its footage only inside the agent folders; the next one
+        // the person opens reads it as before. Reverting the agent's project to its own file (also
+        // the reload after it changed on disk) keeps the agent's limits.
+        let agents_project_again = self.unconfined_footage.is_some() && self.reverting;
+        let own = self.unconfined_footage.take();
+        match (self.agent_footage.clone(), own) {
+            (Some(wrap), own) => {
+                let own = own.unwrap_or_else(|| self.footage.clone());
+                self.footage = wrap(own.clone());
+                self.unconfined_footage = Some(own);
+            }
+            (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
+            (None, Some(own)) => self.footage = own,
+            (None, None) => {}
+        }
         self.project = Arc::new(p);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
+        self.aux_needs = None;
         self.history = History::default();
         self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
         self.path = path;
+        // The stamp is installed by the caller that actually read the file (file.open), from
+        // the stamp observed with those bytes. New/demo projects have no file stamp.
+        self.project_stamp = None;
+        self.project_stamp_unverified = false;
         self.bump();
         self.mark_saved();
+        // (channel selection can't be animated, as in After Effects: a document that animated it
+        // keeps its first value; said once, not as an error)
+        if !lost.is_empty() {
+            log::warn!("channel selection is static: keyframes or expressions dropped on {}", lost.join("; "));
+            self.toast(format!("Channel selection can't be animated: kept the first value of {}", lost.join(", ")));
+        }
         // The viewers' RAM preview shows the closed project's frames, whose comp ids can collide
         // with the new project's.
         self.events.push(Event::PurgeCaches);
@@ -256,8 +282,12 @@ impl Session {
 /// [`effectcraft_project::SCHEMA_EFFECT_SPACE`] into effect space
 /// ([`effectcraft_effects::migrate::to_effect_space`]). Shape path operations get the
 /// properties added since ([`effectcraft_project::build::upgrade_shape_contents`]). Stamps the
-/// current schema.
-pub fn upgrade_effects(p: &mut Project) {
+/// current schema. Channel-selection parameters are made static
+/// ([`effectcraft_effects::migrate::static_channel_params`]); returns what lost its animation
+/// (`Layer: Effect: Parameter`).
+#[must_use = "what lost its animation is reported to the user"]
+pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
+    let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
     // Effect bounds per layer: (size, top-left in layer coordinates).
     let mut bounds = std::collections::HashMap::new();
@@ -291,10 +321,14 @@ pub fn upgrade_effects(p: &mut Project) {
                     if to_effect_space {
                         effectcraft_effects::migrate::to_effect_space(spec, g, size, d, &clone_d);
                     }
+                    for name in effectcraft_effects::migrate::static_channel_params(spec, g) {
+                        lost.push(format!("{}: {}: {name}", l.name, g.name));
+                    }
                 }
             }
         }
     }
     p.next_id = next;
     p.schema = effectcraft_project::SCHEMA_VERSION;
+    lost
 }
