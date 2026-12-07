@@ -5,21 +5,26 @@
 //! (size patched at the end), Info, Tracks and one Cluster per render batch. Video frames are
 //! SimpleBlocks; with alpha (Channels: RGB + Alpha) each frame is a BlockGroup whose
 //! BlockAdditional (BlockAddID 1) carries a second VP9 frame coding the alpha channel as luma,
-//! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `effectcraft-vp9enc` (key
+//! with `AlphaMode` 1 on the track, as WebM defines. VP9 comes from `craft_video::vp9` (key
 //! frames every two seconds, inter frames between them: SimpleBlocks carry the key flag, inter
 //! BlockGroups a ReferenceBlock; the alpha stream's key frames line up with the colour stream's),
-//! Opus from `effectcraft-opusenc` (CELT, 48 kHz stereo, 20 ms packets,
-//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float) and AIFF (big-endian PCM, 80-bit
-//! extended sample rate; AIFF-C `fl32` for float) follow their published file layouts.
+//! Opus from `craft_audio::opus::Encoder` (SILK / hybrid / CELT, 48 kHz, 20 ms packets,
+//! `CodecDelay` = pre-skip). WAV (RIFF, PCM or IEEE float; RF64 past 4 GiB) and AIFF (big-endian
+//! PCM, 80-bit extended sample rate; AIFF-C `fl32` for float; an error past 4 GiB, which AIFF
+//! cannot hold) follow their published file layouts.
 
 use std::io::{Seek, SeekFrom, Write};
 
+use craft_audio::opus::encoder as opus;
+use craft_audio::pcm_export;
 use effectcraft_project::Comp;
 use effectcraft_project::render_queue::{AudioFormat, Channels};
-use effectcraft_time::{TICKS_PER_SECOND, Tick};
+use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
+use web_time::Instant;
 
 use crate::encode::{mix, pcm_bytes};
-use crate::{Cx, Report, Result, State, batch_size, io, wants_audio};
+use crate::pipeline::Stage;
+use crate::{Cx, ExportError, Report, Result, State, batch_size, io, wants_audio};
 
 pub(crate) const OPUS_RATE: u32 = 48_000;
 
@@ -124,46 +129,52 @@ fn cluster(frames: &mut [Frame]) -> Vec<u8> {
 }
 
 /// The Opus encoder of a WebM output: the module's channel count, bitrate and application.
-pub(crate) fn opus_encoder(job: &Cx) -> effectcraft_opusenc::OpusEncoder {
+pub(crate) fn opus_encoder(job: &Cx) -> Result<opus::Encoder> {
     let channels = if job.output.audio_channels == 1 { 1 } else { 2 };
     let app = match job.output.opus_application {
-        effectcraft_project::render_queue::OpusApplication::Audio => effectcraft_opusenc::Application::Audio,
-        effectcraft_project::render_queue::OpusApplication::Voip => effectcraft_opusenc::Application::Voip,
+        effectcraft_project::render_queue::OpusApplication::Audio => opus::Application::Audio,
+        effectcraft_project::render_queue::OpusApplication::Voip => opus::Application::Voip,
     };
-    effectcraft_opusenc::OpusEncoder::with_application(channels, job.output.opus_bitrate_kbps.clamp(6, 510) * 1000, app)
+    opus::Encoder::with_application(channels, job.output.opus_bitrate_kbps.clamp(6, 510) * 1000, app).map_err(opus_error)
 }
 
-pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
-    if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
-        return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
-    }
-    let rate = job.settings.rate(comp);
-    let alpha = job.output.channels == Channels::Rgba;
-    let colour_channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
-    let quality = job.output.quality.clamp(1, 100);
-    let fps = rate.as_f64().max(1.0);
-    let cfg = effectcraft_vp9enc::EncoderConfig {
-        width: w,
-        height: h,
-        quality,
-        full_range: false,
-        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
-        target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
-        frame_rate: fps,
-        loop_filter: true,
-    };
-    let mut color_enc = effectcraft_vp9enc::Vp9Encoder::new(cfg.clone());
-    let mut alpha_enc = alpha.then(|| effectcraft_vp9enc::Vp9Encoder::new(cfg.clone()));
-    let with_audio = wants_audio(job);
-    let opus_channels = if job.output.audio_channels == 1 { 1usize } else { 2 };
-    let mut opus = with_audio.then(|| opus_encoder(job));
-    let total = st.total;
-    let frame_ms = |k: u64| -> i64 { ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64 };
-    let duration_ms = frame_ms(total) as f64;
+/// An Opus encoder error as an export error.
+pub(crate) fn opus_error(e: opus::Error) -> ExportError {
+    ExportError::Encode(format!("Opus: {e}"))
+}
 
-    let path = job.place(job.path, 1);
-    let mut file = job.create(&path)?;
-    // EBML header.
+/// Milliseconds from the start to frame `k` at `rate`, rounded to nearest.
+pub(crate) fn frame_ms(rate: FrameRate, k: u64) -> i64 {
+    ((k as i128 * 1000 * rate.den as i128 + rate.num as i128 / 2) / rate.num as i128) as i64
+}
+
+/// The video TrackEntry body (track 1): codec id, optional CodecPrivate, default duration and
+/// size; `alpha` adds the alpha-mode flags.
+pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, w: u32, h: u32, alpha: bool) -> Vec<u8> {
+    let mut v = vec![];
+    el_uint(&mut v, 0xD7, 1);
+    el_uint(&mut v, 0x73C5, 1);
+    el_uint(&mut v, 0x83, 1);
+    el_uint(&mut v, 0x9C, 0);
+    el_str(&mut v, 0x86, codec);
+    if let Some(p) = private {
+        el(&mut v, 0x63A2, p);
+    }
+    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
+    if alpha {
+        el_uint(&mut v, 0x55EE, 1);
+    }
+    let mut video = vec![];
+    el_uint(&mut video, 0xB0, w as u64);
+    el_uint(&mut video, 0xBA, h as u64);
+    if alpha {
+        el_uint(&mut video, 0x53C0, 1);
+    }
+    el(&mut v, 0xE0, &video);
+    v
+}
+
+pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
     let mut head = vec![];
     let mut eb = vec![];
     el_uint(&mut eb, 0x4286, 1);
@@ -186,25 +197,8 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     el_str(&mut info, 0x5741, "EffectCraft");
     el(&mut head, INFO, &info);
     let mut tracks = vec![];
-    let mut v = vec![];
-    el_uint(&mut v, 0xD7, 1);
-    el_uint(&mut v, 0x73C5, 1);
-    el_uint(&mut v, 0x83, 1);
-    el_uint(&mut v, 0x9C, 0);
-    el_str(&mut v, 0x86, "V_VP9");
-    el_uint(&mut v, 0x23E383, (1_000_000_000u128 * rate.den as u128 / rate.num.max(1) as u128) as u64);
-    if alpha {
-        el_uint(&mut v, 0x55EE, 1);
-    }
-    let mut video = vec![];
-    el_uint(&mut video, 0xB0, w as u64);
-    el_uint(&mut video, 0xBA, h as u64);
-    if alpha {
-        el_uint(&mut video, 0x53C0, 1);
-    }
-    el(&mut v, 0xE0, &video);
-    el(&mut tracks, TRACK_ENTRY, &v);
-    if let Some(o) = &opus {
+    el(&mut tracks, TRACK_ENTRY, video);
+    if let Some(o) = &audio.enc {
         let mut a = vec![];
         el_uint(&mut a, 0xD7, 2);
         el_uint(&mut a, 0x73C5, 2);
@@ -216,40 +210,105 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         el_uint(&mut a, 0x56BB, 80_000_000);
         let mut au = vec![];
         el_float(&mut au, 0xB5, OPUS_RATE as f64);
-        el_uint(&mut au, 0x9F, opus_channels as u64);
+        el_uint(&mut au, 0x9F, audio.channels as u64);
         el(&mut a, 0xE1, &au);
         el(&mut tracks, TRACK_ENTRY, &a);
     }
     el(&mut head, TRACKS, &tracks);
-    file.write_all(&head).map_err(io)?;
+    (head, size_pos, seg_start)
+}
+
+pub(crate) fn finish_segment(job: &Cx, mut file: crate::out::Out<'_>, size_pos: u64, seg_len: u64) -> Result<u64> {
+    let mut size = [0u8; 8];
+    size[0] = 0x01;
+    size[1..].copy_from_slice(&seg_len.to_be_bytes()[1..]);
+    job.timed(Stage::Write, || -> Result<u64> {
+        file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
+        file.write_all(&size).map_err(io)?;
+        file.seek(SeekFrom::End(0)).map_err(io)?;
+        file.finish()
+    })
+}
+
+pub(crate) struct OpusTrack {
+    enc: Option<opus::Encoder>,
+    channels: usize,
+    cursor: i64,
+    pcm: Vec<f32>,
+    packets: u64,
+}
+
+impl OpusTrack {
+    pub(crate) fn new(job: &Cx, with_audio: bool, start: Tick) -> Result<OpusTrack> {
+        let channels = if job.output.audio_channels == 1 { 1usize } else { 2 };
+        let enc = with_audio.then(|| opus_encoder(job)).transpose()?;
+        Ok(OpusTrack { enc, channels, cursor: start.to_units_floor(OPUS_RATE as i64), pcm: vec![], packets: 0 })
+    }
+
+    pub(crate) fn until(&mut self, job: &Cx, until: Tick, finish: bool, mut push: impl FnMut(i64, Vec<u8>)) -> Result<()> {
+        let Some(enc) = self.enc.as_mut() else { return Ok(()) };
+        let end = until.to_units_floor(OPUS_RATE as i64);
+        if end > self.cursor {
+            let n = (end - self.cursor) as usize;
+            let start = Tick(((self.cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
+            self.pcm.extend(mix(job, start, n, OPUS_RATE));
+            self.cursor = end;
+        }
+        let fs = craft_audio::opus::Encoder::FRAME_SIZE * self.channels;
+        if finish && !self.pcm.is_empty() {
+            // Pad the last packet (pre-skip + padding cover the encoder delay).
+            let pad = (fs - self.pcm.len() % fs) % fs + fs;
+            self.pcm.extend(std::iter::repeat_n(0.0, pad));
+        }
+        // Packets are read in place and the encoded samples dropped once: draining each packet
+        // from the front would shift the rest of the batch's audio every 20 ms.
+        for packet in self.pcm.chunks_exact(fs) {
+            push(self.packets as i64 * 20, enc.encode_float(packet).map_err(opus_error)?);
+            self.packets += 1;
+        }
+        self.pcm.drain(..self.pcm.len() / fs * fs);
+        Ok(())
+    }
+}
+
+pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut State<'_>) -> Result<Report> {
+    if job.output.webm_codec == effectcraft_project::render_queue::WebmVideoCodec::Av1 {
+        return crate::webm_av1::webm_av1(job, comp, w, h, st).await;
+    }
+    let rate = job.settings.rate(comp);
+    let alpha = job.output.channels == Channels::Rgba;
+    let colour_channels = if job.output.channels == Channels::Alpha { Channels::Alpha } else { Channels::Rgb };
+    let quality = job.output.quality.clamp(1, 100);
+    let fps = rate.as_f64().max(1.0);
+    let cfg = craft_video::vp9::EncoderConfig {
+        width: w,
+        height: h,
+        quality,
+        full_range: false,
+        keyframe_interval: if job.output.keyframe_interval > 0 { job.output.keyframe_interval } else { (fps * 2.0).round().max(1.0) as u32 },
+        target_kbps: job.output.webm_bitrate.then_some(job.output.bitrate_kbps.max(50)),
+        frame_rate: fps,
+        loop_filter: true,
+    };
+    let mut color_enc = craft_video::vp9::Vp9Encoder::new(cfg.clone());
+    let mut alpha_enc = alpha.then(|| craft_video::vp9::Vp9Encoder::new(cfg.clone()));
+    let with_audio = wants_audio(job);
+    let (span_start, span_end) = job.settings.span(comp);
+    let mut audio = OpusTrack::new(job, with_audio, span_start)?;
+    let total = st.total;
+    let frame_ms = |k: u64| frame_ms(rate, k);
+    let duration_ms = frame_ms(total) as f64;
+
+    let path = job.place(job.path, 1);
+    // Each write is timed before its error is passed on: a failed export's line keeps the time.
+    let mut file = job.timed(Stage::Write, || job.create(&path))?;
+    let v = video_track("V_VP9", None, rate, w, h, alpha);
+    let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
+    job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 
-    // Audio: mixed in blocks, encoded in 20 ms packets.
-    let (span_start, span_end) = job.settings.span(comp);
-    let mut cursor = span_start.to_units_floor(OPUS_RATE as i64);
-    let mut pcm_left: Vec<f32> = vec![];
-    let mut packets = 0u64;
     let mut audio_until = |until: Tick, frames: &mut Vec<Frame>, finish: bool| {
-        let Some(enc) = opus.as_mut() else { return };
-        let end = until.to_units_floor(OPUS_RATE as i64);
-        if end > cursor {
-            let n = (end - cursor) as usize;
-            let start = Tick(((cursor as i128 * TICKS_PER_SECOND as i128) / OPUS_RATE as i128) as i64);
-            pcm_left.extend(mix(job, start, n, OPUS_RATE));
-            cursor = end;
-        }
-        let fs = effectcraft_opusenc::OpusEncoder::FRAME_SIZE * opus_channels;
-        if finish && !pcm_left.is_empty() {
-            // Pad the last packet (pre-skip + padding cover the encoder delay).
-            let pad = (fs - pcm_left.len() % fs) % fs + fs;
-            pcm_left.extend(std::iter::repeat_n(0.0, pad));
-        }
-        while pcm_left.len() >= fs {
-            let pkt = enc.encode_float(&pcm_left[..fs]);
-            pcm_left.drain(..fs);
-            frames.push(Frame { ms: packets as i64 * 20, track: 2, key: true, prev_ms: None, data: pkt, alpha: None });
-            packets += 1;
-        }
+        audio.until(job, until, finish, |ms, data| frames.push(Frame { ms, track: 2, key: true, prev_ms: None, data, alpha: None }))
     };
 
     let batch = batch_size();
@@ -261,15 +320,16 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
         let pixels: Vec<Vec<u8>> =
             job.frames(comp, (i..end).collect(), |_, img| job.pixels(&img, comp, if alpha { Channels::Rgba } else { colour_channels }, w, h)).await;
         let mut frames: Vec<Frame> = Vec::with_capacity(pixels.len());
+        let t = Instant::now();
         for (j, px) in pixels.iter().enumerate() {
             let (color, a) = rayon::join(
                 || {
-                    let (y, u, vv) = effectcraft_vp9enc::rgba_to_yuv420(px, w, h, false);
+                    let (y, u, vv) = craft_video::vp9::rgba_to_yuv420(px, w, h, false);
                     color_enc.encode_frame(&y, &u, &vv, false)
                 },
                 || {
                     alpha_enc.as_mut().map(|ea| {
-                        let (y, u, vv) = effectcraft_vp9enc::alpha_to_yuv420(px, w, h);
+                        let (y, u, vv) = craft_video::vp9::alpha_to_yuv420(px, w, h);
                         ea.encode_frame(&y, &u, &vv, false).data
                     })
                 },
@@ -278,47 +338,77 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
             frames.push(Frame { ms: frame_ms(k), track: 1, key: color.key, prev_ms: (k > 0).then(|| frame_ms(k - 1)), data: color.data, alpha: a });
         }
         drop(pixels);
+        job.add_time(Stage::Encode, t);
         let t_end = if end >= total { span_end } else { job.settings.frame_time(comp, end) };
-        audio_until(t_end, &mut frames, end >= total);
-        let c = cluster(&mut frames);
-        file.write_all(&c).map_err(io)?;
-        seg_len += c.len() as u64;
+        job.timed_if(with_audio, Stage::Audio, || audio_until(t_end, &mut frames, end >= total))?;
+        job.timed(Stage::Write, || -> Result<()> {
+            let c = cluster(&mut frames);
+            file.write_all(&c).map_err(io)?;
+            seg_len += c.len() as u64;
+            Ok(())
+        })?;
         st.advance(end - i)?;
         i = end;
     }
     if total == 0 {
         let mut frames = vec![];
-        audio_until(span_end, &mut frames, true);
+        job.timed_if(with_audio, Stage::Audio, || audio_until(span_end, &mut frames, true))?;
         if !frames.is_empty() {
-            let c = cluster(&mut frames);
-            file.write_all(&c).map_err(io)?;
-            seg_len += c.len() as u64;
+            job.timed(Stage::Write, || -> Result<()> {
+                let c = cluster(&mut frames);
+                file.write_all(&c).map_err(io)?;
+                seg_len += c.len() as u64;
+                Ok(())
+            })?;
         }
     }
-    // Patch the Segment size.
-    let mut size = [0u8; 8];
-    size[0] = 0x01;
-    size[1..].copy_from_slice(&seg_len.to_be_bytes()[1..]);
-    file.seek(SeekFrom::Start(size_pos)).map_err(io)?;
-    file.write_all(&size).map_err(io)?;
-    file.seek(SeekFrom::End(0)).map_err(io)?;
-    let bytes = file.finish()?;
-    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![] })
+    let bytes = finish_segment(job, file, size_pos, seg_len)?;
+    Ok(Report { path, frames: 0, width: w, height: h, seconds: 0.0, bytes, audio: with_audio, log: None, overflow: vec![], timing: Default::default() })
 }
 
-// ---------------------------------------------------------------- audio-only outputs
+// audio-only outputs
 
-fn ieee_extended(v: f64) -> [u8; 10] {
-    // 80-bit IEEE 754 extended precision (AIFF COMM sample rate).
-    let mut out = [0u8; 10];
-    if v <= 0.0 {
-        return out;
+fn bytes_per_sample(fmt: AudioFormat) -> u16 {
+    match fmt {
+        AudioFormat::S16 => 2,
+        AudioFormat::S24 => 3,
+        AudioFormat::F32 => 4,
     }
-    let e = v.log2().floor() as i32;
-    let mant = (v / 2f64.powi(e) * (1u64 << 63) as f64) as u64;
-    out[..2].copy_from_slice(&((e + 16383) as u16).to_be_bytes());
-    out[2..].copy_from_slice(&mant.to_be_bytes());
-    out
+}
+
+/// The header of a WAV or AIFF file holding `frames` frames: plain RIFF up to 4 GiB, RF64 past it,
+/// and an error for an AIFF past 4 GiB, which has no 64-bit form.
+fn audio_header(aiff: bool, channels: u16, sr: u32, fmt: AudioFormat, frames: u64) -> Result<Vec<u8>> {
+    let bytes_per_sample = bytes_per_sample(fmt);
+    let block_align = channels * bytes_per_sample;
+    let data = frames * u64::from(block_align);
+    let format = match fmt {
+        AudioFormat::S16 => pcm_export::SampleFormat::Int16,
+        AudioFormat::S24 => pcm_export::SampleFormat::Int24,
+        AudioFormat::F32 => pcm_export::SampleFormat::Float32,
+    };
+    // "WAVE" + 16-byte `fmt ` chunk + data chunk header + padded samples.
+    let float_riff = 36 + data + data % 2;
+    if aiff || fmt != AudioFormat::F32 || float_riff > u64::from(u32::MAX) {
+        // 32-bit float AIFF is AIFF-C `fl32`. A float WAV past 4 GiB is RF64 (with `cbSize` and `fact`).
+        let container = if aiff { pcm_export::PcmContainer::Aiff } else { pcm_export::PcmContainer::Wav };
+        return pcm_export::header(container, channels, sr, format, frames).map_err(ExportError::Encode);
+    }
+    // WAVE_FORMAT_IEEE_FLOAT (3) with the plain 16-byte `fmt ` chunk (no cbSize, no `fact`).
+    let mut out = vec![];
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(float_riff as u32).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&3u16.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sr.to_le_bytes());
+    out.extend_from_slice(&(sr * u32::from(block_align)).to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data as u32).to_le_bytes());
+    Ok(out)
 }
 
 /// WAV or AIFF: the comp's audio over the render span (Audio Output: sample rate, mono/stereo,
@@ -327,11 +417,7 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     let sr = job.output.audio_sample_rate.clamp(8_000, 192_000);
     let channels = if job.output.audio_channels == 1 { 1u16 } else { 2 };
     let fmt = job.output.audio_format;
-    let bytes_per_sample: u16 = match fmt {
-        AudioFormat::S16 => 2,
-        AudioFormat::S24 => 3,
-        AudioFormat::F32 => 4,
-    };
+    let bytes_per_sample = bytes_per_sample(fmt);
     let (span_start, span_end) = job.settings.span(comp);
     let start = span_start.to_units_floor(sr as i64);
     let end = span_end.to_units_floor(sr as i64);
@@ -347,7 +433,7 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
         let sample = start + done as i64;
         let t = Tick::from_units(sample, i64::from(sr));
         let t = if t.to_units_floor(i64::from(sr)) < sample { Tick(t.0.saturating_add(1)) } else { t };
-        pcm.extend(pcm_bytes(&mix(job, t, k, sr), fmt, aiff));
+        pcm.extend(job.timed(Stage::Audio, || pcm_bytes(&mix(job, t, k, sr), fmt, aiff)));
         done += k;
         let now = (done as u64 * total_frames / n.max(1) as u64).min(total_frames);
         if now > reported && st.total > 0 {
@@ -358,72 +444,22 @@ pub(crate) fn audio_file(job: &Cx, comp: &Comp, aiff: bool, st: &mut State) -> R
     if reported < st.total {
         st.advance(st.total - reported)?;
     }
-    let block_align = channels * bytes_per_sample;
-    let frames = (pcm.len() / block_align as usize) as u32;
-    let mut out = vec![];
-    if aiff {
-        // AIFF-C (Apple, 1991) for float: a format version chunk, and the COMM chunk names the
-        // compression type and its Pascal-string name, padded to an even length.
-        let float = fmt == AudioFormat::F32;
-        let mut comm = vec![];
-        comm.extend_from_slice(&channels.to_be_bytes());
-        comm.extend_from_slice(&frames.to_be_bytes());
-        comm.extend_from_slice(&(bytes_per_sample * 8).to_be_bytes());
-        comm.extend_from_slice(&ieee_extended(sr as f64));
-        let mut fver = vec![];
-        if float {
-            const NAME: &[u8] = b"32-bit floating point";
-            comm.extend_from_slice(b"fl32");
-            comm.push(NAME.len() as u8);
-            comm.extend_from_slice(NAME);
-            if (1 + NAME.len()) % 2 == 1 {
-                comm.push(0);
-            }
-            fver.extend_from_slice(b"FVER");
-            fver.extend_from_slice(&4u32.to_be_bytes());
-            // AIFC Version 1 (May 23, 1990, 2:40 pm).
-            fver.extend_from_slice(&0xA280_5140u32.to_be_bytes());
-        }
-        let ssnd_len = 8 + pcm.len();
-        out.extend_from_slice(b"FORM");
-        out.extend_from_slice(&((4 + fver.len() + 8 + comm.len() + 8 + ssnd_len + ssnd_len % 2) as u32).to_be_bytes());
-        out.extend_from_slice(if float { b"AIFC" } else { b"AIFF" });
-        out.extend_from_slice(&fver);
-        out.extend_from_slice(b"COMM");
-        out.extend_from_slice(&(comm.len() as u32).to_be_bytes());
-        out.extend_from_slice(&comm);
-        out.extend_from_slice(b"SSND");
-        out.extend_from_slice(&(ssnd_len as u32).to_be_bytes());
-        out.extend_from_slice(&[0; 8]);
-        out.extend_from_slice(&pcm);
-        if ssnd_len % 2 == 1 {
-            out.push(0);
-        }
-    } else {
-        // WAVE_FORMAT_PCM (1) or WAVE_FORMAT_IEEE_FLOAT (3).
-        let tag: u16 = if fmt == AudioFormat::F32 { 3 } else { 1 };
-        out.extend_from_slice(b"RIFF");
-        out.extend_from_slice(&((36 + pcm.len() + pcm.len() % 2) as u32).to_le_bytes());
-        out.extend_from_slice(b"WAVEfmt ");
-        out.extend_from_slice(&16u32.to_le_bytes());
-        out.extend_from_slice(&tag.to_le_bytes());
-        out.extend_from_slice(&channels.to_le_bytes());
-        out.extend_from_slice(&sr.to_le_bytes());
-        out.extend_from_slice(&(sr * block_align as u32).to_le_bytes());
-        out.extend_from_slice(&block_align.to_le_bytes());
-        out.extend_from_slice(&(bytes_per_sample * 8).to_le_bytes());
-        out.extend_from_slice(b"data");
-        out.extend_from_slice(&(pcm.len() as u32).to_le_bytes());
-        out.extend_from_slice(&pcm);
-        if pcm.len() % 2 == 1 {
-            out.push(0);
-        }
+    let frames = (pcm.len() / usize::from(channels * bytes_per_sample)) as u64;
+    let mut out = audio_header(aiff, channels, sr, fmt, frames)?;
+    // Samples, then the pad byte of an odd-sized SSND or data chunk.
+    out.extend_from_slice(&pcm);
+    if pcm.len() % 2 == 1 {
+        out.push(0);
     }
-    let path = job.place(job.path, out.len() as u64);
-    let mut file = job.create(&path)?;
-    file.write_all(&out).map_err(io)?;
-    let bytes = file.finish()?;
-    Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![] })
+    // Timed before the error is passed on: a failed export's line keeps the time.
+    let (path, bytes) = job.timed(Stage::Write, || -> Result<(String, u64)> {
+        let path = job.place(job.path, out.len() as u64);
+        let mut file = job.create(&path)?;
+        file.write_all(&out).map_err(io)?;
+        let bytes = file.finish()?;
+        Ok((path, bytes))
+    })?;
+    Ok(Report { path, frames: 0, width: 0, height: 0, seconds: 0.0, bytes, audio: true, log: None, overflow: vec![], timing: Default::default() })
 }
 
 #[cfg(test)]
@@ -437,7 +473,41 @@ mod tests {
         assert_eq!(vint(127), vec![0x40, 0x7F]);
         assert_eq!(id_bytes(0xA3), vec![0xA3]);
         assert_eq!(id_bytes(EBML), vec![0x1A, 0x45, 0xDF, 0xA3]);
-        assert_eq!(ieee_extended(44100.0), [0x40, 0x0E, 0xAC, 0x44, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(ieee_extended(48000.0)[..4], [0x40, 0x0E, 0xBB, 0x80]);
+    }
+
+    /// The 4 GiB edge of WAV and AIFF exports, from the header alone (no 4 GiB of samples). A
+    /// RIFF size field is 32 bits: the largest float WAV whose RIFF size (36 bytes + the samples)
+    /// fits stays RIFF, one frame more is RF64 with the 64-bit size in `ds64`. AIFF has no 64-bit
+    /// form: its FORM size must fit, and one frame past that is an error. The FORM size is 46
+    /// bytes + the samples for 16-bit AIFF (`AIFF`, an 18-byte COMM, SSND's offset and block size)
+    /// and 84 bytes + the samples for 32-bit float, which is AIFF-C (`AIFC`, a 12-byte FVER chunk,
+    /// a 44-byte COMM with `fl32` and its 22-byte name). Each is checked at its own edge.
+    #[test]
+    fn exports_past_4_gib_become_rf64_or_refuse_aiff() {
+        let le32 = |b: &[u8], at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
+        let max = u64::from(u32::MAX);
+
+        // 32-bit float stereo: 8 bytes a frame.
+        let fits = (max - 36) / 8;
+        let riff = audio_header(false, 2, 48_000, AudioFormat::F32, fits).unwrap();
+        assert_eq!(&riff[..4], b"RIFF");
+        assert_eq!(u64::from(le32(&riff, 4)), 36 + fits * 8);
+        assert_eq!(u64::from(le32(&riff, riff.len() - 4)), fits * 8, "the data chunk size");
+        let rf64 = audio_header(false, 2, 48_000, AudioFormat::F32, fits + 1).unwrap();
+        assert_eq!(&rf64[..4], b"RF64");
+        assert_eq!(&rf64[12..16], b"ds64");
+        assert_eq!(u64::from_le_bytes(rf64[28..36].try_into().unwrap()), (fits + 1) * 8, "ds64 holds the data size");
+        assert_eq!(le32(&rf64, rf64.len() - 4), u32::MAX, "the 32-bit data size defers to ds64");
+
+        // Stereo AIFF: 16-bit is 4 bytes a frame, 32-bit float (AIFF-C) is 8.
+        for (fmt, form_type, before, frame) in [(AudioFormat::S16, b"AIFF", 46, 4), (AudioFormat::F32, b"AIFC", 84, 8)] {
+            let fits = (max - before) / frame;
+            let aiff = audio_header(true, 2, 48_000, fmt, fits).unwrap();
+            assert_eq!((&aiff[..4], &aiff[8..12]), (&b"FORM"[..], &form_type[..]));
+            assert_eq!(u64::from(u32::from_be_bytes(aiff[4..8].try_into().unwrap())), before + fits * frame, "{fmt:?} FORM size");
+            assert_eq!(aiff.len() as u64, 8 + before, "{fmt:?}: the FORM size counts every header byte after its own 8");
+            let Err(ExportError::Encode(why)) = audio_header(true, 2, 48_000, fmt, fits + 1) else { panic!("a {fmt:?} AIFF past 4 GiB was written") };
+            assert!(why.contains("WAV"), "the error points to WAV: {why}");
+        }
     }
 }

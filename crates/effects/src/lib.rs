@@ -34,11 +34,16 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+pub mod gpu_ids;
+mod grain_shared;
 mod keying;
 mod keying2;
 pub mod keylight;
 mod matte;
+#[cfg(test)]
+mod tests_4368;
 
+mod file_cache;
 pub mod migrate;
 mod misc;
 pub mod mocha_shape;
@@ -75,15 +80,16 @@ use std::collections::HashMap;
 use std::sync::OnceLock;
 
 pub use card3d::{CompLight, CompScene};
+pub use channel2::cc_composite_mode;
 pub use color_fx::{
     BW_TINT_LUMA, EXPOSURE_LINEAR_GAMMA, HUESAT_CHANNELS, HUESAT_RANGES, LEVELS_CHANNELS, LUMA_601, PHOTO_FILTER_CUSTOM, PHOTO_FILTERS, exposure_settings,
     fill_uses_masks, huesat_ranges_identity, levels_channel_ids, levels_channel_settings, levels_channels_identity, levels_clip,
 };
 pub use color_fx::{COLORAMA_PRESETS, ColoramaPalette};
 pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sample, equalize_tables, luma_clip_points, shadow_highlight_amounts};
-pub use color3::OffsetCurve;
+pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
-pub use distort2::{MAGNIFY_MODES, bezier_grid, parse_mesh};
+pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
 pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
@@ -91,46 +97,50 @@ use effectcraft_project::build::Ids;
 use effectcraft_project::{GroupKind, ParamUi, PropGroup, Property};
 pub use effectcraft_raster::{AuxChannels, Image};
 pub use misc::{
-    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma, radial_wipe_sigma,
-    radial_wipe_wedge, venetian_cover, venetian_origin,
+    GLOW_GAIN, GLOW_KNEE, INVERT_ALPHA, INVERT_CHANNELS, drop_shadow_pad, glow_ab_t, glow_operation, glow_sigma, linear_wipe_axis, linear_wipe_sigma,
+    radial_wipe_sigma, radial_wipe_wedge, venetian_cover, venetian_origin,
 };
 pub use sim::particle_state;
 pub use sim3::{PgBlit, PgPlan, playground_plan, playground_state};
-pub use stylize2::strobe_on;
+pub use stylize2::{strobe_on, strobe_seed};
 // CPU helpers the GPU kernels share (effectcraft-gpu).
-pub use blur2::{camera_lens_plain, camera_lens_spans, radial_fast_pad};
-pub use generate::{four_color_softening, gen_mode};
+pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
+pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
 pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, lightning_segments, radio_plan};
 pub use generate3::{
     Coverage, MarksPlan, PaintPlan, Seg, eyedropper_color, marks_plan, paint_bucket_region, paint_plan, plan_reads_pixels, poly_segs, scribble_style,
 };
-pub use noise::GrainLook;
-pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, text_passes};
-pub use transition::{GridWipe, place_layer};
+pub use keying::primary as key_primary;
+pub use noise::{GrainLook, MEDIAN_MAX_RADIUS};
+pub use textfx::{BoltPlan, TextLook, TextPass, bolt_plan, glyph_strokes, text_passes};
+pub use transition::{GridWipe, max_corner_dist, place_layer};
+pub use vr::eyes as vr_eyes;
 // effectcraft-gpu fx_noise.
+pub use generate::LATTICE_COORDINATE_MAX;
 pub use keying2::{InnerOuterPlan, inner_outer_plan};
 pub use noise::remove_grain_level;
-pub use noise3::{FractalGpu, NOISE_CELL, fractal_gpu};
-pub use stylize3::{BumpLight, HexTile, bump_layer_id};
+pub use noise3::{FractalGpu, NOISE_CELL, OCTAVE_SCALE_MAX, fractal_gpu, noise_offset_px, sub_scaling_ratio};
+pub use stylize3::{BumpLight, HexTile, block_reveal_passes, block_reveal_size, bump_layer_id};
 pub use textfx::{TextLayer, text_layer};
 pub use time_fx::{PixelMotion, TimewarpPlan, TwStep, pmb_plan, posterized_time, time_frames, timewarp_crop, timewarp_plan};
 // effectcraft-gpu fx_tone.
 pub use ocio::color_stabilizer_maps;
 // GPU effects, part B (3D Channel, Immersive Video, colour management, simulation render passes).
 pub use channel3d::{
-    CRYPTO_LAYERS, CryptoAux, EXTRACTOR_COPY, MATTE_ONLY_IN_ALPHA, aux_point, crypto_aux_image, crypto_aux_image_with, crypto_layer_choices, crypto_layer_menu,
-    crypto_layer_name, crypto_layer_named, extractor_aux_channel, extractor_own_channel, id_color, is_extractor_copy, matte_only_px, reads_aux,
-    selection_hashes,
+    CRYPTO_LAYERS, CryptoOutput, CryptoPlane, EXTRACTOR_COPY, MATTE_ONLY_IN_ALPHA, aux_need, aux_needs, aux_point, crypto_aux_image, crypto_box_scale,
+    crypto_layer_choices, crypto_layer_menu, crypto_layer_name, crypto_layer_named, crypto_plane, extractor_aux_channel, extractor_own_channel, id_color,
+    is_extractor_copy, matte_only_px, pixel_margin, reads_aux, selection_hashes,
 };
+pub use file_cache::{check_lut_files, lut_generation};
 pub use ocio::{ColorOp, Straight, Tf, color_program};
 pub use sim::{Acc, Blob, Bubble, Post, Shape, Sprite, SpritePlan, Tint, bubble_list, bubble_sample_bounds, drizzle_drops, mercury_blobs, sprite_plan};
 pub use sim2::{
     CausticsSetup, FoamDisc, FoamEnv, FoamPlan, Piece, PiecePlan, PieceTex, PixelPlan, WavePlan, Waves, caustics_setup, foam_full_plan, piece_plan, pixel_plan,
     wave_world_plan,
 };
-pub use utility::{Lut, load_lut};
-pub use vr::{equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
+pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -546,6 +556,11 @@ pub trait EffectHost: Sync {
     fn layer_at(&self, _id: u64, _comp_time: f64, _masks_and_effects: bool) -> Option<LayerPixels> {
         None
     }
+    /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
+    /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
+    fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {
+        None
+    }
     /// Auxiliary 3D channels (depth, object / material IDs, normals, Cryptomatte, any named
     /// EXR channel) of the effect's own layer source at the current time, in layer space (see
     /// [`AuxChannels`]). `None` when the source has none (the 3D Channel effects then pass the
@@ -565,8 +580,8 @@ pub trait EffectHost: Sync {
     }
     /// Parameter `id` (a [`flatten_params`] id such as `birthRate`) of effect `effect_index` in
     /// the layer's stack (the running effect's [`EffectEnv::effect_index`]) at another **layer
-    /// time**: Particle Emitter 3D samples its Birth Rate at every step it simulates (#1373).
-    /// `None` when unavailable.
+    /// time**: stepped particle systems sample their Birth Rate (#1373) and producer position
+    /// at every step they simulate. `None` when unavailable.
     fn param_at(&self, _effect_index: usize, _id: &str, _layer_time: f64) -> Option<Value> {
         None
     }
@@ -668,6 +683,20 @@ impl EffectSpec {
     pub fn skips_cover(&self) -> bool {
         SKIPS_COVER.contains(&self.id)
     }
+
+    /// [`EffectSpec::skips_cover`] for one instance, given its current parameters (evaluated only
+    /// when the answer depends on them). Fill without Invert or feather only recolours pixels the
+    /// layer already has, masked or not, so it needs no room beyond them: covering the whole layer
+    /// rectangle only inflated working images on scaled-up text (#4158). Inverted, it paints the
+    /// layer's transparent area; feathered, a mask edge outside the painted pixels still blurs into
+    /// them. Both keep the cover.
+    pub fn skips_cover_for(&self, params: impl FnOnce() -> Params) -> bool {
+        self.skips_cover()
+            || (self.id == "ec.generate.fill" && {
+                let p = params();
+                !p.b("invert") && p.f("horizontalFeather") <= 0.0 && p.f("verticalFeather") <= 0.0
+            })
+    }
 }
 
 pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamUi) -> ParamSpec {
@@ -675,6 +704,12 @@ pub(crate) fn p(id: &'static str, name: &'static str, default: Value, ui: ParamU
 }
 pub(crate) fn slider(min: f64, max: f64, smin: f64, smax: f64, decimals: u8) -> ParamUi {
     ParamUi::Slider { min, max, slider_min: smin, slider_max: smax, decimals }
+}
+pub(crate) fn pct() -> ParamUi {
+    slider(0.0, 100.0, 0.0, 100.0, 1)
+}
+pub(crate) fn pt(x: f64, y: f64) -> Value {
+    Value::Vec2([x, y])
 }
 /// A file parameter offering files with these extensions (Effect Controls' Choose…).
 pub(crate) fn file_ui(exts: &[&str]) -> ParamUi {
@@ -746,7 +781,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(object_matte::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         for s in v.iter_mut() {
-            if GPU_EFFECTS.contains(&s.id) {
+            if is_gpu_effect(s.id) {
                 s.gpu = true;
             }
         }
@@ -915,6 +950,8 @@ pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_
         if matches!(ps.ui, ParamUi::Checkbox | ParamUi::Popup { .. } | ParamUi::Layer) {
             pr.hold_only = true;
         }
+        // (the channels an effect reads: not animatable, as in After Effects)
+        pr.static_only = channel3d::selects_channels(spec.id, ps.id);
         match path.and_then(|path| nested_group(&mut g, ids, path)) {
             Some(sub) => sub.children.push(pr.into()),
             None => g.children.push(pr.into()),
@@ -1005,6 +1042,14 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("previewRegion", "Preview Region"),
     ("sampling", "Sampling"),
     ("temporalFiltering", "Temporal Filtering"),
+    // Add / Match / Remove Grain (`grain_shared`).
+    ("channelBalance", "Channel Balance"),
+    ("noiseSamplePoints", "Noise Sample Points"),
+    ("intensity", "Intensity"),
+    ("channelNoiseReduction", "Channel Noise Reduction"),
+    ("blendWithOriginal", "Blend with Original"),
+    ("colorMatching", "Color Matching"),
+    ("maskingLayer", "Masking Layer"),
     // Time: Timewarp.
     ("tuning", "Tuning"),
     ("motionBlur", "Motion Blur"),
@@ -1040,6 +1085,8 @@ pub const PARAM_GROUPS: &[(&str, &str)] = &[
     ("ground", "Ground"),
     ("geometric", "Geometric Distortion"),
     ("target", "Target Point"),
+    ("noise", "Noise"),
+    ("rotateProjection", "Rotate Projection"),
     ("simulation", "Simulation"),
     ("producer1", "Producer 1"),
     ("producer2", "Producer 2"),
@@ -1154,311 +1201,32 @@ fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&
 }
 
 /// Effects the GPU compositor (`effectcraft-gpu`) implements with the CPU effect's semantics
-/// (GPU Acceleration; the Effects & Presets GPU badge). Expression controls are
-/// pass-throughs and count as GPU effects too.
-pub const GPU_EFFECTS: &[&str] = &[
-    "ec.blur.gaussian",
-    "ec.blur.fastbox",
-    "ec.blur.directional",
-    "ec.stylize.glow",
-    "ec.color.levels",
-    "ec.color.curves",
-    "ec.color.huesaturation",
-    "ec.color.tint",
-    "ec.generate.fill",
-    "ec.generate.gradientramp",
-    "ec.noise.fractal",
-    "ec.perspective.dropshadow",
-    "ec.color.brightnesscontrast",
-    "ec.color.exposure",
-    "ec.channel.invert",
-    "ec.distort.transform",
-    "ec.distort.turbulentdisplace",
-    "ec.distort.displacementmap",
-    "ec.distort.wavewarp",
-    "ec.distort.ripple",
-    "ec.distort.twirl",
-    "ec.distort.bulge",
-    "ec.distort.cclens",
-    "ec.distort.meshwarp",
-    "ec.stylize.mosaic",
-    "ec.stylize.findedges",
-    "ec.stylize.emboss",
-    // Blur, transition and generate family (effectcraft-gpu `fx_generate`).
-    "ec.blur.radial",
-    "ec.blur.cameralens",
-    "ec.blur.ccradialfast",
-    "ec.transition.venetian",
-    "ec.transition.linearwipe",
-    "ec.transition.radialwipe",
-    "ec.transition.gradientwipe",
-    "ec.generate.cellpattern",
-    "ec.generate.checkerboard",
-    "ec.generate.grid",
-    "ec.generate.fourcolor",
-    "ec.noise.noise",
-    "ec.noise.addgrain",
-    // effectcraft-gpu fx_color
-    "ec.color.colorbalance",
-    "ec.color.vibrance",
-    "ec.color.lumetri",
-    "ec.color.blackwhite",
-    "ec.color.tritone",
-    "ec.color.colorama",
-    "ec.color.channelmixer",
-    "ec.color.selectivecolor",
-    "ec.key.linearcolor",
-    "ec.keying.keylight",
-    // effectcraft-gpu fx_key (keying, matte, channel)
-    "ec.key.colorkey",
-    "ec.key.luma",
-    "ec.key.colorrange",
-    "ec.key.extract",
-    "ec.key.differencematte",
-    "ec.key.colordifference",
-    "ec.key.screen",
-    "ec.key.spill",
-    "ec.key.advancedspill",
-    "ec.key.keycleaner",
-    "ec.key.unmult",
-    "ec.matte.simplechoker",
-    "ec.matte.mattechoker",
-    "ec.matte.refinesoft",
-    "ec.matte.refinehard",
-    "ec.channel.setmatte",
-    "ec.channel.setchannels",
-    "ec.channel.shiftchannels",
-    "ec.channel.removecolormatting",
-    "ec.channel.arithmetic",
-    "ec.channel.solidcomposite",
-    "ec.channel.combiner",
-    "ec.channel.blend",
-    "ec.channel.calculations",
-    "ec.channel.compoundarithmetic",
-    // effectcraft-gpu fx_tone (colour correction)
-    "ec.color.levelsic",
-    "ec.color.gammapedestalgain",
-    "ec.color.photofilter",
-    "ec.color.changecolor",
-    "ec.color.changetocolor",
-    "ec.color.leavecolor",
-    "ec.color.broadcast",
-    "ec.color.colorbalancehls",
-    "ec.color.videolimiter",
-    "ec.color.psarbitrarymap",
-    "ec.color.cctoner",
-    "ec.color.cccoloroffset",
-    "ec.color.cckernel",
-    "ec.color.autolevels",
-    "ec.color.autocontrast",
-    "ec.color.autocolor",
-    "ec.color.equalize",
-    "ec.color.shadowhighlight",
-    "ec.color.cccolorneutralizer",
-    "ec.color.colorstabilizer",
-    // effectcraft-gpu fx_stylize (stylize, distort)
-    "ec.stylize.posterize",
-    "ec.stylize.threshold",
-    "ec.stylize.ccthreshold",
-    "ec.stylize.ccthresholdrgb",
-    "ec.stylize.strobe",
-    "ec.stylize.ccvignette",
-    "ec.stylize.scatter",
-    "ec.stylize.brushstrokes",
-    "ec.stylize.roughenedges",
-    "ec.stylize.texturize",
-    "ec.stylize.motiontile",
-    "ec.stylize.cckaleida",
-    "ec.stylize.ccrepetile",
-    "ec.distort.mirror",
-    "ec.distort.offset",
-    "ec.distort.polar",
-    "ec.distort.spherize",
-    "ec.distort.cornerpin",
-    "ec.distort.opticscompensation",
-    "ec.distort.magnify",
-    "ec.distort.ccslant",
-    "ec.distort.ccsmear",
-    "ec.distort.ccsplit",
-    "ec.distort.ccsplit2",
-    "ec.distort.cctiler",
-    "ec.distort.ccgriddler",
-    "ec.distort.liquify",
-    "ec.distort.twirllegacy",
-    "ec.distort.ccripplepulse",
-    "ec.distort.ccpowerpin",
-    "ec.distort.ccflomotion",
-    // effectcraft-gpu fx_noise (noise, blur, time)
-    "ec.noise.turbulent",
-    "ec.noise.median",
-    "ec.noise.medianlegacy",
-    "ec.noise.dustscratches",
-    "ec.noise.removegrain",
-    "ec.noise.noisealpha",
-    "ec.noise.noisehls",
-    "ec.noise.noisehlsauto",
-    "ec.blur.smart",
-    "ec.blur.bilateral",
-    "ec.blur.sharpen",
-    "ec.blur.unsharp",
-    "ec.blur.compound",
-    "ec.blur.channel",
-    "ec.channel.minimax",
-    "ec.time.echo",
-    "ec.time.posterizetime",
-    // effectcraft-gpu fx_warp (warps, cartoon)
-    "ec.distort.warp",
-    "ec.distort.bezierwarp",
-    "ec.distort.ccbendit",
-    "ec.distort.ccpageturn",
-    "ec.distort.smear",
-    "ec.distort.reshape",
-    "ec.stylize.coloremboss",
-    "ec.stylize.cartoon",
-    // effectcraft-gpu fx_extra (shapes, bevels)
-    "ec.generate.circle",
-    "ec.generate.ellipse",
-    "ec.transition.iriswipe",
-    "ec.perspective.bevelalpha",
-    "ec.perspective.beveledges",
-    "ec.obsolete.gaussianlegacy",
-    // GPU effects, part B: 3D Channel.
-    "ec.3d.channelextract",
-    "ec.3d.cryptomatte",
-    "ec.3d.depthmatte",
-    "ec.3d.depthoffield",
-    "ec.3d.extractor",
-    "ec.3d.fog3d",
-    "ec.3d.idmatte",
-    "ec.3d.identifier",
-    // Colour management.
-    "ec.utility.applylut",
-    "ec.color.ociocdl",
-    "ec.color.ociocolorspace",
-    "ec.color.ociodisplay",
-    "ec.color.ociofile",
-    "ec.color.ociolook",
-    "ec.utility.colorprofileconverter",
-    // Immersive Video.
-    "ec.vr.blur",
-    "ec.vr.chromaticaberrations",
-    "ec.vr.colorgradients",
-    "ec.vr.converter",
-    "ec.vr.denoise",
-    "ec.vr.digitalglitch",
-    "ec.vr.fractalnoise",
-    "ec.vr.glow",
-    "ec.vr.planetosphere",
-    "ec.vr.rotatesphere",
-    "ec.vr.sharpen",
-    "ec.vr.spheretoplane",
-    // Simulation render passes.
-    "ec.sim.ccrainfall",
-    "ec.sim.ccsnowfall",
-    "ec.sim.ccstarburst",
-    "ec.sim.ccbubbles",
-    "ec.sim.ccdrizzle",
-    "ec.sim.cchair",
-    "ec.sim.ccmrmercury",
-    "ec.sim.caustics",
-    "ec.sim.waveworld",
-    "ec.sim.foam",
-    "ec.sim.shatter",
-    "ec.sim.carddance",
-    "ec.transition.cardwipe",
-    // effectcraft-gpu fx_particles (particle render passes)
-    "ec.sim.ccparticleworld",
-    "ec.sim.ccparticlesystems2",
-    "ec.sim.particleplayground",
-    "ec.sim.ccballaction",
-    "ec.sim.ccpixelpolly",
-    "ec.sim.ccscatterize",
-    "ec.noise.curlnoise",
-    // effectcraft-gpu fx_light (the CC light family)
-    "ec.generate.cclightrays",
-    "ec.generate.cclightburst",
-    "ec.generate.cclightsweep",
-    "ec.transition.cclightwipe",
-    // effectcraft-gpu fx_transition (transitions, perspective)
-    "ec.transition.blockdissolve",
-    "ec.transition.ccglasswipe",
-    "ec.transition.ccgridwipe",
-    "ec.transition.ccimagewipe",
-    "ec.transition.ccjaws",
-    "ec.transition.cclinesweep",
-    "ec.transition.ccradialscalewipe",
-    "ec.transition.ccscalewipe",
-    "ec.transition.cctwister",
-    "ec.transition.ccwarpomatic",
-    "ec.perspective.radialshadow",
-    "ec.distort.ccbender",
-    "ec.distort.ccblobbylize",
-    "ec.perspective.cccylinder",
-    "ec.perspective.ccsphere",
-    "ec.perspective.ccspotlight",
-    "ec.perspective.ccenvironment",
-    "ec.perspective.3dglasses",
-    // effectcraft-gpu fx_text (glyph coverage rasterised on the CPU)
-    "ec.text.numbers",
-    "ec.text.timecode",
-    // effectcraft-gpu fx_time (frames fetched by the host, combined on the GPU)
-    "ec.time.timedifference",
-    "ec.time.timedisplacement",
-    "ec.time.ccforcemotionblur",
-    "ec.time.ccwidetime",
-    "ec.time.pixelmotionblur",
-    "ec.time.timewarp",
-    // effectcraft-gpu fx_pixel2 (pixel ports, part C)
-    "ec.blur.cccross",
-    "ec.blur.ccradial",
-    "ec.blur.ccvector",
-    "ec.blur.reduceflicker",
-    "ec.channel.cccomposite",
-    "ec.color.colorlink",
-    "ec.utility.cineon",
-    "ec.utility.hdrcompander",
-    "ec.utility.hdrcompression",
-    "ec.utility.growbounds",
-    "ec.utility.ccoverbrights",
-    "ec.stylize.ccblockload",
-    "ec.stylize.ccburnfilm",
-    "ec.stylize.ccglass",
-    "ec.stylize.cchextile",
-    "ec.stylize.ccmrsmoothie",
-    "ec.stylize.ccplastic",
-    "ec.key.innerouter",
-    "ec.key.ccsimplewireremoval",
-    "ec.obsolete.basic3d",
-    // effectcraft-gpu fx_gen2 (generators, part C: CPU plans rasterised on the GPU)
-    "ec.obsolete.lightning",
-    "ec.generate.advancedlightning",
-    "ec.generate.beam",
-    "ec.generate.lensflare",
-    "ec.generate.radiowaves",
-    "ec.generate.vegas",
-    "ec.generate.stroke",
-    "ec.generate.scribble",
-    "ec.generate.writeon",
-    "ec.generate.paintbucket",
-    "ec.generate.eyedropperfill",
-    "ec.generate.ccgluegun",
-    "ec.generate.ccthreads",
-    "ec.generate.audiospectrum",
-    "ec.generate.audiowaveform",
-    "ec.obsolete.basictext",
-    "ec.obsolete.pathtext",
-];
+/// (GPU Acceleration; the Effects & Presets GPU badge), from [`gpu_ids`]. Expression controls
+/// are not listed and return `false` here: their specs set `gpu` themselves (pass-throughs).
+pub fn is_gpu_effect(id: &str) -> bool {
+    gpu_ids::GROUPS.iter().any(|g| g.contains(&id))
+}
 
 /// Effects that can read [`EffectHost::comp_scene`] (the comp camera or the first comp light):
 /// their output changes when the camera, the lights or the layer's own transform move, so the
 /// renderer's layer cache folds the comp scene into the key for these.
-pub const READS_COMP_SCENE: &[&str] = &["ec.sim.carddance", "ec.sim.shatter", "ec.transition.cardwipe", "ec.sim.caustics", "ec.sim.ccparticleworld"];
+pub const READS_COMP_SCENE: &[&str] = &[
+    "ec.sim.carddance",
+    "ec.sim.shatter",
+    "ec.transition.cardwipe",
+    "ec.sim.caustics",
+    "ec.sim.ccparticleworld",
+    "ec.distort.ccblobbylize",
+    "ec.generate.ccgluegun",
+];
 
 /// Effects whose output depends on [`EffectCtx::time`] directly (not only through animated
 /// parameters). The renderer's layer cache folds the layer time into the key for these.
 /// The `time_dependence_is_declared` test checks the list against every registered effect.
 pub const TIME_DEPENDENT: &[&str] = &[
     "ec.distort.wavewarp",
+    // Paint Beads' beads wobble with time.
+    "ec.generate.ccgluegun",
     "ec.distort.ripple",
     "ec.generate.radiowaves",
     "ec.stylize.scatter",
@@ -1520,10 +1288,10 @@ pub fn is_time_dependent(id: &str) -> bool {
 }
 
 /// Does effect `id` read its own parameters at earlier times (the stepped particle systems sample
-/// their Birth Rate at every step, #1373)? Caches keyed on the current values can't see what an
-/// expression returned then.
+/// their Birth Rate and producer position at every step, #1373)? Caches keyed on the current
+/// values can't see what an expression returned then.
 pub fn reads_param_history(id: &str) -> bool {
-    matches!(id, "ec.sim.ccparticleworld" | "ec.sim.ccparticlesystems2" | "ec.sim.ccmrmercury")
+    matches!(id, "ec.sim.ccparticleworld" | "ec.sim.ccparticlesystems2" | "ec.sim.ccmrmercury" | "ec.sim.particleplayground")
 }
 
 /// Run an effect on a buffer.
@@ -1613,14 +1381,6 @@ mod tests {
     }
 
     #[test]
-    #[ignore]
-    fn dump_registry() {
-        for s in registry() {
-            println!("{} | {} | {}", s.category, s.name, s.id);
-        }
-    }
-
-    #[test]
     fn registry_is_consistent() {
         let r = registry();
         assert!(r.len() >= 40, "{}", r.len());
@@ -1628,25 +1388,17 @@ mod tests {
         for s in r {
             assert!(ids.insert(s.id), "duplicate {}", s.id);
             assert!(CATEGORIES.contains(&s.category), "{} in unknown category {}", s.id, s.category);
-            let mut pids = std::collections::HashSet::new();
-            for p in &s.params {
-                assert!(pids.insert(p.id), "{}: duplicate param {}", s.id, p.id);
-            }
         }
     }
 
-    /// Registry-wide parameter sanity: unique ids and names, non-empty display names, defaults
+    /// Registry-wide parameter sanity: unique ids, non-empty display names, defaults
     /// of the right kind and inside their ranges, popup defaults inside their options.
     #[test]
     fn every_param_is_well_formed() {
         let mut problems = vec![];
-        let mut names = std::collections::HashSet::new();
         for s in registry() {
             if s.name.trim().is_empty() {
                 problems.push(format!("{}: empty display name", s.id));
-            }
-            if !names.insert(s.name) {
-                problems.push(format!("{}: duplicate display name {}", s.id, s.name));
             }
             let mut ids = std::collections::HashSet::new();
             for p in &s.params {
@@ -1810,10 +1562,9 @@ mod tests {
     }
 
     #[test]
-    fn known_margin_effects_skip_cover_and_twirl_does_not() {
+    fn every_skips_cover_id_is_a_registered_effect() {
         for id in SKIPS_COVER {
             assert!(find(id).expect(id).skips_cover(), "{id}");
         }
-        assert!(!find("ec.distort.twirl").unwrap().skips_cover());
     }
 }

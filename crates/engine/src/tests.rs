@@ -1,6 +1,12 @@
+use crate::Session;
+use effectcraft_project::{ItemId, LayerId, Project};
+use serde_json::json;
+
 mod add_item_options;
 mod aep_export;
 mod aep_import;
+mod analysis_inputs;
+mod analysis_signature;
 mod anim_presets;
 mod anim_tools;
 mod aux_footage;
@@ -12,6 +18,7 @@ mod crypto_pick;
 mod delete_keys;
 mod disk_cache;
 mod display_pass;
+mod effect_ranges;
 mod effects;
 mod essential;
 mod essential_more;
@@ -21,14 +28,17 @@ mod fidelity;
 mod frame_export;
 mod fuzz_open;
 mod history;
+mod import_photocraft;
 mod import_project;
 mod instance3d;
 mod key_metadata_order;
 mod key_time;
 mod keyframe_text;
 mod keylight;
+mod legacy_analysis_keys;
 mod limits;
 mod lottie;
+mod lut_files;
 mod m137;
 mod m145;
 mod markers;
@@ -41,15 +51,19 @@ mod motion_blur_depth;
 mod paint;
 mod panels;
 mod project_items;
+mod project_release;
 mod proxy;
 mod quick_offset;
 mod render_overwrite;
+mod render_queue_bulk;
 mod replace_source;
 mod rig3d;
 pub(crate) mod roto;
 mod scale_comp;
+mod selection_order;
 mod sequence;
 mod session;
+mod set_selected_keys;
 mod settings;
 mod shared_layers;
 mod shortcut_cmds;
@@ -58,9 +72,44 @@ mod styles;
 mod tail;
 mod text;
 mod text_edit;
+mod text_presets;
 mod three_d;
+mod thumbnails;
 mod timeline;
 mod timeline_interchange;
 pub(crate) mod track;
 mod vector_import;
 mod viewer;
+
+pub(super) const COMP: ItemId = ItemId(2);
+
+pub(super) fn out_dir(name: &str) -> std::path::PathBuf {
+    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    d
+}
+
+pub(super) fn open(json: &str) -> Session {
+    let mut s = Session::default();
+    s.replace_project(Project::from_json(json).unwrap(), None);
+    s.open_comp(COMP);
+    s
+}
+
+pub(super) fn comp_640x360() -> Session {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 30, "duration": 10})).unwrap();
+    s
+}
+
+pub(super) fn setup() -> (Session, u64, u64) {
+    let mut s = Session::default();
+    s.execute_checked("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap();
+    let layer = s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    for t in 0..3 {
+        s.execute_checked("prop.addKey", json!({"layer": layer, "path": "transform/opacity", "time": t, "value": t * 25})).unwrap();
+    }
+    let prop = s.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop("transform/opacity").unwrap().uid;
+    (s, layer, prop)
+}

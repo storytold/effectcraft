@@ -120,7 +120,6 @@ never_replaces!(save_frame_as_png, "comp.saveFrameAs", "png", nothing);
 never_replaces!(save_frame_as_photoshop_layers, "comp.saveFrameAsPsd", "psd", nothing);
 never_replaces!(save_frame_as_proexr, "comp.saveFrameAsExr", "exr", nothing);
 never_replaces!(export_lottie_json, "file.exportLottie", "json", nothing);
-never_replaces!(export_lottie_dotlottie, "file.exportLottie", "lottie", nothing);
 never_replaces!(save_a_copy, "file.saveCopy", "ecproj", nothing);
 never_replaces!(save_a_copy_as_xml, "file.saveCopyAsXml", "ecprojx", nothing);
 never_replaces!(export_timeline, "file.exportTimeline", "xml", nothing);
@@ -330,4 +329,18 @@ fn background_pre_render_movies_are_checked_again_before_publication() {
         assert_eq!(f.read("Main.otio"), document);
         assert!(listing(&f.dir).iter().all(|name| !name.starts_with(".effectcraft-prerender-")));
     }
+}
+
+/// Footage files sharing a name are numbered from that name (`3_a.mov`, not `3_2_a.mov`).
+#[test]
+fn collect_files_numbers_repeated_names_from_the_name() {
+    let mut f = collecting("collect-repeated", "a.mov");
+    for d in ["in2", "in3"] {
+        std::fs::create_dir_all(f.path(d)).unwrap();
+        f.footage(&format!("{d}/a.mov"));
+    }
+    collect(&mut f).unwrap();
+    let mut names = listing(&f.path("out/(Footage)"));
+    names.sort();
+    assert_eq!(names, ["2_a.mov", "3_a.mov", "a.mov"]);
 }

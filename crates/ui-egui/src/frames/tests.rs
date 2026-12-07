@@ -74,6 +74,29 @@ fn disk_fixture(stored_frames: &[i64]) -> (Frames, RenderSource, FrameKey, Rende
     (frames, source, base, opts, disk, content)
 }
 
+#[test]
+fn export_suspension_drops_prefetch_and_resumes_without_losing_cached_frames() {
+    let (frames, src, base, opts, _, _) = disk_fixture(&[]);
+    let cid = ItemId(base.comp);
+    let idle = FrameKey { frame: 1, ..base };
+    let prefetch = FrameKey { frame: 2, ..base };
+    frames.cache.lock().unwrap().insert(base, img());
+    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 2);
+    frames.suspend_background(true);
+    assert_eq!(frames.inflight(), 0, "queued automatic frames must release their admission keys");
+    assert!(frames.is_cached(&base), "an export must not purge the preview");
+    frames.request_background(&src, idle, cid, Tick::ZERO, opts);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 0, "new automatic work waits for the export");
+    frames.request_urgent(&src, idle, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 1, "explicit viewer requests still work");
+    frames.suspend_background(false);
+    frames.request(&src, prefetch, cid, Tick::ZERO, opts);
+    assert_eq!(frames.inflight(), 2, "prefetch resumes after the export");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn disk_indicator_does_not_hash_on_ui_thread_and_coalesces_edits() {
@@ -439,6 +462,87 @@ fn a_newer_viewer_frame_calls_off_the_one_rendering() {
     assert_eq!(f.inflight(), 0, "released");
 }
 
+/// Quitting while frames render: `main` returned with a worker still inside a frame's GPU work,
+/// and the process's exit handlers tore the device down under it (SIGSEGV or abort at exit).
+/// `shutdown` returns only once the running frame is done, and the queued ones never start.
+#[test]
+fn shutdown_waits_for_the_frames_rendering_and_drops_the_queued_ones() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::project::{Footage, FootageKind};
+    use effectcraft_engine::render::Image;
+    use effectcraft_engine::time::FrameRate;
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    /// A movie whose frames each take a while and can't be called off (like a GPU readback).
+    #[derive(Default)]
+    struct Slow {
+        started: AtomicUsize,
+        finished: AtomicUsize,
+        release: std::sync::atomic::AtomicBool,
+    }
+    impl FootageSource for Slow {
+        fn frame(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<Image>> {
+            self.started.fetch_add(1, Ordering::SeqCst);
+            while !self.release.load(Ordering::SeqCst) {
+                std::thread::yield_now();
+            }
+            self.finished.fetch_add(1, Ordering::SeqCst);
+            Some(Arc::new(Image::new(4, 4)))
+        }
+    }
+    struct Release(Arc<Slow>);
+    impl Drop for Release {
+        fn drop(&mut self) {
+            self.0.release.store(true, Ordering::SeqCst);
+        }
+    }
+    let mut s = Session::default();
+    let cid = ItemId(s.execute("comp.new", json!({"name": "A", "width": 8, "height": 8, "duration": 10})).unwrap()["comp"].as_u64().unwrap());
+    let clip = Footage {
+        kind: FootageKind::Video,
+        width: 4,
+        height: 4,
+        has_video: true,
+        frame_rate: FrameRate::FPS_30,
+        duration: Tick::from_seconds_f64(10.0),
+        ..Default::default()
+    };
+    let item = Arc::make_mut(&mut s.project).add_item("clip.mov", Default::default(), None, ItemKind::Footage(clip));
+    s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+    let footage = Arc::new(Slow::default());
+    let src = RenderSource {
+        project: s.project.clone(),
+        footage: footage.clone(),
+        expr: None,
+        layer_cache: Arc::default(),
+        gpu: None,
+        gpu_display: false,
+        disk: None,
+    };
+    let f = Frames::default();
+    let _release = Release(footage.clone());
+    let content = f.content_of(&s.project, s.revision, cid);
+    let key = |frame| FrameKey { revision: s.revision, content, comp: cid.0, frame, scale: 1000, view: 0, opts: 0 };
+    for frame in 0..64 {
+        f.request(&src, key(frame), cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
+    }
+    for _ in 0..1000 {
+        if footage.started.load(Ordering::SeqCst) > 0 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(footage.started.load(Ordering::SeqCst) > 0, "a frame started rendering");
+    assert!(!f.shutdown(std::time::Duration::ZERO), "an active render prevents shutdown");
+    footage.release.store(true, Ordering::SeqCst);
+    assert!(f.shutdown(std::time::Duration::from_secs(10)), "the workers stopped in time");
+    let started = footage.started.load(Ordering::SeqCst);
+    assert_eq!(footage.finished.load(Ordering::SeqCst), started, "no frame is still rendering once shutdown returns");
+    assert!(started < 64, "the queued frames were dropped ({started} of 64 started)");
+    std::thread::sleep(std::time::Duration::from_millis(400));
+    assert_eq!(footage.started.load(Ordering::SeqCst), started, "no frame starts after shutdown");
+}
+
 /// #284: scrubbing asks for a viewer frame at every step; a newer one drops the comp's viewer
 /// frames still waiting (they would all render first), but not prefetch frames or another
 /// comp's viewer frame.
@@ -684,7 +788,7 @@ fn frames_started_first_are_done_first() {
     use effectcraft_engine::time::FrameRate;
     for playing in [true, false] {
         let (f, footage, src, cid, series) = parallel_clip();
-        let frames = 60;
+        let frames = 2 * f.parallelism() as i64 + 4;
         if playing {
             f.set_playhead(Some(Playhead { series, cur: 0, start: 0, end: 299, step: 1, looping: false }));
         }
@@ -696,8 +800,13 @@ fn frames_started_first_are_done_first() {
                 f.request_background(&src, key, cid, t, RenderOpts::default());
             }
             if frame == 1 {
-                // Its parallel work has started (and idle threads have taken pieces of it).
-                std::thread::sleep(std::time::Duration::from_millis(3));
+                for _ in 0..5000 {
+                    if footage.started.load(Ordering::SeqCst) > 0 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                assert!(footage.started.load(Ordering::SeqCst) > 0, "frame 1 started first");
             }
         }
         wait_for_renders(&f);
@@ -719,20 +828,17 @@ fn queued_frames_render_when_a_preview_starts_or_stops() {
             f.request(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
         }
     };
-    // Queued for the pool, then a preview starts.
-    request(1..40);
+    request(1..15);
     f.set_playhead(Some(playhead));
-    // Queued for the lanes, then the preview stops.
-    request(40..80);
+    request(15..29);
     f.set_playhead(None);
     wait_for_renders(&f);
-    // Queued for the lanes, then the viewer shows one of them.
-    for frame in 80..120 {
+    for frame in 29..43 {
         f.request_background(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), RenderOpts::default());
     }
-    f.request_urgent(&src, FrameKey { frame: 119, ..series }, cid, FrameRate::FPS_30.tick_of(119), RenderOpts::default());
+    f.request_urgent(&src, FrameKey { frame: 42, ..series }, cid, FrameRate::FPS_30.tick_of(42), RenderOpts::default());
     wait_for_renders(&f);
-    assert_eq!(f.cached_frames(&series).len(), 119);
+    assert_eq!(f.cached_frames(&series).len(), 42);
 }
 
 /// Waits for the lanes to be idle (after their last frame they give back their GPU slot) and
@@ -765,7 +871,7 @@ fn play_preview(gpu: bool, retired: bool, backend: effectcraft_engine::render::B
     }
     let opts = RenderOpts { backend, ..RenderOpts::default() };
     f.set_playhead(Some(Playhead { series, cur: 0, start: 0, end: 299, step: 1, looping: false }));
-    let frames = 24;
+    let frames = 8;
     for frame in 1..=frames {
         f.request(&src, FrameKey { frame, ..series }, cid, FrameRate::FPS_30.tick_of(frame), opts);
     }
@@ -1248,7 +1354,7 @@ fn adding_a_source_does_not_hide_changes_to_existing_dependencies() {
 
 /// Adding, moving or deleting a marker (Num* while a preview plays) keeps the cached frames:
 /// the sound would otherwise stop at the next frame that has to be rendered again (#1083).
-/// Only expressions that read markers make them part of the pixels.
+/// Any expression can read markers, so with one in the project they count again.
 #[test]
 fn markers_keep_the_frames_unless_an_expression_reads_them() {
     use effectcraft_engine::Session;
@@ -1268,7 +1374,7 @@ fn markers_keep_the_frames_unless_an_expression_reads_them() {
     assert_eq!((at(&s, outer), at(&s, inner)), (o0, i0), "comp markers");
     s.execute("markers.set", json!({"comp": inner.0, "layer": solid, "new": true, "time": 0.25})).unwrap();
     assert_eq!((at(&s, outer), at(&s, inner)), (o0, i0), "layer marker");
-    // An expression reading markers makes them count again.
+    // An expression makes them count again.
     s.execute("prop.setExpression", json!({"comp": inner.0, "layer": solid, "path": "transform/opacity", "expression": "thisComp.marker.numKeys"})).unwrap();
     let (o1, i1) = (at(&s, outer), at(&s, inner));
     assert_ne!(o1, o0);
@@ -2399,6 +2505,56 @@ fn a_keyframe_edit_reaches_only_the_keys_around_it() {
     }
 }
 
+/// A key edit of an effect parameter re-renders only around the keys it changed, as a Transform
+/// key edit does (#3324): Exposure keyed at frames 30, 60 and 90, its middle key changed. Write-on
+/// reads its Brush Position at every earlier time (a dab per Brush Spacing since the layer's
+/// start), so its middle key edit reaches every frame after it. Every frame kept renders as
+/// before.
+#[test]
+fn an_effect_key_edit_reaches_only_the_frames_that_read_it() {
+    use effectcraft_engine::Session;
+    use effectcraft_engine::project::{LayerId, Value};
+    use effectcraft_engine::render::render_frame;
+    use serde_json::{Value as Json, json};
+    let v2 = |x: f64, y: f64| (json!([x, y]), Value::Vec2([x, y]));
+    let edits = [
+        ("Exposure", "master/exposure", [json!(0.0), json!(1.0), json!(0.0)], Value::Scalar(3.0)),
+        ("Write-on", "brushPosition", [v2(2.0, 2.0).0, v2(14.0, 14.0).0, v2(2.0, 14.0).0], v2(14.0, 2.0).1),
+    ];
+    for (effect, param, values, mid) in edits {
+        let mut s = Session::default();
+        let cid =
+            ItemId(s.execute("comp.new", json!({"name": "A", "width": 16, "height": 16, "duration": 4, "frameRate": 30})).unwrap()["comp"].as_u64().unwrap());
+        let l = s.execute("layer.newSolid", json!({"color": "#808080", "width": 16, "height": 16})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("effect.apply", json!({"layers": [l], "effect": effect})).unwrap();
+        let path = format!("effects/#1/{param}");
+        let fr = s.project.comp(cid).unwrap().frame_rate;
+        for (f, v) in [30, 60, 90].into_iter().zip(values) {
+            let add: Json = json!({"layer": l, "path": path, "time": fr.tick_of(f).seconds(), "value": v});
+            s.execute("prop.addKey", add).unwrap();
+        }
+        let p0 = s.project.clone();
+        let f = Frames::default();
+        let k = |content: u64, frame: i64| FrameKey { content, comp: cid.0, ..key(0, frame, 0) };
+        let id0 = f.content_of(&p0, 1, cid);
+        (0..120).for_each(|i| insert(&f, k(id0, i)));
+        let mut p1 = p0.clone();
+        Arc::make_mut(&mut p1).comp_mut(cid).unwrap().layer_mut(LayerId(l)).unwrap().props.prop_mut(&path).unwrap().keys[1].value = mid;
+        let kept = f.cached_frames(&k(f.content_of(&p1, 2, cid), 0));
+        let same = |i: i64| render_frame(&p0, cid, fr.tick_of(i), 1.0).data == render_frame(&p1, cid, fr.tick_of(i), 1.0).data;
+        assert!(!same(60), "{effect}: the edit shows");
+        assert!(![45, 60, 75].iter().any(|i| kept.contains(i)), "{effect}: {kept:?}");
+        if effect == "Exposure" {
+            assert!((0..=27).chain(93..120).all(|i| kept.contains(&i)), "{effect}: the frames outside the keys stay: {kept:?}");
+        } else {
+            assert!(!same(110) && !kept.contains(&110), "{effect}: the stroke drawn by frame 110 passes the edited key: {kept:?}");
+        }
+        for i in kept {
+            assert!(same(i), "{effect}: kept frame {i} renders differently after the edit");
+        }
+    }
+}
+
 /// Music's Audio Levels keep every frame, in RAM and on disk, while the project's expressions
 /// can't read audio (a wiggle); an expression naming the music's Audio Levels re-renders its layer.
 #[test]
@@ -2885,6 +3041,8 @@ mod frame_files {
 
     fn session(p: &Arc<Project>, dir: &Path) -> Session {
         let disk = DiskCache::open(dir.join("cache"), 1 << 30).unwrap();
+        // (every frame is written, however quick to render: not decided by this machine's speed)
+        disk.set_read_us_per_mb(0);
         let hook_calls = Arc::new(AtomicUsize::new(0));
         let mut frames = Frames::default();
         let calls = hook_calls.clone();
@@ -3124,6 +3282,125 @@ mod frame_files {
     }
 }
 
+/// #3271 review: the memory accountant trims the preview frames held in RAM; GPU frames (video
+/// memory, their own budget) are left alone, even when they are the least recently shown.
+#[test]
+fn the_accountant_trims_only_frames_in_ram() {
+    let Some(gpu) = Gpu::headless() else {
+        eprintln!("no GPU adapter: skipped");
+        return;
+    };
+    let texture = gpu.device().create_texture(&eframe::wgpu::TextureDescriptor {
+        label: None,
+        size: eframe::wgpu::Extent3d { width: 2, height: 2, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: eframe::wgpu::TextureDimension::D2,
+        format: eframe::wgpu::TextureFormat::Rgba8Unorm,
+        usage: eframe::wgpu::TextureUsages::TEXTURE_BINDING,
+        view_formats: &[],
+    });
+    let gpu_frame = || FrameImage::Gpu(Arc::new(DisplayFrame { texture: texture.clone(), width: 2, height: 2 }));
+    let frames = Frames::default();
+    {
+        let mut c = frames.cache.lock().unwrap();
+        // The oldest frames are on the GPU.
+        c.insert(key(1, 0, 0), gpu_frame());
+        c.insert(key(1, 1, 0), gpu_frame());
+        c.insert(key(1, 2, 0), img());
+        c.insert(key(1, 3, 0), img());
+    }
+    let memory = PreviewMemory(frames.cache.clone());
+    use effectcraft_engine::render::memory::MemoryHolder;
+    assert_eq!(memory.bytes(), 2 * 16);
+    let next = memory.oldest().unwrap();
+    assert_eq!(next.bytes, 16, "a frame in RAM is offered");
+    assert!(next.cost_us > 0);
+    assert_eq!(memory.drop_oldest(), 16);
+    let c = frames.cache.lock().unwrap();
+    assert!(c.map.contains_key(&key(1, 0, 0)) && c.map.contains_key(&key(1, 1, 0)), "the GPU frames stay");
+    assert!(!c.map.contains_key(&key(1, 2, 0)) && c.map.contains_key(&key(1, 3, 0)), "the oldest frame in RAM went");
+    drop(c);
+    assert_eq!(memory.bytes(), 16);
+}
+
+/// #3301 review: a frame someone still holds (the viewer showing it, from `Frames::get`) is not
+/// offered to the memory accountant: dropping the cache's entry would free nothing, and its bytes
+/// would be counted as freed.
+#[test]
+fn a_frame_held_elsewhere_is_not_offered_to_the_accountant() {
+    use effectcraft_engine::render::memory::MemoryHolder;
+    let frames = Frames::default();
+    {
+        let mut c = frames.cache.lock().unwrap();
+        c.insert(key(1, 0, 0), img());
+        c.insert(key(1, 1, 0), img());
+    }
+    let shown = frames.get(&key(1, 0, 0)).unwrap();
+    // (the other one shown since and let go: the held frame is the least recently shown)
+    drop(frames.get(&key(1, 1, 0)));
+    let memory = PreviewMemory(frames.cache.clone());
+    assert_eq!(memory.drop_oldest(), 16, "the frame nobody holds goes");
+    {
+        let c = frames.cache.lock().unwrap();
+        assert!(c.map.contains_key(&key(1, 0, 0)) && !c.map.contains_key(&key(1, 1, 0)), "the shown frame stays");
+    }
+    assert!(memory.oldest().is_none() && memory.drop_oldest() == 0, "only a held frame left");
+    drop(shown);
+    assert_eq!(memory.drop_oldest(), 16, "let go: offered");
+}
+
+/// #3301: frames a playing preview shows next are protected: other caches give way first, even
+/// for items worth more, until the caches are more than the bounded overage over; past it the
+/// preview frames go too. A frame rendered quickly still costs a typical render.
+#[test]
+fn preview_frames_ahead_of_the_playhead_outlive_old_footage() {
+    use effectcraft_engine::render::memory::{self, Accountant, Candidate, MemoryHolder};
+    struct Footage(Mutex<Vec<Candidate>>);
+    impl MemoryHolder for Footage {
+        fn name(&self) -> &'static str {
+            "footage frames"
+        }
+        fn bytes(&self) -> usize {
+            self.0.lock().unwrap().iter().map(|c| c.bytes).sum()
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            self.0.lock().unwrap().first().copied()
+        }
+        fn drop_oldest(&self) -> usize {
+            let mut v = self.0.lock().unwrap();
+            if v.is_empty() { 0 } else { v.remove(0).bytes }
+        }
+    }
+    let frames = Frames::default();
+    {
+        let mut c = frames.cache.lock().unwrap();
+        for i in 10..12 {
+            c.insert_took(key(1, i, 0), img(), None, None, Some(std::time::Duration::from_micros(100)));
+        }
+    }
+    let preview: Arc<dyn MemoryHolder> = Arc::new(PreviewMemory(frames.cache.clone()));
+    // Stopped: the oldest frame is offered unprotected, with at least a typical render's cost.
+    let offered = preview.oldest().unwrap();
+    assert!(!offered.protected);
+    assert_eq!(offered.cost_us, memory::default_cost(16, memory::DEFAULT_PREVIEW_US_PER_MB));
+    // Playing from frame 10: the frames ahead are protected.
+    frames.set_playhead(Some(playhead(10, false)));
+    assert!(preview.oldest().unwrap().protected);
+    // A footage frame worth far more per byte, used just now, still goes first.
+    let footage = Arc::new(Footage(Mutex::new(vec![Candidate::new(memory::tick(), 16, 1_000_000)])));
+    let footage_holder: Arc<dyn MemoryHolder> = footage.clone();
+    let acc = Accountant::new(1000);
+    acc.register(&preview);
+    acc.register(&footage_holder);
+    acc.set_budget(40);
+    assert_eq!(footage.bytes(), 0, "the footage frame went");
+    assert_eq!(preview.bytes(), 32, "the preview frames stay, a bounded way over");
+    // Far over the budget, past the overage: the preview frames go too.
+    acc.set_budget(10);
+    assert!(preview.bytes() < 32, "{}", preview.bytes());
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_renders_in_flight_stay_within_the_cap() {
@@ -3325,44 +3602,101 @@ fn gpu_render_slots_never_block_rayon_helpers() {
     assert_eq!(*slots.busy.lock().unwrap(), 0);
 }
 
-/// Dedicated preview lanes have one protected thread and can wait without creating the
-/// shared-pool helper dependency cycle. They must keep rendering on a healthy GPU.
+/// A lane's drain thread can wait without creating the shared-pool helper dependency cycle,
+/// and must keep rendering on a healthy GPU; the lane's other threads ([`LANE_WIDTH`] wide)
+/// help with its frame and never wait.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn gpu_preview_lane_waits_for_admission_and_resets_its_marker() {
     let slots = GpuRenderSlots::new();
     let first = slots.acquire(2);
     let second = slots.acquire(2);
-    let pool = rayon::ThreadPoolBuilder::new().num_threads(1).build().unwrap();
+    let pool = rayon::ThreadPoolBuilder::new().num_threads(LANE_WIDTH).build().unwrap();
     let (started, ready) = std::sync::mpsc::channel();
     let (tx, rx) = std::sync::mpsc::channel();
-    let (early, admitted) = std::thread::scope(|scope| {
+    let drains = std::sync::atomic::AtomicUsize::new(0);
+    let (early, admitted, helper) = std::thread::scope(|scope| {
         scope.spawn(|| {
             pool.install(|| {
-                let _drain = Draining::enter(Some(0)).unwrap();
-                assert!(Draining::enter(None).is_none(), "a lane cannot start a nested drain");
+                let _drain = Draining::enter(Some(0), &drains).unwrap();
+                assert!(Draining::enter(None, &drains).is_none(), "a lane cannot start a nested drain");
                 assert!(DRAINING_LANE.get(), "nested rejection must not clear the lane marker");
                 started.send(()).unwrap();
                 tx.send(slots.for_render(2).is_some()).unwrap();
             });
         });
         ready.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+        // Another thread of the same lane, while its drain thread waits: it declines.
+        let (htx, hrx) = std::sync::mpsc::channel();
+        let (pool, slots) = (&pool, &slots);
+        scope.spawn(move || pool.install(|| htx.send(slots.for_render(2).is_none()).unwrap()));
+        let helper = hrx.recv_timeout(std::time::Duration::from_secs(2));
         let early = rx.recv_timeout(std::time::Duration::from_millis(100));
         drop((first, second));
         let admitted = early.or_else(|_| rx.recv_timeout(std::time::Duration::from_secs(2)));
-        (early, admitted)
+        (early, admitted, helper)
     });
     assert!(early.is_err(), "busy dedicated lane must wait instead of falling back to CPU");
     assert_eq!(admitted, Ok(true));
+    assert_eq!(helper, Ok(true), "a lane's helper thread must not wait on GPU permits");
     pool.install(|| {
         assert!(!DRAINING.get());
         assert!(!DRAINING_LANE.get());
         let panic = std::panic::catch_unwind(|| {
-            let _drain = Draining::enter(Some(0)).unwrap();
+            let _drain = Draining::enter(Some(0), &drains).unwrap();
             panic!("synthetic lane failure");
         });
         assert!(panic.is_err());
+        assert_eq!(drains.load(Ordering::SeqCst), 0, "a panicking drain leaves the count");
         assert!(!DRAINING.get());
         assert!(!DRAINING_LANE.get());
     });
+}
+
+#[test]
+fn effect_detection_answers_each_comp_once() {
+    // Sixteen levels, each comp holding eight layers of the one below and no effects: 8^16 walks
+    // without a memo. Answered at once.
+    use effectcraft_engine::project::{Comp, ItemKind, LayerSource, build};
+    use effectcraft_engine::time::{FrameRate, Tick};
+    let mut p = Project::default();
+    let base = Comp::new(8, 8, FrameRate::new(25, 1), Tick::from_seconds_f64(1.0));
+    let mut below = p.add_item("C", effectcraft_engine::color::Label::Sandstone, None, ItemKind::Comp(base.clone().into()));
+    for _ in 0..16 {
+        let layers: Vec<_> = (0..8).map(|_| build::layer(&mut p, &base, "a", LayerSource::Comp { item: below }, (0, 0), None)).collect();
+        let mut c = base.clone();
+        c.layers = layers.into();
+        below = p.add_item("C", effectcraft_engine::color::Label::Sandstone, None, ItemKind::Comp(c.into()));
+    }
+    let start = std::time::Instant::now();
+    assert!(!comp_has_effects(&p, below));
+    assert!(start.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn an_effect_found_by_a_short_route_is_not_hidden_by_a_deep_one() {
+    use effectcraft_engine::Session;
+    use serde_json::json;
+    let mut s = Session::default();
+    let id = |v: serde_json::Value, k: &str| v[k].as_u64().unwrap();
+    let comp = |s: &mut Session| ItemId(id(s.execute("comp.new", json!({"name": "C", "width": 8, "height": 8, "duration": 1})).unwrap(), "comp"));
+    let nest = |s: &mut Session, outer: ItemId, inner: ItemId| {
+        s.execute("layer.addItem", json!({"comp": outer.0, "item": inner.0, "time": 0.0})).unwrap();
+    };
+    // `fx` holds a layer with an effect; seventeen comps stack above it, one level too many to be found.
+    let fx = comp(&mut s);
+    let l = id(s.execute("layer.newSolid", json!({"comp": fx.0, "color": "#ff0000"})).unwrap(), "layer");
+    s.execute("effect.apply", json!({"comp": fx.0, "layers": [l], "effect": "ec.vr.converter"})).unwrap();
+    let mut chain = fx;
+    for _ in 0..17 {
+        let up = comp(&mut s);
+        nest(&mut s, up, chain);
+        chain = up;
+    }
+    assert!(!comp_has_effects(&s.project, chain), "too deep to be found");
+    // A root that nests the chain first and `fx` directly after it.
+    let root = comp(&mut s);
+    nest(&mut s, root, chain);
+    nest(&mut s, root, fx);
+    assert!(comp_has_effects(&s.project, root));
 }

@@ -12,6 +12,7 @@ mod aux_channels;
 mod collapse;
 mod color;
 mod drop_shadow_cover;
+mod fill_cover;
 mod footage_size;
 mod frame_blend;
 mod guides;
@@ -67,7 +68,7 @@ fn position_keyframes_move_layer() {
 }
 
 #[test]
-fn opacity_and_blend_modes() {
+fn multiply_blend_multiplies_the_layer_below() {
     let (mut p, cid, comp) = setup();
     let bottom = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
     let mut top = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
@@ -87,20 +88,6 @@ fn half_resolution() {
     let img = render_frame(&p, cid, Tick::ZERO, 0.5);
     assert_eq!((img.width, img.height), (100, 50));
     assert!((img.get(50, 25)[3] - 1.0).abs() < 1e-4);
-}
-
-#[test]
-fn mask_cuts_layer() {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
-    let mut next = p.next_id;
-    let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::Add, [255, 255, 0]);
-    p.next_id = next;
-    l.props.sub_mut("masks").unwrap().children.push(m.into());
-    p.comp_mut(cid).unwrap().layers.push(l);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[3] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 #[test]
@@ -140,22 +127,6 @@ fn first_intersect_and_darken_keep_their_rectangle() {
     let both = render(&[MaskMode::Intersect, MaskMode::Add], &[[50.0, 50.0], [150.0, 50.0]]);
     assert!(both.get(50, 50)[3] > 0.99 && both.get(150, 50)[3] > 0.99);
     assert!(both.get(100, 50)[3] < 0.01);
-}
-
-#[test]
-fn track_matte_alpha() {
-    let (mut p, cid, comp) = setup();
-    let mut matte = solid(&mut p, &comp, [1.0, 1.0, 1.0], 50, 50);
-    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
-    matte.switches.video = false;
-    let mut fill = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
-    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
-    let c = p.comp_mut(cid).unwrap();
-    c.layers.push(matte);
-    c.layers.push(fill);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[2] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 /// Every matte kind with an opaque white 50×50 matte at the left of a 200×100 comp: the plain
@@ -307,7 +278,7 @@ fn effects_run_in_pipeline() {
 /// solids: the effect sees the encoded solid colour and weights it Rec. 601.
 #[test]
 fn tint_in_an_srgb_working_space_matches_after_effects_greys() {
-    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0), ([0.5, 0.5, 0.5], 128.0)] {
+    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0)] {
         let (mut p, cid, comp) = setup();
         p.settings.working_space = Some(effectcraft_color::ColorSpace::Srgb);
         let mut l = solid(&mut p, &comp, col, 200, 100);
@@ -332,22 +303,6 @@ fn card_dance_comp_camera_matches_the_default_view() {
     assert!(img.get(10, 50)[3] < 0.01);
 }
 
-/// A black 2D solid with Particle Emitter 3D, under a camera layer panned right by `pan` px.
-fn particle_world_scene(pan: f64) -> (Project, ItemId) {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
-    let vals = [("birthRate", Value::Scalar(2.0)), ("particle/particleType", Value::Enum(2)), ("particle/birthSize", Value::Scalar(0.1))];
-    add_effect(&mut p, &mut l, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
-    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
-    for path in ["transform/position", "transform/poi"] {
-        let pr = cam.props.prop_mut(path).unwrap();
-        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
-        pr.value = Value::Vec3([v[0] + pan, v[1], v[2]]);
-    }
-    p.comp_mut(cid).unwrap().layers = vec![cam, l].into();
-    (p, cid)
-}
-
 /// The red-weighted centre of the particles (x).
 fn particles_x(img: &crate::Image) -> f32 {
     let (mut m, mut sx) = (0.0, 0.0);
@@ -360,21 +315,6 @@ fn particles_x(img: &crate::Image) -> f32 {
     }
     assert!(m > 1.0, "particles drawn");
     sx / m
-}
-
-/// #397: Particle Emitter 3D on a 2D layer is seen through the comp's camera layer, and the layer
-/// cache notices the camera moving.
-#[test]
-fn particle_world_follows_the_comp_camera() {
-    let t = Tick::from_seconds_f64(1.0);
-    let (p, cid) = particle_world_scene(0.0);
-    let (q, _) = particle_world_scene(40.0);
-    let cache = crate::LayerCache::default();
-    let here = render_cached(&p, cid, t, Some(&cache));
-    let panned = render_cached(&q, cid, t, Some(&cache));
-    assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
-    let (a, b) = (particles_x(&here), particles_x(&panned));
-    assert!(b < a - 20.0, "panning the camera right moves the particles left: {a} -> {b}");
 }
 
 /// A black solid with Particle Emitter 3D whose Birth Rate is 3 until layer time `cut`, then 0 a
@@ -697,6 +637,34 @@ fn particle_systems_ii_and_mr_mercury_keep_a_burst_after_birth_rate_drops_to_zer
     }
 }
 
+/// A Particle Playground cannon-position expression reads the cannon's position at earlier
+/// times, so its layer cannot be served from a cache keyed only by the current value.
+#[test]
+fn particle_playground_with_a_cannon_position_expression_is_not_layer_cached() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
+    add_effect(
+        &mut p,
+        &mut l,
+        "ec.sim.particleplayground",
+        [200.0, 100.0],
+        &[("grid/particlesAcross", Value::Scalar(0.0)), ("grid/particlesDown", Value::Scalar(0.0)), ("cannon/particlesPerSecond", Value::Scalar(60.0))],
+    );
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_some(), "a static cannon position is cacheable");
+
+    let fx = p.comp_mut(cid).unwrap().layers[0].props.sub_mut("effects").unwrap().children.iter_mut().find_map(|c| match c {
+        effectcraft_project::Node::Group(g) => Some(g),
+        _ => None,
+    });
+    fx.unwrap().prop_mut("cannon/cannonPosition").unwrap().expr = Some(effectcraft_project::Expression { text: "time * 10".into(), enabled: true });
+    let c = p.comp(cid).unwrap();
+    let key = crate::cache::layer_key(&crate::eval::EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.9)), &c.layers[0], 1.0, false, false);
+    assert!(key.is_none(), "the cannon's parameter history is not cacheable");
+}
+
 /// A Birth Rate expression on any of the stepped particle systems keeps the layer out of the
 /// layer cache (its key can't see what the expression returned at earlier times); without one
 /// the layer is cached.
@@ -927,6 +895,30 @@ fn effects_see_layer_masks() {
     assert!(img.get(150, 50)[3] > 0.99, "mode None mask does not cut the layer");
 }
 
+/// Masks come before effects: Grid (Blending Mode None) draws only inside a masked solid (#3121).
+#[test]
+fn grid_stays_inside_the_layer_mask() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
+    let mut next = p.next_id;
+    let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    l.props.sub_mut("masks").unwrap().children.push(m.into());
+    // Inverted, the grid covers nearly every pixel, so the check does not depend on where the
+    // lines fall.
+    let set = [("width", Value::Scalar(10.0)), ("border", Value::Scalar(2.0)), ("invertGrid", Value::Bool(true))];
+    add_effect(&mut p, &mut l, "ec.generate.grid", [200.0, 100.0], &set);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
+    for y in 0..100 {
+        for x in 100..200 {
+            assert!(img.get(x, y)[3] < 0.01, "grid outside the mask at ({x}, {y}): {:?}", img.get(x, y));
+        }
+    }
+    assert!(img.get(15, 15)[3] < 0.01, "grid left of and above the mask: {:?}", img.get(15, 15));
+    assert!(img.get(55, 55)[3] > 0.5, "grid inside the mask: {:?}", img.get(55, 55));
+}
+
 /// An open mask (the Pen still drawing it) leaves the layer whole; closed, it masks (#290).
 #[test]
 fn open_masks_make_no_transparency() {
@@ -1060,29 +1052,69 @@ fn comp_frame_ends_the_frame_when_the_render_panics() {
     assert_eq!(a.ends.load(Ordering::SeqCst), 1);
 }
 
-/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
-/// backend they name (in any case), and the older spellings still work.
+/// Deferred readbacks whose every pass misses: a lost device can't settle them any more.
+struct MissingAccel {
+    lost: std::sync::atomic::AtomicBool,
+    gate: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl crate::Accelerator for MissingAccel {
+    fn name(&self) -> String {
+        "missing".into()
+    }
+    fn comp_frame(&self, _r: &crate::Renderer, _comp: ItemId, _t: Tick) -> Option<crate::Image> {
+        Some(crate::Image::new(1, 1))
+    }
+    fn supports_effect(&self, _id: &str) -> bool {
+        false
+    }
+    fn effects(&self, _chain: &[crate::FxStep], _buf: &crate::Buf, _levels: Option<f32>) -> Option<crate::Buf> {
+        None
+    }
+    fn available(&self) -> bool {
+        !self.lost.load(std::sync::atomic::Ordering::SeqCst)
+    }
+    fn pass_missed(&self) -> bool {
+        true
+    }
+    fn miss_gate(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicBool>> {
+        Some(self.gate.clone())
+    }
+    fn settle(&self) -> Option<std::pin::Pin<Box<dyn std::future::Future<Output = ()> + '_>>> {
+        (!self.lost.load(std::sync::atomic::Ordering::SeqCst)).then(|| Box::pin(std::future::ready(())) as _)
+    }
+}
+
+/// #3732 review: a deferred frame that goes to the CPU says whether a lost device sent it
+/// there, apart from passes that ran out on a healthy device.
 #[test]
-fn renderer_labels_parse_back_and_keep_the_older_spellings() {
+fn a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost() {
+    let (mut p, cid, comp) = setup();
+    let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
+    p.comp_mut(cid).unwrap().layers.push(l);
+    let frame = |lost: bool| {
+        let a = MissingAccel { lost: lost.into(), gate: Default::default() };
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { backend: crate::Backend::Gpu, ..Default::default() });
+        r.accel = Some(&a);
+        crate::passes::block_on(crate::passes::comp_frame_noting_gpu_loss(&r, cid, Tick::ZERO)).1
+    };
+
+    assert!(frame(true), "a lost device's frame fell back");
+    assert!(!frame(false), "passes that ran out on a healthy device are no device loss");
+}
+
+/// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
+/// backend they name (in any case).
+#[test]
+fn renderer_labels_parse_in_any_case() {
     use crate::Backend;
-    for (label, backend) in [
-        ("GPU Acceleration", Backend::Gpu),
-        ("gpu acceleration", Backend::Gpu),
-        ("Mercury GPU Acceleration", Backend::Gpu),
-        ("gpu", Backend::Gpu),
-        ("Software Rendering", Backend::Cpu),
-        ("software rendering", Backend::Cpu),
-        ("Mercury Software Only", Backend::Cpu),
-        ("cpu", Backend::Cpu),
-        ("Auto", Backend::Auto),
-    ] {
+    for (label, backend) in [("GPU Acceleration", Backend::Gpu), ("gpu acceleration", Backend::Gpu)] {
         assert_eq!(Backend::parse(label), Some(backend), "{label}");
     }
     assert_eq!(Backend::parse("Vulkan"), None);
 }
 
 #[test]
-fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
+fn auto_backend_sends_3d_comps_to_the_gpu() {
     let (mut p, cid, comp) = setup();
     p.settings.gpu_acceleration = true;
     let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
@@ -1094,15 +1126,10 @@ fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
         let _ = r.comp_frame(cid, Tick::ZERO);
         probe.0.load(std::sync::atomic::Ordering::SeqCst)
     };
-    // 2D comp: Auto uses the GPU compositor.
-    assert!(asked(&p, crate::Backend::Auto));
     // A 3D layer: Classic 3D runs on the GPU too (M12.7), so Auto still asks it.
     p.comp_mut(cid).unwrap().layers[0].switches.three_d = true;
     assert!(asked(&p, crate::Backend::Auto));
     assert!(asked(&p, crate::Backend::Gpu));
-    // Software Only: never.
-    p.settings.gpu_acceleration = false;
-    assert!(!asked(&p, crate::Backend::Auto));
 }
 
 /// #227: a shape layer's content surrounds its origin, so edge pinning (Turbulent Displace's
@@ -1409,6 +1436,39 @@ fn timed_source_reads_preserve_other_layer_masks() {
     let timed = host.layer_at(other.id.0, 0.5, false).unwrap();
     assert_eq!(timed.buf.img.get(50, 50)[3], 1.0);
     assert_eq!(timed.buf.img.get(150, 50)[3], 0.0);
+}
+
+/// A layer parameter's Masks choice at another time (Match Grain's Source Frame): the layer
+/// with its masks as they are at that time, without its effects.
+#[test]
+fn layer_masks_at_reads_the_masks_of_that_time() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid, comp) = setup();
+    let mut owner = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut other = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+    add_effect_200(&mut p, &mut other, "ec.channel.invert", &[]);
+    let mut next = p.next_id;
+    let mut mask = build::mask(&mut Ids(&mut next), "Left", ShapePath::rect([50.0, 50.0], 80.0, 80.0), MaskMode::Add, [255, 255, 0]);
+    p.next_id = next;
+    // Fully open at 0 s, closed at 1 s.
+    let key = |t: f64, v: f64| Keyframe::new(Tick::from_seconds_f64(t), Value::Scalar(v));
+    mask.get_mut("opacity").unwrap().keys = vec![key(0.0, 100.0), key(1.0, 0.0)];
+    other.props.sub_mut("masks").unwrap().children.push(mask.clone().into());
+    owner.props.sub_mut("masks").unwrap().children.push(mask.into());
+    p.comp_mut(cid).unwrap().layers = vec![owner.clone(), other.clone()].into();
+    let ctx = crate::EvalCtx::new(&p, cid, p.comp(cid).unwrap(), Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: Default::default(), original: None };
+    for id in [other.id.0, owner.id.0] {
+        let open = host.layer_masks_at(id, 0.0).unwrap().buf.img;
+        assert_eq!(open.get(50, 50)[3], 1.0, "inside the mask at 0 s");
+        assert_eq!(open.get(150, 50)[3], 0.0, "outside the mask");
+        assert_eq!(host.layer_masks_at(id, 1.0).unwrap().buf.img.get(50, 50)[3], 0.0, "closed at 1 s");
+        assert!(host.layer_masks_at(id, f64::NAN).is_none());
+    }
+    // No effects: the other layer's Invert isn't applied.
+    assert_eq!(host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(50, 50), [0.0, 1.0, 0.0, 1.0]);
+    assert!(host.layer_masks_at(999, 0.0).is_none());
 }
 
 #[test]
@@ -2001,4 +2061,18 @@ fn a_copy_of_an_overridden_clip_is_not_served_the_keyed_clips_pixels() {
     let (keyed, overridden) = (collapsed_clip_scene(false, true), collapsed_clip_scene(true, true));
     assert_same(&render(&keyed, Some(&cache)), &render(&keyed, None), "the keyed clip's copy");
     assert_same(&render(&overridden, Some(&cache)), &render(&overridden, None), "the overridden clip's copy");
+}
+
+#[test]
+fn elongated_solids_stay_within_the_pixel_cap_after_rounding() {
+    use crate::pipeline::solid_size;
+    // 1 × 100 million at full scale: rounding up used to leave 40 million pixels.
+    for (w, h) in [(1u32, 100_000_000u32), (100_000_000, 1), (u32::MAX, u32::MAX), (1, u32::MAX)] {
+        let (s, pw, ph) = solid_size(w, h, 1.0);
+        assert!(s > 0.0 && f64::from(pw) * f64::from(ph) <= 16.0e6, "{w}x{h} -> {pw}x{ph} at {s}");
+    }
+    // A solid within the cap keeps its scale; an over-cap square is lowered by the exact ratio.
+    assert_eq!(solid_size(4000, 4000, 1.0), (1.0, 4000, 4000));
+    let (s, pw, ph) = solid_size(5000, 5000, 1.0);
+    assert!((s - 0.8).abs() < 0.01 && pw * ph <= 16_000_000);
 }

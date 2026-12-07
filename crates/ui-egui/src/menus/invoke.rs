@@ -176,11 +176,40 @@ pub(super) fn no_params(p: &Value) -> bool {
     p.as_object().is_none_or(|m| m.is_empty())
 }
 
+/// Add to Render Queue without parameters while the Project panel has focus queues the comps
+/// selected there, all of them, rather than the active comp (#3726).
+fn selected_comps(app: &EffectcraftApp, params: Value) -> Value {
+    if !no_params(&params) || app.ui.focused != PanelKind::Project {
+        return params;
+    }
+    let s = &app.session;
+    let comps: Vec<u64> = s.state.project_selection.iter().filter(|i| s.project.comp(**i).is_some()).map(|i| i.0).collect();
+    match comps[..] {
+        [] => params,
+        [comp] => json!({"comp": comp}),
+        _ => json!({"comps": comps}),
+    }
+}
+
 /// `{"comp": id}` and nothing else: Composition Settings opens on that comp instead of
 /// applying no settings to it.
 fn only_comp(p: &Value) -> Option<effectcraft_engine::project::ItemId> {
     let m = p.as_object().filter(|m| m.len() == 1)?;
     m.get("comp")?.as_u64().map(effectcraft_engine::project::ItemId)
+}
+
+/// `agents.settings`: the agent settings and the link's state, or with params, saves them. Only the
+/// person may change them: an agent's request or input (`Session::command_gate`) is refused.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut EffectcraftApp, params: &Value) -> Result<Value, String> {
+    let changes = params.as_object().is_some_and(|p| !p.is_empty());
+    if changes && app.session.command_gate.is_some() {
+        return Err("Agents can't change the agent settings: only the person can, in Settings › AI Agents.".into());
+    }
+    match app.agents.as_mut() {
+        Some(agents) => agents.command(params),
+        None => Err("This window doesn't take agents (a Nightly session, or one without a settings folder).".into()),
+    }
 }
 
 /// Whether [`invoke`]'s result says the command waits on a dialog (a guard or a form deferred it
@@ -192,6 +221,15 @@ pub fn waits_on_dialog(result: &Value) -> bool {
 /// Execute a UI or engine command by id.
 pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     crate::control::check_script_render(app, id)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    if id == crate::agents::SETTINGS_COMMAND {
+        return agent_settings(app, &params);
+    }
+    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+    // check, so it is checked here; engine ids are checked when they run.
+    if effectcraft_engine::find_command(id).is_none() {
+        app.session.check_gate(id, &params)?;
+    }
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
@@ -203,10 +241,16 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     }
     // A new folder (File ▸ New, its shortcut, the Project panel's button and context menu) opens
     // with its name ready to type, as in After Effects (#1658). The command selects it.
-    // `engine.execute` keeps the headless default.
-    if id == "project.newFolder" && no_params(&params) {
+    // `engine.execute` keeps the headless default. Items dropped on the New Folder button (only
+    // `items`, #3196) open the name too.
+    if id == "project.newFolder" && (no_params(&params) || params.as_object().is_some_and(|m| m.len() == 1 && m.contains_key("items"))) {
+        let dropped = params.get("items").is_some();
         let r = run_engine(app, ctx, id, params);
-        if r.is_ok() {
+        if let Ok(v) = &r {
+            // Open a folder that items were dropped into, so they stay in view.
+            if dropped && let Some(f) = v.get("item").and_then(Value::as_u64) {
+                app.ui.project_open_folders.insert(f);
+            }
             app.show_panel(PanelKind::Project);
             crate::panels::project::begin_rename(app, ctx);
         }
@@ -237,7 +281,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     // Close follows panel focus too: with the Render Queue active, Cmd+W closes that panel and
     // leaves the active composition open (it used to close the composition next to it).
     if id == "file.close" && no_params(&params) && app.ui.focused == PanelKind::RenderQueue {
-        app.apply_dock(craft_ui::docking::Action::Close { panel: PanelKind::RenderQueue })?;
+        app.apply_dock(craft_behavior::dock::Action::close(PanelKind::RenderQueue))?;
         // The focus goes to a panel that is still there, so the next Close acts on the composition
         // instead of on the queue that is gone.
         let next = [PanelKind::Timeline, PanelKind::Composition, PanelKind::Project].into_iter().find(|p| panel_shown(app, *p)).unwrap_or(PanelKind::Project);
@@ -269,11 +313,30 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         return invoke(app, ctx, "project.delete", json!({}));
     }
     if id == "edit.clear" && params.as_object().is_some_and(|p| p.is_empty()) && app.ui.focused == PanelKind::RenderQueue {
-        let selected = ctx.data(|d| d.get_temp::<(Vec<u64>, Option<u64>)>(egui::Id::unique("rq-ui"))).and_then(|(_, id)| id);
-        return match selected {
-            Some(item) => run_engine(app, ctx, "renderQueue.remove", json!({"item": item})),
+        let order: Vec<u64> = app.session.project.render_queue.iter().map(|i| i.id).collect();
+        let selected = crate::panels::render_queue::Selection::read(ctx).in_order(&order);
+        return match selected.first() {
+            Some(_) => run_engine(app, ctx, "renderQueue.remove", json!({"items": selected})),
             None => Err("select a Render Queue item first".into()),
         };
+    }
+    // Duplicate follows panel focus too: in the Render Queue it copies the selected item (#3668),
+    // as its context menu's Duplicate does, instead of reporting that no layer is selected. The
+    // copy takes the selection, so Duplicate again copies the copy.
+    if id == "edit.duplicate" && no_params(&params) && app.ui.focused == PanelKind::RenderQueue {
+        if app.session.is_rendering() {
+            return Err("the Render Queue is rendering".into());
+        }
+        let key = egui::Id::unique("rq-ui");
+        let selected = ctx.data(|d| d.get_temp::<(Vec<u64>, Option<u64>)>(key)).and_then(|(_, id)| id);
+        let Some(item) = selected else { return Err("select a Render Queue item first".into()) };
+        let out = run_engine(app, ctx, "renderQueue.duplicate", json!({"item": item}))?;
+        if let Some(copy) = out.get("item").and_then(Value::as_u64) {
+            let mut state: (Vec<u64>, Option<u64>) = ctx.data(|d| d.get_temp(key)).unwrap_or_default();
+            state.1 = Some(copy);
+            ctx.data_mut(|d| d.insert_temp(key, state));
+        }
+        return Ok(out);
     }
     // Shift+Delete deletes the Project panel's selection without asking; it does nothing in the
     // other panels.
@@ -342,13 +405,23 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         return frontend(app, ctx, "window.workspace", json!({"name": ws}));
     }
     if let Some(t) = id.strip_prefix("tool.") {
-        // C cycles through the camera tools.
-        if t == "camera" {
-            let tools = [Tool::Orbit, Tool::PanCamera, Tool::Dolly];
-            let next = match tools.iter().position(|x| *x == app.ui.tool) {
-                Some(i) => tools[(i + 1) % tools.len()],
-                None => Tool::Orbit,
-            };
+        // The camera tools: the Orbit, Pan and Dolly slots, each showing the variant last picked
+        // from its flyout. C cycles the three; 1, 2 and 3 pick one.
+        let camera_tool = |g: usize| {
+            let lead = [Tool::Orbit, Tool::PanCamera, Tool::Dolly].get(g).copied().unwrap_or(Tool::Orbit);
+            let Some(si) = Tool::SLOTS.iter().position(|s| s.contains(&lead)) else { return lead };
+            let slot = Tool::SLOTS.get(si).copied().unwrap_or(&[]);
+            app.ui.slot_tools.get(si).copied().filter(|x| slot.contains(x)).unwrap_or(lead)
+        };
+        let group = match t {
+            "camera" => Some(app.ui.tool.camera_group().map_or(0, |g| (g + 1) % 3)),
+            "orbit" => Some(0),
+            "panCamera" => Some(1),
+            "dolly" => Some(2),
+            _ => None,
+        };
+        if let Some(g) = group {
+            let next = camera_tool(g);
             app.ui.tool = next;
             return Ok(json!({"tool": next}));
         }
@@ -437,17 +510,23 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             "closePanel" => {
                 let p = panel_of("panel").ok_or("closePanel: need `panel`")??;
                 if app.ui.dock.is_open(p) {
-                    app.apply_dock(craft_ui::docking::Action::Close { panel: p })?;
+                    app.apply_dock(craft_behavior::dock::Action::close(p))?;
                 }
                 return Ok(Value::Null);
             }
             "floatPanel" => {
                 let p = panel_of("panel").ok_or("floatPanel: need `panel`")??;
                 let r = match params.get("rect") {
-                    Some(value) => serde_json::from_value::<[f32; 4]>(value.clone()).map_err(|_| "rect must contain four finite numbers")?,
+                    Some(value) => {
+                        let rect = serde_json::from_value::<[f32; 4]>(value.clone()).map_err(|_| "rect must contain four finite numbers")?;
+                        if !rect.iter().all(|v| v.is_finite()) {
+                            return Err("rect must contain four finite numbers".into());
+                        }
+                        crate::dock_command::rect_of(rect)
+                    }
                     None => crate::dock_ui::default_float_rect(ctx.content_rect()),
                 };
-                app.apply_dock(craft_ui::docking::Action::Float { panel: p, rect: r }).map_err(|e| format!("can't undock {}: {e}", p.title()))?;
+                app.apply_dock(craft_behavior::dock::Action::float(p, r)).map_err(|e| format!("can't undock {}: {e}", p.title()))?;
                 return Ok(Value::Null);
             }
             _ => {
@@ -469,8 +548,8 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 if let Some(before) = panel_of("before") {
                     command["before"] = json!(before?);
                 }
-                let command: craft_ui::docking::DockCommand<PanelKind> =
-                    serde_json::from_value(command).map_err(|e| format!("dockPanel: zone: center|tab|left|right|top|bottom|above|below ({e})"))?;
+                let command = crate::dock_command::DockCommand::parse("window.panel.dock", &command)
+                    .map_err(|e| format!("dockPanel: zone: center|tab|left|right|top|bottom|above|below ({e})"))?;
                 app.run_dock_command(ctx, command).map_err(|e| format!("can't dock {}: {e}", p.title()))?;
                 app.show_panel(p);
                 return Ok(Value::Null);
@@ -676,6 +755,7 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
                 return app.session.execute(id, p).map_err(|e| e.to_string());
             }
             if id == "renderQueue.add" {
+                let params = selected_comps(app, params);
                 let r = app.session.execute(id, params).map_err(|e| e.to_string());
                 match &r {
                     Ok(_) => app.show_panel(PanelKind::RenderQueue),
@@ -692,25 +772,6 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
             }
             if crate::panels::dialogs::open_form(app, id, &params) {
                 return Ok(json!({"dialog": id}));
-            }
-            if id == "renderQueue.render" && params.get("wait").is_none() {
-                // The UI renders in the background; the panel shows progress.
-                let mut p = params.clone();
-                if let Some(m) = p.as_object_mut() {
-                    m.insert("wait".into(), json!(false));
-                } else {
-                    p = json!({"wait": false});
-                }
-                app.show_panel(PanelKind::RenderQueue);
-                return app.session.execute(id, p).map_err(|e| e.to_string());
-            }
-            if id == "renderQueue.add" {
-                let r = app.session.execute(id, params).map_err(|e| e.to_string());
-                match &r {
-                    Ok(_) => app.show_panel(PanelKind::RenderQueue),
-                    Err(e) => app.ui.status = e.clone(),
-                }
-                return r;
             }
             // An effect added to a layer (Effect menu, Last Effect, dropped on a layer) brings
             // up Effect Controls on that layer, as in After Effects.

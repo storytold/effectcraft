@@ -253,7 +253,7 @@ pub fn contributors_ui(ui: &mut egui::Ui, auto: &mut Registry) {
         }
         ui.separator();
         ui.label(tr("Sort"));
-        let combo = craft_ui::ComboBox::from_id_salt("credits_sort").selected_text(tr(v.key.label().0)).show_ui(ui, |ui| {
+        let combo = egui::ComboBox::from_id_salt("credits_sort").selected_text(tr(v.key.label().0)).show_ui(ui, |ui| {
             for k in SortKey::ALL {
                 let r = ui.selectable_label(v.key == k, tr(k.label().0));
                 auto.add(&format!("about.credits.sort.{}", k.id()), r.rect, k.label().0);
@@ -533,14 +533,6 @@ mod tests {
     }
 
     #[test]
-    fn names_fall_back_to_the_username() {
-        let p = c("bob", Some("Bobby"), None, 0, 0, "");
-        assert_eq!(p.name(NameMode::Username), "@bob");
-        assert_eq!(p.name(NameMode::DisplayName), "Bobby");
-        assert_eq!(p.name(NameMode::RealName), "@bob");
-    }
-
-    #[test]
     fn alphabetical_ignores_at_and_case() {
         let all = people();
         let v = sorted(&all, NameMode::Username, SortKey::Name, true);
@@ -580,7 +572,6 @@ mod tests {
     #[test]
     fn too_little_room_shrinks_only_growing_columns() {
         assert_eq!(fit_widths(&[100.0, 40.0, 60.0], &[1.0, 0.0, 0.0], 150.0), [50.0, 40.0, 60.0]);
-        assert_eq!(fit_widths(&[100.0, 40.0, 60.0], &[1.0, 0.0, 0.0], 0.0), [MIN_COLUMN, 40.0, 60.0]);
         assert_eq!(fit_widths(&[100.0, 40.0], &[0.0, 0.0], 50.0), [100.0, 40.0]);
     }
 

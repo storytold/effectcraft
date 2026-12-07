@@ -127,15 +127,39 @@ fn fp2_box(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let r = i32(P.u[0].x);
+    let vertical = P.u[0].y != 0u;
+    let d = vec2<i32>(textureDimensions(src));
+    var at = p.x;
+    var n = d.x;
+    if (vertical) {
+        at = p.y;
+        n = d.y;
+    }
+    // The window at-r..=at+r. The edge pixels it repeats are counted, not visited, so the work
+    // is bounded by the line and not by the radius (util::box_row does the same; #3816).
+    let lo = at - r;
+    let hi = at + r;
     var acc = vec4<f32>(0.0);
-    for (var i = -r; i <= r; i++) {
-        if (P.u[0].y != 0u) {
-            acc += tex_get_clamped(src, p.x, p.y + i);
-        } else {
-            acc += tex_get_clamped(src, p.x + i, p.y);
-        }
+    let before = max(-lo, 0);
+    if (before > 0) {
+        acc += fp2_line_get(vertical, p, 0) * f32(before);
+    }
+    for (var i = max(lo, 0); i <= min(hi, n - 1); i++) {
+        acc += fp2_line_get(vertical, p, i);
+    }
+    let after = max(hi - (n - 1), 0);
+    if (after > 0) {
+        acc += fp2_line_get(vertical, p, n - 1) * f32(after);
     }
     textureStore(out, p, acc * (1.0 / f32(2 * r + 1)));
+}
+
+// Pixel `i` of `p`'s column (vertical) or row.
+fn fp2_line_get(vertical: bool, p: vec2<i32>, i: i32) -> vec4<f32> {
+    if (vertical) {
+        return tex_get_clamped(src, p.x, i);
+    }
+    return tex_get_clamped(src, i, p.y);
 }
 
 // ---------------------------------------------------------------- planes
@@ -258,10 +282,17 @@ fn fp2_vector(@builtin(global_invocation_id) gid: vec3<u32>) {
 // 3 CC Overbrights, 4 Color Link (alpha), 5 Color Link (blend), 6 CC Composite.
 
 // utility::Cineon::log_to_lin; c = (offset, knee, white, gamma), r = (internal black, white).
-fn fp2_log_to_lin(v: f32, c: vec4<f32>, r: vec2<f32>) -> f32 {
+// Version 1 takes the saved Gamma, where 1.7 gives linear output.
+fn fp2_log_to_lin(v: f32, c: vec4<f32>, r: vec2<f32>, version_2: bool) -> f32 {
     let code = v * 1023.0;
-    var lin = (pow(10.0, (code - c.z) * 0.002 / 0.6) - c.x) / max(1.0 - c.x, 1e-6);
-    lin = powz(max(lin, 0.0), 1.7 / max(c.w, 0.01));
+    let exposure = pow(10.0, (code - c.z) * 0.002 / 0.6);
+    var lin: f32;
+    if (version_2) {
+        let root_offset = pow(c.x, 1.0 / max(c.w, 0.001));
+        lin = max((pow(exposure, 1.0 / max(c.w, 0.001)) - root_offset) / max(1.0 - root_offset, 1e-6), 0.0);
+    } else {
+        lin = powz(max((exposure - c.x) / max(1.0 - c.x, 1e-6), 0.0), 1.7 / max(c.w, 0.01));
+    }
     let k = c.y;
     if (k < 1.0 && lin > k) {
         let w = 1.0 - k;
@@ -271,7 +302,7 @@ fn fp2_log_to_lin(v: f32, c: vec4<f32>, r: vec2<f32>) -> f32 {
 }
 
 // utility::Cineon::lin_to_log.
-fn fp2_lin_to_log(v: f32, c: vec4<f32>, r: vec2<f32>) -> f32 {
+fn fp2_lin_to_log(v: f32, c: vec4<f32>, r: vec2<f32>, version_2: bool) -> f32 {
     let d = r.y - r.x;
     var lin = (v - r.x) / select(d, 1e-6, abs(d) < 1e-6);
     let k = c.y;
@@ -279,8 +310,14 @@ fn fp2_lin_to_log(v: f32, c: vec4<f32>, r: vec2<f32>) -> f32 {
         let w = 1.0 - k;
         lin = k - w * log(max(1.0 - (lin - k) / w, 1e-6));
     }
-    lin = powz(max(lin, 0.0), max(c.w, 0.01) / 1.7);
-    let code = c.z + log(max(lin * (1.0 - c.x) + c.x, 1e-9)) * 0.4342944819032518 * 0.6 / 0.002;
+    var exposure: f32;
+    if (version_2) {
+        let root_offset = pow(c.x, 1.0 / max(c.w, 0.001));
+        exposure = powz(max(lin, 0.0) * (1.0 - root_offset) + root_offset, max(c.w, 0.001));
+    } else {
+        exposure = powz(max(lin, 0.0), max(c.w, 0.01) / 1.7) * (1.0 - c.x) + c.x;
+    }
+    let code = c.z + log(max(exposure, 1e-9)) * 0.4342944819032518 * 0.6 / 0.002;
     return code / 1023.0;
 }
 
@@ -292,15 +329,25 @@ fn fp2_spow(v: f32, e: f32) -> f32 {
 fn fp2_cineon(v: f32) -> f32 {
     let c = P.f[0];
     let r = P.f[1].xy;
+    let version_2 = P.u[0].z != 0u;
     switch P.u[0].y {
         case 0u: {
-            return fp2_lin_to_log(v, c, r);
+            return fp2_lin_to_log(v, c, r, version_2);
         }
         case 1u: {
-            return fp2_log_to_lin(v, c, r);
+            return fp2_log_to_lin(v, c, r, version_2);
         }
         default: {
-            return fp2_lin_to_log(fp2_log_to_lin(v, c, r), P.f[2], vec2<f32>(0.0, 1.0));
+            if (version_2) {
+                // Default points keep the input code; custom points pass through Gamma 1 first.
+                var code = v;
+                if (c.x != P.f[2].x || c.z != 685.0 || r.x != 0.0 || r.y != 1.0) {
+                    let unit = vec4<f32>(c.xyz, 1.0);
+                    code = fp2_lin_to_log(fp2_log_to_lin(v, unit, r, true), P.f[2], vec2<f32>(0.0, 1.0), false);
+                }
+                return powz(max(code, 0.0), 1.0 / max(c.w, 0.001));
+            }
+            return fp2_lin_to_log(fp2_log_to_lin(v, c, r, false), P.f[2], vec2<f32>(0.0, 1.0), false);
         }
     }
 }
@@ -314,7 +361,7 @@ fn fp2_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = textureLoad(src, p, 0);
     var o = px;
     switch P.u[0].x {
-        // f[0], f[1], f[2]: see fp2_cineon; u[0].y = conversion type.
+        // f[0], f[1], f[2]: see fp2_cineon; u[0].y = conversion type, z = version 2.
         case 0u: {
             if (px.w > 0.0) {
                 let c = px.xyz / px.w;

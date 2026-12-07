@@ -112,9 +112,6 @@ type EffectPipelines = HashMap<&'static str, (usize, std::sync::OnceLock<Result<
 /// 8/16 bpc are emulated by clamping and quantising, as on the CPU).
 pub const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba32Float;
 
-/// Uploaded layer buffers kept on the GPU by default (bytes; [`GpuContext::set_upload_budget`]).
-const UPLOAD_BUDGET: usize = 1536 << 20;
-
 /// Working textures kept for reuse once their last image is dropped (bytes).
 const POOL_BUDGET: usize = 256 << 20;
 
@@ -683,6 +680,7 @@ pub struct GpuContext {
     /// Each of `FAMILIES`' modules, built with its first kernel; and their group 0 layout.
     modules: Vec<std::sync::OnceLock<Result<wgpu::ShaderModule, String>>>,
     layout: wgpu::PipelineLayout,
+    layout_ext: wgpu::PipelineLayout,
     /// The compositor's own kernels and Classic 3D (built up front).
     pipelines: HashMap<&'static str, wgpu::ComputePipeline>,
     /// Kernels built up front that failed to build, and why (Classic 3D renders on the CPU).
@@ -698,6 +696,7 @@ pub struct GpuContext {
     dummy_tex: wgpu::TextureView,
     dummy_buf: wgpu::Buffer,
     uploads: Mutex<Uploads>,
+    pub(crate) lut_tables: Mutex<crate::fx_lut::ResidentTables>,
     /// Uploaded footage pictures, shared by the layers that show them (see [`crate::upload`]).
     pictures: Mutex<crate::upload::Pictures>,
     /// Reused staging buffers of large uploads (see [`crate::upload::Staging`]).
@@ -732,6 +731,9 @@ pub struct GpuContext {
     /// `Device::maintain` when two callers poll the same device at once). Shared by every
     /// context on the same device.
     poll_lock: Arc<Mutex<()>>,
+    /// Command buffers between finish and submit (#2746). Shared by every context on the same
+    /// device, as the limit is the device's.
+    command_budget: Arc<crate::command_budget::CommandBudget>,
     memcap: crate::memcap::MemCap,
 }
 
@@ -1016,6 +1018,7 @@ impl GpuContext {
             bgl_ext,
             modules,
             layout,
+            layout_ext,
             pipelines,
             unavailable,
             effect_pipelines,
@@ -1026,9 +1029,10 @@ impl GpuContext {
             dummy,
             dummy_buf,
             uploads: Mutex::new(Uploads::default()),
+            lut_tables: Default::default(),
             pictures: Default::default(),
             upload_staging: Default::default(),
-            upload_budget: std::sync::atomic::AtomicUsize::new(UPLOAD_BUDGET),
+            upload_budget: std::sync::atomic::AtomicUsize::new(memcap.upload_budget()),
             upload_full_warned: Default::default(),
             pool,
             staging: Default::default(),
@@ -1043,6 +1047,7 @@ impl GpuContext {
             deferred: None,
             readbacks,
             poll_lock: Default::default(),
+            command_budget: Default::default(),
             memcap,
         })
     }
@@ -1093,7 +1098,7 @@ impl GpuContext {
                 },
                 _ => self.poll_lock.lock().unwrap_or_else(|e| e.into_inner()),
             };
-            self.device.poll(kind)
+            self.readbacks.run_device(|| self.device.poll(kind))?
         };
         res.map_err(|e| {
             let error = format!("GPU readback poll: {e}");
@@ -1117,7 +1122,13 @@ impl GpuContext {
             let slice = remaining.min(Self::POLL_SLICE);
             let res = {
                 let _guard = self.poll_lock.lock().unwrap_or_else(|e| e.into_inner());
-                self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission_index.clone()), timeout: Some(slice) })
+                match self
+                    .readbacks
+                    .run_device(|| self.device.poll(wgpu::PollType::Wait { submission_index: Some(submission_index.clone()), timeout: Some(slice) }))
+                {
+                    Ok(result) => result,
+                    Err(_) => return,
+                }
             };
             let done = match res {
                 Ok(_) => true,
@@ -1165,7 +1176,13 @@ impl GpuContext {
         let pool = self.pool.lock().map(|p| p.kept_after_flush(owner, closing_enc) as u64).unwrap_or(0);
         let staging: u64 = self.staging.lock().map(|s| s.iter().map(|(k, v)| k * v.len() as u64).sum()).unwrap_or(0);
         let zeros: u64 = self.zeros.lock().map(|z| z.keys().map(|&(w, h)| w as u64 * h as u64 * 16).sum()).unwrap_or(0);
-        pool + staging + self.upload_staging.bytes() + zeros
+        let luts = self.lut_tables.lock().map(|t| t.bytes()).unwrap_or_default();
+        pool + staging + self.upload_staging.bytes() + zeros + luts
+    }
+
+    #[cfg(test)]
+    pub(crate) fn upload_budget_from_rule(&self) -> usize {
+        self.memcap.upload_budget()
     }
 
     #[cfg(test)]
@@ -1207,18 +1224,11 @@ impl GpuContext {
         if !ticket.active() {
             return;
         }
-        let b = buffer.clone();
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            if !ticket.active() {
-                b.unmap();
-                return;
-            }
-            let result = r.map_err(|e| format!("GPU buffer mapping: {e}")).and_then(|_| {
-                let view = b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"))?;
-                crate::readback::packed(&view, row, stride, height)
-            });
-            b.unmap();
-            ticket.complete(result);
+        map_for_read(buffer, ticket, move |b, mapping| {
+            let result =
+                b.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}")).and_then(|view| crate::readback::packed(&view, row, stride, height));
+            mapping.unmap(|| b.unmap());
+            result
         });
     }
 
@@ -1264,20 +1274,12 @@ impl GpuContext {
         if !ticket.active() {
             return Err("GPU readback cancelled".into());
         }
-        let b = buffer.clone();
-        buffer.map_async(wgpu::MapMode::Read, .., move |r| {
-            // Timed out or cancelled: nobody reads the mapping.
-            if !ticket.active() {
-                b.unmap();
-                return;
-            }
-            // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
-            ticket.complete(r.map(|_| Vec::new()).map_err(|e| format!("GPU buffer mapping: {e}")));
-        });
-        // On any failure, unmap (harmless when not mapped; cancels a pending map) so a mapped
-        // buffer can never be handed out again.
+        // Mapped: the waiting thread reads the rows and unmaps (an empty vector = mapped).
+        let mapping = map_for_read(buffer, ticket, |_, _| Ok(Vec::new()));
+        // A timeout can cancel a pending map while its callback is being dispatched. The shared
+        // guard makes sure the callback and waiter cannot both unmap the same buffer.
         let fail = |e: String| {
-            buffer.unmap();
+            mapping.unmap(|| buffer.unmap());
             e
         };
         self.wait_mapped(&rx, submission).map_err(fail)?.map_err(fail)?;
@@ -1285,7 +1287,7 @@ impl GpuContext {
             let view = buffer.get_mapped_range(..).map_err(|e| format!("GPU mapped range: {e}"));
             view.and_then(|view| read(&view))
         };
-        buffer.unmap();
+        mapping.unmap(|| buffer.unmap());
         result
     }
 
@@ -1327,7 +1329,8 @@ impl GpuContext {
                     (remaining, std::time::Duration::ZERO, Ok(wgpu::PollStatus::Poll))
                 } else {
                     let slice = remaining.min(Self::POLL_SLICE);
-                    let res = self.device.poll(wgpu::PollType::Wait { submission_index: submission.clone(), timeout: Some(slice) });
+                    let res =
+                        self.readbacks.run_device(|| self.device.poll(wgpu::PollType::Wait { submission_index: submission.clone(), timeout: Some(slice) }))?;
                     (remaining, slice, res)
                 }
             };
@@ -1487,7 +1490,8 @@ impl GpuContext {
             return None;
         };
         let built = cell.get_or_init(|| {
-            let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, &self.layout, e));
+            let layout = if matches!(*e, "fxl_point" | "fxc_lumetri") { &self.layout_ext } else { &self.layout };
+            let built = self.family_module(*family).and_then(|module| build_pipeline(&self.device, module, layout, e));
             if let Err(why) = &built {
                 log::warn!("gpu {}: kernel {e} unavailable, its effects render on the CPU: {why}", self.name);
             }
@@ -1568,6 +1572,7 @@ impl GpuContext {
             bgl_ext: self.bgl_ext.clone(),
             modules: self.modules.clone(),
             layout: self.layout.clone(),
+            layout_ext: self.layout_ext.clone(),
             pipelines,
             unavailable,
             effect_pipelines,
@@ -1578,9 +1583,10 @@ impl GpuContext {
             dummy: self.dummy.clone(),
             dummy_buf: self.dummy_buf.clone(),
             uploads: Mutex::new(Uploads::default()),
+            lut_tables: Default::default(),
             pictures: Default::default(),
             upload_staging: Default::default(),
-            upload_budget: std::sync::atomic::AtomicUsize::new(UPLOAD_BUDGET),
+            upload_budget: std::sync::atomic::AtomicUsize::new(self.upload_budget()),
             upload_full_warned: Default::default(),
             pool: self.pool.clone(),
             staging: Default::default(),
@@ -1595,6 +1601,7 @@ impl GpuContext {
             software: self.software,
             yuv: std::sync::OnceLock::new(),
             poll_lock: self.poll_lock.clone(),
+            command_budget: self.command_budget.clone(),
             memcap: self.memcap.fresh(),
         }
     }
@@ -1658,11 +1665,18 @@ impl GpuContext {
         (GpuImage { texture, width: w, height: h, _lease: Some(lease), levels: None }, was_reused)
     }
 
-    /// Bytes of uploaded layer textures the context keeps (default 1536 MB). An application that
-    /// knows the device's memory can raise it (static layers of a big frame upload once) or lower
-    /// it (a small GPU); the least recently used textures go first.
+    /// Bytes of uploaded layer textures the context keeps (by default 3/8 of the card's memory
+    /// when known, 1536 MiB otherwise; a positive `EFFECTCRAFT_GPU_MEMCAP_MB` can only lower that
+    /// default: to at most the larger of half the cap and 1536 MiB, so a smaller default, like the
+    /// 768 MiB of a 2 GiB card, stays; a positive `EFFECTCRAFT_GPU_UPLOAD_MB` sets it and is not
+    /// lowered by the cap; see `memcap`). An application
+    /// can raise it (static layers of a big frame upload once) or lower it (a small GPU); the
+    /// least recently used textures go first.
     pub fn set_upload_budget(&self, bytes: usize) {
-        self.upload_budget.store(bytes.max(1 << 20), std::sync::atomic::Ordering::Relaxed);
+        let bytes = bytes.max(1 << 20);
+        let mut tables = self.lut_tables.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        self.upload_budget.store(bytes, std::sync::atomic::Ordering::Relaxed);
+        tables.trim(bytes);
     }
 
     pub fn upload_budget(&self) -> usize {
@@ -1686,6 +1700,11 @@ impl GpuContext {
         self.pool.lock().map(|p| p.retained()).unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pool_open_encoders(&self) -> usize {
+        self.pool.lock().unwrap().open.len()
+    }
+
     /// Drop the working textures kept for reuse (a render is done). Textures still waiting for
     /// an open encoder and those of live `Enc`s are unaffected.
     pub fn trim_pool(&self) {
@@ -1700,10 +1719,14 @@ impl GpuContext {
     /// count; if the wait frees none of them, later frames only poll until `dying` drops (a
     /// stopped queue must not re-wait [`crate::readback::TIMEOUT`] on every frame).
     pub fn pool_frame_end(&self) {
+        // CPU fallback still ends frames. Skip cleanup once retirement is already known.
+        if self.readbacks.check().is_err() {
+            return;
+        }
         let before = self.pool.lock().map(|mut p| p.frame_end()).unwrap_or_default();
         if before > 0 {
             // A work-done callback waits for a submission; an empty one closes the wait.
-            let index = self.queue.submit([]);
+            let Ok(index) = self.readbacks.run_device(|| self.queue.submit([])) else { return };
             self.poll_wait(index, crate::readback::TIMEOUT);
             if let Ok(mut p) = self.pool.lock() {
                 p.waited(before);
@@ -1762,7 +1785,12 @@ impl GpuContext {
         // A texture from the pool's shared free list: no open encoder can still read it, and the
         // copy below runs before anything recorded after this call.
         let (g, _) = self.pooled(img.width, img.height, UPLOAD_OWNER);
-        if !self.upload_staging.write(&self.device, &self.queue, img, &g.texture) {
+        // The copy's command buffer exists from finish until the submit right after it (#2746).
+        let staged = {
+            let _share = self.command_budget.take(0);
+            self.upload_staging.write(&self.device, &self.queue, img, &g.texture)
+        };
+        if !staged {
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo { texture: &g.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
                 bytemuck::cast_slice(&img.data),
@@ -1792,6 +1820,13 @@ impl GpuContext {
         self.pictures.lock().map(|p| p.len()).unwrap_or_default()
     }
 
+    /// Finishes and submits `enc`, a one-shot encoder of `passes` compute passes recorded outside
+    /// an [`Enc`], within the device-wide command buffer budget (#2746).
+    pub(crate) fn submit_counted(&self, enc: wgpu::CommandEncoder, passes: usize) -> wgpu::SubmissionIndex {
+        let _share = self.command_budget.take(passes);
+        self.queue.submit([enc.finish()])
+    }
+
     /// The upload staging buffers (tests).
     #[cfg(test)]
     pub(crate) fn upload_staging(&self) -> &crate::upload::Staging {
@@ -1803,6 +1838,9 @@ impl GpuContext {
     pub fn trim_uploads(&self) {
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
+        }
+        if let Ok(mut tables) = self.lut_tables.lock() {
+            *tables = Default::default();
         }
         self.upload_staging.clear();
     }
@@ -1871,6 +1909,9 @@ impl GpuContext {
         if let Ok(mut p) = self.pictures.lock() {
             p.clear();
         }
+        if let Ok(mut tables) = self.lut_tables.lock() {
+            *tables = Default::default();
+        }
         self.upload_staging.clear();
         if let Ok(mut p) = self.pool.lock() {
             p.clear();
@@ -1935,6 +1976,9 @@ impl Drop for Enc<'_> {
 }
 
 impl<'g> Enc<'g> {
+    /// Recorded steps (passes and copies) after which the work is submitted.
+    const BATCH: usize = 256;
+
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
         Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: false }
@@ -1960,6 +2004,12 @@ impl<'g> Enc<'g> {
         }
     }
 
+    /// Steps (dispatches, copies, mip passes) recorded since the last submit.
+    #[cfg(test)]
+    pub(crate) fn pending_dispatches(&self) -> usize {
+        self.pending
+    }
+
     /// Whether a dispatch since the last call named a kernel the device doesn't have (one
     /// that failed to build): its output is wrong, and the effect must render on the CPU.
     pub(crate) fn take_missing(&mut self) -> bool {
@@ -1976,17 +2026,33 @@ impl<'g> Enc<'g> {
         for img in imgs {
             self.uses(img);
         }
+        self.steps(1)
+    }
+
+    /// The encoder, to record `n` more steps (passes or copies) on: within this module only,
+    /// after [`Enc::uses`] on every pooled image. Every step counts towards the batch, not only
+    /// `dispatch_ext`'s: each costs command buffers, and the share `submit` takes of the
+    /// device's budget is sized by this count (#2746). Work that would overfill the batch is
+    /// submitted first.
+    fn steps(&mut self, n: usize) -> &mut wgpu::CommandEncoder {
+        if self.pending > 0 && self.pending.saturating_add(n) > Self::BATCH {
+            self.submit();
+        }
+        self.pending = self.pending.saturating_add(n);
         self.encoder()
     }
 
-    /// The raw encoder: within this module only, after [`Enc::uses`] on every pooled image.
+    /// The raw encoder, uncounted: only [`Enc::steps`] calls it.
     fn encoder(&mut self) -> &mut wgpu::CommandEncoder {
         let g = self.g;
         &mut self
             .enc
             .get_or_insert_with(|| {
+                // Register only after creation succeeds: a driver panic must not leave an
+                // open pool id without an encoder that can close it.
+                let enc = g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") });
                 let id = g.pool.lock().map(|mut p| p.open()).unwrap_or(0);
-                (g.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("effectcraft") }), id)
+                (enc, id)
             })
             .0
     }
@@ -2087,9 +2153,8 @@ impl<'g> Enc<'g> {
             }
             pass.dispatch_workgroups(groups.0.max(1), groups.1.max(1), 1);
         }
-        self.pending += 1;
         // Keep command buffers (and the transient textures they hold) bounded.
-        if self.pending >= 256 {
+        if self.pending >= Self::BATCH {
             self.submit();
         }
     }
@@ -2098,6 +2163,13 @@ impl<'g> Enc<'g> {
     pub fn pixels(&mut self, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, out: &GpuImage, data: Option<&wgpu::Buffer>) {
         let groups = (out.width.div_ceil(16), out.height.div_ceil(16));
         self.dispatch(entry, p, KernelImages { src, aux, out }, data, groups);
+    }
+
+    /// A colour kernel with dispatch-specific data in group 0 and immutable LUT tables in group 1.
+    pub(crate) fn color_pixels(&mut self, entry: &str, p: &Params, src: &GpuImage, out: &GpuImage, data: &wgpu::Buffer, tables: Option<&wgpu::Buffer>) {
+        let dummy = &self.g.dummy_buf;
+        let groups = (out.width.div_ceil(16), out.height.div_ceil(16));
+        self.dispatch_ext(entry, p, KernelImages { src, aux: None, out }, Some(data), groups, Some([tables.unwrap_or(dummy), dummy, dummy, dummy]));
     }
 
     /// Copy `src` into a larger zeroed image at (`x`, `y`) (Buf::pad).
@@ -2135,8 +2207,18 @@ impl<'g> Enc<'g> {
 
     /// Submit recorded work.
     pub fn submit(&mut self) {
+        let queue = &self.g.queue;
+        self.submit_with(|enc| queue.submit([enc.finish()]));
+    }
+
+    /// Closing the pool record must also happen when finishing or submitting commands panics.
+    /// Otherwise the removed encoder can never release the textures waiting behind its id.
+    pub(crate) fn submit_with(&mut self, submit: impl FnOnce(wgpu::CommandEncoder) -> wgpu::SubmissionIndex) {
         if let Some((enc, id)) = self.enc.take() {
-            self.last_submit = Some(self.g.queue.submit([enc.finish()]));
+            // Finishing creates the batch's command buffers: wait for room on the device, or
+            // the workers' batches together pass Metal's limit and the device is lost (#2746).
+            let _share = self.g.command_budget.take(self.pending);
+            self.last_submit = self.g.readbacks.run_device(|| submit(enc)).ok();
             if let Ok(mut p) = self.g.pool.lock() {
                 p.close(id);
             }
@@ -2165,7 +2247,13 @@ impl<'g> Enc<'g> {
         if let Ok(mut p) = self.g.pool.lock() {
             p.flush_owned(self.owner);
         }
-        let idx = self.last_submit.take().unwrap_or_else(|| self.g.queue.submit([]));
+        let idx = match self.last_submit.take() {
+            Some(idx) => idx,
+            None => {
+                let Ok(idx) = self.g.readbacks.run_device(|| self.g.queue.submit([])) else { return };
+                idx
+            }
+        };
         self.g.poll_wait(idx, self.g.memcap.wait_timeout());
         self.g.memcap.record_wait(self.g.allocated_bytes(), self.g.kept_bytes(self.owner, None));
     }
@@ -2232,7 +2320,7 @@ impl<'g> Enc<'g> {
                 mapped_at_creation: false,
             })
         });
-        self.encoder().copy_texture_to_buffer(
+        self.steps(1).copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -2284,7 +2372,7 @@ impl<'g> Enc<'g> {
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.encoder().copy_texture_to_buffer(
+        self.steps(1).copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyBufferInfo { buffer: &buf, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(padded), rows_per_image: Some(h) } },
             wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
@@ -2337,7 +2425,7 @@ impl<'g> Enc<'g> {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        self.encoder().copy_texture_to_buffer(
+        self.steps(1).copy_texture_to_buffer(
             wgpu::TexelCopyTextureInfo { texture: &img.texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
             wgpu::TexelCopyBufferInfo {
                 buffer: &buf,
@@ -2378,7 +2466,7 @@ impl<'g> Enc<'g> {
         for l in 1..levels {
             steps.push((&g.display_mip, level(l - 1), level(l), (img.width >> l).max(1), (img.height >> l).max(1)));
         }
-        let enc = self.encoder();
+        let enc = self.steps(steps.len());
         for (pipeline, src, dst, w, h) in &steps {
             let bg = g.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: None,
@@ -2400,6 +2488,25 @@ impl<'g> Enc<'g> {
 /// Mip levels of a full chain for a `w × h` texture (down to 1 × 1).
 pub(crate) fn mip_levels(w: u32, h: u32) -> u32 {
     u32::BITS - w.max(h).max(1).leading_zeros()
+}
+
+/// Map `buffer` for reading under `ticket`, sharing one [`crate::readback::Mapping`] guard
+/// between the callback and the caller. The callback completes the ticket with a failed map,
+/// gives up when a timeout already cancelled the map, unmaps when nobody waits any more, and
+/// otherwise completes the ticket with `on_mapped` (which owns unmapping from then on, through
+/// the guard it is given).
+fn map_for_read(
+    buffer: &wgpu::Buffer,
+    ticket: crate::readback::Ticket,
+    on_mapped: impl FnOnce(&wgpu::Buffer, &crate::readback::Mapping) -> Result<Vec<u8>, String> + wgpu::WasmNotSend + 'static,
+) -> Arc<crate::readback::Mapping> {
+    let mapping = Arc::new(crate::readback::Mapping::new());
+    let b = buffer.clone();
+    let callback_mapping = Arc::clone(&mapping);
+    buffer.map_async(wgpu::MapMode::Read, .., move |r| {
+        crate::readback::finish_map(r, &callback_mapping, ticket, || b.unmap(), || on_mapped(&b, &callback_mapping));
+    });
+    mapping
 }
 
 #[cfg(test)]

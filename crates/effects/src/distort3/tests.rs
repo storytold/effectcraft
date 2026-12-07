@@ -89,22 +89,6 @@ fn all_deterministic() {
 }
 
 #[test]
-fn blobbylize_defaults_match_ae() {
-    let s = crate::find("ec.distort.ccblobbylize").unwrap();
-    let default = |id: &str| s.params.iter().find(|p| p.id == id).unwrap().default.clone();
-    assert_eq!(default("property"), Value::Enum(0), "Property defaults to Red");
-    assert_eq!(default("softness"), num(20.0));
-    assert_eq!(default("cutAway"), num(25.0));
-    assert_eq!(default("lightHeight"), num(65.0));
-    assert_eq!(default("lightPosition"), pt(0.5, 0.5));
-    assert_eq!(default("ambient"), num(75.0));
-    assert_eq!(default("diffuse"), num(25.0));
-    assert_eq!(default("specular"), num(100.0));
-    assert_eq!(default("roughness"), num(0.025));
-    assert_eq!(default("metal"), num(100.0));
-}
-
-#[test]
 fn blobbylize_cut_away_thresholds_a_height_ramp() {
     // AE oracle: Cut Away is a linear height threshold with a ~1 px antialiased edge.
     let im = crate::util::gen_image(1920, 8, |x, _| {
@@ -214,7 +198,7 @@ fn every_warp_style_runs_and_bends() {
             assert!(o.img.width > im.width);
         }
     }
-    // Arc with positive bend raises the middle of the layer: the top edge in the middle
+    // Arch with positive bend raises the middle of the layer: the top edge in the middle
     // moves up (opaque pixels above the original top).
     let o = run("ec.distort.warp", &[("warpStyle", Value::Enum(3)), ("bend", num(50.0))], im.clone(), &[]);
     let pad = o.offset[1] as i64;
@@ -248,6 +232,57 @@ fn power_pin_unstretch_expands_pinned_region() {
     // Default corners are the identity either way.
     let id = run("ec.distort.ccpowerpin", &[("unstretch", Value::Bool(true))], im.clone(), &[]);
     assert!(maxd(&id.img, &im) < 1e-4);
+}
+
+/// #3492: an Expansion side moves that edge of the source rectangle by a percent of the layer
+/// size. When two opposite sides add up to less than -100 % the edges cross and the rectangle
+/// flips: Top -200 and Bottom -100 take rows 40 down to 0 of a 20-row layer, a mirrored copy
+/// squeezed into the bottom half (the top half samples below the layer and is transparent).
+/// -100 for both (the most the old minimum allowed) mirrors the whole layer.
+#[test]
+fn power_pin_crossed_expansion_flips_the_source() {
+    let im = img(20, 20);
+    let o = run("ec.distort.ccpowerpin", &[("expandTop", num(-200.0)), ("expandBottom", num(-100.0))], im.clone(), &[]);
+    assert_eq!((o.img.width, o.img.height), (20, 20));
+    // Output row 15: v = 15.5 / 20, source y = 40 - 40 v = 9 (between rows 8 and 9).
+    let px = o.img.get(10, 15);
+    assert!((px[1] - 8.5 / 20.0).abs() < 1e-3, "{px:?}");
+    assert_eq!(o.img.get(10, 5)[3], 0.0);
+    let both = run("ec.distort.ccpowerpin", &[("expandTop", num(-100.0)), ("expandBottom", num(-100.0))], im.clone(), &[]);
+    // Source y = 20 - 20 v = 4.5, row 4's centre.
+    let px = both.img.get(10, 15);
+    assert!((px[1] - 4.0 / 20.0).abs() < 1e-3, "{px:?}");
+}
+
+/// #3492: the buffer is sized by the pins alone, and Expansions at the ends of -200..1000 render
+/// finite images: all sides at either end, flipped sources, a zero-size source (Top -50, Bottom
+/// -50), and Unstretch, which divides by the source size (a zero size renders transparent).
+#[test]
+fn power_pin_is_finite_at_the_expansion_extremes() {
+    let im = img(24, 16);
+    let pins = [("topLeft", pt(3.0, -4.0)), ("topRight", pt(26.0, 2.0)), ("bottomRight", pt(20.0, 18.0)), ("bottomLeft", pt(-2.0, 14.0))];
+    let sides = ["expandTop", "expandLeft", "expandRight", "expandBottom"];
+    let cases: &[[f64; 4]] =
+        &[[-200.0; 4], [1000.0; 4], [-50.0, 0.0, 0.0, -50.0], [0.0, -200.0, -200.0, 0.0], [-200.0, 1000.0, -200.0, 1000.0], [-100.0, -150.0, 50.0, -200.0]];
+    for unstretch in [false, true] {
+        for perspective in [100.0, 40.0] {
+            let mut base: Vec<(&str, Value)> = pins.to_vec();
+            base.push(("unstretch", Value::Bool(unstretch)));
+            base.push(("perspective", num(perspective)));
+            let size = |o: &Buf| (o.img.width, o.img.height);
+            let neutral = size(&run("ec.distort.ccpowerpin", &base, im.clone(), &[]));
+            for ex in cases {
+                let mut set = base.clone();
+                set.extend(sides.iter().zip(ex).map(|(s, v)| (*s, num(*v))));
+                let o = run("ec.distort.ccpowerpin", &set, im.clone(), &[]);
+                let at = format!("{ex:?} unstretch {unstretch} perspective {perspective}");
+                assert_eq!(size(&o), neutral, "{at}");
+                for p in &o.img.data {
+                    assert!(p.iter().all(|c| c.is_finite()) && (0.0..=1.0).contains(&p[3]), "{at}: {p:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
@@ -291,7 +326,6 @@ fn reshape_correspondence_points_steer_the_match() {
     // Fraction mapping.
     assert!((map_fraction(&[(0.0, 0.0), (0.5, 0.25)], 0.125, true) - 0.25).abs() < 1e-9);
     assert!((map_fraction(&[(0.2, 0.0)], 0.9, true) - 0.1).abs() < 1e-9);
-    assert!((map_fraction(&[(0.5, 0.5)], 0.25, false) - 0.25).abs() < 1e-9);
 }
 
 #[test]

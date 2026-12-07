@@ -27,7 +27,7 @@
 //! Where EffectCraft has entries After Effects lacks, After Effects' entries keep their order and
 //! the others get a fixed place. File ▸ Import: the project imports sit together where After
 //! Effects has Adobe Premiere Pro Project…, in alphabetical order and named in full (Adobe After
-//! Effects Project…, Adobe Premiere Pro Project…, EffectCraft Project…); the formats only
+//! Effects Project…, EffectCraft Project…, Timeline Interchange File…); the formats only
 //! EffectCraft imports follow a separator at the end, in alphabetical order (#3103).
 
 use std::sync::OnceLock;
@@ -320,6 +320,7 @@ pub fn checked(s: &Session, command: &str, params: &Value) -> Option<bool> {
     let layer = s.state.selected_layers.first().and_then(|l| comp.layer(*l));
     let pstr = |k: &str| params.get(k).and_then(Value::as_str);
     match command {
+        "path.toggleClosed" => crate::cmd::paths::selected_paths_closed(s),
         "layer.setBlendMode" => {
             let want = effectcraft_color::BlendMode::from_name(pstr("mode")?)?;
             Some(layer?.blend_mode == want)
@@ -584,8 +585,8 @@ File
     File... | file.import
     Multiple Files... | file.importMultiple
     Adobe After Effects Project... | file.importAep
-    Adobe Premiere Pro Project... | file.importTimeline
     EffectCraft Project... | file.importProject
+    Timeline Interchange File... | file.importTimeline
     Vanishing Point (.vpe)... | file.importVanishingPoint
     Placeholder... | file.importPlaceholder
     Solid... | file.importSolid
@@ -829,7 +830,7 @@ Layer
     Hide Locked Masks | layer.mask.hideLocked
   Mask and Shape Path
     RotoBezier | path.rotoBezier
-    Closed | mask.setClosed
+    Closed | path.toggleClosed
     Convert To Bezier Path | path.convertToBezier
     Set First Vertex | path.setFirstVertex
     Free Transform Points | path.freeTransform
