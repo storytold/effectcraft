@@ -750,7 +750,8 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     fn doctests_build_like_the_tests_and_run_only_the_selection() {
         // nextest: the workspace build, filtered by the doctest names' path prefix
         let args = args_of(&test_plan(&["effectcraft", "effectcraft-time"], &["apps/effectcraft", "crates/time"], true, true).doctest_command(false));
-        assert_eq!(args, ["test", "--workspace", "--doc", "--no-fail-fast", "--", "apps/effectcraft/", "crates/time/"]);
+        let (apps, time) = (format!("apps{s}effectcraft{s}", s = std::path::MAIN_SEPARATOR), format!("crates{s}time{s}", s = std::path::MAIN_SEPARATOR));
+        assert_eq!(args, ["test", "--workspace", "--doc", "--no-fail-fast", "--", apps.as_str(), time.as_str()]);
         // cargo test builds and runs the selection itself
         let args = args_of(&test_plan(&["effectcraft-time"], &["crates/time"], false, true).doctest_command(false));
         assert_eq!(args, ["test", "-p", "effectcraft-time", "--doc", "--no-fail-fast"]);

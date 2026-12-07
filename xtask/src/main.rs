@@ -573,7 +573,9 @@ impl TestPlan {
             c.args(["--message-format", JSON_MESSAGES]);
         }
         if self.nextest && !self.packages.is_empty() {
-            c.arg("--").args(self.dirs.iter().map(|d| format!("{d}/")));
+            // rustdoc names a doctest with its file's path in the platform's separator
+            let sep = std::path::MAIN_SEPARATOR_STR;
+            c.arg("--").args(self.dirs.iter().map(|d| format!("{}{sep}", d.replace('/', sep))));
         }
         c
     }
@@ -660,14 +662,20 @@ fn run_recorded(cmd: &mut Command, record: Option<&std::path::Path>) -> Result<(
 fn run_recording(cmd: &mut Command, record: &std::path::Path) -> Result<(), String> {
     use std::io::{BufRead, Write};
     eprintln!("$ {cmd:?}");
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(record).map_err(|e| format!("{}: {e}", record.display()))?;
+    let mut file = match std::fs::OpenOptions::new().create(true).append(true).open(record) {
+        Ok(f) => Some(f),
+        Err(e) => {
+            eprintln!("ci: opening {} failed, its units are not recorded: {e}", record.display());
+            None
+        }
+    };
     let mut child = cmd.stdout(std::process::Stdio::piped()).spawn().map_err(|e| e.to_string())?;
     let mut unrecorded = None;
     if let Some(out) = child.stdout.take() {
         let mut stdout = std::io::stdout().lock();
         for line in std::io::BufReader::new(out).split(b'\n').map_while(Result::ok) {
             let r = if line.starts_with(br#"{"reason":"#) {
-                file.write_all(&line).and_then(|()| file.write_all(b"\n"))
+                file.as_mut().map_or(Ok(()), |f| f.write_all(&line).and_then(|()| f.write_all(b"\n")))
             } else {
                 stdout.write_all(&line).and_then(|()| stdout.write_all(b"\n"))
             };
@@ -866,6 +874,16 @@ mod serve_tests {
 
 #[cfg(all(test, unix))]
 mod record_tests {
+    #[test]
+    fn a_unit_record_that_cannot_open_warns_and_the_command_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let record = dir.path().join("missing").join("units.jsonl");
+        let marker = dir.path().join("ran");
+        super::run_recording(std::process::Command::new("sh").args(["-c", r#"touch "$0""#]).arg(&marker), &record).unwrap();
+        assert!(marker.exists());
+        assert!(!record.exists());
+    }
+
     #[test]
     fn a_unit_record_keeps_cargo_messages_and_appends() {
         let dir = tempfile::tempdir().unwrap();
