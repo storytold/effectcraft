@@ -22,6 +22,9 @@
 //! - `test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]`: each package's nextest test
 //!   count and runtime against `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI,
 //!   and its lint part checks that the file parses.
+//! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
+//!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
+//!   (`red_check.rs`, docs/testing.md).
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -31,6 +34,7 @@ mod bench;
 mod ico;
 mod lock_patches;
 mod pdf_deps;
+mod red_check;
 mod test_budget;
 mod version;
 
@@ -853,6 +857,7 @@ fn main() -> ExitCode {
         "audio-backend" => audio_backend(),
         "test-budget" => test_budget::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
+        "red-check" => return red_check::main(&std::env::args().skip(2).collect::<Vec<_>>()),
         "bench" => bench::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ico" => {
             let rest: Vec<String> = std::env::args().skip(2).collect();
@@ -862,7 +867,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--profile NAME] [--base REV] [--write [--report-only]]|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
