@@ -120,10 +120,17 @@ jobs:
           PER_JOB: ${{ inputs.per-job || '200' }}
         run: |
           set -euo pipefail
+          check() {
+            [[ $2 =~ ^[1-9][0-9]*$ ]] || { echo "::error::Input $1 must be a whole number of at least 1, not '$2'"; exit 1; }
+          }
+          check jobs "$JOBS"
+          check per-job "$PER_JOB"
           args=()
           IFS=, read -ra names <<< "$PACKAGES"
           for name in "${names[@]}"; do args+=(--package "$name"); done
-          total=$(cargo mutants --list --in-diff mutants.diff "${args[@]}" | grep -c . || true)
+          # A failed listing fails the step; only grep's no-match exit (no mutants) is allowed.
+          list=$(cargo mutants --list --in-diff mutants.diff "${args[@]}")
+          total=$(printf '%s\n' "$list" | grep -c . || true)
           # A small diff runs in one job; a large one in JOBS jobs over the first of its slices.
           slices=$(( (total + PER_JOB - 1) / PER_JOB ))
           slices=$(( slices < 1 ? 1 : slices ))
@@ -146,8 +153,8 @@ jobs:
     needs: plan
     if: needs.plan.outputs.packages != '' && needs.plan.outputs.total != '0'
     runs-on: ubuntu-24.04
-    # GitHub-hosted jobs stop at 6 hours; the shard stops itself a few minutes earlier, so its
-    # finished mutants are still uploaded.
+    # GitHub-hosted jobs stop at 6 hours. The shard's cargo mutants stops 20 minutes before that,
+    # counted from the job's first step (setup included), so its finished mutants are uploaded.
     timeout-minutes: 360
     strategy:
       fail-fast: false
@@ -157,6 +164,9 @@ jobs:
       CARGO_TERM_COLOR: always
       CARGO_INCREMENTAL: 0
     steps:
+      - name: Start time
+        run: echo "JOB_START=$(date +%s)" >> "$GITHUB_ENV"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -184,26 +194,46 @@ jobs:
           cache-key: aep-corpus
           cache-key-files: crates/aep/tests/fixtures/corpus.lock
 
-      # In place, so the restored build is reused; one mutant at a time. No baseline: the CI gate
-      # already ran these tests on the same commit. A test run longer than --timeout counts the
-      # mutant as timed out (usually a mutant that loops). Exit 2 (missed) and 3 (timeout) are
-      # results; anything else is an error.
+      # In place, so the restored build is reused; one mutant at a time. A test run longer than
+      # --timeout counts the mutant as timed out (usually a mutant that loops).
+      #
+      # Baseline: the weekly and labelled runs skip it, because the CI gate ran these tests on the
+      # same commit (all of them on main, the affected packages on a PR); if that gate failed, a
+      # mutant whose tests fail anyway counts as caught. A manual run may name a ref that never
+      # had CI, so it runs the baseline first, and a failing baseline fails the job.
+      #
+      # Exit codes: 2 (missed) and 3 (timeout) are results. 124 (or 137 if the interrupt did not
+      # stop it within 5 minutes) is the time budget stopping it: the mutants finished so far are
+      # kept and the summary marks the shard as stopped. 130 is cargo mutants interrupted by a
+      # SIGINT from outside, a cancelled run; it still uploads what finished. Anything else is an
+      # error.
       - name: cargo mutants
         env:
           PACKAGES: ${{ needs.plan.outputs.packages }}
           SHARD: ${{ matrix.shard }}
           SLICES: ${{ needs.plan.outputs.slices }}
+          BASELINE: ${{ github.event_name == 'workflow_dispatch' && 'run' || 'skip' }}
         run: |
           set -uo pipefail
           packages=()
           IFS=, read -ra names <<< "$PACKAGES"
           for name in "${names[@]}"; do packages+=(--package "$name"); done
-          timeout --signal=INT 350m cargo mutants --in-place --no-shuffle --baseline=skip \
-            --in-diff mutants.diff "${packages[@]}" --test-tool nextest \
+          # 360 minutes from the job's start, less 20: 5 for the interrupt to take effect and the
+          # rest for the upload.
+          budget=$(( 340 * 60 - ($(date +%s) - JOB_START) ))
+          echo "Time budget: $(( budget / 60 )) min"
+          timeout --signal=INT --kill-after=5m "${budget}s" cargo mutants --in-place --no-shuffle \
+            --baseline="$BASELINE" --in-diff mutants.diff "${packages[@]}" --test-tool nextest \
             --shard "$SHARD/$SLICES" --sharding round-robin --timeout 300
           status=$?
           echo "cargo mutants exited with $status"
-          case $status in 0|2|3|124|130) ;; *) exit "$status" ;; esac
+          case $status in
+            0|2|3|130) ;;
+            124|137)
+              echo "::warning::Shard $SHARD stopped at its time budget; the mutants it finished are uploaded"
+              mkdir -p mutants.out && echo "$status" > mutants.out/stopped ;;
+            *) exit "$status" ;;
+          esac
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
@@ -229,23 +259,44 @@ jobs:
           PACKAGES: ${{ needs.plan.outputs.packages }}
           TOTAL: ${{ needs.plan.outputs.total }}
           SLICES: ${{ needs.plan.outputs.slices }}
+          SHARDS: ${{ needs.plan.outputs.shards }}
         run: |
           set -euo pipefail
           count() { cat mutants-out-*/"$1" 2>/dev/null | grep -c . || true; }
+          caught=$(count caught.txt) missed=$(count missed.txt) timeout=$(count timeout.txt) unviable=$(count unviable.txt)
+          tested=$(( caught + missed + timeout + unviable ))
+          shards=$(python3 -c 'import json, sys; print(" ".join(map(str, json.loads(sys.argv[1]))))' "$SHARDS")
+          absent=() stopped=()
+          for k in $shards; do
+            if [ ! -d "mutants-out-$k" ]; then absent+=("$k");
+            elif [ -f "mutants-out-$k/stopped" ]; then stopped+=("$k"); fi
+          done
+          shown=200
           {
             echo "## Mutants"
             echo
             echo "Packages: \`$PACKAGES\`"
             echo
-            echo "$TOTAL mutants in the diff, dealt into $SLICES slices; this run tested the first $(find . -maxdepth 1 -name 'mutants-out-*' | wc -l) (outcomes below)."
+            echo "$TOTAL mutants in the diff, dealt into $SLICES slices; jobs ran slices ${shards// /, }."
+            echo "Tested: $tested of $TOTAL ($(( tested * 100 / TOTAL )) %)."
+            if [ ${#stopped[@]} -gt 0 ]; then
+              echo "Stopped at the time budget before the end of their slice: ${stopped[*]}."
+            fi
+            if [ ${#absent[@]} -gt 0 ]; then
+              echo "No results uploaded (the job failed before its upload): ${absent[*]}."
+            fi
             echo
             echo "| caught | missed | timeout | unviable |"
             echo "|---|---|---|---|"
-            echo "| $(count caught.txt) | $(count missed.txt) | $(count timeout.txt) | $(count unviable.txt) |"
+            echo "| $caught | $missed | $timeout | $unviable |"
             echo
             echo "Missed mutants mark changed code no test checks:"
             echo
             echo '```'
-            cat mutants-out-*/missed.txt 2>/dev/null | sort | head -200 || true
+            cat mutants-out-*/missed.txt 2>/dev/null | sort | head -"$shown" || true
             echo '```'
+            if [ "$missed" -gt "$shown" ]; then
+              echo
+              echo "$(( missed - shown )) more not shown; all are in missed.txt in the mutants-out-* artifacts."
+            fi
           } >> "$GITHUB_STEP_SUMMARY"
