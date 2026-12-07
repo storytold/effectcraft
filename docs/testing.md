@@ -34,7 +34,8 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI adapter tests, and the ui-egui tests that use `gpu_test` (`.wgpu()`, `wgpu_setup`,
+CLI adapter tests, the ui-egui lib unit tests the filter names (`display_gpu::tests` and two
+`frames::tests`), and the ui-egui tests that use `gpu_test` (`.wgpu()`, `wgpu_setup`,
 `Gpu::headless`, `render_serialized`). Their process-local mutexes cannot coordinate nextest's
 separate processes; competing software devices can time out during readback. A ui-egui `it` test
 that can make a device (even only when a snapshot variable is set, or `#[ignore]`d) goes in that

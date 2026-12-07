@@ -11,12 +11,13 @@ gpu = { max-threads = 1 }
 # `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`); plain harnesses stay on the CPU.
 # Modules that are mostly plain harnesses name only their device-making tests, counting those that
 # render only when a snapshot variable is set or that are #[ignore]d.
-# `gpu_test::lock` fails a test that takes it outside this group, so a missed one fails at once.
+# `gpu_test::lock` fails a test that takes it outside this group, so for the tests that take it
+# (the device tests do), a missed one fails at once.
 [[profile.default.overrides]]
 filter = '''
 package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))
 | (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu::tests::|frames::tests::(the_accountant_trims_only_frames_in_ram|gpu_worker_routes_admit_display_readback_and_auto_effects)$)/))
-| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_gpu|ui_graph_theme|ui_guide_layers|ui_marker_names|ui_media_browser_cache|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_theme_favorites|ui_visual_review|ui_web_job_gpu)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_gpu|ui_graph_theme|ui_guide_layers|ui_marker_names|ui_media_browser_cache|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_visual_review|ui_web_job_gpu)::/))
 | (binary_id(=effectcraft-ui-egui::it) & (
     test(/^ui_3d::snapshot$/)
   | test(/^ui_blank_context_menus::(project_blank_menu_creates_a_folder_and_undo_restores_the_project|timeline_blank_outline_and_time_graph_|timeline_parametric_shape_path_menu_converts_to_bezier|context_menu_rows_leave_no_gap_between_them|layer_context_menu_adds_a_layer_marker)/)
@@ -26,10 +27,11 @@ package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli)
   | test(/^ui_layer_source_picker::snapshot_source_dropdown_open_and_chosen/)
   | test(/^ui_media_browser_copy_path::file_folder_and_virtual_paths_copy_from_the_context_menu_without_document_changes/)
   | test(/^ui_menus::relink_is_reachable_through_the_dependencies_menu/)
-  | test(/^ui_panels::(saved_workspaces_persist_across_sessions|panels_snapshot)/)
+  | test(/^ui_panels::panels_snapshot/)
   | test(/^ui_script_console::script_console_snapshot/)
   | test(/^ui_scriptui::on_draw_concave_fills_and_images_render/)
   | test(/^ui_tabs::tab_drag_snapshot/)
+  | test(/^ui_theme_favorites::star_controls_save_and_favorite_menu_selects_the_family/)
   | test(/^ui_viewer::(shape_drag_ghost_|a_layer_drag_moves_the_picture_while_the_button_is_down)/)
   | test(/^ui_viewers::viewers_snapshot/)
   | test(/^ui_web_gpu_storage::gpu_worker_renders_effect_frames_and_the_disk_cache_survives_a_reload/)
