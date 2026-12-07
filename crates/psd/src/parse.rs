@@ -1,6 +1,6 @@
 use super::limits::{Error, Result};
 use super::model::{Adjustment, ChannelInfo, ColorMode, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Rect, Section, SubPath, TextInfo, VectorMask};
-use super::{Psd, descriptor, engine_data, placed};
+use super::{Psd, descriptor, engine_data};
 use std::sync::Arc;
 
 /// Whether `bytes` start like a Photoshop document.
@@ -225,12 +225,11 @@ impl Psd {
                 l.adjustment = Some(Adjustment::Other(String::from_utf8_lossy(key).into_owned()));
             }
             b"SoLd" | b"SoLE" => {
-                l.smart_object = Some(placed::from_craft_smart(
-                    craft_psd::smart::SmartObject::from_placed_layer_data_with_limits(b, crate::descriptor::PARSE_LIMITS).map_err(|e| error(&e))?,
-                ));
+                l.smart_object =
+                    Some(craft_psd::smart::SmartObject::from_placed_layer_data_with_limits(b, crate::descriptor::PARSE_LIMITS).map_err(|e| error(&e))?);
             }
             b"PlLd" if l.smart_object.is_none() => {
-                l.smart_object = Some(placed::from_craft_smart(craft_psd::smart::SmartObject::from_placed_layer(b).map_err(|e| error(&e))?));
+                l.smart_object = Some(craft_psd::smart::SmartObject::from_placed_layer(b).map_err(|e| error(&e))?);
             }
             b"vmsk" | b"vsms" => {
                 let block = craft_psd::path::VectorMaskBlock::from_bytes(b).map_err(|e| error(&e))?;
