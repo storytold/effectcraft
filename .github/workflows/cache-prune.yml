@@ -22,8 +22,13 @@ concurrency:
 jobs:
   cache-prune:
     name: cache prune
-    # A fork's pull request from a branch named main also matches `branches`.
-    if: github.event.workflow_run.event != 'pull_request'
+    # A fork's pull request from a branch named main also matches `branches`: only this repository's own
+    # main-line runs prune.
+    if: >-
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.event == 'push' ||
+       github.event.workflow_run.event == 'schedule' ||
+       github.event.workflow_run.event == 'workflow_dispatch')
     timeout-minutes: 10
     runs-on: ubuntu-24.04
     permissions:
