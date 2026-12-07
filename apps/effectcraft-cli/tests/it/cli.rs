@@ -1144,21 +1144,27 @@ solid.property("ADBE Transform Group").property("ADBE Opacity").addToMotionGraph
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `WGPU_ADAPTER_NAME` that matches nothing is a clean `--gpu` error listing the adapters
-/// found (wgpu's own helper panics). Read once per process, hence a subprocess.
-#[test]
-fn gpu_adapter_name_mismatch_is_a_clean_error() {
-    let out = bin()
-        .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("nomatch.png").to_str().unwrap(), "--json"])
-        .env("WGPU_ADAPTER_NAME", "NoSuchAdapter-xyz")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
-    let e = v["error"].as_str().unwrap();
-    assert!(e.contains("WGPU_ADAPTER_NAME=\"NoSuchAdapter-xyz\""), "{e}");
-    assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
+/// Tests that make a GPU adapter, in their own module so the nextest `gpu` group can pick them
+/// by module (.config/nextest.toml).
+mod gpu_adapter {
+    use super::*;
+
+    /// `WGPU_ADAPTER_NAME` that matches nothing is a clean `--gpu` error listing the adapters
+    /// found (wgpu's own helper panics). Read once per process, hence a subprocess.
+    #[test]
+    fn gpu_adapter_name_mismatch_is_a_clean_error() {
+        let out = bin()
+            .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("nomatch.png").to_str().unwrap(), "--json"])
+            .env("WGPU_ADAPTER_NAME", "NoSuchAdapter-xyz")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "stdout: {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("WGPU_ADAPTER_NAME=\"NoSuchAdapter-xyz\""), "{e}");
+        assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
+    }
 }
 
 fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
