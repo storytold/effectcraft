@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
+use crate::Leg;
+
 /// A workspace package, as far as change mapping cares.
 #[derive(Debug, Clone, Default)]
 pub struct Pkg {
@@ -281,9 +283,10 @@ fn first_few(files: &[String]) -> String {
     s
 }
 
-/// One CI step: label and the cargo invocation (None = an in-process check).
+/// One CI step: label, the CI leg that runs it, and the cargo invocation (None = an in-process check).
 struct Step {
     label: String,
+    leg: Leg,
     cmd: Option<Command>,
     check: Option<Box<dyn Fn() -> Result<(), String>>>,
 }
@@ -304,25 +307,40 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
 }
 
 fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
-    let mut v = vec![Step { label: "fmt".into(), cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
+    let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
-        v.push(Step { label: "audio backend".into(), cmd: None, check: Some(Box::new(crate::audio_backend)) });
+        v.push(Step { label: "audio backend".into(), leg: Leg::Both, cmd: None, check: Some(Box::new(crate::audio_backend)) });
         let n = aff.len();
-        v.push(Step { label: format!("clippy ({n})"), cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])), check: None });
+        v.push(Step {
+            label: format!("clippy ({n})"),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])),
+            check: None,
+        });
         let (has_lib, doctests) = test_targets(plan, pkgs);
         let selected: Vec<String> = aff.iter().map(|p| p.to_string()).collect();
-        v.push(Step { label: format!("tests ({n})"), cmd: None, check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))) });
+        v.push(Step {
+            label: format!("tests ({n})"),
+            leg: Leg::Tests,
+            cmd: None,
+            check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))),
+        });
     }
-    v.push(Step { label: "pdf-deps".into(), cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
-    v.push(Step { label: "lock-patches".into(), cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
-    v.push(Step { label: "layers".into(), cmd: None, check: Some(Box::new(crate::layers)) });
+    v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
+    v.push(Step { label: "lock-patches".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
+    v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)) });
     if plan.assets {
-        v.push(Step { label: "assets".into(), cmd: None, check: Some(Box::new(crate::assets)) });
+        v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)) });
     }
     let wasm: Vec<&String> = aff.iter().copied().filter(|a| crate::layer_of(a).is_some_and(|l| l <= 4) || crate::WEB_CRATES.contains(&a.as_str())).collect();
     if !wasm.is_empty() {
-        v.push(Step { label: format!("wasm ({})", wasm.len()), cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])), check: None });
+        v.push(Step {
+            label: format!("wasm ({})", wasm.len()),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])),
+            check: None,
+        });
     }
     v
 }
@@ -370,9 +388,11 @@ pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
     let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    let steps: Vec<Step> = steps(&plan, &pkgs, nextest).into_iter().filter(|s| part.runs(&s.label)).collect();
+    let steps: Vec<Step> = steps(&plan, &pkgs, nextest).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
-    println!("  steps: {}{}", labels.join(", "), if plan.assets { "" } else { " (assets skipped: no asset changes)" });
+    // Only a part that runs lint steps would have run the assets check.
+    let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
+    println!("  steps: {}{assets_note}", labels.join(", "));
     if dry {
         return Ok(());
     }
@@ -765,10 +785,10 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         // without nextest: one cargo test step; an asset change adds the assets check
         let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
-        // --lint and --tests split the steps between them; together they are every step
-        let lint: Vec<String> = labels(&s).into_iter().filter(|l| crate::Part::Lint.runs(l)).collect();
-        let tests: Vec<String> = labels(&s).into_iter().filter(|l| crate::Part::Tests.runs(l)).collect();
-        assert_eq!(tests, ["audio backend", "tests (7)"]);
-        assert!(lint.iter().all(|l| !tests.contains(l)) && lint.len() + tests.len() == s.len());
+        // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
+        let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
+        assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
+        assert_eq!(part(crate::Part::Lint), ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "assets", "wasm (5)"]);
+        assert_eq!(part(crate::Part::All), labels(&s));
     }
 }

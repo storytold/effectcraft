@@ -1,9 +1,9 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions. Every night the gate runs a cold build:
-# the safety net for the workspace crates it keeps between runs (`cache-workspace-crates`), and a
-# fresh start for that cache entry.
+# Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
+# main runs `cargo xtask ci`; a pull request runs `cargo xtask ci --affected` unless it is labelled
+# `full-ci`. Every night the gate runs a cold build: the safety net for the workspace crates it
+# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
     branches: [main]
