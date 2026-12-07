@@ -8,30 +8,13 @@ use effectcraft_render::FxStep;
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::GPU_EFFECTS`,
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
 /// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
     id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
 
-const DIRECT: &[&str] = &[
-    "ec.blur.gaussian",
-    "ec.blur.fastbox",
-    "ec.blur.directional",
-    "ec.stylize.glow",
-    "ec.perspective.dropshadow",
-    "ec.distort.transform",
-    "ec.color.curves",
-    "ec.color.huesaturation",
-    "ec.color.levels",
-    "ec.channel.invert",
-    "ec.noise.fractal",
-    "ec.color.tint",
-    "ec.color.brightnesscontrast",
-    "ec.color.exposure",
-    "ec.generate.fill",
-    "ec.generate.gradientramp",
-];
+const DIRECT: &[&str] = effectcraft_effects::gpu_ids::DIRECT;
 
 type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
 

@@ -40,39 +40,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.stylize.posterize",
-    "ec.stylize.threshold",
-    "ec.stylize.ccthreshold",
-    "ec.stylize.ccthresholdrgb",
-    "ec.stylize.strobe",
-    "ec.stylize.ccvignette",
-    "ec.stylize.scatter",
-    "ec.stylize.brushstrokes",
-    "ec.stylize.roughenedges",
-    "ec.stylize.texturize",
-    "ec.stylize.motiontile",
-    "ec.stylize.cckaleida",
-    "ec.stylize.ccrepetile",
-    "ec.distort.mirror",
-    "ec.distort.offset",
-    "ec.distort.polar",
-    "ec.distort.spherize",
-    "ec.distort.cornerpin",
-    "ec.distort.opticscompensation",
-    "ec.distort.magnify",
-    "ec.distort.ccslant",
-    "ec.distort.ccsmear",
-    "ec.distort.ccsplit",
-    "ec.distort.ccsplit2",
-    "ec.distort.cctiler",
-    "ec.distort.ccgriddler",
-    "ec.distort.liquify",
-    "ec.distort.twirllegacy",
-    "ec.distort.ccripplepulse",
-    "ec.distort.ccpowerpin",
-    "ec.distort.ccflomotion",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::STYLIZE;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
