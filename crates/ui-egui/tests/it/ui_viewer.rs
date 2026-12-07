@@ -1877,9 +1877,12 @@ fn puppet_pins(h: &mut Harness<'_, EffectcraftApp>, layer: u64) -> Vec<(String, 
 #[test]
 fn puppet_press_drag_on_the_art_places_and_drags_one_pin() {
     let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1.5 && (a[1] - b[1]).abs() < 1.5;
-    for (tool, kind, label) in
-        [(Tool::Puppet, "position", "Add Puppet Pin"), (Tool::PuppetStarch, "starch", "Add Starch Pin"), (Tool::PuppetBend, "bend", "Add Puppet Pin")]
-    {
+    for (tool, kind, label) in [
+        (Tool::Puppet, "position", "Add Puppet Pin"),
+        (Tool::PuppetStarch, "starch", "Add Starch Pin"),
+        (Tool::PuppetOverlap, "overlap", "Add Overlap Pin"),
+        (Tool::PuppetBend, "bend", "Add Puppet Pin"),
+    ] {
         let (mut h, id) = puppet_tool_harness(tool);
         let undo = h.state().session.history.undo.len();
         let (from, to) = (screen(&h, [300.0, 160.0]), screen(&h, [340.0, 200.0]));
