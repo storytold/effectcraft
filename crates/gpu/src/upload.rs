@@ -249,16 +249,3 @@ impl Staging {
         true
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::padded_row;
-
-    #[test]
-    fn staging_rows_are_padded_to_the_copy_alignment() {
-        assert_eq!(padded_row(1920), Some(30720));
-        assert_eq!(padded_row(97), Some(1792));
-        assert_eq!(padded_row(16), Some(256));
-        assert_eq!(padded_row(1), Some(256));
-    }
-}

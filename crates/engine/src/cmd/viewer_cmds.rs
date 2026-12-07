@@ -326,7 +326,7 @@ fn shape_layer_or_none(s: &Session) -> std::result::Result<(), String> {
     has_comp(s)
 }
 
-// ---------------------------------------------------------------- display colour, locked viewer
+// display colour, locked viewer
 
 /// View ▸ Use Display Color Management (toggle, or `value`).
 fn display_cm(s: &mut Session, p: &Value) -> Result<Value> {

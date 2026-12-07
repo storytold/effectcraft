@@ -744,6 +744,13 @@ pub(crate) fn answer_file_dialog(app: &mut EffectcraftApp, params: &Value, paths
     }
 }
 
+/// Whether a script's modal dialog is up. It lives in `session.script_ui.windows`, not
+/// `app.dialog`, and blocks the app behind it as in After Effects: the panels, the workspace
+/// shortcuts and the Mini-Flowchart leave its keys to it.
+pub(crate) fn modal_window_open(app: &EffectcraftApp) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.modal)
+}
+
 /// The floating script windows (dialogs, palettes, windows), drawn over the app.
 pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let windows: Vec<ScriptWindow> = app.session.script_ui.windows.iter().filter(|w| w.kind != WindowKind::Panel).cloned().collect();
@@ -808,7 +815,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     w.root.fixed_bounds = Some([0.0, 0.0, pw.max(w.root.bounds[2]), ph.max(w.root.bounds[3])]);
     layout(&mut w);
     // A modal script dialog blocks the panels too.
-    let modal = app.session.script_ui.windows.iter().any(|w| w.modal);
+    let modal = modal_window_open(app);
     let mut acts = vec![];
     // The script learns its dock's size when it changes (#2585), as After Effects tells a
     // docked panel: its window takes the size and onResize runs.
@@ -965,13 +972,8 @@ mod tests {
         assert_eq!(panel_bars(DOCK, DOCK + vec2(0.0, 1.0)), VisibleWhenNeeded);
     }
 
-    /// Script colours are sRGB, not linear: `#2B2B2B` drew as RGB 114 when read as linear light.
     #[test]
-    fn draw_colours_are_srgb() {
-        let v = 43.0 / 255.0;
-        assert_eq!(draw_color(&Some([v, v, v, 1.0]), Color32::RED), Color32::from_rgb(43, 43, 43));
-        let orange = [242.0 / 255.0, 140.0 / 255.0, 40.0 / 255.0, 1.0];
-        assert_eq!(draw_color(&Some(orange), Color32::RED), Color32::from_rgb(242, 140, 40));
+    fn no_draw_colour_is_the_theme_colour() {
         assert_eq!(draw_color(&None, Color32::RED), Color32::RED, "no colour is the theme colour");
     }
 

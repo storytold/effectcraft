@@ -14,13 +14,19 @@ pub(crate) struct AutoSave {
     manifest: Option<Value>,
 }
 
+/// The folder every `mcp --autosave` session keeps its checkpoints in, one subfolder each, under
+/// the settings folder `root` or the Auto-Save preferences' custom folder.
+pub fn base_folder(root: &Path, prefs: &Prefs) -> PathBuf {
+    if prefs.auto_save.location == "custom" && !prefs.auto_save.folder.trim().is_empty() {
+        PathBuf::from(prefs.auto_save.folder.trim()).join("MCP")
+    } else {
+        root.join(autosave::AUTOSAVE_FOLDER).join("MCP")
+    }
+}
+
 impl AutoSave {
     pub fn new(root: &Path, prefs: &Prefs) -> std::io::Result<Self> {
-        let base = if prefs.auto_save.location == "custom" && !prefs.auto_save.folder.trim().is_empty() {
-            PathBuf::from(prefs.auto_save.folder.trim()).join("MCP")
-        } else {
-            root.join(autosave::AUTOSAVE_FOLDER).join("MCP")
-        };
+        let base = base_folder(root, prefs);
         if base.to_str().is_none() {
             return Err(std::io::Error::other("the MCP auto-save folder must be valid UTF-8; set EFFECTCRAFT_CONFIG_DIR to a UTF-8 path"));
         }
