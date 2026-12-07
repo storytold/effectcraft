@@ -16,6 +16,8 @@
 //!   PDF dependency policy, lock patches, layers, assets, wasm. Everything builds in the dev profile.
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md.
+//! - `test-budget [--junit FILE] [--base REV] [--write [--report-only]]`: each package's nextest test count and runtime against
+//!   `.config/test-budget.toml` (`test_budget.rs`); `ci` runs it after nextest on Linux CI.
 //! - `bench [--bin CLI] [--quick] [--compare OLD.jsonl] …`: render benchmark of generated scenarios
 //!   (memory, CPU, wall time) into `target/bench/results.jsonl` (`bench.rs`, docs/testing.md).
 
@@ -25,6 +27,7 @@ mod bench;
 mod ico;
 mod lock_patches;
 mod pdf_deps;
+mod test_budget;
 mod version;
 
 use std::process::{Command, ExitCode};
@@ -501,7 +504,11 @@ fn tests_for(packages: &[String], nextest: bool, has_lib: bool, doctests: bool) 
     if !nextest {
         println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
     }
+    let started = std::time::SystemTime::now();
     let mut runs = vec![run(&mut test_command(packages, nextest, has_lib))];
+    if nextest {
+        runs.push(test_budget::gate_check(started));
+    }
     if nextest && includes("effectcraft-gpu") {
         // GPU tests share one device, so reuse the selected build in one libtest process.
         runs.push(lib_test_binary("effectcraft-gpu", &selection).and_then(|mut c| run(&mut c)));
@@ -659,6 +666,7 @@ fn main() -> ExitCode {
             }
         }
         "audio-backend" => audio_backend(),
+        "test-budget" => test_budget::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "web" => web(&std::env::args().skip(2).collect::<Vec<_>>()),
         "bench" => bench::run(&root(), &std::env::args().skip(2).collect::<Vec<_>>()),
         "ico" => {
@@ -669,7 +677,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests] [--affected [--base REV] [--dry-run]]|audio-backend|test-budget [--junit FILE] [--base REV] [--write [--report-only]]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,

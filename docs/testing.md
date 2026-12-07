@@ -107,6 +107,29 @@ rebuild only the crates their changes reach; the `full-ci` label does not skip t
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
 
+## Test budget
+
+Every test runs on every pull request, so each crate's nextest test count and total test time (the
+sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on a full CI run of
+main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report
+(`target/nextest/default/junit.xml`) for the crates the run tested:
+
+- the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
+  runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
+- a pull request is held to its base's budget file, so raising the numbers in the same change does
+  not pass by itself. A maintainer accepts a rise with the `test-budget` label; the check then
+  prints the entries to paste into the file;
+- a bug fix needs no label for its regression tests: a count rise equal to the number of new tests
+  `cargo xtask red-check` proved fail without the fix passes (CI passes it as
+  `TEST_BUDGET_RED_PROVEN`). A runtime rise still needs the label;
+- a decrease passes and prints the entries to lower.
+- with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
+  fail.
+
+Locally, `cargo xtask test-budget` checks the last nextest run (Mac times differ from CI's), and
+`cargo xtask test-budget --junit FILE --write [--report-only]` rewrites the file from a full run's
+report (CI's gate leg writes it to `target/nextest/default/junit.xml`).
+
 ## What the tests cover
 
 - **Engine commands** (`crates/engine/src/tests*.rs`): every command family, including undo and

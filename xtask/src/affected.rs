@@ -366,6 +366,8 @@ pub fn run(root: &Path, args: &[String], part: crate::Part) -> Result<(), String
         None => None,
     };
     let (sha, why) = base(root, rev)?;
+    // A pull request is held to its base's test budget, not one it raises itself.
+    crate::test_budget::set_base(&sha);
     let files = changed_files(root, &sha)?;
     let md = crate::metadata()?;
     let pkgs = packages(root, &md, &files);

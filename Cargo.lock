@@ -9962,9 +9962,11 @@ version = "0.26.0"
 dependencies = [
  "chrono",
  "pkg-config",
+ "roxmltree",
  "serde_json",
  "sha2",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

@@ -2,6 +2,11 @@
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
 
+# The JUnit report (`target/nextest/default/junit.xml`) gives `cargo xtask test-budget` each
+# package's test count and runtime, checked against `.config/test-budget.toml`.
+[profile.default.junit]
+path = "junit.xml"
+
 [test-groups]
 gpu = { max-threads = 1 }
 
