@@ -763,3 +763,17 @@ fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
     }
     assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
 }
+
+#[test]
+fn path_lerp_uses_destination_closure_at_endpoint() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+
+    for (from, to, start_segments, end_segments) in [(&open, &closed, 2, 3), (&closed, &open, 3, 2)] {
+        let mid = from.lerp(to, 0.5);
+        assert_eq!(mid.as_path().unwrap().segment_count(), start_segments);
+        let end = from.lerp(to, 1.0);
+        assert_eq!(end.as_path().unwrap().segment_count(), end_segments);
+    }
+}
