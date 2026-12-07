@@ -52,8 +52,10 @@ impl<P: Progress, R, K> Job<P, R, K> {
         self.shared.cancel.store(true, Ordering::Relaxed);
     }
 
-    /// Run the worker: on the session's queue when `wait` (wasm32 always waits), else on a thread
-    /// named `name`.
+    /// Run the worker. With `wait` (wasm32 always waits) it goes through
+    /// [`run_or_queue`](crate::offload::run_or_queue): queued and awaited inside
+    /// `run_request_async`, and anywhere else run to completion on the calling thread before this
+    /// returns. Without `wait` it runs on a thread named `name`.
     pub(crate) fn start<F>(mut self, name: &str, wait: bool, work: impl FnOnce(Arc<Shared<P, R>>) -> F + Send + 'static) -> Result<Self, String>
     where
         F: Future<Output = ()> + 'static,
@@ -87,8 +89,8 @@ impl<P: Progress, T, K> Job<P, Mutex<Vec<T>>, K> {
     /// place the order lives: `finished` is read before the frames are taken. A worker adds its
     /// last frame before it sets `finished`, so once `finished` reads true every frame is already
     /// there. Taking the frames first would drop one added between the two reads, as the poll
-    /// drops the job once it finished. (Warp, camera and Roto Brush hand back one result and only
-    /// take it after `finished` reads true, so they keep the same order without this.)
+    /// drops the job once it finished. (Warp, camera and Roto Brush don't stream frames: they read
+    /// their results only after `finished` reads true, so they keep the same order without this.)
     pub(crate) fn take_new(&self) -> (Vec<T>, bool) {
         let finished = self.is_finished();
         #[cfg(test)]
