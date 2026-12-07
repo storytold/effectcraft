@@ -15,7 +15,7 @@ use rayon::prelude::*;
 use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, over, smoothstep, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, pt, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Generate", params, render, gpu: false, float: true }
 }
 
