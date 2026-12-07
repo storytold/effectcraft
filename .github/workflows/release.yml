@@ -40,6 +40,8 @@ jobs:
       app-name: effectcraft
       app-title: EffectCraft
       macos-runner: macos-15
+      # Compile each target in parallel; package and sign the resulting universal app once.
+      macos-split-build: true
       version: ${{ inputs.version }}
       contributors-artifact: ${{ needs.credits.outputs.artifact-name }}
     secrets:
