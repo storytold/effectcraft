@@ -22,33 +22,7 @@ use crate::fx_color::{DILATE_X, ERODE_X, morph_frac};
 pub(crate) const KERNELS: &[&str] = &["fxk_point", "fxk_fit", "fxk_reduce"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.key.colorkey",
-    "ec.key.luma",
-    "ec.key.colorrange",
-    "ec.key.extract",
-    "ec.key.differencematte",
-    "ec.key.colordifference",
-    "ec.key.screen",
-    "ec.key.spill",
-    "ec.key.advancedspill",
-    "ec.key.keycleaner",
-    "ec.key.unmult",
-    "ec.matte.simplechoker",
-    "ec.matte.mattechoker",
-    "ec.matte.refinesoft",
-    "ec.matte.refinehard",
-    "ec.channel.setmatte",
-    "ec.channel.setchannels",
-    "ec.channel.shiftchannels",
-    "ec.channel.removecolormatting",
-    "ec.channel.arithmetic",
-    "ec.channel.solidcomposite",
-    "ec.channel.combiner",
-    "ec.channel.blend",
-    "ec.channel.calculations",
-    "ec.channel.compoundarithmetic",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::KEY;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
