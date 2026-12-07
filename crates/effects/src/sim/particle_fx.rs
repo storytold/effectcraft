@@ -2,7 +2,7 @@ use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Phys, norm3, particl
 use super::sprites::{Acc, Post, Sprite, SpritePlan, aa, raster, splat, sprite_bbox};
 use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, ParallelIterator, SimCache, Value, unpremul};
 
-// ------------------------------------------------------------------ CC Particle World
+// CC Particle World
 
 pub(super) static PW_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -238,7 +238,7 @@ fn particle_sprites(sprites: Vec<Sprite>, mode: u32) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: if mode == 2 { Acc::Add } else { Acc::Over }, post: Post::Replace }
 }
 
-// ------------------------------------------------------------------ CC Particle Systems II
+// CC Particle Systems II
 
 pub(super) static PS2_CACHE: SimCache<PState> = SimCache::new(6);
 
@@ -299,7 +299,7 @@ pub(super) fn particle_systems2_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     particle_sprites(sprites, pr.e("particle/transferMode"))
 }
 
-// ------------------------------------------------------------------ CC Mr. Mercury
+// CC Mr. Mercury
 
 pub(super) static MERCURY_CACHE: SimCache<PState> = SimCache::new(6);
 

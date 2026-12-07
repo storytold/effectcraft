@@ -1,6 +1,7 @@
 //! The viewer on the GPU compositor (egui_kittest with wgpu): frames composited on the GPU match
 //! the CPU viewer. Skips without a GPU adapter (CI). Set `EC_SNAPSHOT_DIR` to keep PNGs.
 
+use crate::support::same_adapter;
 use effectcraft_engine::Session;
 use effectcraft_ui_egui::EffectcraftApp;
 use egui_kittest::Harness;
@@ -137,26 +138,6 @@ fn a_compositor_build_that_panics_leaves_the_viewer_on_the_cpu() {
     assert!(note.contains("synthetic shader compiler panic"), "{note}");
     assert!(!h.output().shapes.is_empty(), "the interface still draws");
     assert!(h.state_mut().viewer_pixels().is_some(), "the viewer shows a CPU frame");
-}
-
-/// egui_kittest's wgpu setup on the adapter the headless compositor picked (`name (Backend)`),
-/// like the desktop app's window. Left alone, egui_kittest prefers a CPU adapter, which on
-/// Windows is WARP on DirectX 12, where FXC fails to compile the compositor's kernels: the
-/// viewer would stay on the CPU and the comparison would never run.
-fn same_adapter(name: String) -> eframe::egui_wgpu::WgpuSetup {
-    let mut setup = egui_kittest::wgpu::default_wgpu_setup();
-    if let eframe::egui_wgpu::WgpuSetup::CreateNew(c) = &mut setup {
-        let fallback = c.native_adapter_selector.take();
-        c.native_adapter_selector = Some(std::sync::Arc::new(move |adapters, surface| {
-            let named = |a: &&eframe::wgpu::Adapter| format!("{} ({:?})", a.get_info().name, a.get_info().backend) == name;
-            match (adapters.iter().find(named), &fallback) {
-                (Some(a), _) => Ok(a.clone()),
-                (None, Some(f)) => f(adapters, surface),
-                (None, None) => adapters.first().cloned().ok_or_else(|| "No adapter found".to_owned()),
-            }
-        }));
-    }
-    setup
 }
 
 #[test]

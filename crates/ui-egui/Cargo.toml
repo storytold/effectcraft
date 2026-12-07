@@ -18,7 +18,6 @@ craft-keymap = { workspace = true, features = ["egui"] }
 craft-theme = { workspace = true }
 craft-window = { workspace = true }
 effectcraft-time = { workspace = true }
-effectcraft-geom = { workspace = true }
 effectcraft-color = { workspace = true }
 effectcraft-keyframe = { workspace = true }
 effectcraft-project = { workspace = true }

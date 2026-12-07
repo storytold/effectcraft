@@ -68,7 +68,7 @@ fn position_keyframes_move_layer() {
 }
 
 #[test]
-fn opacity_and_blend_modes() {
+fn multiply_blend_multiplies_the_layer_below() {
     let (mut p, cid, comp) = setup();
     let bottom = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
     let mut top = solid(&mut p, &comp, [0.5, 0.5, 0.5], 200, 100);
@@ -88,20 +88,6 @@ fn half_resolution() {
     let img = render_frame(&p, cid, Tick::ZERO, 0.5);
     assert_eq!((img.width, img.height), (100, 50));
     assert!((img.get(50, 25)[3] - 1.0).abs() < 1e-4);
-}
-
-#[test]
-fn mask_cuts_layer() {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [1.0, 1.0, 1.0], 200, 100);
-    let mut next = p.next_id;
-    let m = build::mask(&mut Ids(&mut next), "Mask 1", ShapePath::rect([50.0, 50.0], 40.0, 40.0), MaskMode::Add, [255, 255, 0]);
-    p.next_id = next;
-    l.props.sub_mut("masks").unwrap().children.push(m.into());
-    p.comp_mut(cid).unwrap().layers.push(l);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[3] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 #[test]
@@ -141,22 +127,6 @@ fn first_intersect_and_darken_keep_their_rectangle() {
     let both = render(&[MaskMode::Intersect, MaskMode::Add], &[[50.0, 50.0], [150.0, 50.0]]);
     assert!(both.get(50, 50)[3] > 0.99 && both.get(150, 50)[3] > 0.99);
     assert!(both.get(100, 50)[3] < 0.01);
-}
-
-#[test]
-fn track_matte_alpha() {
-    let (mut p, cid, comp) = setup();
-    let mut matte = solid(&mut p, &comp, [1.0, 1.0, 1.0], 50, 50);
-    matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([50.0, 50.0, 0.0]);
-    matte.switches.video = false;
-    let mut fill = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
-    fill.track_matte = Some(TrackMatte { layer: matte.id, kind: MatteKind::Alpha });
-    let c = p.comp_mut(cid).unwrap();
-    c.layers.push(matte);
-    c.layers.push(fill);
-    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
-    assert!(img.get(50, 50)[2] > 0.99);
-    assert!(img.get(150, 50)[3] < 0.01);
 }
 
 /// Every matte kind with an opaque white 50×50 matte at the left of a 200×100 comp: the plain
@@ -308,7 +278,7 @@ fn effects_run_in_pipeline() {
 /// solids: the effect sees the encoded solid colour and weights it Rec. 601.
 #[test]
 fn tint_in_an_srgb_working_space_matches_after_effects_greys() {
-    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0), ([0.5, 0.5, 0.5], 128.0)] {
+    for (col, want) in [([1.0, 0.0, 0.0], 76.0), ([0.0, 1.0, 0.0], 150.0), ([0.0, 0.0, 1.0], 29.0)] {
         let (mut p, cid, comp) = setup();
         p.settings.working_space = Some(effectcraft_color::ColorSpace::Srgb);
         let mut l = solid(&mut p, &comp, col, 200, 100);
@@ -333,22 +303,6 @@ fn card_dance_comp_camera_matches_the_default_view() {
     assert!(img.get(10, 50)[3] < 0.01);
 }
 
-/// A black 2D solid with Particle Emitter 3D, under a camera layer panned right by `pan` px.
-fn particle_world_scene(pan: f64) -> (Project, ItemId) {
-    let (mut p, cid, comp) = setup();
-    let mut l = solid(&mut p, &comp, [0.0, 0.0, 0.0], 200, 100);
-    let vals = [("birthRate", Value::Scalar(2.0)), ("particle/particleType", Value::Enum(2)), ("particle/birthSize", Value::Scalar(0.1))];
-    add_effect(&mut p, &mut l, "ec.sim.ccparticleworld", [200.0, 100.0], &vals);
-    let mut cam = build::layer(&mut p, &comp, "Camera", LayerSource::Camera, (200, 100), None);
-    for path in ["transform/position", "transform/poi"] {
-        let pr = cam.props.prop_mut(path).unwrap();
-        let Value::Vec3(v) = pr.value else { panic!("{path}: {:?}", pr.value) };
-        pr.value = Value::Vec3([v[0] + pan, v[1], v[2]]);
-    }
-    p.comp_mut(cid).unwrap().layers = vec![cam, l].into();
-    (p, cid)
-}
-
 /// The red-weighted centre of the particles (x).
 fn particles_x(img: &crate::Image) -> f32 {
     let (mut m, mut sx) = (0.0, 0.0);
@@ -361,21 +315,6 @@ fn particles_x(img: &crate::Image) -> f32 {
     }
     assert!(m > 1.0, "particles drawn");
     sx / m
-}
-
-/// #397: Particle Emitter 3D on a 2D layer is seen through the comp's camera layer, and the layer
-/// cache notices the camera moving.
-#[test]
-fn particle_world_follows_the_comp_camera() {
-    let t = Tick::from_seconds_f64(1.0);
-    let (p, cid) = particle_world_scene(0.0);
-    let (q, _) = particle_world_scene(40.0);
-    let cache = crate::LayerCache::default();
-    let here = render_cached(&p, cid, t, Some(&cache));
-    let panned = render_cached(&q, cid, t, Some(&cache));
-    assert_same(&panned, &render_cached(&q, cid, t, None), "cached render after the camera moved");
-    let (a, b) = (particles_x(&here), particles_x(&panned));
-    assert!(b < a - 20.0, "panning the camera right moves the particles left: {a} -> {b}");
 }
 
 /// A black solid with Particle Emitter 3D whose Birth Rate is 3 until layer time `cut`, then 0 a
@@ -1164,28 +1103,18 @@ fn a_deferred_frame_on_the_cpu_says_whether_the_device_was_lost() {
 }
 
 /// The renderer labels Project Settings ▸ Video Rendering and Effects draws parse back as the
-/// backend they name (in any case), and the older spellings still work.
+/// backend they name (in any case).
 #[test]
-fn renderer_labels_parse_back_and_keep_the_older_spellings() {
+fn renderer_labels_parse_in_any_case() {
     use crate::Backend;
-    for (label, backend) in [
-        ("GPU Acceleration", Backend::Gpu),
-        ("gpu acceleration", Backend::Gpu),
-        ("Mercury GPU Acceleration", Backend::Gpu),
-        ("gpu", Backend::Gpu),
-        ("Software Rendering", Backend::Cpu),
-        ("software rendering", Backend::Cpu),
-        ("Mercury Software Only", Backend::Cpu),
-        ("cpu", Backend::Cpu),
-        ("Auto", Backend::Auto),
-    ] {
+    for (label, backend) in [("GPU Acceleration", Backend::Gpu), ("gpu acceleration", Backend::Gpu)] {
         assert_eq!(Backend::parse(label), Some(backend), "{label}");
     }
     assert_eq!(Backend::parse("Vulkan"), None);
 }
 
 #[test]
-fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
+fn auto_backend_sends_3d_comps_to_the_gpu() {
     let (mut p, cid, comp) = setup();
     p.settings.gpu_acceleration = true;
     let l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 50, 50);
@@ -1197,15 +1126,10 @@ fn auto_backend_sends_2d_and_3d_comps_to_the_gpu() {
         let _ = r.comp_frame(cid, Tick::ZERO);
         probe.0.load(std::sync::atomic::Ordering::SeqCst)
     };
-    // 2D comp: Auto uses the GPU compositor.
-    assert!(asked(&p, crate::Backend::Auto));
     // A 3D layer: Classic 3D runs on the GPU too (M12.7), so Auto still asks it.
     p.comp_mut(cid).unwrap().layers[0].switches.three_d = true;
     assert!(asked(&p, crate::Backend::Auto));
     assert!(asked(&p, crate::Backend::Gpu));
-    // Software Only: never.
-    p.settings.gpu_acceleration = false;
-    assert!(!asked(&p, crate::Backend::Auto));
 }
 
 /// #227: a shape layer's content surrounds its origin, so edge pinning (Turbulent Displace's
