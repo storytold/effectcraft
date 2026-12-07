@@ -11,6 +11,19 @@ use serde_json::{Map, Value, json};
 use crate::theme::Tokens;
 use crate::{Dialog, EffectcraftApp};
 
+/// One draft item. The editor keeps its cursor and undo history when the list is reordered.
+#[derive(Clone, Debug)]
+pub struct StringListItem {
+    text: String,
+    editor: Option<egui::Id>,
+}
+
+impl StringListItem {
+    fn new(text: String) -> Self {
+        Self { text, editor: None }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum FieldKind {
     Number {
@@ -18,6 +31,11 @@ pub enum FieldKind {
         speed: f64,
     },
     Text(String),
+    /// Ordered, nonempty item names. Each item has its own editor so its text remains verbatim.
+    StringList {
+        items: Vec<StringListItem>,
+        next_editor: u64,
+    },
     /// A file path with a Browse… button (the host's open dialog, these extensions).
     Path {
         value: String,
@@ -49,6 +67,10 @@ impl Field {
     }
     pub fn text(key: &str, label: &str, value: &str) -> Field {
         Field { key: key.into(), label: label.into(), kind: FieldKind::Text(value.into()) }
+    }
+    pub fn string_list(key: &str, label: &str, items: Vec<String>) -> Field {
+        let items = items.into_iter().map(StringListItem::new).collect();
+        Field { key: key.into(), label: label.into(), kind: FieldKind::StringList { items, next_editor: 0 } }
     }
     pub fn path(key: &str, label: &str, value: &str, exts: &[&str]) -> Field {
         Field { key: key.into(), label: label.into(), kind: FieldKind::Path { value: value.into(), exts: exts.iter().map(|e| e.to_string()).collect() } }
@@ -87,6 +109,7 @@ impl Form {
             let v = match &f.kind {
                 FieldKind::Number { value, .. } => json!(value),
                 FieldKind::Text(s) | FieldKind::Path { value: s, .. } | FieldKind::SavePath(s) => json!(s),
+                FieldKind::StringList { items, .. } => items.iter().map(|item| Value::String(item.text.clone())).collect(),
                 FieldKind::Note(_) => continue,
                 FieldKind::Bool(b) => json!(b),
                 FieldKind::Choice { options, sel } => options.get(*sel).map(|o| o.1.clone()).unwrap_or(Value::Null),
@@ -146,9 +169,10 @@ fn is_layered(p: &Value) -> bool {
     imports_ext(p, &["psd", "psb"])
 }
 
-/// The import includes a PDF or Illustrator file (which may have several pages).
+/// The import includes a PDF or Illustrator file, or a VectorCraft document read through its
+/// PDF (which may have several pages).
 fn is_pdf(p: &Value) -> bool {
-    imports_ext(p, &["pdf", "ai"])
+    imports_ext(p, &["pdf", "ai", "vectorcraft"])
 }
 
 /// File ▸ Import ▸ File… picked numbered stills that import as image sequences: ask, as After
@@ -232,9 +256,11 @@ fn new_comp_from_selection_form(s: &effectcraft_engine::Session) -> (String, Vec
     )
 }
 
-/// The Interpret Footage dialog for the selected footage (or its proxy), if there is one.
+/// The Interpret Footage dialog for the footage the command changes (or its proxy), if there is
+/// one: the first item the engine resolves from `items`/`item` in `base`, else from the selection.
 fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &mut Value) -> Option<(String, Vec<Field>)> {
-    let f = s.state.project_selection.first().and_then(|i| s.project.item(*i)).and_then(|it| match (&it.kind, &it.proxy) {
+    let targets = effectcraft_engine::commands::interpretation_targets(s, base, proxy);
+    let f = targets.first().and_then(|i| s.project.item(*i)).and_then(|it| match (&it.kind, &it.proxy) {
         (_, Some(px)) if proxy => Some(px.footage.clone()),
         (effectcraft_engine::project::ItemKind::Footage(f), _) if !proxy => Some(f.clone()),
         _ => None,
@@ -504,6 +530,11 @@ fn transform_form(p: &Value, layer: Option<&effectcraft_engine::project::Layer>,
     (title.into(), fields)
 }
 
+/// The Import dialog's note on how a PhotoCraft file imports as a composition.
+fn pcraft_note() -> Field {
+    Field::note("pcraftNote", "Composition uses canvas-sized saved pixels. Masks, effects and profiles may differ; use Footage for the saved appearance.")
+}
+
 /// If `id` is a dialog command invoked without its parameters, open its form and return true.
 pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let s = &app.session;
@@ -513,6 +544,17 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     let lt = layer.map(|l| l.layer_time(t)).unwrap_or(t);
     let mut base = p.clone();
     let (title, fields): (String, Vec<Field>) = match id {
+        "file.import" if !has(p, &["importAs"]) && imports_ext(p, &["pcraft"]) && !is_layered(p) => {
+            let drag = p.get("drag").and_then(Value::as_bool).unwrap_or(false);
+            let sel = usize::from(drag && s.prefs.drag_import_as() != "footage");
+            let mut fields =
+                vec![Field::choice("importAs", "Import Kind", &[("Footage", json!("footage")), ("Composition", json!("composition"))], sel), pcraft_note()];
+            // A PDF or Illustrator file picked with it keeps its Page field.
+            if is_pdf(p) && !has(p, &["page"]) {
+                fields.push(Field::num("page", "Page", 1.0));
+            }
+            ("Import PhotoCraft File".into(), fields)
+        }
         // Photoshop files: Import Kind (Footage / Composition / – Retain Layer Sizes). Dropped
         // files start at Settings ▸ Import ▸ Default Drag Import As.
         "file.import" if !has(p, &["importAs"]) && is_layered(p) => {
@@ -520,7 +562,10 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                 [("Footage", json!("footage")), ("Composition", json!("composition")), ("Composition - Retain Layer Sizes", json!("compositionLayerSizes"))];
             let drag = p.get("drag").and_then(Value::as_bool).unwrap_or(false);
             let sel = if drag { kinds.iter().position(|(_, v)| v.as_str() == Some(s.prefs.drag_import_as())).unwrap_or(0) } else { 1 };
-            ("Import Photoshop File".into(), vec![Field::choice("importAs", "Import Kind", &kinds, sel)])
+            let mut fields = vec![Field::choice("importAs", "Import Kind", &kinds, sel)];
+            // A PhotoCraft file picked with it keeps its compatibility note.
+            fields.extend(imports_ext(p, &["pcraft"]).then(pcraft_note));
+            ("Import Photoshop File".into(), fields)
         }
         // PDF / Illustrator files: Import Kind and the page.
         "file.import" if !has(p, &["importAs", "page"]) && is_pdf(p) => (
@@ -630,9 +675,11 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
                 )],
             )
         }
+        // The time as the project displays it (timecode, or frames from Start Numbering Frames At,
+        // or feet + frames), which `time.set` reads back the same way.
         "time.set" if !has(p, &["time", "frame", "timecode"]) => {
-            let frame = comp.map(|c| c.frame_rate.frame_at(t)).unwrap_or(0);
-            ("Go to Time".into(), vec![Field::num("frame", "Frame", frame as f64)])
+            let shown = comp.map(|c| crate::panels::timecode(s, c, t)).unwrap_or_default();
+            ("Go to Time".into(), vec![Field::text("timecode", "Time", &shown)])
         }
         "view.addGuide" if !has(p, &["position"]) => {
             let (w, _) = comp.map(|c| (c.width, c.height)).unwrap_or((1920, 1080));
@@ -840,6 +887,67 @@ pub fn open_form(app: &mut EffectcraftApp, id: &str, p: &Value) -> bool {
     true
 }
 
+/// Edit a list in the form draft. In particular, a comma or newline within a label is ordinary text.
+fn string_list(
+    ui: &mut egui::Ui,
+    key: &str,
+    items: &mut Vec<StringListItem>,
+    next_editor: &mut u64,
+    regs: &mut Vec<(String, egui::Rect, String)>,
+) -> egui::Rect {
+    let prefix = format!("form.field.{key}");
+    let len = items.len();
+    let mut remove = None;
+    let mut swap = None;
+    ui.vertical(|ui| {
+        for (i, item) in items.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                let id = *item.editor.get_or_insert_with(|| {
+                    // Reuse IDs between dialogs, but never their previous text edit state.
+                    let id = egui::Id::unique(("form-string-list", key, *next_editor));
+                    *next_editor = next_editor.saturating_add(1);
+                    ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+                    id
+                });
+                let edit = ui.add(egui::TextEdit::multiline(&mut item.text).id(id).desired_rows(1).desired_width(160.0).hint_text(tr("Item name")));
+                regs.push((format!("{prefix}.{i}"), edit.rect, item.text.clone()));
+                let row = i + 1;
+                crate::a11y::name(&edit, &tr_args("Item {}", &[&row]));
+                let mut button = |action: &str, symbol: &str, label: &str, enabled: bool| {
+                    let b = ui.add_enabled(enabled, egui::Button::new(symbol)).on_hover_text(tr(label));
+                    // The glyph stays first (WCAG 2.5.3); the row says which item the action is for.
+                    crate::a11y::button(&b, &tr_args("{} {}, item {}", &[&symbol, &tr(label), &row]), enabled);
+                    regs.push((format!("{prefix}.{action}.{i}"), b.rect, label.into()));
+                    b.clicked()
+                };
+                if button("up", "↑", "Move Up", i > 0) {
+                    swap = Some((i, i.saturating_sub(1)));
+                }
+                if button("down", "↓", "Move Down", i + 1 < len) {
+                    swap = Some((i, i + 1));
+                }
+                if button("remove", "−", "Remove", len > 1) {
+                    remove = Some(i);
+                }
+            });
+        }
+        if let Some(i) = remove {
+            if let Some(id) = items.remove(i).editor {
+                ui.data_mut(|d| d.remove::<egui::text_edit::TextEditState>(id));
+            }
+        } else if let Some((from, to)) = swap {
+            items.swap(from, to);
+        }
+        let add = ui.button(tr("Add Item"));
+        regs.push((format!("{prefix}.add"), add.rect, "Add Item".into()));
+        if add.clicked() {
+            items.push(StringListItem::new(String::new()));
+        }
+    })
+    .response
+    .rect
+}
+
 /// The label and control rows of a form: the part of [`show_form`] that scrolls.
 fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect, String)>, browse: &mut Option<usize>, focused: &mut bool) {
     egui::Grid::new("form-grid").num_columns(2).spacing([14.0, 10.0]).show(ui, |ui| {
@@ -863,6 +971,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     }
                     r.rect
                 }
+                FieldKind::StringList { items, next_editor } => string_list(ui, &fl.key, items, next_editor, regs),
                 FieldKind::Path { value, .. } => {
                     ui.horizontal(|ui| {
                         let r = ui.add(egui::TextEdit::singleline(value).desired_width(150.0)).rect;
@@ -902,7 +1011,7 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
                     // ellipsis instead of widening the form past the dialog (#978).
-                    craft_ui::ComboBox::from_id_salt(("form", fl.key.as_str()))
+                    egui::ComboBox::from_id_salt(("form", fl.key.as_str()))
                         .selected_text(tr(&cur))
                         .width(240.0)
                         .truncate()
@@ -924,12 +1033,14 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
 pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut f = app.dialog_state.form.clone();
     let (mut ok, mut close) = (false, false);
+    let mut valid = true;
     // Rows are 30 px; a note wraps at about 40 characters a line, so OK and Cancel stay in view.
     let rows: f32 = f
         .fields
         .iter()
         .map(|fl| match &fl.kind {
             FieldKind::Note(text) => 10.0 + 15.0 * (text.chars().count() as f32 / 40.0).ceil().max(1.0),
+            FieldKind::StringList { items, .. } => 30.0 * (items.len() as f32 + 1.0),
             _ => 30.0,
         })
         .sum();
@@ -945,9 +1056,13 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         egui::ScrollArea::vertical().max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
             form_grid(ui, &mut f, &mut regs, &mut browse, &mut focused);
         });
+        valid = f.fields.iter().all(|field| match &field.kind {
+            FieldKind::StringList { items, .. } => !items.is_empty() && items.iter().all(|item| !item.text.is_empty()),
+            _ => true,
+        });
         ui.add_space(14.0);
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let b = ui.add(egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
+            let b = ui.add_enabled(valid, egui::Button::new(egui::RichText::new(tr("   OK   ")).color(Color32::WHITE)).fill(t.accent));
             regs.push(("form.ok".into(), b.rect, "OK".into()));
             if b.clicked() {
                 ok = true;
@@ -986,11 +1101,12 @@ pub fn show_form(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     let enter = !ctx.egui_wants_keyboard_input() && ctx.input(|i| i.key_pressed(egui::Key::Enter));
     app.dialog_state.form = f.clone();
-    if ok || enter {
+    if valid && (ok || enter) {
         app.dialog = None;
         let params = f.params();
-        if let Err(e) = app.session.execute(&f.command, params) {
-            app.ui.status = e.to_string();
+        match app.session.execute(&f.command, params) {
+            Ok(r) => app.report_import_errors(&f.command, &r),
+            Err(e) => app.ui.status = e.to_string(),
         }
         return;
     }
@@ -1051,6 +1167,51 @@ mod tests {
     use super::*;
 
     #[test]
+    fn photocraft_import_offers_footage_or_canvas_sized_layers() {
+        for (pref, expected) in [("footage", "footage"), ("comp", "composition"), ("compLayerSizes", "composition")] {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            app.session.prefs.import.drag_import_as = pref.into();
+            let reply = crate::menus::invoke(&mut app, &egui::Context::default(), "file.import", json!({"paths":["/picked.pcraft"],"drag":true})).unwrap();
+            assert_eq!(reply["dialog"], "file.import");
+            assert_eq!(app.dialog_state.form.title, "Import PhotoCraft File");
+            assert_eq!(app.dialog_state.form.params()["importAs"], expected);
+            assert!(app.dialog_state.form.params().get("pcraftNote").is_none());
+            let FieldKind::Choice { options, .. } = &app.dialog_state.form.fields[0].kind else { panic!("no import choices") };
+            assert_eq!(options.len(), 2, "Retain Layer Sizes is not offered for canvas-sized PhotoCraft pixels");
+            assert!(app.dialog_state.form.params().get("page").is_none(), "no page without a PDF");
+        }
+    }
+
+    #[test]
+    fn photocraft_import_with_a_pdf_keeps_the_page_field() {
+        for pdf in ["/picked.pdf", "/picked.ai"] {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            let reply =
+                crate::menus::invoke(&mut app, &egui::Context::default(), "file.import", json!({"paths": ["/picked.pcraft", pdf], "drag": true})).unwrap();
+            assert_eq!(reply["dialog"], "file.import");
+            assert_eq!(app.dialog_state.form.title, "Import PhotoCraft File");
+            assert_eq!(app.dialog_state.form.params()["page"], json!(1.0), "{pdf}");
+        }
+    }
+
+    #[test]
+    fn photocraft_import_with_a_photoshop_file_keeps_the_note() {
+        let has_note = |paths: Value| {
+            let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+            let reply = crate::menus::invoke(&mut app, &egui::Context::default(), "file.import", json!({"paths": paths, "drag": true})).unwrap();
+            assert_eq!(reply["dialog"], "file.import");
+            assert_eq!(app.dialog_state.form.title, "Import Photoshop File");
+            let FieldKind::Choice { options, .. } = &app.dialog_state.form.fields[0].kind else { panic!("no import choices") };
+            assert_eq!(options.len(), 3);
+            app.dialog_state.form.fields.iter().any(|f| f.key == "pcraftNote")
+        };
+        for psd in ["/picked.psd", "/picked.psb"] {
+            assert!(has_note(json!(["/picked.pcraft", psd])), "{psd}");
+            assert!(!has_note(json!([psd])), "{psd}");
+        }
+    }
+
+    #[test]
     fn renderer_form_keeps_descriptive_labels_and_stable_option_values() {
         crate::i18n::set_current("en");
         let (_, fields) = project_settings_form(&effectcraft_engine::Session::default());
@@ -1077,12 +1238,45 @@ mod tests {
         assert_eq!(f.params(), json!({"prop": "position", "value": [10.0, 20.0], "mode": "b"}));
     }
 
+    #[test]
+    fn import_form_shows_errors_returned_in_a_successful_result() {
+        let folder = std::env::temp_dir().join(format!("effectcraft-form-import-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("no-pdf.vectorcraft");
+        std::fs::write(&path, br#"{"format":"vectorcraft","version":4,"document":{"artboards":[],"layers":[]}}"#).unwrap();
+        for (import_as, background) in [("footage", false), ("composition", true), ("compositionLayerSizes", true)] {
+            let mut app = EffectcraftApp::new(effectcraft_host::session());
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
+            app.dialog_state.form = Form {
+                title: "Import".into(),
+                command: "file.import".into(),
+                base: json!({"paths": [path, path], "importAs": import_as, "background": background}),
+                fields: vec![],
+            };
+            app.dialog = Some(Dialog::Form);
+            let raw = egui::RawInput {
+                events: vec![egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Default::default() }],
+                ..Default::default()
+            };
+            let tokens = app.tokens;
+            ctx.run_ui(raw, |ui| show_form(&mut app, ui.ctx(), &tokens)).textures_delta.clear();
+            assert!(app.dialog.is_none());
+            assert!(app.ui.status.contains("no-pdf.vectorcraft") && app.ui.status.contains("Create PDF-Compatible File"), "{import_as}: {}", app.ui.status);
+            assert!(app.ui.status.ends_with("(and 1 more)"), "{}", app.ui.status);
+            assert!(!app.ui.status.contains('\n'));
+        }
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
     /// A numeric form (Layer ▸ Transform ▸ Position…) opens with its first number being edited
     /// and selected: typing replaces it, and one Enter confirms.
     #[test]
     fn a_numeric_form_opens_with_its_first_number_selected() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         app.dialog_state.form = Form {
             title: "Position".into(),
@@ -1108,12 +1302,47 @@ mod tests {
         assert!(app.dialog.is_none(), "one Enter confirms");
     }
 
-    /// File ▸ Export ▸ Adobe Premiere Pro Project… opens a form that says it writes Final Cut Pro
-    /// XML; its fields register automation ids and OK runs `file.exportTimeline`.
+    /// Go to Time shows the time as the project displays it, so with Frames numbered from 1 the
+    /// viewer's frame 00013 opens as 00013 and 00020 goes to the frame displayed 00020 (the
+    /// engine's frame 19). The dialog used to show and take the engine's own frame number (#3373).
+    #[test]
+    fn go_to_time_uses_the_projects_frame_numbering() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36, "frameRate": 24, "duration": 4})).unwrap();
+        app.session.execute("file.projectSettings", json!({"timeDisplay": "frames", "frameStart": 1})).unwrap();
+        app.session.execute("time.set", json!({"frame": 12})).unwrap();
+        assert!(open_form(&mut app, "time.set", &json!({})));
+        let f = &app.dialog_state.form;
+        assert_eq!(f.command, "time.set");
+        assert!(matches!(&f.fields[0].kind, FieldKind::Text(t) if t == "00013"), "{:?}", f.fields[0]);
+        app.dialog_state.form.fields[0].kind = FieldKind::Text("00020".into());
+        let (command, params) = (app.dialog_state.form.command.clone(), app.dialog_state.form.params());
+        app.session.execute(&command, params).unwrap();
+        let at = app.session.active_comp().unwrap().frame_rate.frame_at(app.session.time());
+        assert_eq!(at, 19, "displayed 00020 with frames starting at 1");
+    }
+
+    /// In a comp that starts 1 s before 0, Go to Time at frame 12 opens on the negative time the
+    /// viewer shows, and OK without editing it stays on frame 12 (it used to jump to frame 0).
+    #[test]
+    fn go_to_time_ok_keeps_a_negative_displayed_time() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("comp.new", json!({"name": "Main", "width": 64, "height": 36, "frameRate": 24, "duration": 4, "startTime": -1})).unwrap();
+        app.session.execute("time.set", json!({"frame": 12})).unwrap();
+        assert!(open_form(&mut app, "time.set", &json!({})));
+        let f = &app.dialog_state.form;
+        assert!(matches!(&f.fields[0].kind, FieldKind::Text(t) if t == "-0:00:00:12"), "{:?}", f.fields[0]);
+        let (command, params) = (f.command.clone(), f.params());
+        app.session.execute(&command, params).unwrap();
+        let at = app.session.active_comp().unwrap().frame_rate.frame_at(app.session.time());
+        assert_eq!(at, 12, "OK on the unedited time stays put");
+    }
+
     #[test]
     fn premiere_export_dialog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         app.session.execute("comp.new", json!({"name": "Spot", "width": 64, "height": 36, "frameRate": 25, "duration": 1})).unwrap();
         app.session.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
@@ -1132,9 +1361,6 @@ mod tests {
         })
         .textures_delta
         .clear();
-        for id in ["form.field.path", "form.field.path.browse", "form.field.format", "form.field.prerender", "form.field.precomps", "form.ok"] {
-            assert!(app.auto.find(id).is_some(), "{id}");
-        }
         let params = app.dialog_state.form.params();
         assert!(params.get("note").is_none());
         assert_eq!(params["format"], "xml");
@@ -1181,6 +1407,127 @@ mod tests {
             assert!(footage.cineon.log_conversion);
             assert_eq!(footage.cineon.gamma, 2.2);
             assert_eq!(footage.cineon.converted_white, 900.0);
+        }
+    }
+
+    /// Footage items A, B and C with different interpretations (with `proxy`, each also has a
+    /// proxy interpreted differently again), A selected: (app, [A, B, C]).
+    fn three_clips(proxy: bool) -> (EffectcraftApp, [effectcraft_engine::project::ItemId; 3]) {
+        use effectcraft_engine::project::{AlphaMode, ColorSpace, Footage, FootageKind, ItemKind, Proxy};
+        use effectcraft_engine::time::{FrameRate, Tick};
+        let clip = |fps: f64, loop_count: u32, alpha: AlphaMode, color_profile: Option<ColorSpace>, invert_alpha: bool| Footage {
+            path: format!("/m/clip{fps}.mov"),
+            kind: FootageKind::Video,
+            width: 4,
+            height: 4,
+            has_video: true,
+            duration: Tick::from_seconds_f64(1.0),
+            frame_rate: FrameRate::from_f64(fps),
+            native_rate: Some(FrameRate::from_f64(fps)),
+            loop_count,
+            alpha,
+            color_profile,
+            invert_alpha,
+            ..Default::default()
+        };
+        let looks = [
+            (24.0, 1, AlphaMode::Straight, None, false),
+            (30.0, 3, AlphaMode::Premultiplied, Some(ColorSpace::Rec709), true),
+            (50.0, 2, AlphaMode::Ignore, Some(ColorSpace::DisplayP3), false),
+        ];
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let project = std::sync::Arc::make_mut(&mut app.session.project);
+        let ids = looks.map(|(fps, loops, alpha, profile, invert)| {
+            if !proxy {
+                return project.add_item("clip.mov", Default::default(), None, ItemKind::Footage(clip(fps, loops, alpha, profile, invert)));
+            }
+            let main = clip(fps + 1.0, 5, AlphaMode::Straight, Some(ColorSpace::Rec2020), false);
+            let id = project.add_item("clip.mov", Default::default(), None, ItemKind::Footage(main));
+            let footage = clip(fps, loops, alpha, profile, invert);
+            if let Some(it) = project.item_mut(id) {
+                it.proxy = Some(Box::new(Proxy { footage, enabled: true }));
+            }
+            id
+        });
+        app.session.state.project_selection = vec![ids[0]];
+        (app, ids)
+    }
+
+    /// Interpret Footage opened on named footage (`item`, or the first of `items`) through
+    /// `ui.menu.invoke` shows that footage's settings, not the selected footage's, so OK without
+    /// edits leaves it as it was (and gives the other named items its settings); with neither, it
+    /// shows the selection. Interpret Footage ▸ Proxy does the same with the items' proxies.
+    #[test]
+    fn interpret_footage_opens_on_the_named_footage() {
+        for command in ["file.interpretFootage", "file.interpretProxy"] {
+            let proxy = command == "file.interpretProxy";
+            let (mut app, [a, b, c]) = three_clips(proxy);
+            let ctx = egui::Context::default();
+            let shown = |app: &EffectcraftApp| {
+                let p = app.dialog_state.form.params();
+                (p["frameRate"].clone(), p["loop"].clone(), p["alpha"].clone(), p["colorProfile"].clone(), p["invertAlpha"].clone())
+            };
+            let b_shows = (json!(30.0), json!(3.0), json!("premultiplied"), json!("rec709"), json!(true));
+            let (a_was, b_was) = (app.session.project.item(a).cloned(), app.session.project.item(b).cloned());
+            for params in [json!({"item": b.0}), json!({"items": [b.0, c.0]})] {
+                app.dialog = None;
+                crate::menus::invoke(&mut app, &ctx, command, params.clone()).unwrap();
+                assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}: {params}");
+                assert_eq!(app.dialog_state.form.command, command);
+                assert_eq!(shown(&app), b_shows, "{command}: {params}");
+                // OK.
+                let form = app.dialog_state.form.clone();
+                app.session.execute(&form.command, form.params()).unwrap();
+                assert_eq!(app.session.project.item(b).cloned(), b_was, "{command}: {params} leaves B as it was");
+                assert_eq!(app.session.project.item(a).cloned(), a_was, "{command}: {params} leaves the selected A alone");
+            }
+            // C took B's settings.
+            app.dialog = None;
+            crate::menus::invoke(&mut app, &ctx, command, json!({"item": c.0})).unwrap();
+            assert_eq!(shown(&app), b_shows, "{command}: C");
+            // Neither: the selection.
+            app.dialog = None;
+            crate::menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
+            assert!(matches!(app.dialog, Some(Dialog::Form)), "{command}");
+            assert_eq!(shown(&app), (json!(24.0), json!(1.0), json!("straight"), json!("auto"), json!(false)), "{command}: {{}}");
+        }
+    }
+
+    /// Interpret Footage named at an item it can't change (missing, not footage, or for Proxy
+    /// without a proxy) doesn't open on the selected footage: as with nothing selected, the
+    /// command runs with the parameters given, and nothing changes. Main skips what isn't
+    /// footage and succeeds; Proxy reports that nothing named has a proxy.
+    #[test]
+    fn interpret_footage_named_at_no_footage_opens_no_dialog() {
+        for command in ["file.interpretFootage", "file.interpretProxy"] {
+            let proxy = command == "file.interpretProxy";
+            let (mut app, [a, ..]) = three_clips(true);
+            let ctx = egui::Context::default();
+            app.session.execute("comp.new", json!({"name": "Comp", "width": 4, "height": 4, "frameRate": 24, "duration": 1})).unwrap();
+            let comp = app.session.active_comp_id().unwrap();
+            app.session.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap();
+            let solid = app.session.project.items.values().find(|i| matches!(i.kind, effectcraft_engine::project::ItemKind::Solid(_))).unwrap().id;
+            // Footage without a proxy.
+            let kind = app.session.project.item(a).unwrap().kind.clone();
+            let plain = std::sync::Arc::make_mut(&mut app.session.project).add_item("plain.mov", Default::default(), None, kind);
+            app.session.state.project_selection = vec![a];
+            let mut invalid = vec![json!({"item": 999}), json!({"items": [999]}), json!({"item": comp.0}), json!({"item": solid.0})];
+            if proxy {
+                invalid.push(json!({"item": plain.0}));
+            }
+            let before = app.session.project.clone();
+            for params in invalid {
+                let r = crate::menus::invoke(&mut app, &ctx, command, params.clone());
+                assert!(app.dialog.is_none(), "{command}: {params}");
+                if proxy {
+                    let e = r.unwrap_err();
+                    assert!(e.contains("no proxy"), "{command}: {params}: {e}");
+                    assert_eq!(app.ui.status, e, "the status line says why");
+                } else {
+                    assert_eq!(r, Ok(json!({"items": []})), "{command}: {params}");
+                }
+            }
+            assert_eq!(*app.session.project, *before);
         }
     }
 

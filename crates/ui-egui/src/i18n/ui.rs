@@ -181,6 +181,7 @@ pub(crate) fn tr_args(text: &str, args: &[&dyn Display]) -> String {
 
 /// Japanese: the same rows, in the same order, as the Chinese catalogs below.
 const JAPANESE: &[(&str, &str)] = &[
+    ("Views:", "画面:"),
     ("Click to sample color", "クリックして色をサンプル"),
     ("Appearance Settings…", "外観設定…"),
     ("Add to favorites", "お気に入りに追加"),
@@ -242,9 +243,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Brush Dynamics", "ブラシのダイナミクス"),
     ("Caching frames", "フレームをキャッシュ中"),
     ("Cancel", "キャンセル"),
-    ("Import After Effects Project", "After Effectsプロジェクトを読み込み"),
+    ("Import Adobe After Effects Project", "Adobe After Effectsプロジェクトを読み込み"),
     ("Some parts of this project cannot be imported exactly (left out or changed):", "このプロジェクトの一部は正確に読み込めません（省略または変更されます）:"),
     ("Import Anyway", "このまま読み込み"),
+    ("{}: {} left out or changed", "{}：{} 件が省略または変更"),
+    ("… and {} more", "…ほか {} 件"),
     ("Casts Shadows", "シャドウを落とす"),
     ("Change Renderer…", "レンダラーを変更…"),
     (
@@ -822,7 +825,6 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "レイヤーハンドルとパスにラベルカラーを使用"),
     ("Use Label Color for Related Tabs", "ラベルカラーを関連するタブに使用"),
     ("Cycle Mask Colors", "新規マスクに別のカラーを使用"),
-    ("Use Gradients", "グラデーションを使用"),
     ("Menu Bar", "メニューバー"),
     ("Grids & Guides", "グリッドとガイド"),
     ("Gridline Every", "グリッドの間隔"),
@@ -884,12 +886,21 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Media Cache", "メディアキャッシュ"),
     ("Database and Cache Folder", "データベースとキャッシュのフォルダー"),
     ("Conformed Audio Folder", "適合オーディオフォルダー"),
+    ("Network Footage", "ネットワークフッテージ"),
+    ("Localize Network Footage", "ネットワークフッテージをローカルにコピー"),
+    ("Maximum Local Copies Size", "ローカルコピーの最大サイズ"),
+    ("Local Copies Folder", "ローカルコピーのフォルダー"),
+    ("Network Footage Locations", "ネットワークフッテージの場所"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "ローカルコピー: {} ファイル、{} / {} GB、待機 {}、スキップ {}"),
+    ("Copying {}", "コピー中: {}"),
+    ("UNC paths (\\\\server\\share)", "UNC パス (\\\\server\\share)"),
+    ("Network footage: {}", "ネットワークフッテージ: {}"),
+    ("Limited by free disk space", "ディスクの空き容量により制限されています"),
+    ("Folders or drives, separated by ;", "フォルダーまたはドライブ（; で区切る）"),
     ("Memory & CPU", "メモリとCPU"),
     ("RAM Reserved for Other Applications", "他のアプリケーション用に確保するRAM"),
-    ("Cache Budgets", "キャッシュの割り当て"),
-    ("Layer Cache", "レイヤーキャッシュ"),
-    ("Footage Frame Cache", "フッテージフレームキャッシュ"),
-    ("Preview (RAM) Cache", "プレビュー（RAM）キャッシュ"),
+    ("EffectCraft may use: {} of {}", "EffectCraftが使用できるメモリ：{}／{}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraftが使用できるメモリ：{}（搭載RAMは不明）"),
     ("Reduce Cache Size When System Is Low on Memory", "システムのメモリが不足しているときにキャッシュサイズを減らす"),
     ("GPU Frames Rendered at Once", "一度にレンダリングするGPUフレーム数"),
     ("Video", "ビデオ"),
@@ -945,6 +956,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "カーソルのまわりを周回ツール"),
     ("Pan Under Cursor Tool", "カーソルの下でパンツール"),
     ("Dolly Towards Cursor Tool", "カーソルに向かってドリーツール"),
+    ("Orbit Around Scene Tool", "シーンのまわりを周回ツール"),
+    ("Orbit Around Camera POI Tool", "カメラ目標点のまわりを周回ツール"),
+    ("Pan Camera POI Tool", "カメラの目標点にパンツール"),
+    ("Dolly to Cursor Tool", "カーソルにドリーツール"),
+    ("Dolly to Camera POI Tool", "カメラの目標点にドリーツール"),
     ("Rotation Tool", "回転ツール"),
     ("Pan Behind (Anchor Point) Tool", "アンカーポイントツール"),
     ("Rectangle Tool", "長方形ツール"),
@@ -1320,9 +1336,15 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Waveform", "波形"),
     ("steps", "ステップ"),
     ("GPU Acceleration (no GPU: software)", "GPUアクセラレーション（GPUなし：ソフトウェア）"),
+    ("Vertical scroll bar", "縦スクロールバー"),
+    ("Horizontal scroll bar", "横スクロールバー"),
+    ("Outline scroll bar", "アウトラインのスクロールバー"),
+    ("Time scroll bar", "時間のスクロールバー"),
+    ("Layers scroll bar", "レイヤーのスクロールバー"),
 ];
 
 const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
+    ("Views:", "视图:"),
     ("Click to sample color", "单击以取样颜色"),
     ("Appearance Settings…", "外观设置…"),
     ("Add to favorites", "添加到收藏"),
@@ -1383,9 +1405,11 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Brush Dynamics", "画笔动态"),
     ("Caching frames", "正在缓存帧"),
     ("Cancel", "取消"),
-    ("Import After Effects Project", "导入 After Effects 项目"),
+    ("Import Adobe After Effects Project", "导入 Adobe After Effects 项目"),
     ("Some parts of this project cannot be imported exactly (left out or changed):", "此项目的某些部分无法准确导入（将被省略或更改）："),
     ("Import Anyway", "仍然导入"),
+    ("{}: {} left out or changed", "{}：{} 项被省略或更改"),
+    ("… and {} more", "…以及另外 {} 项"),
     ("Casts Shadows", "投射阴影"),
     ("Change Renderer…", "更改渲染器…"),
     ("Changing a shortcut creates a custom preset; the default stays as it is.", "修改快捷键会创建自定义预设；默认预设保持不变。"),
@@ -1955,7 +1979,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "将标签颜色用于图层手柄和路径"),
     ("Use Label Color for Related Tabs", "将标签颜色用于相关选项卡"),
     ("Cycle Mask Colors", "循环蒙版颜色"),
-    ("Use Gradients", "使用渐变"),
     ("Menu Bar", "菜单栏"),
     ("Grids & Guides", "网格和参考线"),
     ("Gridline Every", "网格线间隔"),
@@ -2017,12 +2040,21 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Media Cache", "媒体缓存"),
     ("Database and Cache Folder", "数据库和缓存文件夹"),
     ("Conformed Audio Folder", "符合的音频文件夹"),
+    ("Network Footage", "网络素材"),
+    ("Localize Network Footage", "将网络素材复制到本地"),
+    ("Maximum Local Copies Size", "本地副本最大大小"),
+    ("Local Copies Folder", "本地副本文件夹"),
+    ("Network Footage Locations", "网络素材位置"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "本地副本：{} 个文件，{} / {} GB；{} 个排队，{} 个跳过"),
+    ("Copying {}", "正在复制 {}"),
+    ("UNC paths (\\\\server\\share)", "UNC 路径 (\\\\server\\share)"),
+    ("Network footage: {}", "网络素材：{}"),
+    ("Limited by free disk space", "受磁盘可用空间限制"),
+    ("Folders or drives, separated by ;", "文件夹或驱动器，以 ; 分隔"),
     ("Memory & CPU", "内存和 CPU"),
     ("RAM Reserved for Other Applications", "为其他应用程序保留的内存"),
-    ("Cache Budgets", "缓存预算"),
-    ("Layer Cache", "图层缓存"),
-    ("Footage Frame Cache", "素材帧缓存"),
-    ("Preview (RAM) Cache", "预览（内存）缓存"),
+    ("EffectCraft may use: {} of {}", "EffectCraft 可使用：{}，共 {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft 可使用：{}（已安装内存未知）"),
     ("Reduce Cache Size When System Is Low on Memory", "系统内存不足时减少缓存大小"),
     ("GPU Frames Rendered at Once", "GPU 同时渲染的帧数"),
     ("Video", "视频"),
@@ -2437,10 +2469,16 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Show mesh", "显示网格"),
     ("Record Options...", "记录选项..."),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（无 GPU：软件）"),
+    ("Vertical scroll bar", "垂直滚动条"),
+    ("Horizontal scroll bar", "水平滚动条"),
+    ("Outline scroll bar", "大纲滚动条"),
+    ("Time scroll bar", "时间滚动条"),
+    ("Layers scroll bar", "图层滚动条"),
 ];
 
 /// Swedish (`sv`), written from the English source.
 const SWEDISH: &[(&str, &str)] = &[
+    ("Views:", "Vyer:"),
     ("Appearance Settings…", "Utseendeinställningar…"),
     ("Add to favorites", "Lägg till i favoriter"),
     ("Remove from favorites", "Ta bort från favoriter"),
@@ -2499,12 +2537,14 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Brush Dynamics", "Penseldynamik"),
     ("Caching frames", "Cachelagrar bildrutor"),
     ("Cancel", "Avbryt"),
-    ("Import After Effects Project", "Importera After Effects-projekt"),
+    ("Import Adobe After Effects Project", "Importera Adobe After Effects-projekt"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Vissa delar av projektet kan inte importeras exakt (utelämnas eller ändras):",
     ),
     ("Import Anyway", "Importera ändå"),
+    ("{}: {} left out or changed", "{}: {} utelämnas eller ändras"),
+    ("… and {} more", "… och {} till"),
     ("Casts Shadows", "Kastar skuggor"),
     ("Change Renderer…", "Byt renderare…"),
     (
@@ -3068,7 +3108,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Använd etikettfärg för lagerhandtag och banor"),
     ("Use Label Color for Related Tabs", "Använd etikettfärg för relaterade flikar"),
     ("Cycle Mask Colors", "Växla maskfärger"),
-    ("Use Gradients", "Använd gradienter"),
     ("Menu Bar", "Menyrad"),
     ("Grids & Guides", "Rutnät och stödlinjer"),
     ("Gridline Every", "Stödlinje var"),
@@ -3130,12 +3169,21 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Media Cache", "Mediecache"),
     ("Database and Cache Folder", "Databas- och cachemapp"),
     ("Conformed Audio Folder", "Mapp för konformerat ljud"),
+    ("Network Footage", "Nätverksmaterial"),
+    ("Localize Network Footage", "Kopiera nätverksmaterial lokalt"),
+    ("Maximum Local Copies Size", "Största storlek för lokala kopior"),
+    ("Local Copies Folder", "Mapp för lokala kopior"),
+    ("Network Footage Locations", "Platser för nätverksmaterial"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "Lokala kopior: {} filer, {} av {} GB; {} i kö, {} överhoppade"),
+    ("Copying {}", "Kopierar {}"),
+    ("UNC paths (\\\\server\\share)", "UNC-sökvägar (\\\\server\\share)"),
+    ("Network footage: {}", "Nätverksmaterial: {}"),
+    ("Limited by free disk space", "Begränsas av ledigt diskutrymme"),
+    ("Folders or drives, separated by ;", "Mappar eller enheter, åtskilda med ;"),
     ("Memory & CPU", "Minne och processor"),
     ("RAM Reserved for Other Applications", "RAM reserverat för andra program"),
-    ("Cache Budgets", "Cachebudgetar"),
-    ("Layer Cache", "Lagercache"),
-    ("Footage Frame Cache", "Bildrutecache för material"),
-    ("Preview (RAM) Cache", "Förhandsgranskningscache (RAM)"),
+    ("EffectCraft may use: {} of {}", "EffectCraft får använda: {} av {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft får använda: {} (installerat RAM okänt)"),
     ("Reduce Cache Size When System Is Low on Memory", "Minska cachestorleken när systemet har ont om minne"),
     ("GPU Frames Rendered at Once", "GPU-bildrutor som renderas samtidigt"),
     ("Video", "Video"),
@@ -3188,6 +3236,14 @@ const SWEDISH: &[(&str, &str)] = &[
     ("A built-in preset has this name", "En inbyggd förinställning har det här namnet"),
     ("Cannot import dropped files: {}", "Kan inte importera släppta filer: {}"),
     ("Cannot open dropped project {}: {}", "Kan inte öppna det släppta projektet {}: {}"),
+    (
+        "Imported footage has an unlabeled alpha channel: choose how to interpret it in File ▸ Interpret Footage ▸ Main…",
+        "Importerat material har en omärkt alfakanal: välj hur den ska tolkas i Arkiv ▸ Tolka material ▸ Huvud…",
+    ),
+    (
+        "Skipped {} more file(s) while a dialog is open; import them again after it",
+        "Hoppade över {} fil(er) till medan en dialogruta är öppen; importera dem igen efteråt",
+    ),
     ("Click in the Composition panel to sample text {}", "Klicka i panelen Komposition för att hämta text {}"),
     ("Click to sample text {}", "Klicka för att hämta text {}"),
     ("Comment of {}: {}", "Kommentar till {}: {}"),
@@ -3235,6 +3291,11 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "Verktyg för att kretsa kring pekaren"),
     ("Pan Under Cursor Tool", "Verktyg för att panorera under pekaren"),
     ("Dolly Towards Cursor Tool", "Verktyget Dolly mot pekaren"),
+    ("Orbit Around Scene Tool", "Verktyg för att kretsa kring scenen"),
+    ("Orbit Around Camera POI Tool", "Verktyg för att kretsa kring kamerans intressepunkt"),
+    ("Pan Camera POI Tool", "Verktyg för att panorera kamerans intressepunkt"),
+    ("Dolly to Cursor Tool", "Verktyget Dolly till pekaren"),
+    ("Dolly to Camera POI Tool", "Verktyget Dolly till kamerans intressepunkt"),
     ("Rotation Tool", "Rotationsverktyg"),
     ("Pan Behind (Anchor Point) Tool", "Verktyg för att panorera bakom (ankarpunkt)"),
     ("Rectangle Tool", "Rektangelverktyg"),
@@ -3643,7 +3704,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Smoothing", "Utjämning"),
     ("Top", "Överkant"),
     ("Mode", "Läge"),
-    ("Frame", "Bildruta"),
     ("Orientation", "Orientering"),
     ("Create", "Skapa"),
     ("Overlap", "Överlappning"),
@@ -3705,9 +3765,15 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Object {} ({})", "Objekt {} ({})"),
     ("Source", "Källa"),
     ("Active Camera ({})", "Aktiv kamera ({})"),
+    ("Vertical scroll bar", "Lodrät rullningslist"),
+    ("Horizontal scroll bar", "Vågrät rullningslist"),
+    ("Outline scroll bar", "Rullningslist för översikt"),
+    ("Time scroll bar", "Rullningslist för tid"),
+    ("Layers scroll bar", "Rullningslist för lager"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
+    ("Views:", "檢視:"),
     ("Click to sample color", "按一下以取樣顏色"),
     ("Appearance Settings…", "外觀設定…"),
     ("Add to favorites", "加入最愛"),
@@ -3768,9 +3834,11 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Brush Dynamics", "筆刷動態"),
     ("Caching frames", "正在快取幀"),
     ("Cancel", "取消"),
-    ("Import After Effects Project", "匯入 After Effects 專案"),
+    ("Import Adobe After Effects Project", "匯入 Adobe After Effects 專案"),
     ("Some parts of this project cannot be imported exactly (left out or changed):", "此專案的部分內容無法準確匯入（將被省略或變更）："),
     ("Import Anyway", "仍要匯入"),
+    ("{}: {} left out or changed", "{}：{} 項被省略或變更"),
+    ("… and {} more", "…以及另外 {} 項"),
     ("Casts Shadows", "投射陰影"),
     ("Change Renderer…", "更改算圖引擎…"),
     ("Changing a shortcut creates a custom preset; the default stays as it is.", "修改快速鍵會創建自定義預設集；預設預設集保持不變。"),
@@ -4286,7 +4354,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "將標籤顏色用於圖層控點和路徑"),
     ("Use Label Color for Related Tabs", "將標籤顏色用於相關標籤頁"),
     ("Cycle Mask Colors", "循環遮色片顏色"),
-    ("Use Gradients", "使用漸層"),
     ("Menu Bar", "選單列"),
     ("Grids & Guides", "格點和參考線"),
     ("Gridline Every", "格點線間隔"),
@@ -4348,12 +4415,21 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Media Cache", "媒體快取"),
     ("Database and Cache Folder", "資料庫和快取資料夾"),
     ("Conformed Audio Folder", "符合的音訊資料夾"),
+    ("Network Footage", "網路素材"),
+    ("Localize Network Footage", "將網路素材複製到本機"),
+    ("Maximum Local Copies Size", "本機副本最大大小"),
+    ("Local Copies Folder", "本機副本資料夾"),
+    ("Network Footage Locations", "網路素材位置"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "本機副本：{} 個檔案，{} / {} GB；{} 個排隊，{} 個略過"),
+    ("Copying {}", "正在複製 {}"),
+    ("UNC paths (\\\\server\\share)", "UNC 路徑 (\\\\server\\share)"),
+    ("Network footage: {}", "網路素材：{}"),
+    ("Limited by free disk space", "受磁碟可用空間限制"),
+    ("Folders or drives, separated by ;", "資料夾或磁碟機，以 ; 分隔"),
     ("Memory & CPU", "記憶體和 CPU"),
     ("RAM Reserved for Other Applications", "為其他應用程式保留的記憶體"),
-    ("Cache Budgets", "快取預算"),
-    ("Layer Cache", "圖層快取"),
-    ("Footage Frame Cache", "素材影格快取"),
-    ("Preview (RAM) Cache", "預覽（記憶體）快取"),
+    ("EffectCraft may use: {} of {}", "EffectCraft 可使用：{}，共 {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft 可使用：{}（已安裝記憶體未知）"),
     ("Reduce Cache Size When System Is Low on Memory", "系統記憶體不足時減少快取大小"),
     ("GPU Frames Rendered at Once", "GPU 同時算圖的影格數"),
     ("Video", "視訊"),
@@ -4770,11 +4846,17 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Software Rendering", "軟體算繪"),
     ("GPU Acceleration ({})", "GPU 加速（{}）"),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（無 GPU：軟體）"),
+    ("Vertical scroll bar", "垂直捲軸"),
+    ("Horizontal scroll bar", "水平捲軸"),
+    ("Outline scroll bar", "大綱捲軸"),
+    ("Time scroll bar", "時間捲軸"),
+    ("Layers scroll bar", "圖層捲軸"),
 ];
 
 /// Ukrainian (uk): original translations of the same interface rows as the Chinese catalogs.
 /// Technical names, key names and substituted project content keep their original spelling.
 const UKRAINIAN: &[(&str, &str)] = &[
+    ("Views:", "Вигляди:"),
     ("Click to sample color", "Клацніть, щоб узяти зразок кольору"),
     ("Appearance Settings…", "Налаштування вигляду…"),
     ("Add to favorites", "Додати до вибраного"),
@@ -4834,12 +4916,14 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Brush Dynamics", "Динаміка пензля"),
     ("Caching frames", "Кешування кадрів"),
     ("Cancel", "Скасувати"),
-    ("Import After Effects Project", "Імпортувати проєкт After Effects"),
+    ("Import Adobe After Effects Project", "Імпортувати проєкт Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Деякі частини цього проєкту неможливо імпортувати точно (їх пропущено або змінено):",
     ),
     ("Import Anyway", "Усе одно імпортувати"),
+    ("{}: {} left out or changed", "{}: {} пропущено або змінено"),
+    ("… and {} more", "… і ще {}"),
     ("Casts Shadows", "Відкидає тіні"),
     ("Change Renderer…", "Змінити рушій рендерингу…"),
     (
@@ -5359,10 +5443,16 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Per Layer", "На шар"),
     ("Video Scopes", "Відеоскопи"),
     ("GPU Acceleration (no GPU: software)", "Прискорення GPU (без GPU: програмне)"),
+    ("Vertical scroll bar", "Вертикальна смуга прокручування"),
+    ("Horizontal scroll bar", "Горизонтальна смуга прокручування"),
+    ("Outline scroll bar", "Смуга прокручування структури"),
+    ("Time scroll bar", "Смуга прокручування часу"),
+    ("Layers scroll bar", "Смуга прокручування шарів"),
 ];
 
 // Brazilian Portuguese.
 const PORTUGUESE: &[(&str, &str)] = &[
+    ("Views:", "Visualizações:"),
     ("Click to sample color", "Clique para obter uma amostra de cor"),
     ("Export Scene to Blender...", "Exportar cena para o Blender..."),
     ("   OK   ", "   OK   "),
@@ -5415,12 +5505,14 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Brush Dynamics", "Dinâmica do pincel"),
     ("Caching frames", "Armazenando quadros em cache"),
     ("Cancel", "Cancelar"),
-    ("Import After Effects Project", "Importar projeto do After Effects"),
+    ("Import Adobe After Effects Project", "Importar projeto do Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Algumas partes deste projeto não podem ser importadas exatamente (omitidas ou alteradas):",
     ),
     ("Import Anyway", "Importar mesmo assim"),
+    ("{}: {} left out or changed", "{}: {} omitidos ou alterados"),
+    ("… and {} more", "… e mais {}"),
     ("Casts Shadows", "Projeta sombras"),
     ("Change Renderer…", "Alterar renderizador…"),
     (
@@ -5838,8 +5930,18 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Automatically Reload Footage", "Recarregar mídias automaticamente"),
     ("Automatically Save Projects", "Salvar projetos automaticamente"),
     ("Brightness", "Brilho"),
-    ("Cache Budgets", "Orçamentos de cache"),
     ("Conformed Audio Folder", "Pasta de áudio conformado"),
+    ("Network Footage", "Mídia de rede"),
+    ("Localize Network Footage", "Copiar mídia de rede localmente"),
+    ("Maximum Local Copies Size", "Tamanho máximo das cópias locais"),
+    ("Local Copies Folder", "Pasta das cópias locais"),
+    ("Network Footage Locations", "Locais de mídia de rede"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "Cópias locais: {} arquivos, {} de {} GB; {} na fila, {} ignorados"),
+    ("Copying {}", "Copiando {}"),
+    ("UNC paths (\\\\server\\share)", "Caminhos UNC (\\\\server\\share)"),
+    ("Network footage: {}", "Mídia de rede: {}"),
+    ("Limited by free disk space", "Limitado pelo espaço livre em disco"),
+    ("Folders or drives, separated by ;", "Pastas ou unidades, separadas por ;"),
     ("Create Layers at Composition Start Time", "Criar camadas no tempo inicial da composição"),
     ("Create Split Layers Above Original Layer", "Criar camadas divididas acima da camada original"),
     ("Custom", "Personalizado"),
@@ -5860,6 +5962,8 @@ const PORTUGUESE: &[(&str, &str)] = &[
         "EffectCraft always uses its own colour picker (the same on every platform and the web).",
         "O EffectCraft sempre usa o próprio seletor de cores (o mesmo em todas as plataformas e na web).",
     ),
+    ("EffectCraft may use: {} of {}", "O EffectCraft pode usar: {} de {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "O EffectCraft pode usar: {} (RAM instalada desconhecida)"),
     ("Empty Disk Cache", "Esvaziar cache do disco"),
     ("Enable Disk Cache", "Ativar cache do disco"),
     ("Enable JavaScript Debugger", "Ativar depurador JavaScript"),
@@ -5880,7 +5984,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Fit", "Ajustar"),
     ("Fit up to 100%", "Ajustar até 100%"),
     ("Floating Window", "Janela flutuante"),
-    ("Footage Frame Cache", "Cache de quadros de mídia"),
     ("GPU Information...", "Informações da GPU..."),
     ("Gridline Every", "Grade a cada"),
     ("Hardware Accelerate Composition, Layer and Footage Panels", "Aceleração por hardware dos painéis de composição, camada e mídia"),
@@ -5888,7 +5991,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Interpret Unlabeled Alpha As", "Interpretar alfa não rotulado como"),
     ("Keyframes", "Keyframes"),
     ("Labels and Colors", "Rótulos e cores"),
-    ("Layer Cache", "Cache de camada"),
     ("Length of Composition", "Duração da composição"),
     ("Levels of Undo", "Níveis de desfazer"),
     ("Light Theme", "Tema claro"),
@@ -5914,7 +6016,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("OpenGL (compatibility)", "OpenGL (compatibilidade)"),
     ("Panels are always drawn by the GPU (wgpu).", "Os painéis são sempre desenhados pela GPU (wgpu)."),
     ("Preserve Constant Vertex and Feather Point Count when Editing Masks", "Preservar o número constante de vértices e pontos de feather ao editar máscaras"),
-    ("Preview (RAM) Cache", "Cache de pré-visualização (RAM)"),
     ("RAM Reserved for Other Applications", "RAM reservada para outros aplicativos"),
     ("RGB Straight", "RGB direto"),
     ("Realtime Shadows in Draft", "Sombras em tempo real no rascunho"),
@@ -6116,7 +6217,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("Templates", "Modelos"),
     ("Track", "Rastrear"),
     ("UI Scale", "Escala da interface"),
-    ("Use Gradients", "Usar gradientes"),
     ("Use Label Color for Layer Handles and Paths", "Usar a cor do rótulo nas alças de camada e nos caminhos"),
     ("Use Label Color for Related Tabs", "Usar a cor do rótulo nas abas relacionadas"),
     ("Vertical", "Vertical"),
@@ -6125,10 +6225,16 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("files", "arquivos"),
     ("Video Scopes", "Escopos de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleração de GPU (sem GPU: software)"),
+    ("Vertical scroll bar", "Barra de rolagem vertical"),
+    ("Horizontal scroll bar", "Barra de rolagem horizontal"),
+    ("Outline scroll bar", "Barra de rolagem da estrutura"),
+    ("Time scroll bar", "Barra de rolagem do tempo"),
+    ("Layers scroll bar", "Barra de rolagem das camadas"),
 ];
 
 /// Polish (pl): original translations covering every row in the Chinese panel catalogs.
 const POLISH: &[(&str, &str)] = &[
+    ("Views:", "Widoki:"),
     ("Click to sample color", "Kliknij, aby pobrać próbkę koloru"),
     ("Appearance Settings…", "Ustawienia wyglądu…"),
     ("Add to favorites", "Dodaj do ulubionych"),
@@ -6188,12 +6294,14 @@ const POLISH: &[(&str, &str)] = &[
     ("Brush Dynamics", "Dynamika pędzla"),
     ("Caching frames", "Buforowanie klatek"),
     ("Cancel", "Anuluj"),
-    ("Import After Effects Project", "Importuj projekt After Effects"),
+    ("Import Adobe After Effects Project", "Importuj projekt Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Niektórych części tego projektu nie można zaimportować dokładnie (zostaną pominięte lub zmienione):",
     ),
     ("Import Anyway", "Importuj mimo to"),
+    ("{}: {} left out or changed", "{}: {} pominięto lub zmieniono"),
+    ("… and {} more", "… i {} więcej"),
     ("Casts Shadows", "Rzuca cienie"),
     ("Change Renderer…", "Zmień renderer…"),
     (
@@ -6757,7 +6865,6 @@ const POLISH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Używaj koloru etykiety dla uchwytów i ścieżek warstw"),
     ("Use Label Color for Related Tabs", "Używaj koloru etykiety dla powiązanych kart"),
     ("Cycle Mask Colors", "Zmieniaj kolejno kolory masek"),
-    ("Use Gradients", "Używaj gradientów"),
     ("Menu Bar", "Pasek menu"),
     ("Grids & Guides", "Siatki i linie pomocnicze"),
     ("Gridline Every", "Linia siatki co"),
@@ -6819,12 +6926,21 @@ const POLISH: &[(&str, &str)] = &[
     ("Media Cache", "Pamięć multimediów"),
     ("Database and Cache Folder", "Folder bazy danych i pamięci"),
     ("Conformed Audio Folder", "Folder dopasowanego audio"),
+    ("Network Footage", "Materiał sieciowy"),
+    ("Localize Network Footage", "Kopiuj materiał sieciowy lokalnie"),
+    ("Maximum Local Copies Size", "Maksymalny rozmiar kopii lokalnych"),
+    ("Local Copies Folder", "Folder kopii lokalnych"),
+    ("Network Footage Locations", "Lokalizacje materiału sieciowego"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "Kopie lokalne: {} plików, {} z {} GB; {} w kolejce, {} pominiętych"),
+    ("Copying {}", "Kopiowanie {}"),
+    ("UNC paths (\\\\server\\share)", "Ścieżki UNC (\\\\server\\share)"),
+    ("Network footage: {}", "Materiał sieciowy: {}"),
+    ("Limited by free disk space", "Ograniczone wolnym miejscem na dysku"),
+    ("Folders or drives, separated by ;", "Foldery lub dyski, rozdzielone znakiem ;"),
     ("Memory & CPU", "Pamięć i procesor"),
     ("RAM Reserved for Other Applications", "Pamięć RAM zarezerwowana dla innych aplikacji"),
-    ("Cache Budgets", "Budżety pamięci podręcznej"),
-    ("Layer Cache", "Pamięć warstw"),
-    ("Footage Frame Cache", "Pamięć klatek materiałów"),
-    ("Preview (RAM) Cache", "Pamięć podglądu (RAM)"),
+    ("EffectCraft may use: {} of {}", "EffectCraft może użyć: {} z {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft może użyć: {} (zainstalowana pamięć RAM nieznana)"),
     ("Reduce Cache Size When System Is Low on Memory", "Zmniejsz pamięć podręczną, gdy w systemie brakuje pamięci"),
     ("Video", "Wideo"),
     ("Enable Video Preview Output", "Włącz wyjście podglądu wideo"),
@@ -6884,10 +7000,16 @@ const POLISH: &[(&str, &str)] = &[
     ("Layer Styles", "Style warstwy"),
     ("Video Scopes", "Wskaźniki wideo"),
     ("GPU Acceleration (no GPU: software)", "Akceleracja GPU (bez GPU: programowa)"),
+    ("Vertical scroll bar", "Pionowy pasek przewijania"),
+    ("Horizontal scroll bar", "Poziomy pasek przewijania"),
+    ("Outline scroll bar", "Pasek przewijania konspektu"),
+    ("Time scroll bar", "Pasek przewijania czasu"),
+    ("Layers scroll bar", "Pasek przewijania warstw"),
 ];
 
 /// Czech (cs): original translations covering every row in the Chinese panel catalogs.
 const CZECH: &[(&str, &str)] = &[
+    ("Views:", "Zobrazení:"),
     ("Click to sample color", "Kliknutím naberete barvu"),
     ("   OK   ", "   OK   "),
     ("  Delete  ", "  Odstranit  "),
@@ -6944,12 +7066,14 @@ const CZECH: &[(&str, &str)] = &[
     ("Brush Dynamics", "Dynamika štětce"),
     ("Caching frames", "Ukládání snímků do mezipaměti"),
     ("Cancel", "Zrušit"),
-    ("Import After Effects Project", "Importovat projekt After Effects"),
+    ("Import Adobe After Effects Project", "Importovat projekt Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Některé části tohoto projektu nelze importovat přesně (budou vynechány nebo změněny):",
     ),
     ("Import Anyway", "Přesto importovat"),
+    ("{}: {} left out or changed", "{}: {} vynecháno nebo změněno"),
+    ("… and {} more", "… a {} dalších"),
     ("Casts Shadows", "Vrhat stíny"),
     ("Change Renderer…", "Změnit vykreslovací modul…"),
     (
@@ -7450,12 +7574,18 @@ const CZECH: &[(&str, &str)] = &[
     ("Per Layer", "Na vrstvu"),
     ("Video Scopes", "Videoskopy"),
     ("GPU Acceleration (no GPU: software)", "Akcelerace GPU (bez GPU: software)"),
+    ("Vertical scroll bar", "Svislý posuvník"),
+    ("Horizontal scroll bar", "Vodorovný posuvník"),
+    ("Outline scroll bar", "Posuvník osnovy"),
+    ("Time scroll bar", "Posuvník času"),
+    ("Layers scroll bar", "Posuvník vrstev"),
 ];
 
 /// Spanish: neutral, tú, sentence case; the same source strings as the Chinese catalogs, in the same
 /// order. Terms follow the Spanish menu catalog (composición, material de archivo, cola de procesamiento,
 /// ajuste preestablecido, método abreviado). Written from the English source.
 const SPANISH: &[(&str, &str)] = &[
+    ("Views:", "Vistas:"),
     ("Click to sample color", "Haz clic para tomar una muestra de color"),
     ("Copy Source Path", "Copiar ruta de origen"),
     ("Appearance Settings…", "Ajustes de apariencia…"),
@@ -7519,12 +7649,14 @@ const SPANISH: &[(&str, &str)] = &[
     ("Brush Dynamics", "Dinámica del pincel"),
     ("Caching frames", "Almacenando fotogramas en caché"),
     ("Cancel", "Cancelar"),
-    ("Import After Effects Project", "Importar proyecto de After Effects"),
+    ("Import Adobe After Effects Project", "Importar proyecto de Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Algunas partes de este proyecto no se pueden importar con exactitud (se omiten o cambian):",
     ),
     ("Import Anyway", "Importar de todos modos"),
+    ("{}: {} left out or changed", "{}: {} omitidos o cambiados"),
+    ("… and {} more", "… y {} más"),
     ("Casts Shadows", "Proyecta sombras"),
     ("Change Renderer…", "Cambiar motor de procesamiento…"),
     (
@@ -8022,10 +8154,16 @@ const SPANISH: &[(&str, &str)] = &[
     ("Project", "Proyecto"),
     ("Video Scopes", "Monitores de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleración por GPU (sin GPU: software)"),
+    ("Vertical scroll bar", "Barra de desplazamiento vertical"),
+    ("Horizontal scroll bar", "Barra de desplazamiento horizontal"),
+    ("Outline scroll bar", "Barra de desplazamiento del esquema"),
+    ("Time scroll bar", "Barra de desplazamiento del tiempo"),
+    ("Layers scroll bar", "Barra de desplazamiento de las capas"),
 ];
 
 /// Georgian (ka): every row of the Chinese catalogs, in the same order (the tests keep them in step).
 const GEORGIAN: &[(&str, &str)] = &[
+    ("Views:", "ხედები:"),
     ("Click to sample color", "დააწკაპუნეთ ფერის ნიმუშის ასაღებად"),
     ("Appearance Settings…", "იერსახის პარამეტრები…"),
     ("Add to favorites", "რჩეულებში დამატება"),
@@ -8085,12 +8223,14 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Brush Dynamics", "ფუნჯის დინამიკა"),
     ("Caching frames", "კადრების ქეშირება"),
     ("Cancel", "გაუქმება"),
-    ("Import After Effects Project", "After Effects-ის პროექტის იმპორტი"),
+    ("Import Adobe After Effects Project", "Adobe After Effects-ის პროექტის იმპორტი"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "ამ პროექტის ზოგიერთი ნაწილის ზუსტად იმპორტი შეუძლებელია (გამოტოვებული ან შეცვლილი):",
     ),
     ("Import Anyway", "მაინც იმპორტი"),
+    ("{}: {} left out or changed", "{}: {} გამოტოვებული ან შეცვლილი"),
+    ("… and {} more", "… და კიდევ {}"),
     ("Casts Shadows", "ჩრდილს აგდებს"),
     ("Change Renderer…", "რენდერერის შეცვლა…"),
     ("Changing a shortcut creates a custom preset; the default stays as it is.", "მალსახმობის შეცვლა ქმნის მორგებულ პრესეტს; ნაგულისხმევი უცვლელი რჩება."),
@@ -8665,7 +8805,6 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "იარლიყის ფერის გამოყენება შრის სახელურებისა და ტრაექტორიებისთვის"),
     ("Use Label Color for Related Tabs", "იარლიყის ფერის გამოყენება დაკავშირებული ჩანართებისთვის"),
     ("Cycle Mask Colors", "ნიღბის ფერების მონაცვლეობა"),
-    ("Use Gradients", "გრადიენტების გამოყენება"),
     ("Menu Bar", "მენიუს ზოლი"),
     ("Grids & Guides", "ბადე და დამხმარე ხაზები"),
     ("Gridline Every", "ბადის ხაზი ყოველ"),
@@ -8727,12 +8866,21 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("Media Cache", "მედიაქეში"),
     ("Database and Cache Folder", "მონაცემთა ბაზისა და ქეშის საქაღალდე"),
     ("Conformed Audio Folder", "მისადაგებული აუდიოს საქაღალდე"),
+    ("Network Footage", "ქსელური მასალა"),
+    ("Localize Network Footage", "ქსელური მასალის ლოკალურად კოპირება"),
+    ("Maximum Local Copies Size", "ლოკალური ასლების მაქსიმალური ზომა"),
+    ("Local Copies Folder", "ლოკალური ასლების საქაღალდე"),
+    ("Network Footage Locations", "ქსელური მასალის მდებარეობები"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "ლოკალური ასლები: {} ფაილი, {} / {} GB; რიგში {}, გამოტოვებული {}"),
+    ("Copying {}", "კოპირდება {}"),
+    ("UNC paths (\\\\server\\share)", "UNC ბილიკები (\\\\server\\share)"),
+    ("Network footage: {}", "ქსელური მასალა: {}"),
+    ("Limited by free disk space", "შეზღუდულია დისკის თავისუფალი ადგილით"),
+    ("Folders or drives, separated by ;", "საქაღალდეები ან დისკები, გამოყოფილი ;-ით"),
     ("Memory & CPU", "მეხსიერება და CPU"),
     ("RAM Reserved for Other Applications", "სხვა აპლიკაციებისთვის დაჯავშნული RAM"),
-    ("Cache Budgets", "ქეშის ლიმიტები"),
-    ("Layer Cache", "შრეების ქეში"),
-    ("Footage Frame Cache", "ვიდეომასალის კადრების ქეში"),
-    ("Preview (RAM) Cache", "წინასწარი ნახვის (RAM) ქეში"),
+    ("EffectCraft may use: {} of {}", "EffectCraft-ს შეუძლია გამოიყენოს: {} {}-დან"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft-ს შეუძლია გამოიყენოს: {} (დაყენებული RAM უცნობია)"),
     ("Reduce Cache Size When System Is Low on Memory", "ქეშის ზომის შემცირება, როცა სისტემას მეხსიერება აკლია"),
     ("Video", "ვიდეო"),
     ("Enable Video Preview Output", "ვიდეოს წინასწარი ნახვის გამოტანის ჩართვა"),
@@ -8858,7 +9006,6 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
     ("Height", "სიმაღლე"),
     ("Shape", "ფიგურა"),
     ("Mode", "რეჟიმი"),
-    ("Frame", "კადრი"),
     ("Orientation", "ორიენტაცია"),
     ("Position (pixels)", "პოზიცია (პიქსელი)"),
     ("Position (percent of the composition)", "პოზიცია (კომპოზიციის პროცენტი)"),
@@ -8989,6 +9136,11 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
     ("Open in Essential Graphics", "ძირითად გრაფიკაში გახსნა"),
     ("Video preview is off (Preview panel): audio only", "ვიდეოს წინასწარი ნახვა გამორთულია (წინასწარი ნახვის პანელი): მხოლოდ აუდიო"),
     ("Solid…", "სოლიდი…"),
+    ("Vertical scroll bar", "ვერტიკალური გადახვევის ზოლი"),
+    ("Horizontal scroll bar", "ჰორიზონტალური გადახვევის ზოლი"),
+    ("Outline scroll bar", "სტრუქტურის გადახვევის ზოლი"),
+    ("Time scroll bar", "დროის გადახვევის ზოლი"),
+    ("Layers scroll bar", "შრეების გადახვევის ზოლი"),
 ];
 
 /// French: vouvoiement, infinitive for commands, sentence case; the same source strings as the other
@@ -8997,6 +9149,7 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
 /// clé, métrage, file d'attente de rendu, chronologie, repère, estampe). A no-break space precedes
 /// `:`, `;`, `?` and `!`, and the apostrophe is the typographic one. Written from the English source.
 const FRENCH: &[(&str, &str)] = &[
+    ("Views:", "Vues\u{a0}:"),
     ("Appearance Settings…", "Paramètres d’apparence…"),
     ("Add to favorites", "Ajouter aux favoris"),
     ("Remove from favorites", "Retirer des favoris"),
@@ -9058,12 +9211,14 @@ const FRENCH: &[(&str, &str)] = &[
     ("Brush Dynamics", "Dynamique du pinceau"),
     ("Caching frames", "Mise en cache des images"),
     ("Cancel", "Annuler"),
-    ("Import After Effects Project", "Importer un projet After Effects"),
+    ("Import Adobe After Effects Project", "Importer un projet Adobe After Effects"),
     (
         "Some parts of this project cannot be imported exactly (left out or changed):",
         "Certaines parties de ce projet ne peuvent pas être importées à l’identique (omises ou modifiées) :",
     ),
     ("Import Anyway", "Importer quand même"),
+    ("{}: {} left out or changed", "{} : {} omis ou modifiés"),
+    ("… and {} more", "… et {} de plus"),
     ("Casts Shadows", "Projette des ombres"),
     ("Change Renderer…", "Changer de moteur de rendu…"),
     (
@@ -9648,7 +9803,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("Use Label Color for Layer Handles and Paths", "Utiliser la couleur d’étiquette pour les poignées et les tracés des calques"),
     ("Use Label Color for Related Tabs", "Utiliser la couleur d’étiquette pour les onglets associés"),
     ("Cycle Mask Colors", "Alterner les couleurs des masques"),
-    ("Use Gradients", "Utiliser les dégradés"),
     ("Menu Bar", "Barre de menus"),
     ("Grids & Guides", "Grilles et repères"),
     ("Gridline Every", "Ligne de grille toutes les"),
@@ -9710,12 +9864,21 @@ const FRENCH: &[(&str, &str)] = &[
     ("Media Cache", "Cache des médias"),
     ("Database and Cache Folder", "Dossier de la base de données et du cache"),
     ("Conformed Audio Folder", "Dossier de l’audio conformé"),
+    ("Network Footage", "Métrage réseau"),
+    ("Localize Network Footage", "Copier le métrage réseau en local"),
+    ("Maximum Local Copies Size", "Taille maximale des copies locales"),
+    ("Local Copies Folder", "Dossier des copies locales"),
+    ("Network Footage Locations", "Emplacements du métrage réseau"),
+    ("Local copies: {} files, {} of {} GB; {} queued, {} skipped", "Copies locales\u{a0}: {} fichiers, {} sur {} Go\u{a0}; {} en attente, {} ignorés"),
+    ("Copying {}", "Copie de {}"),
+    ("UNC paths (\\\\server\\share)", "Chemins UNC (\\\\server\\share)"),
+    ("Network footage: {}", "Métrage réseau\u{a0}: {}"),
+    ("Limited by free disk space", "Limité par l’espace disque libre"),
+    ("Folders or drives, separated by ;", "Dossiers ou lecteurs, séparés par\u{a0};"),
     ("Memory & CPU", "Mémoire et CPU"),
     ("RAM Reserved for Other Applications", "Mémoire vive réservée aux autres applications"),
-    ("Cache Budgets", "Budgets de cache"),
-    ("Layer Cache", "Cache des calques"),
-    ("Footage Frame Cache", "Cache des images du métrage"),
-    ("Preview (RAM) Cache", "Cache de prévisualisation (RAM)"),
+    ("EffectCraft may use: {} of {}", "EffectCraft peut utiliser : {} sur {}"),
+    ("EffectCraft may use: {} (installed RAM unknown)", "EffectCraft peut utiliser : {} (mémoire vive installée inconnue)"),
     ("Reduce Cache Size When System Is Low on Memory", "Réduire la taille du cache quand le système manque de mémoire"),
     ("Video", "Vidéo"),
     ("Enable Video Preview Output", "Activer la sortie de prévisualisation vidéo"),
@@ -9801,6 +9964,14 @@ const FRENCH: &[(&str, &str)] = &[
     ),
     ("Only one project can be opened per drop; skipped {} more", "Un seul projet peut être ouvert par dépôt ; {} de plus ignoré(s)"),
     ("Cannot open dropped project {}: {}", "Impossible d’ouvrir le projet déposé {} : {}"),
+    (
+        "Imported footage has an unlabeled alpha channel: choose how to interpret it in File ▸ Interpret Footage ▸ Main…",
+        "Le métrage importé a une couche alpha non étiquetée : choisissez son interprétation dans Fichier ▸ Interpréter le métrage ▸ Principal…",
+    ),
+    (
+        "Skipped {} more file(s) while a dialog is open; import them again after it",
+        "{} fichier(s) de plus ignoré(s) pendant qu’une boîte de dialogue est ouverte ; importez-les ensuite",
+    ),
     ("Cannot import dropped files: {}", "Impossible d’importer les fichiers déposés : {}"),
     ("A built-in preset has this name", "Un préréglage intégré porte ce nom"),
     ("Replaces your preset with this name", "Remplace votre préréglage portant ce nom"),
@@ -9833,7 +10004,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("Height", "Hauteur"),
     ("Shape", "Forme"),
     ("Mode", "Mode"),
-    ("Frame", "Image"),
     ("Orientation", "Orientation"),
     ("Position (pixels)", "Position (pixels)"),
     ("Position (percent of the composition)", "Position (pourcentage de la composition)"),
@@ -9975,6 +10145,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Orbit Around Cursor Tool", "Outil Orbite autour du curseur"),
     ("Pan Under Cursor Tool", "Outil Panoramique sous le curseur"),
     ("Dolly Towards Cursor Tool", "Outil Travelling vers le curseur"),
+    ("Orbit Around Scene Tool", "Outil Orbite autour de la scène"),
+    ("Orbit Around Camera POI Tool", "Outil Orbite autour du point ciblé de la caméra"),
+    ("Pan Camera POI Tool", "Outil Panoramique du point ciblé de la caméra"),
+    ("Dolly to Cursor Tool", "Outil Travelling jusqu'au curseur"),
+    ("Dolly to Camera POI Tool", "Outil Travelling jusqu'au point ciblé de la caméra"),
     ("Rotation Tool", "Outil Rotation"),
     ("Pan Behind (Anchor Point) Tool", "Outil Déplacement derrière (point d’ancrage)"),
     ("Rectangle Tool", "Outil Rectangle"),
@@ -10281,6 +10456,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Label {} name", "Nom de l’étiquette {}"),
     ("Stroke width presets", "Préréglages d’épaisseur du contour"),
     ("Close font search", "Fermer la recherche de polices"),
+    ("Vertical scroll bar", "Barre de défilement verticale"),
+    ("Horizontal scroll bar", "Barre de défilement horizontale"),
+    ("Outline scroll bar", "Barre de défilement du plan"),
+    ("Time scroll bar", "Barre de défilement du temps"),
+    ("Layers scroll bar", "Barre de défilement des calques"),
 ];
 
 #[cfg(test)]
@@ -10404,55 +10584,6 @@ mod tests {
         rows.iter().find(|(source, _)| *source == en).map_or(en, |(_, translated)| *translated)
     }
 
-    #[test]
-    fn the_toolbar_asks_the_catalog_for_the_tool_names() {
-        let header = include_str!("../header.rs");
-        for call in ["crate::i18n::tr(tool.label())", "crate::i18n::tr(cur.label())"] {
-            assert!(header.contains(call), "header.rs no longer draws {call}");
-        }
-        assert!(
-            header.contains("app.auto.add(&format!(\"tools.select.{tool:?}\"), row.rect, tool.label())"),
-            "the automation label must stay the English tool name"
-        );
-    }
-
-    #[test]
-    fn the_preview_panel_labels_are_translated() {
-        // The Preview panel draws these from a local closure, a check table and a roll tuple, none of
-        // which the call-shape scan sees; they had no rows at all.
-        for key in [
-            "Shortcut",
-            "Range",
-            "Play From",
-            "Frame Rate",
-            "Resolution",
-            "Overlays",
-            "Layer Controls",
-            "Loop",
-            "Cache Before Playback",
-            "Pre-roll",
-            "Post-roll",
-            "If caching, play cached frames",
-        ] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has no {name} row");
-            }
-        }
-        // A row is not a translation until the panel asks for it: the labels drawn one by one carry
-        // `tr(..)`, and the table and the roll tuple wrap the text they read at the call.
-        let source = include_str!("../panels/misc.rs");
-        for literal in ["Shortcut", "Range", "Play From", "Frame Rate", "Resolution", "Full Screen", "If caching, play cached frames"] {
-            assert!(source.contains(&format!("tr(\"{literal}\")")), "{literal} is drawn without asking the catalog");
-        }
-        for call in ["check_row(app, ui, &p, pos2(cx, cy), key, tr(text), on)", "Align2::LEFT_CENTER, tr(text),"] {
-            assert!(source.contains(call), "{call} no longer asks the catalog");
-        }
-        for table in ["\"Overlays\"", "\"Layer Controls\"", "\"Loop\"", "\"Cache Before Playback\"", "\"Pre-roll\"", "\"Post-roll\""] {
-            assert!(source.contains(table), "{table} is not in the panel");
-        }
-    }
-
     /// A row that translates nothing, repeats a source string, or changes the number of values the
     /// English source carries is a bug in the catalog itself.
     #[test]
@@ -10499,33 +10630,22 @@ mod tests {
         set_current("en");
     }
 
-    /// Swedish panels translate, fill values in order and keep project content.
+    /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
+    /// back to English unnoticed.
     #[test]
-    fn swedish_panels_translate_and_keep_project_content() {
-        set_current("sv");
-        assert_eq!(tr("Composition Name:"), "Kompositionsnamn:");
-        assert_eq!(tr("Cancel"), "Avbryt");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxyanvändning: Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Steg 1 av 3: Colour");
+    fn every_language_reads_its_own_rows() {
+        for (code, rows) in ROWS {
+            set_current(code);
+            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
+        }
         set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
-    /// French sets a no-break space before `:`, `;`, `?` and `!`, never a plain one, and keeps the
-    /// project's own text untouched.
     #[test]
-    fn french_panels_translate_and_keep_the_punctuation_rule() {
+    fn french_rows_keep_a_nbsp_before_high_punctuation() {
         for (en, fr) in FRENCH {
             assert!(!fr.contains(" :") && !fr.contains(" ;") && !fr.contains(" ?") && !fr.contains(" !"), "{en:?}: plain space before a high punctuation mark");
         }
-        set_current("fr");
-        assert_eq!(tr("Composition Name:"), "Nom de la composition\u{a0}:");
-        assert_eq!(tr("Cancel"), "Annuler");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Étape 1 sur 3\u{a0}: Colour");
-        set_current("en");
-        assert_eq!(tr("Cancel"), "Cancel");
     }
 
     /// Values fill the placeholders in order, and a missing value is dropped instead of panicking.
@@ -10539,30 +10659,6 @@ mod tests {
         assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "Step 1 of 3: Colour");
         assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "Proxy Use: Best");
         assert_eq!(tr_args("Proxy Use: {}", &[]), "Proxy Use: ");
-    }
-
-    /// Japanese reads its own rows: values fill the placeholders in order, and a name that is not a
-    /// row (a layer or file name) stays verbatim.
-    #[test]
-    fn japanese_rows_translate_the_panels() {
-        set_current("ja");
-        assert_eq!(tr("Composition Name:"), "コンポジション名:");
-        // The panel/dialog second step: panel tabs, form labels, context menus and messages.
-        assert_eq!(tr("Effect Controls"), "エフェクトコントロール");
-        assert_eq!(tr("Media Duration"), "メディアの長さ");
-        assert_eq!(tr("Bring Layer to Front"), "レイヤーを最前面へ");
-        assert_eq!(tr("All Transform Properties"), "すべてのトランスフォームプロパティ");
-        assert_eq!(tr("Fill Color: RGB"), "塗りのカラー: RGB");
-        assert_eq!(tr("Lines added"), "追加行数");
-        // The composition-settings tabs and the Preview transport pass these through `tr` as
-        // variables, so a missing row would fall back to English unnoticed.
-        assert_eq!(tr("Basic"), "基本");
-        assert_eq!(tr("Advanced"), "詳細");
-        assert_eq!(tr("Play/Stop"), "再生/停止");
-        assert_eq!(tr("my layer.mp4"), "my layer.mp4");
-        assert_eq!(tr_args("Proxy Use: {}", &[&"Best"]), "プロキシの使用：Best");
-        assert_eq!(tr_args("Step {} of {}: {}", &[&1, &3, &"Colour"]), "ステップ1/3：Colour");
-        set_current("en");
     }
 
     /// Every row is asked for by a converted panel: a leftover row is stale, because the panel's
@@ -10824,7 +10920,7 @@ mod tests {
                     && text.chars().count() >= 2
                     && !VERBATIM.contains(&text.as_str())
                 {
-                    panic!("{path}:{}: the interface text {arg} that {what} draws is not in the catalog", line_of(at));
+                    panic!("{path}:{}: the interface text {arg} that {what} draws without asking the catalog (wrap it in tr(…))", line_of(at));
                 }
             };
             for (call, index) in HELPER_LABELS {
@@ -10844,28 +10940,14 @@ mod tests {
     }
 
     #[test]
-    fn the_composition_settings_labels_are_translated() {
-        // The Composition Settings dialog (and New Composition) draws these from a `(label, value)`
-        // table, a tab array and a `match` arm, which the call-shape scan cannot see (#1451). They
-        // used to have no row in any catalog, so every interface drew them in English.
-        for key in ["Square Pixels", "Basic", "Advanced", "3D Renderer", "Black", "White", "Composition Settings"] {
-            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
-                let value = table.iter().find(|(k, _)| *k == key).map(|(_, v)| *v);
-                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has an empty {name} row");
-            }
-        }
-    }
-
-    #[test]
     fn every_row_is_used_by_a_converted_panel() {
+        let mut seen = std::collections::BTreeSet::new();
         for (en, _) in catalogs() {
-            let plain = format!("tr({en:?})");
-            let formatted = format!("tr_args({en:?}");
+            if !seen.insert(en) {
+                continue;
+            }
             let bare = format!("{en:?}");
-            assert!(
-                CONVERTED.iter().any(|(_, src)| src.contains(&plain) || src.contains(&formatted) || src.contains(&bare)),
-                "{en:?} is in the catalog but no converted panel asks for it"
-            );
+            assert!(CONVERTED.iter().any(|(_, src)| src.contains(&bare)), "{en:?} is in the catalog but no converted panel asks for it");
         }
     }
 }

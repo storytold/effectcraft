@@ -1,15 +1,8 @@
-use super::{EffectSpec, ParamUi, Value, hash1, slider};
+use super::{EffectSpec, hash1};
+pub(crate) use crate::{pct, pt};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Simulation", params, render, gpu: false, float: true }
-}
-
-pub(crate) fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
-
-pub(crate) fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
 }
 
 /// Deterministic hash → [0, 1).

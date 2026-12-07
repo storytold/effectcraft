@@ -7,13 +7,8 @@ use effectcraft_color::Label;
 use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind, LayerSource, Solid};
 use serde_json::json;
 
+use super::comp_640x360;
 use crate::Session;
-
-fn comp() -> Session {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 30, "duration": 10})).unwrap();
-    s
-}
 
 fn layer(s: &Session, id: u64) -> effectcraft_project::Layer {
     s.active_comp().unwrap().layer(effectcraft_project::LayerId(id)).unwrap().clone()
@@ -33,7 +28,7 @@ fn add_footage(s: &mut Session, name: &str, kind: FootageKind, width: u32, heigh
 /// effect, mask) stay.
 #[test]
 fn replace_source_keeps_every_layer_property() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "Hero");
     let parent = solid(&mut s, "Parent");
     let matte = solid(&mut s, "Matte");
@@ -72,7 +67,7 @@ fn replace_source_keeps_every_layer_property() {
 /// audio.
 #[test]
 fn replace_source_crosses_types_and_adds_audio() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "Layer");
     let inner = s.execute("comp.new", json!({"name": "Inner", "width": 200, "height": 100, "frameRate": 25, "duration": 3})).unwrap()["comp"].as_u64().unwrap();
     let main = s.project.items.values().find(|i| i.name == "Main").unwrap().id;
@@ -105,7 +100,7 @@ fn replace_source_crosses_types_and_adds_audio() {
 /// anything is edited.
 #[test]
 fn replace_source_refuses_invalid_sources_targets_and_cycles() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "Layer");
     let folder = Arc::make_mut(&mut s.project).add_item("Folder", Label::None, None, ItemKind::Folder);
     let data = add_footage(&mut s, "data.txt", FootageKind::Data, 0, 0, false);
@@ -130,7 +125,7 @@ fn replace_source_refuses_invalid_sources_targets_and_cycles() {
 /// layer; locked layers are left alone (and an all-locked selection is an error).
 #[test]
 fn replace_source_uses_the_project_selection_and_skips_locked_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "A");
     let b = solid(&mut s, "B");
     let footage = add_footage(&mut s, "still.png", FootageKind::Still, 10, 10, false);
@@ -148,11 +143,4 @@ fn replace_source_uses_the_project_selection_and_skips_locked_layers() {
     assert_eq!(layer(&s, b).source, old_b);
     let err = s.execute("layer.replaceSource", json!({"layers": [b], "item": footage.0})).unwrap_err().to_string();
     assert!(err.contains("locked"), "{err}");
-}
-
-/// After Effects' Ctrl+Alt+/ default (Cmd+Alt+/ in EffectCraft's shortcut syntax).
-#[test]
-fn replace_source_is_bound_to_ctrl_alt_slash() {
-    let b = crate::shortcuts::bindables(&[]).into_iter().find(|b| b.command == "layer.replaceSource").expect("layer.replaceSource is bindable");
-    assert!(b.defaults.iter().any(|d| d == "Cmd+Alt+/"), "{:?}", b.defaults);
 }

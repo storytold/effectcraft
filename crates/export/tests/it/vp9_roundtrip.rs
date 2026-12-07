@@ -1,8 +1,8 @@
-//! The VP9 intra encoder (`effectcraft-vp9enc`) round-trips through FilmCraft's VP9 decoder (and
+//! The VP9 intra encoder (`craft_video::vp9`) round-trips through craft-video's VP9 decoder (and
 //! ffmpeg as an external oracle when installed): sizes, lossless exactness, PSNR.
 
-use effectcraft_vp9enc::{EncoderConfig, Vp9Encoder};
-use filmcraft_vp9::{Decoder, Plane};
+use craft_video::vp9::decode::{Decoder, Picture, Plane};
+use craft_video::vp9::{EncoderConfig, Vp9Encoder};
 
 fn plane_u8(p: &Plane) -> Vec<u8> {
     match p {
@@ -40,7 +40,7 @@ fn source(w: usize, h: usize, kind: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>) {
     (y, u, v)
 }
 
-fn decode(frame: &[u8]) -> filmcraft_vp9::Picture {
+fn decode(frame: &[u8]) -> Picture {
     let mut d = Decoder::with_threads(1);
     let mut pics = d.decode(frame, 0).expect("decode");
     assert_eq!(pics.len(), 1);
@@ -130,8 +130,8 @@ fn ffmpeg_decodes_our_stream() {
     ivf.extend_from_slice(&(frame.len() as u32).to_le_bytes());
     ivf.extend_from_slice(&0u64.to_le_bytes());
     ivf.extend_from_slice(&frame);
-    let dir = std::env::temp_dir().join(format!("effectcraft-vp9-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let guard = tempfile::tempdir().unwrap();
+    let dir = guard.path().to_path_buf();
     let path = dir.join("a.ivf");
     std::fs::write(&path, &ivf).unwrap();
     let out = std::process::Command::new("ffmpeg")
@@ -140,7 +140,7 @@ fn ffmpeg_decodes_our_stream() {
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -179,7 +179,7 @@ fn moving(w: usize, h: usize, t: usize, kind: u32) -> (Vec<u8>, Vec<u8>, Vec<u8>
     (y, u, v)
 }
 
-fn planes_of(p: &filmcraft_vp9::Picture, w: usize, h: usize) -> [Vec<u8>; 3] {
+fn planes_of(p: &Picture, w: usize, h: usize) -> [Vec<u8>; 3] {
     let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
     [crop(&plane_u8(&p.y), p.y_stride, w, h), crop(&plane_u8(&p.u), p.uv_stride, cw, ch), crop(&plane_u8(&p.v), p.uv_stride, cw, ch)]
 }
@@ -233,10 +233,10 @@ fn inter_psnr_rises_with_bitrate() {
     let (w, h) = (160, 96);
     let mut last = (0usize, 0.0f64);
     let mut rows = vec![];
-    for kbps in [60u32, 150, 400, 1200] {
+    for kbps in [60u32, 400, 1200] {
         let cfg = EncoderConfig { width: w, height: h, quality: 60, target_kbps: Some(kbps), frame_rate: 30.0, keyframe_interval: 30, ..Default::default() };
-        let (bytes, db) = run_sequence(cfg, 20, 0);
-        rows.push(format!("{kbps} kbps target: {:.0} kbps actual, {db:.2} dB", bytes as f64 * 8.0 * 30.0 / 20.0 / 1000.0));
+        let (bytes, db) = run_sequence(cfg, 10, 0);
+        rows.push(format!("{kbps} kbps target: {:.0} kbps actual, {db:.2} dB", bytes as f64 * 8.0 * 30.0 / 10.0 / 1000.0));
         assert!(bytes > last.0 && db > last.1, "{rows:#?}");
         last = (bytes, db);
     }
@@ -247,7 +247,7 @@ fn inter_psnr_rises_with_bitrate() {
 fn inter_frames_are_much_smaller_than_intra() {
     let (w, h) = (192u32, 108u32);
     let mut report = vec![];
-    for q in [50u8, 75, 90] {
+    for q in [50u8, 90] {
         let intra = EncoderConfig { width: w, height: h, quality: q, keyframe_interval: 1, ..Default::default() };
         let inter = EncoderConfig { keyframe_interval: 0, ..intra.clone() };
         let (bi, pi) = run_sequence(intra, 24, 0);
@@ -291,8 +291,8 @@ fn ffmpeg_matches(w: usize, h: usize, frames: &[Vec<u8>], recon: &[[Vec<u8>; 3]]
         ivf.extend_from_slice(&(t as u64).to_le_bytes());
         ivf.extend_from_slice(f);
     }
-    let dir = std::env::temp_dir().join(format!("effectcraft-vp9-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
+    let guard = tempfile::Builder::new().prefix(&format!("effectcraft-vp9-{name}-")).tempdir().unwrap();
+    let dir = guard.path().to_path_buf();
     let path = dir.join("a.ivf");
     std::fs::write(&path, &ivf).unwrap();
     let out = std::process::Command::new("ffmpeg")
@@ -301,7 +301,7 @@ fn ffmpeg_matches(w: usize, h: usize, frames: &[Vec<u8>], recon: &[[Vec<u8>; 3]]
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));

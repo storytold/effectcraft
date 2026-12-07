@@ -22,4 +22,3 @@ wasmi = { workspace = true, optional = true }
 [dev-dependencies]
 effectcraft-keyframe = { workspace = true }
 effectcraft-project = { workspace = true }
-effectcraft-raster = { workspace = true }

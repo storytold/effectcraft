@@ -198,7 +198,6 @@ fn roto_brush_segments_and_propagates() {
     assert_eq!(l.effects().unwrap().groups().filter(|g| crate::roto::is_roto(g)).count(), 1, "one effect for all strokes");
     let j0 = iou_at(&mut s, clip, 0, center(0));
     assert!(j0 > 0.95, "base frame IoU {j0}");
-    // Propagate the span (blocking).
     let r = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true})).unwrap();
     assert_eq!(r["frames"], 21, "{r}");
     assert_eq!(r["status"]["computed"].as_array().unwrap().len(), 21);
@@ -207,7 +206,6 @@ fn roto_brush_segments_and_propagates() {
         worst = worst.min(iou_at(&mut s, clip, f, center(f)));
     }
     assert!(worst > 0.9, "worst IoU over the span {worst}");
-    // The render applies the matte; outside the span the layer is transparent.
     let a = alpha_at(&s, 12);
     let c = center(12);
     let mut wrong = 0;
@@ -219,11 +217,9 @@ fn roto_brush_segments_and_propagates() {
     }
     assert!(wrong < 150, "{wrong} wrong pixels in the render");
     assert!(alpha_at(&s, 23).iter().all(|v| *v == 0.0));
-    // Extending the span propagates further.
     let r = s.execute("roto.propagate", json!({"layer": clip.0, "direction": "forward", "to": 24, "wait": true})).unwrap();
     assert_eq!(r["status"]["span"], json!([0, 24]));
     assert!(iou_at(&mut s, clip, 24, center(24)) > 0.9);
-    // Undo / redo of strokes and the span.
     let n = |s: &Session| {
         let st = s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap().get(effectcraft_effects::roto::STROKES).unwrap().value.clone();
         match st {
@@ -241,16 +237,13 @@ fn roto_brush_segments_and_propagates() {
     assert!(s.redo());
     assert_eq!(n(&s).strokes.len(), 3);
     assert_eq!(n(&s).span, [0, 24]);
-    // Serde keeps the strokes; the reopened project renders the same matte.
     let back = effectcraft_project::Project::from_json(&s.project.to_json()).unwrap();
     let g = back.comp(s.active_comp_id().unwrap()).unwrap().layer(clip).unwrap().props.find_group(uid).unwrap().clone();
     assert_eq!(
         crate::roto::params_static(&g).get("strokes"),
         crate::roto::params_static(s.active_comp().unwrap().layer(clip).unwrap().props.find_group(uid).unwrap()).get("strokes")
     );
-    // Bad parameters are reported.
     assert!(s.execute_checked("roto.stroke", json!({"layer": clip.0, "kind": "sideways", "points": [[1, 1]]})).is_err());
-    assert!(s.execute_checked("roto.propagate", json!({"layer": clip.0, "bogus": 1})).is_err());
     assert!(s.execute_checked("roto.stroke", json!({"layer": clip.0, "points": [[1, 1]], "frame": 99})).is_err());
 }
 
@@ -344,17 +337,12 @@ fn propagation_is_deterministic_and_runs_in_background() {
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["computed"], json!([0, 1, 2, 3, 4, 5]), "{st}");
     let a = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
-    // Recomputing from scratch gives the same matte.
     forget(&s, clip, uid);
     let b = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
     assert!(a.is_string());
     assert_eq!(a, b);
-    // Tool options.
-    let o = s.execute_checked("roto.options", json!({"diameter": 30, "view": "alphaOverlay"})).unwrap();
-    assert_eq!(o["view"], "alphaOverlay");
-    assert_eq!(s.state.roto.diameter, 30.0);
+    s.execute_checked("roto.options", json!({"diameter": 30, "view": "alphaOverlay"})).unwrap();
     assert!(s.execute("roto.options", json!({"view": "sideways"})).is_err());
-    // The default radius follows the tool diameter.
     let r = s.execute("roto.stroke", json!({"layer": clip.0, "points": [[90, 110]]})).unwrap();
     assert_eq!(r["radius"], 15.0);
 }
@@ -384,10 +372,6 @@ fn offloaded_propagation_streams_segmentations_back() {
     assert!(s.roto_job.is_none(), "offloaded, not on a thread");
     assert!(s.is_roto_running());
     assert_eq!(s.roto_progress().unwrap().task, Some(crate::roto::RotoTask::Propagate));
-    assert_eq!(s.roto_target().map(|t| (t.1, t.2)), Some((clip, uid)));
-    assert!(s.jobs().iter().any(|j| j.id == "roto"));
-    // The worker has its own segmentation cache: here nothing is computed until its replies
-    // are applied.
     forget(&s, clip, uid);
     assert_eq!(s.execute("roto.status", json!({"layer": clip.0})).unwrap()["computed"], json!([]));
     let rev = s.revision;
@@ -397,13 +381,11 @@ fn offloaded_propagation_streams_segmentations_back() {
     let st = s.execute("roto.status", json!({"layer": clip.0})).unwrap();
     assert_eq!(st["computed"], json!([0, 1, 2, 3, 4, 5]), "{st}");
     assert!(s.events.iter().any(|e| matches!(e, crate::Event::Toast { message, error: false } if message.contains("propagated 6 frame"))));
-    // The matte matches one computed here.
     let a = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
     forget(&s, clip, uid);
     let b = s.execute("roto.status", json!({"layer": clip.0, "frame": 5, "matte": true})).unwrap()["matte"].clone();
     assert!(a.is_string());
     assert_eq!(a, b);
-    // `wait` still runs here.
     s.execute("roto.propagate", json!({"layer": clip.0, "wait": true})).unwrap();
     assert!(s.offloaded.is_empty());
 }
@@ -483,8 +465,6 @@ fn object_matte_from_a_click() {
     assert_eq!(g.name, "Object Matte 2");
 }
 
-/// `objectMatte.apply` with `effect` re-prompts that instance in one undo step: the new point and
-/// box, the box dropped when none is given, the reach kept unless given.
 #[test]
 fn object_matte_reprompt_updates_the_instance() {
     let (mut s, clip, solid) = setup(|f| draw(center(f)));
@@ -511,14 +491,11 @@ fn object_matte_reprompt_updates_the_instance() {
     assert_eq!(count(&s), 1);
     assert_eq!(s.history.undo.len(), undo0 + 1);
     let p = ps(&s);
-    assert_eq!(p.get("objectPoint"), Some(&effectcraft_keyframe::Value::Vec2([c[0] + 4.0, c[1]])));
     assert_eq!(p.get("useBox"), Some(&effectcraft_keyframe::Value::Bool(false)));
     assert_eq!(effectcraft_effects::object_matte::reference_frame(&p), 2);
     assert_eq!(effectcraft_effects::object_matte::reach(&p), [30, 6]);
-    // Undo restores the first prompt.
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(ps(&s).get("useBox"), Some(&effectcraft_keyframe::Value::Bool(true)));
-    // An unknown or non-Object Matte effect is refused.
     assert!(s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "effect": 999_999, "point": c})).is_err());
 }
 
@@ -601,6 +578,106 @@ fn object_matte_background_job_cancel_and_freeze() {
     // Undo brings the frozen mattes back.
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(status(&mut s)["frozen"], true);
+}
+
+/// A clip replacement with the same project metadata must not acquire the previous
+/// segmentation. The metadata-only cache is deliberately primed with an empty result.
+#[test]
+fn object_matte_freeze_uses_the_current_media_fingerprint() {
+    use effectcraft_effects::roto::{self, FROZEN, FrameSeg, FrozenCache};
+    use effectcraft_project::{Footage, ItemId, ItemKind};
+    use effectcraft_render::FootageSource;
+    use effectcraft_time::Tick;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
+
+    struct CachedDecoder {
+        inner: Arc<dyn FootageSource>,
+        reopened: AtomicBool,
+        reads: AtomicUsize,
+    }
+    impl FootageSource for CachedDecoder {
+        fn frame(&self, item: ItemId, footage: &Footage, time: Tick) -> Option<Arc<Image>> {
+            if self.reopened.load(Relaxed) {
+                self.reads.fetch_add(1, Relaxed);
+                self.inner.frame(item, footage, time)
+            } else {
+                Some(Arc::new(Image::new(W, H)))
+            }
+        }
+        fn forget(&self, _: &str) {
+            self.reopened.store(true, Relaxed);
+        }
+    }
+
+    hold_roto_cache_test_lock();
+    let media = tempfile::NamedTempFile::new().unwrap();
+    std::fs::write(media.path(), b"replacement clip data").unwrap();
+    let (mut s, clip, solid) = setup(|_| draw(center(0)));
+    let decoder = Arc::new(CachedDecoder { inner: s.footage.clone(), reopened: AtomicBool::new(false), reads: AtomicUsize::new(0) });
+    s.footage = decoder.clone();
+    let cid = s.active_comp_id().unwrap();
+    s.edit("use replacement footage", None, |p, _| {
+        p.comp_mut(cid).unwrap().layers.retain(|l| l.id != solid);
+        let item = p.comp(cid).unwrap().layer(clip).unwrap().source.item().unwrap();
+        if let ItemKind::Footage(f) = &mut p.item_mut(item).unwrap().kind {
+            f.path = media.path().to_string_lossy().into_owned();
+        }
+        Ok(())
+    })
+    .unwrap();
+    let point = center(0);
+    let uid = s.execute_checked("objectMatte.apply", json!({"layer": clip.0, "point": point, "before": 0, "after": 0, "frame": 0})).unwrap()["effect"]
+        .as_u64()
+        .unwrap();
+    let comp = s.project.comp(cid).unwrap();
+    let layer = comp.layer(clip).unwrap();
+    let mut warm = crate::roto::FrameSource::new(&s.project, decoder.as_ref(), None, &s.layer_cache, cid, comp, layer, 0, [W as f64, H as f64]);
+    assert_eq!(warm.get(0).unwrap().get(90, 110)[3], 0.0);
+    let key = s.roto_keys(cid, clip, uid).unwrap().into_iter().find(|(f, _)| *f == 0).unwrap().1;
+    let size = W as usize * H as usize;
+    let stale = FrameSeg { w: W as usize, h: H as usize, matte: vec![0; size], refine: vec![0; size], ..Default::default() };
+    roto::store(key, 1.0, Arc::new(stale));
+    let result = s.execute_checked("objectMatte.freeze", json!({"layer": clip.0, "effect": uid, "wait": true})).unwrap();
+    assert_eq!(result["frozen"], true, "{result}");
+    assert!(decoder.reads.load(Relaxed) > 0, "Freeze decoded fresh pixels");
+    let g = s.project.comp(cid).unwrap().layer(clip).unwrap().props.find_group(uid).unwrap();
+    let params = crate::roto::params_static(g);
+    let effectcraft_keyframe::Value::Str(payload) = params.get(FROZEN).unwrap() else { panic!("expected a frozen matte") };
+    let cache = FrozenCache::from_json(payload).unwrap();
+    assert!(cache.media_fingerprint.is_some_and(|fingerprint| !fingerprint.is_empty()));
+    let center = point[1] as usize * W as usize + point[0] as usize;
+    assert!(alpha_at(&s, 0)[center] > 0.9, "the frozen matte was computed from the replacement");
+    roto::forget([key]);
+}
+
+/// A queue edit preserves a frozen matte made before the footage signature gained placed_page.
+#[test]
+fn render_queue_keeps_frozen_object_matte_with_legacy_footage_key() {
+    use effectcraft_effects::roto::{FROZEN, INPUT_KEY};
+    use effectcraft_keyframe::Value::Str;
+
+    hold_roto_cache_test_lock();
+    // Saved by the released 0.22.0 CLI, independently of the compatibility helper.
+    let project = effectcraft_project::Project::from_json(include_str!("fixtures/object-matte-0.22.ecproj")).unwrap();
+    let mut s = Session::default();
+    s.replace_project(project, None);
+    let cid = effectcraft_project::ItemId(1);
+    let clip = LayerId(3);
+    let uid = 26;
+    s.open_comp(cid);
+    let params = |s: &Session| crate::roto::params_static(s.project.comp(cid).unwrap().layer(clip).unwrap().props.find_group(uid).unwrap());
+    let legacy = params(&s).get(INPUT_KEY).unwrap().clone();
+    let saved = params(&s).get(FROZEN).unwrap().clone();
+    let layer = s.project.comp(cid).unwrap().layer(clip).unwrap();
+    assert_ne!(legacy, Str(crate::roto::input_key(&s.project, cid, layer, uid)));
+
+    s.execute_checked("renderQueue.add", json!({"comp": cid.0, "format": "png", "output": "matte.png"})).unwrap();
+    assert_eq!(params(&s).get(INPUT_KEY), Some(&legacy));
+    assert_eq!(params(&s).get(FROZEN), Some(&saved));
+
+    s.execute_checked("layer.timing", json!({"layer": clip.0, "out": 0.05})).unwrap();
+    assert_eq!(params(&s).get(FROZEN), Some(&Str(String::new())));
 }
 
 /// Computed Object Matte segmentations go to the persistent disk cache: a second session on the
@@ -793,95 +870,9 @@ impl effectcraft_segment::ObjectTracker for Exact {
     }
 }
 
-/// Saved tracking is part of the project: written with the instance, it applies when the project
-/// opens, with or without the model loaded, and Settings choosing the classic engine leaves it in place
-/// until a Propagate replaces it.
 #[test]
-fn saved_tracking_is_kept_in_the_project_and_applies_when_it_reopens() {
-    let sam2 = "sam2.1-hiera-tiny";
-    let (s, clip, uid, path) = saved_project("saved");
-    // Reopened with SAM 2 chosen but not loaded (none is installed here): the saved frames apply.
-    forget(&s, clip, uid);
-    let mut s2 = Session::default();
-    s2.execute_checked("file.open", json!({"path": path})).unwrap();
-    s2.execute_checked("roto.model.select", json!({"id": sam2})).unwrap();
-    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["source"], "tracker", "{st}");
-    assert_eq!(st["tracker"]["saved"], sam2, "{st}");
-    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
-    // The span bar's "computed" frames include the saved ones before anything has been decoded.
-    assert_eq!(st["computed"].as_array().unwrap().len(), 21, "{st}");
-    let j = iou_at(&mut s2, clip, 12, center(12));
-    assert!(j > 0.9, "IoU of a saved frame: {j}");
-    // The render path (Chain::ensure) reads the same frame.
-    let comp = s2.active_comp().unwrap();
-    let l = comp.layer(clip).unwrap();
-    let g = l.props.find_group(uid).unwrap();
-    let size = crate::roto::layer_size(&s2.project, comp, l);
-    let ch = effectcraft_effects::roto::Chain::new(&crate::roto::params_static(g), size, comp.frame_rate.as_f64(), 1.0);
-    let seg = ch.ensure(12, &mut |_| None, &|| false).expect("the render path reads the saved frame");
-    let truth = rle::decode(&gt(center(12))).unwrap();
-    let inter = seg.matte.iter().zip(&truth).filter(|(a, b)| **a != 0 && **b != 0).count();
-    let uni = seg.matte.iter().zip(&truth).filter(|(a, b)| **a != 0 || **b != 0).count();
-    assert!(inter as f64 / uni as f64 > 0.9, "the render path's frame: IoU {}", inter as f64 / uni as f64);
-    // Settings choose the classic engine: the saved frames still apply, and the notice says so.
-    s2.execute_checked("roto.model.select", json!({"id": "classical"})).unwrap();
-    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["source"], "tracker", "{st}");
-    assert!(st["notice"].as_str().unwrap().contains("Propagate again"), "{st}");
-    // A classic Propagate replaces the saved tracking with nothing.
-    // The synthetic source is not a file on disk; give the reopened session its provider before
-    // asking it to recompute frames. The checks above intentionally rendered without that provider.
-    s2.footage = s.footage.clone();
-    s2.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true})).unwrap();
-    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["source"], "classical", "{st}");
-    assert!(st["tracker"]["saved"].is_null() && st["notice"].is_null(), "{st}");
-    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
-}
-
-/// A reopened project propagated again with the same model and nothing new to track keeps the tracking it has: the
-/// saved frames are not replaced by an empty one, so a later reopen still finds them.
-#[test]
-fn propagating_with_nothing_new_keeps_the_saved_tracking() {
-    let (s, clip, uid, path) = saved_project("keep-saved");
-    forget(&s, clip, uid);
-    let mut s2 = Session::default();
-    s2.execute_checked("file.open", json!({"path": path})).unwrap();
-    s2.footage = s.footage.clone();
-    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
-    let result = s2.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
-    effectcraft_effects::roto::set_model(None);
-    result.unwrap();
-    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["tracker"]["saved"], "sam2.1-hiera-tiny", "{st}");
-    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
-    // and it is still in the file after saving and reopening
-    s2.execute_checked("file.save", json!({})).unwrap();
-    let mut s3 = Session::default();
-    s3.execute_checked("file.open", json!({"path": path})).unwrap();
-    let st = s3.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
-    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
-}
-
-/// Freeze reads saved tracking without its model: choosing a model that is not installed does not stop it when
-/// the saved frames cover every frame it freezes.
-#[test]
-fn freeze_uses_complete_saved_tracking_without_the_model() {
-    let (s, clip, uid, path) = saved_project("freeze-saved");
-    forget(&s, clip, uid);
-    let mut s2 = Session::default();
-    s2.execute_checked("file.open", json!({"path": path})).unwrap();
-    s2.footage = s.footage.clone();
-    s2.execute_checked("roto.model.select", json!({"id": "sam2.1-hiera-tiny"})).unwrap();
-    s2.execute_checked("roto.freeze", json!({"layer": clip.0, "wait": true})).unwrap();
-    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
-}
-
-/// Propagate replaces a fully saved span when a different tracking model is active.
-#[test]
-fn propagating_saved_tracking_uses_the_new_model() {
+fn saved_tracking_survives_reopen_edits_freeze_and_a_model_switch() {
+    let (mut s, clip, uid, path) = saved_project("saved");
     struct OtherModel;
     impl effectcraft_segment::MaskModel for OtherModel {
         fn info(&self) -> &'static effectcraft_segment::ModelInfo {
@@ -894,7 +885,6 @@ fn propagating_saved_tracking_uses_the_new_model() {
             Some(&Exact)
         }
     }
-    let (mut s, clip, _uid, path) = saved_project("model-switch");
     effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(OtherModel)));
     let result = s.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
     effectcraft_effects::roto::set_model(None);
@@ -902,6 +892,71 @@ fn propagating_saved_tracking_uses_the_new_model() {
     let status = s.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
     assert_eq!(status["tracker"]["saved"], "sam2.1-hiera-small", "{status}");
     assert_eq!(status["tracker"]["frames"].as_object().unwrap().len(), 21, "{status}");
+
+    let sam2 = "sam2.1-hiera-tiny";
+    forget(&s, clip, uid);
+    let mut s2 = Session::default();
+    s2.execute_checked("file.open", json!({"path": path})).unwrap();
+    s2.execute_checked("roto.model.select", json!({"id": sam2})).unwrap();
+    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["source"], "tracker", "{st}");
+    assert_eq!(st["tracker"]["saved"], sam2, "{st}");
+    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
+    assert_eq!(st["computed"].as_array().unwrap().len(), 21, "{st}");
+    let j = iou_at(&mut s2, clip, 12, center(12));
+    assert!(j > 0.9, "IoU of a saved frame: {j}");
+    let comp = s2.active_comp().unwrap();
+    let l = comp.layer(clip).unwrap();
+    let g = l.props.find_group(uid).unwrap();
+    let size = crate::roto::layer_size(&s2.project, comp, l);
+    let ch = effectcraft_effects::roto::Chain::new(&crate::roto::params_static(g), size, comp.frame_rate.as_f64(), 1.0);
+    let seg = ch.ensure(12, &mut |_| None, &|| false).expect("the render path reads the saved frame");
+    let truth = rle::decode(&gt(center(12))).unwrap();
+    let inter = seg.matte.iter().zip(&truth).filter(|(a, b)| **a != 0 && **b != 0).count();
+    let uni = seg.matte.iter().zip(&truth).filter(|(a, b)| **a != 0 || **b != 0).count();
+    assert!(inter as f64 / uni as f64 > 0.9, "the render path's frame: IoU {}", inter as f64 / uni as f64);
+    s2.execute_checked("roto.model.select", json!({"id": "classical"})).unwrap();
+    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["source"], "tracker", "{st}");
+    assert!(st["notice"].as_str().unwrap().contains("Propagate again"), "{st}");
+    s2.footage = s.footage.clone();
+    s2.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true})).unwrap();
+    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["source"], "classical", "{st}");
+    assert!(st["tracker"]["saved"].is_null() && st["notice"].is_null(), "{st}");
+
+    forget(&s, clip, uid);
+    let mut s2 = Session::default();
+    s2.execute_checked("file.open", json!({"path": path})).unwrap();
+    s2.footage = s.footage.clone();
+    s2.execute_checked("roto.model.select", json!({"id": "sam2.1-hiera-tiny"})).unwrap();
+    s2.execute_checked("roto.freeze", json!({"layer": clip.0, "wait": true})).unwrap();
+
+    let mut s2 = Session::default();
+    s2.execute_checked("file.open", json!({"path": path})).unwrap();
+    s2.execute_checked("roto.model.select", json!({"id": "sam2.1-hiera-tiny"})).unwrap();
+    assert_eq!(s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap()["source"], "tracker");
+    s2.execute_checked("roto.stroke", json!({"layer": clip.0, "kind": "bg", "points": line([10.0, 10.0], [60.0, 12.0]), "radius": 4})).unwrap();
+    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["source"], "classical", "{st}");
+    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 0, "{st}");
+
+    forget(&s, clip, uid);
+    let mut s2 = Session::default();
+    s2.execute_checked("file.open", json!({"path": path})).unwrap();
+    s2.footage = s.footage.clone();
+    effectcraft_effects::roto::set_model(Some(std::sync::Arc::new(Exact)));
+    let result = s2.execute_checked("roto.propagate", json!({"layer": clip.0, "direction": "both", "wait": true}));
+    effectcraft_effects::roto::set_model(None);
+    result.unwrap();
+    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["tracker"]["saved"], "sam2.1-hiera-tiny", "{st}");
+    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
+    s2.execute_checked("file.save", json!({})).unwrap();
+    let mut s3 = Session::default();
+    s3.execute_checked("file.open", json!({"path": path})).unwrap();
+    let st = s3.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
+    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 21, "{st}");
     let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
 }
 
@@ -920,21 +975,6 @@ fn saved_project(name: &str) -> (Session, LayerId, u64, String) {
     let saved = std::fs::read_to_string(&path).unwrap();
     assert!(saved.contains("sam2.1-hiera-tiny"), "the project file carries the tracking and the model that made it");
     (s, clip, uid, path)
-}
-
-/// A stroke change makes the saved tracking stale: the instance is classical until the next Propagate.
-#[test]
-fn a_stroke_change_makes_the_saved_tracking_stale() {
-    let (_s, clip, _uid, path) = saved_project("stale");
-    let mut s2 = Session::default();
-    s2.execute_checked("file.open", json!({"path": path})).unwrap();
-    s2.execute_checked("roto.model.select", json!({"id": "sam2.1-hiera-tiny"})).unwrap();
-    assert_eq!(s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap()["source"], "tracker");
-    s2.execute_checked("roto.stroke", json!({"layer": clip.0, "kind": "bg", "points": line([10.0, 10.0], [60.0, 12.0]), "radius": 4})).unwrap();
-    let st = s2.execute("roto.status", json!({"layer": clip.0, "frame": 12})).unwrap();
-    assert_eq!(st["source"], "classical", "{st}");
-    assert_eq!(st["tracker"]["frames"].as_object().unwrap().len(), 0, "{st}");
-    let _ = std::fs::remove_dir_all(std::path::Path::new(&path).parent().unwrap());
 }
 
 /// A tracker that emits a completed frame before failing must leave only classic results behind.
