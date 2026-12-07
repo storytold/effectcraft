@@ -9,19 +9,23 @@ on:
     branches: [main]
   schedule:
     - cron: "23 4 * * *"
+  # `labeled` so adding `full-ci` or `test-budget` starts a run that sees it; other labels run nothing.
   pull_request:
+    types: [opened, synchronize, reopened, labeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run; every push to main runs to the end. Adding a
+# label that changes nothing gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["full-ci","test-budget"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gate:
+    if: github.event.action != 'labeled' || contains(fromJSON('["full-ci","test-budget"]'), github.event.label.name)
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
@@ -30,9 +34,22 @@ jobs:
       # The gate leg builds and runs the tests (`--tests`); the `lint (<os>)` leg beside it runs the other
       # checks (`--lint`: fmt, clippy, pdf-deps, lock-patches, layers, assets, wasm), so together they are
       # `cargo xtask ci`.
+      #
+      # After the tests, `cargo xtask test-budget` holds each tested crate to the base's
+      # `.config/test-budget.toml` (docs/testing.md, "Test budget"); a pull request's full run reads
+      # the base through TEST_BUDGET_BASE, so it fetches it too. On a bug-fix pull request (labelled
+      # `bug`, or titled `fix:`/`fix(…)`, as red-check.yml) `cargo xtask red-check` runs first, and the
+      # number of new tests it proves fail without the fix goes to the budget as TEST_BUDGET_RED_PROVEN:
+      # a count rise of exactly that many needs no `test-budget` label. Until red-check is on main the
+      # subcommand is missing and the number is 0.
       command: >-
-        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
-        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1'
+        ${{ github.event_name == 'pull_request'
+        && format('git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && {0}{1}',
+          (contains(github.event.pull_request.labels.*.name, 'bug')
+            || startsWith(github.event.pull_request.title, 'fix(') || startsWith(github.event.pull_request.title, 'fix:'))
+          && '{ cargo xtask red-check --base HEAD^1 | tee "$RUNNER_TEMP/red-check.txt" || true; }; TEST_BUDGET_RED_PROVEN=$(grep -q "^red-check: proven" "$RUNNER_TEMP/red-check.txt" && grep -c "FAILED (catches the bug)" "$RUNNER_TEMP/red-check.txt" || echo 0); export TEST_BUDGET_RED_PROVEN; '
+          || '',
+          contains(github.event.pull_request.labels.*.name, 'full-ci') && 'cargo xtask ci --tests' || 'cargo xtask ci --affected --tests --base HEAD^1')
         || 'cargo xtask ci --tests' }}
       lint-command: >-
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci'))
@@ -64,3 +81,7 @@ jobs:
       cache-key: aep-corpus
       cache-key-files: crates/aep/tests/fixtures/corpus.lock
       env: EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
+      # The test budget's base and a maintainer's `test-budget` label, which accepts a rise.
+      linux-env: |
+        TEST_BUDGET_BASE=${{ github.event_name == 'pull_request' && 'HEAD^1' || '' }}
+        TEST_BUDGET_ACCEPT=${{ contains(github.event.pull_request.labels.*.name, 'test-budget') }}
