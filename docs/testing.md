@@ -66,12 +66,15 @@ runs it against the PR's base; the `full-ci` label runs everything. Pushes to ma
 back to when a workspace-wide input changed. `--tests` (the tests) and `--lint` (every other check;
 clippy still checks the test targets) split the gates in two; both run the audio backend check
 first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` leg (affected-only
-on pull requests). A pull request runs `--affected --tests` on one `gate` leg. A full gate (pushes to
+on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
+`gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
+more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
 main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
-inputs below) runs every test on six `test <k>/6` legs instead: shards 1-5 split the nextest tests by
-name hash, shard 6 runs the audio-backend probe, the GPU library suite, the translation report and
-the doctests. ci.yml picks the full gate from the same path list as `full_ci_reason` in
-`xtask/src/affected.rs`; change both together.
+inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
+`--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
+full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
+together.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
