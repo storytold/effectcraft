@@ -1,0 +1,92 @@
+name: Failure issues
+
+# Opens an issue when a main-line run fails (a push to main or a schedule), comments on the open one for
+# later failures, and closes it when the same workflow passes again on the same branch. Pull request and
+# fork runs are ignored. The job checks out no code and runs no repository scripts: it reads the run's
+# metadata and writes issues.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - CI (macOS)
+      - FreeBSD
+      - Windows ARM64
+      - Nightly tests
+      - EffectCraft unsigned nightly
+      - Release
+    types: [completed]
+
+permissions: {}
+
+jobs:
+  track:
+    # Job-level, so a skipped run (cancelled, pull request, fork) never queues. Keyed on workflow, branch and
+    # event, so a scheduled run and a push on main never share a queue slot or an issue.
+    concurrency:
+      group: ${{ github.event.workflow_run.name }}-${{ github.event.workflow_run.head_branch }}-${{ github.event.workflow_run.event }}
+      cancel-in-progress: false
+    if: >-
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule') &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' ||
+        github.event.workflow_run.conclusion == 'startup_failure' ||
+        github.event.workflow_run.conclusion == 'timed_out' ||
+        github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WORKFLOW: ${{ github.event.workflow_run.name }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      EVENT: ${{ github.event.workflow_run.event }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Allows only api.github.com:443, for gh run view and gh issue (no step uses github.com),
+          # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+      - name: Open, update or close the issue for this workflow and branch
+        run: |
+          set -euo pipefail
+          # Scheduled runs get their own issue: the nightly cold CI run restores no cache, so its failures
+          # differ from a warm push run on main.
+          suffix=""
+          if [ "$EVENT" = schedule ]; then suffix=" (scheduled)"; fi
+          title="$WORKFLOW$suffix is failing on $BRANCH"
+          commit="${SHA:0:7}"
+          # Exact title match among open ci-failure issues.
+          number=$(gh issue list --label ci-failure --state open --limit 100 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+
+          if [ "$CONCLUSION" = success ]; then
+            [ -n "$number" ] || exit 0
+            # A superseded run ends in success without testing anything (main CI turn skips every leg),
+            # so only a run where another job succeeded may close the issue.
+            ran=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "success" and (.name | endswith("main CI turn") | not))] | length')
+            [ "$ran" -gt 0 ] || exit 0
+            gh issue comment "$number" --body "Passing again at $commit: $RUN_URL"
+            gh issue close "$number" --reason completed
+            exit 0
+          fi
+
+          failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
+          body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --label ci-failure --body "$body"
+          fi

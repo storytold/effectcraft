@@ -1,4 +1,4 @@
-//! `cargo xtask ci --affected [--base REV] [--dry-run]`: the CI gates, run only for the crates a
+//! `cargo xtask ci --affected [--lint|--tests] [--base REV] [--dry-run]`: the CI gates, run only for the crates a
 //! change can affect (docs/testing.md).
 //!
 //! 1. Changed files: everything that differs from the base (default: the merge-base with `main`),
@@ -9,7 +9,9 @@
 //! 3. Affected = those packages, every package that depends on them (transitively, through
 //!    normal and build dependencies) and every package that has one of them as a dev-dependency.
 //! 4. Workspace-wide inputs (root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, the toolchain
-//!    file, `clippy.toml`, `.config/nextest.toml`) fall back to the full `cargo xtask ci`.
+//!    file, `clippy.toml`, `.config/nextest.toml`, the CI workflow) fall back to the full `cargo xtask ci`.
+//!    So does a member's `Cargo.toml`: a feature or dependency edit there can change what Cargo's
+//!    feature unification builds for crates that do not depend on the member, with no `Cargo.lock` change.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -17,6 +19,8 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
+
+use crate::Leg;
 
 /// A workspace package, as far as change mapping cares.
 #[derive(Debug, Clone, Default)]
@@ -34,19 +38,38 @@ pub struct Pkg {
     pub inputs: Vec<String>,
 }
 
-/// Changes to these force the full CI: they can change every crate's build or test policy.
+/// Changes to these force the full CI: they can change every crate's build or test policy. A
+/// pattern ending in `/*` covers everything under that directory. ci.yml's `full-gate` job lists the
+/// same patterns and the workspace members' manifests, so such a pull request runs the sharded full
+/// gate (a test keeps the lists equal).
+pub const FULL_CI_PATHS: &[(&str, &str)] = &[
+    ("Cargo.toml", "workspace Cargo.toml changed"),
+    ("Cargo.lock", "Cargo.lock changed"),
+    ("rust-toolchain", "toolchain changed"),
+    ("rust-toolchain.toml", "toolchain changed"),
+    ("clippy.toml", "clippy.toml changed"),
+    // Test selection and required runner versions apply to the whole workspace.
+    (".config/nextest.toml", "nextest configuration changed"),
+    // The gate's runner packages, environment and build settings live here.
+    (".github/workflows/ci.yml", "CI workflow changed"),
+    (".cargo/*", ".cargo/ changed"),
+    ("xtask/*", "xtask changed"),
+];
+
 pub fn full_ci_reason(path: &str) -> Option<&'static str> {
-    match path {
-        "Cargo.toml" => Some("workspace Cargo.toml changed"),
-        "Cargo.lock" => Some("Cargo.lock changed"),
-        "rust-toolchain" | "rust-toolchain.toml" => Some("toolchain changed"),
-        "clippy.toml" => Some("clippy.toml changed"),
-        // Test selection and required runner versions apply to the whole workspace.
-        ".config/nextest.toml" => Some("nextest configuration changed"),
-        _ if path.starts_with(".cargo/") => Some(".cargo/ changed"),
-        _ if path.starts_with("xtask/") => Some("xtask changed"),
-        _ => None,
-    }
+    FULL_CI_PATHS
+        .iter()
+        .find(|(pattern, _)| match pattern.strip_suffix('*') {
+            Some(dir) => path.starts_with(dir),
+            None => path == *pattern,
+        })
+        .map(|(_, why)| *why)
+}
+
+/// A workspace member's manifest: its features and dependencies are unified across the workspace,
+/// so an edit can change how unrelated crates build and behave.
+fn member_manifest(path: &str, pkgs: &[Pkg]) -> bool {
+    pkgs.iter().any(|p| !p.dir.is_empty() && path.strip_prefix(p.dir.as_str()) == Some("/Cargo.toml"))
 }
 
 /// Files the `assets` check looks at (see `assets()` in main.rs).
@@ -106,6 +129,10 @@ pub fn plan(files: &[String], pkgs: &[Pkg]) -> Plan {
     for f in files {
         if let Some(why) = full_ci_reason(f) {
             plan.full = Some(format!("{why} ({f})"));
+            return plan;
+        }
+        if member_manifest(f, pkgs) {
+            plan.full = Some(format!("member Cargo.toml changed: features and dependencies unify across the workspace ({f})"));
             return plan;
         }
         plan.assets |= is_asset_related(f);
@@ -279,11 +306,14 @@ fn first_few(files: &[String]) -> String {
     s
 }
 
-/// One CI step: label and the cargo invocation (None = an in-process check).
+/// One CI step: label, the CI leg that runs it, and the cargo invocation (None = an in-process check).
 struct Step {
     label: String,
+    leg: Leg,
     cmd: Option<Command>,
     check: Option<Box<dyn Fn() -> Result<(), String>>>,
+    /// What an in-process check runs, for `--dry-run`; or the error that stops it from running.
+    shows: Result<Vec<String>, String>,
 }
 
 fn cargo(args: &[&str], pkgs: &[&String], tail: &[&str]) -> Command {
@@ -301,26 +331,62 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
     pkgs.iter().filter(|p| plan.affected.contains(&p.name)).fold((false, false), |(lib, docs), p| (lib || p.has_lib, docs || p.has_doctests))
 }
 
-fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
-    let mut v = vec![Step { label: "fmt".into(), cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None }];
+fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) -> Vec<Step> {
+    let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None, shows: Ok(vec![]) }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
-        v.push(Step { label: "audio backend".into(), cmd: None, check: Some(Box::new(crate::audio_backend)) });
+        v.push(Step { label: "audio backend".into(), leg: Leg::Both, cmd: None, check: Some(Box::new(crate::audio_backend)), shows: Ok(vec![]) });
         let n = aff.len();
-        v.push(Step { label: format!("clippy ({n})"), cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])), check: None });
+        // Clippy keeps the package selection: the lint leg's cache holds no workspace crates, so
+        // a workspace check would check every crate's test targets too, not fewer crates.
+        v.push(Step {
+            label: format!("clippy ({n})"),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["clippy", "--all-targets"], &aff, &["--", "-D", "warnings"])),
+            check: None,
+            shows: Ok(vec![]),
+        });
         let (has_lib, doctests) = test_targets(plan, pkgs);
-        let selected: Vec<String> = aff.iter().map(|p| p.to_string()).collect();
-        v.push(Step { label: format!("tests ({n})"), cmd: None, check: Some(Box::new(move || crate::tests_for(&selected, nextest, has_lib, doctests))) });
+        let tests = crate::TestPlan {
+            packages: aff.iter().map(|p| p.to_string()).collect(),
+            dirs: aff.iter().filter_map(|a| pkgs.iter().find(|p| p.name == **a)).map(|p| p.dir.clone()).collect(),
+            nextest,
+            has_lib,
+            doctests,
+            shard,
+        };
+        v.push(Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows: tests.describe(), check: Some(Box::new(move || tests.run())) });
     }
-    v.push(Step { label: "pdf-deps".into(), cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
-    v.push(Step { label: "lock-patches".into(), cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
-    v.push(Step { label: "layers".into(), cmd: None, check: Some(Box::new(crate::layers)) });
+    v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))), shows: Ok(vec![]) });
+    v.push(Step {
+        label: "lock-patches".into(),
+        leg: Leg::Lint,
+        cmd: None,
+        check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))),
+        shows: Ok(vec![]),
+    });
+    v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)), shows: Ok(vec![]) });
+    // The test gate reads the base's budget file, so only this catches a broken edit to the PR's own.
+    v.push(Step {
+        label: "budget file".into(),
+        leg: Leg::Lint,
+        cmd: None,
+        check: Some(Box::new(|| crate::test_budget::check_file(&crate::root()))),
+        shows: Ok(vec![]),
+    });
+    v.push(Step { label: "test-binaries".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::test_binaries::run)), shows: Ok(vec![]) });
     if plan.assets {
-        v.push(Step { label: "assets".into(), cmd: None, check: Some(Box::new(crate::assets)) });
+        v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)), shows: Ok(vec![]) });
     }
     let wasm: Vec<&String> = aff.iter().copied().filter(|a| crate::layer_of(a).is_some_and(|l| l <= 4) || crate::WEB_CRATES.contains(&a.as_str())).collect();
     if !wasm.is_empty() {
-        v.push(Step { label: format!("wasm ({})", wasm.len()), cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])), check: None });
+        v.push(Step {
+            label: format!("wasm ({})", wasm.len()),
+            leg: Leg::Lint,
+            cmd: Some(cargo(&["check", "--target", "wasm32-unknown-unknown"], &wasm, &[])),
+            check: None,
+            shows: Ok(vec![]),
+        });
     }
     v
 }
@@ -339,26 +405,53 @@ fn summary(times: &[(String, Duration, bool)]) {
     eprintln!("  {:<16} {:>8}", "total", fmt_dur(total));
 }
 
-pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
+/// Whether this leg runs red-check (`RED_CHECK=true`): an unsharded leg does, and of a sharded gate's
+/// legs (`--shard K/N`) only the first, so only one of them builds the base tree.
+fn red_check_leg(shard: Option<crate::Shard>) -> bool {
+    shard.is_none_or(|s| s.k == 1)
+}
+
+pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate::Shard>) -> Result<(), String> {
     let dry = args.iter().any(|a| a == "--dry-run");
     let rev = match args.iter().position(|a| a == "--base") {
         Some(i) => Some(args.get(i + 1).map(String::as_str).ok_or("--base needs a revision")?),
         None => None,
     };
+    // A shard fails without nextest even when the change selects no tests, as in the full CI.
+    if shard.is_some() {
+        crate::tests_plan(shard).check_shard()?;
+    }
     let (sha, why) = base(root, rev)?;
+    // A pull request is held to its base's test budget, not one it raises itself.
+    crate::test_budget::set_base(&sha);
+    // A bug fix's pull request (ci.yml): its new tests must fail without the fix.
+    let red_check = std::env::var("RED_CHECK").is_ok_and(|v| matches!(v.trim(), "true" | "1")) && part.runs(Leg::Tests);
+    let red_leg = red_check_leg(shard);
+    if red_check && red_leg {
+        crate::red_check::set_gate_base(&sha);
+    }
     let files = changed_files(root, &sha)?;
     let md = crate::metadata()?;
     let pkgs = packages(root, &md, &files);
     let plan = plan(&files, &pkgs);
     let short_sha = sha.get(..9).unwrap_or(&sha);
     println!("ci --affected: base {short_sha} ({why}), {} changed file(s)", files.len());
+    if red_check {
+        println!("  red-check: {}", if red_leg { "after the tests" } else { "on the first test leg, not this one" });
+    }
     if let Some(reason) = &plan.full {
         println!("  full CI: {reason}");
         if dry {
+            // The full run's test commands, for this leg when sharded.
+            if part.runs(Leg::Tests) {
+                for line in crate::tests_plan(shard).describe()? {
+                    println!("    tests: {line}");
+                }
+            }
             return Ok(());
         }
         let t = Instant::now();
-        let r = crate::ci();
+        let r = crate::ci(part, shard);
         summary(&[("full ci".into(), t.elapsed(), r.is_ok())]);
         return r;
     }
@@ -367,12 +460,28 @@ pub fn run(root: &Path, args: &[String]) -> Result<(), String> {
     if !plan.unmapped.is_empty() {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
-    let nextest = Command::new(env!("CARGO")).args(["nextest", "--version"]).output().is_ok_and(|o| o.status.success());
-    let steps = steps(&plan, &pkgs, nextest);
+    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest(), shard).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
-    println!("  steps: {}{}", labels.join(", "), if plan.assets { "" } else { " (assets skipped: no asset changes)" });
+    // Only a part that runs lint steps would have run the assets check.
+    let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
+    println!("  steps: {}{assets_note}", labels.join(", "));
     if dry {
-        return Ok(());
+        let mut failed = vec![];
+        for s in &steps {
+            match &s.shows {
+                Ok(lines) => {
+                    for line in s.cmd.iter().map(crate::shown).chain(lines.iter().cloned()) {
+                        println!("    {}: {line}", s.label);
+                    }
+                }
+                // The real run fails this step with the same message.
+                Err(e) => {
+                    eprintln!("ci --affected: {} failed: {e}", s.label);
+                    failed.push(s.label.clone());
+                }
+            }
+        }
+        return if failed.is_empty() { Ok(()) } else { Err(format!("ci --affected failed: {}", failed.join(", "))) };
     }
     let mut times = vec![];
     let mut failed = vec![];
@@ -432,6 +541,14 @@ mod tests {
     }
 
     #[test]
+    fn red_check_runs_on_an_unsharded_leg_or_the_first_shard_only() {
+        let leg = |k, n| red_check_leg(Some(crate::Shard { k, n }));
+        assert!(red_check_leg(None));
+        assert!(leg(1, 1) && leg(1, 4));
+        assert!(!leg(2, 4) && !leg(4, 4));
+    }
+
+    #[test]
     fn file_maps_to_innermost_package() {
         let mut p = ws();
         p.push(pkg("nested", "crates/time/nested", &[], &[]));
@@ -467,13 +584,59 @@ mod tests {
     #[test]
     fn workspace_inputs_fall_back_to_full_ci() {
         let p = ws();
-        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml"] {
+        for f in ["Cargo.toml", "Cargo.lock", ".cargo/config.toml", "xtask/src/main.rs", "rust-toolchain.toml", "clippy.toml", ".github/workflows/ci.yml"] {
             let pl = plan(&files(&["crates/time/src/lib.rs", f]), &p);
             assert!(pl.full.is_some(), "{f}");
         }
-        // a crate manifest is not workspace-wide
-        assert_eq!(plan(&files(&["crates/time/Cargo.toml"]), &p).full, None);
         assert_eq!(full_ci_reason("docs/xtask.md"), None);
+        assert_eq!(full_ci_reason(".github/workflows/release.yml"), None);
+    }
+
+    /// ci.yml's `full-gate` paths decide which pull requests run the sharded full gate: the paths
+    /// for which `--affected` falls back to the full CI, and each workspace member's manifest (the
+    /// root Cargo.toml's `members` globs), whose edits unify features across the workspace.
+    #[test]
+    fn ci_full_gate_paths_match_full_ci_paths() {
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let job = ci.split_once("\n  full-gate:\n").expect("ci.yml has a full-gate job").1;
+        let block = job.split_once("      paths: |\n").expect("full-gate has a paths block").1;
+        let listed: BTreeSet<String> =
+            block.lines().take_while(|l| l.starts_with("        ")).map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect();
+
+        let root = include_str!("../../Cargo.toml");
+        let members = root.lines().find_map(|l| l.strip_prefix("members = [")).expect("the root Cargo.toml lists its members on one line");
+        let manifests = members
+            .trim_end_matches(']')
+            .split(',')
+            .map(|m| format!("{}/Cargo.toml", m.trim().trim_matches('"')))
+            // a member under a FULL_CI_PATHS directory (xtask) is covered already
+            .filter(|m| full_ci_reason(m).is_none());
+        let expected: BTreeSet<String> = FULL_CI_PATHS.iter().map(|(p, _)| p.to_string()).chain(manifests).collect();
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn member_manifests_fall_back_to_full_ci() {
+        let p = ws();
+        // (changed files, full gate?)
+        let cases: &[(&[&str], bool)] = &[
+            (&["crates/time/Cargo.toml"], true),
+            (&["apps/effectcraft/Cargo.toml"], true),
+            (&["docs/gaps.md", "crates/svg/Cargo.toml"], true),
+            // a manifest that is no member's (a fixture, an example outside the workspace) is just a file
+            (&["crates/svg/tests/fixtures/Cargo.toml"], false),
+            (&["examples/plugins/posterize-bands/Cargo.toml"], false),
+            (&["crates/time/Cargo.toml.orig"], false),
+            (&["crates/time/src/lib.rs"], false),
+        ];
+        for (changed, full) in cases {
+            let pl = plan(&files(changed), &p);
+            assert_eq!(pl.full.is_some(), *full, "{changed:?}: {:?}", pl.full);
+            if *full {
+                let reason = pl.full.unwrap_or_default();
+                assert!(reason.starts_with("member Cargo.toml changed") && reason.contains("/Cargo.toml)"), "{reason}");
+            }
+        }
     }
 
     #[test]
@@ -658,30 +821,172 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         }
     }
 
+    fn test_plan(packages: &[&str], dirs: &[&str], nextest: bool, has_lib: bool) -> crate::TestPlan {
+        crate::TestPlan { packages: files(packages), dirs: files(dirs), nextest, has_lib, doctests: true, shard: None }
+    }
+
+    fn args_of(c: &Command) -> Vec<String> {
+        c.get_args().map(|a| a.to_string_lossy().into_owned()).collect()
+    }
+
     #[test]
     fn test_runner_keeps_dev_profile_target_selection_and_gpu_isolation() {
-        for packages in [vec![], files(&["effectcraft-gpu", "effectcraft-ui-egui"])] {
+        for packages in [vec![], vec!["effectcraft-gpu", "effectcraft-ui-egui"]] {
             for nextest in [false, true] {
-                let command = crate::test_command(&packages, nextest, true);
-                let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
+                let args = args_of(&test_plan(&packages, &[], nextest, true).test_command(false));
                 assert!(!args.iter().any(|a| a == "--release" || a == "--profile"));
                 for target in ["--lib", "--bins", "--tests", "--no-fail-fast"] {
                     assert!(args.iter().any(|a| a == target));
                 }
-                assert_eq!(args.iter().any(|a| a == "--workspace"), packages.is_empty());
+                // nextest builds the whole workspace, as main does, and filters what runs.
+                assert_eq!(args.iter().any(|a| a == "--workspace"), nextest || packages.is_empty());
                 for package in &packages {
-                    assert!(args.windows(2).any(|w| w[0] == "-p" && w[1] == *package));
+                    assert_eq!(args.windows(2).any(|w| w[0] == "-p" && w[1] == *package), !nextest);
                 }
-                assert_eq!(args.windows(2).any(|w| w == ["-E", "not package(effectcraft-gpu)"]), nextest);
+                let filter = args.windows(2).find(|w| w[0] == "-E").map(|w| w[1].clone());
+                assert_eq!(filter.is_some(), nextest);
+                if let Some(f) = filter {
+                    assert!(f.ends_with("not package(effectcraft-gpu)"), "{f}");
+                    for package in &packages {
+                        assert!(f.contains(&format!("package(={package})")), "{f}");
+                    }
+                    assert_eq!(f.contains('|'), packages.len() > 1, "{f}");
+                }
                 assert_eq!(args.iter().any(|a| a == "--no-tests=pass"), nextest && !packages.is_empty());
             }
         }
     }
 
     #[test]
+    fn shards_split_the_nextest_tests_by_hash_and_give_the_gpu_suite_the_last_leg() {
+        assert_eq!(crate::Shard::parse("2/4"), Ok(crate::Shard { k: 2, n: 4 }));
+        for bad in ["0/4", "5/4", "4", "a/4", "1/0", ""] {
+            assert!(crate::Shard::parse(bad).is_err(), "{bad}");
+        }
+        let leg = |packages: &[&str], k, n| {
+            let mut plan = test_plan(packages, &[], true, true);
+            plan.shard = Some(crate::Shard { k, n });
+            plan.describe().unwrap().join("\n")
+        };
+        // The whole workspace includes the GPU suite: nextest over legs 1-5, the rest on leg 6.
+        for k in 1..=5 {
+            let shows = leg(&[], k, 6);
+            assert!(shows.contains(&format!("--partition hash:{k}/5")), "{shows}");
+            // a share of the whole workspace's tests is never empty, so an empty one fails
+            assert!(!shows.contains("--no-tests=pass"), "{shows}");
+            assert!(!shows.contains("effectcraft-gpu lib") && !shows.contains("--doc"), "{shows}");
+        }
+        let shows = leg(&[], 6, 6);
+        assert!(!shows.contains("nextest"), "{shows}");
+        for rest in ["effectcraft-gpu lib", "missing_translations_report", "--doc"] {
+            assert!(shows.contains(rest), "{shows}");
+        }
+        // Without the GPU suite every leg runs a nextest share, and the last one the rest too.
+        let packages = ["effectcraft-engine", "effectcraft-ui-egui"];
+        for k in 1..=3 {
+            let shows = leg(&packages, k, 3);
+            assert!(shows.contains(&format!("--partition hash:{k}/3")) && shows.contains("package(=effectcraft-engine)"), "{shows}");
+            assert_eq!(shows.contains("missing_translations_report") && shows.contains("--doc"), k == 3, "{shows}");
+            assert!(!shows.contains("effectcraft-gpu lib"), "{shows}");
+        }
+        // One leg runs everything, as an unsharded gate does.
+        let shows = leg(&[], 1, 1);
+        assert!(shows.contains("--partition hash:1/1") && shows.contains("effectcraft-gpu lib") && shows.contains("--doc"), "{shows}");
+        // cargo test cannot split the tests
+        let mut plan = test_plan(&packages, &[], false, true);
+        plan.shard = Some(crate::Shard { k: 1, n: 2 });
+        assert!(plan.run().is_err_and(|e| e.contains("nextest")));
+    }
+
+    #[test]
+    fn the_test_budget_is_checked_only_on_a_leg_that_runs_every_nextest_test() {
+        // A shard's JUnit report holds only its share of each package's tests, so the budget would
+        // read a rise as under budget: one of several legs skips the check, an unsharded or 1/1 leg keeps it.
+        let budget = |shard: Option<(u32, u32)>, nextest: bool| {
+            let mut plan = test_plan(&[], &[], nextest, true);
+            plan.shard = shard.map(|(k, n)| crate::Shard { k, n });
+            plan.checks_budget()
+        };
+        assert!(budget(None, true));
+        assert!(budget(Some((1, 1)), true));
+        for (k, n) in [(1, 2), (2, 2), (3, 6), (6, 6)] {
+            assert!(!budget(Some((k, n)), true), "{k}/{n}");
+        }
+        // the budget reads nextest's report, which cargo test does not write
+        assert!(!budget(None, false));
+    }
+
+    #[test]
+    fn a_shard_without_nextest_fails_the_dry_run_with_the_run_error() {
+        let mut shard_plan = test_plan(&["effectcraft-engine", "effectcraft-ui-egui"], &[], false, true);
+        shard_plan.shard = Some(crate::Shard { k: 1, n: 2 });
+        let run_error = shard_plan.run().unwrap_err();
+        assert!(run_error.contains("cargo-nextest"), "{run_error}");
+        assert_eq!(shard_plan.describe(), Err(run_error.clone()));
+        // The --affected dry run shows the tests step's error, not an unsplit cargo test command.
+        let p = ws();
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, Some(crate::Shard { k: 1, n: 2 }));
+        let tests = s.iter().find(|s| s.label.starts_with("tests")).unwrap();
+        assert_eq!(tests.shows, Err(run_error));
+    }
+
+    #[test]
+    fn shard_takes_the_space_and_equals_forms_and_refuses_the_rest() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+        let two_of_four = Ok(Some(crate::Shard { k: 2, n: 4 }));
+        assert_eq!(crate::Shard::from_args(&args(&["--tests", "--shard", "2/4"])), two_of_four);
+        assert_eq!(crate::Shard::from_args(&args(&["--tests", "--shard=2/4"])), two_of_four);
+        assert_eq!(crate::Shard::from_args(&args(&["--tests"])), Ok(None));
+        let bad: [&[&str]; 8] = [
+            &["--shard=2/x"],
+            &["--shard=5/4"],
+            &["--shard="],
+            &["--shard"],
+            &["--shard", "--tests"],
+            &["--shard=+2/4"],
+            &["--shard", "-1/4"],
+            &["--shard=1/2", "--shard=2/2"],
+        ];
+        for words in bad {
+            let err = crate::Shard::from_args(&args(words)).unwrap_err();
+            assert!(err.contains("--shard"), "{words:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn a_unit_record_asks_cargo_for_json_messages() {
+        for nextest in [false, true] {
+            let plan = test_plan(&["effectcraft-time"], &["crates/time"], nextest, true);
+            for (command, flag) in [
+                (plan.test_command(true), if nextest { "--cargo-message-format" } else { "--message-format" }),
+                (plan.doctest_command(true), "--message-format"),
+            ] {
+                let args = args_of(&command);
+                let at = args.windows(2).position(|w| w == [flag, "json-render-diagnostics"]);
+                // before any `--`, which would hand it to the test harness
+                assert!(at.is_some_and(|i| args.iter().position(|a| a == "--").is_none_or(|d| i < d)), "{args:?}");
+            }
+            assert!(!args_of(&plan.test_command(false)).iter().any(|a| a.contains("message-format")));
+        }
+    }
+
+    #[test]
+    fn doctests_build_like_the_tests_and_run_only_the_selection() {
+        // nextest: the workspace build, filtered by the doctest names' path prefix
+        let args = args_of(&test_plan(&["effectcraft", "effectcraft-time"], &["apps/effectcraft", "crates/time"], true, true).doctest_command(false));
+        let (apps, time) = (format!("apps{s}effectcraft{s}", s = std::path::MAIN_SEPARATOR), format!("crates{s}time{s}", s = std::path::MAIN_SEPARATOR));
+        assert_eq!(args, ["test", "--workspace", "--doc", "--no-fail-fast", "--", apps.as_str(), time.as_str()]);
+        // cargo test builds and runs the selection itself
+        let args = args_of(&test_plan(&["effectcraft-time"], &["crates/time"], false, true).doctest_command(false));
+        assert_eq!(args, ["test", "-p", "effectcraft-time", "--doc", "--no-fail-fast"]);
+        // the full gate runs every doctest
+        assert_eq!(args_of(&test_plan(&[], &[], true, true).doctest_command(false)), ["test", "--workspace", "--doc", "--no-fail-fast"]);
+    }
+
+    #[test]
     fn full_workspace_test_commands_keep_library_tests() {
         for nextest in [false, true] {
-            let command = crate::test_command(&[], nextest, false);
+            let command = test_plan(&[], &[], nextest, false).test_command(false);
             assert!(command.get_args().any(|a| a == "--workspace"));
             assert!(command.get_args().any(|a| a == "--lib"));
         }
@@ -724,12 +1029,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             assert_eq!(plan.affected, set(&[name]));
             let (has_lib, doctests) = test_targets(&plan, &pkgs);
             assert_eq!((has_lib, doctests), (want_lib, want_doctests));
-            let selected = plan.affected.into_iter().collect::<Vec<_>>();
+            let selected = plan.affected.iter().map(String::as_str).collect::<Vec<_>>();
             for nextest in [false, true] {
-                let command = crate::test_command(&selected, nextest, has_lib);
-                let args: Vec<_> = command.get_args().map(|a| a.to_string_lossy().into_owned()).collect();
-                assert_eq!(args.iter().any(|a| a == "--lib"), want_lib);
-                assert!(args.windows(2).any(|w| w == ["-p", name]));
+                let args = args_of(&test_plan(&selected, &[], nextest, has_lib).test_command(false));
+                // A workspace build always has a library; the filter picks the package's tests.
+                assert_eq!(args.iter().any(|a| a == "--lib"), want_lib || nextest);
+                if nextest {
+                    assert!(args.windows(2).any(|w| w[0] == "-E" && w[1].contains(&format!("package(={name})"))));
+                } else {
+                    assert!(args.windows(2).any(|w| w == ["-p", name]));
+                }
                 for target in ["--bins", "--tests", "--no-fail-fast"] {
                     assert!(args.iter().any(|a| a == target));
                 }
@@ -749,18 +1058,42 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true)), ["fmt", "pdf-deps", "lock-patches", "layers"]);
+        assert_eq!(
+            labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None)),
+            ["fmt", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries"]
+        );
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
-        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true);
-        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "wasm (1)"]);
-        let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>());
+        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None);
+        assert_eq!(
+            labels(&s),
+            ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries", "wasm (1)"]
+        );
+        let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
         assert!(!clippy.iter().any(|a| a == "--release" || a == "--profile"));
         assert!(clippy.windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         assert!(clippy.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
-        assert!(args(7).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        assert!(args(9).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        // --dry-run shows the test commands: the workspace build, the three packages' tests, the
+        // translation report and the doctests of the two with doctests
+        let shows = s.get(3).and_then(|s| s.shows.as_ref().ok()).map(|v| v.join("\n")).unwrap_or_default();
+        assert!(shows.contains("nextest run --no-tests=pass --workspace"), "{shows}");
+        assert!(
+            shows.contains("'(package(=effectcraft) | package(=effectcraft-cli) | package(=effectcraft-ui-egui)) & not package(effectcraft-gpu)'"),
+            "{shows}"
+        );
+        assert!(shows.contains("missing_translations_report"), "{shows}");
+        assert!(shows.contains("test --workspace --doc --no-fail-fast -- apps/effectcraft/ apps/effectcraft-cli/ crates/ui-egui/"), "{shows}");
         // without nextest: one cargo test step; an asset change adds the assets check
-        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, None);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
+        // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
+        let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
+        assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
+        assert_eq!(
+            part(crate::Part::Lint),
+            ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries", "assets", "wasm (5)"]
+        );
+        assert_eq!(part(crate::Part::All), labels(&s));
     }
 }

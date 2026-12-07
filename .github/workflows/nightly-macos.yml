@@ -6,10 +6,12 @@ name: Nightly macOS build
 # is signed and notarized by the shared release-ref signer (craft-common-actions), which calls
 # packaging/macos/nightly-sign.sh.
 on:
-  # macOS runners are shared with release builds: pull requests run this only with the `full-ci`
-  # label (as ci.yml's Windows legs), never by changed paths. `labeled` so adding it starts a run.
+  # macOS runners are shared with release builds, so this runs only by hand or on a pull request with the
+  # `full-ci` label (as ci.yml's Windows legs), never on every pull request or push. `opened` starts a run for
+  # a pull request opened with the label set, `labeled` when it is added later; `synchronize` reruns it on each
+  # push while the label stays.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, labeled, synchronize]
   workflow_dispatch:
 
 permissions:
@@ -36,7 +38,7 @@ jobs:
       RUST_BACKTRACE: 1
     steps:
       - name: Harden runner
-        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
         with:
           egress-policy: audit
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
