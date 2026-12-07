@@ -267,7 +267,15 @@ fn levels_scaled(mantissa: f32, exponent: i32) -> LevelsValue {
     return LevelsValue(ldexp(m.fract, e), false);
 }
 
+// Below this magnitude an operand leaves room for any quotient or product with another such
+// operand (exponents within ±63), so ordinary pixels skip the frexp split. A NaN takes the direct
+// path too, so it stays NaN.
+const LEVELS_DIRECT_OPERAND: f32 = 0x1p+63f;
+
 fn levels_quotient(x: f32, d: f32) -> LevelsValue {
+    if (!(abs(x) >= LEVELS_DIRECT_OPERAND) && abs(d) >= 1.0 / LEVELS_DIRECT_OPERAND) {
+        return LevelsValue(x / d, false);
+    }
     let a = frexp(x);
     let b = frexp(d);
     if (a.exp - b.exp <= 126) {
@@ -277,6 +285,9 @@ fn levels_quotient(x: f32, d: f32) -> LevelsValue {
 }
 
 fn levels_product(x: f32, y: f32) -> LevelsValue {
+    if (!(abs(x) >= LEVELS_DIRECT_OPERAND) && !(abs(y) >= LEVELS_DIRECT_OPERAND)) {
+        return LevelsValue(x * y, false);
+    }
     let a = frexp(x);
     let b = frexp(y);
     if (a.exp + b.exp <= 126) {
@@ -287,10 +298,11 @@ fn levels_product(x: f32, y: f32) -> LevelsValue {
 
 fn levels_input(v: f32, ib: f32, iw: f32, clip_b: bool, clip_w: bool) -> LevelsValue {
     var n = levels_quotient(v - ib, max(iw - ib, 1e-6));
-    if (clip_b && n.value < 0.0) {
+    // Written so a NaN clips too, as the CPU's f32::max / f32::min do.
+    if (clip_b && !(n.value >= 0.0)) {
         n = LevelsValue(0.0, false);
     }
-    if (clip_w && n.value > 1.0) {
+    if (clip_w && !(n.value <= 1.0)) {
         n = LevelsValue(1.0, false);
     }
     return n;

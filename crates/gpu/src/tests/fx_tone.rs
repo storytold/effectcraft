@@ -138,6 +138,19 @@ fn levels_alpha_keeps_the_clamp_of_an_overflowing_curve() {
     }
 }
 
+/// Clip To Output bounds the normalised input to 0..1, so with both clips on every output lies in
+/// the output range, a NaN input included (the CPU's `f32::max` / `f32::min` clip it too).
+#[test]
+fn levels_clips_a_nan_input_into_the_output_range() {
+    let (ob, ow) = (0.2, 0.7);
+    let clipped = [levels_controls("", [0.1, 0.9, 0.8, ob, ow]), vec![("clipToOutputBlack".into(), e(1)), ("clipToOutputWhite".into(), e(1))]].concat();
+    for [r, g, ..] in levels_first_pixel(&clipped, [f32::NAN, 0.5, 0.5, 1.0]) {
+        for v in [r, g] {
+            assert!(v.is_finite() && (ob as f32..=ow as f32).contains(&v), "{v}");
+        }
+    }
+}
+
 #[test]
 fn levels_channel_stage_reads_a_saturated_master_back_finite() {
     let owned = [levels_controls("", [0.5, 0.5, 0.1, 0.0, 1.0]), levels_controls("red", [0.0, 1.0, 10.0, 0.0, 1.0])].concat();
