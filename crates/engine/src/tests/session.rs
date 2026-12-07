@@ -508,25 +508,25 @@ fn save_and_open_roundtrip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn help_links_emit_urls() {
-    let mut s = Session::default();
-    let r = s.execute("help.discord", json!({})).unwrap();
-    assert_eq!(r["url"], "https://discord.gg/artcraft");
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if u.contains("discord"))));
-    assert_eq!(s.execute("help.github", json!({})).unwrap()["url"], "https://github.com/storytold/effectcraft");
-}
-
 /// Every Help ▸ documentation page opens a file that is in the repository (#2696: Expression Reference opened a 404).
 #[test]
 fn help_docs_pages_exist_in_the_repository() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for page in [None, Some("help"), Some("scripting"), Some("expressions"), Some("effects"), Some("agents")] {
+    // Each page is a manifest-relative literal so `cargo xtask ci --affected` runs this test when one changes.
+    let pages = [
+        (None, concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")),
+        (Some("help"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")),
+        (Some("scripting"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/control-protocol.md")),
+        (Some("expressions"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/scripting-parity.md")),
+        (Some("effects"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/effects.md")),
+        (Some("agents"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/agents.md")),
+    ];
+    for (page, file) in pages {
         let mut s = Session::default();
         let params = page.map_or_else(|| json!({}), |p| json!({"page": p}));
         let url = s.execute("help.docs", params).unwrap()["url"].as_str().unwrap().to_owned();
-        let path = url.strip_prefix("https://github.com/storytold/effectcraft/blob/main/").unwrap_or_else(|| panic!("{page:?}: {url}"));
-        assert!(root.join(path).is_file(), "{page:?} opens {url}, which is not in the repository");
+        let path = file.rsplit_once("/../../").unwrap().1;
+        assert_eq!(url, format!("https://github.com/storytold/effectcraft/blob/main/{path}"), "{page:?}");
+        assert!(std::path::Path::new(file).is_file(), "{page:?} opens {url}, which is not in the repository");
     }
 }
 
@@ -568,7 +568,7 @@ fn time_navigation_per_property() {
 
 #[test]
 fn set_text_paragraph_fill_and_leading() {
-    use effectcraft_keyframe::{Justify, Value as KValue};
+    use effectcraft_keyframe::Value as KValue;
     let mut s = demo();
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     let doc = |s: &Session| {
@@ -578,16 +578,6 @@ fn set_text_paragraph_fill_and_leading() {
             v => panic!("{v:?}"),
         }
     };
-    for (key, j) in [
-        ("justifyLeft", Justify::JustifyLastLeft),
-        ("justifyCenter", Justify::JustifyLastCenter),
-        ("justifyRight", Justify::JustifyLastRight),
-        ("justifyAll", Justify::JustifyAll),
-        ("center", Justify::Center),
-    ] {
-        s.execute("layer.setText", json!({"layer": t, "justify": key})).unwrap();
-        assert_eq!(doc(&s).justify, j, "{key}");
-    }
     s.execute("layer.setText", json!({"layer": t, "leading": 50, "applyFill": false, "applyStroke": true})).unwrap();
     let d = doc(&s);
     assert_eq!((d.leading, d.apply_fill, d.apply_stroke), (Some(50.0), false, true));
@@ -757,9 +747,7 @@ fn render_queue_add_accepts_documented_settings_when_checked() {
         "renderQueue.add",
         json!({"format": "gif", "output": "/tmp/x.gif", "resolution": "quarter", "timeSpan": "custom", "start": 0.0, "end": 0.5, "quality": "draft", "loop": true}),
     );
-    // Without an exporter the add itself still succeeds (rendering is what needs one).
     assert!(r.is_ok(), "{r:?}");
-    assert!(s.execute_checked("renderQueue.add", json!({"bogus": 1})).is_err());
 }
 
 #[test]

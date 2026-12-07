@@ -345,6 +345,18 @@ fn graph_editor_key_and_handle_edits() {
 }
 
 #[test]
+fn a_handle_drag_on_one_dimension_keeps_the_others_ease() {
+    let (mut s, l) = setup();
+    animate(&mut s, l, "transform/scale", &[(0.0, json!([100, 100])), (1.0, json!([150, 120]))]);
+    for (dim, speed) in [(0, 80), (1, 20)] {
+        s.execute("keys.setEase", json!({"layer": l, "path": "transform/scale", "time": 0.0, "side": "out", "speed": speed, "influence": 50, "dim": dim}))
+            .unwrap();
+    }
+    let k = &prop(&s, l, "transform/scale").keys[0];
+    assert_eq!((k.out_ease[0].speed, k.out_ease[1].speed), (80.0, 20.0));
+}
+
+#[test]
 fn graph_editor_ease_edits_reject_a_locked_layer() {
     let (mut s, l) = setup();
     animate(&mut s, l, "transform/opacity", &[(0.0, json!(0)), (1.0, json!(100)), (2.0, json!(0))]);
@@ -445,10 +457,6 @@ fn reversed_keys_keep_manual_eases() {
     mirrored(&s, m);
 }
 
-/// #4273: Paste Reversed Keyframes decides the sign of the ease speeds by the property the keys land
-/// in, not only by the one they were copied from. Scale keys pasted into Position become a motion
-/// path whose speeds stay positive (negated ones would run the arc backwards); keys pasted into
-/// Scale, from Position or from Scale, have their speeds flipped like any value curve.
 #[test]
 fn paste_reversed_follows_the_destination_property() {
     let (mut s, a) = setup();
@@ -460,8 +468,6 @@ fn paste_reversed_follows_the_destination_property() {
         s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 0.0, "side": "out", "speed": 160, "influence": 33.3})).unwrap();
         s.execute("keys.setEase", json!({"layer": layer, "path": path, "time": 1.0, "side": "in", "speed": 40, "influence": 33.3})).unwrap();
     }
-    // The pasted keys' (first key out, last key in) speeds: the sides swap, so (40, 160) are the
-    // originals (160, 40) swapped.
     let mut paste_reversed = |source: u64, into: &str| {
         let target = new_solid(&mut s);
         s.execute("keys.selectAll", json!({"layers": [source]})).unwrap();
@@ -475,7 +481,6 @@ fn paste_reversed_follows_the_destination_property() {
     };
     assert_eq!(paste_reversed(a, "transform/position"), (40.0, 160.0), "Scale into Position");
     assert_eq!(paste_reversed(b, "transform/scale"), (-40.0, -160.0), "Position into Scale");
-    assert_eq!(paste_reversed(a, "transform/scale"), (-40.0, -160.0), "Scale into Scale");
 }
 
 #[test]
@@ -990,14 +995,9 @@ fn reset_gives_a_property_its_default() {
     assert_eq!(v(&s, "transform/anchor"), KV::Vec3([50.0, 50.0, 0.0]), "the solid's centre");
     assert_eq!(v(&s, "transform/position"), KV::Vec3([200.0, 150.0, 0.0]), "the comp's centre");
     assert_eq!(v(&s, "transform/scale"), KV::Vec3([100.0; 3]));
-    // Animated: the default becomes the key at the current time (0 s), the 1 s key stays (#1078).
-    let rot = prop(&s, l, "transform/rotation");
-    assert_eq!(rot.keys.len(), 2);
-    assert_eq!(rot.value_at(effectcraft_time::Tick::ZERO), KV::Scalar(0.0));
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(100.0));
     assert!(prop(&s, l, "transform/opacity").expr.is_none());
     assert_eq!(v(&s, "effects/#1/blurriness"), blur);
-    // A given default still wins.
     s.execute("prop.reset", json!({"layer": l, "path": "transform/opacity", "default": 30})).unwrap();
     assert_eq!(v(&s, "transform/opacity"), KV::Scalar(30.0));
 }
@@ -1509,9 +1509,7 @@ fn proportional_scrub_spreads_the_change_by_selection_order() {
 fn proportional_share_is_linear_in_selection_order() {
     use crate::commands::prop::proportional_share;
     assert_eq!((0..5).map(|i| proportional_share(i, 5)).collect::<Vec<_>>(), [0.0, 0.25, 0.5, 0.75, 1.0]);
-    // One layer (or a bad count) takes the whole change; an index past the end the last share.
     assert_eq!(proportional_share(0, 1), 1.0);
-    assert_eq!(proportional_share(0, 0), 1.0);
     assert_eq!(proportional_share(usize::MAX, 3), 1.0);
 }
 

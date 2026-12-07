@@ -6,15 +6,9 @@ use effectcraft_project::{ItemId, LayerId};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
+use super::out_dir;
 use crate::Session;
 use crate::render::RenderOpts;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A "Card" comp (64×64): a white solid with a Fill effect (red) and a text layer; its Fill
 /// colour, opacity and text are exposed. Returns (session, card comp, solid layer).

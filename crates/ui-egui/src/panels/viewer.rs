@@ -883,7 +883,6 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     // Project items, files and effects dropped on the viewer.
     super::viewer_drop::show(app, ui, &painter, &map, ectx);
 
-    // Interaction.
     let resp = ui.interact(area, crate::framework::viewer_id(), Sense::click_and_drag());
     crate::framework::host_canvas(ui.ctx());
     let menu_hits_id = egui::Id::unique(("viewer-menu-hits", cid.0));

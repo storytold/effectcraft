@@ -34,7 +34,7 @@ fn get_at(l: &Layer, path: &str, t: Tick) -> Option<KV> {
     l.props.prop(path).map(|pr| pr.value_at(l.layer_time(t)))
 }
 
-// ---------------------------------------------------------------- cameras
+// cameras
 
 /// Parse a camera type: `oneNode`/`twoNode` (or "One-Node Camera"…). Some(true) = two-node.
 fn two_node_p(p: &Value) -> Option<bool> {
@@ -168,7 +168,7 @@ fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- lights
+// lights
 
 fn light_kind_p(p: &Value, k: &str) -> Option<LightKind> {
     let v = str_p(p, k)?;
@@ -305,7 +305,7 @@ fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- 3D views
+// 3D views
 
 fn views(s: &mut Session, cid: ItemId) -> &mut Views3D {
     s.state.views3d.entry(cid).or_default()
@@ -457,7 +457,7 @@ fn get_3d(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-// ---------------------------------------------------------------- camera tools
+// camera tools
 
 #[derive(Clone, Copy)]
 enum ToolOp {
@@ -727,7 +727,7 @@ fn auto_orient(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
-// ---------------------------------------------------------------- look at / camera from view
+// look at / camera from view
 
 /// World-space points spanning the layers' content at comp time `t` (content-box corners
 /// through each layer's world matrix; cameras and lights contribute their position).

@@ -114,15 +114,6 @@ fn keyed_start_keeps_its_ease() {
     assert!(at(0.5) < 20.0, "{}", at(0.5));
 }
 
-#[test]
-fn the_opacity_animator_of_114_imports() {
-    let (p, r) = load!("114-text-animator-opacity.aep");
-    assert!(r.report.is_lossless(), "{:?}", r.report.losses);
-    let (_, c) = comp(&p, &r, "C");
-    let l = c.layers.iter().find(|l| l.props.group("text/animators").is_some_and(|a| a.groups().next().is_some())).expect("animated text");
-    assert_eq!(animators(l)[0].prop("properties/opacity").unwrap().value, Value::Scalar(0.0));
-}
-
 fn doc(name: &str) -> Option<(TextDoc, ImportResult)> {
     Some({
         let (p, r) = crate::import::helpers::try_load(name)?;

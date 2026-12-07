@@ -14,7 +14,7 @@ use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut
 use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
-mod create;
+pub(crate) mod create;
 mod parent;
 mod replace;
 mod select;
@@ -241,6 +241,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-#[allow(dead_code)]
-fn unused(_: &Comp) {}
