@@ -98,8 +98,9 @@ fn h264_movie_bytes_are_pinned() {
     // sub-pel refinement and gating 16x8/8x16 searches on the 8x8 result). The app's encoder
     // configuration and input path are unchanged, but its coded decisions and output bytes differ
     // from the earlier craft-video pin. craft-video pins those decisions and checks bit-exact
-    // decoding against its reconstruction with FFmpeg/ffprobe oracles.
-    assert_eq!((data.len(), fnv1a(&data)), (102_462, 9_984_203_720_367_148_918), "H.264 MP4");
+    // decoding against its reconstruction with FFmpeg/ffprobe oracles. The index now comes
+    // before the media data (#4286): the same bytes in a new order, so the length is unchanged.
+    assert_eq!((data.len(), fnv1a(&data)), (102_462, 16_529_678_912_235_188_139), "H.264 MP4");
 }
 
 #[test]
