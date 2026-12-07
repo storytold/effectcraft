@@ -45,28 +45,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.blur.cccross",
-    "ec.blur.ccradial",
-    "ec.blur.ccvector",
-    "ec.blur.reduceflicker",
-    "ec.channel.cccomposite",
-    "ec.color.colorlink",
-    "ec.utility.cineon",
-    "ec.utility.hdrcompander",
-    "ec.utility.hdrcompression",
-    "ec.utility.growbounds",
-    "ec.utility.ccoverbrights",
-    "ec.stylize.ccblockload",
-    "ec.stylize.ccburnfilm",
-    "ec.stylize.ccglass",
-    "ec.stylize.cchextile",
-    "ec.stylize.ccmrsmoothie",
-    "ec.stylize.ccplastic",
-    "ec.key.innerouter",
-    "ec.key.ccsimplewireremoval",
-    "ec.obsolete.basic3d",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::PIXEL2;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

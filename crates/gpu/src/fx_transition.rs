@@ -49,26 +49,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.transition.blockdissolve",
-    "ec.transition.ccglasswipe",
-    "ec.transition.ccgridwipe",
-    "ec.transition.ccimagewipe",
-    "ec.transition.ccjaws",
-    "ec.transition.cclinesweep",
-    "ec.transition.ccradialscalewipe",
-    "ec.transition.ccscalewipe",
-    "ec.transition.cctwister",
-    "ec.transition.ccwarpomatic",
-    "ec.perspective.radialshadow",
-    "ec.distort.ccbender",
-    "ec.distort.ccblobbylize",
-    "ec.perspective.cccylinder",
-    "ec.perspective.ccsphere",
-    "ec.perspective.ccspotlight",
-    "ec.perspective.ccenvironment",
-    "ec.perspective.3dglasses",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TRANSITION;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {

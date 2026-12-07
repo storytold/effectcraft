@@ -27,15 +27,7 @@ use crate::effects::GBuf;
 pub(crate) const KERNELS: &[&str] = &["fxl_point"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.utility.applylut",
-    "ec.color.ociocdl",
-    "ec.color.ociocolorspace",
-    "ec.color.ociodisplay",
-    "ec.color.ociofile",
-    "ec.color.ociolook",
-    "ec.utility.colorprofileconverter",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::LUT;
 
 /// Largest LUT the kernels take (floats in the storage buffer); bigger ones render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;

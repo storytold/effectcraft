@@ -31,18 +31,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.color.colorbalance",
-    "ec.color.vibrance",
-    "ec.color.lumetri",
-    "ec.color.blackwhite",
-    "ec.color.tritone",
-    "ec.color.colorama",
-    "ec.color.channelmixer",
-    "ec.color.selectivecolor",
-    "ec.key.linearcolor",
-    "ec.keying.keylight",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::COLOR;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
