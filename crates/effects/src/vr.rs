@@ -97,7 +97,7 @@ fn fov_of(pr: &crate::Params) -> (f64, f64) {
 }
 
 /// Eye rectangles (x, y, w, h) of a frame.
-fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
+pub fn eyes(w: u32, h: u32, layout: u32) -> Vec<(u32, u32, u32, u32)> {
     match layout {
         1 if h >= 2 => vec![(0, 0, w, h / 2), (0, h / 2, w, h - h / 2)],
         2 if w >= 2 => vec![(0, 0, w / 2, h), (w / 2, 0, w - w / 2, h)],

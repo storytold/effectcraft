@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use effectcraft_geom::{Mat3, vec2};
-use effectcraft_project::tracking::{LowConfidence, TrackChannel, TrackKind, TrackerOptions, TrackerSettings};
+use effectcraft_project::tracking::{TrackKind, TrackerSettings};
 use effectcraft_project::{Comp, ItemId, Keyframe, Layer, LayerId, Project, PropGroup, Uid, Value};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
@@ -43,29 +43,6 @@ impl Direction {
     }
     pub fn forward(self) -> bool {
         matches!(self, Direction::Forward | Direction::FrameForward)
-    }
-}
-
-/// Track options for the algorithms.
-pub fn track_options(o: &TrackerOptions) -> trk::TrackOptions {
-    trk::TrackOptions {
-        channel: match o.channel {
-            TrackChannel::Rgb => trk::Channel::Rgb,
-            TrackChannel::Luminance => trk::Channel::Luminance,
-            TrackChannel::Saturation => trk::Channel::Saturation,
-        },
-        blur: o.blur,
-        enhance: o.enhance,
-        subpixel: o.subpixel,
-        adapt_every_frame: o.adapt_every_frame,
-        threshold: o.threshold,
-        action: match o.action {
-            LowConfidence::Continue => trk::ConfidenceAction::Continue,
-            LowConfidence::Stop => trk::ConfidenceAction::Stop,
-            LowConfidence::Extrapolate => trk::ConfidenceAction::Extrapolate,
-            LowConfidence::Adapt => trk::ConfidenceAction::Adapt,
-        },
-        track_shape: o.track_shape,
     }
 }
 
@@ -158,6 +135,27 @@ pub struct TrackShared {
 
 pub(crate) fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// The frames a worker added since the last poll, and whether it has finished.
+///
+/// `finished` is read before the frames are taken: a worker adds its last frame before it sets
+/// `finished`, so once `finished` reads true every frame is already there. Taking the frames first
+/// would drop one added between the two reads, as the job is dropped once it finished.
+pub(crate) fn take_new<T>(state: &Mutex<TrackProgress>, frames: &Mutex<Vec<T>>) -> (Vec<T>, bool) {
+    let finished = lock(state).finished;
+    #[cfg(test)]
+    if let Some(f) = BETWEEN_READS.with_borrow_mut(Option::take) {
+        f();
+    }
+    (std::mem::take(&mut *lock(frames)), finished)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside [`take_new`], between its two reads, on the polling thread: a test stands
+    /// in for a worker that adds its last frame and finishes at that moment.
+    pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
 }
 
 /// A running (or finished, not yet polled) analysis.
@@ -254,7 +252,7 @@ pub(crate) async fn run_work(w: Work, shared: &TrackShared) {
     }
     let Some(first) = frame_at(w.times[0]).await else { return fail("the layer has no pixels to track") };
     let specs: Vec<trk::PointSpec> = w.points.iter().map(|p| p.spec).collect();
-    let mut tracker = trk::Tracker::new(track_options(&w.settings.options), &specs, &trk::Frame { img: &first.0, offset: first.1 });
+    let mut tracker = trk::Tracker::new(w.settings.options.clone(), &specs, &trk::Frame { img: &first.0, offset: first.1 });
     let ref_c: Vec<[f64; 2]> = specs.iter().map(|s| s.center).collect();
     let ref_a: Vec<[f64; 2]> = w.points.iter().map(|p| [p.spec.center[0] + p.attach_offset[0], p.spec.center[1] + p.attach_offset[1]]).collect();
     let rot_scale = w.settings.rotation || w.settings.scale;
@@ -396,8 +394,7 @@ impl Session {
     /// job once it finished. Frontends call this every frame while tracking.
     pub fn poll_track(&mut self) -> bool {
         let Some(job) = &self.track_job else { return false };
-        let frames = std::mem::take(&mut *lock(&job.shared.frames));
-        let finished = job.is_finished();
+        let (frames, finished) = take_new(&job.shared.state, &job.shared.frames);
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
@@ -605,6 +602,45 @@ pub fn apply(p: &mut Project, cid: ItemId, src: LayerId, tracker: Uid, dims: Dim
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker adds its last frame and finishes between a poll's two reads: that frame still
+    /// gets keyed before the job is dropped.
+    #[test]
+    fn a_frame_added_as_the_job_finishes_is_keyed() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        let (mut s, clip, _) = setup(|_| Image::new(W, H));
+        s.execute("track.motion", serde_json::json!({})).unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let (tracker, point) = {
+            let (g, _) = s.active_comp().unwrap().layer(clip).unwrap().trackers().next().unwrap();
+            (g.uid, g.track_points().next().unwrap().uid)
+        };
+        let frame = move |f: u32| FrameResult {
+            comp_time: frame_time(f),
+            layer_time: frame_time(f),
+            points: vec![(
+                point,
+                trk::PointResult { center: [f as f64, 0.0], confidence: 100.0, rotation: 0.0, scale: 1.0, status: trk::Status::Tracked },
+                [f as f64, 0.0],
+            )],
+        };
+        let shared = Arc::new(TrackShared::default());
+        lock(&shared.frames).push(frame(0));
+        s.track_job = Some(TrackJob { shared: shared.clone(), thread: None, comp, layer: clip, tracker, direction: Direction::Forward });
+        assert!(s.poll_track());
+        assert!(s.track_job.is_some());
+        BETWEEN_READS.set(Some(Box::new(move || {
+            lock(&shared.frames).push(frame(1));
+            lock(&shared.state).finished = true;
+        })));
+        for _ in 0..2 {
+            s.poll_track();
+        }
+        assert!(s.track_job.is_none());
+        let l = s.active_comp().unwrap().layer(clip).unwrap();
+        let keys = l.trackers().next().unwrap().0.track_points().next().unwrap().get("featureCenter").unwrap().keys.len();
+        assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
 
     #[test]
     fn attach_points_follow_the_track() {
