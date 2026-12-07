@@ -1,0 +1,69 @@
+name: Failure issues
+
+# Opens an issue when a main-line run fails (a push to main or a schedule), comments on the open one for
+# later failures, and closes it when the same workflow passes again on the same branch. Pull request and
+# fork runs are ignored. The job checks out no code and runs no repository scripts: it reads the run's
+# metadata and writes issues.
+on:
+  workflow_run:
+    workflows:
+      - CI
+      - CI (macOS)
+      - FreeBSD
+      - Windows ARM64
+      - Nightly tests
+      - EffectCraft unsigned nightly
+      - Release
+    types: [completed]
+
+permissions: {}
+
+# One run at a time, so two failures in a row add a comment to the issue, not a second issue.
+concurrency:
+  group: failure-issues
+  cancel-in-progress: false
+
+jobs:
+  track:
+    if: >-
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule') &&
+      github.event.workflow_run.head_repository.full_name == github.repository &&
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'success')
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      WORKFLOW: ${{ github.event.workflow_run.name }}
+      BRANCH: ${{ github.event.workflow_run.head_branch }}
+      RUN_ID: ${{ github.event.workflow_run.id }}
+      RUN_URL: ${{ github.event.workflow_run.html_url }}
+      SHA: ${{ github.event.workflow_run.head_sha }}
+      CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+    steps:
+      - name: Open, update or close the issue for this workflow and branch
+        run: |
+          set -euo pipefail
+          title="$WORKFLOW is failing on $BRANCH"
+          commit="${SHA:0:7}"
+          number=$(gh issue list --state open --limit 500 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+
+          if [ "$CONCLUSION" = success ]; then
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "Passing again at $commit: $RUN_URL"
+              gh issue close "$number" --reason completed
+            fi
+            exit 0
+          fi
+
+          failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure") | .name] | join(", ")')
+          body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --label ci-failure --body "$body"
+          fi
