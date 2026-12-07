@@ -41,14 +41,24 @@ language has no translation for. Those strings show in English; the report alway
 
 Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
 through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
-CLI adapter tests, the ui-egui lib unit tests the filter names (`display_gpu::tests` and two
-`frames::tests`), and the ui-egui tests that use `gpu_test` (`.wgpu()`, `wgpu_setup`,
-`Gpu::headless`, `render_serialized`). Their process-local mutexes cannot coordinate nextest's
-separate processes; competing software devices can time out during readback. A ui-egui `it` test
-that can make a device (even only when a snapshot variable is set, or `#[ignore]`d) goes in that
-filter: by module when most of its tests do, by name otherwise. `gpu_test::lock` fails a test that
-takes it outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
-library suite in one process to reuse its device. Group limits apply within one nextest invocation,
+CLI adapter tests, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
+`render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
+competing software devices can time out during readback. The filter names modules, not tests, so
+renaming a test cannot move it out of the group; the one named test is
+`ui_crypto_pick::picks_on_the_gpu_viewer`, whose module's other tests are too slow to serialise.
+A ui-egui `it` test that can make a device (even only when a snapshot variable is set, or
+`#[ignore]`d) in a module not yet listed adds its module to that filter. `gpu_test::lock` fails a
+test that takes it outside the group. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
+library suite in one process to reuse its device. On CI (`CI` set) xtask runs every command
+with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner that loses its GPU adapter fails the GPU tests instead
+of passing them as skips; a job that sets the variable itself keeps its value. Tests of one backend
+(OpenGL, DirectX 12) still skip where the platform has none.
+
+The `ci-retry` nextest profile reruns a failed test once and writes
+`target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
+pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`); main and the nightly keep the
+default profile with no retries. Group limits apply within one nextest invocation,
 not across separate invocations, and cannot prevent timeouts from other host workloads.
 
 Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
@@ -94,7 +104,9 @@ names failed steps and includes timings.
 
 Changes to the root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, `rust-toolchain(.toml)`,
 `clippy.toml`, `.config/nextest.toml` or `.github/workflows/ci.yml` can change every crate's build or
-test policy, so they run the full CI instead and say why. Changes no crate reads (most of `docs/`,
+test policy, so they run the full CI instead and say why. So does a workspace member's `Cargo.toml`:
+Cargo unifies features across the workspace, so a feature or dependency edit there can change how
+crates that do not depend on that member build and behave, with no `Cargo.lock` change. Changes no crate reads (most of `docs/`,
 `README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
