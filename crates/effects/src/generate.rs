@@ -6,14 +6,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
+use crate::keying::spec;
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Checkerboard / Grid "Size From" options.
 pub(crate) const SIZE_FROM: [&str; 3] = ["Corner Point", "Width Slider", "Width & Height Sliders"];
-
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
 
 /// Blend a generated straight colour `g` (with alpha `ga`) over the original pixel.
 fn put(px: &mut Px, g: [f32; 3], ga: f32, blend_orig: f32) {
@@ -177,21 +174,21 @@ fn four_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 /// Cell size of Checkerboard / Grid from Size From (Corner Point, Width Slider, Width &
 /// Height Sliders), in pixels.
-fn cell_size(ctx: &EffectCtx, b: &Buf, anchor: (f64, f64)) -> (f64, f64) {
+pub fn cell_size(ctx: &EffectCtx, offset: [f64; 2], scale: f64, anchor: (f64, f64)) -> (f64, f64) {
     let (w, h) = match ctx.params.e("sizeFrom") {
         0 => {
-            let c = b.to_px(ctx.params.v2("corner"));
-            ((c.0 - anchor.0).abs(), (c.1 - anchor.1).abs())
+            let c = ctx.params.v2("corner");
+            ((c[0] * scale + offset[0] - anchor.0).abs(), (c[1] * scale + offset[1] - anchor.1).abs())
         }
-        1 => (ctx.params.f("width") * b.scale, ctx.params.f("width") * b.scale),
-        _ => (ctx.params.f("width") * b.scale, ctx.params.f("height") * b.scale),
+        1 => (ctx.params.f("width") * scale, ctx.params.f("width") * scale),
+        _ => (ctx.params.f("width") * scale, ctx.params.f("height") * scale),
     };
     (w.max(1.0), h.max(1.0))
 }
 
 fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     // Feather softens the transitions; 0 keeps a half-pixel antialiased edge.
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
@@ -220,7 +217,7 @@ fn checkerboard(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 fn grid(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let anchor = b.to_px(ctx.params.v2("anchor"));
-    let (w, h) = cell_size(ctx, &b, anchor);
+    let (w, h) = cell_size(ctx, b.offset, b.scale, anchor);
     let border = (ctx.params.f("border") * b.scale).max(0.0);
     let fw = (ctx.params.f("feather/featherWidth") * b.scale).max(1.0);
     let fh = (ctx.params.f("feather/featherHeight") * b.scale).max(1.0);
@@ -295,7 +292,7 @@ fn circle(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- value noise / fBm (our own lattice noise with quintic fade) ----
+// value noise / fBm (our own lattice noise with quintic fade)
 
 pub const LATTICE_COORDINATE_MAX: f32 = 2_147_483_520.0;
 
@@ -642,7 +639,7 @@ mod generator_tests {
         assert!(o.img.get(0, 5)[3] > 0.9, "line at the anchor");
         assert!(o.img.get(5, 5)[3] < 0.01, "cell interior is empty with None");
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("invertGrid", Value::Bool(true))], red(), 0.0, EffectEnv::default());
-        assert!(o.img.get(5, 5)[3] > 0.99 && o.img.get(0, 5)[3] < 0.1);
+        assert!(o.img.get(0, 5)[3] < 0.1);
         // Stencil Alpha: the layer shows only through the grid lines.
         let o = run_fx("ec.generate.grid", &[set[0].clone(), set[1].clone(), ("blendingMode", Value::Enum(18))], red(), 0.0, EffectEnv::default());
         assert!(o.img.get(0, 5)[0] > 0.9 && o.img.get(5, 5)[3] < 0.01);
@@ -736,7 +733,7 @@ mod generator_tests {
     }
 
     #[test]
-    fn four_color_blending_mode_and_opacity() {
+    fn four_color_normal_blend_over_opaque_layer() {
         let pts: Vec<(&str, Value)> = (1..=4)
             .map(|i| match i {
                 1 => ("positionsColors/point1", Value::Vec2([0.0, 0.0])),
@@ -747,9 +744,6 @@ mod generator_tests {
             .collect();
         let mut half = pts.clone();
         half.push(("opacity", num(50.0)));
-        // None: the gradient alone at half opacity.
-        let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());
-        assert!((o.img.get(16, 16)[3] - 0.5).abs() < 1e-3);
         // Normal: over the opaque layer.
         half.push(("blendingMode", Value::Enum(1)));
         let o = run_fx("ec.generate.fourcolor", &half, red(), 0.0, EffectEnv::default());

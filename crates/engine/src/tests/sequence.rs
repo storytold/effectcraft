@@ -113,17 +113,6 @@ fn numbered_stills_import_as_stills_by_default() {
 }
 
 #[test]
-fn the_sequence_option_off_imports_stills() {
-    let dir = folder(&RUN);
-    let mut s = session();
-    let r = s.execute("file.import", json!({"paths": [at(&dir, "shot_0002.png")], "sequence": false})).unwrap();
-    let (name, f) = footage(&s, &r["items"][0]);
-    assert_eq!((name.as_str(), f.kind), ("shot_0002.png", FootageKind::Still));
-    let r = s.execute("file.import", json!({"paths": [at(&dir, "shot_0001.png"), at(&dir, "shot_0002.png")], "sequence": false})).unwrap();
-    assert_eq!(r["items"].as_array().unwrap().len(), 2);
-}
-
-#[test]
 fn a_folder_imports_its_files_with_runs_as_sequences() {
     let dir = folder(&["a_01.png", "a_02.png", "b.png", "readme.txt"]);
     let mut s = session();

@@ -20,6 +20,12 @@ impl Drop for Guard {
 
 /// GPU-backed harnesses hold this for their whole test; screenshots may enter it again.
 pub(crate) fn lock() -> Guard {
+    // nextest runs each test in its own process, where this lock serialises nothing: the `gpu`
+    // test group in `.config/nextest.toml` does. Outside it a device competes with others and
+    // readback times out now and then, so fail at once instead.
+    if let Ok(group) = std::env::var("NEXTEST_TEST_GROUP") {
+        assert_eq!(group, "gpu", "this test makes a GPU device: name it in the `gpu` group's filter in .config/nextest.toml");
+    }
     let held = if HELD.with(std::cell::Cell::get) {
         None
     } else {

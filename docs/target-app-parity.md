@@ -454,7 +454,7 @@ Mocha and Cineware are third-party and not counted.
 
 | Category | Effects | Notes |
 |---|---|---|
-| 3D Channel | 3D Channel Extract, Cryptomatte, Depth Matte, Depth of Field, EXtractoR, Fog 3D, ID Matte, IDentifier | Read auxiliary channels: multi-layer OpenEXR (any `layer.channel`, Cryptomatte manifests from the header; EXtractoR picks a layer and channels from popups of the footage's layers and channels, `layer.channels`, #295; the footage itself shows the beauty pass, never Cryptomatte or depth, #412) or the compositor's own depth / layer-ID / normal / UV / Cryptomatte pass for precomps of 3D comps. |
+| 3D Channel | 3D Channel Extract, Cryptomatte, Depth Matte, Depth of Field, EXtractoR, Fog 3D, ID Matte, IDentifier | Read auxiliary channels: multi-layer OpenEXR (any `layer.channel`, Cryptomatte manifests from the header; EXtractoR picks a layer and channels from popups of the footage's layers and channels, `layer.channels`, #295; the footage itself shows After Effects' main picture: the unprefixed RGB(A), else Y, else black) or the compositor's own depth / layer-ID / normal / UV / Cryptomatte pass for precomps of 3D comps. |
 | Immersive Video | VR Blur, VR Chromatic Aberrations, VR Color Gradients, VR Converter, VR De-Noise, VR Digital Glitch, VR Fractal Noise, VR Glow, VR Plane to Sphere, VR Rotate Sphere, VR Sharpen, VR Sphere to Plane | Seam-aware equirectangular processing (wrap-around, pole continuation, latitude-scaled filters), mono / over-under / side-by-side layouts; VR Converter between equirectangular, cube maps (4:3, 3:2, 6:1), sphere map and 2D. |
 | Color Correction | OCIO CDL / Color Space / Display / File / Look Transform, Color Stabilizer | Built-in minimal OCIO-style config (ACES2065-1, ACEScg, ACEScct, sRGB, Rec.709, Rec.2020, Display P3, linear variants, XYZ) from published matrices and transfer functions; `.cube` / `.3dl` / `.csp` / `.spi1d` / `.spi3d` / `.spimtx` LUTs and ASC `.cc` / `.ccc` / `.cdl`. Custom `.ocio` config files are read from the OCIO v2 documentation (Configuration ▸ Custom: colorspaces and display colorspaces with the scene / display reference spaces joined by the default view transform, roles, displays with v1 and v2 views, view transforms, looks; Matrix, File, Exponent, ExponentWithLinear, Log, LogAffine, CDL, Range, Allocation, ColorSpace, Look, DisplayView, Builtin (matrices and display curves) and Group transforms), so Blender 4.x / 5.x configs give the Standard, AgX, Filmic and False Color views (#410). Grading Primary / Tone transforms, the ACES output and gamut-compression builtins and HLG pass colours through, and the effect shows a warning naming them (`effect.warning`). |
 | Distort | CC Flo Motion, Liquify, Rolling Shutter Repair | Liquify strokes are effect data replayed into a displacement mesh (`liquify.stroke` / `liquify.clear` commands; no interactive viewer brush yet). Rolling Shutter Repair uses the KLT tracker. |
@@ -464,6 +464,39 @@ Mocha and Cineware are third-party and not counted.
 | Keying | Key Light | The full Keylight 1.2 control set under a generic name ("Keylight" is a vendor trademark); `lookup("Keylight (1.2)")` and the Effects & Presets search ("keylight") find it. Keyers' colour eyedroppers sample the effect's input (`effect.pickColor`), so a screen that is already keyed can still be picked. |
 | Utility | Color Profile Converter | Our colour spaces and ACES; rendering intents (perceptual gamut compression, relative / absolute colorimetric, saturation). |
 | Matte | Mocha shape | Mocha's export format is not public: reads a documented JSON shape format instead. |
+
+### Update: Composition Mini-Flowchart (Tab)
+
+- **Tab** toggles the Composition Mini-Flowchart for the active comp while the Composition, Layer
+  or Timeline panel is active, as in After Effects (also Composition ▸ Composition Mini-Flowchart
+  and the button at the right of the Composition Navigator bar). It never opened from the
+  keyboard: egui's own Tab focus traversal took the press first (it moved keyboard focus to the
+  toolbar). Tab in a text field, in a dialog, or while widgets are being traversed with the
+  keyboard (Shift+Tab starts it, or Tab from another panel) keeps its widget meaning.
+- It opens centred on the pointer (or over the active panel), with the active comp in the centre,
+  the comps that nest it on the left and the comps it nests on the right, joined by arrows. The
+  active comp keeps the accent colour wherever it is; the focused comp is outlined.
+- The "camera" is locked on the focused comp: **Left / Right** move the focus to a comp that nests
+  / is nested by it (back the way it came first), and the flowchart is redrawn around it, without
+  animation, so the focus stays in place. The centre column holds the focus alone. The comp the
+  focus arrives on shows all its branches at once (a comp that nests several comps shows them all,
+  without reopening the popup); **Up / Down** step to the focus's siblings (the other comps the
+  previous focus links to on that side). Comps are pills joined by curved links; every outer comp has a
+  stub at its outer side: an arrow when the chain goes on (click it to show that level, again to
+  hide it), an end bar when it stops there. **Space** shows one more level of every shown comp,
+  and once all are shown folds them back. The link back the way the focus came (at first, the
+  Composition Navigator's chain) is drawn in the accent. Long names end in an ellipsis and show
+  whole on hover. Drawn branches stop at a comp already on them (cyclic nesting) and after 12
+  levels of 64 comps; the arrow keys are not capped: Left / Right and Up / Down step through every
+  comp linked to the focus, so a comp past the drawn cap is reached from its neighbour.
+- **Enter** opens the focused comp (the one drawn in the centre: if it was deleted meanwhile, that
+  is the active comp again), **Escape** or **Tab** closes, and the keyboard focus goes back
+  to the widget that had it; a click on a comp opens it, a click outside closes. Only unmodified
+  keys are the popup's: Ctrl, Alt or Shift with an arrow or Enter stay with the shortcuts.
+- Automation ids: `flowchart.mini.<comp>` (first appearance of a comp), every node
+  `flowchart.mini.up|down.<comp>.<comp>…` (its path from the focus), `flowchart.mini.focus` and
+  a node's expand stub `….expand`; `ui.inspect` shows the focus and expanded branches as
+  `ui.mini_flow`. Tests: `crates/ui-egui/tests/it/ui_mini_flowchart.rs`.
 
 ### Update: M13.5 long-tail polish
 

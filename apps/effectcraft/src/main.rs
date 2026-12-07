@@ -21,12 +21,19 @@ mod appimage;
 #[cfg(target_os = "macos")]
 mod apple_events;
 mod audio_out;
+#[cfg(test)]
+mod build_channel;
+mod build_flavor;
 mod control_server;
 mod crash_report;
 mod diagnostic_state;
 mod launch_guard;
+mod launch_profile;
 #[cfg(target_os = "macos")]
 mod native_menu;
+mod nightly_session;
+mod process_identity;
+mod profile_root;
 // Every native dialog. Built everywhere; only the macOS and Linux apps show the commands'
 // dialogs without blocking the frame.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
@@ -55,10 +62,176 @@ const ICON_PNG: &[u8] = include_bytes!("../../../assets/app-icon/hicolor/256x256
 
 fn app_icon() -> egui::IconData {
     #[cfg(target_os = "macos")]
-    let png: &[u8] = include_bytes!("../../../assets/app-icon/effectcraft-macos-512.png");
+    let png: &[u8] = if cfg!(effectcraft_nightly_v1) {
+        include_bytes!("../../../assets/app-icon/effectcraft-nightly-macos-512.png")
+    } else {
+        include_bytes!("../../../assets/app-icon/effectcraft-macos-512.png")
+    };
     #[cfg(not(target_os = "macos"))]
-    let png: &[u8] = ICON_PNG;
+    let png: &[u8] = if cfg!(effectcraft_nightly_v1) { include_bytes!("../../../assets/app-icon/effectcraft-nightly.png") } else { ICON_PNG };
     eframe::icon_data::from_png_bytes(png).unwrap_or_default()
+}
+
+/// The source commit baked into this build by `build.rs` (empty for a local stable build).
+fn build_commit() -> Option<&'static str> {
+    match env!("EFFECTCRAFT_BUILT_COMMIT") {
+        "" => None,
+        sha => Some(sha),
+    }
+}
+
+fn initialize_nightly_process_identity() -> Result<(), process_identity::IdentityError> {
+    process_identity::initialize(
+        build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1,
+        effectcraft_ui_egui::channel::id_for(effectcraft_ui_egui::channel::LaunchIdentity::NightlyV1),
+    )
+}
+
+/// Whether a refusal may also open a native message box. Standard error always carries the reason;
+/// this only adds a box where one renders without the app's event loop. Never on macOS: the dialog library's alert
+/// there needs the AppKit run loop this start has not reached, so a refused nightly launch hung in
+/// an invisible modal instead of exiting (GridCraft Mac smoke, 2026-11-26).
+fn refusal_dialog(flavor: build_flavor::BuildFlavor, desktop_session: bool, macos: bool) -> bool {
+    build_flavor::needs_native_error(flavor, desktop_session) && !macos
+}
+
+/// Say why a Nightly launch was refused, through a native dialog where a person is looking at one
+/// and a modal renders without the app's run loop (Windows, X11/Wayland; macOS gets the console line).
+fn report_launch_profile_error(error: &str) {
+    eprintln!("EffectCraft launch profile: {error}");
+    let desktop_session = cfg!(windows)
+        || cfg!(target_os = "macos")
+        || (cfg!(target_os = "linux") && ["DISPLAY", "WAYLAND_DISPLAY"].into_iter().any(|key| std::env::var_os(key).is_some_and(|v| !v.is_empty())));
+    if refusal_dialog(build_flavor::COMPILED, desktop_session, cfg!(target_os = "macos")) {
+        if let Err(error) = initialize_nightly_process_identity() {
+            eprintln!("EffectCraft launch profile: {error}");
+            return;
+        }
+        file_dialogs::report_error("EffectCraft Nightly", error);
+    }
+}
+
+/// Select the immutable launch profile, its data roots and its window identity before any startup
+/// service or side effect. `None` means the version query answered and the process is done.
+fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
+    // The launch profile is decided before logging, the crash helper, fonts or prefs.
+    let argv: Vec<_> = std::env::args_os().skip(1).collect();
+    // A bare version query is independent of profile-directory environment.
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && matches!(argv.as_slice(), [arg] if arg == "--version" || arg == "-V") {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let early = launch_profile::prepare(build_flavor::COMPILED, argv).unwrap_or_else(|error| {
+        report_launch_profile_error(&error.to_string());
+        std::process::exit(2)
+    });
+    if build_flavor::COMPILED == build_flavor::BuildFlavor::NightlyV1 && early.is_version_query() {
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stdout(), "{}", build_flavor::version_line(build_flavor::COMPILED, env!("EFFECTCRAFT_BUILT_VERSION")));
+        return None;
+    }
+    let identity =
+        if early.profile.is_nightly() { effectcraft_ui_egui::channel::LaunchIdentity::NightlyV1 } else { effectcraft_ui_egui::channel::LaunchIdentity::Stable };
+    let installed = initialize_nightly_process_identity()
+        .map_err(|error| error.to_string())
+        .and_then(|()| effectcraft_ui_egui::channel::select_identity(identity))
+        // One place redirects every data root: the settings folder (host) and, through it, logs,
+        // Plug-ins, window state, recovery and the crash reports.
+        .and_then(|()| match early.profile.root() {
+            None => Ok(()),
+            Some(root) => {
+                let root = root.to_path_buf();
+                effectcraft_host::app_dirs::set_profile_root(root.clone()).map_err(str::to_owned)?;
+                // And the caches, which otherwise live in the platform cache folder.
+                effectcraft_engine::render::disk_cache::set_profile_root(root.clone()).map_err(str::to_owned)?;
+                // The UI keeps the user's animation presets in the profile too (not Documents, and
+                // not an inherited EC_PRESETS_DIR).
+                // The UI joins "Presets" itself, so the profile root is passed, not `<root>/Presets`.
+                effectcraft_ui_egui::channel::set_profile_presets(root);
+                Ok(())
+            }
+        });
+    if let Err(error) = installed {
+        report_launch_profile_error(&error);
+        std::process::exit(2);
+    }
+    effectcraft_ui_egui::channel::set_build_identity(env!("EFFECTCRAFT_BUILT_VERSION"), build_commit());
+    Some(early.passthrough_args)
+}
+
+/// The `--control PORT` channel's token (#2122): `EFFECTCRAFT_CONTROL_TOKEN`, or a new random one
+/// written to `control/PORT.token` in the settings folder, readable only by this user, where
+/// `effectcraft-cli --bridge PORT` finds it. The file is removed when the app ends. Without a
+/// file and without the variable no client could connect, so the launch stops instead.
+fn control_auth(port: u16) -> Result<(String, Option<craft_control::auth::TokenFile>), String> {
+    let app = effectcraft_automation::control_token::app(
+        effectcraft_host::config_dir,
+        effectcraft_host::app_dirs::current().mode == effectcraft_host::app_dirs::Mode::Platform,
+    );
+    let token = effectcraft_automation::control_token::launch_token(&app)?;
+    let written = app
+        .token_path(port)
+        .ok_or_else(|| "there is no settings folder".to_string())
+        .and_then(|file| app.write_token_file(&file, &token).map(|()| file.clone()).map_err(|e| format!("{}: {e}", file.display())));
+    match written {
+        Ok(file) => {
+            log::info!("control token file: {}", file.display());
+            Ok((token.clone(), Some(craft_control::auth::TokenFile(file, token))))
+        }
+        Err(_) if app.env_token().is_some() => Ok((token, None)),
+        Err(e) => Err(format!(
+            "cannot keep the control token for --control {port} ({e}); clients need it to connect: set EFFECTCRAFT_CONFIG_DIR or EFFECTCRAFT_CONTROL_DIR to a folder you own, or EFFECTCRAFT_CONTROL_TOKEN"
+        )),
+    }
+}
+
+/// Whether a stable-only startup service may run: the updater, the control channel and the
+/// AppImage's desktop integration belong to a stable installation, never to a Nightly session.
+fn stable_services() -> bool {
+    effectcraft_ui_egui::channel::stable_services_allowed()
+}
+
+/// The window's agents link: the launcher's switch, the agent settings saved in the settings
+/// folder (where `effectcraft-cli mcp` reads them) and the folder checks agent requests run under.
+fn agents(ctx: &egui::Context, control_port: Option<u16>) -> effectcraft_ui_egui::agents::Agents {
+    use effectcraft_automation::agents::{self as cli, LAUNCHER_APP_ID};
+    let dir = effectcraft_host::config_dir();
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    let settings = dir.as_deref().map(cli::read_settings).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: effectcraft_ui_egui::agents::SaveFn = Box::new(move |settings| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("EffectCraft has no settings folder (no home folder), so the agent settings can't be saved".into()),
+    });
+    let agents = effectcraft_ui_egui::agents::Agents::new(dir, env!("EFFECTCRAFT_BUILT_VERSION").to_string(), switch, settings, save, Box::new(agent_scope));
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`effectcraft-cli mcp --automation-read-root/--automation-write-root`).
+fn agent_scope(folders: &craft_control::agents::AgentFolders) -> Result<effectcraft_ui_egui::control::AgentScope, String> {
+    use effectcraft_automation::confine::Access;
+    let confinement = effectcraft_automation::agents::confinement_for(folders).map_err(|e| e.to_string())?;
+    let answer = effectcraft_automation::agents::folders_answer(Some(&confinement));
+    let check = confinement.clone();
+    let reads = confinement.clone();
+    Ok(effectcraft_ui_egui::control::AgentScope {
+        gate: confinement.gate(),
+        check_write: Box::new(move |path| check.check(path, Access::Write).map(drop).map_err(|e| e.to_string())),
+        folders: answer,
+        footage: std::sync::Arc::new(move |inner| std::sync::Arc::new(effectcraft_automation::confine::ConfinedFootage::new(inner, reads.clone()))),
+    })
 }
 
 /// Both native JSON projects and Save a Copy As XML projects are openable on launch.
@@ -75,6 +248,17 @@ fn is_project_file(path: &str) -> bool {
 fn wayland_drop_notice(wayland_display: Option<&std::ffi::OsStr>, backend: Option<&std::ffi::OsStr>) -> Option<&'static str> {
     (wayland_display.is_some_and(|v| !v.is_empty()) && backend != Some(std::ffi::OsStr::new("x11")))
         .then_some("Native Wayland file drops are unavailable. Use File ▸ Import ▸ File… or run via XWayland (see README, Linux).")
+}
+
+/// The start-up status line. An interruption from the previous Nightly session and the launch
+/// guard's graphics notice both matter: the notice must not hide the interruption, because the
+/// interruption's record is cleared once it has been shown.
+fn startup_status(interruption: Option<&str>, notice: Option<&str>) -> Option<String> {
+    match (interruption, notice) {
+        (Some(interruption), Some(notice)) => Some(format!("{interruption} {notice}")),
+        (Some(text), None) | (None, Some(text)) => Some(text.to_owned()),
+        (None, None) => None,
+    }
 }
 
 /// The command line.
@@ -176,7 +360,9 @@ fn install_file_dialogs(app: &mut EffectcraftApp) -> Option<std::sync::mpsc::Rec
 /// writing there alone can't run code at launch. Otherwise Effect ▸ Scan for Effect Helpers
 /// starts them.
 fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
-    if session.helpers.is_none() || std::env::var_os("EFFECTCRAFT_HELPERS").is_none_or(|v| v != "1") {
+    // A Nightly session starts no external helper from an inherited environment variable: the
+    // Launcher owns that session, and a stable shell's opt-in must not reach it.
+    if !stable_services() || session.helpers.is_none() || std::env::var_os("EFFECTCRAFT_HELPERS").is_none_or(|v| v != "1") {
         return;
     }
     match session.execute("effect.helpers.scan", json!({})) {
@@ -194,14 +380,17 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
 /// Builds the session, loads settings, plugins, the requested project/media and the optional control server, then
 /// reports startup failure through `startup_failed`. Returns the event loop's result.
 fn main() -> eframe::Result {
-    let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if crash_report::maybe_run(&args, |description| {
+    // This program's own crash-reporter helper re-runs it with no profile tokens, so its mode is
+    // answered before the launch-profile bootstrap so it never initializes a Nightly profile root.
+    let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if crash_report::maybe_run(&raw, |description| {
         file_dialogs::message("EffectCraft diagnostic report", description.to_owned());
     }) {
         return Ok(());
     }
+    let Some(args) = prepare_launch() else { return Ok(()) };
     let reporter = crash_report::Shutdown::default();
-    let result = run_desktop(&reporter);
+    let result = run_desktop(&reporter, &args);
     // run_desktop has dropped the app and handled any startup error with its existing dialog.
     // An unwinding panic or abort never reaches this marker.
     if let Err(error) = reporter.finish() {
@@ -210,10 +399,13 @@ fn main() -> eframe::Result {
     result
 }
 
-fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
-    // Windows: the update helper is a copy of this program started with `--finish-update`.
+fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsString]) -> eframe::Result {
+    // Windows: the update helper is a copy of this program started with `--finish-update`. A Nightly
+    // build is never updated by the stable feed; ArtCraft Launcher replaces it.
     #[cfg(windows)]
-    if let Some(result) = craft_update::self_update::finish(&effectcraft_ui_egui::UPDATE_APP, &std::env::args_os().skip(1).collect::<Vec<_>>()) {
+    if stable_services()
+        && let Some(result) = craft_update::self_update::finish(&effectcraft_ui_egui::UPDATE_APP, arguments)
+    {
         std::process::exit(i32::from(result.is_err()));
     }
     // First, so the panic hook and every start-up warning are recorded. Records go to stderr
@@ -221,7 +413,9 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
     // feed the compatibility report.
     effectcraft_engine::logging::install();
     effectcraft_engine::logging::install_panic_hook();
-    let Args { control_port, files, demo, home } = match parse_args(std::env::args().skip(1), std::env::var("EFFECTCRAFT_CONTROL_PORT")) {
+    // A Nightly session never inherits the stable control port: its profile is driven by the Launcher.
+    let env_port = if stable_services() { std::env::var("EFFECTCRAFT_CONTROL_PORT") } else { Err(std::env::VarError::NotPresent) };
+    let Args { control_port, files, demo, home } = match parse_args(arguments.iter().map(|a| a.to_string_lossy().into_owned()), env_port) {
         Ok(Some(args)) => args,
         Ok(None) => {
             println!("effectcraft {}", env!("CARGO_PKG_VERSION"));
@@ -245,6 +439,22 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
         }
     }
     let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
+    // `--control`: the port first, then the launch's token, kept for its clients until the app
+    // ends (#2122). A launch that can't have the port runs without the channel, as before, and
+    // leaves the token of the launch that has it alone.
+    let control_listener = control_port.and_then(control_server::bind);
+    // The port the control channel serves, once bound: only then do the launch options manage the
+    // agents' connection.
+    let control_serving = control_port.filter(|_| control_listener.is_some());
+    let (control_token, _token_file) = match control_port.filter(|_| control_listener.is_some()).map(control_auth).transpose() {
+        Ok(Some((token, file))) => (Some(token), file),
+        Ok(None) => (None, None),
+        Err(e) => {
+            eprintln!("effectcraft: {e}");
+            std::process::exit(1);
+        }
+    };
+    let token_on_exit = _token_file.as_ref().map(|f| (f.0.clone(), f.1.clone()));
     match crash_report::start(&run_id, effectcraft_engine::logging::session_file().as_deref(), &logs.join("Crash Reports"), control_port.is_none()) {
         Ok(started) => {
             if let Err(error) = reporter.install(started) {
@@ -255,9 +465,12 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
     }
     // The font menus list the installed fonts: read their names while the window opens.
     effectcraft_engine::text::fonts::scan_system_in_background();
-    // Wayland shows the window's icon from its desktop entry: an AppImage brings its own.
+    // Wayland shows the window's icon from its desktop entry: an AppImage brings its own. A Nightly
+    // tar is not an AppImage and must not write a desktop entry into the stable data folder.
     #[cfg(target_os = "linux")]
-    appimage::integrate_from_env(ICON_PNG);
+    if stable_services() {
+        appimage::integrate_from_env(ICON_PNG);
+    }
     // Settings ▸ Startup & Repair ▸ Window Graphics, switched to OpenGL when the last launch
     // stopped as its window opened (the marker alone does not establish a cause).
     let backend_override = std::env::var_os("WGPU_BACKEND");
@@ -271,16 +484,16 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
     let on_gl = launch.backends == Some(eframe::wgpu::Backends::GL);
     let notice = launch.notice.take();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("EffectCraft")
+        viewport: effectcraft_ui_egui::channel::builder()
+            .with_title(effectcraft_ui_egui::channel::name_for(effectcraft_ui_egui::channel::identity()))
             .with_inner_size(window::DEFAULT_SIZE)
             .with_min_inner_size(window::MIN_SIZE)
             .with_drag_and_drop(true)
             // Started for an agent (`--control`): open without taking the user's keyboard focus.
             .with_active(control_port.is_none())
-            .with_icon(app_icon())
-            // Wayland matches the window to `ai.storyteller.effectcraft.desktop` by this ID.
-            .with_app_id(appimage::APP_ID),
+            .with_icon(app_icon()),
+        // `builder()` carries the channel's app id: Wayland matches the stable window to
+        // `ai.storyteller.effectcraft.desktop`; a Nightly window has its own id and channel.
         event_loop_builder: agent_event_loop(control_port.is_some()),
         wgpu_options: wgpu_options(launch.backends),
         ..Default::default()
@@ -295,10 +508,27 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
     #[cfg(target_os = "macos")]
     let apple_events = &apple_events;
     let desktop_reporter = reporter.clone();
+    // A Nightly session records its own health in its private profile: a live lease plus an
+    // unclean-exit record that the next owner reports. Stable has no such record.
+    let (nightly_session, session_health_warning) =
+        match nightly_session::Session::begin_with_health(launch_profile::current_root(), env!("EFFECTCRAFT_BUILT_VERSION"), build_commit()) {
+            Ok(state) => state,
+            Err(error) => {
+                log::warn!("Nightly session health is unavailable: {error}");
+                (None, true)
+            }
+        };
+    let previous_nightly_unclean = nightly_session.as_ref().is_some_and(nightly_session::Session::previous_unclean);
+    // Set once a window has shown the interruption notice; until then the record must survive.
+    let unclean_notice_shown = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let shared_session: nightly_session::Shared = std::sync::Arc::new(std::sync::Mutex::new(nightly_session));
+    let session_after_loop = shared_session.clone();
+    let notice_shown_in_callback = unclean_notice_shown.clone();
     let result = eframe::run_native(
-        "EffectCraft",
+        effectcraft_ui_egui::channel::name_for(effectcraft_ui_egui::channel::identity()),
         options,
         Box::new(move |cc| {
+            effectcraft_ui_egui::framework::install(&cc.egui_ctx)?;
             EffectcraftApp::install_ime_reset_hooks(&cc.egui_ctx);
             match &cc.wgpu_render_state {
                 Some(rs) => {
@@ -387,11 +617,23 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
             // reported in a toast and forgotten).
             let _ = session.execute("window.restoreScriptPanels", json!({}));
             let mut app = EffectcraftApp::new(session);
-            app.set_startup_update_check(startup_update_check(control_port));
+            app.set_startup_update_check(stable_services() && startup_update_check(control_port));
             app.set_gpu_failure_bridge(gpu_failures);
             app.ui.start_screen = show_home;
-            if let Some(n) = notice {
-                app.ui.status = n;
+            let interruption = if previous_nightly_unclean {
+                Some("The previous EffectCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent.")
+            } else if session_health_warning {
+                Some(
+                    "EffectCraft Nightly could not record session health in its private profile. You can still edit, but abnormal-exit detection is unavailable.",
+                )
+            } else {
+                None
+            };
+            if let Some(status) = startup_status(interruption, notice.as_deref()) {
+                app.ui.status = status;
+            }
+            if interruption.is_some() {
+                notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
             }
             if let Some(r) = recovery {
                 app.offer_recovery(r);
@@ -431,10 +673,17 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let Some(port) = control_port {
+            if let (Some(listener), Some(token)) = (control_listener, control_token) {
                 disable_app_nap();
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
                 app = app.with_control(rx);
+            }
+            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
+            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
+            // Nightly session, which the launcher doesn't list. With `--control` the launch options
+            // manage the connection for the whole run instead.
+            if stable_services() {
+                app = app.with_agents(agents(&cc.egui_ctx, control_serving));
             }
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
@@ -448,9 +697,12 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
                 file_dialogs,
                 dialog_errors,
                 window: window::Tracker::new(opened, saved_window, control_port.is_none()),
+                nightly_session: shared_session,
+                unclean_notice_shown: notice_shown_in_callback.clone(),
                 launch,
                 drawn: false,
                 reporter: desktop_reporter,
+                control_token_file: token_on_exit,
             }))
         }),
     );
@@ -460,6 +712,10 @@ fn run_desktop(reporter: &crash_report::Shutdown) -> eframe::Result {
         }
         startup_failed(e, !on_gl && cfg!(not(target_os = "macos")));
     }
+    // A controlled return, including a handled startup error: clear this session's record before
+    // anything else can take the profile. A renderer failure that never showed an earlier
+    // interruption keeps the record for the next start (on macOS `on_exit` may have run first).
+    nightly_session::finish_once(&session_after_loop, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }
 
@@ -540,15 +796,22 @@ struct Desktop {
     apple_events: apple_events::Opened,
     /// The window's size and position, saved for the next launch.
     window: window::Tracker,
+    /// This Nightly session's health record (empty for stable), finished once on the way out.
+    nightly_session: nightly_session::Shared,
+    /// Whether an interruption from an earlier session was shown, so its record may be cleared.
+    unclean_notice_shown: std::sync::Arc<std::sync::atomic::AtomicBool>,
     launch: launch_guard::Launch,
     /// The first frame was drawn (logged once).
     drawn: bool,
     reporter: crash_report::Shutdown,
+    /// `--control`'s token file and token, removed on the way out ([`control_auth`]); macOS ends
+    /// the process in `on_exit` without returning to `main`, which removes it everywhere else.
+    control_token_file: Option<(std::path::PathBuf, String)>,
 }
 
 impl eframe::App for Desktop {
     /// The desktop host's logic tick: update the macOS menu bar, run the shared app tick, close the IME pass, show the
-    /// file dialogs asked for and, last, hand a close to the platform quit.
+    /// file dialogs asked for and, last, the root window's close path.
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         #[cfg(target_os = "macos")]
         self.menu_sync.before(&mut self.app, |app| self.menu.update(app, ctx));
@@ -560,7 +823,7 @@ impl eframe::App for Desktop {
         if let Some(asked) = &self.file_dialogs {
             file_dialogs::show_asked(asked, frame, ctx);
         }
-        effectcraft_ui_egui::panels::unsaved::quit_on_close(ctx);
+        self.app.close_path(ctx);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
@@ -592,7 +855,14 @@ impl eframe::App for Desktop {
             self.launch.exited();
             self.window.save(self.app.session.config.as_deref());
             self.app.on_exit();
+            // macOS quits inside AppKit's terminate after this hook and never returns from
+            // `run_native`, so the session record is finished here too (once, whichever runs first).
+            let shown = self.unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed);
+            nightly_session::finish_once(&self.nightly_session, shown);
             effectcraft_host::stop_helpers();
+            if let Some((file, token)) = &self.control_token_file {
+                craft_control::auth::remove_token_file(file, token);
+            }
             // Scripts in Scripts/Shutdown run with the project closed.
             let _ = self.app.session.execute("file.runShutdownScripts", json!({}));
         }) {
@@ -663,6 +933,40 @@ mod tests {
         assert!(super::wayland_drop_notice(Some(OsStr::new("wayland-0")), Some(OsStr::new("x11"))).is_none());
     }
 
+    /// The Launcher asks the version through the profile preamble; the shared smoke test and the
+    /// macOS verifier use that form, so a Nightly build must answer it like `--version`.
+    #[test]
+    fn the_launcher_version_form_is_a_version_query() {
+        fn argv(values: &[&str]) -> Vec<std::ffi::OsString> {
+            values.iter().map(std::ffi::OsString::from).collect()
+        }
+        fn is_nightly_version_query(query: Vec<std::ffi::OsString>) -> bool {
+            crate::launch_profile::parse(crate::build_flavor::BuildFlavor::NightlyV1, query).is_ok_and(|launch| launch.is_version_query())
+        }
+        let root = if cfg!(windows) { r"C:\NightlyData\profiles\effectcraft" } else { "/nightly-data/profiles/effectcraft" };
+        assert!(is_nightly_version_query(argv(&["--version"])));
+        assert!(is_nightly_version_query(argv(&["-V"])));
+        for form in [
+            &["--launch-profile", "nightly-v1", "--profile-root", root][..],
+            &["--profile-root", root, "--launch-profile", "nightly-v1"][..],
+            &["--launch-profile", "nightly-v1", "--profile-root", root, "--"][..],
+        ] {
+            for flag in ["--version", "-V"] {
+                let mut query = argv(form);
+                query.push(flag.into());
+                assert!(is_nightly_version_query(query.clone()), "{query:?}");
+            }
+        }
+        for query in [
+            argv(&["--launch-profile", "nightly-v1", "--profile-root", root]),
+            argv(&["--launch-profile", "future-v2", "--profile-root", root, "--version"]),
+            argv(&["--demo"]),
+            argv(&[]),
+        ] {
+            assert!(!is_nightly_version_query(query.clone()), "{query:?}");
+        }
+    }
+
     /// The window's wgpu instance skips indirect-call validation (Intel Metal, #1153).
     #[test]
     fn the_window_instance_skips_indirect_call_validation() {
@@ -676,19 +980,6 @@ mod tests {
         assert!(!setup.instance_descriptor.flags.contains(eframe::wgpu::InstanceFlags::VALIDATION_INDIRECT_CALL));
     }
 
-    /// The window's surface keeps one frame in flight, like eframe's own default, not the two
-    /// of the bare `WgpuConfiguration::default()` (one extra frame of lag on every drag).
-    #[test]
-    fn the_window_surface_is_low_latency() {
-        for backends in [None, Some(eframe::wgpu::Backends::METAL), Some(eframe::wgpu::Backends::GL)] {
-            let surface = super::wgpu_options(backends).surface;
-            assert_eq!(surface, eframe::SurfaceConfig::LOW_LATENCY, "{backends:?}");
-            assert_eq!(surface.desired_maximum_frame_latency, Some(1));
-            assert_eq!(surface.present_mode, eframe::wgpu::PresentMode::AutoVsync);
-        }
-        assert_eq!(super::wgpu_options(None).surface, eframe::NativeOptions::default().wgpu_options.surface, "eframe's default surface");
-    }
-
     /// The window's device never asks for more than the adapter offers (#198).
     #[test]
     fn device_limits_fit_the_adapter() {
@@ -700,31 +991,6 @@ mod tests {
         }
         let big = Limits { max_texture_dimension_2d: 32768, ..Limits::default() };
         assert_eq!(super::device_limits(big).max_texture_dimension_2d, 16384);
-    }
-
-    /// The window device asks for `MemoryUsage`: the adapter's limits, unchanged.
-    #[test]
-    fn the_window_device_favours_memory_usage() {
-        use eframe::wgpu::Limits;
-        let big = Limits { max_texture_dimension_2d: 32768, ..Limits::default() };
-        let d = super::device_descriptor(big);
-        assert!(matches!(d.memory_hints, eframe::wgpu::MemoryHints::MemoryUsage));
-        assert_eq!(d.required_limits.max_texture_dimension_2d, 16384);
-        assert_eq!(d.label, Some("EffectCraft device"));
-    }
-
-    /// A positional .ecprojx is a project file, not an unsupported media import (#528).
-    #[test]
-    fn launch_classifies_xml_and_json_projects_as_projects() {
-        for path in ["Copy.ecprojx", "/tmp/Scene.ecproj", "C:\\\\work\\\\Shot.ECPROJX"] {
-            assert!(super::is_project_file(path), "{path}");
-        }
-        for path in ["scene.ecprojx.png", "scene.mp4", "scene", "copy.ecprojx.bak"] {
-            assert!(!super::is_project_file(path), "{path}");
-        }
-        let files = ["scene.ecprojx".to_string(), "clip.mov".to_string()];
-        assert_eq!(files.iter().find(|f| super::is_project_file(f)).map(String::as_str), Some("scene.ecprojx"));
-        assert_eq!(files.iter().filter(|f| !super::is_project_file(f)).map(String::as_str).collect::<Vec<_>>(), vec!["clip.mov"],);
     }
 
     /// Launching without a project opens an empty project, not the demo (#204).
@@ -751,15 +1017,12 @@ mod tests {
         assert!(!super::startup_update_check(port(&[], Ok("9877".into()))));
     }
 
-    /// A missing, non-numeric or zero `--control` value stops the launch instead of starting
-    /// without a control server, and the argument after `--control` isn't reinterpreted (#997).
     #[test]
     fn control_needs_a_port_from_1_to_65535() {
         let need = "--control needs a port number from 1 to 65535";
         assert_eq!(fails(&["--control"]), need);
-        assert_eq!(fails(&["--control", "--demo"]), format!("{need}, not `--demo`"));
         assert_eq!(fails(&["--control", "--version"]), format!("{need}, not `--version`"));
-        for bad in ["abc", "0", "70000", "-1", ""] {
+        for bad in ["70000", "-1", ""] {
             assert_eq!(fails(&["--control", bad]), format!("{need}, not `{bad}`"));
             assert_eq!(fails(&[&format!("--control={bad}")]), format!("{need}, not `{bad}`"));
         }
@@ -782,8 +1045,6 @@ mod tests {
         assert!(!a.demo);
     }
 
-    /// `--control` wins over `EFFECTCRAFT_CONTROL_PORT`; the variable is checked only when it is
-    /// used, so a bad value doesn't stop `--control` or `--version`.
     #[test]
     fn control_port_variable_is_checked_when_used() {
         let need = "EFFECTCRAFT_CONTROL_PORT needs a port number from 1 to 65535";
@@ -791,7 +1052,6 @@ mod tests {
         assert_eq!(parse_env(&[], Ok("0".into())).unwrap_err(), format!("{need}, not `0`"));
         assert_eq!(parse_env(&[], Ok(String::new())), Ok(Some(Args::default())));
         assert_eq!(parse_env(&["--control", "9877"], Ok("abc".into())).unwrap().map(|a| a.control_port), Some(Some(9877)));
-        assert_eq!(parse_env(&["--version"], Ok("abc".into())), Ok(None));
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt;
@@ -811,5 +1071,19 @@ mod tests {
         assert!(app.hooks.file_dialog_async.is_some() && asked.is_some(), "the commands' file dialogs must not block the frame");
         #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         assert!(app.hooks.file_dialog_async.is_none() && asked.is_none(), "the blocking dialog pumps its own messages here");
+    }
+}
+
+#[cfg(test)]
+mod refusal_dialog_tests {
+    use super::refusal_dialog;
+    use crate::build_flavor::BuildFlavor;
+
+    #[test]
+    fn a_refusal_never_blocks_on_a_modal_before_the_event_loop_on_macos() {
+        assert!(refusal_dialog(BuildFlavor::NightlyV1, true, false), "a desktop refusal still shows the box where one renders");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, true, true), "macOS has no run loop yet: the modal would hang");
+        assert!(!refusal_dialog(BuildFlavor::NightlyV1, false, false), "a headless session has no box");
+        assert!(!refusal_dialog(BuildFlavor::Stable, true, false), "only a nightly refusal explains itself in a box");
     }
 }

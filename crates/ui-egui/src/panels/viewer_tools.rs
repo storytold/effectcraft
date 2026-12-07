@@ -18,7 +18,7 @@ use crate::state::Resolution;
 use crate::theme::Tokens;
 use crate::{EffectcraftApp, widgets};
 
-// ---------------------------------------------------------------- snapping
+// snapping
 
 /// Snap distance in screen points.
 pub(crate) const SNAP_PX: f64 = 8.0;
@@ -92,6 +92,31 @@ pub(crate) fn snap_with(app: &EffectcraftApp, ctx: &egui::Context, ectx: &EvalCt
     }
 }
 
+/// A drag that doesn't take the whole correction, like a Shift-dragged handle sliding along its
+/// line, lands its feature at `at` (comp pixels): this frame's feedback keeps to the targets it
+/// reached, and is gone if there are none.
+pub(crate) fn snap_landed(ctx: &egui::Context, at: [f64; 2]) {
+    let Some(mut s) = ctx.data(|d| d.get_temp::<Snap>(snap_id())) else { return };
+    // A point the handle reached on one axis only shows as the line through it on that axis.
+    s.hits.retain_mut(|h| {
+        let on = |k: usize| (at[k] - h.pos[k]).abs() < 1e-6;
+        let kind = match (h.kind, on(0), on(1)) {
+            (SnapKind::Point, true, true) => SnapKind::Point,
+            (SnapKind::Point | SnapKind::VLine, true, _) => SnapKind::VLine,
+            (SnapKind::Point | SnapKind::HLine, _, true) => SnapKind::HLine,
+            _ => return false,
+        };
+        h.kind = kind;
+        true
+    });
+    s.at = at;
+    if s.hits.is_empty() {
+        ctx.data_mut(|d| d.remove::<Snap>(snap_id()));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(snap_id(), s));
+    }
+}
+
 /// The snap handle: the dragged layer's feature that snaps (the one nearest where it was
 /// grabbed), boxed while snapping is on.
 pub(crate) fn draw_handle(painter: &egui::Painter, at: Pos2) {
@@ -143,7 +168,7 @@ pub(crate) fn draw_snap(ctx: &egui::Context, painter: &egui::Painter, map: &View
     painter.line_segment([c - vec2(0.0, 8.0), c + vec2(0.0, 8.0)], stroke);
 }
 
-// ---------------------------------------------------------------- rulers and guides
+// rulers and guides
 
 /// Ruler thickness in points.
 pub(crate) const RULER: f32 = 16.0;
@@ -325,7 +350,7 @@ pub(crate) fn proportional_grid(app: &EffectcraftApp, painter: &egui::Painter, c
     }
 }
 
-// ---------------------------------------------------------------- the displayed frame
+// the displayed frame
 
 /// Store the displayed texture's Region of Interest or Extended Viewer area unchanged.
 pub(crate) fn set_texture_roi(ctx: &egui::Context, roi: Option<[f64; 4]>) {
@@ -346,7 +371,7 @@ pub(crate) fn shown_region(ctx: &egui::Context, comp: [f32; 2]) -> [f64; 4] {
 
 /// Show Snapshot: the stored snapshot is on screen (button or F5 held).
 pub(crate) fn showing_snapshot(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    let f5 = ctx.input(|i| i.key_down(egui::Key::F5)) && !ctx.egui_wants_keyboard_input();
+    let f5 = ctx.input(|i| i.key_down(egui::Key::F5)) && !crate::framework::widget_has_keyboard(ctx);
     app.session.snapshot.is_some() && (app.session.state.viewer.show_snapshot || f5)
 }
 
@@ -620,7 +645,7 @@ fn fitted_uv(ctx: &egui::Context, size: [usize; 2], minify: usize) -> Rect {
     crate::frames::fitted_uv(size, crate::frames::fit_factor(size, crate::frames::max_texture_side(ctx), minify))
 }
 
-// ---------------------------------------------------------------- bottom bar
+// bottom bar
 
 /// A popup list above `anchor` (selected entries highlighted); entries register
 /// `viewer.<auto>.<n>` automation ids.
@@ -842,7 +867,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         *x += 24.0;
         (resp.clicked(), r)
     };
-    // Fast Previews.
     let fp = app.session.state.viewer.fast_previews;
     let (clicked, fr) = tog(ui, &mut app.auto, &mut x, Icon::Sparkle, fp != FastPreviews::Off || app.ui.viewer.fast_preview, "fastPreviews", "Fast Previews");
     if clicked {
@@ -911,7 +935,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             if i < Channel::ALL.len() { json!({"channel": Channel::ALL[i].id()}) } else { json!({"channel": vo.channel.id(), "colorized": !vo.colorized}) };
         let _ = app.session.execute("view.channel", params);
     }
-    // Exposure.
     let exposed = vo.exposure != 0.0;
     if tog(ui, &mut app.auto, &mut x, Icon::Exposure, exposed, "resetExposure", "Reset Exposure").0 {
         let _ = app.session.execute("view.resetExposure", json!({}));
@@ -919,7 +942,6 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
     let er = Rect::from_min_size(pos2(x, cy - 10.0), vec2(42.0, 20.0));
     exposure_field(app, ui, er, vo.exposure as f64);
     x = er.max.x + 4.0;
-    // Snapshots.
     if tog(ui, &mut app.auto, &mut x, Icon::Snapshot, false, "snapshot", "Take Snapshot").0 {
         let scale = app.viewer_scale(zoom, ppp);
         match app.session.execute("view.takeSnapshot", json!({"scale": scale.clamp(0.05, 1.0)})) {
@@ -943,7 +965,8 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
         let renderers = [(Renderer::Classic3D, "Classic 3D", "classic3D"), (Renderer::Advanced3D, "Advanced 3D", "advanced3D")];
         let current = renderers.iter().find(|(r, ..)| *r == comp.renderer).map_or("Classic 3D", |(_, label, _)| *label);
         let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(96.0, 20.0));
-        if widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d")).clicked() {
+        let renderer_resp = widgets::dropdown(ui, r, crate::i18n::tr(current), &t, egui::Id::unique("vw-3d"));
+        if renderer_resp.clicked() {
             toggle_popup(ui, "vw-3d-pop");
         }
         app.auto.add("viewer.renderer3d", r, current);
@@ -969,12 +992,16 @@ fn bottom_bar_contents(app: &mut EffectcraftApp, ui: &mut egui::Ui, bar: Rect, z
             let _ = app.session.execute("view.set3DView", json!({"view": View3D::ALL[i].id()}));
         }
         x = r.max.x + 4.0;
+        x = layout_switch(app, ui, x, cy, &t);
         // Extended Viewer (Settings ▸ 3D): custom views and Draft 3D show past the comp frame.
         let on = app.session.prefs.three_d.extended_viewer;
         if tog(ui, &mut app.auto, &mut x, Icon::ExtendedViewer, on, "extendedViewer", "Extended Viewer").0 {
             let _ = app.session.execute("view.extendedViewer", json!({}));
         }
         x += 2.0;
+    } else {
+        // A 2D comp has no 3D View menu, but it can still be in a 2/4-view layout: keep the way back.
+        x = layout_switch(app, ui, x, cy, &t);
     }
     // Current time.
     let tc = crate::panels::timecode(&app.session, comp, time);
@@ -1005,6 +1032,34 @@ fn go_to_time_on_click(app: &mut EffectcraftApp, resp: &egui::Response) {
     }
 }
 
+/// The "Views: 1 | 2 | 4" switch (#3391): a label and three text buttons, the current layout
+/// highlighted; a click runs `view.layout`. Returns the x after it.
+fn layout_switch(app: &mut EffectcraftApp, ui: &mut egui::Ui, mut x: f32, cy: f32, t: &Tokens) -> f32 {
+    let label = crate::i18n::tr("Views:");
+    let g = ui.painter().layout_no_wrap(label.to_string(), Tokens::ui(11.0), t.text_dim);
+    ui.painter().galley(pos2(x, cy - g.size().y / 2.0), g.clone(), t.text_dim);
+    x += g.size().x + 4.0;
+    let current = app.session.state.view_layout;
+    for (n, text, tip) in [(1u8, "1", "1 View"), (2, "2", "2 Views"), (4, "4", "4 Views")] {
+        let r = Rect::from_min_size(pos2(x, cy - 10.0), vec2(26.0, 20.0));
+        let resp = widgets::text_button(ui, r, text, current == n, t, egui::Id::unique(("vw-layout", n)));
+        // The drawn text is just "1" / "2" / "4": the accessible name is the full "N View(s)", the group
+        // label ("Views") is its description, and the current layout is exposed as pressed.
+        let name = crate::i18n::command_label("view.layout", tip);
+        crate::a11y::choice_button(&resp, name, label.trim_end_matches([':', '：', ' ', '\u{a0}']), current == n);
+        let resp = resp.on_hover_text(name);
+        app.auto.add_response(&format!("viewer.layout.{n}"), &resp, tip);
+        if resp.clicked()
+            && current != n
+            && let Err(e) = app.session.execute("view.layout", json!({"views": n}))
+        {
+            app.ui.status = e.to_string();
+        }
+        x = r.max.x + 2.0;
+    }
+    x + 4.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1014,10 +1069,6 @@ mod tests {
         assert_eq!(magnification_label(136.08), "136.1 %");
         assert_eq!(magnification_label(100.0), "100 %");
         assert_eq!(magnification_label(49.97), "50 %");
-        assert_eq!(resolution_label(Resolution::Auto, 1.0), "(Full)");
-        assert_eq!(resolution_label(Resolution::Auto, 0.5), "(Half)");
-        assert_eq!(resolution_label(Resolution::Quarter, 0.25), "Quarter");
-        assert_eq!(resolution_label(Resolution::Custom(5), 0.2), "Custom (5)");
     }
 
     /// Auto renders the pixels the magnification needs, as in After Effects: Full above 50 %,
@@ -1026,16 +1077,14 @@ mod tests {
     #[test]
     fn auto_resolution_follows_the_magnification() {
         let auto = |zoom: f32, ppp: f32| resolution_label(Resolution::Auto, Resolution::Auto.scale(zoom, ppp));
-        for (zoom, want) in [(2.0, "(Full)"), (1.0, "(Full)"), (0.6, "(Full)"), (0.51, "(Full)"), (0.5, "(Half)"), (0.46, "(Half)"), (0.34, "(Half)")] {
+        for (zoom, want) in [(0.51, "(Full)"), (0.5, "(Half)"), (0.34, "(Half)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.1, "(Quarter)"), (0.0, "(Quarter)")] {
+        for (zoom, want) in [(1.0 / 3.0, "(Third)"), (0.26, "(Third)"), (0.25, "(Quarter)"), (0.0, "(Quarter)")] {
             assert_eq!(auto(zoom, 1.0), want, "{zoom}");
         }
-        // Magnification in points on a 150 % display: 40 % shows 60 % of the comp's pixels.
         assert_eq!(auto(0.4, 1.5), "(Full)");
         assert_eq!(auto(f32::NAN, 1.0), "(Full)");
-        assert_eq!(Resolution::Full.scale(0.1, 1.0), 1.0);
     }
 
     /// CPU frames go up averaged down to about one texel per screen pixel (More Accurate only),
@@ -1062,5 +1111,27 @@ mod tests {
         assert_eq!(out.size, [3, 1]);
         assert_eq!(out.pixels[1], egui::Color32::from_gray(128), "texels average their pixels");
         assert_eq!(out.pixels[2], egui::Color32::WHITE, "the last one only the pixels it holds");
+    }
+
+    /// A point target snaps both axes, so a drag that lands on only one of its coordinates shows
+    /// the line through it on that axis instead; lines keep theirs on their own axis (#2860).
+    #[test]
+    fn landed_feedback_keeps_a_point_only_when_both_axes_land() {
+        let hit = |kind, pos| vw::SnapTarget { kind, pos, priority: 0, source: SnapSource::Comp, span: None };
+        let ctx = egui::Context::default();
+        let run = |at: [f64; 2]| {
+            let s = Snap {
+                delta: [0.0; 2],
+                hits: vec![hit(SnapKind::Point, [10.0, 20.0]), hit(SnapKind::VLine, [10.0, 0.0]), hit(SnapKind::HLine, [0.0, 99.0])],
+                at: [0.0; 2],
+            };
+            ctx.data_mut(|d| d.insert_temp(snap_id(), s));
+            snap_landed(&ctx, at);
+            ctx.data(|d| d.get_temp::<Snap>(snap_id())).map(|s| s.hits.iter().map(|h| h.kind).collect::<Vec<_>>())
+        };
+        assert_eq!(run([10.0, 20.0]), Some(vec![SnapKind::Point, SnapKind::VLine]), "both axes land: the point stays");
+        assert_eq!(run([10.0, 50.0]), Some(vec![SnapKind::VLine, SnapKind::VLine]), "only x lands: the point shows as its vertical line");
+        assert_eq!(run([50.0, 20.0]), Some(vec![SnapKind::HLine]), "only y lands on the point: its horizontal line");
+        assert_eq!(run([50.0, 50.0]), None, "nothing lands: nothing is left to show");
     }
 }

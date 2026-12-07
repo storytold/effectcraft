@@ -6,15 +6,9 @@ use effectcraft_project::{ItemId, LayerId};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
+use super::out_dir;
 use crate::Session;
 use crate::render::RenderOpts;
-
-fn out_dir(name: &str) -> std::path::PathBuf {
-    let d = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/test-out").join(name);
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
 
 /// A "Card" comp (64×64): a white solid with a Fill effect (red) and a text layer; its Fill
 /// colour, opacity and text are exposed. Returns (session, card comp, solid layer).
@@ -365,6 +359,35 @@ fn media_replacement_swaps_footage_per_instance() {
     assert_eq!(s.execute("essential.instance", json!({"layer": inst})).unwrap()["controls"][0]["type"], "media");
     s.execute("essential.revert", json!({"layer": inst})).unwrap();
     assert!(center(&s, main)[0] > 0.99);
+}
+
+/// #4129: media only an instance's override names is in use, so cleaning the project keeps it.
+#[test]
+fn cleaning_the_project_keeps_replacement_media() {
+    for command in ["file.reduceProject", "file.removeUnusedFootage"] {
+        let mut s = Session::default();
+        let foot = |s: &mut Session| ItemId(s.execute("file.importPlaceholder", json!({})).unwrap()["item"].as_u64().unwrap());
+        let (default, replacement, unused) = (foot(&mut s), foot(&mut s), foot(&mut s));
+        s.execute("comp.new", json!({"name": "Slot", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+        let slot = s.active_comp_id().unwrap();
+        let clip = s.execute("layer.addItem", json!({"item": default.0})).unwrap()["layer"].as_u64().unwrap();
+        let media = s.execute("essential.addMedia", json!({"layer": clip})).unwrap()["control"].as_u64().unwrap();
+        s.execute("comp.new", json!({"name": "Main", "width": 16, "height": 16, "frameRate": 30, "duration": 1})).unwrap();
+        let main = s.active_comp_id().unwrap();
+        let instance = s.execute("layer.addItem", json!({"item": slot.0})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("essential.set", json!({"layer": instance, "control": media, "item": replacement.0})).unwrap();
+        s.state.project_selection = vec![main];
+        s.execute(command, json!({})).unwrap();
+        for (what, item, kept) in [("default", default, true), ("replacement", replacement, true), ("unused", unused, false)] {
+            assert_eq!(s.project.item(item).is_some(), kept, "{command}: {what}");
+        }
+        // Reverted, nothing uses the replacement any more.
+        s.execute("essential.revert", json!({"layer": instance})).unwrap();
+        s.state.project_selection = vec![main];
+        s.execute(command, json!({})).unwrap();
+        assert!(s.project.item(replacement).is_none(), "{command}: reverted");
+        assert!(s.project.item(default).is_some(), "{command}: default");
+    }
 }
 
 /// #1747: a collapsed precomp with an Essential Property override must keep drawing its nested

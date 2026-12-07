@@ -19,13 +19,13 @@ use std::sync::{Arc, Mutex};
 use effectcraft_effects::warp_stab::{self, ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
-use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
 use serde::Serialize;
 
 use crate::analysis::frames_key;
+use crate::analysis::roto::str_of;
 use crate::tracking::lock;
 use crate::{Event, Session};
 
@@ -96,19 +96,14 @@ pub(crate) struct WarpWork {
     pub effect_index: usize,
     pub size: [f64; 2],
     pub detailed: bool,
+    /// Fast Analysis was on.
+    pub fast: bool,
     /// Comp times of the analysed frames.
     pub times: Vec<Tick>,
 }
 
 fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
-}
-
-fn str_of(g: &PropGroup, m: &str) -> String {
-    match g.get(m).map(|p| &p.value) {
-        Some(Value::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
 }
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
@@ -148,18 +143,6 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
-/// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
-    if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
-        let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
-    }
-    Some((Arc::new(buf.img.clone()), buf.offset))
-}
-
 async fn run_work(w: WarpWork, shared: &WarpShared) {
     let t0 = web_time::Instant::now();
     // A browser job worker's GPU (deferred readbacks): frames render in passes.
@@ -179,13 +162,13 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
     let ctx0 = EvalCtx::new(&w.project, w.comp, comp, Tick::ZERO);
     let ctx0 = EvalCtx { expr: w.expr.as_deref(), ..ctx0 };
     let ctx0 = &ctx0;
-    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
+    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| super::camera_track::input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
     {
         let mut s = lock(&shared.state);
         s.step = 1;
         s.total = w.times.len() as u64;
     }
-    let mut an = Analyzer::new(w.size, AnalyzeOpts { detailed: w.detailed });
+    let mut an = Analyzer::new(w.size, AnalyzeOpts { detailed: w.detailed, fast: w.fast });
     let mut next = frame_at(w.times[0]).await;
     for k in 0..w.times.len() {
         if shared.cancel.load(Ordering::Relaxed) {
@@ -292,6 +275,7 @@ impl Session {
         }
         let size = effectcraft_render::effect_bounds(&self.project, c, l).0;
         let detailed = g.prop("advanced/detailedAnalysis").is_some_and(|p| p.value.as_bool());
+        let fast = g.prop("advanced/fastAnalysis").is_some_and(|p| p.value.as_bool());
         let n = times.len();
         let work = WarpWork {
             project: self.project.clone(),
@@ -303,6 +287,7 @@ impl Session {
             effect_index: index,
             size,
             detailed,
+            fast,
             times,
         };
         let key = frames_key::analysis_key(&self.project, comp, l, effect);
@@ -347,7 +332,7 @@ impl Session {
         let st = job.progress();
         let result = lock(&job.shared.result).take();
         match (result, &st.error) {
-            (Some(a), None) if !st.cancelled => {
+            (Some(a), None) if !st.cancelled && !job.shared.cancel.load(Ordering::Relaxed) => {
                 let json = a.to_json();
                 let (cid, lid, uid, key) = (job.comp, job.layer, job.effect, job.key.clone());
                 let r = self.edit("Warp Stabilizer Analysis", None, |p, _| {

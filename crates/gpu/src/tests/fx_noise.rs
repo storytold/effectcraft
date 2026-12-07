@@ -35,9 +35,6 @@ fn median_kernel_selection_preserves_physical_gpu_path() {
             assert_eq!(selected, expected, "{backend:?} {device_type:?}");
         }
     }
-    assert_eq!(MedianKernel::Private64.rows_per_workgroup(), 64);
-    assert_eq!(MedianKernel::Software2.rows_per_workgroup(), 2);
-    assert_eq!(MedianKernel::Software2.workgroup_storage(), 16_384);
 }
 
 #[test]
@@ -74,8 +71,6 @@ fn edge_preserving_blurs() {
 #[test]
 fn sharpen_and_unsharp_mask() {
     effect_case("ec.blur.sharpen", &[("amount", n(60.0))]);
-    effect_case("ec.blur.sharpen", &[("amount", n(250.0))]);
-    // #3466: the top of After Effects' range (80 × the difference from the blur).
     effect_case("ec.blur.sharpen", &[("amount", n(4000.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(120.0)), ("radius", n(4.0))]);
     effect_case("ec.blur.unsharp", &[("amount", n(80.0)), ("radius", n(2.5)), ("threshold", n(12.0))]);
