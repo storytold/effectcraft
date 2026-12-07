@@ -91,23 +91,26 @@ fn to_frame(m: &FrameMask, size: (usize, usize)) -> Result<TrackedFrame> {
 }
 
 /// Hand one finished frame to the host. When the host has cancelled, the tracker is told to stop and the frame
-/// is not delivered: the caller asked to stop, so nothing more reaches it. A frame that cannot be converted
-/// stops the tracker too, and its error is kept in `failure`.
+/// is not delivered: the caller asked to stop, so nothing more reaches it. The host is asked before the frame
+/// is converted (so no work is spent on it) and again right before delivery, because the conversion takes
+/// time during which the host can cancel. A frame that cannot be converted stops the tracker too, and its
+/// error is kept in `failure`, whatever the host did meanwhile.
 fn emit_frame(
     m: FrameMask,
     first: i64,
     size: (usize, usize),
-    host_cancelled: bool,
+    host_cancelled: &dyn Fn() -> bool,
     flag: &Cancel,
     failure: &mut Option<Error>,
     out: &mut dyn FnMut(usize, i64, TrackedFrame),
 ) {
-    if host_cancelled {
+    if host_cancelled() {
         flag.cancel();
         return;
     }
     let oi = (m.object.0 as usize).saturating_sub(1);
     match to_frame(&m, size) {
+        Ok(_) if host_cancelled() => flag.cancel(),
         Ok(t) => out(oi, first + m.frame as i64, t),
         Err(e) => {
             failure.get_or_insert(e);
@@ -205,7 +208,7 @@ impl Sam2Mask {
         let mut failure: Option<Error> = None;
         let mut emit = |m: FrameMask| {
             let size = sizes.borrow().get(&m.frame).copied().unwrap_or((0, 0));
-            emit_frame(m, req.first, size, cancel(), &flag, &mut failure, out);
+            emit_frame(m, req.first, size, cancel, &flag, &mut failure, out);
         };
         // One pass each way over all the objects, frame by frame, so the host can finish a frame (and
         // let go of its masks) as soon as every object has it, however far apart the prompts are.
@@ -308,14 +311,49 @@ mod tests {
     fn a_frame_finished_after_the_host_cancelled_is_not_delivered() {
         let (flag, mut failure, mut delivered) = (Cancel::new(), None, vec![]);
         let mut out = |o: usize, f: i64, _t: TrackedFrame| delivered.push((o, f));
-        emit_frame(finished(3), 10, (8, 6), false, &flag, &mut failure, &mut out);
+        emit_frame(finished(3), 10, (8, 6), &|| false, &flag, &mut failure, &mut out);
         assert!(!flag.is_cancelled());
-        emit_frame(finished(4), 10, (8, 6), true, &flag, &mut failure, &mut out);
+        emit_frame(finished(4), 10, (8, 6), &|| true, &flag, &mut failure, &mut out);
         assert!(flag.is_cancelled() && failure.is_none());
         assert_eq!(delivered, vec![(1, 13)], "only the frame finished before the cancel reaches the host");
         // the passes ended normally right after that undelivered frame: the run is still reported as cancelled
         assert_eq!(run_result(None, Ok(()), &flag), Err(Error::Cancelled));
         assert_eq!(run_result(None, Ok(()), &Cancel::new()), Ok(()));
+    }
+
+    /// The host cancels while the finished frame is being converted (the first question is still "no", the
+    /// second one, right before delivery, is "yes"): the frame is not delivered and the run is cancelled.
+    #[test]
+    fn a_cancel_during_the_frame_conversion_stops_delivery_and_ends_the_run_cancelled() {
+        let (flag, mut failure, mut delivered) = (Cancel::new(), None, vec![]);
+        let asked = std::cell::Cell::new(0usize);
+        let cancel_after_the_first_question = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let mut out = |o: usize, f: i64, _t: TrackedFrame| delivered.push((o, f));
+        emit_frame(finished(5), 10, (8, 6), &cancel_after_the_first_question, &flag, &mut failure, &mut out);
+        assert_eq!(asked.get(), 2, "asked before the conversion and again right before delivery");
+        assert!(delivered.is_empty(), "the last frame must not reach a host that cancelled during its conversion");
+        assert!(flag.is_cancelled() && failure.is_none());
+        assert_eq!(run_result(failure, Ok(()), &flag), Err(Error::Cancelled));
+    }
+
+    /// A frame that cannot be converted is a failure, not a cancellation: the host is not asked again after
+    /// the failed conversion, and the run reports the conversion error.
+    #[test]
+    fn a_frame_that_cannot_be_converted_is_reported_as_the_error_not_as_a_cancel() {
+        let (flag, mut failure) = (Cancel::new(), None);
+        let asked = std::cell::Cell::new(0usize);
+        let host_cancelled = || {
+            asked.set(asked.get() + 1);
+            asked.get() > 1
+        };
+        let mut out = |_: usize, _: i64, _: TrackedFrame| panic!("a frame that failed to convert must not be delivered");
+        emit_frame(finished(6), 10, (0, 0), &host_cancelled, &flag, &mut failure, &mut out);
+        assert_eq!(asked.get(), 1, "the failed conversion ends the frame before any delivery check");
+        assert!(flag.is_cancelled(), "the tracker is told to stop");
+        assert!(matches!(run_result(failure, Ok(()), &flag), Err(Error::Compute(_))));
     }
 
     #[test]
