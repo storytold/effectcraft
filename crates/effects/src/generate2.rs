@@ -12,26 +12,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Px;
 use rayon::prelude::*;
 
-use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::util::{Plane, Rng, gauss_plane, hash1, layer_rect, lerp3, map_xy, over, smoothstep, unpremul};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, pt, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Generate", params, render, gpu: false, float: true }
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-/// Premultiplied "over": `src` on top of `dst`.
-#[inline]
-fn over(dst: Px, src: Px) -> Px {
-    let k = 1.0 - src[3];
-    [src[0] + dst[0] * k, src[1] + dst[1] * k, src[2] + dst[2] * k, src[3] + dst[3] * k]
 }
 
 /// Add light (straight rgb `l`, coverage `la`) onto a premultiplied pixel.
@@ -40,8 +25,6 @@ fn add_light(px: Px, l: [f32; 3], la: f32) -> Px {
     let la = la.clamp(0.0, 1.0);
     [px[0] + l[0], px[1] + l[1], px[2] + l[2], (px[3] + la * (1.0 - px[3])).clamp(0.0, 1.0)]
 }
-
-// ---------------------------------------------------------------- Cell Pattern
 
 /// Cell Pattern options. The HQ variants share the shaping of their standard counterparts but
 /// search a wider neighbourhood of cells (no artefacts at high Disperse) and anti-alias the
@@ -176,8 +159,6 @@ fn cell_pattern(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Ellipse
-
 fn ellipse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
     let rx = (ctx.params.f("width") * b.scale * 0.5).max(0.5);
@@ -205,8 +186,6 @@ fn ellipse(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Lens Flare
 
 /// A Lens Flare ghost: position along the flare axis, radius (fraction of the diagonal), colour,
 /// strength, ring or disc.
@@ -285,8 +264,6 @@ fn lens_flare(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Beam
-
 fn beam(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let s = b.to_px(ctx.params.v2("startPoint"));
     let e = b.to_px(ctx.params.v2("endPoint"));
@@ -328,7 +305,7 @@ fn beam(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Radio Waves
+// Radio Waves
 
 /// Distance from `p` (relative to the wave centre) to a closed outline `pts`, measured along
 /// the ray from the centre and corrected to the edge normal.
@@ -684,8 +661,6 @@ fn radio_waves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Advanced Lightning
-
 /// A bolt segment of Advanced Lightning: start, end (buffer px) and intensity.
 pub type BoltSeg = ((f64, f64), (f64, f64), f32);
 type Seg = BoltSeg;
@@ -928,7 +903,7 @@ fn advanced_lightning(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Light Rays / Burst
+// Light Rays / Burst
 
 const RAY_STEPS: usize = 32;
 
@@ -1049,8 +1024,6 @@ fn light_burst(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Light Sweep
 
 fn light_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));

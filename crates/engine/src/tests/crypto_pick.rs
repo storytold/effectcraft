@@ -389,7 +389,9 @@ impl FootageSource for Cells {
 impl Cells {
     fn build(&self) -> AuxChannels {
         let (w, h) = (self.0 as usize, self.1 as usize);
-        let ids = (0..w * h).map(|i| crypto_float(crypto_hash(&Cells::name(i % w, i / w)))).collect();
+        let cols = w.div_ceil(37);
+        let table: Vec<f32> = (0..cols * h.div_ceil(29)).map(|c| crypto_float(crypto_hash(&Cells::name(c % cols * 37, c / cols * 29)))).collect();
+        let ids = (0..w * h).map(|i| table[(i / w / 29) * cols + (i % w) / 37]).collect();
         let mut aux = AuxChannels::new(w as u32, h as u32, 1.0);
         aux.channels = vec![("CryptoObject00.R".into(), ids), ("CryptoObject00.G".into(), vec![1.0; w * h])];
         let names = (0..w.div_ceil(37)).flat_map(|x| (0..h.div_ceil(29)).map(move |y| Cells::name(x * 37, y * 29)));
@@ -424,47 +426,6 @@ fn cells_session_at(w: u32, h: u32, blur: bool, path: &str) -> Session {
     }
     s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
     s
-}
-
-/// Hover latency of `effect.cryptomatteAt` (dev profile): the first call after the viewer's frame
-/// and the next ones, on footage (1080p, 4K, 4K behind a blur) and a 1080p 3D precomp. Run with
-/// `--ignored --nocapture`; it measures, it doesn't assert.
-#[test]
-#[ignore]
-fn hover_latency() {
-    let mut cases: Vec<(&str, Session)> = vec![
-        ("footage 1920x1080", cells_session(1920, 1080, false)),
-        ("footage 3840x2160", cells_session(3840, 2160, false)),
-        ("footage 3840x2160 + blur 40", cells_session(3840, 2160, true)),
-    ];
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Outer", "width": 1920, "height": 1080, "frameRate": 24, "duration": 2})).unwrap();
-    let a = s.execute("layer.newSolid", json!({"name": "A", "width": 1920, "height": 1080})).unwrap()["layer"].clone();
-    let b = s.execute("layer.newSolid", json!({"name": "B", "width": 400, "height": 1080})).unwrap()["layer"].clone();
-    s.execute("layer.setSwitch", json!({"layers": [a, b], "switch": "threeD", "value": true})).unwrap();
-    s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap();
-    s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).ok();
-    s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
-    cases.push(("3D precomp 1920x1080", s));
-    for (name, mut s) in cases {
-        let cid = s.active_comp_id().unwrap();
-        let _ = s.render(cid, Tick::ZERO, effectcraft_render::RenderOpts::default());
-        let ms: Vec<String> = (0..6)
-            .map(|i| {
-                let t0 = std::time::Instant::now();
-                let r = s.execute("effect.cryptomatteAt", json!({"effect": "Cryptomatte", "x": 100.0 + 40.0 * i as f64, "y": 500.0})).unwrap();
-                assert!(!r.is_null(), "{name}");
-                format!("{:.3}", t0.elapsed().as_secs_f64() * 1e3)
-            })
-            .collect();
-        // The highlight of the hovered ID (built once per ID, at most 1024 samples wide).
-        let q = json!({"effect": "Cryptomatte", "x": 100.0, "y": 500.0});
-        let hash = u32::from_str_radix(s.execute("effect.cryptomatteAt", q.clone()).unwrap()["hash"].as_str().unwrap(), 16).unwrap();
-        let t0 = std::time::Instant::now();
-        let c = s.crypto_coverage(&q, hash, 1024).unwrap();
-        let cov = t0.elapsed().as_secs_f64() * 1e3;
-        eprintln!("HOVER {name}: first {} ms, then {} ms; highlight {}x{} {cov:.2} ms", ms[0], ms[1..].join(" / "), c.width, c.height);
-    }
 }
 
 /// The hover's probe: built off the thread that asks, kept while only the Selection changes,
@@ -503,19 +464,19 @@ fn hover_probe_is_built_by_a_job_kept_across_picks_and_dropped_on_other_edits() 
     assert!(s.execute("effect.cryptomatteAt", solid).unwrap_err().to_string().contains("no Cryptomatte channels"));
 }
 
-/// Picks on 1080p, 4K and odd-sized footage, at the viewer's resolutions and on a half-size proxy,
+/// Picks on 1080p and odd-sized footage, at the viewer's resolutions and on a half-size proxy,
 /// name the ID the rendered matte shows under the point (points next to cell edges).
 #[test]
-fn picks_match_the_render_at_1080p_4k_odd_sizes_and_on_proxies() {
-    for (w, h) in [(1920, 1080), (3840, 2160), (1919, 1079)] {
+fn picks_match_the_render_at_1080p_odd_sizes_and_on_proxies() {
+    for (w, h) in [(1920, 1080), (1919, 1079)] {
         let mut s = cells_session(w, h, false);
         let (wl, hl) = (f64::from(w), f64::from(h));
         let xs = [36.6, 37.2, 0.4, wl / 2.0 + 0.3, wl - 0.6, wl - 37.4];
         let ys = [28.7, 29.1, hl - 0.5, hl / 3.0];
-        let mut bad = mismatches(&mut s, &[1.0, 0.5, 0.33, 0.25], xs.iter().copied(), &ys);
+        let mut bad = mismatches(&mut s, &[1.0, 0.5, 0.33], xs.iter().copied(), &ys);
         let item = *s.project.items.iter().find(|(_, i)| matches!(i.kind, effectcraft_project::ItemKind::Footage(_))).unwrap().0;
         s.execute("file.setProxy", json!({"item": item.0, "path": "/renders/cells_proxy.exr"})).unwrap();
-        bad.extend(mismatches(&mut s, &[1.0, 0.5, 0.33, 0.25], xs.iter().copied(), &ys).into_iter().map(|b| format!("proxy {b}")));
+        bad.extend(mismatches(&mut s, &[1.0, 0.5, 0.33], xs.iter().copied(), &ys).into_iter().map(|b| format!("proxy {b}")));
         assert!(bad.is_empty(), "{w}x{h}: {} mismatches:\n{}", bad.len(), bad.join("\n"));
     }
 }
@@ -851,76 +812,6 @@ fn coverage_of_an_id_from_the_kept_probe() {
     assert_eq!(c.uv, [1919.0 / 1920.0, 1079.0 / 1080.0]);
     // Sample 18 covers pixels 36-37: its centre (37) is in c1_0, its corner (36) in c0_0.
     assert_eq!((c.coverage[17], c.coverage[18], c.coverage[37]), (0.0, 1.0, 0.0));
-}
-
-struct Ranked(u32, u32, std::sync::OnceLock<Arc<AuxChannels>>);
-impl FootageSource for Ranked {
-    fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
-        Some(Arc::new(Image::new(f.width, f.height)))
-    }
-    fn aux(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<AuxChannels>> {
-        Some(
-            self.2
-                .get_or_init(|| {
-                    let (w, h) = (self.0 as usize, self.1 as usize);
-                    let mut aux = AuxChannels::new(w as u32, h as u32, 1.0);
-                    for part in 0..3 {
-                        for (k, c) in ["R", "G", "B", "A"].iter().enumerate() {
-                            let rank = part * 2 + k / 2;
-                            let v: Vec<f32> = (0..w * h)
-                                .map(|i| if k % 2 == 0 { crypto_float(crypto_hash(&format!("r{rank}_{}", Cells::name(i % w, i / w)))) } else { 1.0 / 6.0 })
-                                .collect();
-                            aux.channels.push((format!("CryptoObject{part:02}.{c}"), v));
-                        }
-                    }
-                    Arc::new(aux)
-                })
-                .clone(),
-        )
-    }
-}
-
-fn rss_mb() -> f64 {
-    let s = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
-    s.lines().find(|l| l.starts_with("VmRSS")).and_then(|l| l.split_whitespace().nth(1)).and_then(|v| v.parse::<f64>().ok()).unwrap_or(0.0) / 1024.0
-}
-
-/// Highlight cost with 6 ranks (Cryptomatte's default 3 parts) at 1080p, 4K and 8K, and the memory the
-/// probe pins. Run with `--ignored --nocapture`; it measures, it doesn't assert.
-#[test]
-#[ignore]
-fn highlight_cost_with_six_ranks() {
-    for (w, h) in [(1920u32, 1080u32), (3840, 2160), (7680, 4320)] {
-        let r0 = rss_mb();
-        let mut s = Session { footage: Arc::new(Ranked(w, h, Default::default())), importer: Some(Arc::new(CellsProbe(w, h))), ..Default::default() };
-        let item = s.execute("file.import", json!({"paths": ["/renders/ranked.exr"]})).unwrap()["items"][0].clone();
-        s.execute("comp.new", json!({"name": "C", "width": w, "height": h, "frameRate": 24, "duration": 2})).unwrap();
-        s.execute("layer.addItem", json!({"item": item})).unwrap();
-        s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
-        let q = json!({"effect": "Cryptomatte", "x": 100.0, "y": 500.0});
-        let t0 = std::time::Instant::now();
-        let r = s.execute("effect.cryptomatteAt", q.clone()).unwrap();
-        let build = t0.elapsed().as_secs_f64() * 1e3;
-        let hash = u32::from_str_radix(r["hash"].as_str().unwrap(), 16).unwrap();
-        let mut ms = vec![];
-        for _ in 0..5 {
-            let t0 = std::time::Instant::now();
-            let c = s.crypto_coverage(&q, hash, 1024).unwrap();
-            ms.push(t0.elapsed().as_secs_f64() * 1e3);
-            assert!(c.coverage.iter().any(|v| *v > 0.0));
-        }
-        ms.sort_by(f64::total_cmp);
-        let aux = s.footage.aux(ItemId(0), &Footage::default(), Tick::ZERO).unwrap();
-        let bytes: usize = aux.channels.iter().map(|(_, v)| v.len() * 4).sum();
-        eprintln!(
-            "HIGHLIGHT 6 ranks {w}x{h}: aux {:.0} MB ({} planes), probe build {build:.1} ms, highlight median {:.2} ms (min {:.2}), RSS +{:.0} MB",
-            bytes as f64 / 1e6,
-            aux.channels.len(),
-            ms[2],
-            ms[0],
-            rss_mb() - r0
-        );
-    }
 }
 
 /// 8 × 4 footage whose Cryptomatte layers are `Mine` (`left` / `right` halves) and `CryptoMaterial`

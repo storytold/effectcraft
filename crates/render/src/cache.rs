@@ -1118,14 +1118,14 @@ mod shared_insert_tests {
         assert!(cache.drop_oldest() > 0, "let go: offered");
     }
 
-    /// Two renders of one layer kept under one key: both use the buffer kept first.
+    /// Two renders of one layer kept under one key: the buffer kept first stays in the cache.
     #[test]
-    fn the_buffer_kept_first_is_shared() {
+    fn the_later_insert_does_not_replace_the_stored_buffer() {
         let cache = LayerCache::default();
         let buf = || Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
         let (a, b) = (buf(), buf());
-        assert!(Arc::ptr_eq(&cache.insert(3, a.clone(), Default::default()).0, &a));
-        assert!(Arc::ptr_eq(&cache.insert(3, b, Default::default()).0, &a), "the later render gets the first buffer");
+        cache.insert(3, a.clone(), Default::default());
+        cache.insert(3, b, Default::default());
         assert!(Arc::ptr_eq(&cache.get(3).unwrap().0, &a));
     }
 

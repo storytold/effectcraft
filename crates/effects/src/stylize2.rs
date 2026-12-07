@@ -9,17 +9,13 @@ use rayon::prelude::*;
 
 use crate::noise::fbm;
 use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, layer_rect, lerp3, lerp4, morph_frac, premul, smoothstep, split, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Stylize", params, render, gpu: false, float: true }
 }
 
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---- Cartoon ----
+// Cartoon
 
 fn sobel(pl: &Plane) -> Plane {
     let mut out = Plane::new(pl.w, pl.h);
@@ -138,8 +134,6 @@ fn cartoon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Roughen Edges ----
-
 fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let kind = ctx.params.e("edgeType");
     let ec = ctx.params.color("edgeColor");
@@ -201,8 +195,6 @@ fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Scatter ----
-
 fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("amount") * b.scale;
     if amt <= 0.0 {
@@ -220,8 +212,6 @@ fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- Strobe Light ----
 
 /// The seed of Strobe Light's random flashes: the effect's own seed moved by Random Seed (0 keeps
 /// it, so projects from before Random Seed flash as they did).
@@ -271,8 +261,6 @@ fn strobe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Texturize ----
-
 fn texturize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("lightDirection").to_radians();
     let k = ctx.params.f("textureContrast") as f32;
@@ -296,8 +284,6 @@ fn texturize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- Brush Strokes ----
 
 fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("strokeAngle");
@@ -350,7 +336,7 @@ fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Kaleidoscope ----
+// Kaleidoscope
 
 fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
@@ -383,7 +369,7 @@ fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Edge Tile Repeat ----
+// Edge Tile Repeat
 
 #[inline]
 fn tile_coord(v: f64, size: f64) -> (i64, f64) {
@@ -461,8 +447,6 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     Buf { img: out, offset: [l, u], scale: s }
 }
 
-// ---- Motion Tile ----
-
 fn motion_tile(ctx: &EffectCtx, b: Buf) -> Buf {
     let s = b.scale;
     let (lw, lh) = (ctx.layer_size[0], ctx.layer_size[1]);
@@ -509,8 +493,6 @@ fn motion_tile(ctx: &EffectCtx, b: Buf) -> Buf {
     Buf { img: out, offset: noff, scale: s }
 }
 
-// ---- Color Emboss ----
-
 fn color_emboss(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("direction").to_radians();
     let relief = ctx.params.f("relief") * b.scale;
@@ -532,8 +514,6 @@ fn color_emboss(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- Vignette ----
 
 fn vignette(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("amount") as f32 / 100.0;
@@ -565,7 +545,7 @@ fn vignette(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Channel Threshold / RGB Threshold ----
+// Channel Threshold / RGB Threshold
 
 fn cc_threshold(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let t = ctx.params.f("threshold") as f32 / 255.0;
