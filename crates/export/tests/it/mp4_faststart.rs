@@ -37,8 +37,9 @@ fn top_level(bytes: &[u8]) -> Vec<([u8; 4], std::ops::Range<usize>)> {
 fn assert_fast_start(bytes: &[u8], frames: usize, audio: bool, length_prefixed: bool) {
     let boxes = top_level(bytes);
     let names: Vec<_> = boxes.iter().map(|(n, _)| String::from_utf8_lossy(n).into_owned()).collect();
-    assert_eq!(names, ["ftyp", "moov", "mdat"], "the index is in front of the media data");
-    let mdat = boxes[2].1.clone();
+    // The muxer's empty `free` padding box moves along with the media data.
+    assert_eq!(names, ["ftyp", "moov", "free", "mdat"], "the index is in front of the media data");
+    let mdat = boxes.iter().find(|(n, _)| n == b"mdat").expect("media data").1.clone();
 
     let file = isobmff::open(bytes.to_vec()).expect("the index parses");
     let video = file.track_of_kind(TrackKind::Video).expect("a video track");
