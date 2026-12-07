@@ -504,7 +504,11 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         audio_step(job, &mut mux, *at, || Ok(e.flush().into_iter().map(|au| (au, 1024)).collect()))?;
     }
     let t = Instant::now();
-    let finished = mux.finish().map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
+    // An MP4 puts its index (`moov`) in front of the media data, so a browser, a social-media
+    // upload or a chat app can start playing before the whole file is there. A MOV (ProRes,
+    // uncompressed) is edited rather than streamed and can be many times larger: it keeps the index last.
+    let finished = if brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() };
+    let finished = finished.map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
     finished?;
     let bytes = job.timed(Stage::Write, || file.finish())?;
