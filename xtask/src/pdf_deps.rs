@@ -33,7 +33,8 @@ fn validate(metadata: &Value) -> Result<(), String> {
             return Err(format!("{name}: expected exactly {version} from {source}"));
         }
     }
-    // craft-pdf's `fonts` feature is the dependency-free encoding tables.
+    // craft-pdf's `fonts` feature has no dependencies: it adds the single-byte encoding tables
+    // and the Standard-14 font metrics, no font files or CMaps.
     for (name, allowed) in [("craft-pdf", &["fonts", "read"][..]), ("craft-ps", &["read"]), ("hayro-syntax", &["std"])] {
         let package = packages.iter().find(|p| p["name"] == name).ok_or_else(|| format!("missing {name}"))?;
         let node = nodes.iter().find(|n| n["id"] == package["id"]).ok_or_else(|| format!("{name}: missing resolved node"))?;

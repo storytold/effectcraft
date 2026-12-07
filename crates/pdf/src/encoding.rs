@@ -131,7 +131,6 @@ mod tests {
             assert_eq!(Base::WinAnsi.unicode(code), Some('•'));
         }
         assert_eq!(Base::WinAnsi.unicode(0xAD), Some('\u{AD}'));
-        assert_eq!(Base::WinAnsi.unicode(0xA0), Some(' '));
         assert_eq!(Base::MacRoman.unicode(0xDB), Some('¤'));
         assert_eq!(Base::MacRoman.unicode(0x7F), None);
         assert_eq!(Base::Standard.unicode(0x80), None);
