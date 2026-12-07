@@ -8,11 +8,55 @@ use effectcraft_render::FxStep;
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects with a GPU implementation (must equal `effectcraft_effects::GPU_EFFECTS`), plus the
-/// expression controls (pass-throughs).
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::GPU_EFFECTS`,
+/// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
-    effectcraft_effects::GPU_EFFECTS.contains(&id) || id.starts_with("ec.control.")
+    id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
+
+const DIRECT: &[&str] = &[
+    "ec.blur.gaussian",
+    "ec.blur.fastbox",
+    "ec.blur.directional",
+    "ec.stylize.glow",
+    "ec.perspective.dropshadow",
+    "ec.distort.transform",
+    "ec.color.curves",
+    "ec.color.huesaturation",
+    "ec.color.levels",
+    "ec.channel.invert",
+    "ec.noise.fractal",
+    "ec.color.tint",
+    "ec.color.brightnesscontrast",
+    "ec.color.exposure",
+    "ec.generate.fill",
+    "ec.generate.gradientramp",
+];
+
+type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
+
+const MODULES: &[(&[&str], FxApply)] = &[
+    (crate::fx_color::IDS, crate::fx_color::apply),
+    (crate::fx_distort::IDS, crate::fx_distort::apply),
+    (crate::fx_generate::IDS, crate::fx_generate::apply),
+    (crate::fx_key::IDS, crate::fx_key::apply),
+    (crate::fx_stylize::IDS, crate::fx_stylize::apply),
+    (crate::fx_noise::IDS, crate::fx_noise::apply),
+    (crate::fx_tone::IDS, crate::fx_tone::apply),
+    (crate::fx_warp::IDS, crate::fx_warp::apply),
+    (crate::fx_extra::IDS, crate::fx_extra::apply),
+    (crate::fx_depth::IDS, crate::fx_depth::apply),
+    (crate::fx_lut::IDS, crate::fx_lut::apply),
+    (crate::fx_sim::IDS, crate::fx_sim::apply),
+    (crate::fx_particles::IDS, crate::fx_particles::apply),
+    (crate::fx_vr::IDS, crate::fx_vr::apply),
+    (crate::fx_light::IDS, crate::fx_light::apply),
+    (crate::fx_transition::IDS, crate::fx_transition::apply),
+    (crate::fx_text::IDS, crate::fx_text::apply),
+    (crate::fx_time::IDS, crate::fx_time::apply),
+    (crate::fx_pixel2::IDS, crate::fx_pixel2::apply),
+    (crate::fx_gen2::IDS, crate::fx_gen2::apply),
+];
 
 /// A layer buffer on the GPU (see [`Buf`]).
 pub(crate) struct GBuf {
@@ -227,27 +271,10 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
         "ec.noise.fractal" if crate::fx_noise::fractal_extra(ctx) => crate::fx_noise::fractal(e, ctx, b, false),
         _ if id.starts_with("ec.control.") => Some(b),
-        _ if crate::fx_color::IDS.contains(&id) => crate::fx_color::apply(e, id, ctx, b),
-        _ if crate::fx_distort::IDS.contains(&id) => crate::fx_distort::apply(e, id, ctx, b),
-        _ if crate::fx_generate::IDS.contains(&id) => crate::fx_generate::apply(e, id, ctx, b),
-        _ if crate::fx_key::IDS.contains(&id) => crate::fx_key::apply(e, id, ctx, b),
-        _ if crate::fx_stylize::IDS.contains(&id) => crate::fx_stylize::apply(e, id, ctx, b),
-        _ if crate::fx_noise::IDS.contains(&id) => crate::fx_noise::apply(e, id, ctx, b),
-        _ if crate::fx_tone::IDS.contains(&id) => crate::fx_tone::apply(e, id, ctx, b),
-        _ if crate::fx_warp::IDS.contains(&id) => crate::fx_warp::apply(e, id, ctx, b),
-        _ if crate::fx_extra::IDS.contains(&id) => crate::fx_extra::apply(e, id, ctx, b),
-        _ if crate::fx_depth::IDS.contains(&id) => crate::fx_depth::apply(e, id, ctx, b),
-        _ if crate::fx_lut::IDS.contains(&id) => crate::fx_lut::apply(e, id, ctx, b),
-        _ if crate::fx_sim::IDS.contains(&id) => crate::fx_sim::apply(e, id, ctx, b),
-        _ if crate::fx_particles::IDS.contains(&id) => crate::fx_particles::apply(e, id, ctx, b),
-        _ if crate::fx_vr::IDS.contains(&id) => crate::fx_vr::apply(e, id, ctx, b),
-        _ if crate::fx_light::IDS.contains(&id) => crate::fx_light::apply(e, id, ctx, b),
-        _ if crate::fx_transition::IDS.contains(&id) => crate::fx_transition::apply(e, id, ctx, b),
-        _ if crate::fx_text::IDS.contains(&id) => crate::fx_text::apply(e, id, ctx, b),
-        _ if crate::fx_time::IDS.contains(&id) => crate::fx_time::apply(e, id, ctx, b),
-        _ if crate::fx_pixel2::IDS.contains(&id) => crate::fx_pixel2::apply(e, id, ctx, b),
-        _ if crate::fx_gen2::IDS.contains(&id) => crate::fx_gen2::apply(e, id, ctx, b),
-        _ => pointwise(e, id, ctx, b),
+        _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
+            Some((_, run)) => run(e, id, ctx, b),
+            None => pointwise(e, id, ctx, b),
+        },
     }
 }
 
