@@ -1623,12 +1623,14 @@ fn rotated_mp4_matches_reference_orientation() {
     let Some(p) = try_ffmpeg_fixture(
         "h264_display_rotation_90.mp4",
         &[
+            // Recent ffmpeg no longer writes a rotated file from rotate metadata, so the rotation is set here.
             "-noautorotate",
             "-display_rotation",
             "90",
             "-f",
             "lavfi",
             "-i",
+            // Small render, upscaled bicubically: ffmpeg's rotated reference loses about 5 dB on fine colour detail.
             "testsrc2=size=80x45:rate=24:duration=0.5,scale=320:180:flags=bicubic",
             "-c:v",
             "libx264",
@@ -1763,7 +1765,7 @@ fn assert_matroska_cold_seek_codec_delay(delay_ns: i64) {
 #[test]
 fn matroska_opus_audio_timing_and_seek() {
     let Some(p) = try_ffmpeg_fixture(
-        "vp9_opus_timing.webm",
+        "vp9_opus_timing_stereo.webm",
         &[
             "-f",
             "lavfi",
@@ -1777,6 +1779,7 @@ fn matroska_opus_audio_timing_and_seek() {
             "libvpx-vp9",
             "-c:a",
             "libopus",
+            // Stereo: the RMS check expects ffmpeg's -3 dB mono-to-stereo level; the app plays mono at unity.
             "-ac",
             "2",
         ],
@@ -1799,10 +1802,11 @@ fn matroska_opus_audio_timing_and_seek() {
 #[test]
 fn audio_only_isobmff_and_matroska_route_through_craft_audio() {
     for (file, codec, args) in [
-        ("audio_only_aac.m4a", "aac", &["-c:a", "aac"][..]),
-        ("audio_only_alac.m4a", "alac", &["-c:a", "alac"][..]),
-        ("audio_only_opus.webm", "libopus", &["-c:a", "libopus"][..]),
+        ("audio_only_aac_stereo.m4a", "aac", &["-c:a", "aac"][..]),
+        ("audio_only_alac_stereo.m4a", "alac", &["-c:a", "alac"][..]),
+        ("audio_only_opus_stereo.webm", "libopus", &["-c:a", "libopus"][..]),
     ] {
+        // Stereo: the RMS check expects ffmpeg's -3 dB mono-to-stereo level; the app plays mono at unity.
         let mut ffmpeg_args = vec!["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2"];
         ffmpeg_args.extend_from_slice(args);
         let Some(p) = try_ffmpeg_fixture(file, &ffmpeg_args) else {
