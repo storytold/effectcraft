@@ -346,7 +346,7 @@ fn picks_what_the_viewer_shows(i: usize, size: egui::Vec2, ppp: f32, ec: f32) {
             }
         }
         // Frames from Cache Frames When Idle (the first case): rendered on the grid the
-        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 1 from the
+        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 8 from the
         // idle cache is frame 0 as the viewer rendered it, and hovers there are right too.
         if i == 0 && !proxy {
             (h.state_mut().ui.viewer.zoom, h.state_mut().ui.viewer.pan) = (None, [0.0, 0.0]);
@@ -386,9 +386,10 @@ fn cpu_frame(h: &Harness<'_, EffectcraftApp>, f: i64) -> Option<([usize; 2], Vec
     }
 }
 
-/// At `res`, with the Colors display: frame 1 cached when idle (stopped, nothing else renders
-/// it) against frame 0 rendered by the viewer (the footage is a still), then hovers on frame 1.
-/// Returns what is wrong.
+/// At `res`, with the Colors display: frame 8 cached when idle against frame 0 rendered by the
+/// viewer (the footage is a still), then hovers on frame 8. Returns what is wrong. Frame 8 is past
+/// the frames prefetch renders while stopped (at most 2 ahead × 3, so frames 1-5, at the viewer's
+/// scale), so only Cache Frames When Idle renders it; it is still near enough to cache quickly.
 fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res: Resolution) -> Vec<String> {
     let cid = h.state().session.active_comp_id().unwrap();
     let display = h.state().session.active_comp().unwrap().layers[0].effects().unwrap().groups().last().unwrap().get("display").unwrap().value.to_json();
@@ -402,22 +403,22 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
     for _ in 0..2000 {
         h.step();
         let key = h.state().shown_series(cid);
-        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 1, ..key }) {
+        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 8, ..key }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     h.state_mut().ui.cache_when_idle = false;
     let mut out = vec![];
-    match cpu_frame(h, 1) {
-        None => out.push(format!("{res:?}: frame 1 was never cached when idle")),
+    match cpu_frame(h, 8) {
+        None => out.push(format!("{res:?}: frame 8 was never cached when idle")),
         Some(c) if c.0 != shown.0 => out.push(format!("{res:?}: the idle cache rendered {:?}, the viewer {:?}", c.0, shown.0)),
         Some(c) if c.1 != shown.1 => out.push(format!("{res:?}: the idle-cached frame differs from the viewer's")),
         Some(_) => {}
     }
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/matteOnly", "value": true})).unwrap();
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/display", "value": display})).unwrap();
-    set_frame(h, 1);
+    set_frame(h, 8);
     settle(h);
     let scale = shown_scale(h);
     for p in [[959.7, 539.2], [925.4, 1044.4], [1110.6, 1043.6]] {
@@ -425,7 +426,7 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
         let got = hover(h, sp).trim_end_matches(" (selected)").to_string();
         let q = to_comp(h, sp);
         if !(got.starts_with('c') && largest(h, &got, q, scale)) {
-            out.push(format!("{res:?} idle-cached frame 1: at {q:?} hover {got:?} is not lit there"));
+            out.push(format!("{res:?} idle-cached frame 8: at {q:?} hover {got:?} is not lit there"));
         }
     }
     set_frame(h, 0);
