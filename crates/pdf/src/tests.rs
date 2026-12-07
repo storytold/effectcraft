@@ -343,6 +343,10 @@ fn predictor_overflow_and_empty_rows_decode_to_nothing() {
     for parms in [format!("/Columns {} /Colors 2 /BitsPerComponent 8", usize::MAX), "/Columns 0".into()] {
         assert_eq!(bounded_filter(&format!("<< /Filter /FlateDecode /DecodeParms << /Predictor 2 {parms} >> >>"), &raw, 16), Some(vec![]));
     }
+}
+
+#[test]
+fn predictor_2_keeps_short_rows_and_wide_columns() {
     // A row longer than the data, and a short last row, are undone as far as they go.
     for (parms, data, expected) in [("/Columns 1000000000000000", vec![1, 2, 3], vec![1, 3, 6]), ("/Columns 2", vec![10, 20, 30], vec![10, 30, 30])] {
         let raw = miniz_oxide::deflate::compress_to_vec_zlib(&data, 6);
