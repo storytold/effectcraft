@@ -96,6 +96,52 @@ fn apply_color_lut() {
     effect_case("ec.utility.applylut", &[("lut", s("/nonexistent/grade.cube"))]);
 }
 
+/// Check the actual GPU effect dispatch and CPU oracle on every render, including a change
+/// of dispatch parameters and a reload at the same path.
+#[test]
+fn unchanged_lut_tables_upload_once_and_edits_take_effect() {
+    let Some(gpu) = crate::tests::gpu() else { return };
+    let uploads = || gpu.ctx.lut_tables.lock().unwrap().uploads;
+    let path = std::env::temp_dir().join(format!("effectcraft-gpu-lut-{}.cube", std::process::id()));
+    std::fs::write(&path, cube_1d()).unwrap();
+    let file = s(path.to_str().unwrap());
+    let budget = gpu.ctx.upload_budget();
+    gpu.ctx.set_upload_budget(16 << 20);
+    let start = uploads();
+    effect_direct("ec.utility.applylut", &[("lut", file.clone())], false);
+    assert_eq!(uploads() - start, 1, "full and half size share the same LUT");
+
+    // Lumetri consumes the same parsed table, even as the rest of the grade changes.
+    for exposure in [0.2, 0.6] {
+        effect_direct(
+            "ec.color.lumetri",
+            &[("basicCorrection/inputLut", e(1)), ("basicCorrection/inputLutFile", file.clone()), ("basicCorrection/tone/exposure", n(exposure))],
+            false,
+        );
+    }
+    assert_eq!(uploads() - start, 1);
+
+    // OCIO has its own file parser. Both directions and interpolation modes use one upload.
+    for (direction, interp) in [(0, 0), (1, 1)] {
+        effect_direct("ec.color.ociofile", &[("file", file.clone()), ("direction", e(direction)), ("interpolation", e(interp))], false);
+    }
+    assert_eq!(uploads() - start, 2);
+
+    std::fs::write(&path, format!("LUT_3D_SIZE 32\n{}", lattice(32, grade))).unwrap();
+    effect_direct("ec.utility.applylut", &[("lut", file.clone())], false);
+    effect_direct("ec.color.ociofile", &[("file", file.clone())], false);
+    assert_eq!(uploads() - start, 4, "both parsers picked up the replacement lattice");
+
+    gpu.ctx.set_upload_budget(1 << 20);
+    assert!(gpu.ctx.lut_tables.lock().unwrap().bytes() <= (1 << 18), "lowering the budget releases retained tables");
+    gpu.ctx.set_upload_budget(16 << 20);
+    gpu.ctx.discard_kept();
+    effect_direct("ec.utility.applylut", &[("lut", file)], false);
+    assert_eq!(uploads(), 1, "recovery starts with a fresh device cache");
+    gpu.ctx.set_upload_budget(budget);
+    std::fs::remove_file(path).unwrap();
+}
+
 // Keep this separate so Nextest runs the inverse lookup in a fresh process/device,
 // without the preceding 3D LUT submissions in `ocio_file_transform`. The combined
 // test stays intact to cover ordering and shared-device state as well.
