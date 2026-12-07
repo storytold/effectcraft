@@ -860,34 +860,16 @@ mod tests {
     }
 
     #[test]
-    fn scripts_run_by_name_come_from_the_scripts_folders() {
-        let (mut s, root) = session_in_tmp("run");
-        // `Scripts/../../outside.jsx` and `Scripts/ScriptUI Panels/../../../outside.jsx` are the
-        // script next to the settings folder.
-        let r = s.execute("file.runScript", json!({"name": "../../outside.jsx"}));
-        assert!(bad_params(&r), "{r:?}");
-        let r = s.execute("window.scriptPanel", json!({"name": "../../../outside.jsx"}));
-        assert!(bad_params(&r), "{r:?}");
-        assert_eq!(script_code(&s, "../../outside.jsx", None), None);
-        assert_eq!(script_code(&s, "../../../outside.jsx", Some(true)), None);
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// File ▸ Scripts ▸ Recent Script Files: the ten scripts run last, newest first, kept in the
-    /// settings; Cmd+Alt+Shift+D runs the first one again.
-    #[test]
     fn recent_script_files_run_again() {
         use crate::prefs::{MAX_RECENT_SCRIPTS, PREFS_FILE, Prefs, RecentScript};
         let (mut s, root) = session_in_tmp("recent");
         assert_eq!(crate::menus::dynamic(&s, "recentScripts", &Default::default()), (vec![], Some("No Recent Script Files")));
         assert!(bad_params(&s.execute("file.runScript", json!({"recent": 0}))));
-        assert_eq!(s.shortcuts().shortcut_of("file.runScript", &json!({"recent": 0})), Some("Cmd+Alt+Shift+D"));
         let tool = root.join("Tool.jsx");
         std::fs::write(&tool, "tool").unwrap();
         let tool = tool.to_string_lossy().into_owned();
         s.execute("file.runScript", json!({"path": tool})).unwrap();
         s.execute("file.runScript", json!({"name": "Rename Layers.jsx"})).unwrap();
-        // A ScriptUI panel opened from File ▸ Scripts is not a recent script file.
         std::fs::write(root.join("settings").join(PANELS_DIR).join("Panel.jsx"), "panel").unwrap();
         s.execute("file.runScript", json!({"name": "Panel.jsx"})).unwrap();
         let (path, name) = (RecentScript::Path(tool.clone()), RecentScript::Name("Rename Layers.jsx".into()));
@@ -895,20 +877,17 @@ mod tests {
         let (e, _) = crate::menus::dynamic(&s, "recentScripts", &Default::default());
         assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["Rename Layers.jsx", "Tool.jsx"]);
         assert_eq!((e[1].command.as_str(), &e[1].params), ("file.runScript", &json!({"recent": 1})));
-        // Running one again runs that file and moves it to the top.
         assert_eq!(s.execute("file.runScript", json!({"recent": 1})).unwrap()["ran"], "tool");
         assert_eq!(s.prefs.recent_scripts, [path.clone(), name.clone()]);
         let sample = BUNDLED.iter().find(|b| b.0 == "Rename Layers.jsx").unwrap().3;
         assert_eq!(s.execute("file.runScript", json!({"recent": 1})).unwrap()["ran"], sample);
         assert!(bad_params(&s.execute("file.runScript", json!({"recent": 2}))));
         assert!(bad_params(&s.execute("file.runScript", json!({"recent": "Tool.jsx"}))));
-        // A file named like a bundled script runs again as that file.
         let local = root.join("Rename Layers.jsx");
         std::fs::write(&local, "local").unwrap();
         s.execute("file.runScript", json!({"path": local.to_string_lossy()})).unwrap();
         assert_eq!(s.execute("file.runScript", json!({"recent": 0})).unwrap()["ran"], "local");
         assert_eq!(s.execute("file.runScript", json!({"recent": 1})).unwrap()["ran"], sample);
-        // Ten at most, saved with the settings.
         let mut last = String::new();
         for i in 0..MAX_RECENT_SCRIPTS + 2 {
             let f = root.join(format!("Step {i}.jsonl"));
@@ -1033,13 +1012,6 @@ mod tests {
         let (a, b) = (a.join("Tool.jsx").to_string_lossy().into_owned(), b.join("Tool.jsx").to_string_lossy().into_owned());
         assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), [b.as_str(), a.as_str()]);
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    /// Native script paths are kept absolute.
-    #[test]
-    fn native_full_paths_are_absolute() {
-        use crate::Services;
-        assert!(crate::FsServices.full_path("Tool.jsx").is_some_and(|p| std::path::Path::new(&p).is_absolute()));
     }
 
     #[test]

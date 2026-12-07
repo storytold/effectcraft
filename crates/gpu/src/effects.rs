@@ -8,11 +8,55 @@ use effectcraft_render::FxStep;
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects with a GPU implementation (must equal `effectcraft_effects::GPU_EFFECTS`), plus the
-/// expression controls (pass-throughs).
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::GPU_EFFECTS`,
+/// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
-    effectcraft_effects::GPU_EFFECTS.contains(&id) || id.starts_with("ec.control.")
+    id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
+
+const DIRECT: &[&str] = &[
+    "ec.blur.gaussian",
+    "ec.blur.fastbox",
+    "ec.blur.directional",
+    "ec.stylize.glow",
+    "ec.perspective.dropshadow",
+    "ec.distort.transform",
+    "ec.color.curves",
+    "ec.color.huesaturation",
+    "ec.color.levels",
+    "ec.channel.invert",
+    "ec.noise.fractal",
+    "ec.color.tint",
+    "ec.color.brightnesscontrast",
+    "ec.color.exposure",
+    "ec.generate.fill",
+    "ec.generate.gradientramp",
+];
+
+type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
+
+const MODULES: &[(&[&str], FxApply)] = &[
+    (crate::fx_color::IDS, crate::fx_color::apply),
+    (crate::fx_distort::IDS, crate::fx_distort::apply),
+    (crate::fx_generate::IDS, crate::fx_generate::apply),
+    (crate::fx_key::IDS, crate::fx_key::apply),
+    (crate::fx_stylize::IDS, crate::fx_stylize::apply),
+    (crate::fx_noise::IDS, crate::fx_noise::apply),
+    (crate::fx_tone::IDS, crate::fx_tone::apply),
+    (crate::fx_warp::IDS, crate::fx_warp::apply),
+    (crate::fx_extra::IDS, crate::fx_extra::apply),
+    (crate::fx_depth::IDS, crate::fx_depth::apply),
+    (crate::fx_lut::IDS, crate::fx_lut::apply),
+    (crate::fx_sim::IDS, crate::fx_sim::apply),
+    (crate::fx_particles::IDS, crate::fx_particles::apply),
+    (crate::fx_vr::IDS, crate::fx_vr::apply),
+    (crate::fx_light::IDS, crate::fx_light::apply),
+    (crate::fx_transition::IDS, crate::fx_transition::apply),
+    (crate::fx_text::IDS, crate::fx_text::apply),
+    (crate::fx_time::IDS, crate::fx_time::apply),
+    (crate::fx_pixel2::IDS, crate::fx_pixel2::apply),
+    (crate::fx_gen2::IDS, crate::fx_gen2::apply),
+];
 
 /// A layer buffer on the GPU (see [`Buf`]).
 pub(crate) struct GBuf {
@@ -227,47 +271,37 @@ fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         "ec.channel.invert" if (4..=11).contains(&ctx.params.e("channel")) => crate::fx_tone::invert(e, ctx, b),
         "ec.noise.fractal" if crate::fx_noise::fractal_extra(ctx) => crate::fx_noise::fractal(e, ctx, b, false),
         _ if id.starts_with("ec.control.") => Some(b),
-        _ if crate::fx_color::IDS.contains(&id) => crate::fx_color::apply(e, id, ctx, b),
-        _ if crate::fx_distort::IDS.contains(&id) => crate::fx_distort::apply(e, id, ctx, b),
-        _ if crate::fx_generate::IDS.contains(&id) => crate::fx_generate::apply(e, id, ctx, b),
-        _ if crate::fx_key::IDS.contains(&id) => crate::fx_key::apply(e, id, ctx, b),
-        _ if crate::fx_stylize::IDS.contains(&id) => crate::fx_stylize::apply(e, id, ctx, b),
-        _ if crate::fx_noise::IDS.contains(&id) => crate::fx_noise::apply(e, id, ctx, b),
-        _ if crate::fx_tone::IDS.contains(&id) => crate::fx_tone::apply(e, id, ctx, b),
-        _ if crate::fx_warp::IDS.contains(&id) => crate::fx_warp::apply(e, id, ctx, b),
-        _ if crate::fx_extra::IDS.contains(&id) => crate::fx_extra::apply(e, id, ctx, b),
-        _ if crate::fx_depth::IDS.contains(&id) => crate::fx_depth::apply(e, id, ctx, b),
-        _ if crate::fx_lut::IDS.contains(&id) => crate::fx_lut::apply(e, id, ctx, b),
-        _ if crate::fx_sim::IDS.contains(&id) => crate::fx_sim::apply(e, id, ctx, b),
-        _ if crate::fx_particles::IDS.contains(&id) => crate::fx_particles::apply(e, id, ctx, b),
-        _ if crate::fx_vr::IDS.contains(&id) => crate::fx_vr::apply(e, id, ctx, b),
-        _ if crate::fx_light::IDS.contains(&id) => crate::fx_light::apply(e, id, ctx, b),
-        _ if crate::fx_transition::IDS.contains(&id) => crate::fx_transition::apply(e, id, ctx, b),
-        _ if crate::fx_text::IDS.contains(&id) => crate::fx_text::apply(e, id, ctx, b),
-        _ if crate::fx_time::IDS.contains(&id) => crate::fx_time::apply(e, id, ctx, b),
-        _ if crate::fx_pixel2::IDS.contains(&id) => crate::fx_pixel2::apply(e, id, ctx, b),
-        _ if crate::fx_gen2::IDS.contains(&id) => crate::fx_gen2::apply(e, id, ctx, b),
-        _ => pointwise(e, id, ctx, b),
+        _ => match MODULES.iter().find(|(ids, _)| ids.contains(&id)) {
+            Some((_, run)) => run(e, id, ctx, b),
+            None => pointwise(e, id, ctx, b),
+        },
     }
 }
 
-// ---------------------------------------------------------------- blurs
-
-/// raster::blur::box_radii.
-pub(crate) fn box_radii(sigma: f64, n: usize) -> Vec<usize> {
-    if sigma <= 0.0 {
-        return vec![0; n];
-    }
-    let w_ideal = (12.0 * sigma * sigma / n as f64 + 1.0).sqrt();
-    let mut wl = w_ideal.floor() as i64;
-    if wl % 2 == 0 {
-        wl -= 1;
-    }
-    let wu = wl + 2;
-    let m_ideal = (12.0 * sigma * sigma - (n as i64 * wl * wl) as f64 - 4.0 * n as f64 * wl as f64 - 3.0 * n as f64) / (-4.0 * wl as f64 - 4.0);
-    let m = m_ideal.round() as i64;
-    (0..n as i64).map(|i| (((if i < m { wl } else { wu }) - 1) / 2).max(0) as usize).collect()
+/// A same-size per-pixel kernel over `src` (the buffer's size).
+pub(crate) fn kernel(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
+    let out = e.scratch(src.width, src.height);
+    e.pixels(entry, p, src, aux, &out, data);
+    out
 }
+
+/// A same-size per-pixel kernel over the buffer, with an optional aux image.
+pub(crate) fn run(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, aux, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+/// [`run`] with no aux image.
+pub(crate) fn run_no_aux(e: &mut Enc, entry: &str, p: &Params, mut b: GBuf, data: Option<&wgpu::Buffer>) -> Option<GBuf> {
+    let out = e.scratch(b.img.width, b.img.height);
+    e.pixels(entry, p, &b.img, None, &out, data);
+    b.img = out;
+    Some(b)
+}
+
+// blurs
 
 /// Horizontal passes with radii `rx`, then vertical passes with radii `ry` (raster::blur).
 pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize], repeat: bool) -> GpuImage {
@@ -295,17 +329,21 @@ pub(crate) fn box_passes(e: &mut Enc, img: &GpuImage, rx: &[usize], ry: &[usize]
 
 /// raster::gaussian_blur (3 box passes per axis).
 pub(crate) fn gaussian_blur(e: &mut Enc, img: &GpuImage, sx: f64, sy: f64, repeat: bool) -> GpuImage {
-    let rx = if sx > 0.05 { box_radii(sx, 3) } else { vec![] };
-    let ry = if sy > 0.05 { box_radii(sy, 3) } else { vec![] };
+    let rx = if sx > 0.05 { effectcraft_raster::blur::box_radii(sx, 3) } else { vec![] };
+    let ry = if sy > 0.05 { effectcraft_raster::blur::box_radii(sy, 3) } else { vec![] };
     box_passes(e, img, &rx, &ry, repeat)
 }
 
-fn dims_xy(dim: u32) -> (f64, f64) {
+pub(crate) fn dims_xy(dim: u32) -> (f64, f64) {
     match dim {
         1 => (1.0, 0.0),
         2 => (0.0, 1.0),
         _ => (1.0, 1.0),
     }
+}
+
+pub(crate) fn f4(v: [f64; 4]) -> [f32; 4] {
+    v.map(|x| x as f32)
 }
 
 fn gaussian(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
@@ -456,7 +494,7 @@ fn transform(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
-// ---------------------------------------------------------------- per-pixel
+// per-pixel
 
 fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let parsed = ["rgb", "red", "green", "blue", "alpha"].map(|id| effectcraft_effects::Curve::parse_natural(ctx.params.s(id)));
@@ -485,8 +523,14 @@ fn curves(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-fn rgb(c: [f32; 4]) -> [f32; 4] {
+pub(crate) fn rgb(c: [f32; 4]) -> [f32; 4] {
     [c[0], c[1], c[2], 0.0]
+}
+
+pub(crate) fn op(code: u32) -> Params {
+    let mut p = Params::default();
+    p.u[0][0] = code;
+    p
 }
 
 fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
