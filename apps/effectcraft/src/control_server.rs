@@ -20,9 +20,9 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use craft_automation::security::{AUTH_DEADLINE, AUTH_METHOD, AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use craft_ipc::bulk::FrameTickets;
 use craft_ipc::server::{Activate, ControlSink, Frames, Server, ServerConfig};
-use craft_automation::security::{AUTH_DEADLINE, AUTH_METHOD, AuthStep, CHALLENGE_METHOD, ServerHandshake};
 use effectcraft_ui_egui::ControlRequest;
 use serde_json::{Value, json};
 
