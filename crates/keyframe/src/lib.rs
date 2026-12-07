@@ -109,7 +109,7 @@ fn is_false(v: &bool) -> bool {
     !*v
 }
 
-fn yes() -> bool {
+pub(crate) fn yes() -> bool {
     true
 }
 

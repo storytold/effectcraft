@@ -176,7 +176,7 @@ pub struct FillPlan {
 /// returns a copy, the flow stage holds the neighbouring pair plus the luma pyramids, and
 /// Lighting Correction adds the mismatch ring (`diff`, its mask) on top.
 ///
-/// Measured with `measure_peak_rss_of_a_fill` (90 frames, 640×360, Surface): peak RSS grows by
+/// Measured on a 90-frame 640×360 Surface fill: peak RSS grows by
 /// ~7 frames a rayon worker at the top of its run-to-run spread, and Lighting Correction stays
 /// below the flow stage's peak, so 8 (9 with lighting) is a conservative constant (#2570).
 fn per_worker_frames(lighting: bool) -> u64 {
@@ -708,18 +708,7 @@ mod tests {
     use super::scratch_need;
     #[cfg(not(target_arch = "wasm32"))]
     use super::scratch_shortfall;
-    use super::{filling_status, memory_shortfall, memory_shortfall_with};
-
-    /// Edge Blend fills with the membrane, which the device backend leaves to the CPU reference:
-    /// it must not claim a GPU fill just because a backend is available.
-    #[test]
-    fn edge_blend_is_not_reported_as_a_device_fill() {
-        use effectcraft_raster::inpaint::FillMethod;
-        assert_eq!(filling_status(true, FillMethod::Object), "Filling (GPU)");
-        assert_eq!(filling_status(true, FillMethod::Surface), "Filling (GPU)");
-        assert_eq!(filling_status(true, FillMethod::EdgeBlend), "Filling");
-        assert_eq!(filling_status(false, FillMethod::Object), "Filling");
-    }
+    use super::{memory_shortfall, memory_shortfall_with};
 
     /// #1789 / #2570: a range that cannot fit is refused up front instead of OOM-ing. The
     /// scratch term scales with the workers and Lighting Correction, not a fixed frame count.

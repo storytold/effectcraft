@@ -25,7 +25,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let st = app.session.state.content_fill.clone();
     let comp = app.session.active_comp_arc();
     let layer = comp.as_ref().and_then(|c| app.session.state.selected_layers.first().and_then(|l| c.layer(*l)).cloned());
-    // Fill Target.
     p.text(pos2(x0, y + 9.0), Align2::LEFT_CENTER, tr("Fill Target"), Tokens::semibold(12.0), t.text);
     y += ROW - 6.0;
     let target = match &layer {
@@ -52,14 +51,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     app.auto.add("contentFill.target", Rect::from_min_size(pos2(x0, y), vec2(rect.width() - 24.0, 18.0)), &target);
     y += ROW;
     let mut set = serde_json::Map::new();
-    // Alpha Expansion.
     kit::label(ui, pos2(x0, y), "Alpha Expansion:", &t);
     let a = kit::number(app, ui, pos2(xv, y), "contentFill.alphaExpansion", st.alpha_expansion, 0.2, (0.0, 100.0), 0, " px");
     if (a - st.alpha_expansion).abs() > 1e-9 {
         set.insert("alphaExpansion".into(), json!(a.round()));
     }
     y += ROW;
-    // Fill Method.
     kit::label(ui, pos2(x0, y), "Fill Method:", &t);
     let methods = ["object", "surface", "edgeBlend"];
     let cur = methods.iter().position(|m| *m == st.method).unwrap_or(0);
@@ -78,7 +75,6 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         set.insert("lightingCorrection".into(), json!(lights[i]));
     }
     y += ROW;
-    // Range.
     kit::label(ui, pos2(x0, y), "Range:", &t);
     let cur = usize::from(st.range == "entire");
     if let Some(i) = kit::dropdown(app, ui, Rect::from_min_size(pos2(xv, y), vec2(w, 20.0)), "contentFill.range", &["Work Area", "Entire Duration"], cur) {

@@ -4,7 +4,7 @@
 mod aep;
 mod align;
 mod align_data;
-mod anim;
+pub(crate) mod anim;
 mod anim_presets;
 pub mod anim_tools;
 mod animation;
@@ -67,7 +67,6 @@ pub mod scripts;
 mod settings;
 pub mod shape_stroke;
 pub mod shape_tool;
-mod stubs;
 mod styles;
 mod text_anim;
 pub mod text_edit;
@@ -164,7 +163,7 @@ mod schema;
 use super::commands;
 pub use aep::is_aep_path;
 pub use enabled::always;
-pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection, not_yet, not_yet_run};
+pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
 pub use file_more::interpretation_targets;
 pub use params::match_path_of;
 pub(crate) use params::{
@@ -255,7 +254,6 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(align_data::specs());
         v.extend(align::specs());
         v.extend(content_fill::specs());
-        v.extend(stubs::specs());
         v.extend(crate::storage::specs());
         v.extend(crate::learn::specs());
         v.extend(crate::templates::specs());

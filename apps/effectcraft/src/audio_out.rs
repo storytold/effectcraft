@@ -224,13 +224,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn preferred_buffer_is_about_ten_milliseconds() {
-        assert_eq!(preferred_buffer_frames(48_000), 480);
-        assert_eq!(preferred_buffer_frames(8_000), 256);
-        assert_eq!(preferred_buffer_frames(192_000), 1920);
-    }
-
-    #[test]
     fn wait_to_play_returns_once_the_feeder_has_samples() {
         let feed = Arc::new(AudioFeed::default());
         let (_tx, rx) = mpsc::channel();

@@ -2923,13 +2923,13 @@ mod tests {
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         {
             let (calls, inner) = (calls.clone(), Arc::downgrade(&pool.inner));
-            // The first decode (of the old file) waits for a request to join it (2 s at most)
+            // The first decode (of the old file) waits for a request to join it (300 ms at most)
             // and answers with a black picture; later ones decode the file.
             *lock(&pool.inner.gate) = Some(Arc::new(move || {
                 if calls.fetch_add(1, Ordering::SeqCst) > 0 {
                     return None;
                 }
-                let until = std::time::Instant::now() + std::time::Duration::from_secs(2);
+                let until = std::time::Instant::now() + std::time::Duration::from_millis(300);
                 while inner.upgrade().is_some_and(|i| i.waiting.load(Ordering::SeqCst) < 1) && std::time::Instant::now() < until {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
