@@ -1,77 +1,42 @@
-name: QA EffectCraft split macOS (unsigned)
+name: QA EffectCraft universal package recovery (ad hoc)
 on:
   push:
     branches: [qa/effectcraft-split-mac-ffb1539]
 permissions:
+  actions: read
   contents: read
 jobs:
-  compile:
-    name: Compile ${{ matrix.target }}
-    runs-on: macos-15
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
-    env:
-      CARGO_TERM_COLOR: always
-      CARGO_INCREMENTAL: 0
-      MACOSX_DEPLOYMENT_TARGET: '11.0'
-      CRAFT_FONTS_DIR: ${{ github.workspace }}/craft-fonts
-      CRAFT_FONTS_REQUIRED: '1'
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
-        with:
-          ref: ffb1539c3911fd5b464f9855d00c4c9b0b7d87c5
-          persist-credentials: false
-      - name: Verify exact source
-        run: test "$(git rev-parse HEAD)" = ffb1539c3911fd5b464f9855d00c4c9b0b7d87c5
-      - uses: storytold/craft-common-actions/actions/checkout-craft-fonts@5a2488a00469f7a48851b1eaf2ada30668d4ca14
-        with:
-          ref: bfcbf714e45a3ea8e98f88ab2b7971372a576414
-      - uses: storytold/craft-common-actions/actions/checkout-craft-i18n@5a2488a00469f7a48851b1eaf2ada30668d4ca14
-      - id: rust
-        uses: storytold/craft-common-actions/actions/rust-channel@5a2488a00469f7a48851b1eaf2ada30668d4ca14
-        with:
-          targets: ${{ matrix.target }}
-      - uses: step-security/dtolnay-rust-toolchain@8dd607977d06adf4ed49b190381e74c17a9dd25f
-        with:
-          toolchain: ${{ steps.rust.outputs.toolchain }}
-          targets: ${{ steps.rust.outputs.targets }}
-          components: ${{ steps.rust.outputs.components }}
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0
-        with:
-          key: release-macos-${{ matrix.target }}
-          save-if: 'false'
-      - name: Compile target
-        run: cargo build --release --locked --target '${{ matrix.target }}' -p effectcraft -p effectcraft-cli
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: qa-mac-${{ matrix.target }}
-          path: |
-            target/${{ matrix.target }}/release/effectcraft
-            target/${{ matrix.target }}/release/effectcraft-cli
-          if-no-files-found: error
-          retention-days: 1
   assemble:
-    name: Assemble universal (ad hoc, not notarized)
-    needs: compile
+    name: Assemble existing binaries (ad hoc, not notarized)
     runs-on: macos-15
-    timeout-minutes: 30
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ffb1539c3911fd5b464f9855d00c4c9b0b7d87c5
           persist-credentials: false
+      - name: Verify producer and package source
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = ffb1539c3911fd5b464f9855d00c4c9b0b7d87c5
+          test "$(gh api repos/storytold/effectcraft/actions/runs/47864894453 --jq .head_sha)" = a9dc9ff13c6e12407313735832fec86c5d470cf9
+          test "$(gh api repos/storytold/effectcraft/actions/artifacts/16084920334 --jq '[.workflow_run.id,.name,.expired] | @tsv')" = "$(printf '47864894453\tqa-mac-aarch64-apple-darwin\tfalse')"
+          test "$(gh api repos/storytold/effectcraft/actions/artifacts/16085115389 --jq '[.workflow_run.id,.name,.expired] | @tsv')" = "$(printf '47864894453\tqa-mac-x86_64-apple-darwin\tfalse')"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: qa-mac-aarch64-apple-darwin
+          artifact-ids: '16084920334'
+          run-id: '47864894453'
+          github-token: ${{ github.token }}
           path: target/aarch64-apple-darwin/release
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
         with:
-          name: qa-mac-x86_64-apple-darwin
+          artifact-ids: '16085115389'
+          run-id: '47864894453'
+          github-token: ${{ github.token }}
           path: target/x86_64-apple-darwin/release
-      - name: Verify inputs and prohibit rebuilding
+      - name: Verify native input architectures and prohibit app rebuilding
         run: |
           set -euo pipefail
           for binary in effectcraft effectcraft-cli; do
@@ -79,13 +44,23 @@ jobs:
             lipo target/x86_64-apple-darwin/release/$binary -verify_arch x86_64
             chmod +x target/{aarch64,x86_64}-apple-darwin/release/$binary
           done
-          mkdir -p "$RUNNER_TEMP/no-cargo"
-          printf '#!/bin/sh\necho unexpected cargo rebuild >&2\nexit 91\n' > "$RUNNER_TEMP/no-cargo/cargo"
-          chmod +x "$RUNNER_TEMP/no-cargo/cargo"
-          echo "$RUNNER_TEMP/no-cargo" >> "$GITHUB_PATH"
-      - name: Assemble without signing secrets or rebuilding
+          echo "REAL_CARGO=$(command -v cargo)" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/package-cargo"
+          cat > "$RUNNER_TEMP/package-cargo/cargo" <<'SH'
+          #!/bin/sh
+          if [ "$#" -eq 5 ] && [ "$1" = install ] && [ "$2" = resvg ] &&
+             [ "$3" = --locked ] && [ "$4" = --version ] && [ "$5" = 0.48.1 ]; then
+            echo 'QA: allowing the pinned DMG background renderer only.'
+            exec "$REAL_CARGO" "$@"
+          fi
+          echo "QA: unexpected cargo invocation: $*" >&2
+          exit 91
+          SH
+          chmod +x "$RUNNER_TEMP/package-cargo/cargo"
+          echo "$RUNNER_TEMP/package-cargo" >> "$GITHUB_PATH"
+      - name: Assemble without secrets or application rebuild
         run: packaging/macos/package.sh --arch universal --skip-build
-      - name: Verify universal app and CLI
+      - name: Verify universal app and CLI, signed image and package outputs
         run: |
           set -euo pipefail
           for binary in target/macos-package/EffectCraft.app/Contents/MacOS/EffectCraft target/macos-package/EffectCraft.app/Contents/MacOS/effectcraft-cli; do
@@ -93,6 +68,10 @@ jobs:
             codesign --verify --strict "$binary"
           done
           codesign --verify --strict target/macos-package/EffectCraft.app
-          test -n "$(find dist/release -maxdepth 1 -name '*macos-universal.dmg' -print -quit)"
-          test -n "$(find dist/release -maxdepth 1 -name '*macos-universal.zip' -print -quit)"
-          echo 'QA only: ad hoc signed, not notarized; no release or registry push.'
+          dmg="$(find dist/release -maxdepth 1 -name '*macos-universal.dmg' -print -quit)"
+          zip="$(find dist/release -maxdepth 1 -name '*macos-universal.zip' -print -quit)"
+          test -n "$dmg" && test -n "$zip"
+          codesign --verify --strict "$dmg"
+          hdiutil verify "$dmg"
+          unzip -t "$zip"
+          echo 'QA only: ad hoc signed, not notarized; no release or registry writes.'
