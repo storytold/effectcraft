@@ -571,7 +571,11 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     }
     let bid = egui::Id::unique(("ec-text", uid));
     let mut buf: String = ui.data(|d| d.get_temp(bid)).unwrap_or_else(|| s.to_owned());
+    let edited_id = bid.with("edited");
+    let mut edited: bool = ui.data(|d| d.get_temp(edited_id)).unwrap_or(false);
     let resp = widgets::text_field(ui, fr, &mut buf, "", &t);
+    // Focus alone can display a held playback value. Only an actual edit may overwrite the live value on blur.
+    edited = (edited && !resp.gained_focus()) || resp.changed();
     // Cut off by a narrow panel (a long Selection): the whole text on hover.
     let cut = !resp.has_focus() && ui.painter().layout_no_wrap(buf.clone(), egui::TextStyle::Body.resolve(ui.style()), t.text).size().x > fr.width() - 17.0;
     let resp = if cut { resp.on_hover_text(buf.clone()) } else { resp };
@@ -579,7 +583,7 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::TextInput, ui.is_enabled(), &prop.name));
     app.auto.add(&format!("effectControls.prop.{uid}.value"), fr, &prop.name);
     if resp.lost_focus() {
-        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        if edited && !ui.input(|i| i.key_pressed(egui::Key::Escape)) {
             // A click outside the panel can restore its held display clock before this commit.
             let live = cx.live_value(app);
             let current = match &live {
@@ -590,9 +594,15 @@ fn value_text(app: &mut EffectcraftApp, ui: &mut egui::Ui, cx: &PropCx, value: &
                 actions.push(("prop.set".into(), json!({"layer": layer.id.0, "prop": uid, "value": buf})));
             }
         }
-        ui.data_mut(|d| d.remove::<String>(bid));
+        ui.data_mut(|d| {
+            d.remove::<String>(bid);
+            d.remove::<bool>(edited_id);
+        });
     } else if resp.has_focus() {
-        ui.data_mut(|d| d.insert_temp(bid, buf));
+        ui.data_mut(|d| {
+            d.insert_temp(bid, buf);
+            d.insert_temp(edited_id, edited);
+        });
     }
 }
 

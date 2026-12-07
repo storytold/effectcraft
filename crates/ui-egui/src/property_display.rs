@@ -746,4 +746,47 @@ mod tests {
         }
         assert_eq!(preview_ui_editor_live_value(&app, prop), Value::Str("A".into()), "the lost-focus commit must not compare with the held A");
     }
+    #[test]
+    fn preview_ui_unedited_accessibility_focus_and_blur_preserve_live_text() {
+        let (mut app, prop) = preview_ui_edit_fixture("Basic Text", "text", serde_json::json!("A"), serde_json::json!("B"));
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        ctx.enable_accesskit();
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        // Discover the actual text widget's stable id through its normal pointer focus at the held time.
+        let at = preview_ui_editor_rect(&app, prop).center();
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(at, pressed));
+        }
+        let field = ctx.memory(|memory| memory.focused()).expect("the actual text editor has focus");
+        let outside = egui::pos2(680.0, 615.0);
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(outside, pressed));
+        }
+        app.session.set_time(Tick::from_seconds_f64(2.0));
+        preview_ui_draw_editor(&mut app, &ctx, vec![]);
+        preview_ui_draw_editor(
+            &mut app,
+            &ctx,
+            vec![egui::Event::AccessKitActionRequest(egui::accesskit::ActionRequest {
+                action: egui::accesskit::Action::Focus,
+                target_node: field.accesskit_id(),
+                target_tree: egui::accesskit::TreeId::ROOT,
+                data: None,
+            })],
+        );
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(field), "the assistive focus request reaches the real editor");
+        assert_eq!(
+            ctx.data(|data| data.get_temp::<String>(egui::Id::unique(("ec-text", prop)))).as_deref(),
+            Some("A"),
+            "focus alone keeps the frozen display while the live value is B"
+        );
+        let before = app.session.project.clone();
+        for pressed in [true, false] {
+            preview_ui_draw_editor(&mut app, &ctx, preview_ui_editor_pointer(outside, pressed));
+        }
+        assert_eq!(preview_ui_editor_live_value(&app, prop), Value::Str("B".into()), "leaving an unedited held value must not author it over the live value");
+        assert!(std::sync::Arc::ptr_eq(&before, &app.session.project), "focus and blur without editing do not author a project change");
+    }
 }
