@@ -1201,7 +1201,7 @@ fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&
 
 /// Effects the GPU compositor (`effectcraft-gpu`) implements with the CPU effect's semantics
 /// (GPU Acceleration; the Effects & Presets GPU badge), from [`gpu_ids`]. Expression controls
-/// are pass-throughs and count as GPU effects too.
+/// are not listed and return `false` here: their specs set `gpu` themselves (pass-throughs).
 pub fn is_gpu_effect(id: &str) -> bool {
     gpu_ids::GROUPS.iter().any(|g| g.contains(&id))
 }
