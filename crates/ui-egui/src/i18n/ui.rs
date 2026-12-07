@@ -10583,6 +10583,17 @@ mod tests {
         set_current("en");
     }
 
+    /// Every language code reaches its own catalog: a wrong or missing arm in `catalog` falls
+    /// back to English unnoticed.
+    #[test]
+    fn every_language_reads_its_own_rows() {
+        for (code, rows) in ROWS {
+            set_current(code);
+            assert_eq!(tr(rows[0].0), rows[0].1, "{code}");
+        }
+        set_current("en");
+    }
+
     #[test]
     fn french_rows_keep_a_nbsp_before_high_punctuation() {
         for (en, fr) in FRENCH {
