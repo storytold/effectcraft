@@ -14,8 +14,8 @@ on:
         type: string
         required: true
 
-permissions:
-  contents: read
+# The callers grant only actions: write; it reads no repository contents.
+permissions: {}
 
 jobs:
   drop:
