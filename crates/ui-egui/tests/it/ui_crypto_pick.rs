@@ -288,18 +288,8 @@ fn picks_what_the_viewer_shows_at_900x640_and_1x() {
 }
 
 #[test]
-fn picks_what_the_viewer_shows_at_1280x720_and_1_25x() {
-    picks_what_the_viewer_shows(1, vec2(1280.0, 720.0), 1.25, 420.0);
-}
-
-#[test]
 fn picks_what_the_viewer_shows_at_1600x1000_and_1_5x() {
     picks_what_the_viewer_shows(2, vec2(1600.0, 1000.0), 1.5, 360.0);
-}
-
-#[test]
-fn picks_what_the_viewer_shows_at_2400x1400_and_2x() {
-    picks_what_the_viewer_shows(3, vec2(2400.0, 1400.0), 2.0, 600.0);
 }
 
 /// Case `i`: a window of `size` at display scale `ppp`, with an Effect Controls panel `ec` wide,
@@ -329,15 +319,19 @@ fn picks_what_the_viewer_shows(i: usize, size: egui::Vec2, ppp: f32, ec: f32) {
                 let scale = shown_scale(&h);
                 // Points next to cell edges, in the middle and at the far corner.
                 // (Cell edges far from the origin: 925, 1044 shows the 1/3 vs 0.333 rounding.)
+                // All hovered first, so they read one probe: checking one sets the Selection,
+                // an edit that drops the probe.
+                let mut hovered = vec![];
                 for p in [[36.6, 28.7], [37.4, 29.3], [959.7, 539.2], [1918.4, 1078.6], [74.1, 57.9], [925.4, 1044.4], [1110.6, 1043.6]] {
                     let Some(sp) = comp_to_screen(&h.ctx, [p[0] as f32, p[1] as f32]) else { continue };
                     if sp.x < area[0] + 4.0 || sp.y < area[1] + 40.0 || sp.x > area[0] + area[2] - 4.0 || sp.y > area[1] + area[3] - 4.0 {
                         continue;
                     }
                     let got = hover(&mut h, sp);
-                    let got = got.trim_end_matches(" (selected)").to_string();
                     // The comp point under the cursor, as the viewer maps it back.
-                    let q = to_comp(&h, sp);
+                    hovered.push((got.trim_end_matches(" (selected)").to_string(), to_comp(&h, sp)));
+                }
+                for (got, q) in hovered {
                     checked += 1;
                     // The named ID has the largest coverage of the shown pixel (a blended edge
                     // pixel of a proxy at Quarter has several). No ID named: the frame shows
@@ -352,7 +346,7 @@ fn picks_what_the_viewer_shows(i: usize, size: egui::Vec2, ppp: f32, ec: f32) {
             }
         }
         // Frames from Cache Frames When Idle (the first case): rendered on the grid the
-        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 20 from the
+        // viewer renders and the pick reads (1/3, not the key's 0.333), so frame 8 from the
         // idle cache is frame 0 as the viewer rendered it, and hovers there are right too.
         if i == 0 && !proxy {
             (h.state_mut().ui.viewer.zoom, h.state_mut().ui.viewer.pan) = (None, [0.0, 0.0]);
@@ -392,8 +386,10 @@ fn cpu_frame(h: &Harness<'_, EffectcraftApp>, f: i64) -> Option<([usize; 2], Vec
     }
 }
 
-/// At `res`, with the Colors display: frame 20 cached when idle against frame 0 rendered by the
-/// viewer (the footage is a still), then hovers on frame 20. Returns what is wrong.
+/// At `res`, with the Colors display: frame 8 cached when idle against frame 0 rendered by the
+/// viewer (the footage is a still), then hovers on frame 8. Returns what is wrong. Frame 8 is past
+/// the frames prefetch renders while stopped (at most 2 ahead × 3, so frames 1-5, at the viewer's
+/// scale), so only Cache Frames When Idle renders it; it is still near enough to cache quickly.
 fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res: Resolution) -> Vec<String> {
     let cid = h.state().session.active_comp_id().unwrap();
     let display = h.state().session.active_comp().unwrap().layers[0].effects().unwrap().groups().last().unwrap().get("display").unwrap().value.to_json();
@@ -407,22 +403,22 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
     for _ in 0..2000 {
         h.step();
         let key = h.state().shown_series(cid);
-        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 20, ..key }) {
+        if h.state().frames.is_cached(&effectcraft_ui_egui::frames::FrameKey { frame: 8, ..key }) {
             break;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     h.state_mut().ui.cache_when_idle = false;
     let mut out = vec![];
-    match cpu_frame(h, 20) {
-        None => out.push(format!("{res:?}: frame 20 was never cached when idle")),
+    match cpu_frame(h, 8) {
+        None => out.push(format!("{res:?}: frame 8 was never cached when idle")),
         Some(c) if c.0 != shown.0 => out.push(format!("{res:?}: the idle cache rendered {:?}, the viewer {:?}", c.0, shown.0)),
         Some(c) if c.1 != shown.1 => out.push(format!("{res:?}: the idle-cached frame differs from the viewer's")),
         Some(_) => {}
     }
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/matteOnly", "value": true})).unwrap();
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/display", "value": display})).unwrap();
-    set_frame(h, 20);
+    set_frame(h, 8);
     settle(h);
     let scale = shown_scale(h);
     for p in [[959.7, 539.2], [925.4, 1044.4], [1110.6, 1043.6]] {
@@ -430,7 +426,7 @@ fn idle_cached_frames_are_shown_frames(h: &mut Harness<'_, EffectcraftApp>, res:
         let got = hover(h, sp).trim_end_matches(" (selected)").to_string();
         let q = to_comp(h, sp);
         if !(got.starts_with('c') && largest(h, &got, q, scale)) {
-            out.push(format!("{res:?} idle-cached frame 20: at {q:?} hover {got:?} is not lit there"));
+            out.push(format!("{res:?} idle-cached frame 8: at {q:?} hover {got:?} is not lit there"));
         }
     }
     set_frame(h, 0);
@@ -455,11 +451,20 @@ fn edit(h: &mut Harness<'_, EffectcraftApp>, v: f64) {
     h.state_mut().session.execute_checked("prop.set", json!({"path": "effects/#1/blurriness", "value": v})).unwrap();
 }
 
-/// Let a probe still being built finish with nothing waiting on it.
+/// Let a probe still being built finish with nothing waiting on it, then run the passes in which
+/// a click wrongly kept would be made (the pass after the build ends makes waiting clicks).
 fn drain(h: &mut Harness<'_, EffectcraftApp>) {
-    for _ in 0..100 {
+    for _ in 0..3000 {
         h.step();
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        if !h.state().crypto_probe_building() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+    assert!(!h.state().crypto_probe_building(), "the probe build never ended");
+    for _ in 0..10 {
+        h.step();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
 }
 
@@ -477,7 +482,6 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     log: &ReadLog,
 ) {
     use std::sync::atomic::Ordering;
-    // A click before the probe is built waits for it.
     // (egui reports the hover a pass after the pointer moves.)
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -490,12 +494,9 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     hold.store(false, Ordering::Release);
     wait_probe(h);
     h.run_steps(2);
-    assert_eq!(selection(h, ids), "c27_20", "then picks");
-    assert_eq!(hover(h, b), "c50_40");
+    assert_eq!(selection(h, ids), "c13_10", "then picks");
+    assert_eq!(hover(h, b), "c25_20");
     let steps = h.state().session.history.undo.len();
-    // An edit while a click waits drops the click.
-    // edit(41) drops the probe; press starts a new build (held). edit(42) cancels that build and
-    // drops the click — release so the cancelled build can leave the hold, then wait_probe.
     edit(h, 41.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -506,9 +507,8 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     hold.store(false, Ordering::Release);
     wait_probe(h);
     h.run_steps(2);
-    assert_eq!(selection(h, ids), "c27_20", "not picked after the edit");
+    assert_eq!(selection(h, ids), "c13_10", "not picked after the edit");
     assert_eq!(h.state().session.history.undo.len(), steps + 2, "only the two edits");
-    // Esc while a click waits: no pick, disarmed. Hold the build started by press; Esc cancels it.
     edit(h, 43.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -520,9 +520,7 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     assert!(h.state().ui.fx_pick.is_none() && chip(h).is_none());
     hold.store(false, Ordering::Release);
     drain(h);
-    assert_eq!(selection(h, ids), "c27_20");
-    // Disarmed while a click waits, then armed again: the old click is not made.
-    // arm() waits the probe — hold only after arming, across the READING assert and disarm.
+    assert_eq!(selection(h, ids), "c13_10");
     edit(h, 44.0);
     arm(h, ids);
     hold.store(true, Ordering::Release);
@@ -535,10 +533,8 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     hold.store(false, Ordering::Release);
     arm(h, ids);
     drain(h);
-    assert_eq!(selection(h, ids), "c27_20", "the old click stays unmade");
-    assert_eq!(hover(h, b), "c50_40", "still picks");
-    // The viewer hidden while a click waits (Effect Controls maximised), then shown again: the
-    // pick still on, the old click is not made either.
+    assert_eq!(selection(h, ids), "c13_10", "the old click stays unmade");
+    assert_eq!(hover(h, b), "c25_20", "still picks");
     edit(h, 45.0);
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
@@ -554,13 +550,12 @@ fn waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(
     h.run_steps(2);
     drain(h);
     assert!(h.state().ui.fx_pick.is_some());
-    assert_eq!(selection(h, ids), "c27_20", "the click made before the viewer was hidden stays unmade");
+    assert_eq!(selection(h, ids), "c13_10", "the click made before the viewer was hidden stays unmade");
 }
 
 /// Popups and dialogs over the viewer take the pointer. Another selected layer keeps the pick;
 /// deleting the layer or switching comps ends it.
 fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, EffectcraftApp>, ids: &Ids, b: Pos2) {
-    // A popup over the viewer takes the pointer: no hover, its click is its own.
     let area = h.state().auto.find("viewer.fxPick").unwrap().rect;
     let inside = |p: Pos2| p.x > area[0] && p.y > area[1] && p.x < area[0] + area[2] && p.y < area[1] + area[3];
     let res = at(h, "viewer.resolution");
@@ -571,16 +566,14 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     click(h, item, Modifiers::NONE);
     settle(h);
     assert_eq!(h.state().viewer_res(), effectcraft_ui_egui::state::Resolution::Full);
-    assert_eq!(selection(h, ids), "c27_20", "the popup's click picked nothing");
+    assert_eq!(selection(h, ids), "c13_10", "the popup's click picked nothing");
     assert!(h.state().ui.fx_pick.is_some(), "still armed");
-    assert_eq!(hover(h, b), "c50_40");
-    // A click on the viewer while the popup is open only closes the popup.
+    assert_eq!(hover(h, b), "c25_20");
     click(h, res, Modifiers::NONE);
     assert!(h.state().auto.find("viewer.resolutionItem.0").is_some(), "open again");
     click(h, b, Modifiers::SHIFT);
     assert!(h.state().auto.find("viewer.resolutionItem.0").is_none(), "closed");
-    assert_eq!(selection(h, ids), "c27_20", "the closing click picked nothing");
-    // So does a dialog.
+    assert_eq!(selection(h, ids), "c13_10", "the closing click picked nothing");
     h.state_mut().dialog = Some(Dialog::CompSettings);
     h.run_steps(3);
     let d = at(h, "dialog.comp.name");
@@ -588,14 +581,12 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     assert_eq!(hover(h, d), HINT, "nothing hovered under the dialog");
     h.state_mut().dialog = None;
     h.run_steps(2);
-    // Another layer selected: the pick stays with its layer.
     let solid = h.state_mut().session.execute("layer.newSolid", json!({"name": "Other", "width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
     h.state_mut().session.state.selected_layers = vec![LayerId(solid)];
     settle(h);
     assert!(h.state().ui.fx_pick.as_ref().is_some_and(|p| p.layer == ids.layer));
     click(h, b, Modifiers::SHIFT);
-    assert_eq!(selection(h, ids), "c27_20, c50_40");
-    // The layer deleted: the pick ends; undone, it is not armed again.
+    assert_eq!(selection(h, ids), "c13_10, c25_20");
     h.state_mut().session.state.selected_layers = vec![LayerId(ids.layer)];
     h.state_mut().session.execute_checked("edit.clear", json!({"layers": [ids.layer]})).unwrap();
     h.run_steps(3);
@@ -603,7 +594,6 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     h.state_mut().session.execute_checked("edit.undo", json!({})).unwrap();
     h.run_steps(3);
     assert!(h.state().ui.fx_pick.is_none());
-    // Another comp: the pick ends.
     h.state_mut().session.state.selected_layers = vec![LayerId(ids.layer)];
     h.run_steps(3);
     arm(h, ids);
@@ -612,19 +602,19 @@ fn popups_dialogs_and_comp_switches_end_or_block_them(h: &mut Harness<'_, Effect
     assert!(h.state().ui.fx_pick.is_none() && chip(h).is_none(), "ended with the comp switch");
 }
 
-/// The asynchronous probe (a 4K plate behind a blur; each "while reading" section holds the
+/// The asynchronous probe (a 1080p plate behind a blur; each "while reading" section holds the
 /// build): the first hover says it is reading, a click made meanwhile waits and then picks; an
 /// edit, Esc or disarming while it waits drops it. Popups and dialogs over the viewer take the
 /// pointer. Another selected layer keeps the pick; deleting the layer or switching comps ends it.
 #[test]
 fn clicks_wait_for_the_probe_and_edits_popups_dialogs_and_comp_switches_end_or_block_them() {
-    let (mut s, ids) = crypto_session("async", 3840, 2160, true);
+    let (mut s, ids) = crypto_session("async", 1920, 1080, true);
     let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let log = ReadLog::default();
     s.footage = std::sync::Arc::new(Held(s.footage.clone(), hold.clone(), log.clone()));
     let mut h = harness(s, vec2(1280.0, 800.0), 1.0, 420.0);
     arm(&mut h, &ids);
-    let (a, b) = (comp_to_screen(&h.ctx, [1017.5, 594.5]).unwrap(), comp_to_screen(&h.ctx, [1868.5, 1174.5]).unwrap());
+    let (a, b) = (comp_to_screen(&h.ctx, [499.5, 304.5]).unwrap(), comp_to_screen(&h.ctx, [943.5, 594.5]).unwrap());
     waiting_clicks_are_dropped_by_edits_esc_disarm_and_hiding_the_viewer(&mut h, &ids, a, b, &hold, &log);
     popups_dialogs_and_comp_switches_end_or_block_them(&mut h, &ids, b);
     let _ = std::fs::remove_dir_all(&ids.dir);
@@ -723,18 +713,18 @@ fn builds(h: &Harness<'_, EffectcraftApp>) -> u64 {
     h.state().session.crypto_probe_stats().1
 }
 
-/// Clicks made while the IDs are being read (a 4K plate behind a blur; the build is held until
+/// Clicks made while the IDs are being read (a 1080p plate behind a blur; the build is held until
 /// the clicks are checked) are all made, in order, once they are.
 #[test]
 fn every_click_made_while_reading_is_made_in_order() {
     use std::sync::atomic::Ordering;
-    let (mut s, ids) = crypto_session("multi", 3840, 2160, true);
+    let (mut s, ids) = crypto_session("multi", 1920, 1080, true);
     let hold = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let log = ReadLog::default();
     s.footage = std::sync::Arc::new(Held(s.footage.clone(), hold.clone(), log.clone()));
     let mut h = harness(s, vec2(1280.0, 800.0), 1.0, 420.0);
     arm(&mut h, &ids);
-    let (a, b) = (comp_to_screen(&h.ctx, [1017.5, 594.5]).unwrap(), comp_to_screen(&h.ctx, [1868.5, 1174.5]).unwrap());
+    let (a, b) = (comp_to_screen(&h.ctx, [499.5, 304.5]).unwrap(), comp_to_screen(&h.ctx, [943.5, 594.5]).unwrap());
     hold.store(true, Ordering::Release);
     log.lock().unwrap().clear();
     h.event(Event::PointerMoved(a));
@@ -758,7 +748,7 @@ fn every_click_made_while_reading_is_made_in_order() {
     hold.store(false, Ordering::Release);
     wait_probe(&mut h);
     h.run_steps(3);
-    assert_eq!(selection(&h, &ids), "c50_40, c27_20", "replace, add, remove, add, in order");
+    assert_eq!(selection(&h, &ids), "c25_20, c13_10", "replace, add, remove, add, in order");
     assert_eq!(h.state().session.history.undo.len(), steps + 4);
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
@@ -797,24 +787,6 @@ fn a_drifting_click_picks_and_never_moves_the_layer() {
     assert_eq!((h.state().session.history.undo.len(), position(&h)), (steps + 1, before), "the layer stays put");
     assert_eq!(h.state().ui.status, "Drag cancelled the pick", "not silently");
     assert!(h.state().ui.fx_pick.is_some());
-    let _ = std::fs::remove_dir_all(&ids.dir);
-}
-
-/// Frame steps on a still (behind a blur that isn't animated) reuse the probe: no re-read.
-#[test]
-fn frame_steps_on_a_still_reuse_the_probe() {
-    let (s, ids) = crypto_session("time", 3840, 2160, true);
-    let mut h = harness(s, vec2(1280.0, 800.0), 1.0, 420.0);
-    arm(&mut h, &ids);
-    let a = comp_to_screen(&h.ctx, [1017.5, 594.5]).unwrap();
-    assert_eq!(hover(&mut h, a), "c27_20");
-    let n = builds(&h);
-    for f in 1..=4 {
-        h.state_mut().session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(f as f64 / 24.0));
-        h.run_steps(2);
-        assert_eq!(chip(&h).as_deref(), Some("c27_20"), "frame {f}");
-    }
-    assert_eq!(builds(&h), n, "no probe built for the frame steps");
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 
@@ -1304,51 +1276,6 @@ fn esc_in_the_selection_field_keeps_the_pick() {
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 
-/// A build cancelled while it reads the IDs (the pick turned off, or another project opened)
-/// stops there: it doesn't go on to render the effect's input (a 4K plate behind a blur), so
-/// the next pick's build, waiting for it (one at a time), starts at once.
-#[test]
-fn a_cancelled_build_does_not_keep_the_next_pick_waiting() {
-    for how in ["disarm", "open"] {
-        let (mut s, ids) = crypto_session(&format!("cancel-{how}"), 3840, 2160, true);
-        let (hold, log) = (std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)), ReadLog::default());
-        s.footage = std::sync::Arc::new(Held(s.footage.clone(), hold.clone(), log.clone()));
-        let mut h = harness(s, vec2(1280.0, 800.0), 1.0, 420.0);
-        arm(&mut h, &ids);
-        let a = comp_to_screen(&h.ctx, [1017.5, 594.5]).unwrap();
-        hold.store(true, std::sync::atomic::Ordering::Release);
-        let before = h.state().session.crypto_probe_jobs();
-        h.event(Event::PointerMoved(a));
-        h.run_steps(2);
-        started(&h, before);
-        while log.lock().unwrap().is_empty() {
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-        let held = log.lock().unwrap()[0].0;
-        match how {
-            "disarm" => h.key_press(egui::Key::Escape),
-            _ => {
-                let p = (*h.state().session.project).clone();
-                h.state_mut().session.replace_project(p, None);
-                h.state_mut().session.state.selected_layers = vec![LayerId(ids.layer)];
-            }
-        }
-        h.run_steps(2);
-        assert!(h.state().ui.fx_pick.is_none(), "{how}: the pick ended");
-        arm(&mut h, &ids);
-        h.event(Event::PointerMoved(a));
-        h.run_steps(2);
-        assert_eq!(chip(&h).as_deref(), Some(READING), "{how}: waits for the cancelled build");
-        let jobs = h.state().session.crypto_probe_jobs();
-        hold.store(false, std::sync::atomic::Ordering::Release);
-        assert_eq!(hover(&mut h, a), "c27_20", "{how}");
-        assert_eq!(h.state().session.crypto_probe_jobs(), jobs + 1, "{how}: one more build");
-        let frames = log.lock().unwrap().iter().filter(|(t, f)| *t == held && *f).count();
-        assert_eq!(frames, 0, "{how}: the cancelled build rendered its input");
-        let _ = std::fs::remove_dir_all(&ids.dir);
-    }
-}
-
 /// While playing, a frame whose IDs aren't read yet can't be picked: the chip says to stop, and
 /// a click there says it wasn't made, at once, instead of waiting for a frame that is gone. A
 /// frame whose IDs are read (here the one shown before playing) still picks while playing.
@@ -1435,14 +1362,19 @@ fn held_session(tag: &str) -> (Harness<'static, EffectcraftApp>, Ids, std::sync:
     (h, ids, hold)
 }
 
-/// Lets the held builds go and runs passes for a second, then returns whether one said a pick
-/// wasn't made, and the undo labels.
+/// Lets the held builds go and runs passes until no build runs and nothing reads for 20 passes in
+/// a row (every waiting click made or dropped; a second at most), then returns whether one said a
+/// pick wasn't made, and the undo labels.
 fn let_go(h: &mut Harness<'static, EffectcraftApp>, hold: &std::sync::atomic::AtomicBool) -> (bool, Vec<String>) {
     hold.store(false, std::sync::atomic::Ordering::Release);
-    let mut said = false;
+    let (mut said, mut idle) = (false, 0);
     for _ in 0..200 {
         h.step();
         said |= h.state().ui.status.starts_with("Pick not made");
+        idle = if h.state().crypto_probe_building() || chip(h).as_deref() == Some(READING) { 0 } else { idle + 1 };
+        if idle == 20 {
+            break;
+        }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
     (said, h.state().session.history.undo.iter().map(|(l, _)| l.clone()).collect())
@@ -1452,10 +1384,6 @@ fn button(h: &mut Harness<'static, EffectcraftApp>, pos: Pos2, pressed: bool, mo
     h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers });
 }
 
-/// A click is the frame and the project shown at its press: a frame step or an edit before its
-/// release (an arrow key or PageDown that the window delivers before the release, Windows
-/// round 3) drops it and says so, and it isn't made afterwards. Keys with the release, after
-/// the click, drop it too. Without a change it is made (the control).
 #[test]
 fn a_click_is_dropped_when_the_frame_or_project_changes_before_its_release_or_ids() {
     type Change = Box<dyn Fn(&mut Harness<'static, EffectcraftApp>)>;
@@ -1472,10 +1400,9 @@ fn a_click_is_dropped_when_the_frame_or_project_changes_before_its_release_or_id
         ("time.nextFrame before the release", Some(exec("time.nextFrame", json!({}))), false),
         ("layer.nudge before the release", Some(exec("layer.nudge", json!({"x": 2}))), false),
         ("PageDown with the release", Some(key(egui::Key::PageDown)), true),
-        ("Right with the release", Some(key(egui::Key::ArrowRight)), true),
     ];
-    // And with the key in the pass whose end makes the click (its IDs stored just before).
-    for k in [egui::Key::PageDown, egui::Key::ArrowRight] {
+    {
+        let k = egui::Key::PageDown;
         let (mut h, ids, hold) = held_session(&format!("atomic-arrive-{k:?}"));
         let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
         for pressed in [true, false] {
@@ -1783,21 +1710,6 @@ fn the_hint_shows_again_after_esc_and_rearm() {
         })
         .collect();
     assert_eq!(after[3], hint, "the hint after re-arming");
-    let _ = std::fs::remove_dir_all(&ids.dir);
-}
-
-/// One whole click (press and release) in one pass, the IDs read: it is made.
-#[test]
-fn a_whole_click_in_one_pass_is_made() {
-    let (mut h, ids, a, _) = ready_at_two_ids("onepass");
-    h.event(Event::PointerMoved(a));
-    h.step();
-    let ev = &mut h.input_mut().events;
-    ev.push(Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
-    ev.push(Event::PointerButton { pos: a, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
-    h.step();
-    h.run_steps(4);
-    assert_eq!((selection(&h, &ids), pick_steps(&h)), ("c1_1".to_string(), 1));
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 

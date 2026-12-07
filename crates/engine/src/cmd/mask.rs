@@ -8,13 +8,9 @@ use effectcraft_project::build::{self, Ids};
 use effectcraft_project::{Layer, MaskMode, PropGroup, Uid};
 use serde_json::{Value, json};
 
+use super::paint::pt;
 use super::{CommandSpec, b_p, bad, has_comp, has_layers, layer_mut, layer_p, merge_p, resolve_layer, str_p};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
-
-fn pt(v: Option<&Value>) -> Option<[f64; 2]> {
-    let a = v?.as_array()?;
-    Some([a.first()?.as_f64()?, a.get(1)?.as_f64()?])
-}
 
 fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
     v.and_then(Value::as_array).map(|a| a.iter().filter_map(|p| pt(Some(p))).collect()).unwrap_or_default()

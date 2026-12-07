@@ -562,16 +562,7 @@ version = "0.10.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "09ec2f926cc3060f09db9ebc5b52823d85268d24bb917e472c0c4bea35780a7d"
 dependencies = [
- "bit-vec 0.9.1",
-]
-
-[[package]]
-name = "bit-set"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c"
-dependencies = [
- "bit-vec 0.10.1",
+ "bit-vec",
 ]
 
 [[package]]
@@ -579,16 +570,6 @@ name = "bit-vec"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b71798fca2c1fe1086445a7258a4bc81e6e49dcd24c8d0dd9a1e57395b603f51"
-
-[[package]]
-name = "bit-vec"
-version = "0.10.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5727b15fa97d4f4fee0a3b7c3d550ed0269f54329207b86388de918604e31269"
-dependencies = [
- "borsh",
- "serde",
-]
 
 [[package]]
 name = "bit_field"
@@ -818,30 +799,6 @@ dependencies = [
  "rustc-hash 2.1.3",
  "ryu-js",
  "static_assertions",
-]
-
-[[package]]
-name = "borsh"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "553c5d846a6ba5150c65e3b1b8ec073bcf1abc20f9b7220de384a4443ea4e20a"
-dependencies = [
- "borsh-derive",
- "bytes",
- "cfg_aliases",
-]
-
-[[package]]
-name = "borsh-derive"
-version = "1.8.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "12cdfe656708a01f89b451a7d36466e6fe6c414de0aa18fc54f864f6f9ca9f56"
-dependencies = [
- "once_cell",
- "proc-macro-crate",
- "proc-macro2",
- "quote",
- "syn 3.0.6",
 ]
 
 [[package]]
@@ -1503,14 +1460,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-dpx"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
-dependencies = [
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "craft-ecproj-format"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
@@ -1815,17 +1764,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-psd"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
-dependencies = [
- "encoding_rs",
- "flate2",
- "rayon",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "craft-quit"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
@@ -1888,6 +1826,14 @@ dependencies = [
  "usvg",
  "vectorcraft-geom",
  "vectorcraft-pathops",
+]
+
+[[package]]
+name = "craft-texture"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
+dependencies = [
+ "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -2568,6 +2514,7 @@ name = "effectcraft-aep"
 version = "0.26.0"
 dependencies = [
  "craft-aep",
+ "craft-cms",
  "craft-mime",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2623,7 +2570,6 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
- "proptest",
  "serde",
 ]
 
@@ -2754,7 +2700,6 @@ dependencies = [
  "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-render",
- "effectcraft-text",
  "effectcraft-time",
  "js-sys",
  "log",
@@ -2814,14 +2759,12 @@ dependencies = [
  "effectcraft-keyframe",
  "effectcraft-project",
  "effectcraft-time",
- "filmcraft-color",
  "filmcraft-geom",
  "filmcraft-interchange",
  "filmcraft-media",
  "filmcraft-project",
  "filmcraft-time",
  "serde",
- "serde_json",
  "thiserror 2.0.21",
 ]
 
@@ -2864,7 +2807,7 @@ dependencies = [
  "craft-color",
  "craft-doc",
  "craft-docpath",
- "craft-dpx 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
+ "craft-dpx",
  "craft-exr 0.1.0 (git+https://github.com/storytold/craft-libs?rev=241ed3863a4a269b414ace0faa41d4ee7a6a48a5)",
  "craft-frame",
  "craft-gif",
@@ -2894,7 +2837,6 @@ dependencies = [
  "image",
  "log",
  "rayon",
- "serde_json",
  "tempfile",
  "thiserror 2.0.21",
 ]
@@ -2952,7 +2894,6 @@ dependencies = [
  "effectcraft-effects",
  "effectcraft-keyframe",
  "effectcraft-project",
- "effectcraft-raster",
  "serde_json",
  "wasmi",
 ]
@@ -2976,7 +2917,7 @@ name = "effectcraft-psd"
 version = "0.26.0"
 dependencies = [
  "craft-codepage",
- "craft-psd 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
+ "craft-psd",
  "miniz_oxide 0.9.1",
 ]
 
@@ -2995,6 +2936,7 @@ dependencies = [
 name = "effectcraft-render"
 version = "0.26.0"
 dependencies = [
+ "craft-texture",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -3035,6 +2977,7 @@ name = "effectcraft-script"
 version = "0.26.0"
 dependencies = [
  "boa_engine",
+ "effectcraft-aep",
  "effectcraft-engine",
  "effectcraft-expr",
  "effectcraft-keyframe",
@@ -3055,6 +2998,7 @@ dependencies = [
  "miniz_oxide 0.9.1",
  "ndarray",
  "rayon",
+ "sha2",
 ]
 
 [[package]]
@@ -3096,6 +3040,7 @@ name = "effectcraft-track"
 version = "0.26.0"
 dependencies = [
  "craft-mime",
+ "effectcraft-project",
  "effectcraft-raster",
  "effectcraft-segment",
  "rayon",
@@ -3122,7 +3067,6 @@ dependencies = [
  "craft-window",
  "effectcraft-color",
  "effectcraft-engine",
- "effectcraft-geom",
  "effectcraft-gpu",
  "effectcraft-host",
  "effectcraft-keyframe",
@@ -3157,6 +3101,7 @@ dependencies = [
 name = "effectcraft-web"
 version = "0.26.0"
 dependencies = [
+ "crc32fast",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",
@@ -3706,12 +3651,12 @@ version = "0.20.1"
 source = "git+https://github.com/storytold/filmcraft?rev=e7345f6e04a9bb921c2613a6aa92d162edf39b3b#e7345f6e04a9bb921c2613a6aa92d162edf39b3b"
 dependencies = [
  "craft-audio",
- "craft-dpx 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
+ "craft-dpx",
  "craft-exr 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
  "craft-hdr",
  "craft-media",
  "craft-media-source",
- "craft-psd 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
+ "craft-psd",
  "craft-sniff",
  "craft-tga",
  "craft-tiff",
@@ -3810,12 +3755,6 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
 ]
-
-[[package]]
-name = "fnv"
-version = "1.0.7"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 
 [[package]]
 name = "foldhash"
@@ -4775,7 +4714,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "525e9ff3e1a4be2fbea1fdf0e98686a6d98b4d8f937e1bf7402245af1909e8c3"
 dependencies = [
  "byteorder-lite",
- "quick-error 2.0.1",
+ "quick-error",
 ]
 
 [[package]]
@@ -5117,8 +5056,7 @@ checksum = "d4a5ff6bcca6c4867b1c4fd4ef63e4db7436ef363e0ad7531d1558856bae64f4"
 [[package]]
 name = "linesweeper"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a25df1b0c5432893f41bba817150e323703ee5f6d974f3a6808ac7fd7f046d18"
+source = "git+https://github.com/storytold/craft-libs?rev=98583a57b50716aad72aa03b3088c079f8971a6b#98583a57b50716aad72aa03b3088c079f8971a6b"
 dependencies = [
  "arrayvec",
  "kurbo",
@@ -5332,7 +5270,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "a616d2fb8c89516ac2723a581f69d6c18576046bed761bd6b305e5618e6ae130"
 dependencies = [
  "arrayvec",
- "bit-set 0.10.0",
+ "bit-set",
  "bitflags 2.13.2",
  "cfg-if",
  "cfg_aliases",
@@ -6561,8 +6499,6 @@ version = "1.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
 dependencies = [
- "bit-set 0.11.1",
- "bit-vec 0.10.1",
  "bitflags 2.13.2",
  "chacha20",
  "core_detect",
@@ -6570,8 +6506,6 @@ dependencies = [
  "rand 0.10.3",
  "rand_xorshift",
  "regex-syntax",
- "rusty-fork",
- "tempfile",
  "unarray",
 ]
 
@@ -6603,12 +6537,6 @@ name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
-
-[[package]]
-name = "quick-error"
-version = "1.2.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0"
 
 [[package]]
 name = "quick-error"
@@ -7139,18 +7067,6 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
-
-[[package]]
-name = "rusty-fork"
-version = "0.3.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cc6bf79ff24e648f6da1f8d1f011e9cac26491b619e6b9280f2b47f1774e6ee2"
-dependencies = [
- "fnv",
- "quick-error 1.2.3",
- "tempfile",
- "wait-timeout",
-]
 
 [[package]]
 name = "ruzstd"
@@ -8190,7 +8106,7 @@ dependencies = [
  "fax",
  "flate2",
  "half",
- "quick-error 2.0.1",
+ "quick-error",
  "weezl",
  "zune-jpeg",
 ]
@@ -8680,15 +8596,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
-name = "wait-timeout"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11"
-dependencies = [
- "libc",
-]
-
-[[package]]
 name = "walkdir"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9139,8 +9046,8 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "14c018fce9b6270aa203c2fdd56f3cce996713534bd757e4ea58c8560b121f14"
 dependencies = [
  "arrayvec",
- "bit-set 0.10.0",
- "bit-vec 0.9.1",
+ "bit-set",
+ "bit-vec",
  "bitflags 2.13.2",
  "bytemuck",
  "cfg_aliases",
@@ -9212,7 +9119,7 @@ dependencies = [
  "android_system_properties",
  "arrayvec",
  "ash",
- "bit-set 0.10.0",
+ "bit-set",
  "bitflags 2.13.2",
  "block2 0.6.2",
  "bytemuck",
@@ -9954,9 +9861,11 @@ version = "0.26.0"
 dependencies = [
  "chrono",
  "pkg-config",
+ "roxmltree",
  "serde_json",
  "sha2",
  "tempfile",
+ "toml",
 ]
 
 [[package]]

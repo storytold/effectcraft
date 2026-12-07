@@ -1,24 +1,47 @@
 name: SonarCloud
 
+# Every push to main is analysed. A pull request is analysed only when it carries the `sonar` label:
+# adding the label starts the analysis, and later pushes to a labelled PR re-run it. Without the
+# label the workflow still starts, but its job is skipped, which GitHub reports as a skipped (not
+# failing or pending) check.
 on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened]
+    types: [opened, synchronize, reopened, labeled]
+    # Docs-only changes have no coverage to report.
+    paths-ignore: ['**/*.md', 'docs/**']
 
 permissions:
   contents: read
 
+# Main runs queue in one group: the running analysis always finishes and publishes coverage, and of
+# the pushes that land meanwhile only the newest waits (GitHub cancels an older waiting run), so a
+# burst of merges is analysed once at its tip instead of once per commit. PR pushes cancel. A PR run
+# that analyses nothing (no `sonar` label, or another label added) gets a group of its own, so it
+# never cancels a labelled PR's analysis in progress.
 concurrency:
-  group: ${{ github.ref == 'refs/heads/main' && format('sonarcloud-main-{0}', github.sha) || format('sonarcloud-{0}', github.ref) }}
-  # A push to main is the run that publishes coverage; superseded runs there would never finish.
+  group: >-
+    sonarcloud-${{ github.ref }}${{ github.event_name == 'pull_request'
+    && (!contains(github.event.pull_request.labels.*.name, 'sonar')
+    || (github.event.action == 'labeled' && github.event.label.name != 'sonar'))
+    && format('-skip-{0}', github.run_id) || '' }}
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   sonarcloud:
+    # On a pull request only with the `sonar` label; adding any other label does not re-run it.
+    if: >-
+      github.event_name != 'pull_request'
+      || (contains(github.event.pull_request.labels.*.name, 'sonar')
+      && (github.event.action != 'labeled' || github.event.label.name == 'sonar'))
     # Track shared CI improvements on main.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
       timeout-minutes: 120
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
+      # No dependency cache for the instrumented build: with the analysis on main and labelled PRs
+      # only, its 1.46 GB entry is worth less than the room it takes in the 10 GB Actions cache that
+      # the PR gates restore from. Each analysis builds its archive from source instead.
+      build-cache: false
     secrets: inherit

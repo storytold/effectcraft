@@ -12,6 +12,7 @@
 
 use std::sync::Arc;
 
+use super::vector::set;
 use effectcraft_color::BlendMode;
 use effectcraft_color::Label;
 use effectcraft_keyframe::{Gradient, Justify, ShapePath, TextDoc, Value};
@@ -535,16 +536,10 @@ fn add_adjustment_effect(proj: &mut Project, l: &mut Layer, adj: &Adjustment, co
     }
 }
 
-// ---------------------------------------------------------------- layer effects → styles
+// layer effects → styles
 
 fn style_mode(m: BlendMode) -> Value {
     Value::Enum(STYLE_BLEND_MODES.iter().position(|x| x.1 == m).unwrap_or(0) as u32)
-}
-
-fn set(g: &mut PropGroup, k: &str, v: Value) {
-    if let Some(p) = g.get_mut(k) {
-        p.value = v;
-    }
 }
 
 fn color4(c: [f64; 3]) -> Value {
