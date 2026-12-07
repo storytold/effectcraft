@@ -142,7 +142,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("gridSpacing", "Grid Spacing", num(2.0), slider(1.0, 100.0, 1.0, 20.0, 0)),
                 p("size", "Size", num(100.0), slider(0.0, 1000.0, 0.0, 300.0, 1)),
                 // As Ball Grid's Shading: 0 flat discs, ±100 lit spheres (negative: lit from the
-                // lower right).
+                // upper left, as Ball Grid's default).
                 p("shading", "Shading", num(0.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("scatter", "Scatter", num(100.0), slider(0.0, 1000.0, 0.0, 300.0, 1)),
                 p("speed", "Speed", num(1.0), slider(-10.0, 10.0, -4.0, 4.0, 2)),

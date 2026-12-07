@@ -7,7 +7,7 @@ EffectCraft ships 308 effects with 3275 parameters in total, grouped into the sa
 
 - **GPU**: 280 effects also run on the GPU compositor with identical results.
 - **32**: 308 effects process 32-bit float (HDR, overbright) pixels without clamping.
-- **Status**: 308 implemented in full, 0 partial (what is missing is listed).
+- **Status**: 307 implemented in full, 1 partial (what is missing is listed).
 
 Effects are addressed by id (`ec.<category>.<name>`) or display name in commands, scripts and the control channel, and every parameter by its id (`effects/#1/blurriness`). A parameter that was renamed keeps its old name working in expressions of older projects: `effect("CC Ball Action")("Instability State")` still reads Scatter Motion.
 
@@ -326,7 +326,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Foam | `ec.sim.foam` | 36 | GPU | 32 | Implemented |
 | Liquid Particles | `ec.sim.ccmrmercury` | 28 | GPU | 32 | Implemented |
 | Particle Emitter 2D | `ec.sim.ccparticlesystems2` | 24 | GPU | 32 | Implemented |
-| Particle Emitter 3D | `ec.sim.ccparticleworld` | 65 | GPU | 32 | Implemented |
+| Particle Emitter 3D | `ec.sim.ccparticleworld` | 65 | GPU | 32 | Partial: Rotation Axis X/Y is approximated by narrowing the square sprite as it turns; Texture Time offers only Current and Birth, and Birth keeps at most 120 distinct frames within 512 MiB (older births show the nearest one) |
 | Particle Playground | `ec.sim.particleplayground` | 97 | GPU | 32 | Implemented |
 | Pixel Scatter | `ec.sim.ccscatterize` | 4 | GPU | 32 | Implemented |
 | Pixel Shatter | `ec.sim.ccpixelpolly` | 10 | GPU | 32 | Implemented |

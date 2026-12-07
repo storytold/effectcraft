@@ -560,6 +560,11 @@ pub trait EffectHost: Sync {
     fn comp_time_at_layer(&self, _layer_time: f64) -> Option<f64> {
         None
     }
+    /// Map a composition time to this effect layer's time in seconds (the inverse of
+    /// [`EffectHost::comp_time_at_layer`]), when the host knows it.
+    fn layer_time_at_comp(&self, _comp_time: f64) -> Option<f64> {
+        None
+    }
     /// Layer `id` with its masks but none of its effects at comp time `comp_time` (seconds):
     /// [`EffectHost::layer_masks`] at another time. `None` when unavailable.
     fn layer_masks_at(&self, _id: u64, _comp_time: f64) -> Option<LayerPixels> {

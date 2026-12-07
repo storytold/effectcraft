@@ -500,10 +500,12 @@ pub fn particle_state(id: &str, ctx: &EffectCtx) -> Option<Vec<crate::psim::SimP
 }
 
 /// The simulation cache key of a stepped particle effect at a constant Birth Rate (the tests'
-/// reference): every parameter but CC Particle World's Effect Camera, Birth Rate and producer.
+/// reference): CC Particle World's key, every parameter but those [`PW`] leaves out, Birth Rate
+/// and the producer.
 #[cfg(test)]
 pub(super) fn sim_key(ctx: &EffectCtx, salt: u64) -> u64 {
-    let mut skip = vec![PW_EFFECT_CAMERA, "birthRate"];
+    let mut skip = PW.skip.to_vec();
+    skip.push("birthRate");
     skip.extend(PW.producer.cache_skips());
     params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, salt, &skip)
 }

@@ -1,4 +1,4 @@
-use super::{EffectSpec, hash1};
+use super::{EffectSpec, Value, hash1};
 pub(crate) use crate::{pct, pt};
 
 pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {

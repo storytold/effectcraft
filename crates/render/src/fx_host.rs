@@ -192,6 +192,10 @@ impl EffectHost for FxHost<'_, '_, '_> {
         layer_time.is_finite().then(|| self.layer.comp_time(Tick::from_seconds_f64(layer_time)).seconds())
     }
 
+    fn layer_time_at_comp(&self, comp_time: f64) -> Option<f64> {
+        comp_time.is_finite().then(|| self.layer.layer_time(Tick::from_seconds_f64(comp_time)).seconds())
+    }
+
     fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
         let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
         if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {

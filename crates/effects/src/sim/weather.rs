@@ -7,8 +7,8 @@ use crate::util::layer_rect_at;
 // ------------------------------------------------------------------ shared weather controls
 
 /// Rainfall's Background Reflection / Snowfall's Background Illumination group (`group` is its
-/// match id): how much of the layer behind a drop or flake, averaged over Spread Width x Spread
-/// Height around it, shows in it.
+/// match id): how much of the layer behind a drop or flake, sampled at its centre and the corners
+/// of a Spread Width x Spread Height box around it, shows in it.
 pub(super) fn background_params(group: &str) -> Vec<crate::ParamSpec> {
     let ids: [&'static str; 3] = if group == "backgroundReflection" {
         ["backgroundReflection/influence", "backgroundReflection/spreadWidth", "backgroundReflection/spreadHeight"]
@@ -53,8 +53,8 @@ impl Ground {
         self.y + self.band * k
     }
 
-    /// The opacity of an item whose lowest point is at layer y `y` (depth factor `k`): 1 above
-    /// the ground, fading to 0 at [`Ground::floor`].
+    /// The opacity of an item whose reference point is at layer y `y` (a drop's lowest point, a
+    /// flake's centre; depth factor `k`): 1 above the ground, fading to 0 at [`Ground::floor`].
     fn alpha(&self, y: f32, k: f32) -> f32 {
         let d = y - self.y;
         if d <= 0.0 {
@@ -65,8 +65,9 @@ impl Ground {
     }
 }
 
-/// Background Reflection / Illumination: the layer averaged over a Spread Width x Spread Height
-/// box (buffer pixels) around each sprite, mixed in by Influence.
+/// Background Reflection / Illumination: the layer averaged over five samples (the sprite's
+/// centre and the corners of a Spread Width x Spread Height box, buffer pixels, around it), mixed
+/// in by Influence.
 #[derive(Clone, Copy, Debug)]
 struct Background {
     influence: f32,
@@ -245,7 +246,8 @@ pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             let amp = wig * 2.0 * k * (1.0 + wigvar * hs(i, 5, seed));
             let fr = wfreq * (1.0 + wfvar * hs(i, 6, seed));
             let ph = h(i, 9, seed) * std::f32::consts::TAU;
-            let margin = r + amp.abs() + 2.0;
+            // Stochastic Wiggle can sway a flake 1.5 times its amplitude.
+            let margin = r + amp.abs() * (if stochastic { 1.5 } else { 1.0 }) + 2.0;
             let y = wrap(h(i, 10, seed) * (lh + 2.0 * margin) + vy * t + oy, -margin, lh + 2.0 * margin);
             // Stochastic Wiggle: a smooth random sway instead of a regular swing.
             let sway = if stochastic {
@@ -502,9 +504,10 @@ pub(super) fn star_burst_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let spacing = pr.f("gridSpacing").max(1.0) as f32;
     let size = pr.f("size") as f32 / 100.0;
     let blend = pr.f("blendWithOriginal") as f32 / 100.0;
-    // Shading: flat discs at 0, Ball Grid's lit spheres otherwise.
+    // Shading: flat discs at 0, Ball Grid's lit spheres otherwise (lit from the same side at the
+    // same sign: Ball Grid's Shading is the negative of the sprite's own shade).
     let shading = (fd(pr, "shading", 0.0) / 100.0).clamp(-1.0, 1.0) as f32;
-    let shape = if shading == 0.0 { Shape::Disc } else { Shape::Ball { shade: shading } };
+    let shape = if shading == 0.0 { Shape::Disc } else { Shape::Ball { shade: -shading } };
     let seed = ctx.seed.wrapping_mul(0x3c6e);
     let (lw, lh) = (ctx.layer_size[0] as f32, ctx.layer_size[1] as f32);
     let s = b.scale as f32;
