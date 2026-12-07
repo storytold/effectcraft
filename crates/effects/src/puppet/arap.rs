@@ -436,53 +436,8 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
     let w = |k: usize| weights.get(k).copied().unwrap_or(1.0);
     let scale2 = mean_edge2(rest, tris).max(1e-12);
 
-    // ---- Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
-    let mut a = Sparse::new(2 * n);
-    let mut b = vec![0.0; 2 * n];
-    for (k, t) in tris.iter().enumerate() {
-        let wk = w(k);
-        for (i, j, l) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
-            let e = [rest[j][0] - rest[i][0], rest[j][1] - rest[i][1]];
-            let d = [rest[l][0] - rest[i][0], rest[l][1] - rest[i][1]];
-            let ee = e[0] * e[0] + e[1] * e[1];
-            if ee <= 1e-18 {
-                continue;
-            }
-            // R90(u) = (-u.y, u.x).
-            let r90 = [-e[1], e[0]];
-            let x = (d[0] * e[0] + d[1] * e[1]) / ee;
-            let y = (d[0] * r90[0] + d[1] * r90[1]) / ee;
-            // residual = B_l v_l + B_i v_i + B_j v_j with 2x2 blocks; R = [[0,-1],[1,0]].
-            let bl = [[1.0, 0.0], [0.0, 1.0]];
-            let bi = [[x - 1.0, -y], [y, x - 1.0]];
-            let bj = [[-x, y], [-y, -x]];
-            let blocks = [(l, bl), (i, bi), (j, bj)];
-            for (va, ba) in &blocks {
-                for (vb, bb) in &blocks {
-                    // ba^T bb
-                    for r in 0..2 {
-                        for c in 0..2 {
-                            let v = ba[0][r] * bb[0][c] + ba[1][r] * bb[1][c];
-                            if v != 0.0 {
-                                a.add(2 * va + r, 2 * vb + c, wk * v);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    for e in &h.edges {
-        let ww = e.weight;
-        for c in 0..2 {
-            a.add(2 * e.i + c, 2 * e.i + c, ww);
-            a.add(2 * e.j + c, 2 * e.j + c, ww);
-            a.add(2 * e.i + c, 2 * e.j + c, -ww);
-            a.add(2 * e.j + c, 2 * e.i + c, -ww);
-            b[2 * e.j + c] += ww * e.vec[c];
-            b[2 * e.i + c] -= ww * e.vec[c];
-        }
-    }
+    // Step 1: similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …).
+    let (mut a, mut b) = similarity_system(rest, tris, weights, &h.edges);
     // Stiff enough to land within a small fraction of a pixel, against either system's diagonal.
     let area: f64 = tris.iter().map(|t| tri_area(rest, t)).sum();
     let mut pins_from: Vec<[f64; 2]> = h.fixed.iter().map(|(i, _)| rest[*i]).collect();
@@ -509,7 +464,7 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
     System::new(a, free2, limits.max_factor).solve(&b, &mut x);
     let mut cur: Vec<[f64; 2]> = (0..n).map(|i| [x[2 * i], x[2 * i + 1]]).collect();
 
-    // ---- Step 2: fit rotations, then match edge vectors (x and y separately).
+    // Step 2: fit rotations, then match edge vectors (x and y separately).
     let cots: Vec<[f64; 3]> = tris.iter().map(|t| cot_weights(rest[t[0]], rest[t[1]], rest[t[2]])).collect();
     // Corners of an edge of a triangle, and the corner opposite it.
     const EDGES: [(usize, usize, usize); 3] = [(1, 2, 0), (2, 0, 1), (0, 1, 2)];
@@ -589,6 +544,58 @@ pub(crate) fn deform_with(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64
         }
     }
     cur
+}
+
+/// The similarity-invariant energy over 2n unknowns (x0, y0, x1, y1, …) with the edge targets.
+pub(super) fn similarity_system(rest: &[[f64; 2]], tris: &[[usize; 3]], weights: &[f64], edges: &[EdgeTarget]) -> (Sparse, Vec<f64>) {
+    let n = rest.len();
+    let mut a = Sparse::new(2 * n);
+    let mut b = vec![0.0; 2 * n];
+    for (k, t) in tris.iter().enumerate() {
+        let wk = weights.get(k).copied().unwrap_or(1.0);
+        for (i, j, l) in [(t[0], t[1], t[2]), (t[1], t[2], t[0]), (t[2], t[0], t[1])] {
+            let e = [rest[j][0] - rest[i][0], rest[j][1] - rest[i][1]];
+            let d = [rest[l][0] - rest[i][0], rest[l][1] - rest[i][1]];
+            let ee = e[0] * e[0] + e[1] * e[1];
+            if ee <= 1e-18 {
+                continue;
+            }
+            // R90(u) = (-u.y, u.x).
+            let r90 = [-e[1], e[0]];
+            let x = (d[0] * e[0] + d[1] * e[1]) / ee;
+            let y = (d[0] * r90[0] + d[1] * r90[1]) / ee;
+            // residual = B_l v_l + B_i v_i + B_j v_j with 2x2 blocks; R = [[0,-1],[1,0]].
+            let bl = [[1.0, 0.0], [0.0, 1.0]];
+            let bi = [[x - 1.0, -y], [y, x - 1.0]];
+            let bj = [[-x, y], [-y, -x]];
+            let blocks = [(l, bl), (i, bi), (j, bj)];
+            for (va, ba) in &blocks {
+                for (vb, bb) in &blocks {
+                    // ba^T bb
+                    for r in 0..2 {
+                        for c in 0..2 {
+                            let v = ba[0][r] * bb[0][c] + ba[1][r] * bb[1][c];
+                            if v != 0.0 {
+                                a.add(2 * va + r, 2 * vb + c, wk * v);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for e in edges {
+        let ww = e.weight;
+        for c in 0..2 {
+            a.add(2 * e.i + c, 2 * e.i + c, ww);
+            a.add(2 * e.j + c, 2 * e.j + c, ww);
+            a.add(2 * e.i + c, 2 * e.j + c, -ww);
+            a.add(2 * e.j + c, 2 * e.i + c, -ww);
+            b[2 * e.j + c] += ww * e.vec[c];
+            b[2 * e.i + c] -= ww * e.vec[c];
+        }
+    }
+    (a, b)
 }
 
 /// The longer side of the mesh's bounding box.

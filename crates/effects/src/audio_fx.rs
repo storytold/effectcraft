@@ -24,14 +24,11 @@ use std::f64::consts::PI;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
-use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
+use crate::util::passthrough;
+use crate::{EffectSpec, Params, num, p, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>) -> EffectSpec {
     EffectSpec { id, name, category: "Audio", params, render: passthrough, gpu: false, float: true }
-}
-
-fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
-    b
 }
 
 fn pct(default: f64) -> (Value, ParamUi) {
@@ -308,7 +305,7 @@ fn mix_dry_wet(buf: &mut [f32], dry_src: &[f32], dry: f32, wet: f32) {
     }
 }
 
-// ---------------------------------------------------------------- biquads (RBJ cookbook)
+// biquads (RBJ cookbook)
 
 /// Normalised second-order section coefficients (a0 = 1).
 #[derive(Clone, Copy, Debug)]
@@ -390,7 +387,7 @@ fn run_biquad(buf: &mut [f32], q: Biquad) {
     }
 }
 
-// ---------------------------------------------------------------- delay lines
+// delay lines
 
 /// Linear-interpolated read `d` samples (fractional) behind position `i` of channel `ch`.
 fn read_frac(src: &[f32], i: usize, ch: usize, d: f64) -> f32 {

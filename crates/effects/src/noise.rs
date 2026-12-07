@@ -9,14 +9,10 @@ use rayon::prelude::*;
 use crate::generate::value_noise;
 use crate::grain_shared::sampling_boxes;
 use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, lerp, premul, smoothstep, split, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Noise & Grain", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
 }
 
 /// Fractional-octave fBm of value noise in 0..1 (octave amplitude 0.5, frequency 2).
@@ -35,7 +31,7 @@ pub(crate) fn fbm(u: f32, v: f32, z: f32, seed: u32, octaves: f32) -> f32 {
     sum / norm.max(1e-6)
 }
 
-// ---- Add Grain / Match Grain shared look ----
+// Add Grain / Match Grain shared look
 
 /// Blending Mode options of Add Grain and Match Grain.
 pub(crate) const GRAIN_BLEND_MODES: [&str; 5] = ["Film", "Multiply", "Add", "Screen", "Overlay"];
@@ -333,8 +329,6 @@ pub(crate) fn draw_boxes(img: &mut Image, boxes: &[(usize, usize, usize)], c: [f
     }
 }
 
-// ---- Add Grain ----
-
 fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let look = GrainLook::from_params(ctx);
     // Viewing Mode (Final Output for projects saved before it existed).
@@ -376,7 +370,7 @@ fn add_grain(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Median (Huang sliding histogram) ----
+// Median (Huang sliding histogram)
 
 const NB: usize = 512;
 
@@ -705,7 +699,7 @@ fn finish_remove_grain(ctx: &EffectCtx, b: &mut Buf, before: &Image, view: u32) 
     }
 }
 
-// ---- Noise Alpha / Noise HLS ----
+// Noise Alpha / Noise HLS
 
 /// Per-pixel noise in 0..1 that changes smoothly with `phase` (whole units = new pattern).
 #[inline]

@@ -82,7 +82,7 @@ impl Default for FillOpts {
     }
 }
 
-// ------------------------------------------------------------------ helpers
+// helpers
 
 #[inline]
 fn rnd(seed: u32, a: u32, b: u32) -> u32 {
@@ -137,8 +137,6 @@ pub fn psnr(a: &Image, b: &Image, region: Option<&[bool]>) -> f64 {
     }
     10.0 * (1.0 / (se / n)).log10()
 }
-
-// ------------------------------------------------------------------ membrane
 
 /// Harmonic fill of `data` (`w × h`, 4 channels) where `known` is false.
 fn membrane_core(data: &mut [[f32; 4]], known: &[bool], w: usize, h: usize) {
@@ -220,7 +218,7 @@ pub fn membrane_fill(img: &Image, hole: &[bool]) -> Image {
     out
 }
 
-// ------------------------------------------------------------------ PatchMatch
+// PatchMatch
 
 struct Level {
     w: usize,
@@ -561,7 +559,7 @@ pub fn patch_fill(img: &Image, hole: &[bool], init: Option<&Image>, patch: usize
     Image { width: img.width, height: img.height, data: l.img }
 }
 
-// ------------------------------------------------------------------ flow-guided propagation
+// flow-guided propagation
 
 /// Block flow `a` → `b` (tile 8, search radius 6) with the tiles that touch either hole replaced
 /// by the membrane interpolation of the surrounding motion (flow completion).

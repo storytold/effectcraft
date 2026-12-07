@@ -11,13 +11,7 @@ use effectcraft_raster::Image;
 use rayon::prelude::*;
 
 use crate::util::{Plane, fit_buffer, fit_layer, gauss_plane, lerp4, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, ParamSpec, num, p, popup, slider};
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---------------------------------------------------------------- Channel Balance
+use crate::{Buf, EffectCtx, ParamSpec, num, p, pct, popup, slider};
 
 /// Application ▸ Channel Balance: per channel (red, green, blue) multipliers of the Shadows,
 /// Midtones and Highlights grain weights, `[channel][tone]`.
@@ -45,7 +39,7 @@ pub(crate) fn channel_balance(ctx: &EffectCtx) -> [[f32; 3]; 3] {
     CHANNEL_BALANCE_IDS.map(|ids| ids.map(|id| ctx.params.get(id).map(Value::as_f64).unwrap_or(1.0).max(0.0) as f32))
 }
 
-// ---------------------------------------------------------------- Sampling
+// Sampling
 
 const POINT_IDS: [&str; 10] = [
     "sampling/noiseSamplePoints/point1",
@@ -214,7 +208,7 @@ pub(crate) fn layer_sample_frame(ctx: &EffectCtx, b: &Buf, id: &str) -> Option<I
     Some(fit_layer(ctx, b, &other, false))
 }
 
-// ---------------------------------------------------------------- Blend with Original
+// Blend with Original
 
 /// Combine Match and Mask Using options.
 pub(crate) const COMBINE: [&str; 2] = ["Add", "Multiply"];

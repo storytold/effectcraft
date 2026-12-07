@@ -148,23 +148,6 @@ impl PanelKind {
         let n = s.to_ascii_lowercase().replace([' ', '_', '-', '&'], "");
         Self::ALL.iter().copied().find(|p| format!("{p:?}").to_ascii_lowercase() == n || p.title().to_ascii_lowercase().replace([' ', '&', '-'], "") == n)
     }
-    /// Window-menu shortcut.
-    pub fn window_shortcut(self) -> Option<&'static str> {
-        match self {
-            PanelKind::Project => Some("Cmd+0"),
-            PanelKind::Info => Some("Cmd+2"),
-            PanelKind::Preview => Some("Cmd+3"),
-            PanelKind::Audio => Some("Cmd+4"),
-            PanelKind::EffectsPresets => Some("Cmd+5"),
-            PanelKind::Character => Some("Cmd+6"),
-            PanelKind::Paragraph => Some("Cmd+7"),
-            PanelKind::Paint => Some("Cmd+8"),
-            PanelKind::Brushes => Some("Cmd+9"),
-            PanelKind::RenderQueue => Some("Cmd+Alt+0"),
-            PanelKind::EffectControls => Some("F3"),
-            _ => None,
-        }
-    }
     /// Chrome-less panels (none in the AE layout; kept for parity with the docking code).
     pub fn compact(self) -> bool {
         false

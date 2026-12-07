@@ -8,7 +8,7 @@ impl EffectcraftApp {
         self.ui_pass_seq
     }
 
-    // ---------------------------------------------------------------- control channel
+    // control channel
 
     pub(crate) fn raise_for_control(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
@@ -210,7 +210,7 @@ impl EffectcraftApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
-    // ---------------------------------------------------------------- frame
+    // frame
 
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
