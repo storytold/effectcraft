@@ -189,7 +189,8 @@ jobs:
   # It never fails: AutoCraft reads every failed check on a car, and a report must not eject one.
   flaky-report:
     needs: [gate]
-    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
+    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:

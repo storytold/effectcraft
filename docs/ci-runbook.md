@@ -13,7 +13,8 @@ requires it, so it is the check people and AutoCraft read, not a lock.
 
 - Drafts run the same gate. A cancelled run leaves no `ci / required` result: re-run it, or push.
   Marking a PR ready for review runs the gate again.
-- Adding the `full-ci` label does not start a run; re-run the workflow (or push) after adding it.
+- Adding or removing the `full-ci` or `test-budget` label starts a new run, which cancels the older one.
+  Any other label starts a run whose jobs all skip, so it never cancels the gate.
 
 ## Merging
 
