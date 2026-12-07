@@ -153,7 +153,9 @@ fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     // What the kernel doesn't implement runs on the CPU: a section switched off, White
     // Balance's neutral colour, a look in linear space, a custom grading layer, the HDR ranges
-    // of the RGB curves and wheels.
+    // of the RGB curves and wheels. HSL Secondary, the RGB and hue/saturation curves and High
+    // Dynamic Range never get here: `catalog::gpu_supported` sends any of them away from its
+    // default to the CPU (`CPU_ONLY_CONTROLS`).
     let off = |id: &str| pr.get(id).is_some_and(|v| !v.as_bool());
     let wb = pr.color("basicCorrection/whiteBalance/whiteBalance");
     if ["basicCorrection/active", "creative/active", "curves/active", "colorWheels/active", "vignette/active"].into_iter().any(off)
