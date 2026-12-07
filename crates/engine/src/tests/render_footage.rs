@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use effectcraft_project::render_queue::RenderStatus;
-use effectcraft_project::{Footage, FootageKind, ItemId};
+use effectcraft_project::{Footage, FootageKind, ItemId, ItemKind};
 use serde_json::{Value, json};
 
 use super::render_overwrite::Fixture;
@@ -40,6 +40,20 @@ fn an_item_using_footage_whose_file_is_gone_fails_with_the_file_named() {
     assert!(f.exported().is_empty(), "the exporter was not started");
     assert!(!f.path("main.mp4").exists());
     assert!(failed_reason(&f, 0).contains("clip.mov"));
+}
+
+/// The renderer skips footage flagged missing, whatever the disk shows now (the file came back
+/// after the project was opened and nothing checked the footage again).
+#[test]
+fn footage_flagged_missing_fails_the_item_although_its_file_is_there() {
+    let mut f = Fixture::new("footage-flagged");
+    let clip = f.footage("clip.mov");
+    queue(&mut f, "Main", clip, "main.mp4");
+    let ItemKind::Footage(footage) = &mut Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().kind else { panic!("footage") };
+    footage.missing = true;
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("clip.mov") && e.contains("is missing"), "{e}");
+    assert!(!f.path("main.mp4").exists());
 }
 
 #[test]
@@ -99,12 +113,13 @@ fn a_missing_original_behind_a_proxy_in_use_renders_and_a_missing_proxy_does_not
     Arc::make_mut(&mut f.s.project).item_mut(clip).unwrap().proxy = Some(Box::new(effectcraft_project::Proxy { footage: proxy, enabled: true }));
     std::fs::remove_file(f.path("clip.mov")).unwrap();
     // The proxy is used and there: the missing original is not read.
+    let item = f.s.project.render_queue[0].id;
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": item, "proxyUse": "all"})).unwrap();
     f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
     assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
-    // Without proxies the original is read.
-    let item = f.s.project.render_queue[0].id;
-    f.s.execute("renderQueue.setRenderSettings", json!({"item": item, "proxyUse": "none"})).unwrap();
     std::fs::remove_file(f.path("main.mp4")).unwrap();
+    // Without proxies the original is read.
+    f.s.execute("renderQueue.setRenderSettings", json!({"item": item, "proxyUse": "none"})).unwrap();
     let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
     assert!(e.contains("clip.mov") && e.contains("is missing"), "{e}");
     // With proxies and the proxy gone, the proxy is the one reported.

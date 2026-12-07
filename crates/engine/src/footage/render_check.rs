@@ -34,13 +34,17 @@ fn read_from<'a>(queued: &RenderQueueItem, item: &'a Item) -> Option<(bool, &'a 
     (f.kind != FootageKind::Data && !f.path.is_empty()).then_some((proxy, f))
 }
 
+fn missing_text(path: &str, proxy: bool) -> String {
+    format!("{}{path} is missing", if proxy { "proxy " } else { "" })
+}
+
 /// What the refusal of an item says: the first few footage files, the rest counted.
 fn reason(unreadable: &[&str]) -> String {
     const SHOWN: usize = 3;
     let shown = unreadable.iter().take(SHOWN).copied().collect::<Vec<_>>().join("; ");
     let more = unreadable.len().saturating_sub(SHOWN);
     let more = if more > 0 { format!(" (and {more} more)") } else { String::new() };
-    format!("Footage cannot be read: {shown}{more}. Relink it, or render anyway with allowMissing (--allow-missing in the CLI).")
+    format!("Footage cannot be read: {shown}{more}. Relink it, or render anyway with allowMissing (--allow-missing in the CLI); queue the item again first with renderQueue.setRender {item, render: true}.")
 }
 
 impl Session {
@@ -55,7 +59,12 @@ impl Session {
             for id in effectcraft_project::essential::dependencies(&self.project, queued.comp) {
                 let Some((proxy, f)) = self.project.item(id).and_then(|item| read_from(queued, item)) else { continue };
                 files.entry((id, proxy)).or_insert_with(|| {
-                    let why = self.footage.problem(f).map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) });
+                    // A footage flagged missing is not read either, whatever the disk says now.
+                    let why = self
+                        .footage
+                        .problem(f)
+                        .map(|why| if why.contains(&f.path) { why } else { format!("{}: {why}", f.path) })
+                        .or_else(|| f.missing.then(|| missing_text(&f.path, proxy)));
                     (f.path.as_str(), why)
                 });
                 keys.push((id, proxy));
@@ -79,7 +88,7 @@ impl Session {
             .unzip();
         for (key, missing) in keys.iter().zip(availability::scan(&sources, self.services.as_ref())) {
             if missing && let Some(entry) = files.get_mut(key) {
-                entry.1 = Some(format!("{}{} is missing", if key.1 { "proxy " } else { "" }, entry.0));
+                entry.1 = Some(missing_text(entry.0, key.1));
             }
         }
         reads
