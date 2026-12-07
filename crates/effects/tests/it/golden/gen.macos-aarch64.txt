@@ -173,6 +173,7 @@ ec.generate.eyedropperfill/2/32bpc/t0.4 0x500e27795935722a
 ec.generate.eyedropperfill/2/32bpc/t1.3 0x500e27795935722a
 ec.generate.eyedropperfill/2/32bpc/half/t0.4 0x480fd6a293c6597c
 ec.generate.eyedropperfill/2/32bpc/half/t1.3 0x480fd6a293c6597c
+# Linear frequency bands and amplitude from 581326ec; all other effects retain their hashes.
 ec.generate.audiospectrum/0/8bpc/t0.4 0x07be49f76890493c
 ec.generate.audiospectrum/0/8bpc/t1.3 0xc0109e19c3958517
 ec.generate.audiospectrum/0/32bpc/t0.4 0x24fe2e48cc432c1f

@@ -1,4 +1,5 @@
 # gen golden hashes on linux-x86_64; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).
+# glibc 2.39
 ec.obsolete.lightning/0/8bpc/t0.4 0xd829bb3a79ec2d61
 ec.obsolete.lightning/0/8bpc/t1.3 0xb2221364c0defe9b
 ec.obsolete.lightning/0/32bpc/t0.4 0x38c8b3ca5d03eb81

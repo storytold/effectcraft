@@ -67,7 +67,8 @@ pub(crate) fn fnv(img: &Image) -> u64 {
 /// The platform whose pinned tables this build checks: `linux-x86_64` (glibc, the PR gate's
 /// runners) and `macos-aarch64` (the macOS legs after merge). The hashes are exact `f32` bit
 /// patterns, so they follow the platform's libm (`sin`, `cos`, `powf`…); elsewhere the golden
-/// tests only check that every case renders deterministically.
+/// tests only check that every case renders deterministically. A Linux table also names the
+/// glibc release it was rendered with and applies only under that release ([`check`]).
 pub(crate) const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", target_arch = "x86_64", target_env = "gnu")) {
     Some("linux-x86_64")
 } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
@@ -77,11 +78,23 @@ pub(crate) const PLATFORM: Option<&str> = if cfg!(all(target_os = "linux", targe
 };
 
 /// One golden test's pinned tables, one file per platform: `golden/<name>.<platform>.txt`, a
-/// `case 0xhash` line per case in render order (`#` lines are comments).
+/// `case 0xhash` line per case in render order (`#` lines are comments; a Linux table's
+/// `# glibc <release>` line names the glibc it was rendered with).
 pub(crate) struct Tables {
     pub(crate) name: &'static str,
     pub(crate) linux_x86_64: &'static str,
     pub(crate) macos_aarch64: &'static str,
+}
+
+impl Tables {
+    /// The table text of `platform`, if it has one.
+    fn of(&self, platform: &str) -> Option<&'static str> {
+        match platform {
+            "linux-x86_64" => Some(self.linux_x86_64),
+            "macos-aarch64" => Some(self.macos_aarch64),
+            _ => None,
+        }
+    }
 }
 
 /// The [`Tables`] of the golden test `name`.
@@ -96,52 +109,108 @@ macro_rules! tables {
 }
 pub(crate) use tables;
 
-/// A hash also accepted for a case on one platform: the same frame rendered by the same code
-/// through another release's libm (platform, case, hash, where it was seen).
-pub(crate) type Variant = (&'static str, &'static str, u64, &'static str);
+/// Hashes also accepted for a case on one platform, read by every golden test: the same frame
+/// rendered by the same code through another release's libm (platform, case, hash, where it was
+/// seen). `sim_golden.rs` says how to tell a libm difference from a change in the code.
+pub(crate) const LIBM_VARIANTS: &[(&str, &str, u64, &str)] = &[
+    // #232: the pinning commit (ce6ece4) renders byte-identical frames there.
+    ("macos-aarch64", "ec.sim.ccmrmercury/1/32bpc/t2.2", 0x3823bd73a3cdab0d, "macOS 27.2 (26B5091g), rustc 1.98.0"),
+];
 
-/// Checks `got` against this platform's table of `tables`, accepting `variants` for their own
-/// case. With `GOLDEN_BLESS=1` it writes `got` as this platform's table instead (re-pinning
-/// after an intended change; the Linux table comes from the `golden-bless` workflow).
-pub(crate) fn check(tables: &Tables, got: &[(String, u64)], variants: &[Variant]) {
-    let platform = PLATFORM.map_or_else(|| format!("{}-{}", std::env::consts::OS, std::env::consts::ARCH), str::to_string);
-    let pinned = parse(match platform.as_str() {
-        "linux-x86_64" => tables.linux_x86_64,
-        "macos-aarch64" => tables.macos_aarch64,
-        _ => "",
-    });
-    let variants: Vec<(&str, u64)> = variants.iter().filter(|(p, ..)| *p == platform).map(|(_, n, h, _)| (*n, *h)).collect();
-    if std::env::var_os("GOLDEN_BLESS").is_some() {
-        // A case that renders one of its variants keeps its pinned hash.
-        let blessed: Vec<(String, u64)> = got
-            .iter()
-            .map(|(n, h)| match pinned.iter().find(|(pn, _)| pn == n) {
-                Some((_, ph)) if variants.contains(&(n.as_str(), *h)) => (n.clone(), *ph),
-                _ => (n.clone(), *h),
-            })
-            .collect();
+/// Checks `got` against this platform's table of `tables`, accepting each case's
+/// [`LIBM_VARIANTS`].
+///
+/// A Linux table applies only under the glibc release its header names. Under another release
+/// (a contributor's distribution) the test checks determinism only and says so; on GitHub
+/// Actions (`GITHUB_ACTIONS=true`, the PR gate) that fails instead, so the gate cannot stop
+/// checking when its runner image moves to a new glibc.
+///
+/// With `GOLDEN_BLESS=1` it writes this platform's table from `got` instead, to re-pin after an
+/// intended change (docs/testing.md, Golden hashes): a case that renders one of its variants
+/// keeps its pinned hash, a comment stays above its case, and a Linux table records this host's
+/// glibc.
+pub(crate) fn check(tables: &Tables, got: &[(String, u64)]) {
+    let bless = std::env::var("GOLDEN_BLESS").as_deref() == Ok("1");
+    let Some((platform, text)) = PLATFORM.and_then(|p| Some((p, tables.of(p)?))) else {
+        assert!(!bless, "GOLDEN_BLESS=1: {}-{} has no golden tables", std::env::consts::OS, std::env::consts::ARCH);
+        return;
+    };
+    let variants: Vec<(&str, u64)> = LIBM_VARIANTS.iter().filter(|(p, ..)| *p == platform).map(|(_, n, h, _)| (*n, *h)).collect();
+    let host_glibc = if platform == "linux-x86_64" { host_glibc() } else { None };
+    if bless {
+        assert!(platform != "linux-x86_64" || host_glibc.is_some(), "GOLDEN_BLESS=1: `getconf GNU_LIBC_VERSION` names no glibc");
+        let table = table_text(tables.name, platform, host_glibc.as_deref(), &blessed(got, &parse(text), &variants), text);
         let path = format!("{}/tests/it/golden/{}.{platform}.txt", env!("CARGO_MANIFEST_DIR"), tables.name);
-        std::fs::write(&path, table_text(tables.name, &platform, &blessed)).unwrap_or_else(|e| panic!("writing {path}: {e}"));
+        std::fs::write(&path, table).unwrap_or_else(|e| panic!("writing {path}: {e}"));
         return;
     }
-    if PLATFORM.is_none() {
+    let pinned_glibc = glibc_of(text);
+    if pinned_glibc != host_glibc.as_deref() {
+        let name = |v: Option<&str>| v.map_or_else(|| "unknown".to_string(), |v| format!("glibc {v}"));
+        let msg =
+            format!("the {} golden table for {platform} was pinned with {}, this host runs {}", tables.name, name(pinned_glibc), name(host_glibc.as_deref()));
+        assert!(std::env::var("GITHUB_ACTIONS").as_deref() != Ok("true"), "{msg}: re-pin it (docs/testing.md, Golden hashes)");
+        eprintln!("{msg}: checking determinism only");
         return;
     }
-    let bad = mismatches(got, &pinned, &variants);
+    let bad = mismatches(got, &parse(text), &variants);
     assert!(
         bad.is_empty(),
-        "{} golden hashes changed on {platform}; if the change is intended, re-pin with `GOLDEN_BLESS=1` \
+        "{} golden hashes changed on {platform}; if the change is intended, re-pin this platform's table \
          (docs/testing.md, Golden hashes):\n{}",
         tables.name,
         bad.join("\n"),
     );
 }
 
-/// A table file's text.
-fn table_text(name: &str, platform: &str, got: &[(String, u64)]) -> String {
-    let mut text = format!("# {name} golden hashes on {platform}; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).\n");
-    for (case, h) in got {
+/// The glibc release this host runs (`getconf GNU_LIBC_VERSION` prints `glibc 2.39`).
+fn host_glibc() -> Option<String> {
+    let out = std::process::Command::new("getconf").arg("GNU_LIBC_VERSION").output().ok()?;
+    Some(String::from_utf8(out.stdout).ok()?.trim().strip_prefix("glibc ")?.to_string())
+}
+
+/// The glibc release a table names (`# glibc <release>`).
+fn glibc_of(text: &str) -> Option<&str> {
+    text.lines().find_map(|l| l.strip_prefix("# glibc ")).map(str::trim)
+}
+
+/// The table `got` re-pins: a case that renders one of its `variants` keeps its pinned hash.
+fn blessed(got: &[(String, u64)], pinned: &[(&str, u64)], variants: &[(&str, u64)]) -> Vec<(String, u64)> {
+    got.iter()
+        .map(|(n, h)| match pinned.iter().find(|(pn, _)| pn == n) {
+            Some((_, ph)) if variants.contains(&(n.as_str(), *h)) => (n.clone(), *ph),
+            _ => (n.clone(), *h),
+        })
+        .collect()
+}
+
+/// A table file's text for `cases`, keeping each comment of the `old` table above its case
+/// (comments above a case that is gone are dropped, those after the last case stay last).
+fn table_text(name: &str, platform: &str, glibc: Option<&str>, cases: &[(String, u64)], old: &str) -> String {
+    let header = format!("# {name} golden hashes on {platform}; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).\n");
+    let mut text = header.clone();
+    if let Some(v) = glibc {
+        text.push_str(&format!("# glibc {v}\n"));
+    }
+    let mut comments: Vec<(&str, Vec<&str>)> = Vec::new();
+    let mut pending = Vec::new();
+    for l in old.lines() {
+        if l.starts_with('#') {
+            if l != header.trim_end() && !l.starts_with("# glibc ") {
+                pending.push(l);
+            }
+        } else if let Some((case, _)) = l.split_once(' ') {
+            comments.push((case, std::mem::take(&mut pending)));
+        }
+    }
+    for (case, h) in cases {
+        for c in comments.iter().filter(|(n, _)| n == case).flat_map(|(_, c)| c) {
+            text.push_str(&format!("{c}\n"));
+        }
         text.push_str(&format!("{case} 0x{h:016x}\n"));
+    }
+    for c in pending {
+        text.push_str(&format!("{c}\n"));
     }
     text
 }
@@ -182,5 +251,31 @@ fn variants_are_accepted_for_their_case_only() {
     assert_eq!(mismatches(&got(9, 9), &pinned, &variants), ["b: 0x0000000000000009 (pinned 0x0000000000000002)"], "not another case's");
     assert_eq!(mismatches(&got(3, 2), &pinned, &variants).len(), 1);
     assert_eq!(mismatches(&got(1, 2)[..1], &pinned, &variants), ["b: pinned but not rendered"]);
-    assert_eq!(parse(&table_text("t", "p", &got(1, 0xffff_ffff_ffff_ffff))), [("a", 1), ("b", u64::MAX)]);
+    assert_eq!(parse(&table_text("t", "p", None, &got(1, 0xffff_ffff_ffff_ffff), "")), [("a", 1), ("b", u64::MAX)]);
+}
+
+/// Re-pinning keeps a variant case's pinned hash, takes every other case's new one, keeps a
+/// comment above its case and records the glibc it ran under.
+#[test]
+fn bless_keeps_variants_and_comments() {
+    let old = table_text("t", "p", Some("2.39"), &[("a".to_string(), 1), ("b".to_string(), 2), ("c".to_string(), 3)], "");
+    let old = old.replace("b 0x", "# b moved in 1234abcd\nb 0x");
+    let got = [("a".to_string(), 9), ("b".to_string(), 7), ("c".to_string(), 8)];
+    let cases = blessed(&got, &parse(&old), &[("a", 9)]);
+    assert_eq!(cases, [("a".to_string(), 1), ("b".to_string(), 7), ("c".to_string(), 8)]);
+    let new = table_text("t", "p", Some("2.40"), &cases, &old);
+    assert_eq!(glibc_of(&new), Some("2.40"));
+    assert_eq!(new.matches("# t golden hashes").count(), 1, "one header");
+    assert!(new.contains("# b moved in 1234abcd\nb 0x0000000000000007\n"), "{new}");
+}
+
+/// Every variant names a case of one of its platform's tables.
+#[test]
+fn libm_variants_name_pinned_cases() {
+    let all = [tables!("sim"), tables!("particle"), tables!("gen"), tables!("timewarp")];
+    for (platform, case, ..) in LIBM_VARIANTS {
+        let texts: Vec<&str> = all.iter().filter_map(|t| t.of(platform)).collect();
+        assert!(!texts.is_empty(), "{platform} has no golden tables");
+        assert!(texts.iter().any(|t| parse(t).iter().any(|(c, _)| c == case)), "{platform} {case}");
+    }
 }

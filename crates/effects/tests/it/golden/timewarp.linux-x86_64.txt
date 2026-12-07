@@ -1,4 +1,5 @@
 # timewarp golden hashes on linux-x86_64; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).
+# glibc 2.39
 timewarp/0/t0.55 0x85905ea4083d5052
 timewarp/0/t1.23 0x6499c6f962fed8e7
 timewarp/0/t0.8 0x48493cd23ed32a5f

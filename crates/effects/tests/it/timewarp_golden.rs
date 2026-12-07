@@ -134,5 +134,5 @@ fn hashes() -> Vec<(String, u64)> {
 fn timewarp_golden_hashes() {
     let got = hashes();
     assert_eq!(got, hashes(), "Timewarp renders deterministically");
-    check(&tables!("timewarp"), &got, &[]);
+    check(&tables!("timewarp"), &got);
 }

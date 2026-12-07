@@ -1,4 +1,5 @@
 # sim golden hashes on linux-x86_64; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).
+# glibc 2.39
 ec.sim.ccrainfall/0/8bpc/t0.5 0xc9f1eb02dd83841c
 ec.sim.ccrainfall/0/8bpc/t1.5 0xa0c1cb9f7863ab73
 ec.sim.ccrainfall/0/8bpc/t0.8 0x76a8457047798c0b

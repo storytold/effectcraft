@@ -355,5 +355,5 @@ fn audio_spectrum_uses_linear_frequency_and_amplitude() {
 fn plan_effects_golden_hashes() {
     let got = hashes();
     assert_eq!(got, hashes(), "the effects render deterministically");
-    check(&tables!("gen"), &got, &[]);
+    check(&tables!("gen"), &got);
 }

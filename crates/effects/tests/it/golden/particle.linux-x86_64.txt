@@ -1,4 +1,5 @@
 # particle golden hashes on linux-x86_64; re-pin with GOLDEN_BLESS=1 (docs/testing.md, Golden hashes).
+# glibc 2.39
 ec.sim.ccparticleworld/0/8bpc/t0.5 0x4444ad969d8a228e
 ec.sim.ccparticleworld/0/8bpc/t1.5 0xcad2aad73a6d603e
 ec.sim.ccparticleworld/0/8bpc/t0.8 0x513b356b746dacd0

@@ -250,20 +250,35 @@ The CPU golden tests in `crates/effects/tests/it` hash each rendered frame's `f3
 follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its own table in
 `crates/effects/tests/it/golden/<test>.<platform>.txt`:
 
-- `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). Checked on every PR.
-- `macos-aarch64`: checked by the macOS legs after merge. A hash another macOS release's libm
-  gives for unchanged code goes in `LIBM_VARIANTS` (`sim_golden.rs`) instead of the table.
+- `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). The table's
+  `# glibc <release>` line names the release it was rendered with, and the table applies only
+  under that release. On another glibc the tests check determinism only and print a note; on
+  GitHub Actions (`GITHUB_ACTIONS=true`) a different glibc fails instead, so the gate cannot
+  stop checking when its runner image moves. The gate runs these tests whenever a change can
+  affect `effectcraft-effects` (affected-only, see above) and on every full gate.
+- `macos-aarch64`: checked by the macOS legs after merge.
 
-On any other platform the tests only check that every case renders deterministically.
+On any other platform the tests only check that every case renders deterministically. A hash
+another libm release gives for unchanged code goes in `LIBM_VARIANTS`
+(`crates/effects/tests/it/golden.rs`, read by all four tests) instead of the table;
+`sim_golden.rs` says how to tell a libm difference from a change in the code.
 
-To re-pin after an intended change, write the new tables and commit them with the change:
+To re-pin after an intended change, write the new tables and commit them with the change.
+`GOLDEN_BLESS=1` (exactly `1`) makes the tests write this platform's tables instead of checking
+them; a case that renders one of its variants keeps its pinned hash, and a comment stays above
+its case.
 
-- macOS: `GOLDEN_BLESS=1 cargo test -p effectcraft-effects --test it` on an Apple-silicon Mac.
-- Linux: run the `Golden bless (Linux)` workflow (`gh workflow run golden-bless.yml --ref
-  <branch>`). It renders on four runners, logs each one's CPU model and glibc, and fails if
-  they disagree; otherwise download its `golden-linux-x86_64` artifact into
-  `crates/effects/tests/it/golden/`. The same command works on an x86_64 Linux machine with
-  the gate's glibc.
+- macOS: `GOLDEN_BLESS=1 cargo test -p effectcraft-effects --test it golden` on an Apple-silicon
+  Mac.
+- Linux: the same command on x86_64 Linux whose glibc is the gate's (Ubuntu 24.04, glibc 2.39,
+  for example an `ubuntu:24.04` container on an x86_64 host). It records that glibc in the
+  tables. glibc picks some libm implementations by CPU feature, so a table blessed on one
+  machine is confirmed by the gate's runners: push, and the PR gate checks it, or run the full
+  gate on the branch with `gh workflow run ci.yml --ref <branch>`. A gate failure lists every
+  changed case with its new hash (`case: 0xnew (pinned 0xold)`), so a table can also be fixed
+  from the gate's log.
+- When the gate's runner image moves to a new glibc, re-pin the Linux tables the same way on that
+  release.
 
 Review a table diff like code: only the cases the change should affect may move.
 

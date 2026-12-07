@@ -256,5 +256,5 @@ fn particle_effects_golden_hashes() {
     let got = hashes();
     // Deterministic: a second pass (warm simulation caches) renders the same frames.
     assert_eq!(got, hashes(), "particle effects render deterministically");
-    check(&tables!("particle"), &got, &[]);
+    check(&tables!("particle"), &got);
 }

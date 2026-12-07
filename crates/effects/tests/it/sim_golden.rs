@@ -14,15 +14,15 @@
 //! `powf`…): each platform the gates run on has its own table ([`crate::golden::PLATFORM`]).
 //! Elsewhere the test only checks that every case renders deterministically. A case whose frame
 //! differs between releases of a platform only through libm also accepts that release's hash
-//! ([`LIBM_VARIANTS`]).
+//! ([`crate::golden::LIBM_VARIANTS`], read by every golden test).
 //!
 //! `GOLDEN_BLESS=1` rewrites this platform's table (to re-pin after an intended change);
 //! `SIM_GOLDEN_OUT=<dir>` writes every frame's raw pixels (`f32` little-endian RGBA) there.
 //! To tell a libm difference from a change in the code, render the cases with `SIM_GOLDEN_OUT`
 //! here and at the commit that pinned the hash, and compare the frames: identical frames mean
-//! the code didn't change, and the new hash goes into [`LIBM_VARIANTS`].
+//! the code didn't change, and the new hash goes into [`crate::golden::LIBM_VARIANTS`].
 
-use crate::golden::{H, TEX, Variant, W, check, fnv, layer, other, tables};
+use crate::golden::{H, TEX, W, check, fnv, layer, other, tables};
 use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels, Params, apply, default_value, find};
 use effectcraft_keyframe::Value;
 use effectcraft_raster::Image;
@@ -259,22 +259,5 @@ fn sim_effects_golden_hashes() {
     let got = hashes();
     // Deterministic: a second pass (warm simulation caches) renders the same frames.
     assert_eq!(got, hashes(), "simulation effects render deterministically");
-    check(&tables!("sim"), &got, LIBM_VARIANTS);
+    check(&tables!("sim"), &got);
 }
-
-/// Every variant names a case of its platform's table.
-#[test]
-fn libm_variants_name_pinned_cases() {
-    let t = tables!("sim");
-    for (platform, case, ..) in LIBM_VARIANTS {
-        let text = if *platform == "linux-x86_64" { t.linux_x86_64 } else { t.macos_aarch64 };
-        assert!(text.lines().any(|l| l.split_once(' ').is_some_and(|(c, _)| c == *case)), "{platform} {case}");
-    }
-}
-
-/// Hashes also accepted for a case: the same frame rendered by the same code with another
-/// release's libm.
-const LIBM_VARIANTS: &[Variant] = &[
-    // #232: the pinning commit (ce6ece4) renders byte-identical frames there.
-    ("macos-aarch64", "ec.sim.ccmrmercury/1/32bpc/t2.2", 0x3823bd73a3cdab0d, "macOS 27.2 (26B5091g), rustc 1.98.0"),
-];
