@@ -46,6 +46,7 @@ pub struct PaintPlan {
     pub style: u32,
 }
 
+/// Draw a [`PaintPlan`].
 fn draw_paint(b: &mut Buf, plan: &PaintPlan) {
     let cov = plan.cov.raster(b.img.width as usize, b.img.height as usize);
     if plan.style == 3 {

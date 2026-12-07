@@ -69,6 +69,8 @@ fn points(v: &mut Vec<f32>, pts: &[[f64; 2]]) {
     v.extend(pts.iter().flat_map(|q| [q[0] as f32, q[1] as f32]));
 }
 
+// Warp (distort3::warp)
+
 fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let k = ctx.params.f("bend") / 100.0;
     let hd = ctx.params.f("horizontalDistortion") / 100.0;
@@ -101,6 +103,8 @@ fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     b.img = kernel(e, "fxw_warp", &p, &b.img, None, None);
     Some(b)
 }
+
+// Bezier Warp (distort2::bezier_warp)
 
 fn bezier_warp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (n, dest, srcp) = effectcraft_effects::bezier_grid(ctx, b.offset, b.scale);
@@ -164,6 +168,8 @@ fn page_turn(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
+// Smear (distort3::smear)
+
 fn smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let Some(s) = effectcraft_effects::smear_setup(ctx, &geometry(&b)) else { return Some(b) };
     let mut data = Vec::with_capacity(2 * (s.bound.len() + s.moved.len()));
@@ -178,6 +184,8 @@ fn smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     b.img = kernel(e, "fxw_smear", &p, &b.img, None, Some(&buf));
     Some(b)
 }
+
+// Reshape (distort3::reshape)
 
 fn reshape(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let Some(s) = effectcraft_effects::reshape_setup(ctx, &geometry(&b)) else { return Some(b) };
@@ -197,6 +205,8 @@ fn reshape(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     Some(b)
 }
 
+// Color Emboss (stylize2::color_emboss)
+
 fn color_emboss(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let ang = ctx.params.f("direction").to_radians();
     let relief = ctx.params.f("relief") * b.scale;
@@ -205,6 +215,8 @@ fn color_emboss(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     b.img = kernel(e, "fxw_coloremboss", &p, &b.img, None, None);
     Some(b)
 }
+
+// Cartoon (stylize2::cartoon)
 
 fn cartoon(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
