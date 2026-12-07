@@ -4,6 +4,7 @@
 cargo test --workspace     # everything
 cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
+cargo xtask ci --lint      # every check except running the tests (CI's `lint` leg); --tests: the tests
 ```
 
 The After Effects test projects of `crates/aep` are not in the repository; without them the
@@ -20,36 +21,75 @@ cargo xtask aep-corpus
 EFFECTCRAFT_AEP_FIXTURES=corpus/aep EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1 cargo test -p effectcraft-aep
 ```
 
+The PR gate (ci.yml) and the macOS leg on main (ci-macos.yml) fetch the corpus this way, cache it
+under the pin and set both variables, so the corpus tests run on every pull request and on macOS.
+
 The container and typed-view tests are in `craft-aep` ([storytold/craft-libs](https://github.com/storytold/craft-libs)),
 which reads the same corpus from `CRAFT_AEP_FIXTURES` (and `CRAFT_AEP_FIXTURES_REQUIRED`).
 
 The `dev` profile keeps debug info to line tables (fast builds, readable backtraces). To debug
 interactively — local variables, parameters, column breakpoints — build with the `dev-full`
 profile: `cargo run --profile dev-full -p effectcraft -- --demo` (see `CONTRIBUTING.md`).
+The CI gate and the macOS leg build their tests without debug info or symbols (`dev-debug`/`dev-strip`
+in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing test still names its file
+and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
 `cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
 runs `missing_translations_report` with `--nocapture`, which prints the interface strings each
 language has no translation for. Those strings show in English; the report always passes.
 
-Direct nextest runs, including archived coverage shards, serialise `effectcraft-gpu`,
-`effectcraft-ui-egui`, `effectcraft-sam2` and the CLI adapter tests through the `gpu` test group
-in `.config/nextest.toml`. Their process-local mutexes cannot coordinate nextest's separate
-processes; competing software devices can time out during readback. UI harnesses can also
-create a device lazily when rendering a screenshot. This also reduces UI and SAM2 test
-parallelism in the normal gate. `cargo xtask ci` still runs the GPU library suite in one
-process to reuse its device. Group limits apply within one nextest invocation, not across
-separate invocations, and cannot prevent timeouts from other host workloads.
+Direct nextest runs, including archived coverage shards, serialise the tests that make a wgpu device
+through the `gpu` test group in `.config/nextest.toml`: `effectcraft-gpu`, `effectcraft-sam2`, the
+CLI's `cli::gpu_adapter` module, the ui-egui lib modules `display_gpu` and `frames`, and every ui-egui `it`
+module with a test that uses `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`,
+`render_serialized`). Their process-local mutexes cannot coordinate nextest's separate processes;
+competing software devices can time out during readback. The filter names modules, not tests, so
+renaming a test cannot move it out of the group; the one named test is
+`ui_crypto_pick::picks_on_the_gpu_viewer`, whose module's other tests are too slow to serialise.
+A ui-egui `it` test that can make a device (even only when a snapshot variable is set, or
+`#[ignore]`d) in a module not yet listed adds its module to that filter. `gpu_test::lock` fails a
+test that takes it outside the group; a device test that does not take it gets no such check. The other UI tests run in parallel. `cargo xtask ci` still runs the GPU
+library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
+and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
+value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
+loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
+with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
+`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
+initialization test ignores it on macOS, which has no OpenGL backend.
+
+The `ci-retry` nextest profile reruns a failed test once and writes
+`target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
+pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`); main and the nightly keep the
+default profile with no retries. Group limits apply within one nextest invocation,
+not across separate invocations, and cannot prevent timeouts from other host workloads.
 
 Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
 modules are the files in `tests/it/`. Run one file with `cargo test -p <crate> --test it <module>::`
 or `cargo nextest run -p <crate> -E 'binary(it) and test(/^<module>::/)'`.
 
+A ui-egui integration test that builds the app in an `egui_kittest::Harness` installs the headless runtime before its first frame:
+`.with_context_setup(effectcraft_ui_egui::framework::install_headless)` on the harness builder.
+
 ## Affected-only CI
 
-Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. The full
-`cargo xtask ci` remains the required check before a release and when affected mode falls back
-because a workspace-wide input changed.
+Use `cargo xtask ci --affected` to run the gates for the crates a change can affect. Pull request CI
+runs it against the PR's base; the `full-ci` label runs everything. SonarCloud (coverage and
+duplication) analyses every push to main, and a pull request only when it carries the `sonar` label;
+adding the label starts the analysis and later pushes re-run it. Pushes to main run the full
+`cargo xtask ci`, which is also the required check before a release and what affected mode falls
+back to when a workspace-wide input changed. `--tests` (the tests) and `--lint` (every other check;
+clippy still checks the test targets) split the gates in two; both run the audio backend check
+first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` leg (affected-only
+on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
+`gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
+more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
+main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
+inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
+`--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
+full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
+together.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -71,20 +111,76 @@ nextest plus doctests when installed, otherwise cargo test plus doctests. GPU te
 libtest process, and the translation report reruns with visible output when ui-egui is affected.
 The audio-backend probe runs before building affected crates.
 
+With nextest, the test build covers the whole workspace, as on main, and only the affected
+packages' tests run (a nextest `package()` filter, and a doctest name filter on their directories).
+Cargo unifies features over the packages it builds, so a package subset would turn off features other
+members' dev-dependencies enable (ui-egui's `test-support`, codec and fixture features), test the
+crates without them and rebuild them and everything above them; with main's cached build, unchanged
+crates are fresh, so the wider build costs nothing. Clippy checks only the affected packages: the
+lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
+commands.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
 names failed steps and includes timings.
 
 Changes to the root `Cargo.toml`, `Cargo.lock`, `.cargo/`, `xtask/`, `rust-toolchain(.toml)`,
-`clippy.toml` or `.config/nextest.toml` can change every crate's build or test policy, so they run
-the full CI instead and say why. Changes no crate reads (most of `docs/`, `README.md`, `.github/`,
-`packaging/`) only get the cheap checks.
+`clippy.toml`, `.config/nextest.toml` or `.github/workflows/ci.yml` can change every crate's build or
+test policy, so they run the full CI instead and say why. So does a workspace member's `Cargo.toml`:
+Cargo unifies features across the workspace, so a feature or dependency edit there can change how
+crates that do not depend on that member build and behave, with no `Cargo.lock` change. Changes no crate reads (most of `docs/`,
+`README.md`, the rest of `.github/`, `packaging/`) only get the cheap checks.
 
 Limits: a crate that reads a repo file at run time through a path that is not a `../` literal in its
-sources is not detected, and building a subset of packages can unify features differently from the
-whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
+sources is not detected, and without nextest `cargo test` builds only the affected packages, which can
+unify features differently from the whole workspace. Non-UTF-8 Git paths stop the command rather than silently omitting checks.
 Run the full `cargo xtask ci` before a release.
+
+Pull request builds reuse the compiled workspace crates from main's latest CI cache entry, so they
+rebuild only the crates their changes reach; the `full-ci` label does not skip that cache. The
+nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
+for a stale cached crate, so a failure that shows only there may be one.
+On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
+appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
+binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
+build used.
+
+## A bug fix's test fails without the fix
+
+`cargo xtask red-check [--base REV] [--dry-run] [--share-target]` (also `--base=REV`) checks that a fix's new or
+changed tests catch the bug. On a temporary worktree of the base tree (the merge-base of REV,
+default `origin/main`, and `HEAD`) it replaces the test code with the branch's: files under a
+`tests/` directory or named `tests.rs`, module files declared only for tests (`#[cfg(test)] mod
+x;`) and the modules below them, and in other Rust files every `#[cfg(test)]` item of a module
+(test modules and test-only hooks, at the top of the file or inside an inline `mod`, which it goes
+back into on the base). A `#[cfg(test)]` field, method or statement inside other code stays with
+that code. The rest of the code stays as on the base. It runs only the `#[test]`
+functions the branch adds or changes (attributes count, whitespace does not; a test a local macro
+generates is named by the first identifier of the call), each test binary on its own and by its
+exact path, first on `HEAD` and then on that tree, and prints how each did. `HEAD` and the base
+tree build in separate target directories, the base in `<target>/red-check-base`: Cargo names a
+workspace crate's build by its path in the workspace, which the worktree shares, so in one directory
+the next build of the checkout would take the base tree's as up to date. `--share-target` builds
+the base tree in the same one, reusing the dependencies' builds; use it only where nothing builds
+there afterwards (a CI job). The checkout
+must match `HEAD` (commit or stash first). Test files keep their exact bytes, so binary fixtures
+arrive intact. The worktree is removed when the run ends; one an interrupted run left behind is
+pruned and replaced by the next run.
+
+- **proven** (exit 0): at least one of them passes on `HEAD` and fails without the fix, a crash of
+  its test process included (one that fails on both, a flaky or isolation-sensitive test, counts
+  as not run);
+- **skipped** (exit 0): the branch changes only tests and docs;
+- **not proven** (exit 1): every one that ran passes without the fix, or the branch adds no test;
+- **inconclusive** (exit 2): they do not build without the fix (a test calling a function the fix
+  adds), or some did not run (a test in a file the base lacks, a test that fails on
+  both sides). The compiler errors are printed; a reviewer judges whether the test would catch the
+  bug, since a build error is not the behaviour it asserts;
+- exit 3: the check itself failed (an unknown argument, a git or cargo error, uncommitted changes,
+  tests that do not build on `HEAD`).
+
+`--dry-run` lists the tests it would run without building anything.
 
 ## What the tests cover
 
@@ -104,7 +200,15 @@ Run the full `cargo xtask ci` before a release.
   with the hashes another macOS release's libm gives for unchanged code in `LIBM_VARIANTS`).
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
-  check; they are never linked or shipped.
+  check; they are never linked or shipped. Without them (or a codec a check needs) those checks
+  skip; `EFFECTCRAFT_FFMPEG_REQUIRED=1` makes them fail instead. The PR gate has no ffmpeg:
+  `nightly-tests.yml` runs the export and media tests with it nightly.
+- **Media** (`crates/media/tests`): the footage, downmix and open-in-place tests decode movies
+  that `ffmpeg` makes on the fly, so they skip the same way without it (or without an H.264
+  encoder) and honour `EFFECTCRAFT_FFMPEG_REQUIRED` too.
+- **Windows-only** (`crates/engine`): the cfg(windows) output-guard unit tests (overwrite
+  protection for drive-letter, UNC and `\\?\` paths naming a source file) compile on no Linux or
+  macOS leg; `nightly-tests.yml` runs them nightly on a Windows runner.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.

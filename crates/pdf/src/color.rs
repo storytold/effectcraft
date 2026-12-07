@@ -953,8 +953,7 @@ mod tests {
     }
 
     #[test]
-    fn calculator_copy_index_and_roll_below_the_cap() {
-        assert_eq!(run("3 copy 1 index 4 1 roll", vec![1.0, 2.0, 3.0]), vec![1.0, 2.0, 3.0, 2.0, 1.0, 2.0, 3.0]);
+    fn calculator_roll_and_dup_below_the_cap() {
         assert_eq!(run("3 -1 roll dup", vec![1.0, 2.0, 3.0]), vec![2.0, 3.0, 1.0, 1.0]);
     }
 

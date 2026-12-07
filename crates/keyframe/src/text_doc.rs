@@ -15,6 +15,8 @@ use std::ops::Range;
 use serde::{Deserialize, Serialize};
 use serde_json::Value as J;
 
+use crate::yes;
+
 /// A paragraph's original byte and character ranges, excluding its line break.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ParagraphRange {
@@ -203,9 +205,6 @@ impl LineJoin {
 
 fn round_join() -> LineJoin {
     LineJoin::Round
-}
-fn yes() -> bool {
-    true
 }
 
 /// Figure style (OpenType `lnum` / `onum`).
@@ -1027,52 +1026,6 @@ fn norm(v: &J) -> Option<String> {
 fn flag(key: &str, v: &J) -> Result<bool, String> {
     v.as_bool().or_else(|| v.as_f64().map(|x| x != 0.0)).ok_or_else(|| format!("{key}: expected a boolean"))
 }
-
-/// Character attribute keys of `layer.setText` (also used by the expression style API).
-pub const CHAR_ATTRS: &[&str] = &[
-    "font",
-    "style",
-    "size",
-    "fill",
-    "stroke",
-    "strokeWidth",
-    "applyFill",
-    "applyStroke",
-    "tracking",
-    "leading",
-    "baselineShift",
-    "hScale",
-    "vScale",
-    "tsume",
-    "fauxBold",
-    "fauxItalic",
-    "allCaps",
-    "smallCaps",
-    "baseline",
-    "superscript",
-    "subscript",
-    "kerning",
-    "ligatures",
-    "tateChuYoko",
-    "verticalRomanUpright",
-    "discretionaryLigatures",
-    "contextualAlternates",
-    "stylisticAlternates",
-    "stylisticSets",
-    "swash",
-    "titling",
-    "ordinals",
-    "fractions",
-    "allSmallCaps",
-    "figureStyle",
-    "figureWidth",
-    "figures",
-    "variations",
-];
-
-/// Paragraph attribute keys of `layer.setText`.
-pub const PARA_ATTRS: &[&str] =
-    &["justify", "indentLeft", "indentRight", "indentFirst", "spaceBefore", "spaceAfter", "direction", "composer", "hangingPunctuation"];
 
 /// Most variable font axes one style can set. Real fonts have a handful (OpenType registers
 /// five; custom axes rarely bring the total past twenty); a `variations` object with more is

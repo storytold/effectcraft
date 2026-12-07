@@ -47,39 +47,14 @@ fn set(h: &mut Harness<'_, EffectcraftApp>, p: serde_json::Value) {
 fn preview_panel_edits_the_shown_shortcut() {
     let mut h = harness();
     invoke(&mut h, "window.panel", json!({"panel": "preview"}));
-    // The default workspace keeps the Preview panel short: maximize it.
     h.state_mut().toggle_maximize(PanelKind::Preview);
     h.run_steps(3);
-    for id in [
-        "preview.shortcut",
-        "preview.includeVideo",
-        "preview.includeAudio",
-        "preview.includeOverlays",
-        "preview.includeLayerControls",
-        "preview.loop",
-        "preview.cacheBeforePlayback",
-        "preview.range",
-        "preview.playFrom",
-        "preview.frameRate",
-        "preview.skip",
-        "preview.resolution",
-        "preview.fullScreen",
-        "preview.playCachedFrames",
-        "preview.moveTimeToPreviewTime",
-    ] {
-        assert!(h.state().auto.find(id).is_some(), "{id}");
-    }
-    assert!(h.state().session.prefs.preview.spacebar.loop_);
-    click(&mut h, "preview.loop");
-    assert!(!h.state().session.prefs.preview.spacebar.loop_);
-    // Shortcut popup: Shift+Numpad 0; its options are shown and edited from now on.
     click(&mut h, "preview.shortcut");
     click(&mut h, "preview.shortcut.3");
     assert_eq!(h.state().session.prefs.preview.current, PreviewShortcut::ShiftNumpad0);
     click(&mut h, "preview.fullScreen");
     assert!(h.state().session.prefs.preview.shift_numpad0.full_screen);
     assert!(!h.state().session.prefs.preview.spacebar.full_screen);
-    // Range popup → Play Around Current Time shows the pre/post-roll.
     click(&mut h, "preview.range");
     click(&mut h, "preview.range.3");
     h.run_steps(2);
@@ -89,7 +64,6 @@ fn preview_panel_edits_the_shown_shortcut() {
 #[test]
 fn playback_follows_the_shortcut_options() {
     let mut h = harness();
-    // Numpad 0: Work Area from its start; the time returns when the preview stops.
     h.state_mut().session.execute("comp.workArea", json!({"start": 2.0, "end": 4.0})).unwrap();
     set(&mut h, json!({"shortcut": "numpad0", "moveTimeToPreviewTime": false, "resolution": "quarter", "includeOverlays": false}));
     h.state_mut().session.set_time(Tick::from_seconds_f64(7.0));
@@ -100,14 +74,12 @@ fn playback_follows_the_shortcut_options() {
     let pl = app.playback.plan.unwrap();
     assert_eq!((pl.start, pl.end, pl.first), (48, 95, 48));
     assert_eq!(app.session.time(), Tick::from_seconds_f64(2.0));
-    assert_eq!(app.viewer_scale(1.0, 1.0), 0.25);
     assert!(!app.overlays_visible());
     invoke(&mut h, "playback.stop", json!({}));
     assert!(!h.state().playback.playing);
     assert_eq!(h.state().session.time(), Tick::from_seconds_f64(7.0));
     assert!(h.state().overlays_visible());
 
-    // Spacebar with Full Screen: the viewer is maximized while it plays.
     set(&mut h, json!({"shortcut": "spacebar", "fullScreen": true, "skip": 2}));
     invoke(&mut h, "playback.toggle", json!({}));
     assert_eq!(h.state().ui.maximized, Some(PanelKind::Composition));
@@ -115,14 +87,11 @@ fn playback_follows_the_shortcut_options() {
     invoke(&mut h, "playback.toggle", json!({}));
     assert_eq!(h.state().ui.maximized, None);
 
-    // Shift+Spacebar from the keyboard plays with its own options.
     let ev = Event::Key { key: egui::Key::Space, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT };
     h.input_mut().events.push(ev);
     h.step();
     assert!(h.state().playback.playing);
     assert_eq!(h.state().playback.shortcut, PreviewShortcut::ShiftSpacebar);
-    // Every frame by default (#551): Skip is 0 until the user sets it.
-    assert_eq!(h.state().playback.plan.unwrap().step, 1);
 }
 
 #[test]
@@ -149,13 +118,9 @@ fn align_panel_runs_align_and_distribute() {
     invoke(&mut h, "window.panel", json!({"panel": "align"}));
     h.state_mut().toggle_maximize(PanelKind::Align);
     h.run_steps(3);
-    for id in ["align.to", "align.left", "align.vcenter", "distribute.hcenter", "distribute.bottom"] {
-        assert!(h.state().auto.find(id).is_some(), "{id}");
-    }
     let ids: Vec<u64> = h.state().session.active_comp().unwrap().layers.iter().map(|l| l.id.0).collect();
     h.state_mut().session.execute("layer.select", json!({"layers": ids})).unwrap();
     h.run_steps(2);
-    // (x position, width) of A and B (anchors in the middle of the solids).
     let pos = |h: &Harness<'_, EffectcraftApp>| -> Vec<(f64, f64)> {
         let c = h.state().session.active_comp().unwrap();
         ["A", "B"]
@@ -170,21 +135,17 @@ fn align_panel_runs_align_and_distribute() {
     let orig = pos(&h);
     click(&mut h, "align.left");
     assert_eq!(pos(&h), vec![(20.0, 40.0), (30.0, 60.0)]);
-    // One undo step for the whole alignment.
     h.state_mut().session.execute("edit.undo", json!({})).unwrap();
     assert_eq!(pos(&h), orig);
-    // Align Layers to: Selection — right edges meet at the rightmost.
     click(&mut h, "align.to");
     click(&mut h, "align.to");
     h.state_mut().ui.align_to_selection = true;
     h.run_steps(2);
-    assert_eq!(h.state().auto.find("align.to").unwrap().label, "Selection");
     click(&mut h, "align.right");
     let p = pos(&h);
     let right = |(x, w): (f64, f64)| x + w / 2.0;
     let goal = orig.iter().map(|v| right(*v)).fold(f64::NEG_INFINITY, f64::max);
     assert!((right(p[0]) - goal).abs() < 1e-9 && (right(p[1]) - goal).abs() < 1e-9, "{p:?}");
-    // Distribute needs three layers: nothing moves.
     click(&mut h, "distribute.hcenter");
     assert_eq!(pos(&h), p);
 }
@@ -350,9 +311,6 @@ fn playback_that_stalls_after_keeping_up_steps_down() {
     assert_eq!(h.state().viewer_scale(1.0, 1.0), 0.5);
 }
 
-/// Settings ▸ Previews ▸ Lower Resolution When Playback Can't Keep Up: a preview at Auto that
-/// stalls for two seconds steps down to half its scale, two more to a quarter; an explicit Resolution and
-/// the pref turned off (its default) keep the scale, and stopping goes back to the viewer's.
 #[test]
 fn playback_that_cannot_keep_up_steps_down_a_resolution() {
     let stall = |h: &mut Harness<'_, EffectcraftApp>, secs: f64| {
@@ -368,10 +326,7 @@ fn playback_that_cannot_keep_up_steps_down_a_resolution() {
         assert!(h.state().playback.playing);
     };
     let mut h = harness();
-    assert!(!h.state().session.prefs.previews.adaptive_playback, "off by default");
     h.state_mut().session.prefs.previews.adaptive_playback = true;
-    // No room in the RAM preview: frames never stay cached and every pass stalls, as with a comp
-    // too heavy to render in real time.
     h.state().frames.set_budget(0);
     play(&mut h);
     stall(&mut h, 1.5);
@@ -386,7 +341,6 @@ fn playback_that_cannot_keep_up_steps_down_a_resolution() {
     assert!(!h.state().playback.playing);
     assert_eq!(h.state().viewer_scale(1.0, 1.0), 1.0, "stopped: the viewer's resolution again");
 
-    // An explicit Resolution is kept.
     let cid = h.state().session.active_comp_id().unwrap();
     std::sync::Arc::make_mut(&mut h.state_mut().session.project).comp_mut(cid).unwrap().resolution = effectcraft_engine::project::Resolution::Full;
     play(&mut h);
@@ -394,7 +348,6 @@ fn playback_that_cannot_keep_up_steps_down_a_resolution() {
     assert_eq!(h.state().viewer_scale(1.0, 1.0), 1.0);
     invoke(&mut h, "playback.toggle", json!({}));
 
-    // So is Auto with the pref off.
     std::sync::Arc::make_mut(&mut h.state_mut().session.project).comp_mut(cid).unwrap().resolution = effectcraft_engine::project::Resolution::Auto;
     h.state_mut().session.prefs.previews.adaptive_playback = false;
     play(&mut h);

@@ -27,15 +27,11 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
-use crate::sim::{Acc, Post, ProducerPath, SPS, Shape, Sprite, SpritePlan, Tint, combine, splat, steps_at};
+use crate::sim::{Acc, Post, ProducerPath, SPS, Shape, Sprite, SpritePlan, Tint, combine, spec, splat, steps_at};
 use crate::util::{SimCache, hash1, params_key_except, point_in_poly, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Simulation", params, render, gpu: false, float: true }
-}
-
-// ---------------------------------------------------------------- Particle Playground
+// Particle Playground
 
 /// Which producer made a particle (Affects ▸ Particles From).
 pub const SRC_CANNON: u8 = 0;
@@ -987,7 +983,7 @@ impl PgPlan {
     }
 }
 
-// ---------------------------------------------------------------- Surface Fibers
+// Surface Fibers
 
 fn cc_hair(ctx: &EffectCtx, b: Buf) -> Buf {
     let Some(mut plan) = hair_plan(ctx, &b) else { return b };

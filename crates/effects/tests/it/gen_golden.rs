@@ -15,36 +15,13 @@
 //!
 //! `GEN_GOLDEN_PRINT=1` prints the table (to re-pin after an intended change).
 
+use crate::golden::{H, W, fnv, layer};
 use effectcraft_effects::{Buf, EffectCtx, EffectEnv, EffectHost, LayerPixels, MaskShape, Params, apply, default_value, find};
 use effectcraft_keyframe::Value;
 use effectcraft_raster::Image;
 
-const W: u32 = 64;
-const H: u32 = 48;
 /// Layer id served by [`Host`]: a radial luminance map (also the audio layer).
 const MAP: u64 = 8;
-
-/// The effect's own layer: a colour ramp with a clear hole and a half-transparent band.
-fn layer(hdr: bool) -> Image {
-    let mut img = Image::new(W, H);
-    for y in 0..H {
-        for x in 0..W {
-            let (u, v) = (x as f32 / W as f32, y as f32 / H as f32);
-            let (dx, dy) = (x as f32 - 40.0, y as f32 - 20.0);
-            let a = if dx * dx + dy * dy < 64.0 {
-                0.0
-            } else if (30..36).contains(&y) {
-                0.45
-            } else {
-                1.0
-            };
-            let gain = if hdr && x < 20 { 1.6 } else { 1.0 };
-            let c = [u * gain, v * gain, (0.3 + 0.4 * (u * 9.0).sin().abs()) * gain];
-            img.set(x, y, [c[0] * a, c[1] * a, c[2] * a, a]);
-        }
-    }
-    img
-}
 
 fn map() -> Image {
     let mut img = Image::new(W, H);
@@ -253,21 +230,6 @@ fn cases() -> Vec<(&'static str, Vec<Set>)> {
 
 /// Layer times.
 const TIMES: [f64; 2] = [0.4, 1.3];
-
-fn fnv(img: &Image) -> u64 {
-    let mut h = 0xcbf2_9ce4_8422_2325u64;
-    for b in [img.width, img.height].iter().flat_map(|v| v.to_le_bytes()) {
-        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-    }
-    for p in &img.data {
-        for c in p {
-            for b in c.to_bits().to_le_bytes() {
-                h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-    }
-    h
-}
 
 fn render(id: &str, set: &Set, time: f64, bpc8: bool, half: bool) -> Image {
     let spec = find(id).unwrap_or_else(|| panic!("no effect {id}"));
