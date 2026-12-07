@@ -304,7 +304,7 @@ impl Session {
         let Some((job, st)) = Job::finish(&mut self.warp_job) else { return false };
         let result = lock(&job.shared.out).take();
         match (result, &st.error) {
-            (Some(a), None) if !st.cancelled => {
+            (Some(a), None) if !st.cancelled && !job.shared.cancel.load(Ordering::Relaxed) => {
                 let json = a.to_json();
                 let (cid, lid, uid, key) = (job.comp, job.layer, job.effect, job.key.clone());
                 let r = self.edit("Warp Stabilizer Analysis", None, |p, _| {

@@ -106,9 +106,6 @@ pub struct Tokens {
     pub gap: f32,
     pub tab_h: f32,
     pub row_h: f32,
-    /// Settings ▸ Appearance ▸ Use Gradients: panel tab strips and buttons get a soft vertical
-    /// gradient (off: flat fills).
-    pub gradients: bool,
 }
 
 /// WCAG 2 relative luminance of an opaque sRGB colour (alpha is ignored).
@@ -192,7 +189,6 @@ impl Tokens {
             gap: 4.0,
             tab_h: 30.0,
             row_h: 19.0,
-            gradients: true,
         };
         match kind {
             ThemeKind::Dark => dark,
@@ -270,14 +266,13 @@ impl Tokens {
 
     /// Theme tokens for the current settings: theme, UI brightness and label colours.
     /// The tokens for theme `kind` (resolved from the appearance mode) with the rest of the
-    /// Appearance settings: brightness, label colours, gradients.
+    /// Appearance settings: brightness and label colours.
     pub fn from_prefs(p: &effectcraft_engine::prefs::Prefs, kind: ThemeKind) -> Tokens {
         let mut t = Tokens::for_kind(kind).with_brightness(p.appearance.brightness as f32);
         for (i, l) in effectcraft_color::Label::ALL.iter().enumerate() {
             let [r, g, b] = p.label_rgb(*l);
             t.labels[i] = Color32::from_rgb(r, g, b);
         }
-        t.gradients = p.appearance.use_gradients;
         t
     }
 

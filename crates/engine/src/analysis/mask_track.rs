@@ -399,8 +399,7 @@ impl Session {
     /// Frontends call this every frame while tracking.
     pub fn poll_mask_track(&mut self) -> bool {
         let Some(job) = &self.mask_job else { return false };
-        let frames = std::mem::take(&mut *lock(&job.shared.out));
-        let finished = job.is_finished();
+        let (frames, finished) = job.take_new();
         let changed = !frames.is_empty();
         if changed {
             write_frames(Arc::make_mut(&mut self.project), job, &frames);
@@ -426,6 +425,38 @@ impl Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The worker adds its last frame and finishes between a poll's two reads: that frame still
+    /// gets keyed before the job is dropped.
+    #[test]
+    fn a_frame_added_as_the_job_finishes_is_keyed() {
+        use crate::tests::track::{H, W, frame_time, setup};
+        use crate::tracking::BETWEEN_READS;
+        let (mut s, clip, _) = setup(|_| effectcraft_raster::Image::new(W, H));
+        let mask = s.execute("mask.new", serde_json::json!({"layer": clip.0, "vertices": [[10, 10], [200, 10], [200, 150]], "closed": true})).unwrap()["mask"]
+            .as_u64()
+            .unwrap();
+        let comp = s.active_comp_id().unwrap();
+        let path = ShapePath::ellipse([50.0, 40.0], 40.0, 20.0);
+        let frame = move |f: u32| -> MaskFrame { (frame_time(f), frame_time(f), path.clone(), None) };
+        let job = MaskTrackJob::new(comp, clip, MaskInfo { mask, direction: Direction::Forward });
+        let shared = job.shared.clone();
+        lock(&shared.out).push(frame(0));
+        s.mask_job = Some(job);
+        assert!(s.poll_mask_track());
+        assert!(s.mask_job.is_some());
+        BETWEEN_READS.set(Some(Box::new(move || {
+            lock(&shared.out).push(frame(1));
+            lock(&shared.state).finished = true;
+        })));
+        for _ in 0..2 {
+            s.poll_mask_track();
+        }
+        assert!(s.mask_job.is_none());
+        let l = s.active_comp().unwrap().layer(clip).unwrap();
+        let keys = l.props.find_group(mask).unwrap().get("path").unwrap().keys.len();
+        assert_eq!(keys, 2, "the frame added as the job finished was dropped");
+    }
 
     #[test]
     fn methods_parse_and_paths_transform() {

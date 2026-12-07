@@ -81,6 +81,31 @@ impl<P: Progress, R, K> Job<P, R, K> {
     }
 }
 
+impl<P: Progress, T, K> Job<P, Mutex<Vec<T>>, K> {
+    /// The frames the worker added since the last poll, and whether it has finished. Every
+    /// analysis that streams frames (track, mask track) polls through here, so this is the one
+    /// place the order lives: `finished` is read before the frames are taken. A worker adds its
+    /// last frame before it sets `finished`, so once `finished` reads true every frame is already
+    /// there. Taking the frames first would drop one added between the two reads, as the poll
+    /// drops the job once it finished. (Warp, camera and Roto Brush hand back one result and only
+    /// take it after `finished` reads true, so they keep the same order without this.)
+    pub(crate) fn take_new(&self) -> (Vec<T>, bool) {
+        let finished = self.is_finished();
+        #[cfg(test)]
+        if let Some(f) = BETWEEN_READS.with_borrow_mut(Option::take) {
+            f();
+        }
+        (std::mem::take(&mut *lock(&self.shared.out)), finished)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Runs once inside [`Job::take_new`], between its two reads, on the polling thread: a test
+    /// stands in for a worker that adds its last frame and finishes at that moment.
+    pub(crate) static BETWEEN_READS: std::cell::RefCell<Option<Box<dyn FnOnce()>>> = const { std::cell::RefCell::new(None) };
+}
+
 impl<P, R, K> Deref for Job<P, R, K> {
     type Target = K;
     fn deref(&self) -> &K {
