@@ -626,7 +626,7 @@ fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
     // can differ from the first in the list, so they take the filtered path.
     let twin = |a: usize, b: usize| keys.get(a).zip(keys.get(b)).is_some_and(|(x, y)| x.time == y.time);
     if t >= last.time {
-        return !last.muted && !twin(keys.len().saturating_sub(2), keys.len() - 1);
+        return !last.muted && !(keys.len() > 1 && twin(keys.len() - 2, keys.len() - 1));
     }
     let i = keys.partition_point(|k| k.time <= t).saturating_sub(1);
     if i > 0 && twin(i - 1, i) {

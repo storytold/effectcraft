@@ -841,6 +841,9 @@ fn muted_keys_away_from_the_sample_are_not_filtered_and_change_nothing() {
         assert_eq!(filtered_by(|| _ = eval(&keys, 30.5)), 0, "orientation {orientation}");
         assert_eq!(filtered_by(|| _ = eval(&keys, 8.5)), 1, "orientation {orientation}: a neighbour of the segment is muted");
         assert_eq!(filtered_by(|| _ = eval(&keys, 12.5)), 1, "orientation {orientation}");
+        // A single key is not its own twin: past it there is nothing to filter.
+        let one = vec![Keyframe::new(s(1.0), Value::Vec3([4.0; 3]))];
+        assert_eq!(filtered_by(|| _ = eval(&one, 3.0)), 0, "orientation {orientation}: a single key");
     }
 }
 
