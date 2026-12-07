@@ -1257,6 +1257,37 @@ fn dragging_a_selected_motion_path_key_moves_all_selected_position_keys() {
     assert_eq!(last[..2], after[..2], "the keys outside the selection stay");
 }
 
+/// #4156: the keys of a child layer follow in comp space: under a parent rotated by 90 degrees the
+/// stored offset is the drag offset turned back by that rotation, equal for every selected key, and
+/// one undo restores them all.
+#[test]
+fn selected_motion_path_keys_of_a_rotated_parent_s_child_move_with_the_pointer() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": plate, "path": "transform/rotation", "value": 90})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [box_id.0], "parent": plate, "compensate": false})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 1.0, "value": [300, 250, 0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.run_steps(3);
+    let keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<[f64; 3]> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop("transform/position").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    let before = keys(&h);
+    select_keys_of(&mut h, box_id, &["transform/position"]);
+    let from = rect(&h, &format!("viewer.motionPath.{}.2", box_id.0)).center();
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    drag(&mut h, from, from + vec2(40.0, 120.0) * z);
+    let after = keys(&h);
+    // A comp offset (40, 120) is (120, -40) in the space of a parent turned by 90 degrees.
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        assert!((a[0] - b[0] - 120.0).abs() < 2.0 && (a[1] - b[1] + 40.0).abs() < 2.0, "key {i} moved from {b:?} to {a:?}, not by (120, -40)");
+    }
+    assert!(h.state_mut().session.undo());
+    assert_eq!(keys(&h), before, "one undo takes back the whole drag");
+}
+
 /// #4156: the same with Separate Dimensions on, where the dots stand for X and Y Position keys.
 #[test]
 fn dragging_a_selected_separated_motion_path_key_moves_all_selected_x_and_y_keys() {
