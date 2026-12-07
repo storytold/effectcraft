@@ -2,11 +2,9 @@
 //! with the raw RGB reader in `tests/fixtures/raw-rgb.wat`. The importer is the one
 //! `effectcraft-host` uses: `effectcraft_media::probe`.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::{RAW_RGB, install, raw_rgb_package, rig};
+use crate::common::{RAW_RGB, install, raw_rgb_package, rig};
 use effectcraft_engine::Importer;
 use effectcraft_media::MediaPool;
 use effectcraft_project::{Footage, ItemKind};

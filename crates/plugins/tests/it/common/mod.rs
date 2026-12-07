@@ -21,6 +21,13 @@ use serde_json::{Map, Value, json};
 pub mod gain;
 pub mod guest;
 
+/// The effect registry is process-wide and the tests share one binary: a test that installs
+/// [`PIXELS`] holds this for its whole run, and takes the plug-in out again before it ends.
+pub fn effect_registry() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 pub const EDIT: &str = "test.edit";
 pub const PIXELS: &str = "test.pixels";
 pub const RAW_RGB: &str = "test.raw-rgb";

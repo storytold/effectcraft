@@ -8,13 +8,11 @@
 //! it is given, so if a dynamic body ever got an idle spare it would find no bound comp and answer
 //! with an error. Nothing but a wired session shows that.
 
-mod common;
-
 use std::sync::Arc;
 
-use common::gain::gain_module;
-use common::guest::{MADE, command_package};
-use common::{EDIT, FakeFilmCraft, NoWindow, PIXELS, TempRuntime, bind, install, pixels_package, rig};
+use crate::common::gain::gain_module;
+use crate::common::guest::{MADE, command_package};
+use crate::common::{EDIT, FakeFilmCraft, NoWindow, PIXELS, TempRuntime, bind, install, pixels_package, rig};
 use craft_plugin_host::lifecycle::PluginState;
 use effectcraft_effects::plugin::{PluginFrame, PluginParams, plugin, plugins};
 use effectcraft_link::{BACK_COMMAND, install_back_command, sync_back_enabled};
@@ -45,6 +43,7 @@ fn quad_pixel() -> [f32; 4] {
 
 #[test]
 fn plugins_install_run_unload_and_reload_and_link_back_still_answers() {
+    let _registry = crate::common::effect_registry();
     let (mut session, host, comp) = rig();
 
     // Install: the prompt comes first, then the plug-in is active.
@@ -72,7 +71,7 @@ fn plugins_install_run_unload_and_reload_and_link_back_still_answers() {
     // link.back answers while the plug-ins are loaded and the session is wired.
     let runtime = TempRuntime::new("life");
     let peer = FakeFilmCraft::start(&runtime.dir);
-    let result = std::env::temp_dir().join(format!("ecp-life-{}", std::process::id())).join(format!("{}.mov", common::LINK));
+    let result = std::env::temp_dir().join(format!("ecp-life-{}", std::process::id())).join(format!("{}.mov", crate::common::LINK));
     // The guest's command added a comp and made it the active one. link.back needs the bound comp.
     session.open_comp(comp);
     bind(&mut session, comp, &result.to_string_lossy());

@@ -1,12 +1,10 @@
 //! The session reaches the places that need it. A `before` gate makes host calls, a nested
 //! `cmd.execute` shows as `Origin::Plugin`, and a native dynamic command gets the real session.
 
-mod common;
-
 use std::sync::{Arc, Mutex};
 
-use common::guest::{MADE, command_package, gate_package};
-use common::{EDIT, PIXELS, install, pixels_package, rig_frozen};
+use crate::common::guest::{MADE, command_package, gate_package};
+use crate::common::{EDIT, PIXELS, install, pixels_package, rig_frozen};
 use craft_command::{Call, DynCommand, Enablement, Interceptor, Interest, Origin, Owner, Verdict, Visibility};
 use effectcraft_engine::{EngineError, Session};
 use serde_json::{Value, json};
@@ -89,6 +87,7 @@ fn a_native_dynamic_command_gets_the_real_session_with_the_plugin_host_running()
 /// one must be refused by the host command.
 #[test]
 fn a_plugin_cannot_reach_a_host_command_through_a_nested_command() {
+    let _registry = crate::common::effect_registry();
     let (mut session, host, _comp) = rig_frozen();
     install(&host, &pixels_package());
     let installed = |host: &effectcraft_plugins::PluginHost| host.manager.list().iter().any(|id| id == PIXELS);
