@@ -315,6 +315,7 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool) -> Vec<Step> {
     v.push(Step { label: "pdf-deps".into(), cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))) });
     v.push(Step { label: "lock-patches".into(), cmd: None, check: Some(Box::new(|| crate::lock_patches::run(&crate::root()))) });
     v.push(Step { label: "layers".into(), cmd: None, check: Some(Box::new(crate::layers)) });
+    v.push(Step { label: "test-binaries".into(), cmd: None, check: Some(Box::new(crate::test_binaries::run)) });
     if plan.assets {
         v.push(Step { label: "assets".into(), cmd: None, check: Some(Box::new(crate::assets)) });
     }
@@ -749,16 +750,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true)), ["fmt", "pdf-deps", "lock-patches", "layers"]);
+        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true)), ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]);
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
         let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true);
-        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "wasm (1)"]);
+        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "test-binaries", "wasm (1)"]);
         let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(|c| c.get_args().map(|a| a.to_string_lossy().into_owned()).collect::<Vec<_>>());
         let clippy = args(2).unwrap_or_default();
         assert!(!clippy.iter().any(|a| a == "--release" || a == "--profile"));
         assert!(clippy.windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         assert!(clippy.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
-        assert!(args(7).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        assert!(args(8).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         // without nextest: one cargo test step; an asset change adds the assets check
         let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));

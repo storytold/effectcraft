@@ -73,7 +73,7 @@ EffectCraft is an open-source, Rust-native motion-graphics and compositing app (
 - Progress docs: [`ROADMAP.md`](ROADMAP.md), [`docs/gaps.md`](docs/gaps.md) (ranked work list), [`docs/target-app-parity.md`](docs/target-app-parity.md). Other docs: [`CONTRIBUTING.md`](CONTRIBUTING.md), [`docs/testing.md`](docs/testing.md), [`docs/agents.md`](docs/agents.md) (driving the app over MCP and the control channel), [`docs/control-protocol.md`](docs/control-protocol.md), [`docs/contributors.md`](docs/contributors.md).
 
 ### Checks
-For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`, or `cargo xtask ci --affected` (the gates scoped to the crates a change can affect). Full `cargo xtask ci`: fmt, clippy, tests, pdf-deps, lock-patches, layers, assets, wasm.
+For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`, or `cargo xtask ci --affected` (the gates scoped to the crates a change can affect). Full `cargo xtask ci`: fmt, clippy, tests, pdf-deps, lock-patches, layers, assets, test-binaries, wasm.
 
 ### Paths and conventions
 - `unsafe`: none in the workspace, which sets `unsafe_code = "forbid"`. The example plug-in in `examples/plugins/` is outside the workspace and uses `unsafe` for the WebAssembly host calls.

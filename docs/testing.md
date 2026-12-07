@@ -2,7 +2,7 @@
 
 ```sh
 cargo test --workspace     # everything
-cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, wasm
+cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, test-binaries, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
 ```
 
@@ -41,8 +41,10 @@ parallelism in the normal gate. `cargo xtask ci` still runs the GPU library suit
 process to reuse its device. Group limits apply within one nextest invocation, not across
 separate invocations, and cannot prevent timeouts from other host workloads.
 
-Each crate with several integration-test files has one test binary, `tests/it/main.rs`, whose
-modules are the files in `tests/it/`. Run one file with `cargo test -p <crate> --test it <module>::`
+Each crate's integration tests are one test binary, `tests/it/main.rs`, whose modules are the
+files in `tests/it/`; `cargo xtask test-binaries` (part of `cargo xtask ci` and `--affected`) fails
+on any other test target, such as a `tests/<name>.rs` file. A test that needs a process of its own
+re-runs itself in a child process of the `it` binary (see `crates/text/tests/it/system_font_menu.rs`). Run one file with `cargo test -p <crate> --test it <module>::`
 or `cargo nextest run -p <crate> -E 'binary(it) and test(/^<module>::/)'`.
 
 ## Affected-only CI
