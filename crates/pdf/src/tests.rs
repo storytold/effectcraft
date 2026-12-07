@@ -412,6 +412,7 @@ fn ascii85_and_hex_outputs_are_bounded() {
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"zz", 7), None);
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"zz", 8), Some(vec![0; 8]));
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"87cURD]i,\"Ebo80", 12), Some(b"Hello World!".to_vec()));
+    assert_eq!(bounded_filter("<< /Filter /A85 >>", b"<~87cURD]i,\"Ebo80~>", 12), Some(b"Hello World!".to_vec()));
     assert_eq!(bounded_filter("<< /Filter /A85 >>", b"87cURD]i,\"Ebo80", 11), None);
     assert_eq!(bounded_filter("<< /Filter /AHx >>", b"4142434>", 3), None);
     assert_eq!(bounded_filter("<< /Filter /AHx >>", b"4142434>", 4), Some(b"ABC@".to_vec()));

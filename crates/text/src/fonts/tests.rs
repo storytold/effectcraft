@@ -274,6 +274,15 @@ fn variable_named_instances_resolve_and_list() {
     assert_eq!(resolve("Inter", "Bold").instance, None);
 }
 
+/// Axis values set on the text win over the instance's; the others keep the instance's.
+#[test]
+fn explicit_variations_override_the_instance() {
+    let base = vec![("wdth".to_string(), 75.0), ("wght".to_string(), 900.0)];
+    assert_eq!(merge_variations(&base, &[("wght".to_string(), 450.0)]), vec![("wdth".to_string(), 75.0), ("wght".to_string(), 450.0)]);
+    assert_eq!(merge_variations(&base, &[]), base);
+    assert_eq!(merge_variations(&[], &[("opsz".to_string(), 12.0)]), vec![("opsz".to_string(), 12.0)]);
+}
+
 #[test]
 fn scripts_are_classified() {
     assert_eq!(script_of('あ'), FallbackScript::Japanese);
