@@ -474,7 +474,7 @@ fn dragging_the_layer_can_translate_the_entire_animated_position() {
     let at = before.value_at(h.state().session.time()).as_vec3();
     let from = screen(&h, [at[0] as f32 + 14.0, at[1] as f32 + 12.0]);
     let to = screen(&h, [at[0] as f32 + 54.0, at[1] as f32 + 32.0]);
-    drag(&mut h, from, to);
+    hold_drag(&mut h, from, to, Default::default());
 
     let after = position(&h);
     assert_eq!(after.keys.len(), before.keys.len());
@@ -484,8 +484,20 @@ fn dragging_the_layer_can_translate_the_entire_animated_position() {
         assert!(((nx - x) - 40.0).abs() < 0.01 && ((ny - y) - 20.0).abs() < 0.01);
         assert_eq!((nz, new.time, new.spatial_in, new.spatial_out), (z, old.time, old.spatial_in, old.spatial_out));
     }
+    // A background redraw can bump the revision without changing the project.
+    h.state_mut().session.bump();
+    let before_undo = screen(&h, [at[0] as f32 + 64.0, at[1] as f32 + 32.0]);
+    h.input_mut().events.push(Event::PointerMoved(before_undo));
+    h.step();
+    for (old, new) in before.keys.iter().zip(&position(&h).keys) {
+        assert!(((new.value.as_vec3()[0] - old.value.as_vec3()[0]) - 50.0).abs() < 0.01);
+    }
     assert!(h.state_mut().session.undo());
-    assert_eq!(position(&h).keys, before.keys);
+    let after_undo = screen(&h, [at[0] as f32 + 80.0, at[1] as f32 + 40.0]);
+    h.input_mut().events.push(Event::PointerMoved(after_undo));
+    h.step();
+    release(&mut h, after_undo, Default::default());
+    assert_eq!(position(&h).keys, before.keys, "pointer movement after Undo must not reapply the cancelled drag");
 }
 
 /// #253: a dragged layer's feature nearest the pointer snaps to other layers' edges; Cmd/Ctrl
@@ -641,10 +653,8 @@ fn settle_viewer(h: &mut Harness<'_, EffectcraftApp>) {
     h.run_steps(4);
 }
 
-/// Press at `from`, drag to `to` with `mods` held and return the frame drawn with the button still
-/// down — what the user sees mid-drag, before anything is committed. egui only takes modifiers
-/// from [`egui::Event::ModifiersChanged`], so they are set before the press and stay set.
-fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) -> image::RgbaImage {
+/// Move the pointer with the button down. egui takes modifiers from the event before the press.
+fn hold_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
     h.input_mut().events.push(Event::ModifiersChanged(mods));
     h.input_mut().events.push(Event::PointerMoved(from));
     h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
@@ -653,6 +663,11 @@ fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egu
         h.input_mut().events.push(Event::PointerMoved(from + (to - from) * (i as f32 / 8.0)));
         h.step();
     }
+}
+
+/// Capture the frame the user sees with the drag still in progress.
+fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) -> image::RgbaImage {
+    hold_drag(h, from, to, mods);
     h.render_serialized().expect("the mid-drag frame")
 }
 
