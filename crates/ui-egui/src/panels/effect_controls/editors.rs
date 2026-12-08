@@ -59,7 +59,8 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
     p.text(pos2(r.min.x + 24.0, r.min.y + 38.0), Align2::LEFT_CENTER, status, Tokens::ui(11.5), t.text_dim);
     if let Some(comp) = app.session.active_comp() {
         let limits = effectcraft_engine::roto::frame_limits(comp, layer);
-        let can_extend = d.base.is_some() && d.span != limits && !frozen && !app.session.is_roto_running() && !layer.switches.locked;
+        let outside = d.stroke_bounds().is_some_and(|[first, last]| first < limits[0] || last > limits[1]);
+        let can_extend = d.base.is_some() && !outside && d.span != limits && !frozen && !app.session.is_roto_running() && !layer.switches.locked;
         let button = Rect::from_min_size(pos2(b1.min.x, r.min.y + 50.0), vec2((r.width() - 32.0).clamp(0.0, 164.0), 24.0));
         let label = crate::i18n::tr("Use Full Layer Range");
         let response = ui
@@ -67,6 +68,13 @@ pub(super) fn roto_editor(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui:
             .inner
             .on_hover_text(crate::i18n::tr("Set the segmentation span to the layer’s visible frames in this composition"));
         crate::a11y::button(&response, label, response.enabled());
+        let response = if outside {
+            let reason = crate::i18n::tr("Restore the layer or composition timing, or clear the strokes outside the layer range");
+            response.ctx.accesskit_node_builder(response.id, |node| node.set_description(reason));
+            response.on_disabled_hover_text(reason)
+        } else {
+            response
+        };
         app.auto.add_response(&format!("effectControls.roto.{}.fullSpan", g.uid), &response, label);
         if response.clicked() {
             actions.push(("roto.span".into(), json!({"layer": layer.id.0, "effect": g.uid, "start": limits[0], "end": limits[1]})));

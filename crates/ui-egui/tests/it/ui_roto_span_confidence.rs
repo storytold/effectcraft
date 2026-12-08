@@ -64,7 +64,7 @@ fn close(got: [u8; 4], want: [u8; 3]) -> bool {
 }
 
 #[test]
-fn effect_controls_can_use_the_full_roto_span_without_starting_propagation() {
+fn effect_controls_offer_full_roto_span_only_when_saved_strokes_are_in_range() {
     let mut session = Session::default();
     session.prefs.general.language = "en".into();
     session.execute("comp.new", json!({"name": "View", "frameRate": 30, "duration": 8})).unwrap();
@@ -91,7 +91,15 @@ fn effect_controls_can_use_the_full_roto_span_without_starting_propagation() {
     let span = effectcraft_engine::effects::roto::data(&params).span;
     assert_eq!(span, effectcraft_engine::roto::frame_limits(comp, layer));
     assert!(span[1] > stroke["span"][1].as_i64().unwrap());
-    assert!(!session.is_roto_running());
+    let session = &mut h.state_mut().session;
+    assert!(session.undo());
+    session.execute("layer.timing", json!({"layer": id, "in": 1.0})).unwrap();
+    h.run_steps(3);
+    let button = h.get_by_label("Use Full Layer Range");
+    assert!(button.accesskit_node().is_disabled());
+    assert!(button.accesskit_node().description().is_some_and(|d| d.contains("strokes outside the layer range")));
+    let status = h.state_mut().session.execute("roto.status", json!({"layer": id, "effect": effect})).unwrap();
+    assert_eq!(status["strokeFrames"], json!([0]), "trimming preserves the excluded stroke");
 }
 
 #[test]
