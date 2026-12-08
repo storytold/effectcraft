@@ -36,6 +36,10 @@ fn wait_to_play(feed: &AudioFeed, stop: &mpsc::Receiver<()>) -> bool {
     }
 }
 
+/// The largest sample below +1.0. Integer formats scale by 2^(bits-1), so exactly +1.0 would
+/// land one past their maximum (24-bit: 8_388_608 against 8_388_607).
+const FULL_SCALE_MAX: f32 = f32::from_bits(1.0_f32.to_bits() - 1);
+
 pub struct CpalOut {
     out: AudioOutput,
     rate: u32,
@@ -109,7 +113,7 @@ fn run<T: SizedSample + FromSample<f32>>(
                     } else {
                         0.0
                     };
-                    *o = T::from_sample(v.clamp(-1.0, 1.0));
+                    *o = T::from_sample(v.clamp(-1.0, FULL_SCALE_MAX));
                 }
             }
             // Frames between "handed over" and "audible": device latency plus this buffer.
@@ -236,6 +240,13 @@ mod tests {
         feed.push(&[0.1, 0.2]);
         assert!(h.join().unwrap());
         assert_eq!(feed.queued_frames(), 1);
+    }
+
+    #[test]
+    fn full_scale_positive_stays_within_i24() {
+        let convert = |v: f32| <cpal::I24 as FromSample<f32>>::from_sample_(v.clamp(-1.0, FULL_SCALE_MAX));
+        assert!(convert(1.0) == cpal::I24::new(8_388_607).unwrap());
+        assert!(convert(-1.0) == cpal::I24::new(-8_388_608).unwrap());
     }
 
     #[test]
