@@ -291,16 +291,19 @@ fn slot_resp(path: &str, s: &ae_order::AeSlot, index: usize) -> Resp {
 /// A child of `g` (a group of `l`) by its After Effects match name (`("ADBE Scale")`,
 /// `("ADBE Vector Shape - Rect")`, `("ADBE Gaussian Blur 2")`), as scripting names them
 /// (`effectcraft_project::matchnames`). Rigs write match names so they work in any UI language.
+/// A legacy name (`("ADBE Noise")`, `("ADBE Noise-0001")`) is tried after the current ones, as in
+/// scripting.
 fn by_ae_match_name<'l>(l: &'l Layer, g: &'l PropGroup, key: &Key) -> Option<&'l Node> {
     let Key::Name(name) = key else { return None };
     // The chain down to `g` is the same for every child, so find it once (empty at the layer's root).
     let mut chain = if std::ptr::eq(g, &l.props) { Vec::new() } else { l.props.node_chain(g.uid)? };
-    g.children.iter().find(|n| {
+    let mut ae_name = |n: &'l Node| {
         chain.push(n);
-        let hit = matchnames::node(&chain) == *name;
+        let m = matchnames::node(&chain);
         chain.pop();
-        hit
-    })
+        m
+    };
+    g.children.iter().find(|n| ae_name(n) == *name).or_else(|| matchnames::current_name(name).and_then(|m| g.children.iter().find(|n| ae_name(n) == m)))
 }
 
 fn find_child<'g>(g: &'g PropGroup, key: &Key) -> Option<&'g Node> {
