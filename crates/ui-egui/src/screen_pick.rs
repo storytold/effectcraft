@@ -120,6 +120,20 @@ pub fn to_screen_pixel(pos: Pos2, inner_rect: Rect, pixels_per_point: f32) -> Op
     Some((clamp(screen.x * pixels_per_point), clamp(screen.y * pixels_per_point)))
 }
 
+/// The scale this input batch's pointer and window origin were converted with.
+///
+/// `raw_input_hook` runs before egui's pass, so `Context::pixels_per_point()` still holds the
+/// previous pass's value. When the window moves to a monitor with a different DPI, egui-winit has
+/// already converted the pointer and inner rect with the new `Window::scale_factor()`, so the
+/// sample must use the same scale: this viewport's native scale times egui's zoom. Hosts that do
+/// not report a native scale (the web, tests) keep the context value.
+fn input_pixels_per_point(ctx: &Context, viewport: &egui::ViewportInfo) -> f32 {
+    match viewport.native_pixels_per_point {
+        Some(native) if native.is_finite() && native > 0.0 => native * ctx.zoom_factor(),
+        _ => ctx.pixels_per_point(),
+    }
+}
+
 /// Consume this frame's input while a color pick is armed. Must be called from
 /// `App::raw_input_hook`, before egui sees the events.
 pub fn capture_input(app: &mut EffectcraftApp, ctx: &Context, raw_input: &mut RawInput) {
@@ -187,9 +201,9 @@ pub fn capture_input(app: &mut EffectcraftApp, ctx: &Context, raw_input: &mut Ra
     }
     let Some(pos) = press else { return };
     // `viewport()` would panic if a host sent no root viewport; fall back to no sample.
-    let inner = raw_input.viewports.get(&ViewportId::ROOT).and_then(|v| v.inner_rect);
-    let Some(inner) = inner else { return };
-    let Some((x, y)) = to_screen_pixel(pos, inner, ctx.pixels_per_point()) else { return };
+    let Some(viewport) = raw_input.viewports.get(&ViewportId::ROOT) else { return };
+    let Some(inner) = viewport.inner_rect else { return };
+    let Some((x, y)) = to_screen_pixel(pos, inner, input_pixels_per_point(ctx, viewport)) else { return };
     let rgb = app.hooks.screen_pixel.as_ref().and_then(|sample| sample(x, y));
     finish(app, ctx, rgb);
 }
@@ -284,6 +298,24 @@ mod tests {
         assert_eq!(to_screen_pixel(Pos2::new(5.0, 601.0), rect(), 1.0), None);
         assert_eq!(to_screen_pixel(Pos2::new(800.0, 5.0), rect(), 1.0), None);
         assert_eq!(to_screen_pixel(Pos2::new(5.0, 5.0), rect(), 0.0), None);
+    }
+
+    #[test]
+    fn samples_with_the_scale_the_input_was_converted_at() {
+        let ctx = egui::Context::default();
+        let seen = std::rc::Rc::new(std::cell::Cell::new(None));
+        let recorded = seen.clone();
+        let mut app = app_with_pick(Some(Box::new(move |x, y| {
+            recorded.set(Some((x, y)));
+            Some([0.1, 0.2, 0.3])
+        })));
+        let mut raw = input(vec![click()]);
+        // The window has just moved to a 150% monitor: the pointer and origin in this batch are
+        // already in the new scale, but the context still reports the previous pass's 100%.
+        raw.viewports.get_mut(&ViewportId::ROOT).expect("root viewport").native_pixels_per_point = Some(1.5);
+        assert_ne!(ctx.pixels_per_point(), 1.5, "the context still holds the previous scale");
+        capture_input(&mut app, &ctx, &mut raw);
+        assert_eq!(seen.get(), Some((495, 300)));
     }
 
     #[test]
