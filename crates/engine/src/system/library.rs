@@ -32,6 +32,9 @@ use crate::{PluginLoader, PluginPreviewer, Result, Session, cmd, query};
 
 /// The community catalog.
 pub const CATALOG_URL: &str = "https://raw.githubusercontent.com/storytold/effectcraft-plugins/main/index.json";
+/// Guidance for the missing official catalog, also used to identify this error in frontends.
+pub const COMMUNITY_CATALOG_UNAVAILABLE: &str =
+    "The community plug-in catalog is unavailable. To install a downloaded .wasm plug-in, choose Effect ▸ Install Effect Plug-in…";
 /// The catalog format this build reads.
 pub const CATALOG_SCHEMA: u32 = 1;
 /// Hosts plug-ins and catalogs may be downloaded from (release assets redirect to the last two).
@@ -458,7 +461,7 @@ fn source(url: &str, catalog: Option<&str>) -> std::result::Result<Source, Strin
 
 fn download_error(url: &str, status: &str, stderr: &str) -> String {
     if url == CATALOG_URL && status == "404" {
-        return "The community plug-in catalog is unavailable. To install a downloaded .wasm plug-in, choose Effect ▸ Install Effect Plug-in…".into();
+        return COMMUNITY_CATALOG_UNAVAILABLE.into();
     }
     format!("download failed: {}", stderr.trim())
 }

@@ -10495,6 +10495,7 @@ mod tests {
         ("dock.rs", include_str!("../dock.rs")),
         ("dock_ui.rs", include_str!("../dock_ui.rs")),
         ("header.rs", include_str!("../header.rs")),
+        ("i18n.rs", include_str!("../i18n.rs")),
         ("menus/bar.rs", include_str!("../menus/bar.rs")),
         ("menus/commands.rs", include_str!("../menus/commands.rs")),
         ("menus/entries.rs", include_str!("../menus/entries.rs")),
