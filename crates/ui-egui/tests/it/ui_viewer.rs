@@ -3051,6 +3051,7 @@ fn handle_drags_scale_every_selected_layer() {
 #[test]
 fn handle_drags_snap_to_the_comp_edges() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id.0;
     let scale = |h: &Harness<'_, EffectcraftApp>, id: u64| {
         let l = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap().clone();
@@ -3837,6 +3838,7 @@ fn unselected_null_keeps_its_outline() {
 #[test]
 fn a_handle_drag_only_shows_the_snap_it_took() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // The handle's lever from the anchor point: 2 px in x, 70 px in y, with its corner at (320, 100).
     for (path, value) in [("transform/anchor", json!([78, 10, 0])), ("transform/position", json!([318, 30, 0]))] {
