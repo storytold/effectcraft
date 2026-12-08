@@ -133,6 +133,25 @@ fn alpha_division_and_posterization_match_f32_rounding() {
     }
 }
 
+#[test]
+fn near_max_straight_hdr_agrees_with_cpu_in_invert_and_shift_channels() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        let edge = [f32::MAX, f32::MAX.next_down(), f32::MAX.next_down().next_down()];
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = [0.75, 0.3][i % 2];
+            let v = edge[i % edge.len()];
+            *px = [v * a, -v * a, 0.125 * a, a];
+        }
+        img
+    };
+    for (id, settings) in [("ec.channel.invert", vec![("channel", Value::Enum(3))]), ("ec.channel.shiftchannels", vec![("takeRedFrom", Value::Enum(2))])] {
+        for out in effect_direct_on(id, &settings, false, source) {
+            assert!(out.data.iter().flatten().all(|v| v.is_finite()), "{id} produced a non-finite pixel");
+        }
+    }
+}
+
 /// `round_away` is `f32::round`, also from 2^23 up where every value is already an integer
 /// (integer IDs there must not merge: 8388608 and 8388609 both rounded to 8388609).
 #[test]

@@ -5,7 +5,7 @@
 
 fn fxt_straight(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }

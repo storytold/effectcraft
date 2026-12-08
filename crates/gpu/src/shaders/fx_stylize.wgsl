@@ -38,6 +38,9 @@ fn fxs_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 // x / a rounded like the CPU's IEEE division (GPU division may be off by an ulp, which flips
 // thresholds on 8 / 16 bpc colours that sit exactly on them): one residual correction.
 fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
+    if (unpremul_needs_scaling(x, a)) {
+        return unpremul_rgb(x, a);
+    }
     let q = x / a;
     let r = fma(-q, vec3<f32>(a), x);
     // `q + r / a`, written as an fma so drivers (NVIDIA Vulkan) can't contract it another way
@@ -170,7 +173,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(out, p, vec4<f32>(r * a, a));
         }
         case 5u: {
-            let c = px.xyz / a;
+            let c = unpremul_rgb(px.xyz, a);
             let k = P.f[0].xyz;
             let op = P.u[0].y;
             let o = vec3<f32>(fxs_strobe_op(op, c.x, k.x), fxs_strobe_op(op, c.y, k.y), fxs_strobe_op(op, c.z, k.z));
@@ -949,7 +952,7 @@ fn fxs_glow_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }
