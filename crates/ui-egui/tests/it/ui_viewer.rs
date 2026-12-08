@@ -441,6 +441,7 @@ fn rulers_make_guides_and_guides_move() {
 #[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.run_steps(2);
@@ -486,15 +487,14 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
     };
     let snapped = |p: [f64; 3]| (p[0] - 410.0).abs() < 0.01;
     let p = drop(&mut h, Default::default());
-    assert!(snapped(p), "snapping on: {p:?}");
+    assert!(!snapped(p), "fresh viewer: {p:?}");
     let p = drop(&mut h, ctrl);
-    assert!(!snapped(p), "Ctrl turns it off: {p:?}");
-    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
-    let p = drop(&mut h, Default::default());
-    assert!(!snapped(p), "snapping off: {p:?}");
-    let p = drop(&mut h, ctrl);
-    assert!(snapped(p), "Ctrl turns it on: {p:?}");
+    assert!(snapped(p), "Ctrl temporarily turns it on: {p:?}");
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let p = drop(&mut h, Default::default());
+    assert!(snapped(p), "snapping checkbox on: {p:?}");
+    let p = drop(&mut h, ctrl);
+    assert!(!snapped(p), "Ctrl temporarily turns it off: {p:?}");
     let menu = rect(&h, "header.snappingOptions").center();
     click(&mut h, menu);
     let item = h.query_by_label("✓ Snap Edges Extended").expect("the Snapping options menu").rect().center();
@@ -509,6 +509,7 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
 #[test]
 fn layer_drag_snaps_to_other_layers_midpoints() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150, centre (500, 100).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -546,6 +547,7 @@ fn layer_drag_snaps_to_other_layers_midpoints() {
 #[test]
 fn shift_drag_snaps_a_layer_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150: its bottom left corner at (450, 150).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -994,6 +996,7 @@ fn shift_drag_keeps_a_mask_vertex_to_one_axis() {
 #[test]
 fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let plate = layer_id(&h, "Plate");
     // The Box (80×80 at the comp centre) has its top left corner at (280, 140); the mask's first
     // vertex starts 3 px below that row.
@@ -1489,6 +1492,7 @@ fn region_of_interest_resizes_by_its_handles() {
 #[test]
 fn pan_behind_snaps_the_anchor_point() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
@@ -1509,6 +1513,7 @@ fn pan_behind_snaps_the_anchor_point() {
 #[test]
 fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y -3–97: its bottom left corner at (450, 97), 3 px above
     // the anchor point's row. The anchor point (100, 100) sits 10 px above the box's centre, so
@@ -1538,6 +1543,7 @@ fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
 #[test]
 fn pan_behind_snaps_the_anchor_to_its_own_layer() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
