@@ -116,6 +116,13 @@ fn converter() {
     for to in [2u32, 3, 4, 5, 6, 8] {
         case_allow("ec.vr.converter", &[("targetProjection", e(to)), ("targetHorizontalFov", n(120.0)), ("tilt", n(12.0))], 0.005);
     }
+    for vals in [
+        [("sourceProjection", e(8)), ("targetProjection", e(0)), ("sourceFullDomeFov", n(120.0))],
+        [("sourceProjection", e(0)), ("targetProjection", e(8)), ("targetFullDomeFov", n(120.0))],
+        [("sourceProjection", e(8)), ("targetProjection", e(8)), ("targetFullDomeFov", n(120.0))],
+    ] {
+        case_allow("ec.vr.converter", &vals, 0.005);
+    }
     case_allow("ec.vr.converter", &[("targetProjection", e(1)), ("frameLayout", e(1))], 0.005);
     case_allow("ec.vr.converter", &[("targetProjection", e(6)), ("frameLayout", e(2)), ("roll", n(30.0))], 0.005);
 }

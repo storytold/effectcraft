@@ -161,7 +161,7 @@ fn fxv_dir(kind: u32, fov: f32, x: f32, y: f32, w: f32, h: f32) -> vec4<f32> {
         if (r > 1.0) {
             return none;
         }
-        let th = r * FXV_PI / 2.0;
+        let th = r * radians(clamp(fov, 1.0, 360.0) / 2.0);
         var cu = 0.0;
         var cv = 0.0;
         if (r > 1e-12) {
@@ -233,12 +233,13 @@ fn fxv_proj_sample(kind: u32, fov: f32, d: vec3<f32>) -> vec4<f32> {
         return sample_bilinear_clamped(src, x, y);
     }
     if (kind == 8u) {
+        let half = radians(clamp(fov, 1.0, 360.0) / 2.0);
         let th = acos_p(clamp(d.y, -1.0, 1.0));
-        if (th > FXV_PI / 2.0 + 1e-6) {
+        if (th > half + 1e-6) {
             return vec4<f32>(0.0);
         }
         let s = min(w, h) / 2.0;
-        let r = th / (FXV_PI / 2.0);
+        let r = th / half;
         let l = sqrt(d.x * d.x + d.z * d.z);
         var cu = 0.0;
         var cv = 0.0;
