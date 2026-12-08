@@ -279,9 +279,36 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
             body(ui, (size.y - 36.0 - title_h).max(40.0));
             outer_rect = ui.min_rect().expand(18.0);
             let corner = Rect::from_min_size(outer_rect.max - vec2(16.0, 16.0), vec2(16.0, 16.0));
-            let resize = ui.interact(corner, id.with("resize"), Sense::DRAG).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
-            if resize.dragged() {
-                size = (size + resize.drag_delta()).clamp(min_clamped, space);
+            let resize = ui.interact(corner, id.with("resize"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
+            let grip_stroke = egui::Stroke::new(1.0, if resize.hovered() || resize.has_focus() { t.tab_text_active } else { t.text_dim });
+            for offset in [4.0, 8.0, 12.0] {
+                ui.painter()
+                    .line_segment([egui::pos2(corner.max.x - offset, corner.max.y - 2.0), egui::pos2(corner.max.x - 2.0, corner.max.y - offset)], grip_stroke);
+            }
+            resize.widget_info(|| {
+                let mut info = egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Resize dialog"));
+                info.current_text_value = Some(format!("{}×{}", size.x.round() as i32, size.y.round() as i32));
+                info
+            });
+            let mut key_delta = vec2(0.0, 0.0);
+            if resize.has_focus() {
+                ui.input(|i| {
+                    if i.key_pressed(egui::Key::ArrowRight) {
+                        key_delta.x += 16.0;
+                    }
+                    if i.key_pressed(egui::Key::ArrowLeft) {
+                        key_delta.x -= 16.0;
+                    }
+                    if i.key_pressed(egui::Key::ArrowDown) {
+                        key_delta.y += 16.0;
+                    }
+                    if i.key_pressed(egui::Key::ArrowUp) {
+                        key_delta.y -= 16.0;
+                    }
+                });
+            }
+            if resize.dragged() || key_delta != vec2(0.0, 0.0) {
+                size = (size + resize.drag_delta() + key_delta).clamp(min_clamped, space);
                 ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
             }
             crate::color_picker::note_overlay(ui.ctx(), outer_rect);
@@ -376,8 +403,6 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context) {
 
 /// About tabs: About · Contributors · Models.
 const ABOUT_TABS: [(&str, &str); 3] = [("About", "about"), ("Contributors", "contributors"), ("Models", "models")];
-/// Height of the Contributors / Models tab bodies (they scroll inside it).
-const CREDITS_HEIGHT: f32 = 380.0;
 
 /// The About dialog: tabs for the name/version/blurb, the contributors and the models (the last
 /// two scroll in a fixed-height body), the licence and bundled-font line, and Close. The tab is
@@ -403,7 +428,7 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.separator();
         match tab {
             1 | 2 => {
-                let h = (body_h - 68.0).max(CREDITS_HEIGHT.min(body_h).max(120.0));
+                let h = (body_h - 68.0).max(0.0);
                 ui.allocate_ui(vec2(ui.available_width(), h), |ui| {
                     ui.set_max_height(h);
                     if tab == 1 {
