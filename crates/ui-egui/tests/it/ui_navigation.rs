@@ -441,6 +441,42 @@ fn a_click_with_z_held_is_the_zoom_tool_s_click() {
     }
 }
 
+/// Z is the Zoom tool held for a drag only when it went down before the pointer button, also
+/// when both arrive in one frame's input: Z first, the drag dollies the view; the button first,
+/// the drag is the selected tool's (here it moves the layer under the press), as Z then arrives
+/// with the next frame (the runtime gives a frame at most one press, as its last pointer event).
+/// Breaks if whether Z is held is read when the drag starts instead of at the press
+/// (`navigate::note_press`).
+#[test]
+fn z_owns_a_drag_only_when_it_went_down_before_the_button_also_in_one_frame() {
+    for z_first in [true, false] {
+        let (mut h, solid) = on_custom1(HELD);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(20.0, 20.0);
+        let (e0, p0) = (cam(&h, View3D::Custom1).eye, pos3(&mut h, solid, "position"));
+        h.event(Event::PointerMoved(from));
+        h.step();
+        let press = Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE };
+        let z = Event::Key { key: Key::Z, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+        h.input_mut().events.extend(if z_first { [z, press] } else { [press, z] });
+        h.step();
+        for i in 1..=8 {
+            h.event(Event::PointerMoved(from + egui::vec2(0.0, 5.0 * i as f32)));
+            h.step();
+        }
+        h.event(Event::PointerButton { pos: from + egui::vec2(0.0, 40.0), button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        h.step();
+        key(&h, Key::Z, false, Modifiers::NONE);
+        h.run_steps(3);
+        let (view_moved, layer_moved) = (cam(&h, View3D::Custom1).eye != e0, pos3(&mut h, solid, "position") != p0);
+        if z_first {
+            assert!(view_moved && !layer_moved, "Z before the button: the drag dollied the view (view moved {view_moved}, layer moved {layer_moved})");
+        } else {
+            assert!(layer_moved && !view_moved, "the button before Z: the drag was the Selection tool's (view moved {view_moved}, layer moved {layer_moved})");
+        }
+        assert_eq!(h.state().ui.tool, Tool::Selection, "z_first {z_first}: Z held for a drag picked no tool");
+    }
+}
+
 /// Z held is the Zoom tool held for a double-click too, so it does what the Zoom tool's
 /// double-click does: on a precomp layer it opens the precomp, also when the selected tool is a
 /// pen tool (whose own double-click opens nothing). With the default setting the same keys do the
@@ -594,6 +630,27 @@ fn on_the_active_camera_view_a_pinch_during_a_swipe_s_momentum_magnifies_the_pic
     h.run_steps(3);
     assert!(h.state().ui.viewer.zoom.is_some(), "the pinch magnified the picture");
     assert_eq!(views(&h), before, "the momentum moved no 3D view");
+}
+
+/// On the Active Camera view a Shift + swipe slides the picture and an Alt + swipe magnifies it.
+/// Their momentum after the fingers lift, with the key still held, is no new gesture: it moves
+/// the picture no further, as momentum moves nothing on the other views. Breaks if
+/// `navigate::scroll_nav` leaves a tail's pan or zoom to the picture on the Active Camera view.
+#[test]
+fn on_the_active_camera_view_a_modified_swipe_s_momentum_moves_nothing() {
+    let (mut h, _) = harness(HELD);
+    let over = centre(&h, "viewer.comp");
+    wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::SHIFT);
+    let pan = h.state().ui.viewer.pan;
+    assert_ne!(pan, [0.0, 0.0], "Shift + swipe slid the picture");
+    wheel(&mut h, over, egui::vec2(40.0, 0.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Momentum, Modifiers::SHIFT);
+    assert_eq!(h.state().ui.viewer.pan, pan, "its momentum with Shift held slid it no further");
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Trackpad, Modifiers::ALT);
+    let picture = (h.state().ui.viewer.zoom, h.state().ui.viewer.pan);
+    assert!(picture.0.is_some(), "Alt + swipe magnified the picture");
+    wheel(&mut h, over, egui::vec2(0.0, 40.0), egui::MouseWheelUnit::Point, egui::MouseWheelSource::Momentum, Modifiers::ALT);
+    assert_eq!((h.state().ui.viewer.zoom, h.state().ui.viewer.pan), picture, "its momentum with Alt held magnified it no further");
+    assert_eq!(views(&h).current, View3D::ActiveCamera, "still looking through the camera");
 }
 
 /// An orbit of the Active Camera view never overwrites a custom view the user changed: it takes
