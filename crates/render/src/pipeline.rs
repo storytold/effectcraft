@@ -1,3 +1,8 @@
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static MASKED_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::footage::{FootageSource, is_vector_footage};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
@@ -1451,6 +1456,8 @@ impl<'a> Renderer<'a> {
 
     /// Source → masks, clamped/quantised to the project depth.
     pub(crate) fn masked_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        #[cfg(test)]
+        MASKED_SOURCE_BUILDS.with(|count| count.set(count.get() + 1));
         let (mut buf, quantized) = match self.content_times(ctx, layer) {
             Some(times) => (self.blurred_source(ctx, layer, &times)?, false),
             None => (self.source_with(ctx, layer, true)?, Self::prequantized_footage(layer)),
@@ -1483,7 +1490,7 @@ impl<'a> Renderer<'a> {
             Some(source) => std::borrow::Cow::Borrowed(source),
             None => std::borrow::Cow::Owned(self.masked_source(ctx, layer)?),
         };
-        let times = self.effect_source_times(ctx, layer);
+        let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
         let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
         let x0 = -source.offset[0] / source.scale;
         let y0 = -source.offset[1] / source.scale;

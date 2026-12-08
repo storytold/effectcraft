@@ -291,10 +291,10 @@ impl<'a> EvalCtx<'a> {
     pub fn effect_bounds(&self, layer: &Layer) -> ([f64; 2], [f64; 2]) {
         effect_bounds_for(self.comp, layer, self.source_size(layer))
     }
-    /// A 2D shape is transformed before its effects, whose points are composition points.
+    /// A 2D shape is transformed before its active effects, whose points are composition points.
     /// Adjustment layers already run on the comp below; 3D layers keep their plane pipeline.
     pub fn effects_in_comp(&self, layer: &Layer) -> bool {
-        comp_space_effects(layer)
+        comp_space_effects(layer) && layer.switches.effects && layer.effects().is_some_and(|effects| effects.groups().any(|effect| effect.enabled))
     }
     /// Raw source reads keep their layer-local coordinates before placement and effects.
     pub(crate) fn source_effect_bounds(&self, layer: &Layer) -> ([f64; 2], [f64; 2]) {
@@ -302,7 +302,8 @@ impl<'a> EvalCtx<'a> {
     }
     /// Effect space (see [`effect_bounds`]) → comp matrix.
     pub fn effect_to_comp(&self, layer: &Layer) -> Mat3 {
-        if self.effects_in_comp(layer) {
+        // Authored effect points keep their domain even when raster processing is bypassed.
+        if comp_space_effects(layer) {
             return Mat3::IDENTITY;
         }
         let o = self.effect_bounds(layer).1;

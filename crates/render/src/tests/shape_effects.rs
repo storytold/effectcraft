@@ -576,3 +576,99 @@ fn returning_shape_effect_nine_sample_preference_reaches_the_explicit_cap() {
         }
     }
 }
+
+#[test]
+fn cached_shape_effect_motion_builds_the_masked_source_only_on_a_miss() {
+    for draft in [false, true] {
+        let (mut project, comp_id, time) = returning_transform_scene(false, 40.0);
+        let mut ids = Ids(&mut project.next_id);
+        let mask = build::mask(&mut ids, "Half shape", ShapePath::rect([-15.0, 0.0], 30.0, 40.0), MaskMode::Add, [255, 0, 0]);
+        project.comp_mut(comp_id).unwrap().layers[0].props.sub_mut("masks").unwrap().children.push(mask.into());
+        let opts = RenderOpts { draft, ..Default::default() };
+        let uncached = Renderer::new(&project, &NoFootage, opts);
+        let ctx = uncached.eval_ctx(comp_id, time).unwrap();
+        let layer = &ctx.comp.layers[0];
+        let expected = uncached.content_buf(&ctx, layer).unwrap();
+        let cache = LayerCache::default();
+        let mut renderer = Renderer::new(&project, &NoFootage, opts);
+        renderer.cache = Some(&cache);
+        crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.set(0));
+        let cold = renderer.content_buf(&ctx, layer).unwrap();
+        let cold_builds = crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.replace(0));
+        let warm = renderer.content_buf(&ctx, layer).unwrap();
+        let warm_builds = crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.replace(0));
+        assert!(std::sync::Arc::ptr_eq(&cold, &warm), "the second request must actually hit the cache");
+        assert!(cold.img.data.iter().any(|pixel| pixel[3] > 0.0));
+        same_pixels(&cold.img, &expected.img);
+        same_pixels(&warm.img, &expected.img);
+        assert_eq!((cold.offset, cold.scale), (expected.offset, expected.scale));
+        assert_eq!((cold_builds, warm_builds), (1, 0), "draft={draft}: one build on miss, no rasterization to calculate a warm key");
+    }
+}
+
+#[test]
+fn bypassed_shape_effects_keep_collapsed_continuous_rasterization() {
+    for layer_switch in [false, true] {
+        let (mut project, inner_id) = scene();
+        let inner = project.comp_mut(inner_id).unwrap();
+        let shape = &mut inner.layers[0];
+        shape.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.125, 50.125, 0.0]);
+        if layer_switch {
+            shape.switches.effects = false;
+        } else {
+            for group in shape.props.sub_mut("effects").unwrap().children.iter_mut() {
+                if let effectcraft_project::Node::Group(group) = group {
+                    group.enabled = false;
+                }
+            }
+        }
+        let mut outer = project.comp(inner_id).unwrap().clone();
+        outer.width *= 4;
+        outer.height *= 4;
+        let mut precomp = build::layer(&mut project, &outer, "Magnified collapsed shape", LayerSource::Comp { item: inner_id }, (200, 100), None);
+        precomp.switches.collapse = true;
+        precomp.props.prop_mut("transform/anchor").unwrap().value = Value::Vec3([0.0; 3]);
+        precomp.props.prop_mut("transform/position").unwrap().value = Value::Vec3([0.0; 3]);
+        precomp.props.prop_mut("transform/scale").unwrap().value = Value::Vec3([400.0, 400.0, 100.0]);
+        outer.layers = vec![precomp].into();
+        let outer_id = project.add_item("Magnified", effectcraft_color::Label::Sandstone, None, effectcraft_project::ItemKind::Comp(outer.into()));
+        let mut without = project.clone();
+        without.comp_mut(inner_id).unwrap().layers[0].props.sub_mut("effects").unwrap().children.clear();
+        let actual = render_frame(&project, outer_id, Tick::ZERO, 1.0);
+        let expected = render_frame(&without, outer_id, Tick::ZERO, 1.0);
+        assert!(expected.data.iter().any(|pixel| pixel[3] > 0.99));
+        same_pixels(&actual, &expected);
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let ctx = renderer.eval_ctx(inner_id, Tick::ZERO).unwrap();
+        assert_eq!(ctx.effect_bounds(&ctx.comp.layers[0]), ([200.0, 100.0], [0.0; 2]), "bypass must not relocate authored effect points");
+        assert_eq!(ctx.effect_to_comp(&ctx.comp.layers[0]), effectcraft_geom::Mat3::IDENTITY, "the authored point mapping stays in composition space");
+    }
+}
+
+#[test]
+fn shape_effect_key_geometry_matches_the_built_motion_blur_window() {
+    for animated_size in [false, true] {
+        let (mut project, comp_id, time) = returning_transform_scene(false, 5.0);
+        let half = Tick::from_seconds_f64(0.5 / 30.0);
+        let comp = project.comp_mut(comp_id).unwrap();
+        comp.motion_blur_adaptive_limit = 256;
+        let shape = &mut comp.layers[0];
+        shape.props.prop_mut("transform/rotation").unwrap().keys =
+            vec![Keyframe::new(time - half, Value::Scalar(-15.0)), Keyframe::new(time + half, Value::Scalar(15.0))];
+        if animated_size {
+            let effectcraft_project::Node::Group(group) = &mut shape.props.sub_mut("contents").unwrap().children[0] else { panic!("shape group") };
+            let effectcraft_project::Node::Group(rect) = &mut group.sub_mut("contents").unwrap().children[0] else { panic!("rectangle") };
+            rect.prop_mut("size").unwrap().keys =
+                vec![Keyframe::new(time - half, Value::Vec2([20.0, 18.0])), Keyframe::new(time + half, Value::Vec2([80.0, 42.0]))];
+        }
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let ctx = renderer.eval_ctx(comp_id, time).unwrap();
+        let layer = &ctx.comp.layers[0];
+        let source = renderer.masked_source(&ctx, layer).unwrap();
+        let actual = renderer.effect_source_times_with(&ctx, layer, Some(&source)).unwrap();
+        crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.set(0));
+        let planned = renderer.effect_source_times(&ctx, layer).unwrap();
+        assert_eq!(planned, actual, "paint geometry and built source must select identical shutter times, animated size={animated_size}");
+        assert_eq!(crate::pipeline::MASKED_SOURCE_BUILDS.with(|count| count.replace(0)), 0);
+    }
+}

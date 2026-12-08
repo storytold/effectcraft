@@ -806,6 +806,21 @@ pub fn stroke_region(paths: &[BezPath], style: &StrokeStyle) -> Option<BezPath> 
     (!r.elements().is_empty()).then_some(r)
 }
 
+/// The same painted source bounds used by `render_in`, including stroke/AA padding,
+/// without allocating or painting pixels. Cache-key sampling only needs this geometry.
+pub(crate) fn raster_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Option<kurbo::Rect> {
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    draws
+        .iter()
+        .filter(|draw| draw.opacity > 0.0)
+        .filter_map(|draw| {
+            let paths: Vec<BezPath> = draw.slots.iter().filter_map(|&i| arena.get(i).cloned()).filter(|path| !path.elements().is_empty()).collect();
+            draw_bounds(draw, &paths)
+        })
+        .reduce(|a, b| a.union(b))
+}
+
 /// Layer-space visual bounds of a shape layer's painted contents (half the stroke width
 /// included, no anti-aliasing padding), without rasterising.
 pub fn content_bounds(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup) -> Option<kurbo::Rect> {
