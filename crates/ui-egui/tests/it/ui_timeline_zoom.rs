@@ -496,13 +496,10 @@ fn numpad_star_marks_the_selected_layer() {
 fn the_main_keyboard_marker_shortcut_targets_the_current_selection() {
     let (mut h, layer) = harness();
     let marker = |h: &mut Harness<'_, EffectcraftApp>| {
-        h.event(Event::Key {
-            key: egui::Key::M,
-            physical_key: Some(egui::Key::M),
-            pressed: true,
-            repeat: false,
-            modifiers: Modifiers::COMMAND | Modifiers::ALT,
-        });
+        for pressed in [true, false] {
+            h.event(Event::Key { key: egui::Key::M, physical_key: Some(egui::Key::M), pressed, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::ALT });
+            h.step();
+        }
         h.run_steps(2);
     };
     h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
