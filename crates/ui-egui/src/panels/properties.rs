@@ -231,9 +231,9 @@ fn key_navigator(
 ) -> Option<(String, serde_json::Value)> {
     let t = app.tokens;
     let uid = pr.uid;
-    let now = ectx.time;
-    let half = ectx.comp.frame_duration().0 / 2;
-    let on_key = pr.keys.iter().any(|k| (layer.comp_time(k.time).0 - now.0).abs() <= half);
+    // On a key exactly at the current layer time, the one `prop.toggleKey` removes (as in the
+    // Timeline); a key a part of a frame away (after a frame rate change) is not.
+    let on_key = effectcraft_engine::keyframe::key_at(&pr.keys, layer.layer_time(ectx.time)).is_some();
     let mut command = None;
     let cells = [("prev", "Previous keyframe"), ("key", "Add or remove keyframe"), ("next", "Next keyframe")];
     for ((what, action), cr) in cells.into_iter().zip(nav) {
@@ -301,10 +301,11 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
     }
     let name_x = nav[2].max.x + t.gap;
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
-    let label = Rect::from_min_max(pos2(name_x, r.min.y), pos2(vx - 20.0, r.max.y));
-    // The name may run past its label up to the values (on the Scale row the chain link sits in
-    // between, so there it stops at the label's end); a longer one is cut short with "…".
-    let name_end = if pr.match_id == "scale" { label.max.x } else { vx - 2.0 * t.gap };
+    // The name may run up to the values (on the Scale row the chain link sits in between, so
+    // there it stops before it); a longer one is cut short with "…". The label (hover, double
+    // click) covers all of that room, so a cut name's end still shows the full name.
+    let name_end = if pr.match_id == "scale" { vx - 20.0 } else { vx - 2.0 * t.gap };
+    let label = Rect::from_min_max(pos2(name_x, r.min.y), pos2(name_end, r.max.y));
     let name_g = widgets::fit_galley(p, &pr.name, Tokens::ui(12.0), name_end - name_x, t.text);
     let cut = name_g.elided;
     let name_r = Align2::LEFT_CENTER.anchor_size(pos2(name_x, cy), name_g.size());

@@ -273,3 +273,76 @@ fn the_key_diamond_changes_under_the_pointer_on_and_off_a_key() {
     // The two times really show the two states: each panel's diamond looks different on a key.
     assert!(looks[0] != looks[2] && looks[1] != looks[3], "the diamond on a key differs from the one off a key");
 }
+
+/// In a narrow Properties panel a name cut short with "…" shows whole on hover at its start and
+/// at its painted end (where the "…" is). Breaks if the hover area stops short of the room a cut
+/// name may paint in, as it did on rows other than Scale.
+#[test]
+fn a_cut_property_name_shows_whole_on_hover_up_to_its_painted_end() {
+    let mut h = harness(session().0, vec2(280.0, 700.0));
+    h.state_mut().toggle_maximize(PanelKind::Properties);
+    h.run_steps(4);
+    let mut checked = vec![];
+    for (uid, name) in uids(&h) {
+        let (Some(label), Some(painted)) = (rect(&h, &format!("properties.prop.{uid}.label")), rect(&h, &format!("properties.prop.{uid}.name"))) else {
+            continue;
+        };
+        let whole = h.ctx.fonts_mut(|f| f.layout_no_wrap(name.clone(), effectcraft_ui_egui::theme::Tokens::ui(12.0), egui::Color32::WHITE).size().x);
+        if painted.width() >= whole - 0.5 {
+            continue; // not cut
+        }
+        let before = h.query_all_by_label(&name).count();
+        for (x, part) in [(painted.min.x + 1.0, "start"), (painted.max.x - 1.0, "end")] {
+            h.event(Event::PointerMoved(pos2(x, painted.center().y)));
+            h.run_steps(60);
+            assert!(
+                h.query_all_by_label(&name).count() > before,
+                "{name}: hovering the {part} of the cut name at {painted:?} (label {label:?}) shows it whole"
+            );
+            h.event(Event::PointerMoved(pos2(2.0, 2.0)));
+            h.run_steps(5);
+        }
+        checked.push(name);
+    }
+    assert!(checked.contains(&"Anchor Point".to_string()), "Anchor Point is cut in a narrow panel: {checked:?}");
+}
+
+/// A key made at frame 1 of a 30 fps comp, with the comp then at 24 fps and the time at its frame 1:
+/// the key is within half a frame of the time but not on it. The Properties diamond reads as the
+/// Timeline's and says "on a key" only when pressing it removes one (`prop.toggleKey` looks for a
+/// key at exactly the current layer time). Breaks if the Properties panel decides "on a key" with
+/// a tolerance the command does not use.
+#[test]
+fn the_properties_diamond_is_pressed_only_when_pressing_it_removes_a_key() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Keys", "width": 320, "height": 180, "duration": 4, "frameRate": 30})).unwrap();
+    let lid = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.addKey", json!({"layer": lid, "path": "transform/position", "time": 1.0 / 30.0})).unwrap();
+    s.execute("comp.settings", json!({"frameRate": 24})).unwrap();
+    s.execute("time.set", json!({"time": 1.0 / 24.0})).unwrap();
+    s.execute("layer.select", json!({"layers": [lid]})).unwrap();
+    let mut h = harness(s, vec2(1600.0, 1000.0));
+    reveal(&mut h, lid);
+    let uid = uids(&h).into_iter().find(|(_, n)| n == "Position").expect("Position shows").0;
+    let pressed = |h: &Harness<'_, EffectcraftApp>, label: &str| h.get_by_label(label).accesskit_node().toggled() == Some(egui::accesskit::Toggled::True);
+    let in_properties = pressed(&h, "Add or remove keyframe: Position");
+    let in_timeline = pressed(&h, "Add or remove keyframe: Position (Plate)");
+    let keys = |h: &Harness<'_, EffectcraftApp>| {
+        h.state().session.active_comp().unwrap().layers[0].transform().unwrap().props().find(|p| p.uid == uid).map_or(0, |p| p.keys.len())
+    };
+    let before = keys(&h);
+    let cell = rect(&h, &format!("properties.prop.{uid}.keyKey")).expect("the Properties diamond shows");
+    h.input_mut().events.push(Event::PointerMoved(cell.center()));
+    h.input_mut().events.push(Event::PointerButton { pos: cell.center(), button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: cell.center(), button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(4);
+    let after = keys(&h);
+    assert_ne!(before, after, "pressing the Properties diamond adds or removes a key");
+    assert_eq!(
+        in_properties,
+        after < before,
+        "the Properties diamond is pressed ({in_properties}) only when pressing it removes a key ({before} -> {after} keys)"
+    );
+    assert_eq!(in_properties, in_timeline, "the Properties and Timeline diamonds agree");
+}
