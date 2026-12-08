@@ -88,14 +88,19 @@ fn remove_grain_imports_as_a_native_effect_with_its_saved_settings() {
     defs[0] = popup("Viewing Mode", 1, &["Preview", "Noise Samples", "Blending Matte", "Final Output"]);
     defs[9] = slider(K::FixedSlider, "Noise Reduction", 1.0, (0.0, 100.0));
     defs[10] = slider(K::IntSlider, "Passes", 3.0, (1.0, 6.0));
+    defs[13] = slider(K::FixedSlider, "Red Noise Reduction", 1.0, (0.0, 100.0));
+    defs[14] = slider(K::FixedSlider, "Green Noise Reduction", 1.0, (0.0, 100.0));
+    defs[15] = slider(K::FixedSlider, "Blue Noise Reduction", 1.0, (0.0, 100.0));
+    defs[19] = slider(K::FixedSlider, "Chroma Suppression", 1.0, (0.0, 10.0));
     defs[30] = slider(K::FixedSlider, "Amount", 0.0, (0.0, 5.0));
     defs[32] = slider(K::FixedSlider, "Threshold", 0.0, (0.0, 1.0));
+    defs[37] = slider(K::IntSlider, "Sample Size", 24.0, (16.0, 256.0));
     defs[55] = popup("Combine Match and Mask Using", 1, &["Multiply", "Screen"]);
     let fx = Fx {
         match_name: "VISINF Grain Removal",
         name: "Remove Grain",
         defs,
-        values: vec![(1, 2.0), (10, 2.5), (31, 1.25), (33, 0.5), (56, 2.0)],
+        values: vec![(1, 2.0), (10, 10.5), (14, 6.0), (15, 8.0), (16, 9.5), (20, 7.5), (31, 1.25), (33, 0.5), (38, 120.0), (56, 2.0)],
         data: vec![],
         keys: vec![],
     };
@@ -103,7 +108,20 @@ fn remove_grain_imports_as_a_native_effect_with_its_saved_settings() {
     let (effect, report) = run(&fx, "ec.noise.removegrain");
     let effect = effect.expect("native Remove Grain effect");
     assert_eq!(value(&effect, "viewingMode"), Value::Enum(1));
-    near(&effect, "noiseReductionSettings/noiseReduction", 2.5);
+    for (id, saved, maximum) in [
+        ("noiseReductionSettings/noiseReduction", 10.5, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/redNoiseReduction", 6.0, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/greenNoiseReduction", 8.0, 100.0),
+        ("noiseReductionSettings/channelNoiseReduction/blueNoiseReduction", 9.5, 100.0),
+        ("fineTuning/chromaSuppression", 7.5, 10.0),
+        ("sampling/sampleSize", 120.0, 256.0),
+    ] {
+        near(&effect, id, saved);
+        assert!(
+            matches!(effect.prop(id).unwrap().ui, effectcraft_project::ParamUi::Slider { max, .. } if max >= maximum),
+            "{id} remains editable throughout the imported range"
+        );
+    }
     near(&effect, "noiseReductionSettings/passes", 3.0);
     near(&effect, "unsharpMask/amount", 125.0);
     near(&effect, "unsharpMask/threshold", 127.5);

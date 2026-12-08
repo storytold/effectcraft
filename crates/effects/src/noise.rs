@@ -525,7 +525,7 @@ const CHANNEL_NOISE_REDUCTION: [&str; 3] = [
 ];
 
 /// Fine Tuning ▸ Chroma Suppression: smooth the colour-difference planes (each channel minus
-/// the luminance) of `ch` by `amount` (0..5; above 1 the blur widens), luminance kept.
+/// the luminance) of `ch` by `amount` (0..10; above 1 the blur widens), luminance kept.
 fn suppress_chroma(ch: &mut [Plane; 4], amount: f32, r: usize) {
     if amount <= 0.0 {
         return;
@@ -879,13 +879,13 @@ pub fn specs() -> Vec<EffectSpec> {
                 vec![p("viewingMode", "Viewing Mode", Value::Enum(3), popup(&REMOVE_GRAIN_VIEWS))],
                 preview_params(),
                 vec![
-                    p("noiseReductionSettings/noiseReduction", "Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 5.0, 2)),
+                    p("noiseReductionSettings/noiseReduction", "Noise Reduction", num(1.0), slider(0.0, 100.0, 0.0, 5.0, 2)),
                     p("noiseReductionSettings/passes", "Passes", num(1.0), slider(1.0, 8.0, 1.0, 4.0, 0)),
                     p("noiseReductionSettings/mode", "Mode", Value::Enum(0), popup(&["Multichannel", "Single Channel"])),
-                    p(CHANNEL_NOISE_REDUCTION[0], "Red Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
-                    p(CHANNEL_NOISE_REDUCTION[1], "Green Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
-                    p(CHANNEL_NOISE_REDUCTION[2], "Blue Noise Reduction", num(1.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
-                    p("fineTuning/chromaSuppression", "Chroma Suppression", num(0.0), slider(0.0, 5.0, 0.0, 2.0, 2)),
+                    p(CHANNEL_NOISE_REDUCTION[0], "Red Noise Reduction", num(1.0), slider(0.0, 100.0, 0.0, 2.0, 2)),
+                    p(CHANNEL_NOISE_REDUCTION[1], "Green Noise Reduction", num(1.0), slider(0.0, 100.0, 0.0, 2.0, 2)),
+                    p(CHANNEL_NOISE_REDUCTION[2], "Blue Noise Reduction", num(1.0), slider(0.0, 100.0, 0.0, 2.0, 2)),
+                    p("fineTuning/chromaSuppression", "Chroma Suppression", num(0.0), slider(0.0, 10.0, 0.0, 2.0, 2)),
                     p("fineTuning/texture", "Texture", num(0.0), slider(0.0, 1.0, 0.0, 1.0, 2)),
                     p("fineTuning/noiseSizeBias", "Noise Size Bias", num(0.0), slider(-1.0, 1.0, -1.0, 1.0, 2)),
                     p("fineTuning/cleanSolidAreas", "Clean Solid Areas", num(0.0), slider(0.0, 1.0, 0.0, 1.0, 2)),
@@ -896,7 +896,7 @@ pub fn specs() -> Vec<EffectSpec> {
                     p("unsharpMask/radius", "Radius", num(1.0), slider(0.1, 100.0, 0.1, 10.0, 1)),
                     p("unsharpMask/threshold", "Threshold", num(0.0), slider(0.0, 255.0, 0.0, 255.0, 0)),
                 ],
-                crate::grain_shared::sampling_params(false),
+                crate::grain_shared::sampling_params(false, 256.0),
                 crate::grain_shared::blend_params(),
             ]
             .into_iter()
