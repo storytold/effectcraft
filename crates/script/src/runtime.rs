@@ -392,6 +392,13 @@ fn without_verbatim_prefix(p: std::path::PathBuf) -> std::path::PathBuf {
 
 pub(crate) const GATE: &str = "Preferences ▸ Scripting & Expressions ▸ Allow Scripts to Write Files and Access Network";
 
+/// What the `network` file operation answers with the gate on: it opens nothing itself, and
+/// `Socket` is the way to the network wherever sockets exist.
+#[cfg(not(target_arch = "wasm32"))]
+const NETWORK_ROUTE: &str = "this operation opens no connection; scripts reach the network through `Socket`";
+#[cfg(target_arch = "wasm32")]
+const NETWORK_ROUTE: &str = "this operation opens no connection, and scripts have no network access in the web version of EffectCraft";
+
 /// The file-access gate: reads under the project's folder are always allowed; other reads, all
 /// writes and listing other folders need the Allow Scripts to Write Files preference.
 fn check_access(s: &Session, path: &str, write: bool) -> Result<std::path::PathBuf, String> {
@@ -493,7 +500,7 @@ fn native_file(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                 Ok(json!(r.is_ok()))
             }
             "network" => Err(if s.prefs.scripting.allow_scripts_write_files {
-                "network access from scripts is not supported in EffectCraft".to_string()
+                NETWORK_ROUTE.to_string()
             } else {
                 format!("scripts can't access the network unless {GATE} is on")
             }),

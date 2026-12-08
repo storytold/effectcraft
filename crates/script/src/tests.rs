@@ -676,6 +676,9 @@ fn security_gate_for_files() {
     assert_eq!(std::fs::read_to_string(dir.join("w.txt")).unwrap(), "written\n");
     let o = ok(&mut s, &format!("var f = new File({}); f.open('r'); f.readln()", q(&dir.join("secret.txt"))));
     assert_eq!(o.result, json!("outside"));
+    // #4366: `Socket` connects now, so the refused operation names it instead of denying a network.
+    let e = run_code(&mut s, "__file('network', '', '')", "net.jsx").error.expect("opens nothing");
+    assert!(e.message.contains("Socket"), "{e:?}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
