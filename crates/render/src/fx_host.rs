@@ -129,6 +129,19 @@ impl EffectHost for FxHost<'_, '_, '_> {
         Some(effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(self.layer, pr)))
     }
 
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        let Some(p) = effect_param(self.layer, self.index, id) else { return Vec::new() };
+        let keys = self
+            .ctx
+            .property_overrides
+            .iter()
+            .rev()
+            .find(|o| o.layer == self.layer.id && o.prop == p.uid)
+            .filter(|o| !o.font)
+            .map_or(p.keys.as_slice(), |o| o.keys.as_slice());
+        keys.iter().map(|key| key.time.seconds()).collect()
+    }
+
     fn param_at(&self, effect_index: usize, id: &str, layer_time: f64) -> Option<effectcraft_keyframe::Value> {
         // Only the one property: a simulation samples it at every step. Its keyframes are read
         // at the requested layer time exactly (mapping it to comp time and back rounds under a

@@ -578,6 +578,10 @@ pub trait EffectHost: Sync {
     fn params_at(&self, _layer_time: f64) -> Option<Params> {
         None
     }
+    /// Stored keyframe times in layer seconds for a parameter of the current effect.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Parameter `id` (a [`flatten_params`] id such as `birthRate`) of effect `effect_index` in
     /// the layer's stack (the running effect's [`EffectEnv::effect_index`]) at another **layer
     /// time**: stepped particle systems sample their Birth Rate (#1373) and producer position
