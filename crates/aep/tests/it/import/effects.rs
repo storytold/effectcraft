@@ -72,10 +72,44 @@ fn the_table_names_tint_gradient_ramp_and_exposure() {
     ] {
         assert!(t.contains(&want), "{want:?}");
     }
-    assert_eq!(t.len(), 67);
+    assert_eq!(t.len(), 68);
     for (_, id) in t {
         assert!(effectcraft_effects::find(id).is_some(), "{id}");
     }
+}
+
+#[test]
+fn remove_grain_imports_as_a_native_effect_with_its_saved_settings() {
+    use crate::import::fx_inject::{Default, Fx, losses, near, other, popup, run, slider};
+    use effectcraft_aep::ParamKind as K;
+
+    // Populate the parT positions relevant to the regression. The other entries have no values.
+    let mut defs = vec![other(K::NoData, "", Default::None); 56];
+    defs[0] = popup("Viewing Mode", 4, &["Preview", "Noise Samples", "Blending Matte", "Final Output"]);
+    defs[9] = slider(K::FixedSlider, "Noise Reduction", 1.0, (0.0, 100.0));
+    defs[10] = slider(K::IntSlider, "Passes", 3.0, (1.0, 6.0));
+    defs[30] = slider(K::FixedSlider, "Amount", 0.0, (0.0, 5.0));
+    defs[32] = slider(K::FixedSlider, "Threshold", 0.0, (0.0, 1.0));
+    defs[55] = popup("Combine Match and Mask Using", 1, &["Multiply", "Screen"]);
+    let fx = Fx {
+        match_name: "VISINF Grain Removal",
+        name: "Remove Grain",
+        defs,
+        values: vec![(1, 2.0), (10, 2.5), (31, 1.25), (33, 0.5), (56, 2.0)],
+        data: vec![],
+        keys: vec![],
+    };
+
+    let (effect, report) = run(&fx, "ec.noise.removegrain");
+    let effect = effect.expect("native Remove Grain effect");
+    assert_eq!(value(&effect, "viewingMode"), Value::Enum(1));
+    near(&effect, "noiseReductionSettings/noiseReduction", 2.5);
+    near(&effect, "noiseReductionSettings/passes", 3.0);
+    near(&effect, "unsharpMask/amount", 125.0);
+    near(&effect, "unsharpMask/threshold", 127.5);
+    let warnings = losses(&report, LossCategory::Effects, fx.match_name);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("Combine Match and Mask Using") && warnings[0].contains("not imported"), "{warnings:?}");
 }
 
 // ---------------------------------------------------------------------------- Tint
