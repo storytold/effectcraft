@@ -168,6 +168,7 @@ impl JobState {
 }
 
 /// The last item outcome delivered by the render job, including items removed from the queue.
+#[derive(Clone)]
 pub struct LastRenderItem {
     pub id: u64,
     pub status: RenderStatus,
@@ -191,6 +192,15 @@ pub enum ItemUpdate {
         #[serde(default)]
         timing: Option<RenderTiming>,
     },
+}
+
+impl ItemUpdate {
+    fn outcome(&self) -> Option<LastRenderItem> {
+        match self {
+            Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
+            Self::Started { .. } => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -634,6 +644,13 @@ impl Session {
         self.render_job.as_ref().map(|j| j.shared.snapshot())
     }
 
+    /// The latest item result, including a terminal update still awaiting application.
+    pub(crate) fn last_render_outcome(&self) -> Option<LastRenderItem> {
+        // Workers enqueue their item outcomes before publishing the finished job snapshot.
+        // Leave those updates pending for poll_render to apply status and post-render edits.
+        self.render_job.as_ref().and_then(|job| lock(&job.shared.updates).iter().rev().find_map(ItemUpdate::outcome)).or_else(|| self.last_render_item.clone())
+    }
+
     /// The (item, resolved output path) of each output of `it`: one per output module and, with
     /// Segment Sequences / Segment Movie Files, per segment. `formats`: the ones that can be
     /// written (`None`: all). Fails with the status the item gets instead.
@@ -844,7 +861,7 @@ impl Session {
                         }
                     }
                     ItemUpdate::Finished { id, status, seconds, output, timing } => {
-                        self.last_render_item = Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds });
+                        self.last_render_item = u.outcome();
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
                             i.render_time = Some(*seconds);

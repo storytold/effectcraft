@@ -866,6 +866,8 @@ fn poll_render_query(s: &mut Session) {
     // control inspection must not apply those edits while the undo-group guard is active.
     if s.script_ui.render_host.is_none() {
         s.poll_render();
+    } else {
+        s.drain_remote_render();
     }
 }
 
@@ -895,7 +897,7 @@ fn progress(s: &mut Session, _: &Value) -> Result<Value> {
         }));
     }
     let last =
-        s.last_render_item.as_ref().map(|item| json!({"item": item.id, "status": item.status, "statusLabel": item.status.label(), "renderTime": item.seconds}));
+        s.last_render_outcome().map(|item| json!({"item": item.id, "status": item.status, "statusLabel": item.status.label(), "renderTime": item.seconds}));
     Ok(json!({"rendering": false, "lastItem": last}))
 }
 
