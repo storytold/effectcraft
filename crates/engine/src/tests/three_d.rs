@@ -68,6 +68,32 @@ fn camera_settings_one_node_keeps_view() {
 }
 
 #[test]
+fn reset_camera_pose_edits_only_the_current_frame_and_keeps_the_lens() {
+    let mut s = session();
+    let camera = s.execute("layer.newCamera", json!({"zoom": 720, "dof": true})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/position";
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 0.0, "value": [10, 20, -300]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 1.0, "value": [40, 50, -350]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let keys = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(camera)).unwrap().props.prop(path).unwrap().keys.clone();
+    let original = keys(&s);
+
+    s.execute_checked("layer.resetCameraPose", json!({"layer": camera})).unwrap();
+    let reset = keys(&s);
+    assert_eq!(reset.len(), original.len());
+    assert_eq!(reset[0], original[0]);
+    assert_eq!(reset[1].value.as_vec3(), [320.0, 180.0, -720.0]);
+    assert_eq!(prop(&s, camera, "cameraOptions/zoom").as_f64(), 720.0);
+    assert!(prop(&s, camera, "cameraOptions/dof").as_bool());
+    assert!(s.undo());
+    assert_eq!(keys(&s), original);
+
+    s.execute("layer.setSwitch", json!({"layers": [camera], "switch": "locked", "value": true})).unwrap();
+    assert!(s.execute("layer.resetCameraPose", json!({"layer": camera})).is_err());
+    assert_eq!(keys(&s), original);
+}
+
+#[test]
 fn new_light_and_change_type() {
     let mut s = session();
     let id = s

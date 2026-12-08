@@ -168,6 +168,40 @@ fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(Value::Null)
 }
 
+fn has_selected_camera(s: &Session) -> std::result::Result<(), String> {
+    let (cid, lid) = target(s, &Value::Null, "layer.resetCameraPose", true).map_err(|error| error.to_string())?;
+    if s.project.comp(cid).and_then(|comp| comp.layer(lid)).is_some_and(|layer| !layer.switches.locked) {
+        Ok(())
+    } else {
+        Err("unlock the selected camera".into())
+    }
+}
+
+fn reset_camera_pose(s: &mut Session, p: &Value) -> Result<Value> {
+    let (cid, lid) = target(s, p, "layer.resetCameraPose", true)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    if comp.layer(lid).is_some_and(|layer| layer.switches.locked) {
+        return Err(bad("layer.resetCameraPose", "the layer is locked"));
+    }
+    let t = time_p(s, p, Some(comp));
+    let [cx, cy] = [f64::from(comp.width) * 0.5, f64::from(comp.height) * 0.5];
+    s.edit("Reset Camera Pose", None, |project, _| {
+        let layer = layer_mut(project, cid, lid)?;
+        let zoom = get_at(layer, "cameraOptions/zoom", t).map_or_else(|| effectcraft_geom::default_camera_zoom(cx * 2.0), |value| value.as_f64());
+        let local_time = layer.layer_time(t);
+        if let Some(transform) = layer.transform_mut() {
+            super::layer::update_position(transform, local_time, |_| [cx, cy, -zoom]);
+        }
+        set_at(layer, "transform/poi", t, KV::Vec3([cx, cy, 0.0]));
+        set_at(layer, "transform/orientation", t, KV::Vec3([0.0; 3]));
+        for path in ["transform/rotationX", "transform/rotationY", "transform/rotation"] {
+            set_at(layer, path, t, KV::Scalar(0.0));
+        }
+        Ok(())
+    })?;
+    Ok(Value::Null)
+}
+
 // lights
 
 fn light_kind_p(p: &Value, k: &str) -> Option<LightKind> {
@@ -891,6 +925,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{layer?, name?, type?, preset?, zoom?, focalLength?, angleOfView?, dof?, focusDistance?, aperture?, fStop?, blurLevel?, position?, poi?}",
             has_comp,
             camera_settings
+        ),
+        cmd!(
+            "layer.resetCameraPose",
+            "Reset Camera Pose at Current Time",
+            ["Layer", "Camera"],
+            None,
+            "{layer?, comp?, time?: seconds, frame?}: resets camera position, point of interest, orientation and rotation at the target time using the current lens",
+            has_selected_camera,
+            reset_camera_pose
         ),
         cmd!(
             "layer.lightSettings",
