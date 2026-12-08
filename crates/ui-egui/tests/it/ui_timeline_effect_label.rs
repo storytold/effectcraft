@@ -25,6 +25,26 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     (h, layer, fx)
 }
 
+#[test]
+fn the_timeline_effect_reset_restores_the_named_effect() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, layer, _) = harness();
+    let path = "effects/#1/blurriness";
+    let amount =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop(path).unwrap().value.as_f64();
+    let default = amount(&h);
+    h.state_mut().session.prefs.general.language = "en".into();
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": path, "value": default + 21.0})).unwrap();
+    h.run_steps(3);
+    assert_ne!(amount(&h), default);
+
+    h.get_by_role_and_label(Role::Button, "Reset Gaussian Blur").click();
+    h.run_steps(3);
+    assert_eq!(amount(&h), default);
+}
+
 /// The label bar appears on the effect's row once the effect has a label, carries the label's
 /// name for agents, and goes away when the label is cleared.
 #[test]
