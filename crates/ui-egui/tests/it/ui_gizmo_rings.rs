@@ -214,6 +214,35 @@ fn a_ring_turns_the_layer_with_the_pointer_from_the_front_and_the_back() {
     }
 }
 
+/// On a ring seen at a slant the layer keeps up with the pointer: with X Rotation 60° the Z ring
+/// is an ellipse half as tall as wide in the Front and Back views, and dragging along it from its
+/// 15° point to its 45° point turns Rotation by those 30°, not by the 19° the pointer's angle round
+/// the anchor point on screen goes.
+#[test]
+fn a_ring_seen_at_a_slant_turns_the_layer_as_far_as_the_pointer_goes_along_it() {
+    for view in ["view.3d.front", "view.3d.back"] {
+        let (mut h, solid) = harness("rotate");
+        h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotationX", "value": 60.0})).unwrap();
+        run(&mut h, view);
+        // The layer's own X and Y on screen (to its right and bottom edges' middles) give the ring's
+        // two radii; the ring's registered point gives its size.
+        let a = centre(&h, &format!("viewer.anchor.{solid}"));
+        let (ex, ey) = (centre(&h, &format!("viewer.handle.{solid}.5")) - a, centre(&h, &format!("viewer.handle.{solid}.6")) - a);
+        let q = centre(&h, &format!("viewer.gizmo.{solid}.ring.z")) - a;
+        let det = ex.x * ey.y - ex.y * ey.x;
+        let k = vec2((q.x * ey.y - q.y * ey.x) / det, (ex.x * q.y - ex.y * q.x) / det).length();
+        assert!(ey.length() < ex.length() * 0.6, "{view}: the ring is seen at a slant: {ex:?} {ey:?}");
+        let at = |deg: f32| {
+            let (s, c) = deg.to_radians().sin_cos();
+            a + (ex * c + ey * s) * k
+        };
+        drag(&mut h, at(15.0), at(45.0), Modifiers::NONE);
+        let [x, y, z] = rotations(&mut h, solid);
+        assert!(x == 60.0 && y == 0.0, "{view}: the Z ring took the press: {x} {y} {z}");
+        assert!((z - 30.0).abs() < 2.0, "{view}: the pointer went 30° along the ring, the layer {z}°");
+    }
+}
+
 /// A child turns with the pointer too under a parent turned half round (its Z axis then points at
 /// the camera) or mirrored: both run its Rotation the other way on screen.
 #[test]

@@ -54,20 +54,24 @@ pub(super) enum Gesture {
         others: Vec<(LayerId, f64, f64)>,
     },
     /// A rotation ring of the 3D gizmo (`gizmo3d`): turns X Rotation (`axis` 0), Y Rotation (1)
-    /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point.
+    /// or Rotation (2, Z) of `layer` by the angle the pointer goes round the anchor point in the
+    /// ring's own plane.
     RotateAxis {
         layer: LayerId,
         axis: usize,
         /// The anchor point where it shows, in comp pixels, as for [`Gesture::Rotate`].
         pivot: [f64; 2],
-        /// The pointer on the last frame, in comp pixels, and its angle round `pivot`.
+        /// The pointer on the last frame, in comp pixels, and its angle round the anchor point in
+        /// the ring's plane (not a number where no point of the plane in front of the camera
+        /// shows there).
         last: [f64; 2],
         last_angle: f64,
         turned: f64,
         /// The Rotation as the drag began.
         start: f64,
-        /// −1 when the Rotation runs opposite to the pointer on screen.
-        sign: f64,
+        /// The ring's plane seen from the view (`gizmo3d::PartKind::Ring`): takes a comp pixel to
+        /// the point of the plane it shows.
+        plane: [[f64; 3]; 3],
         /// Within this many comp pixels of the pivot the turn waits (the ring's middle): a step
         /// of the pointer into or across it adds nothing.
         free: f64,
