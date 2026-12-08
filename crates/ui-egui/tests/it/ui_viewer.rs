@@ -178,6 +178,28 @@ fn viewer_click_selects_the_painted_group_inside_a_shape_layer() {
 }
 
 #[test]
+fn viewer_click_selects_a_group_on_its_projecting_stroke_cap() {
+    let mut h = harness();
+    let (layer, group) = {
+        let s = &mut h.state_mut().session;
+        let path = s.execute("shape.newPath", json!({"vertices": [[200, 120], [300, 220]], "fill": false, "stroke": "#0088ff", "strokeWidth": 40})).unwrap();
+        let layer = LayerId(path["layer"].as_u64().unwrap());
+        let group = path["group"].as_u64().unwrap();
+        let cap = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(group).unwrap().sub("stroke").unwrap().get("cap").unwrap().uid;
+        s.execute("prop.set", json!({"layer": layer.0, "prop": cap, "value": 2})).unwrap();
+        s.execute("shape.newShape", json!({"layer": layer.0, "kind": "rect", "position": [230, 155], "size": [10, 10], "fill": "#ff8800"})).unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (layer, group)
+    };
+    h.run_steps(3);
+
+    // The usual layer bounds reach x=320, but the diagonal projecting cap reaches beyond them.
+    let cap = screen(&h, [324.0, 220.0]);
+    click(&mut h, cap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+}
+
+#[test]
 fn viewer_click_skips_hidden_and_unsoloed_layers() {
     for switch in ["video", "solo"] {
         let mut h = selection_harness();

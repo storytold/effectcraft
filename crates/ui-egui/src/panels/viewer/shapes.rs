@@ -64,11 +64,26 @@ pub(crate) fn click_pick(app: &mut EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]
 
 /// Select the shape group under a pointer click, leaving layer/vertex interactions to the viewer.
 pub(super) fn pick_shape_group(app: &mut EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> bool {
-    let Some(layer) = layer_at(ectx, cpt).filter(|layer| matches!(layer.source, LayerSource::Shape) && !layer.is_3d()) else { return false };
-    let Some(inv) = l2c(ectx, layer).0.inverse() else { return false };
-    let p = inv.apply(gv2(cpt[0], cpt[1]));
-    let Some(contents) = layer.props.sub("contents") else { return false };
-    let Some(uid) = effectcraft_engine::render::shapes::group_at(ectx, layer, contents, [p.x, p.y]) else { return false };
+    let mut target = None;
+    for layer in selectable_layers(ectx.comp, ectx.time) {
+        if matches!(layer.source, LayerSource::Shape)
+            && !layer.is_3d()
+            && let Some(contents) = layer.props.sub("contents")
+            && let Some(inv) = l2c(ectx, layer).0.inverse()
+        {
+            let p = inv.apply(gv2(cpt[0], cpt[1]));
+            // The paint hit test includes stroke caps and miters outside the layer's visual quad.
+            if let Some(uid) = effectcraft_engine::render::shapes::group_at(ectx, layer, contents, [p.x, p.y]) {
+                target = Some((layer, contents, uid));
+                break;
+            }
+        }
+        if layer_quad(ectx, layer).is_some_and(|(_, quad, _)| point_in_quad(cpt, &quad)) {
+            // Preserve the usual click selection if a layer in front claims the point.
+            return false;
+        }
+    }
+    let Some((layer, contents, uid)) = target else { return false };
     if let Err(e) = app.session.execute("prop.select", json!({"layer": layer.id.0, "prop": uid, "selectKeys": false})) {
         app.ui.status = e.to_string();
         return false;
