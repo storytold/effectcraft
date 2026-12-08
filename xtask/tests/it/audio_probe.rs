@@ -20,9 +20,18 @@ struct FakeTools {
 
 impl FakeTools {
     fn new(tag: &str) -> Self {
-        // A new directory with a random name, created by this test and private to this user on
-        // Unix: one another user made is never trusted for the tools put on the child's PATH.
-        let scratch = tempfile::Builder::new().prefix(&format!("effectcraft-xtask-audio-{tag}-")).tempdir().expect("create a new scratch dir");
+        // A new directory with a random name, created by this test and private to this user: one
+        // another user (or group member) could write to is never trusted for the tools put on the
+        // child's PATH. `tempdir` alone leaves the mode to the umask, so it is set here.
+        let prefix = format!("effectcraft-xtask-audio-{tag}-");
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(&prefix);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let scratch = builder.tempdir().expect("create a new scratch dir");
         let dir = scratch.path().join("bin");
         let off_path = scratch.path().join("off-path");
         std::fs::create_dir(&dir).expect("create PATH dir");
@@ -73,6 +82,17 @@ fn run_audio_backend(tools: &FakeTools, set: &[(&str, &OsStr)]) -> Output {
         .envs(set.iter().copied())
         .output()
         .expect("run xtask audio-backend")
+}
+
+/// The fake tools' scratch directory is private to this user whatever the umask, so nobody else
+/// can swap a tool in before the child runs it.
+#[test]
+fn the_fake_tools_directory_is_private() {
+    use std::os::unix::fs::PermissionsExt;
+    let tools = FakeTools::new("private");
+    let scratch = tools.dir.parent().expect("the PATH dir is inside the scratch dir");
+    let mode = std::fs::metadata(scratch).expect("scratch dir").permissions().mode() & 0o777;
+    assert_eq!(mode, 0o700, "scratch dir mode {mode:o}");
 }
 
 #[test]
