@@ -949,7 +949,7 @@ mod tests {
     impl crate::EffectHost for ImgHost {
         fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
             let s = [self.0.width as f64, self.0.height as f64];
-            Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: s })
+            Some(crate::LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: s, footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None

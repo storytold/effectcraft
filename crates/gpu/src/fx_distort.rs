@@ -219,6 +219,7 @@ fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut data = vec![0.0f32; 2 * (w + h)];
     let mut mode = 0u32;
     let mut center = false;
+    let mut footprint = false;
     let map = match &layer {
         Some(o) => {
             if o.buf.img.is_empty() {
@@ -246,6 +247,22 @@ fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
                 data[w + y] = m as f32;
                 data[2 * w + h + y] = inside as u32 as f32;
             }
+            // A map moved to where it is in the comp (`LayerPixels::footprint`): Center Map
+            // leaves the pixels off it alone, per pixel, 16 to a value (whole numbers an f32
+            // holds exactly), after the tables above.
+            if let Some(f) = o.footprint.as_ref().filter(|_| behavior == 0) {
+                let mut bits = vec![0u32; (w * h).div_ceil(16)];
+                let at = |i: usize, k: usize| (i as f64 + 0.5 - b.offset[k]) * inv + (os[k] - ls[k]) * 0.5;
+                for y in 0..h {
+                    for x in 0..w {
+                        if f.covers([at(x, 0), at(y, 1)]) {
+                            bits[(y * w + x) / 16] |= 1 << ((y * w + x) % 16);
+                        }
+                    }
+                }
+                data.extend(bits.into_iter().map(|v| v as f32));
+                footprint = true;
+            }
             mode = if behavior == 2 { 2 } else { 1 };
             center = behavior == 0;
             Some(e.g.upload_image(&o.buf.img)?)
@@ -254,7 +271,7 @@ fn displacement_map(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     };
     let idx = |s: Src| effectcraft_effects::util::SRC_ORDER.iter().position(|x| *x == s).unwrap_or(10) as u32;
     let mut p = Params::default();
-    p.u[0] = [idx(hs), idx(vs), mode, wrap as u32 | (center as u32) << 1];
+    p.u[0] = [idx(hs), idx(vs), mode, wrap as u32 | (center as u32) << 1 | (footprint as u32) << 2];
     p.u[1] = [w as u32, h as u32, 0, 0];
     p.f[0] = [mh as f32, mv as f32, 0.0, 0.0];
     let buf = e.data(&data);

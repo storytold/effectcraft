@@ -360,7 +360,7 @@ impl crate::EffectHost for Scene {
     fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
         let img = self.layer.clone()?;
         let size = [img.width as f64, img.height as f64];
-        Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size })
+        Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size, footprint: None })
     }
     fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
         None
@@ -528,7 +528,7 @@ struct FoamHost;
 impl crate::EffectHost for FoamHost {
     fn layer(&self, id: u64, _: bool) -> Option<crate::LayerPixels> {
         let img = if id == 1 { ramp(32, 32) } else { Image::filled(32, 32, [0.0, 1.0, 0.0, 1.0]) };
-        Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [32.0, 32.0] })
+        Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [32.0, 32.0], footprint: None })
     }
     fn layer_at(&self, id: u64, _: f64, me: bool) -> Option<crate::LayerPixels> {
         self.layer(id, me)

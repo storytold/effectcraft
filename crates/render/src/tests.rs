@@ -2246,6 +2246,69 @@ fn comp_sampling_space_of_a_3d_layer_follows_the_camera() {
     assert_ne!(here.data, panned.data, "the matte moved with the camera");
 }
 
+/// A 3D layer the comp's camera does not see (behind the eye) is not read in Comp space: the 3D
+/// compositor drops it, so Set Matte has no matte, not the layer's mirrored projection.
+#[test]
+fn comp_sampling_space_of_a_3d_layer_behind_the_camera_is_empty() {
+    let alpha_at_centre = |z: f64| {
+        let (mut p, cid, comp) = setup();
+        let mut l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+        let mut matte = solid(&mut p, &comp, [0.0, 1.0, 0.0], 200, 100);
+        matte.switches.three_d = true;
+        matte.switches.video = false;
+        matte.props.prop_mut("transform/position").unwrap().value = Value::Vec3([100.0, 50.0, z]);
+        let mid = matte.id.0;
+        add_effect_200(
+            &mut p,
+            &mut l,
+            "ec.channel.setmatte",
+            &[
+                ("takeMatteFromLayer", Value::Layer(Some(mid))),
+                ("takeMatteFromLayerSource", Value::Enum(0)),
+                ("takeMatteFromLayerSpace", Value::Enum(1)),
+                ("compositeMatteWithOriginal", Value::Bool(false)),
+            ],
+        );
+        p.comp_mut(cid).unwrap().layers = vec![l, matte].into();
+        render_frame(&p, cid, Tick::ZERO, 1.0).get(100, 50)[3]
+    };
+    // The default camera's eye is `zoom` in front of the comp plane: twice that behind the plane,
+    // the layer would project mirrored over the whole comp.
+    let zoom = effectcraft_geom::default_camera_zoom(200.0);
+    assert!(alpha_at_centre(0.0) > 0.99, "a matte the camera sees keeps the owner");
+    assert!(alpha_at_centre(-2.0 * zoom) < 0.01, "a matte behind the eye is not seen");
+}
+
+/// Displacement Map's Center Map leaves the pixels off the map alone. Read in Comp space the map
+/// is where it sits in the comp, and the owner's pixels off it stay put rather than being
+/// displaced by the transparent space around it.
+#[test]
+fn comp_sampling_space_center_map_leaves_pixels_off_the_map_alone() {
+    let (mut p, cid, comp) = setup();
+    let mut l = solid(&mut p, &comp, [1.0, 0.0, 0.0], 200, 100);
+    let mut map = solid(&mut p, &comp, [0.5, 0.5, 0.5], 40, 40);
+    map.props.prop_mut("transform/position").unwrap().value = Value::Vec3([150.0, 50.0, 0.0]);
+    map.switches.video = false;
+    let mid = map.id.0;
+    add_effect_200(
+        &mut p,
+        &mut l,
+        "ec.distort.displacementmap",
+        &[
+            ("displacementMapLayer", Value::Layer(Some(mid))),
+            ("displacementMapLayerSpace", Value::Enum(1)),
+            ("displacementMapBehavior", Value::Enum(0)),
+            ("useForHorizontal", Value::Enum(0)),
+            ("useForVertical", Value::Enum(10)),
+            ("maxHorizontal", Value::Scalar(30.0)),
+        ],
+    );
+    p.comp_mut(cid).unwrap().layers = vec![l, map].into();
+    let img = render_frame(&p, cid, Tick::ZERO, 1.0);
+    // Red 0 off the map would shift the owner 30 px, pulling transparency in at its left edge.
+    assert!(img.get(10, 50)[3] > 0.99, "off the map, not displaced");
+}
+
 /// A referenced layer scaled to nothing covers none of the comp: read in Comp space it is
 /// transparent, not its layer-space pixels.
 #[test]
@@ -2312,7 +2375,7 @@ fn comp_sampling_space_of_a_layer_placed_like_the_owner_keeps_the_read() {
     let ctx = crate::eval::EvalCtx::new(&p, cid, c, Tick::ZERO);
     let renderer = Renderer::new(&p, &NoFootage, RenderOpts::default());
     let host = FxHost { r: &renderer, ctx: &ctx, layer: c.layer(lid).unwrap(), origin: [0.0; 2], adjustment: false, index: Default::default(), original: None };
-    let read = effectcraft_effects::LayerPixels { buf: Buf { img: Image::new(3, 3), offset: [5.0, 5.0], scale: 1.0 }, size: [200.0, 100.0] };
+    let read = effectcraft_effects::LayerPixels { buf: Buf { img: Image::new(3, 3), offset: [5.0, 5.0], scale: 1.0 }, size: [200.0, 100.0], footprint: None };
     let px = host.to_comp_space(oid, read, None);
     assert_eq!((px.buf.img.width, px.buf.offset, px.size), (3, [5.0, 5.0], [200.0, 100.0]));
 }

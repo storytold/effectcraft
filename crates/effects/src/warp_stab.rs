@@ -680,7 +680,7 @@ mod tests {
     impl crate::EffectHost for Target {
         fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
             let img = crate::util::gen_image(64, 48, |x, _| if x < 32 { [1.0, 0.0, 0.0, 1.0] } else { [0.0, 1.0, 0.0, 1.0] });
-            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0], footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None
@@ -692,11 +692,11 @@ mod tests {
     impl crate::EffectHost for Sourced {
         fn layer(&self, _: u64, effects: bool) -> Option<crate::LayerPixels> {
             let img = Image::filled(64, 48, if effects { [0.0, 1.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0, 1.0] });
-            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0], footprint: None })
         }
         fn layer_masks(&self, _: u64) -> Option<crate::LayerPixels> {
             let img = Image::filled(64, 48, [0.0, 0.0, 1.0, 1.0]);
-            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0] })
+            Some(crate::LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [64.0, 48.0], footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None

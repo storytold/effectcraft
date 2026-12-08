@@ -354,9 +354,16 @@ fn dst_displace(@builtin(global_invocation_id) gid: vec3<u32>) {
     let y = u32(p.y);
     let px = textureLoad(src, p, 0);
     let flags = P.u[0].w;
-    if ((flags & 2u) != 0u && (data[w + h + x] < 0.5 || data[2u * w + h + y] < 0.5)) {
-        textureStore(out, p, px);
-        return;
+    if ((flags & 2u) != 0u) {
+        var inside = data[w + h + x] >= 0.5 && data[2u * w + h + y] >= 0.5;
+        if ((flags & 4u) != 0u) {
+            let i = y * w + x;
+            inside = ((u32(data[2u * (w + h) + i / 16u]) >> (i % 16u)) & 1u) != 0u;
+        }
+        if (!inside) {
+            textureStore(out, p, px);
+            return;
+        }
     }
     var m = px;
     let mode = P.u[0].z;

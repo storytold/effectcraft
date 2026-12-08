@@ -536,6 +536,30 @@ pub struct MaskShape {
 pub struct LayerPixels {
     pub buf: Buf,
     pub size: [f64; 2],
+    /// Where the layer itself is, when a read moved it ([`EffectHost::to_comp_space`]);
+    /// `None`: on its `size` rectangle from the origin.
+    pub footprint: Option<Footprint>,
+}
+
+/// Where a moved layer read ([`EffectHost::to_comp_space`]) has the layer: inside its
+/// rectangle and seen by the camera, not the empty space around it. One flag per pixel of
+/// `grid`, row-major.
+#[derive(Clone, Debug)]
+pub struct Footprint {
+    pub grid: BufGrid,
+    pub on: std::sync::Arc<[bool]>,
+}
+
+impl Footprint {
+    /// Whether effect-space point `p` is on the layer.
+    pub fn covers(&self, p: [f64; 2]) -> bool {
+        let g = &self.grid;
+        let (x, y) = ((p[0] * g.scale + g.offset[0]).floor(), (p[1] * g.scale + g.offset[1]).floor());
+        if !(x >= 0.0 && y >= 0.0 && x < f64::from(g.width) && y < f64::from(g.height)) {
+            return false;
+        }
+        self.on.get(y as usize * g.width as usize + x as usize).copied().unwrap_or(false)
+    }
 }
 
 /// Services the renderer offers effects that look beyond their own pixels.
@@ -562,8 +586,9 @@ pub trait EffectHost: Sync {
     /// two line up wherever either sits (a layer parameter's "Comp" Sampling Space, the way a
     /// track matte lines up). `input` is the grid of the buffer the effect was handed, when
     /// known: the result covers it, so what earlier effects added around the layer is read too.
-    /// A host that resamples returns the running layer's size; the default, with no comp to
-    /// place the layers in, returns `px` as is.
+    /// A host that resamples returns the running layer's size and the layer's
+    /// [`LayerPixels::footprint`], leaving transparent what the comp's camera does not see of a
+    /// 3D layer; the default, with no comp to place the layers in, returns `px` as is.
     fn to_comp_space(&self, _id: u64, px: LayerPixels, _input: Option<BufGrid>) -> LayerPixels {
         px
     }
@@ -1591,10 +1616,10 @@ mod tests {
     impl EffectHost for ModeHost {
         fn layer(&self, _: u64, me: bool) -> Option<LayerPixels> {
             let v = if me { 1.0 } else { 0.0 };
-            Some(LayerPixels { buf: Buf { img: Image::filled(1, 1, [v, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [1.0, 1.0] })
+            Some(LayerPixels { buf: Buf { img: Image::filled(1, 1, [v, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [1.0, 1.0], footprint: None })
         }
         fn layer_masks(&self, _: u64) -> Option<LayerPixels> {
-            Some(LayerPixels { buf: Buf { img: Image::filled(1, 1, [0.5, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [1.0, 1.0] })
+            Some(LayerPixels { buf: Buf { img: Image::filled(1, 1, [0.5, 0.0, 0.0, 1.0]), offset: [0.0; 2], scale: 1.0 }, size: [1.0, 1.0], footprint: None })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None

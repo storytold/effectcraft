@@ -1336,7 +1336,7 @@ mod tests {
                     m
                 }
             };
-            Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [96.0, 64.0] })
+            Some(LayerPixels { buf: Buf { img, offset: [0.0; 2], scale: 1.0 }, size: [96.0, 64.0], footprint: None })
         }
     }
 

@@ -664,7 +664,11 @@ fn instance3d_replaces_the_pixels_with_the_referenced_layer() {
     struct Host(Image);
     impl EffectHost for Host {
         fn layer(&self, id: u64, _: bool) -> Option<LayerPixels> {
-            (id == 7).then(|| LayerPixels { buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 }, size: [self.0.width as f64, self.0.height as f64] })
+            (id == 7).then(|| LayerPixels {
+                buf: Buf { img: self.0.clone(), offset: [0.0; 2], scale: 1.0 },
+                size: [self.0.width as f64, self.0.height as f64],
+                footprint: None,
+            })
         }
         fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
             None
