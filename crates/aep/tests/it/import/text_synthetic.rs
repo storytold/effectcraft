@@ -205,7 +205,7 @@ fn text_property(values: &[f64], expression: Option<&str>) -> Chunk<'static> {
         header[120] = 1;
     }
     let mut data = vec![0; 40 * values.len()];
-    for (field, value) in data.chunks_exact_mut(8).zip(values) {
+    for (field, value) in data.as_chunks_mut::<8>().0.iter_mut().zip(values) {
         field.copy_from_slice(&value.to_be_bytes());
     }
     let mut children = vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec()), Chunk::data(*b"tdb4", header), Chunk::data(*b"cdat", data)];
