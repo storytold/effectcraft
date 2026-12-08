@@ -579,8 +579,12 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
         // selected from the Timeline; its controls are interactive once selected.
         for l in comp.layers.iter().filter(|l| selected.contains(&l.id) && l.is_active_at(time) && (l.switches.video || l.source.is_av())) {
             let col = if label_handles { t.label(l.label) } else { t.accent };
-            // Motion path of animated position (keyframes and spatial tangents are draggable).
-            ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
+            if l.is_3d() {
+                ov::motion_path_3d(app, &painter, &map, ectx, l, col, &cam_state(ectx));
+            } else {
+                // In 2D the projected keys and spatial tangents can also be dragged.
+                ov::motion_path(app, &painter, &map, ectx, l, col, &mut key_hits, &mut motion_frames);
+            }
             // Masks and shape paths.
             if app.ui.viewer.show_masks {
                 let pen = ui.data(|d| d.get_temp::<(LayerId, u64)>(pen_id()));

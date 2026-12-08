@@ -455,6 +455,25 @@ fn layer_drag_snaps_to_comp_centre() {
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
 }
 
+#[test]
+fn the_viewer_projects_a_selected_3d_layers_motion_path() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 0.0, "value": [220.0, 130.0, 0.0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 1.0, "value": [220.0, 130.0, 220.0]})).unwrap();
+    h.run_steps(3);
+
+    let first = rect(&h, &format!("viewer.motionPath.{layer}.0")).center();
+    let last = rect(&h, &format!("viewer.motionPath.{layer}.1")).center();
+    assert!(first.distance(last) > 5.0, "a change in depth projects away from the first key");
+    h.state_mut().session.execute("prefs.set", json!({"key": "composition.motionPath", "value": "none"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{layer}.0")).is_none());
+}
+
 /// #253: a dragged layer's feature nearest the pointer snaps to other layers' edges; Cmd/Ctrl
 /// held during the drag turns snapping on while the Snapping checkbox is off (and off while it
 /// is on), and the Tools bar's Snapping options turn Snap Edges Extended off, so an edge only
