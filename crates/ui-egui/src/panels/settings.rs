@@ -735,7 +735,7 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
-        ui.label(RichText::new(e).color(t.danger));
+        ui.label(RichText::new(tr(e)).color(t.danger));
     }
     if let Some(f) = info["folder"].as_str() {
         ui.label(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));
