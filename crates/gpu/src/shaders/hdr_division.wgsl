@@ -47,9 +47,22 @@ fn levels_quotient(x: f32, d: f32) -> LevelsValue {
 // Keep premultiplied-to-straight conversion finite at the top of the HDR range.
 // The fast path leaves ample room for the error WGSL permits in division. The
 // exceptional path divides significands first, then restores or saturates the exponent.
-fn unpremul_needs_scaling(rgb: vec3<f32>, a: f32) -> bool {
+fn unpremul_scale_mask(rgb: vec3<f32>, a: f32) -> vec3<bool> {
     let limit = min(abs(a), 1.0) * (F32_MAX * 0.5);
-    return any(abs(rgb) > vec3<f32>(limit));
+    return abs(rgb) > vec3<f32>(limit);
+}
+
+fn unpremul_needs_scaling(rgb: vec3<f32>, a: f32) -> bool {
+    return any(unpremul_scale_mask(rgb, a));
+}
+
+// Restore only the exceptional lanes, keeping the caller's ordinary arithmetic in the others.
+fn restore_scaled_quotients(rgb: vec3<f32>, a: f32, scale: vec3<bool>, quotient: vec3<f32>) -> vec3<f32> {
+    var result = quotient;
+    if (scale.x) { result.x = levels_quotient(rgb.x, a).value; }
+    if (scale.y) { result.y = levels_quotient(rgb.y, a).value; }
+    if (scale.z) { result.z = levels_quotient(rgb.z, a).value; }
+    return result;
 }
 
 fn unpremul_rgb(rgb: vec3<f32>, a: f32) -> vec3<f32> {

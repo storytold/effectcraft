@@ -3,13 +3,19 @@
 // `fxk_` (the family files share one module).
 
 // Correct the approximate quotient before bitwise/threshold operations.
-fn fxk_div3(a: vec3<f32>, b: f32) -> vec3<f32> {
-    if (unpremul_needs_scaling(a, b)) {
-        return unpremul_rgb(a, b);
-    }
+fn fxk_corrected_div3(a: vec3<f32>, b: f32) -> vec3<f32> {
     let q = a / b;
     let r = fma(-q, vec3<f32>(b), a);
     return fma(r, vec3<f32>(1.0 / b), q);
+}
+
+fn fxk_div3(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+    let scale = unpremul_scale_mask(rgb, a);
+    if (any(scale)) {
+        let ordinary = select(rgb, vec3<f32>(0.0), scale);
+        return restore_scaled_quotients(rgb, a, scale, fxk_corrected_div3(ordinary, a));
+    }
+    return fxk_corrected_div3(rgb, a);
 }
 
 // util::unpremul: (straight colour, alpha); colour 0 when alpha ≤ 1e-6.

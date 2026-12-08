@@ -37,10 +37,7 @@ fn fxs_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 // x / a rounded like the CPU's IEEE division (GPU division may be off by an ulp, which flips
 // thresholds on 8 / 16 bpc colours that sit exactly on them): one residual correction.
-fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
-    if (unpremul_needs_scaling(x, a)) {
-        return unpremul_rgb(x, a);
-    }
+fn fxs_corrected_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
     let q = x / a;
     let r = fma(-q, vec3<f32>(a), x);
     // `q + r / a`, written as an fma so drivers (NVIDIA Vulkan) can't contract it another way
@@ -50,6 +47,15 @@ fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
         select(corrected.x, unit_div(x.x, a), x.x >= 0.0 && x.x <= a),
         select(corrected.y, unit_div(x.y, a), x.y >= 0.0 && x.y <= a),
         select(corrected.z, unit_div(x.z, a), x.z >= 0.0 && x.z <= a));
+}
+
+fn fxs_qdiv(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+    let scale = unpremul_scale_mask(rgb, a);
+    if (any(scale)) {
+        let ordinary = select(rgb, vec3<f32>(0.0), scale);
+        return restore_scaled_quotients(rgb, a, scale, fxs_corrected_qdiv(ordinary, a));
+    }
+    return fxs_corrected_qdiv(rgb, a);
 }
 
 fn fxs_rem2(i: i32) -> i32 {
