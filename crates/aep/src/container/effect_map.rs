@@ -978,7 +978,7 @@ pub const EFFECTS: &[EffectMap] = &[
         "VISINF Grain Removal",
         "ec.noise.removegrain",
         &[
-            pm(1, K::Popup, "viewingMode", Conv::Popup { default: 4, items: &["Preview", "Noise Samples", "Blending Matte", "Final Output"] }),
+            pm(1, K::Popup, "viewingMode", Conv::Popup { default: 1, items: &["Preview", "Noise Samples", "Blending Matte", "Final Output"] }),
             pm(3, K::Point, "previewRegion/center", Conv::Point),
             pm(4, K::IntSlider, "previewRegion/width", Conv::Plain { valid_max: 1024.0 }),
             pm(5, K::IntSlider, "previewRegion/height", Conv::Plain { valid_max: 1024.0 }),

@@ -85,7 +85,7 @@ fn remove_grain_imports_as_a_native_effect_with_its_saved_settings() {
 
     // Populate the parT positions relevant to the regression. The other entries have no values.
     let mut defs = vec![other(K::NoData, "", Default::None); 56];
-    defs[0] = popup("Viewing Mode", 4, &["Preview", "Noise Samples", "Blending Matte", "Final Output"]);
+    defs[0] = popup("Viewing Mode", 1, &["Preview", "Noise Samples", "Blending Matte", "Final Output"]);
     defs[9] = slider(K::FixedSlider, "Noise Reduction", 1.0, (0.0, 100.0));
     defs[10] = slider(K::IntSlider, "Passes", 3.0, (1.0, 6.0));
     defs[30] = slider(K::FixedSlider, "Amount", 0.0, (0.0, 5.0));
