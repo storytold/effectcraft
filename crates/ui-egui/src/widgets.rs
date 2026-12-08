@@ -776,7 +776,7 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
         s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
     }
     if max > 0.0 {
-        let (steps, set) = ui.input(|i| accesskit_scroll_requests(i, resp.id));
+        let (steps, set) = ui.input(|i| accesskit_range_requests(i, resp.id));
         s = accessibility_scroll(s, max, steps, set);
     }
     let s = s.clamp(0.0, max.max(0.0));
@@ -815,9 +815,8 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
     s
 }
 
-/// The assistive technology's requests for the bar `id` this frame: how many more Increment than
-/// Decrement, and the last value it set.
-fn accesskit_scroll_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
+/// The assistive technology's requests for a range widget this frame: net increments and the last explicit value.
+pub(crate) fn accesskit_range_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
     use egui::accesskit::{Action, ActionData};
     let count = |action| input.accesskit_action_requests(id, action).count() as i32;
     let set = input
