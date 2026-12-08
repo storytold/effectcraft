@@ -225,6 +225,7 @@ fn matmul_with_transposed_operands_bias_activation_and_residual() {
 fn matmul_split_over_k_matches_the_definition() {
     // attention's `scores . v` against a full memory bank splits its k; so does this small product with a long k
     assert!(split_k(4096, 256, 28736, 1) > 1 && split_k(65536, 288, 96, 1) == 1);
+    assert_eq!(split_k(usize::MAX, usize::MAX, 3001, 2), 1);
     let Some(g) = gpu() else { return };
     // k not a multiple of the 16-deep step nor of the split, two batches, B a weight stored [n, k], the epilogue, and
     // C inside a wider buffer (an offset and a row stride wider than n, as the encoder's per-head attention output)
@@ -234,21 +235,28 @@ fn matmul_split_over_k_matches_the_definition() {
     assert!(splits > 1 && k % k.div_ceil(splits).next_multiple_of(16) != 0, "{splits} splits");
     let len = c_off + batch * m * c_row;
     let (av, wv, bias, res) = (noise(batch * m * k, 7), noise(batch * n * k, 8), noise(n, 9), noise(len, 10));
-    let (a, w, bi, r) = (g.upload(&av), g.upload(&wv), g.upload(&bias), g.upload(&res));
+    let (a, bi, r) = (g.upload(&av), g.upload(&bias), g.upload(&res));
     let before = vec![7.0f32; len];
-    let c = g.upload(&before);
     let sa = Strides { offset: 0, batch: m * k, row: k, col: 1 };
-    let sb = Strides { offset: 0, batch: n * k, row: 1, col: k };
     let sc = Strides { offset: c_off, batch: m * c_row, row: c_row, col: 1 };
-    g.matmul(&Matmul { m, n, k, batch, a: (&a, sa), b: (&w, sb), bias: Some(&bi), c: (&c, sc), residual: Some(&r), alpha: 0.5, act: Act::Gelu }).unwrap();
-    g.flush().unwrap();
-    // the product where C's strides put it, the gaps between its rows untouched
-    let mut want = before;
-    for (i, v) in naive(&av, sa, &wv, sb, m, n, k, batch).iter().enumerate() {
-        let at = c_off + (i / n) * c_row + i % n;
-        want[at] = gelu(v * 0.5 + bias[i % n]) + res[at];
+    // Cover both load orders: B's contiguous dimension is either K or N.
+    for (row, col) in [(1, k), (n, 1)] {
+        let sb = Strides { offset: 0, batch: n * k, row, col };
+        let w = g.upload(&wv);
+        let c = g.upload(&before);
+        let op = Matmul { m, n, k, batch, a: (&a, sa), b: (&w, sb), bias: Some(&bi), c: (&c, sc), residual: Some(&r), alpha: 0.5, act: Act::Gelu };
+        assert!(SplitDispatch::new(&op, g.device.limits().max_compute_workgroups_per_dimension).is_some());
+        assert!(SplitDispatch::new(&op, batch as u32).is_none(), "the split dispatch exceeds this limit");
+        g.matmul(&op).unwrap();
+        g.flush().unwrap();
+        // The product where C's strides put it, the gaps between its rows untouched.
+        let mut want = before.clone();
+        for (i, v) in naive(&av, sa, &wv, sb, m, n, k, batch).iter().enumerate() {
+            let at = c_off + (i / n) * c_row + i % n;
+            want[at] = gelu(v * 0.5 + bias[i % n]) + res[at];
+        }
+        assert_close(&g.download(&c).unwrap(), &want, 2e-4 * (k as f32).sqrt(), "split k");
     }
-    assert_close(&g.download(&c).unwrap(), &want, 2e-4 * (k as f32).sqrt(), "split k");
 }
 
 #[test]

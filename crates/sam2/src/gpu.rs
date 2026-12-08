@@ -395,30 +395,25 @@ impl Gpu {
             }
         };
         let entry = if b.f16 { "matmul_w16" } else { "matmul" };
-        let groups = (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?);
-        let splits = split_k(op.m, op.n, op.k, op.batch);
-        // the raw partial sums of the splits, [batch * splits, m, n]; without the room for them, one pass
-        let partial = if splits > 1 {
-            op.batch.checked_mul(splits).and_then(|v| v.checked_mul(op.m)?.checked_mul(op.n)).and_then(|len| {
-                // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
-                let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
-                let buffer = self.zeros(len);
-                if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok() }
-            })
-        } else {
-            None
-        };
-        let Some(partial) = partial else {
-            self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch, "batch")?));
+        let groups = (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?, params[3]);
+        let limit = self.device.limits().max_compute_workgroups_per_dimension;
+        if groups.0 > limit || groups.1 > limit || groups.2 > limit {
+            return Err(Error::Input("matmul dispatch exceeds this GPU's workgroup limit".into()));
+        }
+        let partial = SplitDispatch::new(op, limit).and_then(|dispatch| {
+            // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
+            let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+            let buffer = self.zeros(dispatch.len);
+            if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok().map(|buffer| (dispatch, buffer)) }
+        });
+        let Some((dispatch, partial)) = partial else {
+            self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, groups);
             return Ok(());
         };
         let mut params = params.to_vec();
-        params.extend([u32_of(splits, "splits")?, u32_of(op.k.div_ceil(splits).next_multiple_of(16), "split")?]);
-        self.run(entry, &[(0, a), (1, b), (2, bias), (3, &partial), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch * splits, "batch")?));
-        let elements = op.batch * op.m * op.n;
-        let gx = elements.div_ceil(256).clamp(1, 65535);
-        let grid = (u32_of(gx, "groups")?, u32_of(elements.div_ceil(256).div_ceil(gx).max(1), "groups")?, 1);
-        self.run("matmul_reduce", &[(0, &partial), (2, bias), (3, c), (4, res)], &params, grid);
+        params.extend([dispatch.splits, dispatch.k_per_split]);
+        self.run(entry, &[(0, a), (1, b), (2, bias), (3, &partial), (4, res)], &params, (groups.0, groups.1, dispatch.z));
+        self.run("matmul_reduce", &[(0, &partial), (2, bias), (3, c), (4, res)], &params, dispatch.reduce);
         Ok(())
     }
 }
@@ -432,13 +427,49 @@ const MIN_SPLIT_K: usize = 256;
 /// attention's `scores . v` (4096 x 256 outputs, 28736 long), would leave most of a large GPU idle: each split of k
 /// runs as its own workgroups, and a second pass sums them.
 fn split_k(m: usize, n: usize, k: usize, batch: usize) -> usize {
-    let tiles = m.div_ceil(64) * n.div_ceil(64) * batch;
+    let Some(tiles) = m.div_ceil(64).checked_mul(n.div_ceil(64)).and_then(|tiles| tiles.checked_mul(batch)) else { return 1 };
     let splits = BUSY_GROUPS.div_ceil(tiles.max(1)).min(k / MIN_SPLIT_K);
-    if splits < 2 || batch * splits > 65535 {
+    if splits < 2 {
         return 1;
     }
-    // the splits actually needed once each covers a multiple of 16
-    k.div_ceil(k.div_ceil(splits).next_multiple_of(16))
+    let Some(span) = split_span(k, splits) else { return 1 };
+    // The splits actually needed once each covers a multiple of 16.
+    k.div_ceil(span)
+}
+
+fn split_span(k: usize, splits: usize) -> Option<usize> {
+    k.div_ceil(splits).div_ceil(16).checked_mul(16)
+}
+
+struct SplitDispatch {
+    splits: u32,
+    k_per_split: u32,
+    z: u32,
+    len: usize,
+    reduce: (u32, u32, u32),
+}
+
+impl SplitDispatch {
+    fn new(op: &Matmul<'_>, limit: u32) -> Option<Self> {
+        let splits = u32::try_from(split_k(op.m, op.n, op.k, op.batch)).ok()?;
+        if splits < 2 {
+            return None;
+        }
+        let k_per_split = u32::try_from(split_span(op.k, splits as usize)?).ok()?;
+        // The shader uses u32 both for the end of the last split and for scratch indexing.
+        splits.checked_mul(k_per_split)?;
+        let z = u32::try_from(op.batch).ok()?.checked_mul(splits)?;
+        if z > limit {
+            return None;
+        }
+        let elements = op.batch.checked_mul(op.m)?.checked_mul(op.n)?;
+        let len = elements.checked_mul(splits as usize)?;
+        u32::try_from(len).ok()?;
+        let groups = u32::try_from(elements.div_ceil(256)).ok()?;
+        let x = groups.min(limit);
+        let y = groups.div_ceil(x);
+        (y <= limit).then_some(Self { splits, k_per_split, z, len, reduce: (x, y, 1) })
+    }
 }
 
 pub mod encoder;
