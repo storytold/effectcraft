@@ -917,7 +917,14 @@ fn a_photoshop_layer_as_big_as_the_document_off_its_corner_is_reported() {
 fn a_photoshop_layer_without_pixels_keeps_the_merged_image() {
     let (p, r) = run(&as_psd_layer(4, [0; 4], "Levels 1", (1000, 1000)), true);
     let found = losses(&r.unwrap(), LossCategory::UnsupportedItems);
-    assert!(found.iter().any(|d| d.contains("'Levels 1/art.psd'") && d.contains("without pixels")), "{found:?}");
+    assert!(
+        found.iter().any(|d| {
+            d.contains("'Levels 1/art.psd'")
+                && d.contains("standalone footage uses the merged Photoshop image")
+                && d.contains("composition effects are reported separately")
+        }),
+        "{found:?}"
+    );
     assert_eq!(the_footage(&p).layer, None);
     let (p, _) = run(&as_psd_layer(-1, [0; 4], "", (1000, 1000)), true);
     assert_eq!(the_footage(&p).layer, None);
