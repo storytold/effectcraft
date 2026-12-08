@@ -61,7 +61,7 @@ function __err(msg) {
 // Array maths (targets of the operator rewrite).
 
 function __v(x) {
-  // (properties are callable, so `typeof` says function: see `__mkProp`)
+  // (a layer-valued property is callable, so `typeof` says function: see `__mkProp`)
   if (x !== null && (typeof x === 'object' || typeof x === 'function') && x.__isProp === true) return x.value;
   return x;
 }
@@ -975,18 +975,22 @@ var __propHandler = {
     var v = t.value;
     if (v === null || v === undefined) return undefined;
     var x = v[k];
-    // Property groups, layers and properties are callable: hand them over as they are, not bound
-    // like methods (#809).
+    // Property groups, layers and layer-valued properties are callable: hand them over as they
+    // are, not bound like methods (#809).
     if (typeof x === 'function' && (x.__isGroup || x.__isLayer || x.__isProp)) return x;
     return typeof x === 'function' ? x.bind(v) : x;
   },
 };
 
-// A property is callable, as a layer is: a layer-valued property (a Layer Control's Layer, a
-// layer parameter) stands for its layer, so `effect("Map")("Layer")("Effects")` reaches that
-// layer's Effects, as in After Effects. Calling any other property is the TypeError it was.
+// A layer-valued property (a Layer Control's Layer, a layer parameter) is callable, as a layer
+// is: it stands for its layer, so `effect("Map")("Layer")("Effects")` reaches that layer's
+// Effects, as in After Effects. Its kind decides, not its value at one time, so it stays callable
+// while it points at no layer. Any other property keeps its object target: `typeof` says object
+// and calling it is the TypeError it was.
 var __mkProp = (function (P) {
   return function (c, l, path) {
+    var p = new Prop(c, l, path);
+    if (p.__info?.[2] !== 'layer') return new P(p, __propHandler);
     var f = (k) => f.__call(k);
     delete f.name;
     delete f.length;

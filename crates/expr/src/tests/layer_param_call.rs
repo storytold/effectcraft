@@ -46,3 +46,16 @@ fn calling_another_property_is_still_a_type_error() {
     let f = map_to(false);
     assert!(f.ev(f.b, ROT, "effect('Map')('Layer')('Effects')", 0.0).is_err());
 }
+
+#[test]
+fn only_a_layer_valued_property_is_a_function() {
+    let f = mapped();
+    let on_b = |e: &str| f.ev(f.b, ROT, e, 0.0).map(|v| v.as_f64()).unwrap_or_else(|e| panic!("{e}"));
+    // Ordinary properties are objects, as before: rigs branch on `typeof` (review of #3554).
+    assert_close!(on_b("typeof transform.position === 'object' ? transform.position[0] : 0"), 100.0);
+    assert_close!(on_b("typeof thisComp.layer('A').effect('Slider Control')('Slider') === 'object' ? 1 : 0"), 1.0);
+    assert_close!(on_b("typeof effect('Map')('Layer') === 'function' ? 1 : 0"), 1.0);
+    // Its kind decides, not its value: pointing at no layer, it is still a function.
+    let f = map_to(false);
+    assert_close!(f.ev(f.b, ROT, "typeof effect('Map')('Layer') === 'function' ? 1 : 0", 0.0).unwrap().as_f64(), 1.0);
+}
