@@ -152,15 +152,21 @@ pub fn capture_input(app: &mut EffectcraftApp, ctx: &Context, raw_input: &mut Ra
 
     if !active {
         if state.pending_release.is_some() {
+            // Swallow only the one release that belongs to the sampled press. Any later event,
+            // including a complete ordinary click, must reach the UI unchanged.
+            let mut pending = true;
             let mut kept = Vec::with_capacity(raw_input.events.len());
             for event in raw_input.events.drain(..) {
-                if matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }) {
-                    state.pending_release = None;
+                if pending && matches!(event, Event::PointerButton { button: PointerButton::Primary, pressed: false, .. }) {
+                    pending = false;
                 } else {
                     kept.push(event);
                 }
             }
             raw_input.events = kept;
+            if !pending {
+                state.pending_release = None;
+            }
             set_state(ctx, state);
         }
         return;
@@ -402,6 +408,22 @@ mod tests {
         let mut next = input(vec![release]);
         capture_input(&mut app, &ctx, &mut next);
         assert!(next.events.is_empty(), "a release without its press must not reach widgets");
+    }
+
+    #[test]
+    fn a_consumed_release_leaves_the_next_click_alone() {
+        let ctx = egui::Context::default();
+        let mut app = app_with_pick(Some(Box::new(|_, _| Some([0.1, 0.2, 0.3]))));
+        capture_input(&mut app, &ctx, &mut input(vec![click()]));
+        let release = Event::PointerButton { pos: Pos2::new(10.0, 20.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let press = Event::PointerButton { pos: Pos2::new(40.0, 50.0), button: PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE };
+        let second_release =
+            Event::PointerButton { pos: Pos2::new(40.0, 50.0), button: PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+        let mut next = input(vec![release, press, second_release]);
+        capture_input(&mut app, &ctx, &mut next);
+        assert_eq!(next.events.len(), 2, "only the sample's release is swallowed");
+        assert!(matches!(next.events[0], Event::PointerButton { pressed: true, .. }));
+        assert!(matches!(next.events[1], Event::PointerButton { pressed: false, .. }));
     }
 
     #[test]
