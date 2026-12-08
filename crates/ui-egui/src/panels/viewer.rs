@@ -1393,6 +1393,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
             // far enough to count as a drag it may have left a small handle.
             Tool::Selection => {
                 let cpt = map.to_comp(press);
+                let applied_path = app.session.prefs.composition.move_entire_motion_path.then_some([0.0; 2]);
                 // A gizmo arrow is drawn over the box handles, so it is grabbed first: move along
                 // that axis only, without snapping.
                 if let Some((lid, _, ax, ay)) = axis_at(&axis_hits, press) {
@@ -1401,7 +1402,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         // Alt duplicates the layer and moves the copy along the axis.
                         let layers = vec![(lid, p0, ax, ay)];
                         let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
-                        Gesture::Move { layers, start: cpt, snap_src: None }
+                        Gesture::Move { layers, start: cpt, snap_src: None, applied_path }
                     })
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
                     let layer = comp.layer(lid).cloned();
@@ -1457,7 +1458,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     // drag are one undo step.
                     let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
                     let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src })
+                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, applied_path })
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1574,7 +1575,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.viewer.pan = [start_pan[0] + d.x, start_pan[1] + d.y];
                 }
             }
-            Gesture::Move { layers, start, snap_src } => {
+            Gesture::Move { layers, start, snap_src, applied_path } => {
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
                 let mut d = one_axis(raw, mods.shift);
                 if let Some(src) = snap_src {
@@ -1587,9 +1588,20 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                         vt::draw_handle(&painter, map.to_screen([src[0] + d[0], src[1] + d[1]]));
                     }
                 }
-                for (lid, p0, ax, ay) in layers {
-                    let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
-                    let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+                if let Some(previous) = applied_path {
+                    let step = [d[0] - previous[0], d[1] - previous[1]];
+                    if step != [0.0; 2] {
+                        for (lid, _, ax, ay) in &layers {
+                            let delta: [f64; 3] = std::array::from_fn(|i| ax[i] * step[0] + ay[i] * step[1]);
+                            let _ = app.session.execute("layer.transform", json!({"layer": lid.0, "op": "offsetPosition", "delta": delta, "merge": merge}));
+                        }
+                        ui.data_mut(|dd| dd.insert_temp(gid, Gesture::Move { layers, start, snap_src, applied_path: Some(d) }));
+                    }
+                } else {
+                    for (lid, p0, ax, ay) in layers {
+                        let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
+                        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+                    }
                 }
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {

@@ -9,6 +9,8 @@ pub(super) enum Gesture {
         start: [f64; 2],
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
+        /// The comp-space delta already applied to all Position keys, if that mode is active.
+        applied_path: Option<[f64; 2]>,
     },
     Camera {
         tool: Tool,

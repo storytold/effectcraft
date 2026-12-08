@@ -455,6 +455,39 @@ fn layer_drag_snaps_to_comp_centre() {
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
 }
 
+#[test]
+fn dragging_the_layer_can_translate_the_entire_animated_position() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id;
+    let path = "transform/position";
+    let s = &mut h.state_mut().session;
+    s.execute("prefs.set", json!({"key": "composition.moveEntireMotionPath", "value": true})).unwrap();
+    s.execute("view.snapping", json!({"value": false})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer.0, "path": path, "time": 0.0, "value": [160.0, 120.0, 0.0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer.0, "path": path, "time": 2.0, "value": [280.0, 180.0, 0.0]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    s.execute("edit.deselectAll", json!({})).unwrap();
+    h.run_steps(3);
+
+    let position = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(layer).unwrap().props.prop(path).unwrap().clone();
+    let before = position(&h);
+    let at = before.value_at(h.state().session.time()).as_vec3();
+    let from = screen(&h, [at[0] as f32 + 14.0, at[1] as f32 + 12.0]);
+    let to = screen(&h, [at[0] as f32 + 54.0, at[1] as f32 + 32.0]);
+    drag(&mut h, from, to);
+
+    let after = position(&h);
+    assert_eq!(after.keys.len(), before.keys.len());
+    for (old, new) in before.keys.iter().zip(&after.keys) {
+        let [x, y, z] = old.value.as_vec3();
+        let [nx, ny, nz] = new.value.as_vec3();
+        assert!(((nx - x) - 40.0).abs() < 0.01 && ((ny - y) - 20.0).abs() < 0.01);
+        assert_eq!((nz, new.time, new.spatial_in, new.spatial_out), (z, old.time, old.spatial_in, old.spatial_out));
+    }
+    assert!(h.state_mut().session.undo());
+    assert_eq!(position(&h).keys, before.keys);
+}
+
 /// #253: a dragged layer's feature nearest the pointer snaps to other layers' edges; Cmd/Ctrl
 /// held during the drag turns snapping on while the Snapping checkbox is off (and off while it
 /// is on), and the Tools bar's Snapping options turn Snap Edges Extended off, so an edge only
