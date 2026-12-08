@@ -1,6 +1,8 @@
 use super::common::{pct, pt, spec};
 use super::engine::{PARTICLE_TYPES, PW_ANIMS};
-use super::particle_fx::{PW_FOV, PW_TEXTURE_LAYER, mr_mercury, particle_systems2, particle_systems2_plan, particle_world, particle_world_plan};
+use super::particle_fx::{
+    PW_FOV, PW_ROTATION_SPEED, PW_TEXTURE_LAYER, mr_mercury, particle_systems2, particle_systems2_plan, particle_world, particle_world_plan,
+};
 use super::sprites::SpritePlan;
 use super::weather::{bubbles, drizzle, rainfall, rainfall_plan, snowfall, snowfall_plan, star_burst, star_burst_plan};
 use super::{Buf, EffectCtx, EffectSpec, ParamUi, Value, col, num, p, popup, slider};
@@ -163,6 +165,10 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("extras/effectCamera/rotationZ", "Rotation Z", num(0.0), ParamUi::Angle),
                 p("extras/effectCamera/fov", "FOV", num(PW_FOV), slider(1.0, 179.0, 10.0, 120.0, 1)),
                 p("extras/randomSeed", "Random Seed", num(0.0), slider(0.0, 10_000.0, 0.0, 1000.0, 0)),
+                p("particle/rotation/initial", "Initial Rotation", num(0.0), ParamUi::Angle),
+                p("particle/rotation/speed", "Rotation Speed (°/s)", num(PW_ROTATION_SPEED), slider(-3600.0, 3600.0, -360.0, 360.0, 1)),
+                p("particle/rotation/initialVariation", "Random Initial Rotation", num(360.0), slider(0.0, 360.0, 0.0, 360.0, 1)),
+                p("particle/rotation/speedVariation", "Random Rotation Speed", num(0.0), pct()),
             ],
             particle_world,
         ),

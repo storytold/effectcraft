@@ -1,5 +1,5 @@
 use super::common::{h, hs};
-use super::particle_fx::{MERCURY_CACHE, MERCURY_RATE, PS2_CACHE, PS2_RATE, PW_CACHE, PW_RATE, ps2_phys, pw_phys};
+use super::particle_fx::{MERCURY_CACHE, MERCURY_RATE, PS2_CACHE, PS2_RATE, PW_CACHE, PW_RATE, PW_ROTATION, ps2_phys, pw_phys};
 use super::sprites::{Shape, Sprite};
 use super::{Buf, EffectCtx, Image, IntoParallelRefMutIterator, ParallelIterator, SimCache, params_key_except, value_noise};
 
@@ -407,7 +407,7 @@ impl Stepped<'_> {
 pub(super) const PW: Stepped = Stepped {
     cache: &PW_CACHE,
     salt: 1,
-    skip: &[PW_EFFECT_CAMERA],
+    skip: &[PW_EFFECT_CAMERA, PW_ROTATION],
     producer: ProducerPath::Components { x: "producer/producerX", y: "producer/producerY", z: "producer/producerZ" },
     k: PW_RATE,
     gpu: true,
@@ -437,10 +437,11 @@ pub fn particle_state(id: &str, ctx: &EffectCtx) -> Option<Vec<crate::psim::SimP
 }
 
 /// The simulation cache key of a stepped particle effect at a constant Birth Rate (the tests'
-/// reference): every parameter but CC Particle World's Effect Camera, Birth Rate and producer.
+/// reference): every parameter but CC Particle World's view, sprite rotation, Birth Rate and producer.
 #[cfg(test)]
 pub(super) fn sim_key(ctx: &EffectCtx, salt: u64) -> u64 {
-    let mut skip = vec![PW_EFFECT_CAMERA, "birthRate"];
+    let mut skip = PW.skip.to_vec();
+    skip.push("birthRate");
     skip.extend(PW.producer.cache_skips());
     params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, salt, &skip)
 }
