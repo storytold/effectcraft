@@ -6,9 +6,9 @@
 //! frontend's [`AudioFeed`] and maps it onto the device's channels (mono: L+R average; extra
 //! channels: silence), converting to the device's sample format.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::{Arc, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -48,6 +48,14 @@ pub struct CpalOut {
     thread: Option<JoinHandle<()>>,
 }
 
+/// One host per process: the PulseAudio host opens a server connection and a reactor thread that
+/// are never closed, so a host per device lookup would pile them up (Settings ▸ Audio looks up
+/// every frame).
+fn host() -> &'static cpal::Host {
+    static HOST: OnceLock<cpal::Host> = OnceLock::new();
+    HOST.get_or_init(cpal::default_host)
+}
+
 /// Include the backend identifier in the stored label so identical device names remain selectable.
 fn output_devices(host: &cpal::Host) -> Vec<(String, cpal::DeviceDescription, cpal::Device)> {
     #[allow(deprecated)]
@@ -66,7 +74,7 @@ fn output_devices(host: &cpal::Host) -> Vec<(String, cpal::DeviceDescription, cp
 }
 
 pub fn devices() -> Vec<String> {
-    output_devices(&cpal::default_host()).into_iter().map(|(label, _, _)| label).collect()
+    output_devices(host()).into_iter().map(|(label, _, _)| label).collect()
 }
 
 /// Older preferences contain an ALSA PCM id, a card name, or the full description.
@@ -75,9 +83,9 @@ fn legacy_name_matches(saved: &str, name: &str, driver: Option<&str>) -> bool {
 }
 
 fn device(saved: &str) -> Option<cpal::Device> {
-    let host = cpal::default_host();
+    let host = host();
     if !saved.is_empty() {
-        let mut devices = output_devices(&host);
+        let mut devices = output_devices(host);
         let selected = devices
             .iter()
             .position(|(label, _, _)| label == saved)
@@ -182,9 +190,9 @@ impl AudioDevice for CpalOut {
                 };
                 let mut cfg: cpal::StreamConfig = sup.config();
                 cfg.sample_rate = rate;
-                // A short period only where the default one is long (ALSA/PulseAudio on Linux, #554),
-                // and only within what the device reports it takes.
-                if cfg!(target_os = "linux") {
+                // A short period only where the default one is long (ALSA/PulseAudio on Linux and
+                // FreeBSD, #554), and only within what the device reports it takes.
+                if cfg!(any(target_os = "linux", target_os = "freebsd")) {
                     let want = preferred_buffer_frames(rate);
                     cfg.buffer_size = match sup.buffer_size() {
                         cpal::SupportedBufferSize::Range { min, max } if *min <= *max => cpal::BufferSize::Fixed(want.clamp(*min, *max)),
