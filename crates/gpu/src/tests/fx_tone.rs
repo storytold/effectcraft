@@ -276,6 +276,7 @@ fn cc_colour_and_arbitrary_map() {
     effect_case("ec.color.cctoner", &[]);
     effect_case("ec.color.cctoner", &[("tones", e(2)), ("blend", n(30.0))]);
     effect_case("ec.color.cctoner", &[("tones", e(0)), ("shadows", c(0.1, 0.0, 0.3)), ("highlights", c(1.0, 0.9, 0.6))]);
+    effect_case("ec.color.cctoner", &[("tones", e(3)), ("midtones", c(0.2, 0.8, 0.4)), ("blend", n(25.0))]);
     effect_case("ec.color.cccoloroffset", &[("redPhase", n(90.0)), ("bluePhase", n(200.0))]);
     effect_case("ec.color.cccoloroffset", &[("greenPhase", n(120.0)), ("overflow", e(1))]);
     effect_case("ec.color.cckernel", &[("k1", n(-1.0)), ("k5", n(5.0)), ("k9", n(-1.0)), ("scale", n(0.5)), ("offset", n(0.05))]);

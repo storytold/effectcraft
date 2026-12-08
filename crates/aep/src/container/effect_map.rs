@@ -56,6 +56,8 @@ impl Conv {
 pub const RAMP_SHAPE: &[&str] = &["Linear Ramp", "Radial Ramp"];
 /// 389.
 pub const EXPOSURE_CHANNELS: &[&str] = &["Master", "Individual Channels"];
+/// The tone modes and separator recorded in the CC Toner `pdnm` (#4299).
+const CC_TONER_TONES: &[&str] = &["Duotone", "Tritone", "Pentone", "(-", "Solid"];
 /// 409.
 pub const INVERT_CHANNEL: &[&str] = &[
     "RGB",
@@ -403,6 +405,20 @@ pub const EFFECTS: &[EffectMap] = &[
             pm(4, K::Color, "endColor", Conv::Color),
             pm(5, K::Popup, "shape", Conv::Popup { default: 1, items: RAMP_SHAPE }),
             pm(6, K::FixedSlider, "scatter", Conv::Plain { valid_max: 512.0 }),
+            pm(7, K::FixedSlider, "blend", Conv::Percent { valid_max: 1.0 }),
+        ],
+    ),
+    // CC Toner (#4299): observed in the After Effects 2025 project shared by ideoaves.
+    fx(
+        "CC Toner",
+        "ec.color.cctoner",
+        &[
+            pm(1, K::Popup, "tones", Conv::Popup { default: 2, items: CC_TONER_TONES }),
+            pm(2, K::Color, "highlights", Conv::Color),
+            pm(3, K::Color, "brights", Conv::Color),
+            pm(4, K::Color, "midtones", Conv::Color),
+            pm(5, K::Color, "darktones", Conv::Color),
+            pm(6, K::Color, "shadows", Conv::Color),
             pm(7, K::FixedSlider, "blend", Conv::Percent { valid_max: 1.0 }),
         ],
     ),
