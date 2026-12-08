@@ -38,3 +38,16 @@ Use `execute_command` with `comp.new` and `layer.newText` to make a text layer i
 ## Save or export
 
 Save the project to a full `.ecproj` path inside the write root. Use `render_preview` for an inline image. For a video or image sequence, describe `renderQueue.add`, the queue settings commands and `renderQueue.render` on the running instance. Set the intended output path explicitly and choose the output module for that format. Inspect the returned queue items and their errors before reporting the output complete. If an export depends on footage, inspect `get_project` for missing media first.
+
+
+## Desktop automation limits
+
+On Wayland, a successful `ui.resize` reply means EffectCraft sent a resize request. Check the actual viewer size before using screen coordinates because the compositor can leave the window unchanged. Keep the current window size for screenshots. For edits such as renaming a layer or changing text, prefer the corresponding engine command with explicit values and read them back. When you need a dialog, check the text field after sending a shortcut or typing.
+
+## Lottie interchange
+
+Keep the `.ecproj` as the editable project. After `file.exportLottie`, inspect its `warnings` for effects, cameras, audio, footage or other content the format cannot express. When comparing an import with the original, import into a separate project, check its own warnings and compare preview frames at important keyframes. Use the render queue when the deliverable needs the full EffectCraft render.
+
+## Verification coverage
+
+The connection, command and file workflows above are documented from the app and CLI interfaces. This skill change was source reviewed. OpenCode client startup, live Wayland interactions, GPU playback and Lottie round-tripping have no runtime verification from this change.
