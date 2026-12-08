@@ -179,6 +179,29 @@ fn presets_apply_render_and_round_trip() {
 }
 
 #[test]
+fn disabled_source_expression_warning_is_limited_to_cursor_preset() {
+    let (mut s, t) = session();
+    let cid = s.active_comp_id().unwrap();
+    let source_text = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().layer_mut(LayerId(t)).unwrap().props.prop_mut("text/sourceText").unwrap();
+    source_text.expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: false });
+
+    let fade = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "fadeUpCharacters"})).unwrap();
+    assert!(fade.get("warnings").is_none());
+
+    let cursor = s.execute("layer.applyTextPreset", json!({"layer": t, "preset": "typewriterCursor"})).unwrap();
+    assert!(
+        cursor["warnings"]
+            .as_array()
+            .is_some_and(|warnings| { warnings.first().and_then(serde_json::Value::as_str).is_some_and(|warning| warning.contains("Enable it")) })
+    );
+    let source_text = s.active_comp().unwrap().layers[0].props.prop("text/sourceText").unwrap();
+    let expression = source_text.expr.as_ref().unwrap();
+    assert!(expression.text.starts_with("/* EffectCraft typewriter cursor animators="));
+    assert!(expression.text.contains("eval(\"value\")"));
+    assert!(!expression.enabled);
+}
+
+#[test]
 fn cursor_preset_composes_user_expression_and_adds_animators_each_time() {
     let (mut s, t) = session();
     let cid = s.active_comp_id().unwrap();

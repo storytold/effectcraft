@@ -383,7 +383,6 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let compose_source_expr = if cursor_preset {
         source_expr
             .as_ref()
-            .filter(|expr| expr.enabled)
             .map(|expr| prior_cursor.as_ref().map_or_else(|| expr.text.clone(), |(original, _)| original.clone()))
             .or_else(|| source_expr.is_none().then(|| "value".to_string()))
     } else {
@@ -482,7 +481,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(pr) = l.props.prop_mut(path)
                     && !pr.static_only
                 {
-                    if path == "text/sourceText" && preserve_disabled_source_expr {
+                    if path == "text/sourceText" && preserve_disabled_source_expr && !cursor_preset {
                         continue;
                     }
                     for (base_name, unique_name) in &expr_animator_names {
@@ -494,7 +493,7 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
                     {
                         body = compose_source_text_expression(&body, existing, &cursor_animator_names).map_err(|error| bad(C, error))?;
                     }
-                    pr.expr = Some(Expression { text: body, enabled: true });
+                    pr.expr = Some(Expression { text: body, enabled: !(path == "text/sourceText" && preserve_disabled_source_expr) });
                 }
             }
         }
@@ -502,10 +501,8 @@ fn apply_preset(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(uids)
     })?;
     let mut result = json!({"animators": uids});
-    if preserve_disabled_source_expr {
-        result["warnings"] = json!([
-            "The disabled Source Text expression was preserved. Text animators were added, but the blinking cursor is unavailable until the expression is enabled."
-        ]);
+    if cursor_preset && preserve_disabled_source_expr {
+        result["warnings"] = json!(["The blinking cursor expression was added, but the Source Text expression is disabled. Enable it for the cursor to work."]);
     }
     Ok(result)
 }
