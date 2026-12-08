@@ -466,6 +466,56 @@ fn dragging_light_handles_moves_the_source_and_target_independently() {
 }
 
 #[test]
+fn light_handles_only_appear_when_their_transform_can_be_edited() {
+    let mut h = harness();
+    let parent = layer_id(&h, "Box");
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [80, 70, -120], "poi": [150, 100, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": light, "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let (source, target) = (format!("viewer.light.{light}.position"), format!("viewer.light.{light}.pointOfInterest"));
+    assert!(h.state().auto.find(&source).is_some());
+
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": "120"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_some(), "Point of Interest remains editable");
+
+    let s = &mut h.state_mut().session;
+    s.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": ""})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [parent], "switch": "threeD", "value": true})).unwrap();
+    for (path, value) in [("anchor", [0, 0, 0]), ("position", [100, 100, 0]), ("scale", [200, 100, 0])] {
+        s.execute("prop.set", json!({"layer": parent, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [light], "parent": parent, "compensate": false})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.light.{light}")).is_some(), "the light wireframe stays visible");
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_none());
+}
+
+#[test]
+fn double_clicking_a_light_handle_does_not_open_the_precomp_under_it() {
+    let mut s = Session::default();
+    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 80, "height": 80, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    let main = s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner})).unwrap();
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [200, 100, -120], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let at = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(main));
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(light)]);
+}
+
+#[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;

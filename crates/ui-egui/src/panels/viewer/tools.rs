@@ -20,10 +20,10 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2
 }
 
 /// World to parent space for a 3D layer (identity without a parent).
-pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> effectcraft_engine::geom::Mat4 {
+pub(super) fn parent_world_inverse(ctx: &EvalCtx, l: &Layer) -> Option<effectcraft_engine::geom::Mat4> {
     match l.parent.and_then(|p| ctx.comp.layer(p)) {
-        Some(p) => ctx.world_matrix(p).inverse().unwrap_or_default(),
-        None => effectcraft_engine::geom::Mat4::IDENTITY,
+        Some(p) => ctx.world_matrix(p).inverse(),
+        None => Some(effectcraft_engine::geom::Mat4::IDENTITY),
     }
 }
 
@@ -40,7 +40,7 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     let anchor = l.transform().map(|tr| ctx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
     let wp = ctx.world_matrix(l).apply(anchor.into());
     let k = if cam.ortho { 1.0 / cam.zoom.max(1e-9) } else { cam.depth(wp).max(1.0) / cam.zoom.max(1e-9) };
-    let pinv = parent_world_inverse(ctx, l);
+    let pinv = parent_world_inverse(ctx, l).unwrap_or_default();
     let a = pinv.apply_vec(cam.right() * k);
     let b = pinv.apply_vec(cam.down() * k);
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
@@ -53,6 +53,7 @@ pub(super) struct LightHandle {
     pub rect: Rect,
     pub field: &'static str,
     pub world: effectcraft_engine::geom::Vec3,
+    parent_inverse: effectcraft_engine::geom::Mat4,
 }
 
 /// The nearest light handle under the pointer. The source wins when source and target overlap.
@@ -65,9 +66,8 @@ pub(super) fn begin_light_drag(ectx: &EvalCtx, h: LightHandle, start: [f64; 2]) 
     let tr = layer.transform()?;
     let cam = cam_state(ectx);
     let scale = if cam.ortho { 1.0 } else { cam.depth(h.world) } / cam.zoom.max(1e-9);
-    let inv = parent_world_inverse(ectx, layer);
-    let ax = inv.apply_vec(cam.right() * scale);
-    let ay = inv.apply_vec(cam.down() * scale);
+    let ax = h.parent_inverse.apply_vec(cam.right() * scale);
+    let ay = h.parent_inverse.apply_vec(cam.down() * scale);
     let initial = ectx.v3(layer, tr, h.field, [0.0; 3]);
     let path = if h.field == "poi" { "transform/poi" } else { "transform/position" };
     Some(Gesture::Light { layer: h.layer, path, start, initial, ax: [ax.x, ax.y, ax.z], ay: [ay.x, ay.y, ay.z] })
@@ -159,18 +159,24 @@ pub(super) fn draw_rigs(
                 && l.switches.video
                 && !l.switches.locked
                 && let (Some(handles), Some(tr)) = (light_handles.as_deref_mut(), l.transform())
+                && let Some(parent_inverse) = parent_world_inverse(ectx, l)
             {
                 for (field, key, label, world) in
                     [("position", "position", "Light Position", Some(eye)), ("poi", "pointOfInterest", "Light Point of Interest", point)]
                 {
-                    if let Some(world) = world
+                    let editable = if field == "position" && tr.get("positionX").is_some() {
+                        ["positionX", "positionY", "positionZ"].iter().filter_map(|id| tr.get(id)).all(|p| !p.has_expression())
+                    } else {
+                        tr.get(field).is_some_and(|p| !p.has_expression())
+                    };
+                    if editable
+                        && let Some(world) = world
                         && let Some(at) = proj(world).filter(|at| map.area.contains(*at))
-                        && tr.get(field).is_some_and(|p| !p.has_expression())
                     {
                         let hit = Rect::from_center_size(at, vec2(24.0, 24.0));
                         let mark = Rect::from_center_size(at, vec2(10.0, 10.0));
                         painter.rect_stroke(mark, 1.0, Stroke::new(2.0, app.tokens.text), egui::StrokeKind::Inside);
-                        handles.push(LightHandle { layer: l.id, rect: hit, field, world });
+                        handles.push(LightHandle { layer: l.id, rect: hit, field, world, parent_inverse });
                         app.auto.add(&format!("{prefix}light.{}.{key}", l.id.0), hit, label);
                     }
                 }
