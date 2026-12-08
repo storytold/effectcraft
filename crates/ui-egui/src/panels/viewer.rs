@@ -89,6 +89,7 @@ struct Grabs {
     handles: Vec<Pos2>,
     vertices: Vec<Pos2>,
     keys: Vec<Pos2>,
+    lights: Vec<Rect>,
     axes: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
     /// Region-of-interest handles.
     roi: Vec<Pos2>,
@@ -112,6 +113,7 @@ pub(crate) fn grabs_at(ctx: &egui::Context, pos: Pos2) -> bool {
         g.handles.iter().any(|h| h.distance(pos) < HANDLE + 2.0)
             || g.vertices.iter().any(|v| v.distance(pos) < reach)
             || g.keys.iter().any(|k| k.distance(pos) < 6.0)
+            || g.lights.iter().any(|r| r.contains(pos))
             || axis_at(&g.axes, pos).is_some()
             || g.roi.iter().any(|h| h.distance(pos) < 6.0)
             || g.guides.iter().any(|&(at, vertical)| (if vertical { pos.x } else { pos.y } - at).abs() < 4.0)
@@ -184,6 +186,7 @@ struct Vw<'a> {
     gesture: Option<Gesture>,
     handle_hits: Vec<(LayerId, usize, Pos2, egui::CursorIcon)>,
     axis_hits: Vec<(LayerId, [Pos2; 2], [f64; 3], [f64; 3])>,
+    light_handles: Vec<tools::LightHandle>,
     vertex_hits: Vec<VertexHit>,
     vertex_marks: Vec<ov::VertexMark>,
     key_hits: Vec<ov::KeyHit>,
@@ -241,6 +244,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         gesture: None,
         handle_hits: vec![],
         axis_hits: vec![],
+        light_handles: vec![],
         vertex_hits: vec![],
         vertex_marks: vec![],
         key_hits: vec![],
@@ -834,7 +838,8 @@ fn phase_rigs(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
     // Cameras and lights (wireframes) and the 3D view name.
     if comp.has_3d() {
         let through_active = VIEW_CAM.with(|c| c.get()).is_none();
-        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None);
+        let handles = (app.ui.tool == Tool::Selection && app.layer_controls_visible()).then_some(&mut v.light_handles);
+        draw_rigs(app, &painter, &map, ectx, &selected, cam_state(ectx), through_active, None, handles);
         let view = app.session.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
         let label = match (view, comp.active_camera(time)) {
             (View3D::ActiveCamera, Some(c)) => crate::i18n::tr_args("Active Camera ({})", &[&c.name]),
@@ -1045,7 +1050,7 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 } else if vertex_at(hp, true).or_else(|| vertex_at(hp, false)).is_some() {
                     // A path point under a box handle is grabbed first: no resize cursor.
                     egui::CursorIcon::PointingHand
-                } else if axis_at(&axis_hits, hp).is_some() {
+                } else if axis_at(&axis_hits, hp).is_some() || tools::light_handle_at(&v.light_handles, hp).is_some() {
                     egui::CursorIcon::Move
                 } else if let Some((.., cursor)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(hp) < HANDLE) {
                     *cursor
@@ -1234,12 +1239,14 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let cpt = map.to_comp(pos);
         let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(pos);
         let tool = if space_pan { Tool::Hand } else { app.ui.tool };
+        let light_handle = tools::light_handle_at(&v.light_handles, press);
         let g = match tool {
             Tool::Hand => Some(Gesture::Pan { start_pan: app.ui.viewer.pan }),
             // Region of Interest armed: the drag draws it.
             _ if app.ui.viewer.roi_draw => Some(Gesture::Overlay(ov::Drag::Roi { start: map.to_comp(press), keep: [None, None] })),
             // A region of interest handle: resize it from the opposite corner / edge.
             _ if roi_drag(app, &map, comp_rect, zoom, press).is_some() => roi_drag(app, &map, comp_rect, zoom, press).map(Gesture::Overlay),
+            Tool::Selection if light_handle.is_some() => light_handle.and_then(|handle| tools::begin_light_drag(ectx, handle, map.to_comp(press))),
             Tool::Selection if ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).is_some() => {
                 ft.as_ref().and_then(|f| ov::begin_ft_drag(f, press, &map)).map(Gesture::Overlay)
             }
@@ -1590,6 +1597,13 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 for (lid, p0, ax, ay) in layers {
                     let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
                     let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+                }
+            }
+            Gesture::Light { layer, path, start, initial, ax, ay } => {
+                let [dx, dy] = one_axis([cpt[0] - start[0], cpt[1] - start[1]], mods.shift);
+                let value = [0, 1, 2].map(|i| initial[i] + ax[i] * dx + ay[i] * dy);
+                if let Err(e) = app.session.execute("prop.set", json!({"layer": layer.0, "path": path, "value": value, "merge": merge})) {
+                    app.ui.status = e.to_string();
                 }
             }
             Gesture::Scale { layer, start_scale, start_local, handle, anchor, axes, l2c, inv, others } => {
@@ -1961,6 +1975,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     }
                 }
             }
+            Tool::Selection if tools::light_handle_at(&v.light_handles, pos).is_some() => {}
             Tool::Selection if mods.alt && vertex_at(pos, false).is_some() => {
                 if let Some(h) = vertex_at(pos, false) {
                     let _ = app.session.execute("mask.convertVertex", json!({"layer": h.layer.0, "mask": h.mask, "index": h.index}));
@@ -2119,6 +2134,7 @@ fn phase_tail(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
         handles: v.handle_hits.iter().map(|h| h.2).collect(),
         vertices: v.vertex_hits.iter().map(|h| h.pos).collect(),
         keys: v.key_hits.iter().map(|h| h.pos).collect(),
+        lights: v.light_handles.iter().map(|h| h.rect).collect(),
         axes: v.axis_hits.clone(),
         roi: roi.unwrap_or_default(),
         guides,

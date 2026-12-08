@@ -439,6 +439,33 @@ fn rulers_make_guides_and_guides_move() {
 }
 
 #[test]
+fn dragging_light_handles_moves_the_source_and_target_independently() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [220, 130, -120], "poi": [410, 210, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let values = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(light)).unwrap();
+        ["transform/position", "transform/poi"].map(|p| layer.props.prop(p).unwrap().value.as_vec3())
+    };
+    let [position0, target0] = values(&h);
+    let source = rect(&h, &format!("viewer.light.{light}.position")).center();
+    drag(&mut h, source, source + vec2(50.0, 15.0));
+    let [position1, target1] = values(&h);
+    assert!(position1[0] > position0[0] && position1[1] > position0[1]);
+    assert_eq!(target1, target0);
+
+    let target = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    drag(&mut h, target, target + vec2(-35.0, 20.0));
+    let [position2, target2] = values(&h);
+    assert_eq!(position2, position1);
+    assert!(target2[0] < target0[0] && target2[1] > target0[1]);
+    assert!(h.state_mut().session.undo());
+    assert_eq!(values(&h), [position1, target0]);
+}
+
+#[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;

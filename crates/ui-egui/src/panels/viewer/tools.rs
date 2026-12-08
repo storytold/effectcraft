@@ -46,8 +46,33 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
 }
 
-/// Wireframes of cameras (frustum, point of interest) and lights (position, direction) as seen
-/// through the current 3D view.
+/// A selected light's Position or Point of Interest in the current view.
+#[derive(Clone, Copy)]
+pub(super) struct LightHandle {
+    pub layer: LayerId,
+    pub rect: Rect,
+    pub field: &'static str,
+    pub world: effectcraft_engine::geom::Vec3,
+}
+
+/// The nearest light handle under the pointer. The source wins when source and target overlap.
+pub(super) fn light_handle_at(handles: &[LightHandle], p: Pos2) -> Option<LightHandle> {
+    handles.iter().filter(|h| h.rect.contains(p)).min_by(|a, b| a.rect.center().distance_sq(p).total_cmp(&b.rect.center().distance_sq(p))).copied()
+}
+
+pub(super) fn begin_light_drag(ectx: &EvalCtx, h: LightHandle, start: [f64; 2]) -> Option<Gesture> {
+    let layer = ectx.comp.layer(h.layer)?;
+    let tr = layer.transform()?;
+    let cam = cam_state(ectx);
+    let scale = if cam.ortho { 1.0 } else { cam.depth(h.world) } / cam.zoom.max(1e-9);
+    let inv = parent_world_inverse(ectx, layer);
+    let ax = inv.apply_vec(cam.right() * scale);
+    let ay = inv.apply_vec(cam.down() * scale);
+    let initial = ectx.v3(layer, tr, h.field, [0.0; 3]);
+    let path = if h.field == "poi" { "transform/poi" } else { "transform/position" };
+    Some(Gesture::Light { layer: h.layer, path, start, initial, ax: [ax.x, ax.y, ax.z], ay: [ay.x, ay.y, ay.z] })
+}
+
 /// Camera and light wireframes seen through `cam` (`through_active`: `cam` is the active camera,
 /// which is then not drawn). `pane` names the automation ids: `None` for the main view
 /// (`viewer.camera.<id>`), `Some(view)` for a view of a 2- or 4-view layout
@@ -62,6 +87,7 @@ pub(super) fn draw_rigs(
     cam: CameraState,
     through_active: bool,
     pane: Option<&str>,
+    mut light_handles: Option<&mut Vec<LightHandle>>,
 ) {
     use effectcraft_engine::geom::Vec3;
     use effectcraft_engine::project::{LayerSource, LightKind};
@@ -111,21 +137,44 @@ pub(super) fn draw_rigs(
             if kind == LightKind::Ambient {
                 continue;
             }
-            let Some(s) = proj(eye) else { continue };
-            painter.circle_stroke(s, 6.0, stroke);
-            for i in 0..8 {
-                let a = i as f32 * std::f32::consts::FRAC_PI_4;
-                let d = vec2(a.cos(), a.sin());
-                painter.line_segment([s + d * 8.0, s + d * 12.0], stroke);
+            if let Some(s) = proj(eye) {
+                painter.circle_stroke(s, 6.0, stroke);
+                for i in 0..8 {
+                    let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                    let d = vec2(a.cos(), a.sin());
+                    painter.line_segment([s + d * 8.0, s + d * 12.0], stroke);
+                }
+                app.auto.add(&format!("{prefix}light.{}", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), &l.name);
             }
+            let point = poi(l);
             if matches!(kind, LightKind::Spot | LightKind::Parallel) {
-                let target = poi(l).unwrap_or(eye + fwd * 300.0);
+                let target = point.unwrap_or(eye + fwd * 300.0);
                 seg(eye, target, Stroke::new(1.0, col.gamma_multiply(0.7)));
                 if let Some(q) = proj(target) {
                     painter.circle_stroke(q, 3.0, stroke);
                 }
             }
-            app.auto.add(&format!("{prefix}light.{}", l.id.0), Rect::from_center_size(s, vec2(16.0, 16.0)), &l.name);
+            if sel
+                && kind != LightKind::Environment
+                && l.switches.video
+                && !l.switches.locked
+                && let (Some(handles), Some(tr)) = (light_handles.as_deref_mut(), l.transform())
+            {
+                for (field, key, label, world) in
+                    [("position", "position", "Light Position", Some(eye)), ("poi", "pointOfInterest", "Light Point of Interest", point)]
+                {
+                    if let Some(world) = world
+                        && let Some(at) = proj(world).filter(|at| map.area.contains(*at))
+                        && tr.get(field).is_some_and(|p| !p.has_expression())
+                    {
+                        let hit = Rect::from_center_size(at, vec2(24.0, 24.0));
+                        let mark = Rect::from_center_size(at, vec2(10.0, 10.0));
+                        painter.rect_stroke(mark, 1.0, Stroke::new(2.0, app.tokens.text), egui::StrokeKind::Inside);
+                        handles.push(LightHandle { layer: l.id, rect: hit, field, world });
+                        app.auto.add(&format!("{prefix}light.{}.{key}", l.id.0), hit, label);
+                    }
+                }
+            }
         }
     }
 }
