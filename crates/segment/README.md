@@ -18,7 +18,7 @@ Trained models for Roto Brush and face tracking, each kind behind one swappable 
   licence notices identify the verified artifact even when app downloads are unavailable.
 - **Weights are never bundled.** They are downloaded on demand (or installed from a file) by the
   engine (`roto.model.*` / `face.model.*`, Settings ▸ Roto Brush / Face Tracking), verified
-  against the registry's SHA-256 (`sha256`, dependency-free) and kept with a notice naming their
+  against the registry's SHA-256 (`sha256`, the `sha2` crate) and kept with a notice naming their
   authors, licence and source (`notice`).
 - **`pt`**: reads PyTorch checkpoints (`torch.save` zip archives and the pickle subset state dicts
   use), so official weights load exactly as published.

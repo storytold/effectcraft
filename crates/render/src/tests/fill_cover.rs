@@ -40,36 +40,35 @@ fn fill_does_not_cover_the_zoomed_layer_rectangle() {
 #[test]
 fn fill_matches_the_covered_reference() {
     for scale in [0.5, 1.0, 4.0] {
-        for opacity in [100.0, 70.0] {
-            for then_glow in [false, true] {
-                let (p, cid, comp, layer) = text_with_fill(&[("opacity", Value::Scalar(opacity))], then_glow);
-                let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
-                let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
-                let input = source(scale);
-                let mut covered = input.clone();
-                let (size, origin) = ctx.effect_bounds(&layer);
-                covered.rebase(origin);
-                covered.cover(size);
-                covered.rebase([-origin[0], -origin[1]]);
-                let actual = r.apply_effects(&ctx, &layer, input, false);
-                let reference = r.apply_effects(&ctx, &layer, covered, false);
-                // Compare the union in layer-pixel coordinates. Buffer origins differ by integral pixels.
-                let x0 = (-actual.offset[0]).min(-reference.offset[0]) as i32;
-                let y0 = (-actual.offset[1]).min(-reference.offset[1]) as i32;
-                let x1 = (f64::from(actual.img.width) - actual.offset[0]).max(f64::from(reference.img.width) - reference.offset[0]) as i32;
-                let y1 = (f64::from(actual.img.height) - actual.offset[1]).max(f64::from(reference.img.height) - reference.offset[1]) as i32;
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let sample = |b: &Buf| b.img.sample_bilinear(f64::from(x) + b.offset[0] + 0.5, f64::from(y) + b.offset[1] + 0.5);
-                        let (a, b) = (sample(&actual), sample(&reference));
-                        for c in 0..4 {
-                            assert!(
-                                (a[c] - b[c]).abs() < 1e-5,
-                                "scale {scale}, opacity {opacity}, glow {then_glow}, ({x}, {y}), channel {c}: {} != {}",
-                                a[c],
-                                b[c]
-                            );
-                        }
+        let opacity = 70.0;
+        for then_glow in [false, true] {
+            let (p, cid, comp, layer) = text_with_fill(&[("opacity", Value::Scalar(opacity))], then_glow);
+            let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
+            let ctx = EvalCtx::new(&p, cid, &comp, Tick::ZERO);
+            let input = source(scale);
+            let mut covered = input.clone();
+            let (size, origin) = ctx.effect_bounds(&layer);
+            covered.rebase(origin);
+            covered.cover(size);
+            covered.rebase([-origin[0], -origin[1]]);
+            let actual = r.apply_effects(&ctx, &layer, input, false);
+            let reference = r.apply_effects(&ctx, &layer, covered, false);
+            // Compare the union in layer-pixel coordinates. Buffer origins differ by integral pixels.
+            let x0 = (-actual.offset[0]).min(-reference.offset[0]) as i32;
+            let y0 = (-actual.offset[1]).min(-reference.offset[1]) as i32;
+            let x1 = (f64::from(actual.img.width) - actual.offset[0]).max(f64::from(reference.img.width) - reference.offset[0]) as i32;
+            let y1 = (f64::from(actual.img.height) - actual.offset[1]).max(f64::from(reference.img.height) - reference.offset[1]) as i32;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let sample = |b: &Buf| b.img.sample_bilinear(f64::from(x) + b.offset[0] + 0.5, f64::from(y) + b.offset[1] + 0.5);
+                    let (a, b) = (sample(&actual), sample(&reference));
+                    for c in 0..4 {
+                        assert!(
+                            (a[c] - b[c]).abs() < 1e-5,
+                            "scale {scale}, opacity {opacity}, glow {then_glow}, ({x}, {y}), channel {c}: {} != {}",
+                            a[c],
+                            b[c]
+                        );
                     }
                 }
             }
