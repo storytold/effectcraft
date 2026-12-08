@@ -149,8 +149,9 @@ ffmpeg elsewhere) to check the code tables against an independent implementation
 
 The workspace pins `craft-pdf` to `craft-libs` Git revision
 `091863e4a615f38743bfd5d6dc62a2e8f37cd5d5`, with `default-features = false` and only the explicit `read`
-feature. This excludes the backend's bundled fonts and Adobe CMaps and preserves EffectCraft's
-font and asset policies. The shared parser does not change the supported drawing operators,
+feature; `effectcraft-pdf` adds `fonts`, which has no dependencies and brings only the single-byte
+encoding tables and the Standard-14 font metrics. This excludes the backend's bundled fonts and
+Adobe CMaps and preserves EffectCraft's font and asset policies. The shared parser does not change the supported drawing operators,
 image codecs, continuously rasterized SVG tree, editable shapes, or EPS interpreter.
 This revision removes an unchecked lazy-array read and preserves later values and pages after
 sign-only numeric entries; the app exercises those inputs through its object adapter, public

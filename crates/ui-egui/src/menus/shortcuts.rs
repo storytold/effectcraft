@@ -562,7 +562,6 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
         if z_tap_swallows(app, ctx, key, mods, pressed) {
             continue;
         }
-        // Escape closes dialogs.
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);
             continue;

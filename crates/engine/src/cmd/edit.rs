@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {
@@ -931,10 +931,7 @@ fn original_path(s: &Session) -> Option<String> {
 /// following links) whose name, and the name it links to, have a media extension the footage
 /// importer takes. Anything else (a folder or app bundle, a script, a shortcut) is refused.
 pub(crate) fn openable_original(path: &str) -> std::result::Result<(), String> {
-    let media = |p: &std::path::Path| {
-        let ext = p.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase).unwrap_or_default();
-        crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project") || matches!(ext.as_str(), "pdf" | "ai" | "eps")
-    };
+    let media = |p: &std::path::Path| crate::media_browser::kind_of(&p.to_string_lossy()).is_some_and(|k| k != "project");
     let name = std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string());
     let real = std::fs::canonicalize(path).map_err(|e| format!("cannot open “{name}”: {e}"))?;
     if !real.is_file() {
@@ -1044,11 +1041,11 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("edit.liftWorkArea", "Lift Work Area", ["Edit"], None, "{layers?}", has_comp, lift),
         cmd!("edit.extractWorkArea", "Extract Work Area", ["Edit"], None, "{layers?}", has_comp, extract),
         cmd!("edit.selectAll", "Select All", ["Edit"], Some("Cmd+A"), "{}", has_comp, select_all),
-        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always_ok, deselect_all),
-        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always_ok, label),
+        cmd!("edit.deselectAll", "Deselect All", ["Edit"], ["Cmd+Shift+A", "F2"], "{}", always, deselect_all),
+        cmd!("edit.label", "Label", ["Edit", "Label"], None, "{label: Red|Yellow|Aqua|…, layers?, keys?, target?: layers}", always, label),
         cmd!("edit.selectLabelGroup", "Select Label Group", ["Edit", "Label"], None, "{}", has_props_or_layers_or_items, select_label_group),
-        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always_ok, purge),
-        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always_ok, purge_caches),
+        cmd!("edit.purgeUndo", "Undo", ["Edit", "Purge"], None, "{}", always, purge),
+        cmd!("edit.purge", "Purge", [], None, "{what?: all|memoryAndDisk|memory|disk|3d|image|snapshot}", always, purge_caches),
         crate::query!("cache.diskStats", "Disk Cache Statistics", "{}", disk_stats),
         cmd!("edit.editOriginal", "Edit Original...", ["Edit"], Some("Cmd+E"), "{}", has_selected_footage, edit_original),
         crate::query!(
@@ -1063,13 +1060,13 @@ pub fn specs() -> Vec<CommandSpec> {
             [],
             None,
             "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
-            always_ok,
+            always,
             history_goto
         ),
     ]
 }
 
-// ---------------------------------------------------------------- History panel
+// History panel
 
 /// `edit.history.list`: every state of the (branching) undo history.
 fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1114,10 +1111,6 @@ fn layers_or_text_edit(s: &Session) -> std::result::Result<(), String> {
     if s.state.text_edit.is_some() { super::has_comp(s) } else { has_layers(s) }
 }
 
-fn always_ok(_: &Session) -> std::result::Result<(), String> {
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -1129,26 +1122,21 @@ mod tests {
         d
     }
 
-    /// Edit Original opens the footage as a well-formed `file://` URL, whatever its name contains.
+    /// PDF, Illustrator and EPS footage opens in its own app, whatever the extension's case; a
+    /// project file or a folder with such a name does not.
     #[test]
-    fn edit_original_opens_an_encoded_file_url() {
-        let clip = tmp("edit-original-url").join("take #1.mov");
-        std::fs::write(&clip, b"").unwrap();
-        let clip = clip.to_string_lossy().into_owned();
-        let url = super::super::layer_menu::file_url(&clip);
-        assert!(url.ends_with("/take%20%231.mov"), "{url}");
-        let mut s = crate::Session::default();
-        let id = s
-            .edit("add", None, |p, _| {
-                let f = effectcraft_project::Footage { path: clip.clone(), ..Default::default() };
-                Ok(p.add_item("take", effectcraft_color::Label::Lavender, None, effectcraft_project::ItemKind::Footage(f)))
-            })
-            .unwrap();
-        s.state.project_selection = vec![id];
-        s.drain_events();
-        let r = s.execute("edit.editOriginal", json!({})).unwrap();
-        assert_eq!(r["url"], url.as_str());
-        assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if *u == url)));
+    fn edit_original_opens_vector_documents() {
+        let d = tmp("edit-original-vectors");
+        let files = ["page.pdf", "Logo.AI", "mark.Eps", "plate.epsf", "Preview.EPSI", "comp.ecproj"];
+        for f in files {
+            std::fs::write(d.join(f), b"").unwrap();
+        }
+        std::fs::create_dir_all(d.join("folder.epsf")).unwrap();
+        let ok = |f: &str| super::openable_original(&d.join(f).to_string_lossy()).is_ok();
+        for f in &files[..5] {
+            assert!(ok(f), "{f}");
+        }
+        assert!(!ok("comp.ecproj") && !ok("folder.epsf") && !ok("missing.epsi"));
     }
 
     /// Only regular media files reach the system opener.

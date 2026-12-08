@@ -1,0 +1,151 @@
+# Each package's nextest test count and total test time (seconds, the sum over its tests), measured on a full
+# CI run of main and checked by `cargo xtask test-budget` (xtask/src/test_budget.rs). The count may not
+# rise; the time may rise by the tolerance. Regenerate from a full run's JUnit report with
+# `cargo xtask test-budget --junit FILE --write [--report-only]`. With `report-only = true` the baseline
+# is provisional: a rise is reported, not failed.
+
+# Provisional: measured on a fork CI run of main at 8e24f384 (2026-12-07), before the slow ui-egui tests
+# move out (crypto-pick and others). Regenerate once they land, then set report-only = false. xtask's
+# count includes the budget check's own tests. Two runs of the same main commit differed by up to
+# 52 % in summed test time (ui-egui 1016 s and 1547 s), hence the 60 % tolerance.
+report-only = true
+
+[tolerance]
+runtime-percent = 60
+runtime-seconds = 10
+
+[packages.effectcraft]
+tests = 112
+seconds = 4.4
+
+[packages.effectcraft-aep]
+tests = 509
+seconds = 137.7
+
+[packages.effectcraft-automation]
+tests = 101
+seconds = 21.8
+
+[packages.effectcraft-cli]
+tests = 64
+seconds = 23.3
+
+[packages.effectcraft-color]
+tests = 26
+seconds = 0.3
+
+[packages.effectcraft-effects]
+tests = 757
+seconds = 77.0
+
+[packages.effectcraft-engine]
+tests = 1412
+seconds = 293.4
+
+[packages.effectcraft-export]
+tests = 181
+seconds = 65.6
+
+[packages.effectcraft-expr]
+tests = 176
+seconds = 55.1
+
+[packages.effectcraft-geom]
+tests = 12
+seconds = 0.2
+
+[packages.effectcraft-helper-host]
+tests = 30
+seconds = 7.3
+
+[packages.effectcraft-host]
+tests = 94
+seconds = 20.6
+
+[packages.effectcraft-interchange]
+tests = 29
+seconds = 1.2
+
+[packages.effectcraft-keyframe]
+tests = 60
+seconds = 0.8
+
+[packages.effectcraft-lottie]
+tests = 33
+seconds = 1.4
+
+[packages.effectcraft-media]
+tests = 344
+seconds = 16.1
+
+[packages.effectcraft-model]
+tests = 46
+seconds = 55.2
+
+[packages.effectcraft-path]
+tests = 71
+seconds = 2.9
+
+[packages.effectcraft-pdf]
+tests = 162
+seconds = 34.9
+
+[packages.effectcraft-plugin]
+tests = 9
+seconds = 2.1
+
+[packages.effectcraft-project]
+tests = 79
+seconds = 1.9
+
+[packages.effectcraft-psd]
+tests = 107
+seconds = 8.4
+
+[packages.effectcraft-raster]
+tests = 67
+seconds = 1.8
+
+[packages.effectcraft-render]
+tests = 497
+seconds = 59.0
+
+[packages.effectcraft-sam2]
+tests = 72
+seconds = 10.7
+
+[packages.effectcraft-script]
+tests = 179
+seconds = 44.6
+
+[packages.effectcraft-segment]
+tests = 38
+seconds = 2.5
+
+[packages.effectcraft-svg]
+tests = 89
+seconds = 23.8
+
+[packages.effectcraft-text]
+tests = 98
+seconds = 2.4
+
+[packages.effectcraft-time]
+tests = 25
+seconds = 0.3
+
+[packages.effectcraft-track]
+tests = 116
+seconds = 101.8
+
+[packages.effectcraft-ui-egui]
+tests = 1696
+seconds = 1546.8
+
+[packages.effectcraft-web]
+tests = 17
+seconds = 0.2
+
+[packages.xtask]
+tests = 78
+seconds = 1.0

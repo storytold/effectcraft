@@ -4,7 +4,8 @@
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::util::passthrough;
+use crate::{EffectSpec, col, num, p, popup, slider};
 
 /// Id of the Stereo 3D Controls effect (Layer ▸ Camera ▸ Create Stereo 3D Rig).
 pub const STEREO_CONTROLS: &str = "ec.control.stereo3d";
@@ -12,10 +13,6 @@ pub const STEREO_CONTROLS: &str = "ec.control.stereo3d";
 pub const STEREO_CONFIGURATIONS: [&str; 3] = ["Stereo Pair (Left & Right)", "Center & Right", "Center & Left"];
 /// Stereo 3D Controls ▸ Convergence Of: the zero-parallax distance.
 pub const STEREO_CONVERGENCE: [&str; 2] = ["Camera Point of Interest", "Camera Zoom Plane"];
-
-fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
-    b
-}
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>) -> EffectSpec {
     EffectSpec { id, name, category: "Expression Controls", params, render: passthrough, gpu: true, float: true }

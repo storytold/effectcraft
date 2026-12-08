@@ -151,7 +151,6 @@ Commands (CLI, MCP, control channel):
 - `appearance.useLabelColorForTabs`: Composition / Timeline tabs show the comp's label colour,
   Effect Controls / Properties the layer's
 - `appearance.cycleMaskColors`: new masks cycle through the mask colours (off: all the first)
-- `appearance.useGradients`: soft gradient on panel tab strips
 - `appearance.inWindowMenuBarMac`: on macOS, draw the menu bar inside the window instead of the
   native menu bar
 - `grids.gridStyle`, `grids.guideStyle`: lines, dashed lines or dots (grid, proportional grid,
