@@ -196,6 +196,12 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "app.commandPalette" => {
             app.dialog_state.palette_query = p.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
             app.dialog_state.palette_sel = 0;
+            app.dialog_state.palette_focus_on_open = true;
+            if app.dialog != Some(crate::Dialog::CommandPalette) {
+                app.dialog_state.palette_return_focus = ctx.memory(|m| m.focused());
+            }
+            app.dialog_state.palette_pointer =
+                app.session.prefs.appearance.quick_apply_at_pointer.then(|| ctx.pointer_hover_pos().unwrap_or_else(|| ctx.content_rect().center()));
             app.dialog = Some(crate::Dialog::CommandPalette);
             Value::Null
         }

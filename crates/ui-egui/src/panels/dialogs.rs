@@ -35,6 +35,9 @@ pub struct DialogState {
     pub solid_affect_all: bool,
     pub palette_query: String,
     pub palette_sel: usize,
+    pub palette_pointer: Option<egui::Pos2>,
+    pub palette_return_focus: Option<egui::Id>,
+    pub palette_focus_on_open: bool,
     /// Settings dialog page id (`general`, `appearance`…).
     pub settings_page: String,
     /// Settings ▸ Plug-in Library: the search field.
@@ -721,12 +724,25 @@ fn solid_params(d: &DialogState) -> Value {
     p
 }
 
-/// ⌘⇧P: fuzzy search over every command (engine + UI) and effect.
+/// Keep the compact bar and the beginning of its result list inside the app window.
+fn compact_palette_rect(screen: Rect, pointer: egui::Pos2) -> Rect {
+    let room = screen.shrink(8.0);
+    let width = room.width().clamp(0.0, 500.0);
+    let max_x = (room.max.x - width).max(room.min.x);
+    let max_y = (room.max.y - 84.0).max(room.min.y);
+    Rect::from_min_size(pos2((pointer.x - width * 0.5).clamp(room.min.x, max_x), (pointer.y - 36.0).clamp(room.min.y, max_y)), vec2(width, 32.0))
+}
+
+/// Quick Apply searches every command (engine + UI) and effect.
 fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut q = app.dialog_state.palette_query.clone();
     let mut run: Option<(String, serde_json::Value)> = None;
-    let mut close = false;
-    let items: Vec<(String, String, serde_json::Value, String)> = {
+    let pointer = app.dialog_state.palette_pointer;
+    let compact = pointer.is_some();
+    let mut focus_on_open = app.dialog_state.palette_focus_on_open;
+    let items: Vec<(String, String, serde_json::Value, String)> = if compact && q.trim().is_empty() {
+        Vec::new()
+    } else {
         let mut v: Vec<(String, String, serde_json::Value, String)> = crate::menus::menu_items(app)
             .into_iter()
             .filter(|m| m.enabled)
@@ -748,60 +764,120 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         })
         .take(14)
         .collect();
-    modal(ctx, "Command Palette", vec2(560.0, 470.0), t, |ui| {
-        let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Type a command or effect…")).desired_width(f32::INFINITY).font(Tokens::ui(14.0)));
-        // A placeholder disappears once typing starts; keep the field named for assistive input.
-        ctx.accesskit_node_builder(r.id, |node| node.set_label(tr("Type a command or effect…")));
-        // Take the keyboard when the palette opens (and if anything else takes it away), but not
-        // while the field already has it: egui's `request_focus` interrupts the IME composition,
-        // and asking on every frame cancelled the pinyin being typed, so no Chinese could be
-        // entered.
-        if !ctx.memory(|m| m.has_focus(r.id)) {
-            r.request_focus();
+    let (down, up, enter, escape) = ctx
+        .input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+    let last = matches.len().saturating_sub(1);
+    let old_sel = app.dialog_state.palette_sel.min(last);
+    let sel = if down {
+        (old_sel + 1).min(last)
+    } else if up {
+        old_sel.saturating_sub(1)
+    } else {
+        old_sel
+    };
+    let mut content = |ui: &mut egui::Ui| {
+        let mut input = |ui: &mut egui::Ui| {
+            if compact {
+                let (r, _) = ui.allocate_exact_size(vec2(16.0, 20.0), Sense::hover());
+                icons::paint(ui.painter(), r.shrink(2.0), Icon::Search, t.text_dim);
+            }
+            let r = ui.add(egui::TextEdit::singleline(&mut q).hint_text(tr("Type a command or effect…")).desired_width(f32::INFINITY).font(Tokens::ui(14.0)));
+            // A placeholder disappears once typing starts; keep the field named for assistive input.
+            ctx.accesskit_node_builder(r.id, |node| node.set_label(tr("Type a command or effect…")));
+            // In the compact palette, Tab and assistive input can move from search to results.
+            // Wait for the first visible pass of its area, then leave that focus alone.
+            if compact {
+                if focus_on_open && ui.is_visible() {
+                    r.request_focus();
+                    focus_on_open = false;
+                }
+            } else if !ctx.memory(|m| m.has_focus(r.id)) {
+                // Preserve the centred palette's focus behavior and ongoing IME composition.
+                r.request_focus();
+            }
+            app.auto.add_response("quickApply.search", &r, "Type a command or effect…");
+        };
+        if compact {
+            ui.horizontal(input);
+        } else {
+            input(ui);
         }
-        ui.add_space(8.0);
-        let sel = app.dialog_state.palette_sel.min(matches.len().saturating_sub(1));
-        for (i, (label, id, params, sc)) in matches.iter().enumerate() {
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-            let p = ui.painter();
-            if i == sel || resp.hovered() {
-                p.rect_filled(r, 4.0, if i == sel { t.row_selected } else { t.hover });
-            }
-            p.text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(12.5), t.text);
-            if !sc.is_empty() {
-                p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::menus::shortcut_text(sc), Tokens::ui(11.0), t.text_dim);
-            }
-            if resp.clicked() {
-                run = Some((id.clone(), (*params).clone()));
-            }
+        if matches.is_empty() {
+            return;
         }
-    });
-    let (down, up, enter) = ctx.input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter)));
-    if down {
-        app.dialog_state.palette_sel = (app.dialog_state.palette_sel + 1).min(matches.len().saturating_sub(1));
+        ui.add_space(if compact { 4.0 } else { 8.0 });
+        let mut rows = |ui: &mut egui::Ui| {
+            for (i, (label, id, params, sc)) in matches.iter().enumerate() {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let p = ui.painter();
+                if i == sel || resp.hovered() {
+                    p.rect_filled(r, 4.0, if i == sel { t.row_selected } else { t.hover });
+                }
+                if compact && i == sel {
+                    let marker = Rect::from_min_size(r.min + vec2(0.0, 3.0), vec2(3.0, r.height() - 6.0));
+                    p.rect_filled(marker, 1.0, t.accent);
+                }
+                p.text(pos2(r.min.x + 8.0, r.center().y), Align2::LEFT_CENTER, label, Tokens::ui(12.5), t.text);
+                if !sc.is_empty() {
+                    p.text(pos2(r.max.x - 8.0, r.center().y), Align2::RIGHT_CENTER, crate::menus::shortcut_text(sc), Tokens::ui(11.0), t.text_dim);
+                }
+                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, i == sel, label));
+                if compact {
+                    crate::widgets::focus_outline(ui, &resp, t);
+                    app.auto.add_response(&format!("quickApply.result.{i}"), &resp, label);
+                    if i == sel && sel != old_sel {
+                        ui.scroll_to_rect(r, None);
+                    }
+                }
+                if resp.clicked() {
+                    run = Some((id.clone(), (*params).clone()));
+                }
+            }
+        };
+        if compact {
+            let below = (ctx.content_rect().max.y - ui.cursor().top() - 16.0).clamp(0.0, 260.0);
+            egui::ScrollArea::vertical().max_height(below).auto_shrink([false, true]).show(ui, rows);
+        } else {
+            rows(ui);
+        }
+    };
+    if let Some(pointer) = pointer {
+        let pass = ctx.cumulative_pass_nr_for(egui::ViewportId::ROOT);
+        ctx.data_mut(|d| d.insert_temp(modal_pass_id(), pass));
+        let screen = ctx.content_rect();
+        let bar = compact_palette_rect(screen, pointer);
+        let id = egui::Id::unique("quick-apply-compact");
+        let area = egui::Area::new(id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).sense(Sense::hover()).fixed_pos(bar.min).constrain_to(screen);
+        egui::Modal::new(id)
+            .area(area)
+            .backdrop_color(Color32::TRANSPARENT)
+            .frame(egui::Frame::window(&ctx.style_of(ctx.theme())).fill(t.panel_bg).inner_margin(egui::Margin::same(6)))
+            .show(ctx, |ui| {
+                ui.set_width((bar.width() - 12.0).max(0.0));
+                content(ui);
+            });
+    } else {
+        modal(ctx, "Command Palette", vec2(560.0, 470.0), t, content);
     }
-    if up {
-        app.dialog_state.palette_sel = app.dialog_state.palette_sel.saturating_sub(1);
-    }
-    if enter && let Some((_, id, params, _)) = matches.get(app.dialog_state.palette_sel) {
+    if enter
+        && run.is_none()
+        && let Some((_, id, params, _)) = matches.get(sel)
+    {
         run = Some((id.clone(), (*params).clone()));
     }
-    if q != app.dialog_state.palette_query {
-        app.dialog_state.palette_sel = 0;
-    }
+    app.dialog_state.palette_focus_on_open = focus_on_open;
+    app.dialog_state.palette_sel = if q == app.dialog_state.palette_query { sel } else { 0 };
     app.dialog_state.palette_query = q;
-    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-        close = true;
-    }
-    if let Some((id, params)) = run {
+    if escape || run.is_some() {
         app.dialog = None;
-        if let Err(e) = crate::menus::invoke(app, ctx, &id, params) {
-            app.ui.status = e;
+        if let Some(id) = app.dialog_state.palette_return_focus.take() {
+            ctx.memory_mut(|m| m.request_focus(id));
         }
-        return;
     }
-    if close {
-        app.dialog = None;
+    if let Some((id, params)) = run
+        && let Err(e) = crate::menus::invoke(app, ctx, &id, params)
+    {
+        app.ui.status = e;
     }
 }
 
@@ -896,6 +972,43 @@ mod tests {
         ctx.memory_mut(|m| m.request_focus(egui::Id::unique("elsewhere")));
         assert!(frame_with(&mut app, &ctx, vec![]).platform_output.ime.is_none(), "the field lost the keyboard");
         assert!(frame_with(&mut app, &ctx, vec![]).platform_output.ime.is_some(), "and takes it back");
+    }
+
+    #[test]
+    fn quick_apply_uses_the_pointer_and_returns_keyboard_focus() {
+        let (mut app, ctx) = app();
+        app.session.execute("prefs.set", json!({"key": "appearance.quickApplyAtPointer", "value": true})).unwrap();
+        let pointer = pos2(450.0, 300.0);
+        let previous = egui::Id::unique("previous-keyboard-focus");
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 600.0))),
+            events: vec![egui::Event::PointerMoved(pointer)],
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(input, |ui| {
+            let ctx = ui.ctx();
+            ctx.memory_mut(|m| m.request_focus(previous));
+            crate::menus::invoke(&mut app, ctx, "app.commandPalette", json!({})).unwrap();
+            show(&mut app, ctx);
+        });
+        out.textures_delta.clear();
+        frame(&mut app, &ctx);
+        let search = app.auto.find("quickApply.search").unwrap();
+        assert_eq!(app.dialog_state.palette_pointer, Some(pointer));
+        assert!(search.rect[1] < pointer.y && pointer.y - search.rect[1] < 48.0);
+        assert!(ctx.memory(|m| m.has_focus(search.response_id.unwrap())));
+
+        app.dialog_state.palette_query = "comp".into();
+        frame(&mut app, &ctx);
+        let result = app.auto.find("quickApply.result.0").unwrap().response_id.unwrap();
+        ctx.memory_mut(|m| m.request_focus(result));
+        frame(&mut app, &ctx);
+        assert!(ctx.memory(|m| m.has_focus(result)), "drawing the palette must not steal focus from results");
+
+        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame_with(&mut app, &ctx, vec![escape]);
+        assert_eq!(app.dialog, None);
+        assert!(ctx.memory(|m| m.has_focus(previous)));
     }
 
     fn solid_item(app: &EffectcraftApp, l: u64) -> ItemId {
