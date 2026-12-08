@@ -224,21 +224,9 @@ impl Default for Placement {
 
 /// [`modal`] at `place`: a dialog that edits what is behind it keeps the canvas in view.
 pub(crate) fn modal_placed(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &Tokens, place: Placement, body: impl FnOnce(&mut egui::Ui)) {
-    modal_placed_with_scroll(ctx, title, size, t, place, egui::ScrollArea::both(), body);
-}
-
-fn modal_placed_with_scroll(
-    ctx: &egui::Context,
-    title: &str,
-    size: egui::Vec2,
-    t: &Tokens,
-    place: Placement,
-    scroll: egui::ScrollArea,
-    body: impl FnOnce(&mut egui::Ui),
-) {
     let max_height = (modal_space(ctx).y - 84.0).max(40.0);
     modal_fit_placed(ctx, title, size, t, place, |ui, _| {
-        scroll.max_height(max_height).auto_shrink([false, true]).show(ui, body);
+        egui::ScrollArea::both().max_height(max_height).auto_shrink([false, true]).show(ui, body);
     });
 }
 
@@ -474,12 +462,21 @@ fn comp_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens, exis
     let place = super::live_preview::place(app);
     let mut preview = app.dialog_state.live.on;
     let width = super::comp_settings::dialog_width(ctx);
-    // The measured dialog width includes the vertical bar. Activate horizontal scrolling only
-    // when the window has to constrain that width. The bars would otherwise change each other's
-    // available space as they appeared and disappeared at fractional UI scales.
-    let scroll = if width > modal_space(ctx).x { egui::ScrollArea::both() } else { egui::ScrollArea::vertical() };
-    modal_placed_with_scroll(ctx, "Composition Settings", vec2(width, 470.0), t, place, scroll, |ui| {
-        result = super::comp_settings::show(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, live.then_some(&mut preview));
+    let room = modal_space(ctx);
+    let max_height = (room.y - 84.0).max(40.0);
+    // The measured width includes the vertical bar. Enable horizontal scrolling only when
+    // the window constrains it so that the bars cannot trade space at fractional scales.
+    let scroll = if width > room.x { egui::ScrollArea::both() } else { egui::ScrollArea::vertical().horizontal_scroll_offset(0.0) };
+    modal_fit_placed(ctx, "Composition Settings", vec2(width, 470.0), t, place, |ui, _| {
+        // With horizontal scrolling disabled, egui inherits the parent's window-wide clip.
+        // Limit it to the dialog so the registered viewport matches the visible scroll area.
+        let clip = ui.clip_rect();
+        let body = Rect::from_x_y_ranges(ui.available_rect_before_wrap().x_range(), clip.y_range());
+        ui.set_clip_rect(clip.intersect(body));
+        scroll.max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+            result = super::comp_settings::show(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, live.then_some(&mut preview));
+        });
+        ui.set_clip_rect(clip);
     });
     app.dialog_state.live.on = preview;
     if d.preset_name.is_some() {
