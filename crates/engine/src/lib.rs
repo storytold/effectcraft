@@ -235,6 +235,13 @@ pub struct Session {
     /// The last physical-memory reading (Settings ▸ Memory & CPU budgets); `None` = unknown
     /// (headless sessions don't query it, see [`Session::memory_tick`]).
     pub sys_memory: Option<sysinfo::SysMemory>,
+    /// The most this process could commit at the last memory reading (Windows,
+    /// [`sysinfo::commit_ceiling`]): the process limits and the caches' budget are kept under it
+    /// ([`Session::process_limits`], #4406). `None` = unknown (other systems).
+    pub commit_ceiling: Option<u64>,
+    /// The process limits ([`Session::process_limits`]) last applied to the memory accountant
+    /// ([`Session::apply_cache_budgets`]); `None` while none were.
+    pub applied_process_limits: Option<(u64, u64)>,
     /// The system is in a low-memory episode (the cache budgets stay reduced until it ends, see
     /// [`sysinfo::SysMemory::still_low`] and [`Session::memory_budget`]).
     pub memory_low: bool,
@@ -407,6 +414,8 @@ impl Default for Session {
             library: Default::default(),
             script_ui: scriptui::ScriptUi::default(),
             sys_memory: None,
+            commit_ceiling: None,
+            applied_process_limits: None,
             memory_low: false,
             footage_cap: None,
             key_move: None,

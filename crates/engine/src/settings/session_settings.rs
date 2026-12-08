@@ -128,7 +128,7 @@ impl Session {
         // preview shows next. On Windows both stay under what the process can still commit
         // (#4406), and so does the caches' budget: a page file smaller than the RAM would
         // otherwise let a render fill the caches until an allocation aborts it.
-        let limits = self.prefs.process_limits(self.sys_memory).map(|l| crate::sysinfo::fit_commit(l, crate::sysinfo::commit_ceiling()));
+        let limits = self.process_limits();
         let budget = match limits {
             Some((purge_at, _)) => b.bytes.min(usize::try_from(purge_at).unwrap_or(usize::MAX)),
             None => b.bytes,
@@ -142,6 +142,15 @@ impl Session {
         if let Some((purge_at, hard_at)) = limits {
             accountant.set_process_memory(crate::sysinfo::process_memory, purge_at, hard_at);
         }
+        self.applied_process_limits = limits;
+    }
+
+    /// The limits on the process's measured memory for the last memory reading
+    /// ([`crate::prefs::Prefs::process_limits`]), kept under the commit ceiling of that reading
+    /// when it is known ([`crate::sysinfo::fit_commit`], #4406); `None` while the installed RAM
+    /// is unknown.
+    pub fn process_limits(&self) -> Option<(u64, u64)> {
+        self.prefs.process_limits(self.sys_memory).map(|l| crate::sysinfo::fit_commit(l, self.commit_ceiling))
     }
 
     /// What each of an export's two layer caches (one per compositor) may hold (#3941): the
@@ -170,13 +179,28 @@ impl Session {
     pub fn memory_tick(&mut self) -> crate::prefs::MemoryBudget {
         self.poll_disk_space();
         let reading = self.memory_watch.latest();
+        // (read with the reading: the next one, started below, records its own)
+        let ceiling = crate::sysinfo::commit_ceiling();
         self.memory_watch.poll();
-        self.take_memory_reading(reading)
+        self.take_memory_reading_with_ceiling(reading, ceiling)
     }
 
-    /// [`Session::memory_tick`] with the memory reading taken (`None`: no new one).
+    /// [`Session::memory_tick`] with the memory reading taken (`None`: no new one), with the
+    /// commit ceiling the last reading recorded ([`crate::sysinfo::commit_ceiling`]).
     pub fn take_memory_reading(&mut self, reading: Option<crate::sysinfo::SysMemory>) -> crate::prefs::MemoryBudget {
+        self.take_memory_reading_with_ceiling(reading, crate::sysinfo::commit_ceiling())
+    }
+
+    /// [`Session::take_memory_reading`] with the commit ceiling of the reading (`None`: unknown;
+    /// without a new reading the last one's stays). A ceiling that changes the process limits
+    /// re-applies them and the caches' budget capped at them, even when the RAM-based budget
+    /// stays the same (#4406).
+    pub fn take_memory_reading_with_ceiling(&mut self, reading: Option<crate::sysinfo::SysMemory>, ceiling: Option<u64>) -> crate::prefs::MemoryBudget {
         let before = self.memory_budget();
+        let limits_before = self.process_limits();
+        if reading.is_some() {
+            self.commit_ceiling = ceiling;
+        }
         self.sys_memory = reading.or(self.sys_memory);
         self.memory_low = self.sys_memory.is_some_and(|m| m.still_low(self.memory_low));
         let after = self.memory_budget();
@@ -190,6 +214,9 @@ impl Session {
             if after.reduced && !before.reduced {
                 self.toast("The system is low on memory: cache sizes were reduced");
             }
+        } else if self.process_limits() != limits_before {
+            // (the frontends' preview caps follow the RAM-based budget, which stayed the same)
+            self.apply_cache_budgets();
         }
         after
     }

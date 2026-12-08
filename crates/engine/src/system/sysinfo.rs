@@ -174,8 +174,19 @@ pub fn process_memory() -> Option<u64> {
 
 /// The most this process could commit at the last memory reading on Windows ([`memory`]): what
 /// it had committed plus the system's free commit (commit limit minus commit charge), in bytes;
-/// 0 until read and on other systems.
+/// 0 until read, when the last reading couldn't tell, and on other systems.
 static COMMIT_CEILING: AtomicU64 = AtomicU64::new(0);
+
+/// The commit ceiling ([`commit_ceiling`]) from the system's free commit (`free_commit`) and this
+/// process's commit read just before (`committed_before`) and just after (`committed_after`) it.
+/// The two can't be read at one moment (on Windows the free commit comes from PowerShell, about a
+/// second), and commit the process gained in between is counted twice when the later reading is
+/// used: once in its own commit, once more in the free commit read before it was taken. The
+/// smaller of the two readings counts no more than the process had when the free commit was
+/// read, whether it grew or shrank meanwhile (not when it dipped below both and grew back).
+pub fn commit_ceiling_of(committed_before: u64, free_commit: u64, committed_after: u64) -> u64 {
+    committed_before.min(committed_after).saturating_add(free_commit)
+}
 
 /// The most this process could commit at the last memory reading (#4406), Windows only: a page
 /// file smaller than the RAM puts the commit limit below what the RAM-based limits allow, and an
@@ -212,6 +223,9 @@ pub fn memory() -> Option<SysMemory> {
     }
     #[cfg(target_os = "windows")]
     {
+        // (the process's commit on both sides of the query: see `commit_ceiling_of`)
+        let committed = || memory_stats::memory_stats().and_then(|m| u64::try_from(m.virtual_mem).ok());
+        let before = committed();
         let text = run(
             "powershell",
             &[
@@ -220,12 +234,16 @@ pub fn memory() -> Option<SysMemory> {
                 "$o=Get-CimInstance Win32_OperatingSystem; \"$($o.TotalVisibleMemorySize) $($o.FreePhysicalMemory) $($o.FreeVirtualMemory)\"",
             ],
         )?;
+        let after = committed();
         let mut it = text.split_whitespace().filter_map(|v| v.parse::<u64>().ok());
         let (total, available) = (it.next()? * 1024, it.next()? * 1024);
-        if let (Some(free_commit), Some(m)) = (it.next(), memory_stats::memory_stats()) {
-            let committed = u64::try_from(m.virtual_mem).unwrap_or(0);
-            COMMIT_CEILING.store(committed.saturating_add(free_commit.saturating_mul(1024)), Ordering::Relaxed);
-        }
+        // A reading that can't tell the ceiling clears the last one: a stale value is worse
+        // than none.
+        let ceiling = match (before, it.next(), after) {
+            (Some(before), Some(free_commit), Some(after)) => commit_ceiling_of(before, free_commit.saturating_mul(1024), after),
+            _ => 0,
+        };
+        COMMIT_CEILING.store(ceiling, Ordering::Relaxed);
         return Some(SysMemory { total, available });
     }
     #[allow(unreachable_code)]
@@ -445,6 +463,27 @@ mod tests {
         w.poll_with("ec-test", || None);
         wait();
         assert_eq!(w.latest(), None);
+    }
+
+    /// #4406 review: the process's commit and the system's free commit are read a second apart;
+    /// commit the process gained or gave back in between never makes the ceiling higher than
+    /// what the process could commit when the free commit was read.
+    #[test]
+    fn commit_taken_during_the_reading_never_raises_the_ceiling() {
+        const GB: u64 = 1 << 30;
+        // The system's commit limit less what the other programs commit: the true ceiling.
+        let ceiling = 40 * GB;
+        // (this process's commit before the query, when the free commit is read, and after it)
+        for (before, during, after) in
+            [(10 * GB, 10 * GB, 10 * GB), (10 * GB, 14 * GB, 18 * GB), (10 * GB, 10 * GB, 18 * GB), (18 * GB, 14 * GB, 10 * GB), (10 * GB, 18 * GB, 12 * GB)]
+        {
+            let free = ceiling - during;
+            let got = commit_ceiling_of(before, free, after);
+            assert!(got <= ceiling, "{before}/{during}/{after}: {got} over {ceiling}");
+            // (only by what it changed meanwhile under the true one)
+            assert!(got >= ceiling - before.abs_diff(during).max(after.abs_diff(during)), "{before}/{during}/{after}: {got}");
+        }
+        assert_eq!(commit_ceiling_of(10 * GB, 30 * GB, 10 * GB), ceiling, "steady: exact");
     }
 
     #[test]

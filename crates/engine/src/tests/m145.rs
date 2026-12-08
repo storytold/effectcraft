@@ -936,3 +936,84 @@ fn the_process_limits_fit_the_commit_ceiling() {
     assert_eq!(hard, 4 * GB, "at least 1 GB under it");
     assert!(purge < hard);
 }
+
+/// A 64 GB machine's memory reading, whose RAM-based budget and process limits stay the same
+/// whatever commit ceiling comes with it.
+fn commit_test_reading() -> crate::sysinfo::SysMemory {
+    crate::sysinfo::SysMemory { total: 64 << 30, available: 48 << 30 }
+}
+
+/// #4406 review: a reading whose commit ceiling moved (the page file shrank or grew, other
+/// programs committed more) re-applies the process limits fitted to it, although the RAM-based
+/// budget stays the same; a reading that doesn't come keeps the last ceiling.
+#[test]
+fn a_changed_commit_ceiling_reapplies_the_process_limits() {
+    const GB: u64 = 1 << 30;
+    let reading = commit_test_reading();
+    let mut s = Session::default();
+    let budget = s.take_memory_reading_with_ceiling(Some(reading), None);
+    let ram_limits = s.prefs.process_limits(Some(reading)).expect("RAM known");
+    assert_eq!(s.applied_process_limits, Some(ram_limits));
+    let revision = s.prefs_revision;
+
+    let mut last = ram_limits;
+    for ceiling in [40 * GB, 24 * GB, 32 * GB] {
+        assert_eq!(s.take_memory_reading_with_ceiling(Some(reading), Some(ceiling)), budget, "{ceiling}: the RAM-based budget stays");
+        let (purge, hard) = s.applied_process_limits.expect("applied");
+        assert!(hard < ceiling && purge < hard, "{ceiling}: within it, got {purge}/{hard}");
+        assert!(hard < ram_limits.1, "{ceiling}: below what the RAM allows");
+        assert_ne!((purge, hard), last, "{ceiling}: re-applied for the new ceiling");
+        assert_eq!(s.applied_process_limits, s.process_limits());
+        last = (purge, hard);
+    }
+    assert_eq!(s.prefs_revision, revision, "the frontends' caps follow the RAM-based budget, which stayed");
+
+    // No new reading: the last ceiling stays in force.
+    s.take_memory_reading_with_ceiling(None, None);
+    assert_eq!(s.applied_process_limits, Some(last));
+    assert_eq!(s.commit_ceiling, Some(32 * GB));
+}
+
+/// #4406 review: a reading without a commit ceiling (Linux, macOS, a Windows reading that
+/// couldn't tell) keeps the limits of the installed RAM, as before the ceiling existed, also
+/// after a reading that had one; on other systems than Windows no reading has one.
+#[test]
+fn an_unknown_commit_ceiling_keeps_the_ram_limits() {
+    const GB: u64 = 1 << 30;
+    let reading = commit_test_reading();
+    let ram_limits = crate::prefs::Prefs::default().process_limits(Some(reading));
+    let mut s = Session::default();
+    s.take_memory_reading_with_ceiling(Some(reading), None);
+    assert_eq!(s.applied_process_limits, ram_limits);
+    assert_eq!(s.commit_ceiling, None);
+
+    s.take_memory_reading_with_ceiling(Some(reading), Some(24 * GB));
+    assert_ne!(s.applied_process_limits, ram_limits, "a binding ceiling applied");
+    s.take_memory_reading_with_ceiling(Some(reading), None);
+    assert_eq!(s.applied_process_limits, ram_limits, "unknown again: the RAM's limits");
+
+    if !cfg!(target_os = "windows") {
+        assert_eq!(crate::sysinfo::commit_ceiling(), None);
+        let mut s = Session::default();
+        s.take_memory_reading(Some(reading));
+        assert_eq!(s.applied_process_limits, ram_limits, "the reading of this system");
+    }
+}
+
+/// #4406 review: a commit ceiling above what the installed RAM allows binds nothing: the RAM's
+/// limits stay in force, and a reading that moves it changes nothing.
+#[test]
+fn a_nonbinding_commit_ceiling_changes_nothing() {
+    const GB: u64 = 1 << 30;
+    let reading = commit_test_reading();
+    let ram_limits = crate::prefs::Prefs::default().process_limits(Some(reading));
+    let mut s = Session::default();
+    let budget = s.take_memory_reading_with_ceiling(Some(reading), None);
+    let revision = s.prefs_revision;
+    for ceiling in [200 * GB, 300 * GB, 120 * GB] {
+        assert_eq!(s.take_memory_reading_with_ceiling(Some(reading), Some(ceiling)), budget);
+        assert_eq!(s.applied_process_limits, ram_limits, "{ceiling}");
+        assert_eq!(s.process_limits(), ram_limits, "{ceiling}");
+    }
+    assert_eq!(s.prefs_revision, revision);
+}
