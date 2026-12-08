@@ -457,6 +457,54 @@ fn an_axis_key_pressed_during_a_layer_drag_keeps_it_on_that_arrow_s_axis() {
     }
 }
 
+/// The input of the frame a layer drag starts in can bring the pointer's move past the drag
+/// distance and then an axis key. The key keeps that drag on its axis too and runs no shortcut (Y
+/// would pick the Pan Behind tool, whose drag moves the anchor point instead). Breaks if the
+/// shortcuts look for a running layer drag before the viewer has started it in that frame.
+#[test]
+fn an_axis_key_that_arrives_after_the_move_that_starts_the_drag_keeps_it_on_its_axis() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    for (key, moved) in [(egui::Key::Y, 1), (egui::Key::Z, 2)] {
+        h.state_mut().ui.tool = Tool::Selection;
+        settle(&mut h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let (p0, a0) = (transform(&mut h, solid, "position"), transform(&mut h, solid, "anchor"));
+        // The first of the eight moves (12 points) is past the drag distance: the drag starts in
+        // its frame, whose input then has the key.
+        drag_with_keys(&mut h, from, from + egui::vec2(80.0, 50.0), &[(1, key, true)]);
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{key:?} ran no shortcut in the drag's first frame");
+        assert_eq!(transform(&mut h, solid, "anchor"), a0, "{key:?}: the anchor point stays");
+        let p1 = transform(&mut h, solid, "position");
+        for i in 0..3 {
+            if i == moved {
+                assert!((p1[i] - p0[i]).abs() > 1.0, "{key:?} moved the layer along world axis {i}: {p0:?} -> {p1:?}");
+            } else {
+                assert!((p1[i] - p0[i]).abs() < 1e-6, "{key:?} left world axis {i} alone: {p0:?} -> {p1:?}");
+            }
+        }
+    }
+}
+
+/// Y pressed while the button is held still on a layer, so no drag starts, still picks its tool:
+/// a key held back until the viewer has had its frame runs its shortcut then. Breaks if a key held
+/// back that way is dropped.
+#[test]
+fn an_axis_key_with_the_button_held_still_runs_its_shortcut() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    settle(&mut h);
+    let at = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y picked its tool with the button held");
+    h.event(egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
 /// In a comp with no 3D layer, X, Y and Z pressed during a layer drag do what they do outside a
 /// drag: the drag stays free and the key's shortcut runs.
 #[test]
