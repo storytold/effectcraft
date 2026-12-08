@@ -75,10 +75,63 @@ fn true_small_caps_and_superscripts_with_faux_fallback() {
 }
 
 #[test]
-fn tracking_adds_a_thousandth_em_per_cluster() {
-    let kern = measure("AVAVAV", &st(100.0));
-    let tracked = measure("AVAVAV", &TextStyle { tracking: 100.0, ..st(100.0) });
-    assert!((tracked - kern - 6.0 * 10.0).abs() < 0.5, "{tracked} {kern}");
+fn tracking_adds_a_thousandth_em_between_clusters() {
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 100.0, ..base.clone() };
+    let kern = measure("AVAVAV", &base);
+    let tracked = measure("AVAVAV", &spaced);
+    assert!((tracked - kern - 5.0 * 10.0).abs() < 0.5, "{tracked} {kern}");
+    assert!((measure("A", &spaced) - measure("A", &base)).abs() < 0.01);
+}
+
+#[test]
+fn tracking_keeps_the_rightmost_glyph_at_the_alignment_anchor() {
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 100.0, ..base.clone() };
+    let p = ParagraphStyle { align: Align::Right, ..Default::default() };
+    for text in ["AVAVAV", "אבגדה", "AV אבג"] {
+        let plain = layout_uncached(text, &base, &p);
+        let tracked = layout_uncached(text, &spaced, &p);
+        let a = plain.glyphs.last().unwrap();
+        let b = tracked.glyphs.last().unwrap();
+        assert_eq!(a.cluster, b.cluster);
+        assert!((a.x - b.x).abs() < 0.01, "{text}: {}", a.x - b.x);
+    }
+}
+
+#[test]
+fn terminal_tracking_does_not_move_to_a_different_bidi_style_run() {
+    // The first Hebrew cluster is visually last, but the logical last cluster has no tracking.
+    let text = "I אבג";
+    let rightmost = "I ".len();
+    let next = "I א".len();
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 300.0, ..base.clone() };
+    let runs = |em: TextStyle| [(0..rightmost, base.clone()), (rightmost..next, em), (next..text.len(), base.clone())];
+    let plain = layout_rich_uncached(text, &runs(base.clone()), &[ParagraphStyle::default()]);
+    for every_line in [false, true] {
+        let p = ParagraphStyle { width: Some(plain.lines[0].width + 2.0), every_line, ..Default::default() };
+        let tracked = layout_rich_uncached(text, &runs(spaced.clone()), &[p]);
+        assert_eq!(tracked.lines.len(), 1);
+        assert_eq!(tracked.glyphs.last().unwrap().cluster, rightmost);
+        for (a, b) in plain.glyphs.iter().zip(&tracked.glyphs) {
+            assert_eq!(a.cluster, b.cluster);
+            assert!((a.x - b.x).abs() < 0.01, "extra gap before cluster {}", b.cluster);
+        }
+    }
+}
+
+#[test]
+fn tracking_does_not_wrap_a_line_that_fits_without_a_trailing_step() {
+    let spaced = TextStyle { tracking: 100.0, ..st(100.0) };
+    let width = measure("II II", &spaced) + 2.0;
+    for every_line in [false, true] {
+        let p = ParagraphStyle { width: Some(width), align: Align::Right, every_line, ..Default::default() };
+        let text = "II II II II";
+        let result = layout_uncached(text, &spaced, &p);
+        let lines: Vec<_> = result.lines.iter().map(|l| text[l.range.clone()].trim()).collect();
+        assert_eq!(lines, ["II II", "II II"]);
+    }
 }
 
 #[test]
