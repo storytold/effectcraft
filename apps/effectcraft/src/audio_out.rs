@@ -48,22 +48,48 @@ pub struct CpalOut {
     thread: Option<JoinHandle<()>>,
 }
 
-/// Names of the output devices (Settings ▸ Audio).
-pub fn devices() -> Vec<String> {
-    let host = cpal::default_host();
+/// Include the backend identifier in the stored label so identical device names remain selectable.
+fn output_devices(host: &cpal::Host) -> Vec<(String, cpal::DeviceDescription, cpal::Device)> {
     #[allow(deprecated)]
-    host.output_devices().map(|d| d.filter_map(|d| d.description().map(|desc| desc.name().to_owned()).ok()).collect()).unwrap_or_default()
+    host.output_devices()
+        .into_iter()
+        .flatten()
+        .filter_map(|device| {
+            let description = device.description().ok()?;
+            let label = match device.id() {
+                Ok(id) => format!("{} ({id})", description.name()),
+                Err(_) => description.name().to_owned(),
+            };
+            Some((label, description, device))
+        })
+        .collect()
 }
 
-/// The named output device, or the default one.
-fn device(name: &str) -> Option<cpal::Device> {
+pub fn devices() -> Vec<String> {
+    output_devices(&cpal::default_host()).into_iter().map(|(label, _, _)| label).collect()
+}
+
+/// Older preferences contain an ALSA PCM id, a card name, or the full description.
+fn legacy_name_matches(saved: &str, name: &str, driver: Option<&str>) -> bool {
+    driver == Some(saved) || name == saved || name.split_once(", ").is_some_and(|(card, _)| card == saved)
+}
+
+fn device(saved: &str) -> Option<cpal::Device> {
     let host = cpal::default_host();
-    if !name.is_empty() {
-        #[allow(deprecated)]
-        let found = host.output_devices().ok().and_then(|mut d| d.find(|d| d.description().map(|desc| desc.name().to_owned()).ok().as_deref() == Some(name)));
-        if found.is_some() {
-            return found;
+    if !saved.is_empty() {
+        let mut devices = output_devices(&host);
+        let selected = devices
+            .iter()
+            .position(|(label, _, _)| label == saved)
+            .or_else(|| {
+                let (_, id) = saved.strip_suffix(')')?.rsplit_once(" (")?;
+                devices.iter().position(|(_, _, dev)| dev.id().is_ok_and(|current| current.to_string() == id))
+            })
+            .or_else(|| devices.iter().position(|(_, desc, _)| legacy_name_matches(saved, desc.name(), desc.driver())));
+        if let Some(index) = selected {
+            return Some(devices.swap_remove(index).2);
         }
+        log::warn!("saved audio output '{saved}' is unavailable; using the default device");
     }
     host.default_output_device()
 }
@@ -168,6 +194,7 @@ impl AudioDevice for CpalOut {
                 let build = |cfg: &cpal::StreamConfig| match sup.sample_format() {
                     cpal::SampleFormat::F32 => run::<f32>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::I16 => run::<i16>(&dev, cfg, feed.clone(), latency.clone(), map),
+                    cpal::SampleFormat::U8 => run::<u8>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::U16 => run::<u16>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::I32 => run::<i32>(&dev, cfg, feed.clone(), latency.clone(), map),
                     cpal::SampleFormat::I24 => run::<cpal::I24>(&dev, cfg, feed.clone(), latency.clone(), map),
@@ -228,6 +255,14 @@ impl Drop for CpalOut {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_alsa_choices_match_the_card_or_pcm_id() {
+        let description = "PCH, Headphones";
+        assert!(legacy_name_matches("PCH", description, Some("hw:0")));
+        assert!(legacy_name_matches("hw:0", description, Some("hw:0")));
+        assert!(!legacy_name_matches("hw:1", description, Some("hw:0")));
+    }
 
     #[test]
     fn wait_to_play_returns_once_the_feeder_has_samples() {
