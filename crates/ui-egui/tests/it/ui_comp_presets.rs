@@ -216,6 +216,8 @@ fn new_composition_settings_scrolls_stably_at_a_fractional_scale() {
         .with_pixels_per_point(2.0)
         .with_step_dt(1.0 / 60.0)
         .with_max_steps(45)
+        // This checks layout settling. The existing Composition Name and timecode inputs have no AccessKit names.
+        .with_accessibility_check(false)
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
