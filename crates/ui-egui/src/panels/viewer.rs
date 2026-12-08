@@ -921,7 +921,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             ui.separator();
         }
         if context_layers.is_empty() {
-            ui.label(crate::i18n::tr("No unlocked layer selected"));
+            super::timeline::new_layer_menu(ui, &mut app.auto, "viewer.context", &[], &mut context_actions);
         } else {
             let caps = context_layers.iter().filter_map(|id| comp.layer(effectcraft_engine::project::LayerId(*id))).fold(
                 super::timeline::LayerMenuCaps::default(),
@@ -947,6 +947,44 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
             context_actions.push(("comp.settings".to_owned(), serde_json::json!({"comp": cid.0})));
             ui.close();
         }
+        let params = serde_json::json!({"comp": cid.0});
+        for (key, label, command) in [
+            ("essentialGraphics", "Open in Essential Graphics", "comp.openInEssentialGraphics"),
+            ("revealComp", "Reveal Composition in Project", "comp.revealInProject"),
+        ] {
+            let response = ui.button(crate::i18n::context_item(command, &params, label));
+            app.auto.add(&format!("viewer.context.{key}"), response.rect, label);
+            if response.clicked() {
+                context_actions.push((command.into(), params.clone()));
+                ui.close();
+            }
+        }
+        ui.menu_button(crate::i18n::tr("Preview"), |ui| {
+            let params = serde_json::json!({});
+            if ui.button(crate::i18n::context_item("playback.toggle", &params, "Play Current Preview")).clicked() {
+                context_actions.push(("playback.toggle".into(), params.clone()));
+                ui.close();
+            }
+            for (command, label, checked) in [
+                ("playback.cacheWhenIdle", "Cache Frames When Idle", app.ui.cache_when_idle),
+                ("playback.audio", "Audio", app.session.prefs.preview.active().include_audio),
+            ] {
+                if ui.selectable_label(checked, crate::i18n::context_item(command, &params, label)).clicked() {
+                    context_actions.push((command.into(), params.clone()));
+                    ui.close();
+                }
+            }
+        });
+        ui.menu_button(crate::i18n::tr("Switch View Layout"), |ui| {
+            for (views, label) in [(1, "1 View"), (2, "2 Views"), (4, "4 Views")] {
+                let params = serde_json::json!({"views": views});
+                let text = crate::i18n::context_item("view.layout", &params, label);
+                if ui.selectable_label(app.session.state.view_layout.max(1) == views, text).clicked() {
+                    context_actions.push(("view.layout".into(), params));
+                    ui.close();
+                }
+            }
+        });
     });
     for (id, params) in context_actions {
         if let Err(e) = crate::menus::invoke(app, &ctx, &id, params) {
