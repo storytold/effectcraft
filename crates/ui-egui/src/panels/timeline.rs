@@ -5798,6 +5798,8 @@ pub(crate) struct LayerMenuCaps {
     pub text: bool,
     /// The layer has a source item to reveal in the Project panel.
     pub source: bool,
+    /// A single unlocked footage layer with known image bounds.
+    pub fit_mask: bool,
 }
 
 impl LayerMenuCaps {
@@ -5806,6 +5808,10 @@ impl LayerMenuCaps {
             vector: vector_footage_layer(project, layer),
             text: matches!(layer.source, LayerSource::Text),
             source: layer.source.item().is_some_and(|item| project.item(item).is_some()),
+            fit_mask: !layer.switches.locked && matches!(layer.source, LayerSource::Footage { .. }) && {
+                let (w, h) = effectcraft_engine::render::source_size(project, layer);
+                w > 0 && h > 0
+            },
         }
     }
 }
@@ -5879,6 +5885,9 @@ pub(crate) fn layer_menu(
     ui.separator();
     ui.menu_button(crate::i18n::tr("Masks"), |ui| {
         item(ui, "New Mask", "layer.addMask", json!({"layer": id}));
+        if layers.len() == 1 && caps.fit_mask {
+            item(ui, "Fit Ellipse Mask to Layer", "layer.addMask", json!({"layer": id, "shape": "ellipse", "fitToLayer": true}));
+        }
     });
     ui.menu_button(crate::i18n::tr("Transform"), |ui| {
         item(ui, "Reset", "layer.transform", json!({"layers": layers, "op": "reset"}));

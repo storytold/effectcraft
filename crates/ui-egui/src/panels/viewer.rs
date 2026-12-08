@@ -930,6 +930,7 @@ fn phase_menu(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &m
                     caps.vector |= c.vector;
                     caps.text |= c.text;
                     caps.source |= c.source;
+                    caps.fit_mask |= c.fit_mask;
                     caps
                 },
             );
