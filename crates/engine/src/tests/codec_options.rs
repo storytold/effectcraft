@@ -219,3 +219,25 @@ fn append_bit_depth_follows_the_exr_bit_depth() {
         assert!(outs.iter().all(|(_, p)| p.contains(tag)), "{depth:?}: {outs:?}");
     }
 }
+
+#[test]
+fn fast_start_is_an_mp4_output_opt_in() {
+    let mut s = session();
+    let item = s.execute("renderQueue.add", json!({"format": "h264"})).unwrap()["item"].clone();
+    assert!(!s.project.render_queue[0].output.fast_start);
+    assert!(s.execute("renderQueue.setOutputModule", json!({"item": item, "fastStart": "yes"})).is_err());
+
+    let enabled = s.execute("renderQueue.setOutputModule", json!({"item": item, "fastStart": true})).unwrap();
+    assert_eq!(enabled["output"]["fast_start"], true);
+    assert!(s.execute("renderQueue.setOutputModule", json!({"item": item, "output": "/out/local.mov", "fastStart": true})).is_err());
+    assert!(s.execute("renderQueue.setOutputModule", json!({"item": item, "format": "webm", "fastStart": true})).is_err());
+    assert!(s.project.render_queue[0].output.fast_start);
+
+    s.execute("renderQueue.setOutputModule", json!({"item": item, "format": "webm"})).unwrap();
+    s.execute("renderQueue.setOutputModule", json!({"item": item, "format": "h264"})).unwrap();
+    assert!(!s.project.render_queue[0].output.fast_start);
+    s.execute("renderQueue.setOutputModule", json!({"item": item, "format": "prores"})).unwrap();
+    s.execute("renderQueue.setOutputModule", json!({"item": item, "output": "/out/web.mp4", "fastStart": true})).unwrap();
+    assert!(s.project.render_queue[0].output.fast_start);
+    assert_eq!(s.project.render_queue[0].output.format, OutputFormat::H264);
+}

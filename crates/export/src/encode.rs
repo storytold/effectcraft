@@ -402,7 +402,8 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     st.advance(first_end)?;
 
     let path = job.place(job.path, 1);
-    let mut file = job.timed(Stage::Write, || if brand == Brand::Mp4 { job.create_readable(&path) } else { job.create(&path) })?;
+    let fast_start = brand == Brand::Mp4 && job.output.fast_start;
+    let mut file = job.timed(Stage::Write, || if fast_start { job.create_readable(&path) } else { job.create(&path) })?;
     let opts = WriterOptions::new(brand);
     let movie_ts = opts.movie_timescale.max(1) as i128;
     let t = Instant::now();
@@ -504,10 +505,9 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
         audio_step(job, &mut mux, *at, || Ok(e.flush().into_iter().map(|au| (au, 1024)).collect()))?;
     }
     let t = Instant::now();
-    // An MP4 puts its index (`moov`) in front of the media data, so a browser, a social-media
-    // upload or a chat app can start playing before the whole file is there. A MOV (ProRes,
-    // uncompressed) is edited rather than streamed and can be many times larger: it keeps the index last.
-    let finished = if brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() };
+    // Fast Start puts the index first for progressive playback. Other exports append the
+    // index and avoid reading and rewriting their completed media data.
+    let finished = if fast_start { mux.finish_faststart() } else { mux.finish() };
     let finished = finished.map_err(mux_err).and_then(|out| out.flush().map_err(mux_err));
     job.add_time(Stage::Write, t);
     finished?;

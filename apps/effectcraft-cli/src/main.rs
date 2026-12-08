@@ -119,13 +119,14 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
          [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
          [--jpeg-quality N] [--bitrate KBPS] [--prores PROFILE] [--audio auto|on|off]
          [--profile main|main10] [--level auto|4.1] [--rate-control bitrate|quality] [--video-quality N]
-         [--keyint FRAMES] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
+         [--keyint FRAMES] [--fast-start] [--webm-codec vp9|av1] [--audio-bitrate KBPS] [--opus-app audio|voice]
          [--exr-compression C] [--exr-depth half|float] | --queue
                                            (formats h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff;
                                            --profile..--keyint: HEVC / AV1, --audio-bitrate/--opus-app: WebM Opus;
                                            --exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab
                                            (default zip; pxr24 on float, b44/b44a on half and dwaa/dwab are lossy),
                                            --exr-depth (default float): OpenEXR)
+                                           --fast-start: put the MP4 playback index first for web delivery
                                            a relative --out is relative to the working directory
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
@@ -232,6 +233,7 @@ const FLAGS: &[&str] = &[
     "--flat",
     "--transparent",
     "--work-area",
+    "--fast-start",
     "--queue",
     "--ops",
     "--roto",
@@ -1014,6 +1016,9 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if args.opt("--bridge").is_some() {
         return usage_err("render runs headless; use `exec renderQueue.add` / `renderQueue.render` with --bridge");
     }
+    if args.flag("--queue") && args.flag("--fast-start") {
+        return usage_err("render: set Fast Start on each output module when rendering --queue");
+    }
     let mut s = session(args)?;
     if let Some(gpu) = &s.accel {
         note!("GPU adapter: {}", gpu.name());
@@ -1029,7 +1034,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     if !args.flag("--queue") {
         let Some(out) = args.opt("--out") else { return usage_err("render: --out FILE is required (or --queue)") };
         let out = &from_cwd(out)?;
-        let mut p = json!({"output": out});
+        let mut p = json!({"output": out, "fastStart": args.flag("--fast-start")});
         if let Some(c) = args.opt("--comp") {
             p["comp"] = json!(c);
         }

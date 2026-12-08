@@ -74,7 +74,7 @@ fn settings() -> RenderSettings {
 fn mp4_formats_exported_to_memory_have_the_index_first() {
     let (p, cid) = project(None);
     for format in [OutputFormat::H264, OutputFormat::Hevc, OutputFormat::Av1] {
-        let om = OutputModule::for_format(format);
+        let om = OutputModule { fast_start: true, ..OutputModule::for_format(format) };
         let files: Arc<Mutex<Vec<Vec<u8>>>> = Default::default();
         let received = files.clone();
         let sink: Box<Sink> = Box::new(move |_: &str, data: Vec<u8>| received.lock().unwrap().push(data));
@@ -105,7 +105,7 @@ fn h264_mp4_written_to_disk_with_audio_has_the_index_first() {
     let wav = dir.join("tone.wav");
     write_tone(&wav, 2.0);
     let (p, cid) = project(Some(&wav));
-    let om = OutputModule { audio: AudioOutput::On, ..OutputModule::for_format(OutputFormat::H264) };
+    let om = OutputModule { audio: AudioOutput::On, fast_start: true, ..OutputModule::for_format(OutputFormat::H264) };
     let path = dir.join("with-audio.mp4").to_string_lossy().to_string();
     let pool = MediaPool::new();
     let settings = settings();
@@ -129,16 +129,25 @@ fn h264_mp4_written_to_disk_with_audio_has_the_index_first() {
     assert_fast_start(&bytes, report.frames as usize, true, true);
 }
 
-/// Only an MP4 reads its output back (to put the index first): a MOV overwrites an existing
-/// file that allows writing but not reading, as before.
 #[cfg(unix)]
 #[test]
 fn mov_overwrites_an_existing_write_only_file() {
+    export_to_write_only_file(OutputFormat::ProRes);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_mp4_overwrites_an_existing_write_only_file_with_the_index_last() {
+    export_to_write_only_file(OutputFormat::H264);
+}
+
+#[cfg(unix)]
+fn export_to_write_only_file(format: OutputFormat) {
     use std::os::unix::fs::PermissionsExt;
-    let dir = out_dir("mp4_faststart_write_only");
+    let dir = out_dir(&format!("write_only_{}", format.extension()));
     let (p, cid) = project(None);
-    let om = OutputModule::for_format(OutputFormat::ProRes);
-    let path = dir.join("write-only.mov").to_string_lossy().to_string();
+    let om = OutputModule::for_format(format);
+    let path = dir.join(format!("write-only.{}", format.extension())).to_string_lossy().to_string();
     std::fs::write(&path, b"old").expect("existing file");
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o200)).expect("chmod");
     if std::fs::File::open(&path).is_ok() {
@@ -160,6 +169,13 @@ fn mov_overwrites_an_existing_write_only_file() {
         nested_switches: true,
     };
     let report = export(&job, &mut |_| true).expect("export onto a write-only file");
+    assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o200);
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).expect("chmod");
-    assert_eq!(std::fs::metadata(&path).expect("render").len(), report.bytes);
+    let bytes = std::fs::read(&path).expect("read the render");
+    assert_eq!(bytes.len() as u64, report.bytes);
+    assert_eq!(top_level(&bytes).last().unwrap().0, *b"moov", "the index follows the media data");
+    let parsed = isobmff::open(bytes.clone()).expect("the index parses");
+    let video = parsed.track_of_kind(TrackKind::Video).expect("a video track");
+    assert_eq!(parsed.tracks[video].samples.len(), report.frames as usize);
+    assert!(!parsed.read_sample(&bytes, video, 0).unwrap().is_empty());
 }

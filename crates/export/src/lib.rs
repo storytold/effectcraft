@@ -14,8 +14,9 @@
 //! | AV1 | MP4 (`av01`) | `craft_video::av1` Main 8/10-bit 4:2:0, key + inter frames | no | AAC-LC (`craft_audio::aac`) |
 //! | WAV / AIFF | RIFF WAVE (RF64 past 4 GiB) / AIFF (AIFF-C for float; past 4 GiB an error) | — | — | PCM 16/24-bit or 32-bit float, mono/stereo (audio only) |
 //!
-//! An MP4 (H.264, HEVC, AV1) is written with its index (`moov`) in front of the media data ("fast start"), so it plays while
-//! it downloads; a QuickTime MOV keeps the index last.
+//! MP4 and QuickTime MOV exports append the playback index by default. For MP4 web delivery,
+//! Fast Start moves the index first in a second pass so playback can begin while downloading.
+//! Fast Start needs read access to the output when writing to a file.
 //!
 //! Every frame goes through the internal `pipeline` module: the Render Settings overrides (Effects, Solo Switches,
 //! Guide Layers, Frame Blending, Motion Blur, Color Depth), field rendering (two fields half a
