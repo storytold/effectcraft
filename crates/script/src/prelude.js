@@ -619,7 +619,7 @@ TextDocument.prototype = {
   },
   set autoKernType(v) {
     var map = { 11412: 0, 11413: "metrics", 11414: "optical" };
-    if (!Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
+    if (typeof v !== "number" || !Object.prototype.hasOwnProperty.call(map, v)) throw __err("Bad AutoKernType value " + v);
     var k = map[v];
     this.__set("kerning", k);
   },
