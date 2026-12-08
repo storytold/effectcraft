@@ -901,7 +901,7 @@ fn dolly_to_camera_poi_never_backs_off_when_closer_than_a_pixel() {
 fn camera_tools_never_produce_nan_cameras() {
     let nan_free = |r: &Rig| assert!(r.is_finite(), "{r:?}");
     // Eye on the point of interest, zero zoom, and pivots / targets on the eye.
-    let mut r = Rig { eye: vec3(10.0, 20.0, 30.0), poi: vec3(10.0, 20.0, 30.0), zoom: 0.0, ortho: false };
+    let mut r = Rig { eye: vec3(10.0, 20.0, 30.0), poi: vec3(10.0, 20.0, 30.0), zoom: 0.0, ortho: false, down: vec3(0.0, 1.0, 0.0) };
     r.orbit(10.0, 10.0);
     nan_free(&r);
     r.orbit_about(r.eye, 10.0, 10.0);
@@ -915,7 +915,7 @@ fn camera_tools_never_produce_nan_cameras() {
     r.dolly(10.0, false);
     nan_free(&r);
     // Looking straight down: orbiting about a pivot still has an axis to pitch about.
-    let mut down = Rig { eye: vec3(0.0, -500.0, 0.0), poi: Vec3::ZERO, zoom: 800.0, ortho: false };
+    let mut down = Rig { eye: vec3(0.0, -500.0, 0.0), poi: Vec3::ZERO, zoom: 800.0, ortho: false, down: vec3(0.0, 1.0, 0.0) };
     down.orbit_about(vec3(50.0, 0.0, 50.0), 20.0, -30.0);
     nan_free(&down);
     let cam = down.state();

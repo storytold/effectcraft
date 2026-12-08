@@ -681,7 +681,7 @@ fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -
             pos + fwd * zoom
         };
         let used = if fallback { Some(pw.apply(poi)).filter(|v| v.x.is_finite() && v.y.is_finite() && v.z.is_finite()) } else { pivot };
-        let mut rig = Rig { eye: pos, poi, zoom, ortho: false };
+        let mut rig = Rig { eye: pos, poi, zoom, ortho: false, down: vec3(0.0, 1.0, 0.0) };
         apply(&mut rig, true, local_pivot, mode);
         set_at(l, "transform/position", t, KV::Vec3(camera::arr(rig.eye)));
         if two {

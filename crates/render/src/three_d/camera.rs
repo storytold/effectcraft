@@ -650,22 +650,26 @@ impl Views3D {
 
 // ---------------------------------------------------------------- camera tools
 
-/// A camera as edited by the tools: position, point of interest, zoom (two-node form).
+/// A camera as edited by the tools: position, point of interest, zoom (two-node form), and the
+/// screen-down hint its picture is drawn with.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Rig {
     pub eye: Vec3,
     pub poi: Vec3,
     pub zoom: f64,
     pub ortho: bool,
+    /// World Y for a camera layer; a view's own (the Top and Bottom views', a preset saved from a
+    /// rolled camera), so a pan moves its picture the way the pointer goes.
+    pub down: Vec3,
 }
 
 impl Rig {
     pub fn from_view(v: &ViewCam) -> Rig {
-        Rig { eye: Vec3::from(v.eye), poi: Vec3::from(v.poi), zoom: v.zoom, ortho: v.ortho }
+        Rig { eye: Vec3::from(v.eye), poi: Vec3::from(v.poi), zoom: v.zoom, ortho: v.ortho, down: Vec3::from(v.down) }
     }
-    /// The camera this rig looks through (screen-down hint world Y, as the tools use).
+    /// The camera this rig looks through.
     pub fn state(&self) -> CameraState {
-        CameraState { view: basis_view(self.eye, self.poi - self.eye, vec3(0.0, 1.0, 0.0)), eye: self.eye, zoom: self.zoom, ortho: self.ortho, dof: None }
+        CameraState { view: basis_view(self.eye, self.poi - self.eye, self.down), eye: self.eye, zoom: self.zoom, ortho: self.ortho, dof: None }
     }
     /// Returns the camera's forward, right and down unit vectors.
     fn frame(&self) -> (Vec3, Vec3, Vec3) {

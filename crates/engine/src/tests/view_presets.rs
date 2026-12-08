@@ -193,6 +193,32 @@ fn saving_the_active_camera_view_stores_what_the_camera_sees() {
     assert!((c.zoom - seen["zoom"].as_f64().unwrap()).abs() < 1e-6 && c.ortho == seen["ortho"].as_bool().unwrap());
 }
 
+/// A preset saved from a camera rolled a quarter turn shows the picture rolled, and the pan tool
+/// still moves that picture the way the pointer goes: a horizontal drag moves it sideways on
+/// screen, Pan Under Cursor and the plain pan alike.
+#[test]
+fn a_pan_moves_a_rolled_preset_s_picture_with_the_pointer() {
+    let mut s = session(640, 360);
+    let cam = s.execute("layer.newCamera", json!({"position": [320.0, 180.0, -800.0], "poi": [320.0, 180.0, 0.0]})).unwrap()["layer"].clone();
+    s.execute("prop.set", json!({"layer": cam, "path": "transform/rotation", "value": 90.0})).unwrap();
+    let id = save(&mut s, "Rolled");
+    s.execute("view.applyPreset", json!({"id": id})).unwrap();
+    let d = shown(&s).down();
+    assert!(d.y.abs() < 0.1, "the preset's picture is rolled: down {d:?}");
+    let poi = vec3(320.0, 180.0, 0.0);
+    for mode in [Some("cursor"), None] {
+        let before = shown(&s).project(640.0, 360.0, poi).unwrap();
+        let mut p = json!({"dx": 40.0, "dy": 0.0});
+        if let Some(m) = mode {
+            p["mode"] = json!(m);
+        }
+        s.execute("camera.pan", p).unwrap();
+        let after = shown(&s).project(640.0, 360.0, poi).unwrap();
+        let (mx, my) = (after.x - before.x, after.y - before.y);
+        assert!(mx > 20.0 && my.abs() < 0.1 * mx, "{mode:?}: a drag to the right moves the picture right, not down: by {mx}, {my}");
+    }
+}
+
 /// A preset is kept relative to the comp: the same orbit of the Default view in a comp of
 /// another size lands where the preset does there.
 #[test]
@@ -449,6 +475,27 @@ fn view_presets_persist_survive_reset_all_and_skip_broken_entries() {
     list.push(twin);
     let back = Prefs::from_json(&v.to_string());
     assert_eq!(back.view_presets.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["Hero", "Plan"]);
+}
+
+/// The first preset saved into a fresh settings folder (no settings file yet) writes only the
+/// presets: a setting changed in an open Settings dialog and not confirmed is not stored with
+/// them, so Cancel keeps it undone after a restart.
+#[test]
+fn the_first_preset_saved_writes_no_unconfirmed_setting() {
+    use crate::config::{ConfigStore, MemoryConfig};
+    use crate::prefs::{PREFS_FILE, Prefs};
+    let store = std::sync::Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    s.load_settings();
+    assert!(store.read(PREFS_FILE).is_none(), "no settings file yet");
+    new_comp(&mut s, 640, 360);
+    // The Settings dialog applies a change live; OK would save it, Cancel takes it back.
+    let committed = s.prefs.three_d.show_reference_axes;
+    s.prefs.three_d.show_reference_axes = !committed;
+    save(&mut s, "Hero");
+    let file = Prefs::from_json(&store.read(PREFS_FILE).expect("the preset is saved"));
+    assert_eq!(file.view_presets, s.prefs.view_presets, "the presets are stored");
+    assert_eq!(file.three_d.show_reference_axes, committed, "the unconfirmed change is not");
 }
 
 /// Preset views are stored by name, also as keys of the view cameras: the editor state

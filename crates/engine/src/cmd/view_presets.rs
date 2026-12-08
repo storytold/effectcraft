@@ -98,9 +98,11 @@ fn find(s: &Session, id: u32) -> Option<usize> {
 
 /// Store the presets. In the settings file only they (and the id counter) change: the other
 /// settings stay as last saved, since an open Settings dialog may hold changes not confirmed yet.
+/// With no settings file yet, none was ever saved: the others are written as the defaults a
+/// start without the file loads.
 fn save_settings(s: &mut Session) {
     if let Some(c) = &s.config {
-        let mut saved = c.read(PREFS_FILE).map_or_else(|| s.prefs.clone(), |t| Prefs::from_json(&t));
+        let mut saved = c.read(PREFS_FILE).map_or_else(Prefs::default, |t| Prefs::from_json(&t));
         saved.view_presets = s.prefs.view_presets.clone();
         saved.view_preset_next_id = s.prefs.view_preset_next_id;
         if let Err(e) = c.write(PREFS_FILE, &saved.to_json()) {
