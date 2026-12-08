@@ -9,6 +9,7 @@ use effectcraft_engine::track::camtrack::{CameraSolve, ShotType, SolveMethod, So
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui_kittest::Harness;
+use egui_kittest::kittest::Queryable;
 use serde_json::json;
 
 const W: f64 = 640.0;
@@ -259,4 +260,29 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     let end = h.state().ui.viewer.pan;
     assert!((end[0] - after[0] - 80.0).abs() < 1.0 && (end[1] - after[1] - 40.0).abs() < 1.0, "{after:?} → {end:?}");
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
+}
+
+/// The Tracker panel's four buttons are drawn, named for assistive tech and registered for automation in
+/// the interface language (Georgian here), whether enabled (Track Motion) or not.
+#[test]
+fn tracker_buttons_are_translated() {
+    let (a, plate, _) = app();
+    let mut h =
+        Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .allow_missing_glyphs()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| a);
+    h.state_mut().session.prefs.general.language = "ka".into();
+    h.state_mut().session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    h.state_mut().show_panel(PanelKind::Tracker);
+    h.run_steps(4);
+    let label = |id: &str| h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}")).label.clone();
+    assert_eq!(label("tracker.trackCamera"), "კამერის ტრეკინგი");
+    assert_eq!(label("tracker.warpStabilizer"), "დეფორმაციის სტაბილიზატორი");
+    assert_eq!(label("tracker.trackMotion"), "მოძრაობის ტრეკინგი");
+    assert_eq!(label("tracker.stabilizeMotion"), "მოძრაობის სტაბილიზაცია");
+    // Enabled buttons also carry the translated accessible name.
+    assert!(h.query_by_label("მოძრაობის ტრეკინგი").is_some(), "Track Motion's accessible name is Georgian");
+    assert!(h.query_by_label("Track Motion").is_none());
 }

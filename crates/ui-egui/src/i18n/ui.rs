@@ -9095,7 +9095,7 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("X only", "მხოლოდ X"),
     ("Y only", "მხოლოდ Y"),
     ("Track Camera", "კამერის ტრეკინგი"),
-    ("Warp Stabilizer", "Warp Stabilizer"),
+    ("Warp Stabilizer", "დეფორმაციის სტაბილიზატორი"),
     ("Track Motion", "მოძრაობის ტრეკინგი"),
     ("Stabilize Motion", "მოძრაობის სტაბილიზაცია"),
     ("Motion Source:", "მოძრაობის წყარო:"),
