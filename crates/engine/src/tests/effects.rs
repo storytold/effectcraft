@@ -269,6 +269,45 @@ fn effects_can_be_pasted_after_opening_another_project() {
 }
 
 #[test]
+fn reverting_preserves_effect_clipboard_layer_reference_provenance() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let displacement = apply(&mut s, a, "Displacement Map");
+    let map = effect_group(&s, a, displacement).get("displacementMapLayer").unwrap().uid;
+    s.execute("prop.set", json!({"layer": a, "prop": map, "value": b})).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("original.ecproj");
+    s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let unsaved = s.execute("layer.newSolid", json!({"name": "Unsaved map"})).unwrap()["layer"].as_u64().unwrap();
+    let unsaved_displacement = apply(&mut s, a, "Displacement Map");
+    let map = effect_group(&s, a, unsaved_displacement).get("displacementMapLayer").unwrap().uid;
+    s.execute("prop.set", json!({"layer": a, "prop": map, "value": unsaved})).unwrap();
+    s.state.selected_props = vec![(LayerId(a), displacement), (LayerId(a), unsaved_displacement)];
+    s.execute("edit.copy", json!({})).unwrap();
+
+    s.execute("file.revert", json!({})).unwrap();
+    let replacement = s.execute("layer.newSolid", json!({"name": "Different map"})).unwrap()["layer"].as_u64().unwrap();
+    assert_eq!(replacement, unsaved, "the fresh layer reused the discarded ID");
+    let pasted = s.execute("effect.paste", json!({"layers": [a]})).unwrap();
+    assert_eq!(pasted["clearedLayerReferences"], 1);
+    let effect = pasted["effects"][0].as_u64().unwrap();
+    assert_eq!(effect_group(&s, a, effect).get("displacementMapLayer").unwrap().value, KV::Layer(Some(b)));
+    let effect = pasted["effects"][1].as_u64().unwrap();
+    assert_eq!(effect_group(&s, a, effect).get("displacementMapLayer").unwrap().value, KV::Layer(None));
+
+    // Two independent projects can allocate the same layer IDs.
+    let (mut other, other_a, other_b) = comp_with_two_solids();
+    assert_eq!((other_a, other_b), (a, b));
+    let other_path = dir.path().join("other.ecproj");
+    other.execute("file.saveAs", json!({"path": other_path.to_string_lossy()})).unwrap();
+    s.execute("file.open", json!({"path": other_path.to_string_lossy()})).unwrap();
+    s.execute("file.revert", json!({})).unwrap();
+    let pasted = s.execute("effect.paste", json!({"layers": [other_a]})).unwrap();
+    assert_eq!(pasted["clearedLayerReferences"], 2);
+    let effect = pasted["effects"][0].as_u64().unwrap();
+    assert_eq!(effect_group(&s, other_a, effect).get("displacementMapLayer").unwrap().value, KV::Layer(None));
+}
+
+#[test]
 fn invalid_effect_paste_timing_leaves_every_target_and_history_unchanged() {
     for stretch in [0.0, f64::NAN, f64::INFINITY, 1e-300, 1e300] {
         let (mut s, a, b) = comp_with_two_solids();

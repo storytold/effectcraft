@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{Arc, EditorState, EngineError, Event, History, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
@@ -270,12 +272,22 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        let effect_clipboard = std::mem::take(&mut self.state.effect_clipboard);
+        let same_project_reload = self.reverting && path.is_some() && self.path == path;
+        // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
+        let project = &self.project;
+        let mut layer_ids = None;
+        self.state.clear_effect_clipboard_layer_references(|id| {
+            if !same_project_reload {
+                return true;
+            }
+            let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
+            !existing.contains(&id)
+        });
         self.state = EditorState {
             snapping: true,
             view_layout: 1,
-            effect_clipboard_from_other_project: !effect_clipboard.is_empty(),
-            effect_clipboard,
+            effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
+            effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
             ..Default::default()
         };
         self.path = path;
