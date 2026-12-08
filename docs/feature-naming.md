@@ -107,6 +107,17 @@ deferred.
 
 No effect algorithms or formats are changed.
 
+## Menu labels
+
+| Command ID | Previous label | Current label |
+|---|---|---|
+| `file.importTimeline` | Adobe Premiere Pro Project... | Timeline Interchange File... |
+
+The entry reads Final Cut Pro XML, FCPXML, OpenTimelineIO, EDL, AAF and OMF files, not `.prproj`,
+so it is named by what it imports (2026-12-06). The import error for a `.prproj` file still names
+Premiere Pro as a factual compatibility message. File ▸ Export ▸ Adobe Premiere Pro Project… is
+unchanged here.
+
 ## Name checks
 
 Records of the check in rule 4 of the Craft naming standard (`standards/naming.md` in

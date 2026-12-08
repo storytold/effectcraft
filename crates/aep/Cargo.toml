@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 craft-mime = { workspace = true }
 craft-aep = { workspace = true }
+craft-cms = { workspace = true }
 effectcraft-time = { workspace = true }
 effectcraft-color = { workspace = true }
 effectcraft-keyframe = { workspace = true }

@@ -3,7 +3,7 @@ use super::sprites::{Acc, Post, Shape, Sprite, SpritePlan, Tint, aa, raster};
 use super::{Buf, EffectCtx, Image, IntoParallelIterator, ParallelIterator, unpremul};
 use crate::util::layer_rect_at;
 
-// ------------------------------------------------------------------ CC Rainfall / CC Snowfall
+// CC Rainfall / CC Snowfall
 
 /// Shared weather layout: per-item depth factor `k` in (0, 1] (1 = nearest) from Scene Depth.
 #[inline]
@@ -120,8 +120,6 @@ pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     SpritePlan { sprites, tints: vec![], acc: Acc::Over, post: weather_post(mode, with_orig) }
 }
 
-// ------------------------------------------------------------------ CC Bubbles
-
 /// A CC Bubbles bubble in buffer pixels.
 #[derive(Clone, Copy, Debug)]
 pub struct Bubble {
@@ -214,8 +212,6 @@ pub(super) fn bubbles(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b.img = out;
     b
 }
-
-// ------------------------------------------------------------------ CC Drizzle
 
 /// CC Drizzle's live drops this frame (buffer px: centre x, y, ring radius, amplitude);
 /// `None` = no drops yet (the layer passes through).
@@ -316,7 +312,7 @@ pub(super) fn drizzle(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Star Burst
+// CC Star Burst
 
 pub(super) fn star_burst(ctx: &EffectCtx, b: Buf) -> Buf {
     let mut plan = star_burst_plan(ctx, &b);
