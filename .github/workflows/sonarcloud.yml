@@ -38,6 +38,8 @@ jobs:
     # Track shared CI improvements on main.
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # Match the main gate and its glibc 2.39 render goldens.
+      runner: ubuntu-24.04
       timeout-minutes: 120
       fonts-ref: b076417b5880bd4154bd22f00695b1d28c6bea83
       # No dependency cache for the instrumented build: with the analysis on main and labelled PRs
