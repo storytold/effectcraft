@@ -267,8 +267,7 @@ fn viewer_zooms_and_pans_over_the_track_points() {
 #[test]
 fn tracker_buttons_are_translated() {
     let (a, plate, _) = app();
-    let mut h =
-        Harness::builder()
+    let mut h = Harness::builder()
         .with_size(egui::vec2(1600.0, 1000.0))
         .allow_missing_glyphs()
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
