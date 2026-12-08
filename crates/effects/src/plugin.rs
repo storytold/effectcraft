@@ -192,7 +192,7 @@ impl PluginManifest {
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
         // API 2 effects from large third-party suites can declare far more parameters.
-        let max_params: usize = if self.api >= 2 { 1024 } else { 256 };
+        let max_params: usize = if self.api >= 2 { 4096 } else { 256 };
         // Opaque plug-in data can be large (some effects keep look-up tables of a few MB).
         const MAX_TEXT: usize = 64 << 20;
         if !(1..=PLUGIN_API_VERSION).contains(&self.api) {

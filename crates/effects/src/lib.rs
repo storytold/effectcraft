@@ -1318,6 +1318,40 @@ pub(crate) fn run_fx(id: &str, vals: &[(&str, Value)], img: Image, time: f64, en
 mod tests {
     use super::*;
 
+    #[test]
+    fn plugin_parameter_limit_depends_on_manifest_api() {
+        use plugin::{PluginManifest, PluginParam, PluginParamKind};
+
+        let mut manifest = PluginManifest {
+            api: 2,
+            id: "org.example.many_parameters".into(),
+            name: "Many Parameters".into(),
+            category: "Test".into(),
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            params: Vec::new(),
+        };
+        let param = |index| PluginParam {
+            id: format!("control_{index}"),
+            name: format!("Control {index}"),
+            group: String::new(),
+            kind: PluginParamKind::Checkbox { default: false },
+        };
+        manifest.params.extend((0..1029).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.extend((1029..4096).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.push(param(4096));
+        assert!(manifest.validate().unwrap_err().contains("at most 4096"));
+
+        manifest.api = 1;
+        manifest.params.truncate(257);
+        assert!(manifest.validate().unwrap_err().contains("at most 256"));
+        manifest.params.pop();
+        assert!(manifest.validate().is_ok());
+    }
+
     /// #1938: Corner Pin's growth spans the pinned quad, and past the side cap or the pixel
     /// budget it is cut by one factor instead of being dropped.
     #[test]
