@@ -1,3 +1,4 @@
+use super::common::h;
 use super::engine::{MERCURY, PS2, PState, PW_EFFECT_CAMERA, Particle, Phys, SPS, norm3, particle_look, pw_state, steps_at, type_sprite};
 use super::sprites::{Acc, Post, Sprite, SpritePlan, aa, raster, splat, sprite_bbox};
 use super::{Buf, EffectCtx, Image, IntoParallelRefIterator, ParallelIterator, SimCache, Value, unpremul};
@@ -21,7 +22,7 @@ fn spin_radians(degrees: f64) -> f64 {
 
 /// Cumulative rotation over the last N simulation steps. Sample the live particles'
 /// shared interval once, so changing a keyframed speed doesn't reset existing angles.
-fn spin_history(ctx: &EffectCtx, particles: &[Particle], speed: f64, variation: f64) -> Option<Vec<[f64; 2]>> {
+fn spin_history(ctx: &EffectCtx, particles: &[Particle], end: u64, speed: f64, variation: f64) -> Option<Vec<[f64; 2]>> {
     let host = ctx.env.host?;
     let index = ctx.env.effect_index;
     let speed_static = host.param_is_static(index, PW_SPEED);
@@ -29,14 +30,13 @@ fn spin_history(ctx: &EffectCtx, particles: &[Particle], speed: f64, variation: 
     if speed_static && variation_static {
         return None;
     }
-    let end = steps_at(ctx.time);
-    let age = particles.iter().map(|q| q.age).fold(0.0_f32, f32::max);
-    let count = ((f64::from(age) * SPS).ceil() as u64).min(end);
+    let first = u64::from(particles.iter().map(|q| q.birth_step).min()?);
+    let count = end - first;
     let sample = |id, time| host.param_at(index, id, time).map(|v| v.as_f64()).filter(|v| v.is_finite());
     let mut total = [0.0; 2];
     let mut angles = Vec::with_capacity(count as usize + 1);
     angles.push(total);
-    for step in (end - count..end).rev() {
+    for step in (first..end).rev() {
         let t = step as f64 / SPS;
         let rate = if speed_static { speed } else { sample(PW_SPEED, t).map_or(speed, spin_radians) };
         let spread = if variation_static { variation } else { sample(PW_VARIATION, t).map_or(variation, |v| v.clamp(0.0, 100.0) / 100.0) };
@@ -257,7 +257,8 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
     let spin = spin_radians(setting(PW_SPEED, PW_ROTATION_SPEED));
     let spread = (setting("particle/rotation/initialVariation", 360.0).clamp(0.0, 360.0) / 360.0) as f32;
     let speed_variation = setting(PW_VARIATION, 0.0).clamp(0.0, 100.0) / 100.0;
-    let spin_history = spin_history(ctx, &st.parts, spin, speed_variation);
+    let end = steps_at(ctx.time);
+    let spin_history = spin_history(ctx, &st.parts, end, spin, speed_variation);
     let mut list: Vec<(f32, Sprite)> = st
         .parts
         .par_iter()
@@ -268,11 +269,12 @@ pub(super) fn particle_world_plan(ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan
             // Keep the original phase distribution at the default 360° spread.
             let phase = (q.id % 628) as f32 * 0.01 * spread;
             let [angle, random_angle] = if let Some(history) = &spin_history {
-                let age_steps = (f64::from(q.age) * SPS).min((history.len() - 1) as f64);
-                let whole = age_steps as usize;
-                let frac = age_steps - whole as f64;
+                // Exactly the whole simulation steps after birth, plus the same deterministic
+                // fraction of the birth step that was used to start the particle's motion.
+                let whole = (end - u64::from(q.birth_step) - 1) as usize;
+                let frac = f64::from(h(q.id, 12, phys.seed));
                 let a = history[whole];
-                let b = history[(whole + 1).min(history.len() - 1)];
+                let b = history[whole + 1];
                 std::array::from_fn(|i| (a[i] + (b[i] - a[i]) * frac) as f32)
             } else {
                 let angle = q.age * spin as f32;

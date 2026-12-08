@@ -665,17 +665,23 @@ fn particle_world_keeps_its_angle_when_an_animated_speed_stops() {
             None
         }
         fn param_at(&self, _: usize, id: &str, time: f64) -> Option<Value> {
-            (id == "particle/rotation/speed").then(|| num(if time < 0.75 { 120.0 } else { 0.0 }))
+            match id {
+                "particle/rotation/speed" => Some(num(if time < 0.75 { 3600.0 } else { 0.0 })),
+                "birthRate" => Some(num(if time < 0.625 { 2.0 / PW_RATE } else { 0.0 })),
+                _ => None,
+            }
         }
         fn param_is_static(&self, _: usize, id: &str) -> bool {
-            id != "particle/rotation/speed"
+            !matches!(id, "particle/rotation/speed" | "birthRate")
         }
     }
 
     let mut params = pw_params(2.0, 2.0 / PW_RATE);
     params.values.insert("particle/particleType".into(), Value::Enum(4));
     let buf = Buf { img: Image::new(100, 100), offset: [0.0; 2], scale: 1.0 };
-    params.values.insert("particle/rotation/speed".into(), num(120.0));
+    for (id, value) in [("particle/rotation/speed", 3600.0), ("longevity", 150.0), ("physics/velocity", 0.0), ("physics/gravity", 0.0)] {
+        params.values.insert(id.into(), num(value));
+    }
     let animated = EffectEnv { host: Some(&StopSpin), ..Default::default() };
     let rot = |time, env| {
         let ctx = EffectCtx { params: &params, time, layer_size: [100.0; 2], seed: 1, adjustment: false, env };
@@ -688,6 +694,7 @@ fn particle_world_keeps_its_angle_when_an_animated_speed_stops() {
     let stop = rot(0.75, animated);
     assert!((stop - before).abs() > 0.1);
     assert!((stop - rot(0.875, animated)).abs() < 1e-5);
+    assert!((stop - rot(90.0, animated)).abs() < 1e-5, "a long-lived particle keeps its angle after speed reaches zero");
 }
 
 /// The live particles at layer time `t` with Birth Rate `now` there and `host`'s history.
