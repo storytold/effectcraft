@@ -5803,7 +5803,7 @@ pub(crate) fn new_layer_menu(
     let menu = ui.menu_button(crate::i18n::tr("New"), |ui| {
         let mut item = |ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: serde_json::Value| {
             let response = ui.button(crate::i18n::context_item(command, &params, label));
-            auto.add(&format!("{prefix}.{key}"), response.rect, label);
+            auto.add_response(&format!("{prefix}.{key}"), &response, label);
             if response.clicked() {
                 if !layers.is_empty() {
                     actions.push(("layer.select".into(), json!({"layers": layers})));
@@ -5823,13 +5823,15 @@ pub(crate) fn new_layer_menu(
         ] {
             item(ui, key, label, command, params);
         }
-        ui.menu_button(crate::i18n::tr("3D Primitive"), |ui| {
+        let heading = crate::i18n::command_label("layer.newPrimitive", "3D Primitive...").trim_end_matches(['.', '…']);
+        let primitive = ui.menu_button(heading, |ui| {
             for (kind, label) in [("cube", "Cube"), ("sphere", "Sphere"), ("plane", "Plane"), ("torus", "Torus"), ("cone", "Cone"), ("cylinder", "Cylinder")] {
-                item(ui, kind, label, "layer.newPrimitive", json!({"kind": kind}));
+                item(ui, kind, label, "layer.new3dPrimitive", json!({"kind": kind}));
             }
         });
+        auto.add_response(&format!("{prefix}.primitive"), &primitive.response, "3D Primitive");
     });
-    auto.add(&format!("{prefix}.new"), menu.response.rect, "New");
+    auto.add_response(&format!("{prefix}.new"), &menu.response, "New");
 }
 
 /// A layer row's or bar's context menu. As in After Effects, right-clicking a layer that is part
