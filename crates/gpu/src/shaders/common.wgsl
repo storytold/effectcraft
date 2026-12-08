@@ -653,14 +653,15 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
     return vec4<f32>((1.0 - da) * src.xyz + (1.0 - sa) * dst.xyz + sa * da * b, ao);
 }
 
-// color::blend_pixel_fill. Full Fill retains the legacy path, including its edge cases.
+// color::blend_pixel_fill. Full Fill retains the legacy path except for integer Add clipping.
 fn special_fill(mode: u32) -> bool {
     return mode == 5u || mode == 7u || mode == 9u || mode == 12u || mode == 14u || mode == 19u || mode == 20u || mode == 22u || mode == 23u;
 }
 
 fn blend_pixel_fill(mode: u32, dst: vec4<f32>, src: vec4<f32>, fill: f32, noise: f32, hdr: bool) -> vec4<f32> {
     let f = clamp(fill, 0.0, 1.0);
-    if (f >= 1.0) { return blend_pixel(mode, dst, src, noise); }
+    // A retained animated Add endpoint must keep clipping before layer opacity.
+    if (f >= 1.0 && (hdr || (mode != 9u && mode != 14u))) { return blend_pixel(mode, dst, src, noise); }
     if (!special_fill(mode)) { return blend_pixel(mode, dst, src * f, noise); }
     let sa = src.w;
     let da = dst.w;

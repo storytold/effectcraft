@@ -477,10 +477,11 @@ pub fn blend_pixel(mode: BlendMode, dst: [f32; 4], src: [f32; 4], noise: f32) ->
 
 /// Composite premultiplied pixels with Fill separate from source coverage/opacity. Below full Fill, the special
 /// families change their transfer over existing pixels; over transparency Fill still controls coverage. `hdr` keeps
-/// Add/Linear Dodge over-range in 32 bpc. Full Fill deliberately uses the original blend path without a round trip.
+/// Add/Linear Dodge over-range in 32 bpc. Full Fill uses the original blend path except for integer Add clipping.
 pub fn blend_pixel_fill(mode: BlendMode, dst: [f32; 4], src: [f32; 4], fill: f32, noise: f32, hdr: bool) -> [f32; 4] {
     let f = fill.clamp(0.0, 1.0);
-    if f >= 1.0 {
+    // A retained animated Fill transfer must clip integer Add before layer opacity even at its final key.
+    if f >= 1.0 && (hdr || !matches!(mode, BlendMode::Add | BlendMode::LinearDodge)) {
         return blend_pixel(mode, dst, src, noise);
     }
     if !mode.has_special_fill() {
@@ -530,6 +531,20 @@ mod tests {
 
     fn opaque(v: f32) -> [f32; 4] {
         [v, v, v, 1.0]
+    }
+
+    #[test]
+    fn integer_add_at_full_fill_keeps_pre_opacity_clipping() {
+        for mode in [BlendMode::Add, BlendMode::LinearDodge] {
+            let dst = [0.8, 0.8, 0.8, 1.0];
+            let src = [0.4, 0.4, 0.4, 0.5];
+            let before = blend_pixel_fill(mode, dst, src, 0.9999, 0.5, false);
+            let full = blend_pixel_fill(mode, dst, src, 1.0, 0.5, false);
+            assert!((full[0] - 0.9).abs() < 1e-6, "{mode:?}: {full:?}");
+            assert_eq!(full, before, "integer Add has no endpoint jump");
+            assert!((blend_pixel_fill(mode, dst, src, 1.0, 0.5, true)[0] - 1.2).abs() < 1e-6, "HDR remains over-range");
+            assert!((blend_pixel(mode, dst, src, 0.5)[0] - 1.2).abs() < 1e-6, "the legacy transfer stays unchanged");
+        }
     }
 
     #[test]

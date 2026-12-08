@@ -245,3 +245,46 @@ fn projected_fractional_content_keeps_fill_cpu_gpu_coverage() {
         }
     }
 }
+
+#[test]
+fn animated_full_add_keeps_integer_clipping_and_static_defaults_on_both_compositors() {
+    use effectcraft_keyframe::Keyframe;
+    for renderer in [None, Some(effectcraft_project::Renderer::Classic3D), Some(effectcraft_project::Renderer::Advanced3D)] {
+        for mode in [BlendMode::Add, BlendMode::LinearDodge] {
+            for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+                for animated in [false, true] {
+                    let mut s = Scene::new(depth);
+                    if let Some(renderer) = renderer {
+                        s.p.comp_mut(s.cid).unwrap().renderer = renderer;
+                    }
+                    let background = s.solid([0.8; 3], s.comp.width, s.comp.height);
+                    s.push(background);
+                    let mut layer = s.solid([0.8; 3], 40, 30);
+                    layer.switches.three_d = renderer.is_some();
+                    layer.blend_mode = mode;
+                    let mut next = s.p.next_id;
+                    styles::add_blending_options(&mut layer, &mut Ids(&mut next), &s.comp.global_light).unwrap();
+                    s.p.next_id = next;
+                    set(&mut layer, "transform/opacity", Value::Scalar(50.0));
+                    if animated {
+                        layer.props.prop_mut("layerStyles/blendingOptions/advancedBlending/fillOpacity").unwrap().keys =
+                            vec![Keyframe::new(Tick::from_seconds_f64(-1.0), Value::Scalar(99.99)), Keyframe::new(Tick::ZERO, Value::Scalar(100.0))];
+                    }
+                    s.push(layer);
+                    let Some((cpu, gpu)) = render_pair(&s) else { return };
+                    let expected = if depth == BitDepth::Bpc32 {
+                        1.2
+                    } else if animated {
+                        0.9
+                    } else {
+                        1.0
+                    };
+                    for (backend, image) in [("CPU", cpu), ("GPU", gpu)] {
+                        let actual = image.get(48, 30)[0];
+                        assert!((actual - expected).abs() < 0.006, "{backend}/{renderer:?}/{mode:?}/{depth:?}, animated={animated}: {actual} vs {expected}");
+                    }
+                }
+            }
+        }
+    }
+}
