@@ -46,6 +46,33 @@ fn levels_and_gamma() {
     effect_case("ec.color.gammapedestalgain", &[("blackStretch", n(2.0)), ("redGain", n(1.2))]);
 }
 
+#[test]
+fn levels_individual_controls_caps_an_overflowing_normalised_input() {
+    // Dividing the two HDR channels by the empty input range's 1e-6 floor overflows.
+    // High gamma could turn a finite substitute for the quotient into a small curve instead
+    // of taking the cap. Rescale the final values so the CPU/GPU comparison is meaningful.
+    for clip in [e(0), e(1)] {
+        let clipped = clip == e(1);
+        let params = [
+            ("rgb/rgbInWhite", n(0.0)),
+            ("rgb/rgbGamma", n(10.0)),
+            ("rgb/rgbOutWhite", n(1e-30)),
+            ("clipToOutputBlack", clip.clone()),
+            ("clipToOutputWhite", clip),
+        ];
+        for frame in effect_direct_on("ec.color.levelsic", &params, false, filled([2e34, -2e34, 0.0, 1.0])) {
+            for [r, g, b, a] in frame.data {
+                assert!([r, g, b, a].iter().all(|v| v.is_finite()));
+                if clipped {
+                    assert!((0.0..=1e-30).contains(&r) && g == 0.0, "{r:e}, {g:e}");
+                } else {
+                    assert!(r > 0.9 && g < -0.9, "{r:e}, {g:e}");
+                }
+            }
+        }
+    }
+}
+
 fn levels_controls(prefix: &str, values: [f64; 5]) -> Vec<(String, Value)> {
     let ids = if prefix.is_empty() {
         ["inBlack", "inWhite", "gamma", "outBlack", "outWhite", "clipToOutputBlack", "clipToOutputWhite"].map(String::from)
