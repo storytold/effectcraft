@@ -13,6 +13,7 @@
 
 use effectcraft_keyframe::{Interp, Keyframe, Value as KValue, evaluate};
 use effectcraft_project::{LayerId, Uid};
+use effectcraft_text::selectors::splitmix;
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
@@ -20,13 +21,6 @@ use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 // ---------------------------------------------------------------- noise
-
-fn splitmix(mut x: u64) -> u64 {
-    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
-    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
-    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
-    x ^ (x >> 31)
-}
 
 /// Deterministic uniform noise in [-1, 1] for (seed, stream, index).
 fn rnd(seed: u64, stream: u64, i: i64) -> f64 {

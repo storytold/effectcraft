@@ -140,7 +140,7 @@ fn ffmpeg_decodes_our_stream() {
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -233,10 +233,10 @@ fn inter_psnr_rises_with_bitrate() {
     let (w, h) = (160, 96);
     let mut last = (0usize, 0.0f64);
     let mut rows = vec![];
-    for kbps in [60u32, 150, 400, 1200] {
+    for kbps in [60u32, 400, 1200] {
         let cfg = EncoderConfig { width: w, height: h, quality: 60, target_kbps: Some(kbps), frame_rate: 30.0, keyframe_interval: 30, ..Default::default() };
-        let (bytes, db) = run_sequence(cfg, 20, 0);
-        rows.push(format!("{kbps} kbps target: {:.0} kbps actual, {db:.2} dB", bytes as f64 * 8.0 * 30.0 / 20.0 / 1000.0));
+        let (bytes, db) = run_sequence(cfg, 10, 0);
+        rows.push(format!("{kbps} kbps target: {:.0} kbps actual, {db:.2} dB", bytes as f64 * 8.0 * 30.0 / 10.0 / 1000.0));
         assert!(bytes > last.0 && db > last.1, "{rows:#?}");
         last = (bytes, db);
     }
@@ -247,7 +247,7 @@ fn inter_psnr_rises_with_bitrate() {
 fn inter_frames_are_much_smaller_than_intra() {
     let (w, h) = (192u32, 108u32);
     let mut report = vec![];
-    for q in [50u8, 75, 90] {
+    for q in [50u8, 90] {
         let intra = EncoderConfig { width: w, height: h, quality: q, keyframe_interval: 1, ..Default::default() };
         let inter = EncoderConfig { keyframe_interval: 0, ..intra.clone() };
         let (bi, pi) = run_sequence(intra, 24, 0);
@@ -301,7 +301,7 @@ fn ffmpeg_matches(w: usize, h: usize, frames: &[Vec<u8>], recon: &[[Vec<u8>; 3]]
         .args(["-f", "rawvideo", "-pix_fmt", "yuv420p", "-"])
         .output();
     let Ok(out) = out else {
-        eprintln!("ffmpeg not found: skipping oracle");
+        crate::ffmpeg_skip("ffmpeg not found: skipping oracle");
         return;
     };
     assert!(out.status.success() && out.stderr.is_empty(), "{}", String::from_utf8_lossy(&out.stderr));

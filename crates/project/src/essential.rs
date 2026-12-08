@@ -231,10 +231,6 @@ impl EssentialGraphics {
             },
         }
     }
-    /// The control exposing property `prop` of `layer`, if any.
-    pub fn control_for(&self, layer: LayerId, prop: Uid) -> Option<&EgControl> {
-        self.flat().into_iter().find(|c| matches!(c.kind, EgKind::Property { layer: l, prop: p, .. } if l == layer && p == prop))
-    }
     /// The control exposing property `prop` of `layer` as `as_type` (`None` = its natural
     /// control): a property can have one control of each kind (Source Text as Text and Font).
     pub fn control_for_as(&self, layer: LayerId, prop: Uid, as_type: Option<ControlType>) -> Option<&EgControl> {

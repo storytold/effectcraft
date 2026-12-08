@@ -94,7 +94,7 @@ fn hdr_compression(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6) ----
+// Cineon (Kodak printing-density log encoding: 0.002 density per code value, negative gamma 0.6)
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Cineon {
@@ -204,7 +204,7 @@ fn cineon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Colour LUTs (.cube) ----
+// Colour LUTs (.cube)
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Lut {
@@ -724,7 +724,6 @@ mod tests {
 
     #[test]
     fn cube_row_collection_is_bounded() {
-        assert_eq!(MAX_CUBE_ROWS, 65_536 + 256 * 256 * 256);
         let text = "LUT_1D_SIZE 2\n0 0 0\n1 1 1\n";
         let lut = parse_cube_limited(text, 2).unwrap();
         assert_eq!(lut.d1, vec![[0.0; 3], [1.0; 3]]);

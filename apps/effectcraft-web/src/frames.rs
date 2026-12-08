@@ -31,6 +31,8 @@ use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
+use crate::worker::obj;
+
 #[wasm_bindgen(module = "/js/host.js")]
 extern "C" {
     #[wasm_bindgen(js_name = frameWorkerStart)]
@@ -79,14 +81,6 @@ thread_local! {
     static SERVER: RefCell<Option<FrameServer>> = const { RefCell::new(None) };
     /// The worker's GPU device (worker side).
     static GPU: RefCell<Option<Gpu>> = const { RefCell::new(None) };
-}
-
-fn obj(pairs: &[(&str, JsValue)]) -> JsValue {
-    let o = js_sys::Object::new();
-    for (k, v) in pairs {
-        let _ = js_sys::Reflect::set(&o, &JsValue::from_str(k), v);
-    }
-    o.into()
 }
 
 /// The page's frame workers (see the module docs).
@@ -394,7 +388,7 @@ pub fn worker_frame_check(params: JsValue) -> js_sys::Promise {
     })
 }
 
-// ---------------------------------------------------------------- worker side
+// worker side
 
 fn post_reply(r: &FrameReply, px: Option<&[u8]>) {
     let scope: web_sys::DedicatedWorkerGlobalScope = js_sys::global().unchecked_into();

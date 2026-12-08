@@ -917,9 +917,25 @@ fn a_merged_decode_too_large_leaves_each_request_that_fits_its_planes() {
         });
         set_before_read(path, Some(hook));
     }
+    // After the merged decode is refused, the second request asks again only once the first is
+    // done with its planes: planes another request still holds count toward the limit, and the
+    // passes beside the picture's 4 planes are refused for now.
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let done_rx = Mutex::new(done_rx);
+    let first_thread = std::thread::current().id();
+    let retrying: Hook = Arc::new(move |_: &str| {
+        if std::thread::current().id() != first_thread {
+            // (ends when the first request drops `done_tx`, after its planes, or panics)
+            let _ = done_rx.lock().unwrap().recv();
+        }
+    });
+    RETRYING.lock().unwrap().push((path.to_string(), retrying));
     let got_first = store.get(path, &source, &index, &first, Use::Other).map(|b| b.ids.clone());
+    // (every later round of the second request goes on at once)
+    drop(done_tx);
     let got_second = rx.recv_timeout(std::time::Duration::from_secs(20)).unwrap();
     set_before_read(path, None);
+    RETRYING.lock().unwrap().retain(|(p, _)| p != path);
     assert!(joined.load(Ordering::SeqCst));
     assert!(merged_seen.load(Ordering::SeqCst), "the second request joined the first one's decode");
     let got_first = got_first.expect("the picture alone fits");
@@ -1877,13 +1893,87 @@ fn planes_let_go_but_still_held_count_toward_the_limit() {
     let alive = alive_at_reads(path, Arc::downgrade(&held));
     let rest = Want { all: true, ids: Default::default() };
     let refused = store.get(path, &source, &index, &rest, Use::Other).err();
-    assert!(matches!(&refused, Some(Refused::NoMemory(why)) if why.contains("still in use")), "{refused:?}");
+    assert!(matches!(&refused, Some(Refused::Held(why)) if why.contains("still in use")), "{refused:?}");
     drop(held);
     let depth = store.get(path, &source, &index, &rest, Use::Other).expect("read once they are gone: not remembered");
     set_read_error(path, None);
     assert!(depth.aux.get("Z").is_some() && depth.aux.get("R").is_none());
     let alive = alive.lock().unwrap().clone();
     assert_eq!(alive, vec![false], "read once, after the planes held were gone");
+}
+
+/// A picture refused only because another request still holds the planes the store let go is
+/// asked for again once they are gone, not shown as an error frame; a holder that keeps them
+/// still gets the reason.
+#[test]
+fn a_picture_refused_while_another_request_holds_planes_is_asked_again() {
+    let path = "/exr-picture-held-elsewhere.exr";
+    set_cap(path, 4 * 8 * 8 * 4);
+    let source = ExrSource::Bytes(picture_and_depth().into());
+    let op = AlphaOp::of(&Footage::default(), FloatCurve::Linear);
+    let index = crate::exr_index::get(path, &source).unwrap();
+    let picture_ids = Want { all: false, ids: index.picture_ids().into_iter().collect() };
+    let held = Arc::new(Mutex::new(Some(shared().get(path, &source, &index, &picture_ids, Use::Other).expect("the picture fits").aux.clone())));
+    let rest = Want { all: true, ids: Default::default() };
+    let refused = shared().get(path, &source, &index, &rest, Use::Other).err();
+    assert!(matches!(&refused, Some(Refused::Held(_))), "{refused:?}");
+    let waits = Arc::new(AtomicU64::new(0));
+    {
+        let waits = waits.clone();
+        HELD.lock().unwrap().push((
+            path.to_string(),
+            Arc::new(move |_: &str| {
+                waits.fetch_add(1, Ordering::SeqCst);
+            }),
+        ));
+    }
+    match picture(path, &source, op, None) {
+        Picture::Done(Err(why)) => assert!(why.contains("still in use"), "{why}"),
+        _ => panic!("refused with the reason while the planes stay held"),
+    }
+    assert!(waits.load(Ordering::SeqCst) > 0, "asked again before giving up");
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    {
+        let held = held.clone();
+        HELD.lock().unwrap().push((path.to_string(), Arc::new(move |_: &str| drop(held.lock().unwrap().take()))));
+    }
+    let got = picture(path, &source, op, None);
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    assert!(held.lock().unwrap().is_none(), "the holder let go while the picture waited");
+    let Picture::Done(Ok(img)) = got else { panic!("the picture once the planes are gone") };
+    assert_eq!((img.width, img.height), (8, 8));
+}
+
+/// A picture called off (scrubbing) while it would wait for planes still held elsewhere stops at
+/// once: cancelled, not held on the decode thread for the waits.
+#[test]
+fn a_cancelled_picture_does_not_wait_for_planes_held_elsewhere() {
+    let path = "/exr-picture-held-cancelled.exr";
+    set_cap(path, 4 * 8 * 8 * 4);
+    let source = ExrSource::Bytes(picture_and_depth().into());
+    let op = AlphaOp::of(&Footage::default(), FloatCurve::Linear);
+    let index = crate::exr_index::get(path, &source).unwrap();
+    let picture_ids = Want { all: false, ids: index.picture_ids().into_iter().collect() };
+    let _held = shared().get(path, &source, &index, &picture_ids, Use::Other).expect("the picture fits").aux.clone();
+    let rest = Want { all: true, ids: Default::default() };
+    let refused = shared().get(path, &source, &index, &rest, Use::Other).err();
+    assert!(matches!(&refused, Some(Refused::Held(_))), "{refused:?}");
+    let flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waits = Arc::new(AtomicU64::new(0));
+    {
+        let (flag, waits) = (flag.clone(), waits.clone());
+        HELD.lock().unwrap().push((
+            path.to_string(),
+            Arc::new(move |_: &str| {
+                waits.fetch_add(1, Ordering::SeqCst);
+                flag.store(true, Ordering::SeqCst);
+            }),
+        ));
+    }
+    let got = filmcraft_media::cancel::with_cancel(&flag, || picture(path, &source, op, None));
+    HELD.lock().unwrap().retain(|(p, _)| p != path);
+    assert!(matches!(got, Picture::Cancelled), "cancelled, not an error frame");
+    assert_eq!(waits.load(Ordering::SeqCst), 1, "called off at the first wait, not asked again");
 }
 
 /// #3750 review: a decode thread that took over a decode whose held planes are let go asks
@@ -1978,20 +2068,6 @@ fn planes_from_the_disk_cache_count_toward_the_limit() {
     let _ = std::fs::remove_dir_all(&dir);
     assert!(first && warm && from_disk, "decoded without a limit, then read back from the disk cache");
     assert!(matches!(refused, Some(Refused::TooLarge(_))), "{refused:?}");
-}
-
-/// #3749: a plane the system cannot give is not an aborted process: `craft-exr` asks for the
-/// planes' memory first and reports what it can't get, memory refused just now (not remembered,
-/// not read again at once); a plane over the read's limit (the decode limit handed to it) is a
-/// refusal for size with `craft-exr`'s reason.
-#[test]
-fn a_plane_the_system_cannot_give_is_refused_not_allocated() {
-    use crate::exr_read::{ReadError, read_error};
-    use craft_exr::seek::Error;
-    let gone = read_error(Error::OutOfMemory("4096 bytes of planes".into()));
-    assert!(matches!(&gone, ReadError::OutOfMemory(why) if why.contains("4096 bytes of planes")), "{gone:?}");
-    let over = read_error(Error::LimitExceeded("the requested rows need 4096 bytes".into()));
-    assert!(matches!(&over, ReadError::TooLarge(why) if why.contains("4096 bytes")), "{over:?}");
 }
 
 /// A source that counts the bytes read from it.

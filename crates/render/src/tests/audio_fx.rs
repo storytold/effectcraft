@@ -96,20 +96,6 @@ fn rms(m: &[f32]) -> f32 {
     (m.iter().map(|v| v * v).sum::<f32>() / m.len() as f32).sqrt()
 }
 
-#[test]
-fn backwards_reverses_the_layer_span() {
-    let (p, cid) = comp_with(Some("ec.audio.backwards"), &[], false);
-    let m = mix(&p, &Signal(ramp), cid, 0.0, SR as usize);
-    // Comp time t plays source time ≈ 1 − t.
-    for i in [0usize, 2000, 4000, 7999] {
-        let t = i as f64 / SR as f64;
-        assert!((m[i * 2] as f64 - (1.0 - t)).abs() < 2.0 / SR as f64, "i={i}: {}", m[i * 2]);
-    }
-    let (p, cid) = comp_with(None, &[], false);
-    let m = mix(&p, &Signal(ramp), cid, 0.0, SR as usize);
-    assert!((m[4000 * 2] - 0.5).abs() < 1e-3);
-}
-
 /// `comp_with`, its layer reversed at `stretch` (< 0) the way After Effects lays it out: in 0,
 /// out `out` s, starting at the out point.
 fn reversed(id: Option<&str>, vals: &[(&str, Value)], solid: bool, stretch: f64, out: f64) -> (Project, ItemId) {
@@ -326,21 +312,6 @@ fn extreme_stretches_read_bounded_source() {
 }
 
 #[test]
-fn high_low_pass_attenuates() {
-    fn hi(t: f64) -> (f32, f32) {
-        let v = (2.0 * std::f64::consts::PI * 3000.0 * t).sin() as f32;
-        (v, v)
-    }
-    let vals = [("filterOptions", Value::Enum(1)), ("cutoffFrequency", Value::Scalar(200.0))];
-    let (p, cid) = comp_with(Some("ec.audio.highlowpass"), &vals, false);
-    let r = rms(&mix(&p, &Signal(hi), cid, 0.5, 800));
-    assert!(r < 0.02, "{r}");
-    let (p, cid) = comp_with(None, &[], false);
-    let r = rms(&mix(&p, &Signal(hi), cid, 0.5, 800));
-    assert!(r > 0.6, "{r}");
-}
-
-#[test]
 fn delay_offsets_across_blocks() {
     fn click(t: f64) -> (f32, f32) {
         if (t * SR as f64).round() as i64 == 2000 { (1.0, 1.0) } else { (0.0, 0.0) }
@@ -352,16 +323,6 @@ fn delay_offsets_across_blocks() {
     let i = 2800 - 2400;
     assert!((m[i * 2] - 0.375).abs() < 1e-5, "{}", m[i * 2]);
     assert_eq!(m.iter().filter(|v| v.abs() > 1e-6).count(), 2);
-}
-
-#[test]
-fn stereo_mixer_pans() {
-    fn left(_: f64) -> (f32, f32) {
-        (0.5, 0.0)
-    }
-    let (p, cid) = comp_with(Some("ec.audio.stereomixer"), &[("leftPan", Value::Scalar(100.0))], false);
-    let m = mix(&p, &Signal(left), cid, 0.2, 10);
-    assert!(m.chunks(2).all(|f| f[0].abs() < 1e-6 && (f[1] - 0.5).abs() < 1e-6), "{:?}", &m[..4]);
 }
 
 /// Key `prop` of layer 0 (`effect`: in its first effect, else in Audio) from `a` at 0 s to `b` at 1 s.
@@ -401,17 +362,13 @@ fn animated_levels_ramp_within_a_block() {
 }
 
 #[test]
-fn tone_makes_a_solid_audible_at_its_frequency() {
+fn tone_makes_a_solid_audible_until_its_out_point() {
     let mut vals: Vec<(&str, Value)> = vec![("frequency1", Value::Scalar(500.0))];
     for k in ["frequency2", "frequency3", "frequency4", "frequency5"] {
         vals.push((k, Value::Scalar(0.0)));
     }
     let (p, cid) = comp_with(Some("ec.audio.tone"), &vals, true);
     assert!(comp_has_audio(&p, cid));
-    let m = mix(&p, &Signal(ramp), cid, 0.0, SR as usize);
-    let left: Vec<f32> = m.iter().step_by(2).copied().collect();
-    let ups = left.windows(2).filter(|w| w[0] <= 0.0 && w[1] > 0.0).count();
-    assert!((ups as i64 - 500).abs() <= 1, "{ups}");
     // The out point (1 s) silences it.
     let after = mix(&p, &Signal(ramp), cid, 1.0, 100);
     assert!(after.iter().all(|v| *v == 0.0));

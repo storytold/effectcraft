@@ -116,8 +116,6 @@ pub(crate) trait VideoEncoder: Send {
     }
 }
 
-// ---------------------------------------------------------------- H.264
-
 struct H264 {
     enc: craft_video::h264::Encoder,
     w: u32,
@@ -186,8 +184,6 @@ impl VideoEncoder for H264 {
 }
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
-
-// ---------------------------------------------------------------- ProRes
 
 struct ProRes {
     enc: craft_video::prores::Encoder,
@@ -290,8 +286,6 @@ fn rgba_to_yuv_10(rgba: &[u8], w: usize, h: usize, full_chroma: bool, y: &mut [u
     });
 }
 
-// ---------------------------------------------------------------- audio
-
 enum Audio {
     Aac(Box<craft_audio::aac::Encoder>),
     Pcm,
@@ -348,7 +342,7 @@ pub(crate) fn pcm_bytes(buf: &[f32], fmt: AudioFormat, big_endian: bool) -> Vec<
     out
 }
 
-// ---------------------------------------------------------------- the movie
+// the movie
 
 type Writer<'f, 's> = Mp4Writer<&'f mut crate::out::Out<'s>>;
 
