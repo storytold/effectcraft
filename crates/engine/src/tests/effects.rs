@@ -240,6 +240,35 @@ fn effect_clipboard_is_a_snapshot_and_repeated_paste_uses_the_target_comps_cti()
 }
 
 #[test]
+fn effects_can_be_pasted_after_opening_another_project() {
+    let (mut s, a, b) = comp_with_two_solids();
+    let blur = apply(&mut s, a, "Gaussian Blur");
+    let displacement = apply(&mut s, a, "Displacement Map");
+    animate_effect(&mut s, a, blur, "blurriness", &[(1.0, 10.0), (3.0, 30.0)]);
+    let map = effect_group(&s, a, displacement).get("displacementMapLayer").unwrap().uid;
+    s.execute("prop.set", json!({"layer": a, "prop": map, "value": b})).unwrap();
+    s.state.selected_props = vec![(LayerId(a), blur), (LayerId(a), displacement)];
+    s.execute("edit.copy", json!({})).unwrap();
+
+    s.execute("file.newProject", json!({})).unwrap();
+    s.execute("comp.new", json!({"name": "Next project", "frameRate": 30, "duration": 10})).unwrap();
+    let target = s.execute("layer.newSolid", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newSolid", json!({})).unwrap();
+    s.execute("layer.select", json!({"layers": [target]})).unwrap();
+    s.execute("time.set", json!({"time": 4.0})).unwrap();
+    let result = s.execute("edit.paste", json!({})).unwrap();
+    let ids = result["effects"].as_array().unwrap();
+    assert_eq!(ids.len(), 2);
+    assert_eq!(result["clearedLayerReferences"], 1);
+    let keys = effect_group(&s, target, ids[0].as_u64().unwrap()).get("blurriness").unwrap().keys.clone();
+    assert_eq!(keys.iter().map(|k| (k.time.seconds(), k.value.as_f64())).collect::<Vec<_>>(), [(4.0, 10.0), (6.0, 30.0)]);
+    let group = effect_group(&s, target, ids[1].as_u64().unwrap());
+    assert_eq!(group.get("displacementMapLayer").unwrap().value, KV::Layer(None));
+    assert!(s.undo());
+    assert!(fx_names(&s, target).is_empty());
+}
+
+#[test]
 fn invalid_effect_paste_timing_leaves_every_target_and_history_unchanged() {
     for stretch in [0.0, f64::NAN, f64::INFINITY, 1e-300, 1e300] {
         let (mut s, a, b) = comp_with_two_solids();

@@ -270,7 +270,14 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        let effect_clipboard = std::mem::take(&mut self.state.effect_clipboard);
+        self.state = EditorState {
+            snapping: true,
+            view_layout: 1,
+            effect_clipboard_from_other_project: !effect_clipboard.is_empty(),
+            effect_clipboard,
+            ..Default::default()
+        };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.

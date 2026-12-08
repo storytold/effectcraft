@@ -99,6 +99,9 @@ pub struct EditorState {
     /// Paste adds them to the selected layers at the destination comp's CTI.
     #[serde(skip)]
     pub effect_clipboard: Vec<effectcraft_project::PropGroup>,
+    /// A replaced project invalidates any layer IDs held by copied effects.
+    #[serde(skip)]
+    pub effect_clipboard_from_other_project: bool,
     /// Copied shape items (Edit ▸ Copy with groups, paths, paints or path operations selected in
     /// a shape layer's Contents); Paste adds them to the selected shape layers.
     #[serde(skip)]

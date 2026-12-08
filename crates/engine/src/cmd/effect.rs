@@ -1103,6 +1103,7 @@ fn copy(s: &mut Session, p: &Value) -> Result<Value> {
     s.state.clip_is_keys = false;
     let n = groups.len();
     s.state.effect_clipboard = groups;
+    s.state.effect_clipboard_from_other_project = false;
     Ok(json!({"effects": n}))
 }
 
@@ -1120,13 +1121,28 @@ pub(crate) fn unique_name(fx: &PropGroup, base: &str) -> String {
 /// key lands at the destination comp's CTI; all other keys keep their comp-time offsets.
 fn paste(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "effect.paste";
-    let clip = s.state.effect_clipboard.clone();
+    let mut clip = s.state.effect_clipboard.clone();
     if clip.is_empty() {
         return Err(bad("effect.paste", "no effects on the clipboard"));
     }
     let (cid, ids) = layers_p(s, p)?;
     if ids.is_empty() {
         return Err(bad("effect.paste", "select a layer to paste effects onto"));
+    }
+    // A numeric layer ID from another project may now identify an unrelated layer.
+    let mut cleared_layer_references = 0;
+    if s.state.effect_clipboard_from_other_project {
+        for group in &mut clip {
+            group.walk_mut(&mut |prop| {
+                for value in std::iter::once(&mut prop.value).chain(prop.keys.iter_mut().map(|key| &mut key.value)) {
+                    if let effectcraft_keyframe::Value::Layer(id) = value
+                        && id.take().is_some()
+                    {
+                        cleared_layer_references += 1;
+                    }
+                }
+            });
+        }
     }
     let sel = selected_effects(s);
     let cti = s.time_of(cid);
@@ -1164,6 +1180,10 @@ fn paste(s: &mut Session, p: &Value) -> Result<Value> {
         st.selected_props = new_sel;
         Ok(out)
     })?;
+    if cleared_layer_references > 0 {
+        s.toast("Pasted effects. Select new layers for inputs from the previous project.");
+        return Ok(json!({"effects": uids, "clearedLayerReferences": cleared_layer_references}));
+    }
     Ok(json!({"effects": uids}))
 }
 
