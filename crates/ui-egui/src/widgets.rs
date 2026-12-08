@@ -1093,7 +1093,7 @@ pub fn focus_when_opened(ui: &Ui, id: egui::Id, entry: &Response) {
     }
 }
 
-/// Show a popup menu anchored at `pos` with string options; returns the chosen index.
+/// Show a popup menu anchored at `pos` with full-width options; returns the chosen index.
 pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String], current: Option<usize>) -> Option<usize> {
     if !popup_is_open(ui, id) {
         return None;
@@ -1103,21 +1103,23 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
         ui.set_min_width(160.0);
         let mut chosen = None;
         let mut first = true;
-        for (i, o) in options.iter().enumerate() {
-            if o == "-" {
-                ui.separator();
-            } else {
-                let r = ui.selectable_label(current == Some(i), o);
-                // The keyboard starts on the current entry (the first one, with none current).
-                if current == Some(i) || (current.is_none() && first) {
-                    focus_when_opened(ui, id, &r);
-                }
-                first = false;
-                if r.clicked() {
-                    chosen = Some(i);
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, o) in options.iter().enumerate() {
+                if o == "-" {
+                    ui.separator();
+                } else {
+                    let r = ui.selectable_label(current == Some(i), o);
+                    // The keyboard starts on the current entry (the first one, with none current).
+                    if current == Some(i) || (current.is_none() && first) {
+                        focus_when_opened(ui, id, &r);
+                    }
+                    first = false;
+                    if r.clicked() {
+                        chosen = Some(i);
+                    }
                 }
             }
-        }
+        });
         chosen
     })
 }
