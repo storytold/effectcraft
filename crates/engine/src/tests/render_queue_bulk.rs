@@ -175,3 +175,58 @@ fn a_null_items_selector_is_an_error_not_the_single_item_fallback() {
         assert_eq!(s.project.render_queue, before, "{cmd} {p} changed nothing");
     }
 }
+
+#[test]
+fn render_progress_reports_live_frames_and_the_last_completed_item() {
+    use crate::render_queue::{ItemUpdate, JobShared, JobState, RenderJob, lock};
+    use std::sync::Arc;
+
+    let mut s = Session::default();
+    let poll = |s: &mut Session| s.execute("renderQueue.progress", json!({})).unwrap();
+    assert_eq!(poll(&mut s), json!({"rendering": false, "lastItem": null}));
+
+    let shared = Arc::new(JobShared::default());
+    *lock(&shared.state) = JobState {
+        current: Some(42),
+        comp_name: Some("Trailer".into()),
+        output: Some("trailer.mp4".into()),
+        done: 25,
+        total: 100,
+        elapsed: 22.0,
+        item_elapsed: 20.0,
+        output_elapsed: 10.0,
+        remaining: Some(30.0),
+        items_total: 1,
+        ..Default::default()
+    };
+    s.render_job = Some(RenderJob::detached(shared.clone()));
+    let live = poll(&mut s);
+    assert_eq!(live["rendering"], true);
+    assert_eq!(live["item"], 42);
+    assert_eq!(live["compName"], "Trailer");
+    assert_eq!(live["output"], "trailer.mp4");
+    assert_eq!((live["framesDone"].as_u64(), live["framesTotal"].as_u64()), (Some(25), Some(100)));
+    assert_eq!((live["percent"].as_f64(), live["fps"].as_f64(), live["remaining"].as_f64()), (Some(25.0), Some(2.5), Some(30.0)));
+    lock(&shared.state).done = 50;
+    assert_eq!(poll(&mut s)["percent"].as_f64(), Some(50.0));
+
+    {
+        let mut progress = lock(&shared.state);
+        progress.done = 0;
+        progress.total = 0;
+        progress.output_elapsed = 0.0;
+        progress.remaining = None;
+    }
+    assert!(poll(&mut s)["fps"].is_null(), "rate is unknown before the next output starts reporting frames");
+
+    lock(&shared.updates).push(ItemUpdate::Finished { id: 42, status: RenderStatus::Failed("disk full".into()), seconds: 17.0, output: None, timing: None });
+    lock(&shared.state).finished = true;
+    let done = poll(&mut s);
+    assert_eq!(done["rendering"], false);
+    assert_eq!(done["lastItem"]["statusLabel"], "Failed");
+    assert_eq!(done["lastItem"]["item"], 42);
+    assert_eq!(done["lastItem"]["renderTime"].as_f64(), Some(17.0));
+
+    s.replace_project(Default::default(), None);
+    assert_eq!(poll(&mut s)["lastItem"], serde_json::Value::Null);
+}

@@ -107,6 +107,8 @@ contract. A failed queue item gives `isError: true`.
 
 Bridge calls, `wait: false`, batch tools and single-frame tools retain synchronous/polling
 behaviour and do not report MCP progress or cancellation. `renderQueue.render {"wait": false}`
-returns the ids being rendered at once; poll `renderQueue.list` for status and stop it with
-`renderQueue.stop`. Use a direct blocking command call
+returns the ids being rendered at once. Poll `renderQueue.progress {}` for the current
+output module's frame counts, percentage, frames per second and estimated seconds remaining
+without fetching the full queue. Once the job finishes, the same command returns the latest item's
+status and time in `lastItem`. Use `renderQueue.stop` to stop it. Use a direct blocking command call
 for an MCP-cancellable render.

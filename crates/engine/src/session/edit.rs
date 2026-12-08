@@ -224,6 +224,7 @@ impl Session {
             job.wait();
         }
         self.render_job = None;
+        self.last_render_item = None;
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;
