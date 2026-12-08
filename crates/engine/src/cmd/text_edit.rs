@@ -111,8 +111,13 @@ impl TextEdit {
 
 /// The Source Text document of a layer in the active comp at the CTI (keyframed value).
 pub fn layer_doc(s: &Session, lid: LayerId) -> Option<TextDoc> {
-    let l = s.active_comp()?.layer(lid)?;
-    match l.props.prop("text/sourceText")?.value_at(l.layer_time(s.time())) {
+    doc_in(s, s.active_comp_id()?, lid)
+}
+
+/// The Source Text document of a layer of the composition `cid` at that composition's CTI.
+fn doc_in(s: &Session, cid: ItemId, lid: LayerId) -> Option<TextDoc> {
+    let l = s.project.comp(cid)?.layer(lid)?;
+    match l.props.prop("text/sourceText")?.value_at(l.layer_time(s.time_of(cid))) {
         KV::Text(d) => Some(*d),
         KV::Str(t) => Some(TextDoc::plain(&t)),
         _ => None,
@@ -252,12 +257,17 @@ fn doc_bytes(doc: &TextDoc, caret: usize, anchor: usize) -> (usize, usize) {
     char_bytes(&doc.text, caret, anchor)
 }
 
-/// The text layer a text command targets: `layer`, the edited layer, or the selected text layer.
-fn target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
+/// The text layer a text command targets, with its composition (`comp`, else the active one):
+/// `layer`, the edited layer, or the selected text layer.
+///
+/// The editor and the layer selection belong to the active composition, so a `comp` that is not
+/// active needs `layer`.
+fn target(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId)> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let lid = match p.get("layer") {
         Some(v) => resolve_layer(comp, v).ok_or_else(|| bad(cmd, format!("no layer {v}")))?,
+        None if !is_active(s, cid) => return Err(bad(cmd, format!("give layer: composition {} is not the active one", cid.0))),
         None => match &s.state.text_edit {
             Some(e) => e.layer,
             None => s
@@ -270,9 +280,41 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
         },
     };
     match comp.layer(lid) {
-        Some(l) if matches!(l.source, LayerSource::Text) => Ok(lid),
+        Some(l) if matches!(l.source, LayerSource::Text) => Ok((cid, lid)),
         _ => Err(bad(cmd, "not a text layer")),
     }
+}
+
+fn is_active(s: &Session, cid: ItemId) -> bool {
+    s.active_comp_id() == Some(cid)
+}
+
+/// [`target`] for a command that works on the on-canvas editor (its selection and caret), which
+/// exists only in the active composition: a `comp` that is not active is refused by name.
+fn editor_target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
+    let (cid, lid) = target(s, p, cmd)?;
+    if is_active(s, cid) {
+        Ok(lid)
+    } else {
+        Err(bad(cmd, format!("composition {} is not the active one, and text is selected only in the active composition: open it first (comp.open)", cid.0)))
+    }
+}
+
+/// The editor a command acts through: the session on `lid` in the active composition (started
+/// when there is none), or, for a composition that is not active, a caret at the end of the text
+/// that is not kept, so the active composition's editor and selection stay as they are.
+fn editor_for(s: &mut Session, cid: ItemId, lid: LayerId) -> TextEdit {
+    if is_active(s, cid) {
+        return session_on(s, lid);
+    }
+    let n = doc_in(s, cid, lid).map_or(0, |d| d.char_len());
+    TextEdit { layer: lid, anchor: n, caret: n, ..Default::default() }
+}
+
+/// What an editing command answers: the editor's state, or, for a composition that is not
+/// active (it has no editor), where the caret would be after the edit.
+fn reply(s: &Session, cid: ItemId, lid: LayerId, caret: usize) -> Value {
+    if is_active(s, cid) { state_json(s) } else { json!({"comp": cid.0, "layer": lid.0, "anchor": caret, "caret": caret, "start": caret, "end": caret}) }
 }
 
 /// The edit session on `lid` (started with the caret at the end when there is none).
@@ -298,19 +340,33 @@ pub(crate) fn edit_doc(
     lid: LayerId,
     f: impl FnOnce(&mut TextDoc, &mut EditorState) -> Result<()>,
 ) -> Result<()> {
+    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
+    edit_doc_in(s, label, merge, cid, lid, f)
+}
+
+/// [`edit_doc`] for a layer of the composition `cid`, at that composition's CTI. The editor
+/// state `f` is given belongs to the active composition.
+fn edit_doc_in(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    cid: ItemId,
+    lid: LayerId,
+    f: impl FnOnce(&mut TextDoc, &mut EditorState) -> Result<()>,
+) -> Result<()> {
     let mut f = Some(f);
-    edit_doc_inner(s, label, merge, lid, &mut |doc, st| f.take().map_or(Ok(()), |f| f(doc, st)))
+    edit_doc_inner(s, label, merge, cid, lid, &mut |doc, st| f.take().map_or(Ok(()), |f| f(doc, st)))
 }
 
 fn edit_doc_inner(
     s: &mut Session,
     label: &str,
     merge: Option<&str>,
+    cid: ItemId,
     lid: LayerId,
     f: &mut dyn FnMut(&mut TextDoc, &mut EditorState) -> Result<()>,
 ) -> Result<()> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     let revision = s.revision;
     s.edit_text_doc(label, merge, |proj, st| {
         let l = layer_mut(proj, cid, lid)?;
@@ -340,7 +396,7 @@ fn edit_doc_inner(
     })?;
     // The editor's unavailable-text receipt identity follows only its own document: an edit to
     // another text layer while this editor is open must not cancel the composition.
-    if s.revision != revision && s.state.text_edit.as_ref().is_some_and(|e| e.layer == lid) {
+    if s.revision != revision && is_active(s, cid) && s.state.text_edit.as_ref().is_some_and(|e| e.layer == lid) {
         s.note_text_edit_change();
     }
     Ok(())
@@ -355,7 +411,7 @@ fn state_json(s: &Session) -> Value {
 
 /// `text.edit`: start editing a text layer.
 fn edit(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.edit")?;
+    let lid = editor_target(s, p, "text.edit")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
     let (anchor, caret) = match p.get("select") {
         Some(Value::Array(a)) => {
@@ -389,7 +445,7 @@ pub(crate) fn end_edit(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 fn set_selection(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.setSelection")?;
+    let lid = editor_target(s, p, "text.setSelection")?;
     let n = layer_doc(s, lid).map_or(0, |d| d.char_len());
     let mut e = session_on(s, lid);
     let g = |k: &str| p.get(k).and_then(Value::as_u64).map(|x| (x as usize).min(n));
@@ -451,7 +507,7 @@ fn move_target(s: &Session, e: &TextEdit, doc: &TextDoc, to: &str) -> Result<(us
 }
 
 fn move_caret(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.moveCaret")?;
+    let lid = editor_target(s, p, "text.moveCaret")?;
     let doc = layer_doc(s, lid).ok_or_else(|| bad("text.moveCaret", "not a text layer"))?;
     let e = session_on(s, lid);
     let to =
@@ -474,18 +530,21 @@ fn move_caret(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Replace the selection (or `range`) with `text`; the caret goes after it.
 fn insert(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.insert")?;
+    let (cid, lid) = target(s, p, "text.insert")?;
     let text = str_p(p, "text").ok_or_else(|| bad("text.insert", "give text"))?.replace("\r\n", "\n").replace('\r', "\n");
-    let e = session_on(s, lid);
+    let active = is_active(s, cid);
+    let e = editor_for(s, cid, lid);
     let r = text_range_p(p).unwrap_or_else(|| e.range());
     let pending = e.pending.clone();
     let merge = str_p(p, "merge").map(str::to_string);
-    edit_doc(s, "Edit Text", merge.as_deref(), lid, |doc, st| {
+    let mut caret = 0;
+    edit_doc_in(s, "Edit Text", merge.as_deref(), cid, lid, |doc, st| {
         let n = doc.char_len();
         let r = r.start.min(n)..r.end.min(n);
         doc.replace_range(r.clone(), &text, pending.as_ref());
         let c = r.start + text.chars().count();
-        if let Some(ed) = st.text_edit.as_mut().filter(|ed| ed.layer == lid) {
+        caret = c;
+        if let Some(ed) = st.text_edit.as_mut().filter(|ed| active && ed.layer == lid) {
             ed.anchor = c;
             ed.caret = c;
             ed.pending = None;
@@ -493,14 +552,15 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(state_json(s))
+    Ok(reply(s, cid, lid, caret))
 }
 
 /// Delete the selection, or one character / word before (backward) or after the caret.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.delete")?;
-    let doc = layer_doc(s, lid).ok_or_else(|| bad("text.delete", "not a text layer"))?;
-    let e = session_on(s, lid);
+    let (cid, lid) = target(s, p, "text.delete")?;
+    let doc = doc_in(s, cid, lid).ok_or_else(|| bad("text.delete", "not a text layer"))?;
+    let active = is_active(s, cid);
+    let e = editor_for(s, cid, lid);
     let n = doc.char_len();
     let forward = str_p(p, "direction") == Some("forward");
     let word = b_p(p, "word").unwrap_or(false);
@@ -511,12 +571,12 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         None => (if word { effectcraft_keyframe::text_doc::word_left(&doc.text, e.caret) } else { e.caret.saturating_sub(1) })..e.caret,
     };
     if r.is_empty() {
-        return Ok(state_json(s));
+        return Ok(reply(s, cid, lid, e.caret));
     }
     let merge = str_p(p, "merge").map(str::to_string);
-    edit_doc(s, "Edit Text", merge.as_deref(), lid, |doc, st| {
+    edit_doc_in(s, "Edit Text", merge.as_deref(), cid, lid, |doc, st| {
         doc.replace_range(r.clone(), "", None);
-        if let Some(ed) = st.text_edit.as_mut().filter(|ed| ed.layer == lid) {
+        if let Some(ed) = st.text_edit.as_mut().filter(|ed| active && ed.layer == lid) {
             ed.anchor = r.start;
             ed.caret = r.start;
             ed.pending = None;
@@ -524,7 +584,7 @@ fn delete(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
-    Ok(state_json(s))
+    Ok(reply(s, cid, lid, r.start))
 }
 
 /// How many whole characters `before_bytes` / `after_bytes` cover around `r`.
@@ -553,7 +613,7 @@ fn surrounding_bytes_as_chars(text: &str, n: usize, r: std::ops::Range<usize>, b
 /// Source Text and a large static document are not copied or evaluated again just to decide what
 /// the input method asked to replace.
 fn delete_surrounding(s: &mut Session, p: &Value) -> Result<Value> {
-    let lid = target(s, p, "text.deleteSurrounding")?;
+    let lid = editor_target(s, p, "text.deleteSurrounding")?;
     // Only an open edit session has a selection to keep: without one there is nothing an input
     // method could be replacing.
     let e = match &s.state.text_edit {
@@ -671,16 +731,17 @@ fn paste_match(s: &mut Session, p: &Value) -> Result<Value> {
         Some(t) => t.to_string(),
         None => s.state.text_clipboard.as_ref().map(|c| c.text.clone()).ok_or_else(|| bad("edit.pasteTextMatchFormatting", "nothing to paste"))?,
     };
-    if s.state.text_edit.is_none() {
-        // Not editing: replace the selected text layers' text, keeping their formatting.
-        let lid = target(s, p, "edit.pasteTextMatchFormatting")?;
-        edit_doc(s, "Paste Text and Match Formatting", None, lid, |doc, _| {
+    let (cid, lid) = target(s, p, "edit.pasteTextMatchFormatting")?;
+    if s.state.text_edit.is_none() || !is_active(s, cid) {
+        // Not editing (the editor is the active composition's): replace the text layer's text,
+        // keeping its formatting.
+        edit_doc_in(s, "Paste Text and Match Formatting", None, cid, lid, |doc, _| {
             doc.set_text(&text);
             Ok(())
         })?;
         return Ok(Value::Null);
     }
-    let e = session_on(s, target(s, p, "edit.pasteTextMatchFormatting")?);
+    let e = session_on(s, lid);
     let doc = layer_doc(s, e.layer).ok_or_else(|| bad("edit.pasteTextMatchFormatting", "not a text layer"))?;
     let style = e.pending.clone().unwrap_or_else(|| if e.is_empty() { doc.insertion_style(e.caret) } else { doc.style_at(e.range().start) });
     let r = e.range();
@@ -703,26 +764,33 @@ fn paste_formatting(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = s.state.text_clipboard.clone().ok_or_else(|| bad("edit.pasteTextFormattingOnly", "copy some text first"))?;
     let style = clip.style_at(0);
     let para = clip.para(0);
-    let targets: Vec<(LayerId, Option<std::ops::Range<usize>>)> = match &s.state.text_edit {
-        Some(e) => vec![(e.layer, (!e.is_empty()).then(|| e.range()))],
-        None => {
-            let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+    // A layer of a composition that is not active is formatted whole: the editor and the layer
+    // selection are the active composition's.
+    let elsewhere = if is_active(s, comp_id(s, p)?) { None } else { Some(target(s, p, "edit.pasteTextFormattingOnly")?) };
+    let active = s.active_comp_id();
+    let targets: Vec<(ItemId, LayerId, Option<std::ops::Range<usize>>)> = match (elsewhere, &s.state.text_edit) {
+        (Some((cid, lid)), _) => vec![(cid, lid, None)],
+        (None, Some(e)) => vec![(active.ok_or(EngineError::NoComp)?, e.layer, (!e.is_empty()).then(|| e.range()))],
+        (None, None) => {
+            let cid = active.ok_or(EngineError::NoComp)?;
+            let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
             let ids: Vec<LayerId> = match p.get("layer") {
-                Some(_) => vec![target(s, p, "edit.pasteTextFormattingOnly")?],
+                Some(_) => vec![target(s, p, "edit.pasteTextFormattingOnly")?.1],
                 None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text))).collect(),
             };
-            ids.into_iter().map(|l| (l, None)).collect()
+            ids.into_iter().map(|l| (cid, l, None)).collect()
         }
     };
-    if let Some(e) = s.state.text_edit.as_mut()
+    if elsewhere.is_none()
+        && let Some(e) = s.state.text_edit.as_mut()
         && e.is_empty()
     {
         // Caret only: the next typed text takes the formatting.
         e.pending = Some(style);
         return Ok(state_json(s));
     }
-    for (lid, r) in targets {
-        edit_doc(s, "Paste Text Formatting Only", None, lid, |doc, _| {
+    for (cid, lid, r) in targets {
+        edit_doc_in(s, "Paste Text Formatting Only", None, cid, lid, |doc, _| {
             let n = doc.char_len();
             let r = r.clone().unwrap_or(0..n.max(1));
             doc.apply_style(r.clone(), |st| *st = style.clone());
@@ -853,9 +921,9 @@ pub fn font_features(s: &mut Session, p: &Value) -> Result<Value> {
     let (family, style) = match p.get("font").and_then(Value::as_str) {
         Some(f) => (f.to_string(), p.get("style").and_then(Value::as_str).unwrap_or("Regular").to_string()),
         None => {
-            let lid = target(s, p, "text.fontFeatures")?;
-            let doc = layer_doc(s, lid).ok_or_else(|| bad("text.fontFeatures", "not a text layer"))?;
-            let at = s.state.text_edit.as_ref().filter(|e| e.layer == lid).map_or(0, |e| e.range().start);
+            let (cid, lid) = target(s, p, "text.fontFeatures")?;
+            let doc = doc_in(s, cid, lid).ok_or_else(|| bad("text.fontFeatures", "not a text layer"))?;
+            let at = s.state.text_edit.as_ref().filter(|e| is_active(s, cid) && e.layer == lid).map_or(0, |e| e.range().start);
             let st = doc.style_at(at);
             (st.font, st.style)
         }
@@ -921,7 +989,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Text",
             [],
             None,
-            "{layer?, select?: [anchor, caret]|\"none\", caret?, created?} → {layer, anchor, caret}",
+            "{comp?, layer?, select?: [anchor, caret]|\"none\", caret?, created?} → {layer, anchor, caret} (comp must be the active composition: text is selected only there)",
             editing_or_text_layer,
             edit
         ),
@@ -931,7 +999,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "OpenType Features",
             [],
             None,
-            "{layer?, font?, style?} → {family, style, features: [tags], options: {smallCaps, superscript, stylisticSets: [n], fractions, …}} (what the font sets with its own glyphs)",
+            "{comp?, layer?, font?, style?} → {family, style, features: [tags], options: {smallCaps, superscript, stylisticSets: [n], fractions, …}} (what the font sets with its own glyphs)",
             always,
             font_features
         ),
@@ -949,7 +1017,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Text Selection",
             [],
             None,
-            "{layer?, start, end?} | {anchor, caret} | {select: \"all\"} (character indices)",
+            "{comp?, layer?, start, end?} | {anchor, caret} | {select: \"all\"} (character indices; comp must be the active composition: text is selected only there)",
             editing_or_text_layer,
             set_selection
         ),
@@ -958,17 +1026,25 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Text Caret",
             [],
             None,
-            "{to: left|right|wordLeft|wordRight|lineStart|lineEnd|up|down|paraStart|paraEnd|start|end, extend?}",
+            "{comp?, layer?, to: left|right|wordLeft|wordRight|lineStart|lineEnd|up|down|paraStart|paraEnd|start|end, extend?} (comp must be the active composition: the caret is only there)",
             editing,
             move_caret
         ),
-        cmd!("text.insert", "Type Text", [], None, "{layer?, text, range?: [start, end], merge?} (replaces the selection)", editing_or_text_layer, insert),
+        cmd!(
+            "text.insert",
+            "Type Text",
+            [],
+            None,
+            "{comp?, layer?, text, range?: [start, end], merge?} (replaces the selection; with a comp that is not active, give layer: range, else the end of its text, is replaced and no editor is started)",
+            editing_or_text_layer,
+            insert
+        ),
         cmd!(
             "text.delete",
             "Delete Text",
             [],
             None,
-            "{layer?, direction?: backward|forward, word?, range?: [start, end], merge?}",
+            "{comp?, layer?, direction?: backward|forward, word?, range?: [start, end], merge?} (with a comp that is not active, give layer: range, else backward from the end of its text, is deleted and no editor is started)",
             editing_or_text_layer,
             delete
         ),
@@ -977,7 +1053,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Text Around Selection",
             [],
             None,
-            "{layer?, before?, after?, bytes?, merge?} (input-method replacement: the characters before and after the selection are deleted, the selection stays; bytes counts UTF-8 bytes)",
+            "{comp?, layer?, before?, after?, bytes?, merge?} (input-method replacement: the characters before and after the selection are deleted, the selection stays; bytes counts UTF-8 bytes; comp must be the active composition: text is selected only there)",
             editing_or_text_layer,
             delete_surrounding
         ),
@@ -986,7 +1062,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Text and Match Formatting",
             ["Edit"],
             None,
-            "{text?} (the clipboard's text in the style at the caret)",
+            "{comp?, layer?, text?} (the clipboard's text in the style at the caret; all of the layer's text when not editing, or with a comp that is not active)",
             editing_or_text_layer,
             paste_match
         ),
@@ -995,7 +1071,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Text Formatting Only",
             ["Edit"],
             None,
-            "{layer?} (the copied text's formatting on the selected text or text layers)",
+            "{comp?, layer?} (the copied text's formatting on the selected text or text layers; on all of the layer's text with a comp that is not active)",
             has_text_clip,
             paste_formatting
         ),

@@ -702,6 +702,12 @@ indices): character attributes
    `text.deleteSurrounding {"before":1,"after":2,"bytes":true}` deletes the characters around the
    selection without deleting it (what an input method's replacement asks for: the selection stays
    for the commit that follows; a byte count ending inside a character leaves that character).
+   With `comp` and `layer`, `text.insert`, `text.delete`, `text.fontFeatures` and the two
+   `edit.pasteText…` commands work on a text layer of a composition that is not active, without
+   starting an editor there: with no `range`, `text.insert` adds at the end of the text and
+   `text.delete` deletes backward from it. The selection and caret exist only in the active
+   composition, so `text.edit`, `text.setSelection`, `text.moveCaret` and `text.deleteSurrounding`
+   refuse a `comp` that is not active; `comp.open` it first.
 3. `layer.setText {"range":[6,11], "size":40, "fill":"#ff5500"}` styles the selection (the
    Character panel does the same); with an empty range it sets the style the next typed text takes.
 4. `edit.copy`, `edit.paste`, `edit.pasteTextMatchFormatting` and `edit.pasteTextFormattingOnly`
