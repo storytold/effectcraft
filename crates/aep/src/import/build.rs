@@ -660,12 +660,7 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
             import_shapes(&layer, &what, &tm, &mut Ids(&mut project.next_id), contents, &mut cx.col);
         }
         if is_text {
-            import_source_text(&mut l, &layer, &what, cx);
-            if let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties"))
-                && let Some(target) = l.props.group_mut("text")
-            {
-                import_animation(&text, &what, &tm, &mut Ids(&mut project.next_id), target, &mut cx.col);
-            }
+            import_text_layer(&mut l, &layer, &what, &tm, &mut Ids(&mut project.next_id), cx);
         }
         if let Some(masks) = l.props.sub_mut("masks") {
             // On a text or shape layer, which has no source, the mask box is stored in layer
@@ -719,9 +714,8 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
     }
 }
 
-/// The Source Text of a text layer from its text document and its expression, and the reports
-/// of what is not imported.
-fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &mut Ctx<'_>) {
+/// Imports a text layer's source text, expression, and animation, and reports what was lost.
+fn import_text_layer(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, cx: &mut Ctx<'_>) {
     match layer.text_document() {
         Some(doc) => {
             let value = text_doc(&doc, what, cx.options.has_font, &mut cx.col);
@@ -734,6 +728,11 @@ fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &
     }
     import_source_text_expression(layer, l.props.prop_mut("text/sourceText"), what, &mut cx.col);
     report_text_extras(layer, what, &mut cx.col);
+    if let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties"))
+        && let Some(target) = l.props.group_mut("text")
+    {
+        import_animation(&text, what, tm, ids, target, &mut cx.col);
+    }
 }
 
 /// Whether a precomp layer of `to` in `from` closes a loop: `to` is `from`, or `to` already uses
