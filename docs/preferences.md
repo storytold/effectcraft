@@ -255,7 +255,7 @@ Commands (CLI, MCP, control channel):
 - `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
   `scripting.autoComplete` (on, Tab accepts), `scripting.bracketMatching` (on), and `scripting.wordWrap` (off)
   control the Timeline's expression editor.
-- `scripting.errorBanner` (on) shows the first failing expression along the bottom of the Composition panel.
+- `scripting.errorBanner` (on) shows an error message with the property, layer and composition names along the bottom of the Composition panel. Click the message to reveal the expression in the Timeline.
   Click the banner to reveal it.
 - `roto.model` (Settings ▸ Roto Brush): the segmentation model Roto Brush 2.0 / 3.0 use,
   `classical` (built in) or `mobilesam` (once installed). The page lists every registered model
