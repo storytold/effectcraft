@@ -655,41 +655,47 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
         let optional = !matches!(*key, "name" | "label");
         let id = egui::Id::unique(("proj-sort", *key));
         let full = Rect::from_min_size(pos2(x - 4.0, hdr.min.y), vec2(*w, hdr.height()));
-        if optional && ui.memory(|m| m.has_focus(id)) {
-            let scroll = widgets::reveal_moved_column(ui, id, full, cl.opt_clip(hdr), cl.hscroll, cl.overflow);
+        let hr = if optional { cl.opt_clip(full) } else { full };
+        let hit = hr.intersect(hdr);
+        let visible = hit.is_positive();
+        // Register clipped columns in the same Tab order with an empty pointer hit target.
+        let bounds = if visible { hit } else { Rect::from_min_max(full.max, full.min) };
+        let sense = if optional { Sense::click_and_drag() } else { Sense::click() };
+        let resp = ui.interact(bounds, id, sense);
+        if optional && resp.has_focus() {
+            let clip = cl.opt_clip(hdr);
+            let scroll = if resp.gained_focus() {
+                widgets::reveal_column(full, clip, cl.hscroll, cl.overflow)
+            } else {
+                widgets::reveal_moved_column(ui, id, full, clip, cl.hscroll, cl.overflow)
+            };
             if scroll != cl.hscroll {
                 app.ui.project_hscroll = scroll;
                 ui.ctx().request_repaint();
             }
         }
-        let hr = if optional { cl.opt_clip(full) } else { full };
-        let hit = hr.intersect(hdr);
-        if !hit.is_positive() && !ui.memory(|m| m.has_focus(id)) {
-            continue;
+        if visible {
+            hp.with_clip_rect(hr).text(
+                pos2(*x, hdr.center().y),
+                Align2::LEFT_CENTER,
+                crate::i18n::tr(label),
+                Tokens::ui(11.0),
+                if resp.hovered() { t.text } else { t.text_dim },
+            );
+            if *key == "label" {
+                icons::paint(&hp, Rect::from_center_size(pos2(label_x, hdr.center().y), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
+            }
+            if app.ui.project_sort == *key {
+                let c = pos2(hr.max.x - 10.0, hdr.center().y);
+                let d = if app.ui.project_sort_desc { 1.0 } else { -1.0 };
+                hp.add(egui::Shape::convex_polygon(
+                    vec![pos2(c.x - 4.0, c.y - 2.0 * d), pos2(c.x + 4.0, c.y - 2.0 * d), pos2(c.x, c.y + 2.5 * d)],
+                    t.text_dim,
+                    Stroke::NONE,
+                ));
+            }
+            app.auto.add(&format!("project.sort.{key}"), hr, if label.is_empty() { "Label" } else { label });
         }
-        // An optional column's header also drags sideways to move the column.
-        let sense = if optional { Sense::click_and_drag() } else { Sense::click() };
-        let resp = ui.interact(hit, id, sense);
-        hp.with_clip_rect(hr).text(
-            pos2(*x, hdr.center().y),
-            Align2::LEFT_CENTER,
-            crate::i18n::tr(label),
-            Tokens::ui(11.0),
-            if resp.hovered() { t.text } else { t.text_dim },
-        );
-        if *key == "label" {
-            icons::paint(&hp, Rect::from_center_size(pos2(label_x, hdr.center().y), vec2(10.0, 10.0)), Icon::Keyframe, t.text_dim);
-        }
-        if app.ui.project_sort == *key {
-            let c = pos2(hr.max.x - 10.0, hdr.center().y);
-            let d = if app.ui.project_sort_desc { 1.0 } else { -1.0 };
-            hp.add(egui::Shape::convex_polygon(
-                vec![pos2(c.x - 4.0, c.y - 2.0 * d), pos2(c.x + 4.0, c.y - 2.0 * d), pos2(c.x, c.y + 2.5 * d)],
-                t.text_dim,
-                Stroke::NONE,
-            ));
-        }
-        app.auto.add(&format!("project.sort.{key}"), hr, if label.is_empty() { "Label" } else { label });
         let column = crate::i18n::tr(if label.is_empty() { "Label" } else { label });
         let order = (app.ui.project_sort == *key).then(|| crate::i18n::tr(if app.ui.project_sort_desc { "descending" } else { "ascending" }));
         resp.widget_info(|| {
@@ -699,6 +705,9 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
             };
             egui::WidgetInfo::labeled(egui::Role::Button, true, name)
         });
+        if !visible {
+            ui.ctx().accesskit_node_builder(id, |node| node.clear_bounds());
+        }
         if resp.clicked() {
             if app.ui.project_sort == *key {
                 app.ui.project_sort_desc = !app.ui.project_sort_desc;
@@ -707,14 +716,18 @@ fn draw_header(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, h
                 app.ui.project_sort_desc = false;
             }
         }
-        column_menu(app, &resp);
+        if visible {
+            column_menu(app, &resp);
+        }
         if optional {
             if let Some(before) = widgets::column_move_by_keys(ui, &resp, &shown, key, &t)
                 && let Err(e) = crate::menus::invoke(app, ui.ctx(), "project.moveColumn", json!({"column": key, "before": before}))
             {
                 app.ui.status = e;
             }
-            column_drag(app, ui, &hp, &resp, key, cl);
+            if visible || resp.dragged() || resp.drag_stopped() {
+                column_drag(app, ui, &hp, &resp, key, cl);
+            }
         }
     }
     let hresp = ui.interact(Rect::from_min_max(pos2(end_x, hdr.min.y), hdr.max), egui::Id::unique("proj-hdr-rest"), Sense::CLICK);

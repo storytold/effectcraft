@@ -1268,6 +1268,11 @@ pub fn reveal_moved_column(ui: &Ui, id: egui::Id, full: Rect, clip: Rect, scroll
         return scroll;
     }
 
+    reveal_column(full, clip, scroll, overflow)
+}
+
+/// Scroll far enough to reveal a column, keeping its left edge visible if it is wider than the pane.
+pub fn reveal_column(full: Rect, clip: Rect, scroll: f32, overflow: f32) -> f32 {
     let delta = if full.min.x < clip.min.x { full.min.x - clip.min.x } else { (full.max.x - clip.max.x).clamp(0.0, full.min.x - clip.min.x) };
     (scroll + delta).clamp(0.0, overflow)
 }

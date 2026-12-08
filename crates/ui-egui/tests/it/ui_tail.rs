@@ -329,6 +329,31 @@ fn project_panel_columns_scroll_horizontally() {
     assert_eq!(rect(&h, "project.sort.name").min.x, name0, "Name stays frozen");
 }
 
+#[test]
+fn tab_reveals_and_enter_sorts_an_offscreen_project_column() {
+    let mut h = harness(1100.0);
+    let app = h.state_mut();
+    app.session.prefs.general.language = "en".into();
+    app.ui.project_columns = vec!["type".into(), "comment".into()];
+    effectcraft_ui_egui::panels::project::set_column_width(&mut app.ui, "type", Some(1400.0)).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find("project.sort.comment").is_none());
+    assert_eq!(h.get_by_label("Sort by Comment").accesskit_node().role(), egui::accesskit::Role::Button);
+
+    h.get_by_label("Sort by Type").focus();
+    h.run_steps(2);
+    assert!(h.get_by_label("Sort by Type").is_focused());
+    assert!(h.state().auto.find("project.sort.comment").is_none());
+    press_key(&mut h, egui::Key::Tab);
+    assert!(h.get_by_label("Sort by Comment").is_focused());
+    assert!(h.state().ui.project_hscroll > 0.0);
+    assert!(rect(&h, "project.sort.comment").intersect(rect(&h, "project.columns")).is_positive());
+
+    press_key(&mut h, egui::Key::Enter);
+    assert_eq!(h.state().ui.project_sort, "comment");
+    assert!(h.get_by_label("Sort by Comment, ascending").is_focused());
+}
+
 /// Hovering an icon-only Timeline column header explains it, and the header's own right-click
 /// column menu still opens under the icon.
 #[test]
