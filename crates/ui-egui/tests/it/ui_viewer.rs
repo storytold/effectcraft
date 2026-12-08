@@ -136,6 +136,48 @@ fn selection_harness() -> Harness<'static, EffectcraftApp> {
 }
 
 #[test]
+fn viewer_click_selects_the_painted_group_inside_a_shape_layer() {
+    let mut h = harness();
+    let (layer, left, right) = {
+        let s = &mut h.state_mut().session;
+        let left = s.execute("shape.newShape", json!({"kind": "rect", "position": [200, 150], "size": [100, 100], "fill": "#ff8800"})).unwrap();
+        let layer = left["layer"].as_u64().unwrap();
+        let right = s
+            .execute(
+                "shape.newShape",
+                json!({
+                    "layer": layer,
+                    "kind": "ellipse",
+                    "position": [260, 150],
+                    "size": [100, 100],
+                    "fill": "#0088ff"
+                }),
+            )
+            .unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (LayerId(layer), left["group"].as_u64().unwrap(), right["group"].as_u64().unwrap())
+    };
+    h.run_steps(3);
+
+    for (point, group) in [([200.0, 150.0], left), ([260.0, 150.0], right), ([230.0, 150.0], right)] {
+        let target = screen(&h, point);
+        click(&mut h, target);
+        assert_eq!(h.state().session.state.selected_layers, [layer]);
+        assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+        assert!(h.state().auto.find(&format!("timeline.group.{group}.name")).is_some());
+    }
+
+    let s = &mut h.state_mut().session;
+    let group = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(right).unwrap();
+    let opacity = group.sub("transform").unwrap().get("opacity").unwrap().uid;
+    s.execute("prop.set", json!({"layer": layer.0, "prop": opacity, "value": 0.0})).unwrap();
+    h.run_steps(40);
+    let overlap = screen(&h, [230.0, 150.0]);
+    click(&mut h, overlap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, left)], "transparent front paint does not intercept the pick");
+}
+
+#[test]
 fn viewer_click_skips_hidden_and_unsoloed_layers() {
     for switch in ["video", "solo"] {
         let mut h = selection_harness();
