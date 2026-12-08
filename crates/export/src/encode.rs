@@ -543,18 +543,29 @@ mod tests {
         (y, u, v)
     }
 
+    /// `f32::round` for `0 <= v < 2^23`, exactly: the f64 sum holds every f32 fraction plus 0.5, so
+    /// it never rounds up across the half. The platform's `f32::round` (and its f64 `round`) are not
+    /// exact on every target: Windows GNU's returned 1 and 0.5 for the largest f32 below 0.5.
+    fn round_exact(v: f32) -> f32 {
+        ((v as f64) + 0.5) as u32 as f32
+    }
+
     #[test]
     fn round_pos_is_round() {
         for i in 0..2_000_000u32 {
             let v = i as f32 * 0.000_25;
-            assert_eq!(round_pos(v).to_bits(), v.round().to_bits(), "{v}");
+            assert_eq!(round_pos(v).to_bits(), round_exact(v).to_bits(), "{v}");
             let n = f32::from_bits(v.to_bits().wrapping_sub(1)).max(0.0);
-            assert_eq!(round_pos(n).to_bits(), n.round().to_bits(), "{n}");
+            assert_eq!(round_pos(n).to_bits(), round_exact(n).to_bits(), "{n}");
         }
         for k in 0..1024u32 {
             for v in [k as f32 + 0.5, f32::from_bits((k as f32 + 0.5).to_bits() - 1), f32::from_bits((k as f32 + 0.5).to_bits() + 1)] {
-                assert_eq!(round_pos(v), v.round(), "{v}");
+                assert_eq!(round_pos(v), round_exact(v), "{v}");
             }
+        }
+        // The edge values around 0.5: the largest f32 below it rounds down, 0.5 and the next up round up.
+        for (bits, want) in [(0x3EFF_FFFFu32, 0.0f32), (0x3F00_0000, 1.0), (0x3F00_0001, 1.0)] {
+            assert_eq!(round_pos(f32::from_bits(bits)).to_bits(), want.to_bits(), "{bits:#x}");
         }
         for (i, u) in UNIT8.iter().enumerate() {
             assert_eq!(u.to_bits(), (i as f32 / 255.0).to_bits());
