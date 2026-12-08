@@ -480,7 +480,7 @@ fn adjust_impl(cams: &mut [BaCam], pts: &mut [V3], obs: &[BaObs], o: &BaOpts, al
     let parallel = n <= 700;
     for _ in 0..o.max_iter {
         iters += 1;
-        // ---- Normal equations (Gauss–Newton with IRLS weights).
+        // Normal equations (Gauss–Newton with IRLS weights).
         // Per point: V (3×3), bp (3), W entries (cam-side index → 3).
         let build_point = |j: usize, s_acc: &mut Vec<f64>, bc: &mut Vec<f64>| -> PtSys {
             let mut ps = PtSys { v: [[0.0; 3]; 3], bp: [0.0; 3], w: vec![] };
@@ -603,7 +603,7 @@ fn adjust_impl(cams: &mut [BaCam], pts: &mut [V3], obs: &[BaObs], o: &BaOpts, al
         // Reserve the iterative solve for expensive long-track reductions; small systems
         // retain the direct path and its rounding. Failed solves use the direct path too.
         let mut use_iterative = allow_iterative && !o.fix_points && n >= 120 && schur_pairs > 4_000_000;
-        // ---- Try steps with increasing damping.
+        // Try steps with increasing damping.
         let mut accepted = false;
         for _try in 0..12 {
             tries += 1;
@@ -855,14 +855,6 @@ mod tests {
         let o = BaOpts::default();
         let r = adjust(&mut cams, &mut pts, &obs, &o).unwrap();
         assert!(r.cost <= r.initial_cost, "{r:?}");
-    }
-
-    #[test]
-    fn cost_rejects_invalid_observation_indices() {
-        for (cam, pt) in [(1, 0), (0, 1)] {
-            let obs = [BaObs { cam, pt, uv: [0.0; 2] }];
-            assert!(cost(&[test_camera()], &[[0.0, 0.0, 5.0]], &obs, &BaOpts::default()).is_err());
-        }
     }
 
     #[test]

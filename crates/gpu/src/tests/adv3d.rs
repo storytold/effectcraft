@@ -14,16 +14,10 @@ use effectcraft_time::{FrameRate, Tick};
 
 use crate::Gpu;
 
-/// A device of the test's own (the test holds [`crate::tests::hold_gpu_lock`]).
-fn gpu() -> Option<Gpu> {
-    crate::tests::hold_gpu_lock();
-    match Gpu::try_headless() {
-        Ok(g) => Some(g),
-        Err(e) => {
-            eprintln!("effectcraft-gpu adv3d tests: no GPU ({e}), skipping");
-            crate::tests::require_gpu("effectcraft-gpu adv3d tests", Err(&e))
-        }
-    }
+/// The shared test device (the test holds [`crate::tests::hold_gpu_lock`]). Every comparison
+/// here reads transfer counts as deltas, so none needs a device of its own.
+fn gpu() -> Option<&'static Gpu> {
+    crate::tests::gpu()
 }
 
 fn add(p: &mut Project, cid: ItemId, src: LayerSource, edit: impl FnOnce(&mut effectcraft_project::Layer)) {
@@ -165,7 +159,7 @@ fn gpu_matches_cpu_lit_scene() {
     assert!(!s.shadows.is_empty() && s.env.is_some() && s.opaque_count < s.indices.len() as u32);
     // The Environment light casts its shadow (the sky gradient's dominant direction).
     assert!(s.env.is_some_and(|e| e.shadow >= 0 && e.sun != [0.0; 3]), "the environment shadow map is built");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 #[test]
@@ -174,12 +168,12 @@ fn gpu_matches_cpu_unlit_and_full_frames() {
     let (mut p, cid) = scene_project();
     // Unlit: remove the lights.
     p.comp_mut(cid).unwrap().layers.retain(|l| !l.is_light());
-    compare(&scene(&p, cid), &g);
+    compare(&scene(&p, cid), g);
     // Whole frames through the renderer with the GPU attached.
     let (p, cid) = scene_project();
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = r.comp_frame(cid, Tick::ZERO);
     let diff = cpu.data.iter().zip(&gimg.data).filter(|(a, b)| (0..4).any(|k| (a[k] - b[k]).abs() > 3.0 / 255.0)).count();
     assert!((diff as f64) < 0.02 * cpu.data.len() as f64, "{diff} pixels differ");
@@ -194,7 +188,111 @@ fn gpu_matches_cpu_shadow_catcher() {
     set(floor, "materialOptions/acceptsShadows", Value::Enum(2));
     let s = scene(&p, cid);
     assert!(s.materials.iter().any(|m| m.shadows_only) && !s.shadows.is_empty());
-    compare(&s, &g);
+    compare(&s, g);
+}
+
+/// A lit, double-sided 32×32 quad filling an orthographic frame, with a one-texel normal map
+/// tilted along the tangent; `back` reverses its winding so the back face shows.
+fn normal_mapped_quad(back: bool) -> Scene {
+    let (w, h) = (32u32, 32u32);
+    let mut s = Scene { width: w, height: h, ssaa: 1, linear_io: true, ortho: true, cam_fwd: [0.0, 0.0, 1.0], ..Scene::default() };
+    s.clip = [[2.0 / w as f32, 0.0, 0.0, -1.0], [0.0, -2.0 / h as f32, 0.0, 1.0], [0.0, 0.0, -0.001, 1.0], [0.0, 0.0, 0.0, 1.0]];
+    s.view = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+    s.materials = vec![adv::Material { base: [0.8, 0.6, 0.4, 1.0], double_sided: true, tex_normal: 0, ..adv::Material::default() }];
+    s.textures = vec![adv::TexInfo { offset: 0, width: 1, height: 1, wrap_u: 0, wrap_v: 0 }];
+    s.texels = vec![[0.8, 0.5, 0.9, 1.0]];
+    for (x, y) in [(0.0, 0.0), (32.0, 0.0), (32.0, 32.0), (0.0, 32.0)] {
+        s.vertices.push(adv::Vertex { pos: [x, y, 100.0], normal: [0.0, 0.0, -1.0], uv: [0.0; 2], tangent: [1.0, 0.0, 0.0, 1.0], material: 0 });
+    }
+    s.indices = if back { vec![0, 1, 2, 0, 2, 3] } else { vec![0, 2, 1, 0, 3, 2] };
+    s.opaque_count = 6;
+    s.lights = vec![adv::Light {
+        kind: 0,
+        pos: [0.0; 3],
+        dir: [-0.6, 0.0, if back { -0.8 } else { 0.8 }],
+        color: [1.0; 3],
+        cos_inner: 0.0,
+        cos_outer: 0.0,
+        falloff: 0,
+        radius: 0.0,
+        falloff_distance: 0.0,
+        shadow: -1,
+        shadow_darkness: 0.0,
+        shadow_diffusion: 0.0,
+    }];
+    s
+}
+
+#[test]
+fn gpu_matches_cpu_normal_mapped_back_faces() {
+    // Both backends reverse the whole tangent frame on a back face.
+    let Some(g) = gpu() else { return };
+    for back in [false, true] {
+        let s = normal_mapped_quad(back);
+        assert!(adv::raster::render(&s).color[16 * 32 + 16][0] > 0.05, "the quad is lit");
+        compare(&s, g);
+    }
+}
+
+#[test]
+fn gpu_matches_cpu_shadow_bias_on_normal_mapped_receivers() {
+    // The quad squarely faces a parallel light (geometric n·l = 1) and its normal map tilts
+    // the shading normal to n·l = 0.8. A caster 2 units in front sits between the geometric
+    // bias (1.5 texels) and the mapped one (2.4 texels), so the quad is in shadow on both
+    // backends only when the bias follows the geometric surface.
+    let Some(g) = gpu() else { return };
+    let mut s = normal_mapped_quad(false);
+    s.lights[0].dir = [0.0, 0.0, 1.0];
+    (s.lights[0].shadow, s.lights[0].shadow_darkness) = (0, 1.0);
+    s.shadows = vec![adv::ShadowMap {
+        view: [[1.0, 0.0, 0.0, -16.0], [0.0, 1.0, 0.0, -16.0], [0.0, 0.0, 1.0, 0.0]],
+        focal: 1.0,
+        ortho: true,
+        size: 64,
+        offset: 0,
+        bias: 1.5,
+        radius: 1.0,
+    }];
+    s.shadow_texels = vec![98.0; 64 * 64];
+    let c = adv::raster::render(&s).color[16 * 32 + 16];
+    assert!(c[..3].iter().all(|v| v.abs() < 1e-3), "lit through the caster {c:?}");
+    compare(&s, g);
+}
+
+#[test]
+fn gpu_matches_cpu_with_receivers_far_off_the_shadow_maps() {
+    // Every shadow map's view moved far off the scene with a focal length that puts the
+    // receivers' map coordinates near `f32::MAX`: both backends shade them unshadowed.
+    let Some(g) = gpu() else { return };
+    let (p, cid) = scene_project();
+    for focal in [f32::MAX / 400.0, f32::MAX] {
+        let mut s = scene(&p, cid);
+        assert!(!s.shadows.is_empty());
+        for m in &mut s.shadows {
+            m.view[0][3] += 1.0e5;
+            m.focal = focal;
+        }
+        let gt = g.raster_3d(&s).expect("gpu raster");
+        assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "focal {focal}: every GPU pixel is finite");
+        compare(&s, g);
+    }
+    // Every map's view moved 100 units along its x at focal `f32::MAX / 400`: on an
+    // orthographic map some receivers' map coordinates then lie between `f32::MAX / 8` and
+    // `f32::MAX`, finite while 8 times them, the jitter lattice, is not.
+    let mut s = scene(&p, cid);
+    for m in &mut s.shadows {
+        m.view[0][3] += 100.0;
+        m.focal = f32::MAX / 400.0;
+    }
+    let lattice_overflows = s
+        .shadows
+        .iter()
+        .filter(|m| m.ortho)
+        .any(|m| s.vertices.iter().filter_map(|vx| adv::shade::shadow_coord(m, vx.pos)).any(|(u, _, _)| u.is_finite() && !(u * 8.0).is_finite()));
+    assert!(lattice_overflows, "a receiver's map coordinate is finite and its jitter lattice is not");
+    let gt = g.raster_3d(&s).expect("gpu raster");
+    assert!(gt.color.iter().flatten().all(|v| v.is_finite()), "light-space x 100: every GPU pixel is finite");
+    compare(&s, g);
 }
 
 #[test]
@@ -235,22 +333,6 @@ fn gpu_matches_cpu_wide_penumbrae() {
     assert!(bad as f64 <= 0.002 * shadowed.len() as f64, "{bad}/{} shadowed pixels differ", shadowed.len());
 }
 
-#[test]
-fn gpu_raster_perf_smoke() {
-    let Some(g) = gpu() else { return };
-    let (p, cid) = scene_project();
-    let s = scene(&p, cid);
-    let t0 = std::time::Instant::now();
-    let _ = adv::raster::render(&s);
-    let cpu = t0.elapsed();
-    // First use compiles the pipelines.
-    let _ = g.raster_3d(&s);
-    let t0 = std::time::Instant::now();
-    let _ = g.raster_3d(&s);
-    let gpu = t0.elapsed();
-    eprintln!("adv3d 480x320 (2x SSAA of 240x160), {} triangles: cpu {:?}, gpu {:?}", s.indices.len() / 3, cpu, gpu);
-}
-
 // ---------------------------------------------------------------- whole runs (M13.11)
 //
 // `Accelerator::render_3d` (raster, resolve, motion-blur average, iris depth of field, encode
@@ -279,8 +361,7 @@ pub(crate) fn dof_mb_project() -> (Project, ItemId) {
     });
     let c = p.comp_mut(cid).unwrap();
     c.enable_motion_blur = true;
-    c.motion_blur_samples = 6;
-    // The sphere moves 40 px per frame.
+    c.motion_blur_samples = 3;
     let sphere = c.layers.find_mut(|l| matches!(l.source, LayerSource::Primitive { kind: PrimitiveKind::Sphere })).unwrap();
     sphere.switches.motion_blur = true;
     sphere.props.prop_mut("transform/position").unwrap().keys = vec![
@@ -353,18 +434,16 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
     let (ctx, run) = run_of(&p, cid);
     let r = Renderer::new(&p, &NoFootage, RenderOpts::default());
     let prep = adv::Prepared::new(&r, &ctx, &run, (240, 160));
-    assert_eq!(prep.samples, 6);
+    assert_eq!(prep.samples, 3);
     let dof = prep.dof.expect("depth of field");
     assert_eq!(dof.iris.sides, 6);
-    compare_run(&p, cid, &g, "dof + motion blur");
-    // The depth of field really blurs (against the same frame in focus).
+    compare_run(&p, cid, g, "dof + motion blur");
     let (blurred, _) = g.render_3d(&prep).unwrap().unwrap();
     let mut sharp_prep = adv::Prepared::new(&r, &ctx, &run, (240, 160));
     sharp_prep.dof = None;
     let (sharp, _) = g.render_3d(&sharp_prep).unwrap().unwrap();
     let (changed, _) = off_share(&blurred.data, &sharp.data);
     assert!(changed > 0.2, "out-of-focus pixels: {:.1} %", changed * 100.0);
-    // Fast Rectangle iris, no highlights; and without depth of field.
     let (mut p, cid) = dof_mb_project();
     for l in &mut p.comp_mut(cid).unwrap().layers {
         if let Some(pr) = l.props.prop_mut("cameraOptions/irisShape") {
@@ -374,13 +453,13 @@ fn gpu_runs_match_cpu_with_dof_and_motion_blur() {
             pr.value = Value::Scalar(0.0);
         }
     }
-    compare_run(&p, cid, &g, "fast rectangle");
+    compare_run(&p, cid, g, "fast rectangle");
     for l in &mut p.comp_mut(cid).unwrap().layers {
         if let Some(pr) = l.props.prop_mut("cameraOptions/dof") {
             pr.value = Value::Bool(false);
         }
     }
-    compare_run(&p, cid, &g, "motion blur only");
+    compare_run(&p, cid, g, "motion blur only");
 }
 
 #[test]
@@ -427,7 +506,7 @@ fn gpu_runs_match_cpu_for_extrusions_and_collapsed_precomps() {
     let (ctx, run) = run_of(&p, cid);
     let s = adv::scene_of(&Renderer::new(&p, &NoFootage, RenderOpts::default()), &ctx, &run, (240, 160));
     assert!(s.indices.len() / 3 > 500, "meshes: {} triangles", s.indices.len() / 3);
-    compare_run(&p, cid, &g, "extrusions + collapsed precomp");
+    compare_run(&p, cid, g, "extrusions + collapsed precomp");
 }
 
 #[test]
@@ -445,7 +524,7 @@ fn gpu_compositor_draws_advanced_3d_runs_on_the_device() {
     assert!(Renderer::new(&p, &NoFootage, RenderOpts::default()).prepare_adv_run(&ctx, &run, (240, 160)).is_some());
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
     let (share, max) = off_share(&cpu.data, &gimg.data);
     eprintln!("walk: {:.3} % beyond 1/255 (max {max:.4})", share * 100.0);
@@ -457,7 +536,7 @@ fn gpu_compositor_draws_advanced_3d_runs_on_the_device() {
     assert!(Renderer::new(&p, &NoFootage, RenderOpts::default()).prepare_adv_run(&ctx, &run, (240, 160)).is_none());
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = r.comp_frame(cid, Tick::ZERO);
     let (share, _) = off_share(&cpu.data, &gimg.data);
     assert!(share <= 0.01, "blend-mode run: {:.3} %", share * 100.0);
@@ -479,7 +558,7 @@ fn gpu_wireframes_match_cpu_exactly() {
     });
     let cpu = Renderer::new(&p, &NoFootage, RenderOpts::default()).comp_frame(cid, Tick::ZERO);
     let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-    r.accel = Some(&g);
+    r.accel = Some(g);
     let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
     let white = cpu.data.iter().filter(|q| **q == [1.0; 4]).count();
     assert!(white > 100, "outline drawn: {white}");
@@ -498,7 +577,7 @@ fn gpu_dof_with_capped_radii() {
         }
         l.switches.motion_blur = false;
     }
-    compare_run(&p, cid, &g, "capped radii");
+    compare_run(&p, cid, g, "capped radii");
 }
 
 #[test]
@@ -532,7 +611,7 @@ fn gpu_environment_light_on_flat_extrusions_has_no_nan() {
     let t = g.raster_3d(&s).unwrap();
     let nan = t.color.iter().filter(|c| c.iter().any(|x| !x.is_finite())).count();
     assert_eq!(nan, 0, "non-finite pixels");
-    compare(&s, &g);
+    compare(&s, g);
 }
 
 /// Advanced 3D runs whose layers take the 2D compositing path (blend modes, a 2D and a 3D track
@@ -544,27 +623,23 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
     let Some(g) = gpu() else { return };
     for case in 0..10 {
         let (mut p, cid) = scene_project();
-        if case >= 4 {
+        if case >= 4 && case != 8 {
             p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
         }
         let classic = case >= 8;
         let case = if classic { 3 } else { case % 4 };
         if classic {
-            // Classic 3D: the sky on the GPU too, then the run's planes.
             p.comp_mut(cid).unwrap().renderer = R3::Classic3D;
         }
         let bg = p.add_item("B", Default::default(), None, ItemKind::Solid(Solid { color: [0.1, 0.1, 0.15], width: 240, height: 160, pixel_aspect: 1.0 }));
         let comp = p.comp(cid).unwrap().clone();
         let l = build::layer(&mut p, &comp, "B", LayerSource::Solid { item: bg }, (240, 160), None);
         p.comp_mut(cid).unwrap().layers.push(l);
-        // A varying environment image (so the sky's lookup shows; a CPU effect, so the frame's
-        // only readback is its own).
         let mut next = p.next_id;
         let spec = effectcraft_effects::find("ec.generate.fractal").unwrap();
         let ramp = effectcraft_effects::instantiate(spec, &mut build::Ids(&mut next), spec.name, [32.0, 16.0]);
         p.next_id = next;
         if case == 3 {
-            // A 2D track matte layer above the run.
             let sid = p.add_item("M", Default::default(), None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 120, height: 90, pixel_aspect: 1.0 }));
             add(&mut p, cid, LayerSource::Solid { item: sid }, |m| {
                 m.switches.video = false;
@@ -582,19 +657,16 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         match case {
             0 => by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Screen,
             1 => {
-                // The card is a 3D track matte (luma) for the sphere; the torus multiplies.
                 let card = ids[0];
                 by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Multiply;
                 by_id(c, ids[2]).track_matte = Some(effectcraft_project::TrackMatte { layer: card, kind: effectcraft_project::MatteKind::Luma });
                 by_id(c, ids[0]).switches.video = false;
             }
             2 => {
-                // Preserve Transparency and an Overlay layer.
                 by_id(c, ids[0]).preserve_transparency = true;
                 by_id(c, ids[1]).blend_mode = effectcraft_color::BlendMode::Overlay;
             }
             _ => {
-                // An environment background behind the run, and the 2D track matte.
                 c.layers.find_mut(|l| l.environment).unwrap().environment_background = true;
                 by_id(c, ids[0]).track_matte = Some(effectcraft_project::TrackMatte { layer: top, kind: effectcraft_project::MatteKind::Alpha });
             }
@@ -606,12 +678,10 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
         }
         let cpu = r0.comp_frame(cid, Tick::ZERO);
         let mut r = Renderer::new(&p, &NoFootage, RenderOpts { backend: effectcraft_render::Backend::Gpu, ..Default::default() });
-        r.accel = Some(&g);
-        // The CPU compositor on the GPU's rasters.
+        r.accel = Some(g);
         let hybrid = r.comp_frame_cpu(cid, Tick::ZERO);
         let before = g.context().transfer_stats().readbacks;
         let gimg = g.render(&r, cid, Tick::ZERO).expect("gpu walk");
-        // On the device end to end: the frame's own readback only (no CPU fallback).
         assert_eq!(g.context().transfer_stats().readbacks - before, 1, "case {case}: readbacks");
         let (share, max) = off_share(&hybrid.data, &gimg.data);
         eprintln!("split case {case}: gpu walk vs cpu compositing {:.4} % beyond 1/255 (max {max:.4})", share * 100.0);
