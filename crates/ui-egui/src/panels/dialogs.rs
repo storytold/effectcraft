@@ -224,9 +224,21 @@ impl Default for Placement {
 
 /// [`modal`] at `place`: a dialog that edits what is behind it keeps the canvas in view.
 pub(crate) fn modal_placed(ctx: &egui::Context, title: &str, size: egui::Vec2, t: &Tokens, place: Placement, body: impl FnOnce(&mut egui::Ui)) {
+    modal_placed_with_scroll(ctx, title, size, t, place, egui::ScrollArea::both(), body);
+}
+
+fn modal_placed_with_scroll(
+    ctx: &egui::Context,
+    title: &str,
+    size: egui::Vec2,
+    t: &Tokens,
+    place: Placement,
+    scroll: egui::ScrollArea,
+    body: impl FnOnce(&mut egui::Ui),
+) {
     let max_height = (modal_space(ctx).y - 84.0).max(40.0);
     modal_fit_placed(ctx, title, size, t, place, |ui, _| {
-        egui::ScrollArea::both().max_height(max_height).auto_shrink([false, true]).show(ui, body);
+        scroll.max_height(max_height).auto_shrink([false, true]).show(ui, body);
     });
 }
 
@@ -461,7 +473,12 @@ fn comp_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens, exis
     let live = existing && super::live_preview::active(app);
     let place = super::live_preview::place(app);
     let mut preview = app.dialog_state.live.on;
-    modal_placed(ctx, "Composition Settings", vec2(super::comp_settings::dialog_width(ctx), 470.0), t, place, |ui| {
+    let width = super::comp_settings::dialog_width(ctx);
+    // The measured dialog width includes the vertical bar. Activate horizontal scrolling only
+    // when the window has to constrain that width. The bars would otherwise change each other's
+    // available space as they appeared and disappeared at fractional UI scales.
+    let scroll = if width > modal_space(ctx).x { egui::ScrollArea::both() } else { egui::ScrollArea::vertical() };
+    modal_placed_with_scroll(ctx, "Composition Settings", vec2(width, 470.0), t, place, scroll, |ui| {
         result = super::comp_settings::show(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, live.then_some(&mut preview));
     });
     app.dialog_state.live.on = preview;
