@@ -1,7 +1,7 @@
 //! Output files: the file system, or an in-memory [`Sink`] chosen per job (the web app, which
 //! offers every written file as a download; tests).
 
-use std::io::{BufWriter, Cursor, Seek, SeekFrom, Write};
+use std::io::{BufWriter, Cursor, Read, Seek, SeekFrom, Write};
 
 use crate::{ExportError, Result, io};
 
@@ -15,15 +15,17 @@ pub(crate) enum Out<'a> {
     Mem { path: String, cur: Cursor<Vec<u8>>, sink: &'a Sink },
 }
 
-/// Create `path` (parent directories included) or an in-memory file for `sink`.
-pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str) -> Result<Out<'a>> {
+/// Create `path` (parent directories included) or an in-memory file for `sink`. `readable` also
+/// opens a file for reading, for a writer that moves written data afterwards.
+pub(crate) fn create<'a>(sink: Option<&'a Sink>, path: &str, readable: bool) -> Result<Out<'a>> {
     match sink {
         Some(sink) => Ok(Out::Mem { path: path.to_string(), cur: Cursor::new(Vec::new()), sink }),
         None => {
             if let Some(dir) = std::path::Path::new(path).parent().filter(|d| !d.as_os_str().is_empty()) {
                 std::fs::create_dir_all(dir).map_err(io)?;
             }
-            Ok(Out::File(BufWriter::new(std::fs::File::create(path).map_err(io)?)))
+            let file = std::fs::OpenOptions::new().read(readable).write(true).create(true).truncate(true).open(path).map_err(io)?;
+            Ok(Out::File(BufWriter::new(file)))
         }
     }
 }
@@ -63,6 +65,18 @@ impl Write for Out<'_> {
         match self {
             Out::File(w) => w.flush(),
             Out::Mem { .. } => Ok(()),
+        }
+    }
+}
+
+impl Read for Out<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Out::File(w) => {
+                w.flush()?;
+                w.get_mut().read(buf)
+            }
+            Out::Mem { cur, .. } => cur.read(buf),
         }
     }
 }

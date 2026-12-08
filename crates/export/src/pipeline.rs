@@ -1001,7 +1001,17 @@ impl<'a> Cx<'a> {
     /// Open a file and remember ownership for the cleanup of an export that does not finish
     /// (including overflow paths).
     pub fn create(&self, path: &str) -> crate::Result<out::Out<'_>> {
-        let file = out::create(self.sink, path)?;
+        self.create_with(path, false)
+    }
+
+    /// [`Cx::create`] for a file that is also read back: an MP4 moves its media data forward in
+    /// place to put the index first. Other outputs stay write-only.
+    pub(crate) fn create_readable(&self, path: &str) -> crate::Result<out::Out<'_>> {
+        self.create_with(path, true)
+    }
+
+    fn create_with(&self, path: &str, readable: bool) -> crate::Result<out::Out<'_>> {
+        let file = out::create(self.sink, path, readable)?;
         if self.sink.is_none() {
             self.written.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(path.to_owned());
         }
