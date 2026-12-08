@@ -67,6 +67,39 @@ fn footage_that_is_there_renders_with_allow_missing_off() {
 }
 
 #[test]
+fn a_missing_clip_only_blocks_rendering_when_it_can_contribute() {
+    let mut f = Fixture::new("footage-hidden");
+    let visible = f.footage("visible.mov");
+    let hidden = f.footage("hidden.mov");
+    queue(&mut f, "Main", visible, "main.mp4");
+    let layer = f.s.execute("layer.addItem", json!({"comp": "Main", "item": hidden.0})).unwrap()["layer"].as_u64().unwrap();
+    let queued = f.s.project.render_queue[0].id;
+    for switch in ["video", "audio"] {
+        f.s.execute("layer.setSwitch", json!({"comp": "Main", "layer": layer, "switch": switch, "value": false})).unwrap();
+    }
+    std::fs::remove_file(f.path("hidden.mov")).unwrap();
+    f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap();
+    assert_eq!(f.s.project.render_queue[0].status, RenderStatus::Done);
+    assert!(f.path("main.mp4").is_file());
+    std::fs::remove_file(f.path("main.mp4")).unwrap();
+
+    f.s.execute("layer.setSwitch", json!({"comp": "Main", "layer": layer, "switch": "video", "value": true})).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("hidden.mov") && e.contains("is missing"), "{e}");
+    assert!(!f.path("main.mp4").exists());
+
+    // Setting a track matte disables its video switch, but its source is still read.
+    let comp = f.s.project.comp(f.s.project.render_queue[0].comp).unwrap();
+    let owner = comp.layers.iter().find(|l| l.source.item() == Some(visible)).unwrap().id.0;
+    f.s.execute("layer.setTrackMatte", json!({"comp": "Main", "layer": owner, "matte": layer})).unwrap();
+    f.s.execute("renderQueue.setRender", json!({"item": queued, "render": true})).unwrap();
+    let e = f.s.execute("renderQueue.render", json!({"allowMissing": false})).unwrap_err().to_string();
+    assert!(e.contains("hidden.mov") && e.contains("is missing"), "{e}");
+    assert!(!f.path("main.mp4").exists());
+}
+
+#[test]
 fn allow_missing_and_the_engine_default_still_render_without_the_footage() {
     for (n, params) in [json!({}), json!({"allowMissing": true})].into_iter().enumerate() {
         let mut f = Fixture::new(&format!("footage-allowed-{n}"));

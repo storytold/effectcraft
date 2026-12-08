@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use effectcraft_project::render_queue::AudioOutput;
 use effectcraft_project::render_queue::RenderQueueItem;
-use effectcraft_project::{Footage, FootageKind, Item, ItemId, ItemKind, Layer, LayerId, LayerSource, Value};
+use effectcraft_project::{Comp, Footage, FootageKind, Item, ItemId, ItemKind, Layer, LayerId, LayerSource, Value};
 
 use super::availability;
 use crate::Session;
@@ -61,7 +61,38 @@ fn sounding(f: &Footage) -> bool {
     f.has_audio && f.kind != FootageKind::Data && !f.path.is_empty()
 }
 
+/// Video-off layers can still supply an image to a visible layer, for example as a track
+/// matte or an effect's layer input. Follow static and keyed layer references from the layers
+/// the renderer can draw, including environment imagery and light sources.
+fn picture_layers(comp: &Comp) -> BTreeSet<LayerId> {
+    let mut pending: Vec<_> = comp.layers.iter().filter(|l| l.switches.video || l.environment).collect();
+    let mut seen = BTreeSet::new();
+    while let Some(layer) = pending.pop() {
+        if !seen.insert(layer.id) {
+            continue;
+        }
+        if let Some(matte) = layer.track_matte.and_then(|m| comp.layer(m.layer)) {
+            pending.push(matte);
+        }
+        layer.props.walk("", &mut |_, p| {
+            pending.extend(std::iter::once(&p.value).chain(p.keys.iter().map(|k| &k.value)).filter_map(|v| comp.layer(LayerId(v.as_layer()?))));
+        });
+    }
+    seen
+}
+
 impl Session {
+    /// `sampleImage` can name a layer in another comp dynamically. In that case preserve preflight's
+    /// conservative layer traversal instead of trying to infer read targets without evaluating it.
+    fn has_picture_expressions(&self) -> bool {
+        self.project.comps().any(|(_, comp)| {
+            comp.layers.iter().any(|layer| {
+                let mut found = false;
+                layer.props.walk("", &mut |_, p| found |= p.has_expression());
+                found
+            })
+        })
+    }
     /// The footage an instance `layer` of the composition `nested` swaps in (its Media
     /// Replacement controls that the instance overrides). The render shows these in place of the
     /// footage of the nested composition's layers.
@@ -90,7 +121,7 @@ impl Session {
     /// footage of its composition and of the nested ones as the render draws them, where a
     /// composition whose proxy is in use stands in for what it contains and an instance's
     /// replacement media stands in for the footage it replaces.
-    fn footage_read_by<'a>(&'a self, queued: &RenderQueueItem) -> Vec<(ItemId, bool, &'a Footage)> {
+    fn footage_read_by<'a>(&'a self, queued: &RenderQueueItem, expressions: &mut Option<bool>) -> Vec<(ItemId, bool, &'a Footage)> {
         let (mut seen, mut stack, mut read) = (BTreeSet::new(), vec![(queued.comp, Replaced::new())], Vec::new());
         while let Some((id, replaced)) = stack.pop() {
             let Some(item) = self.project.item(id).filter(|_| seen.insert((id, replaced.clone()))) else { continue };
@@ -104,7 +135,9 @@ impl Session {
                 }
             }
             if let ItemKind::Comp(comp) = &item.kind {
-                for layer in &comp.layers {
+                let has_hidden_sources = comp.layers.iter().any(|layer| !layer.switches.video && layer.source.item().is_some());
+                let visible = (has_hidden_sources && !*expressions.get_or_insert_with(|| self.has_picture_expressions())).then(|| picture_layers(comp));
+                for layer in comp.layers.iter().filter(|layer| visible.as_ref().is_none_or(|ids| ids.contains(&layer.id))) {
                     let source = replaced.iter().rev().find(|(target, _)| *target == layer.id).map(|&(_, item)| item).or_else(|| layer.source.item());
                     let inside = match layer.source {
                         LayerSource::Comp { item } => self.replaced_media(layer, item),
@@ -157,9 +190,10 @@ impl Session {
         // Every footage file the items read, once: (item, proxy) -> (file, why it is refused).
         let mut files: BTreeMap<(ItemId, bool), (&str, Option<String>)> = BTreeMap::new();
         let mut reads: Vec<(u64, Vec<(ItemId, bool)>)> = Vec::new();
+        let mut expressions = None;
         for modules in items {
             let Some((queued, _)) = modules.first().filter(|(q, _)| !skip.iter().any(|r| r.item == q.id)) else { continue };
-            let mut read = self.footage_read_by(queued);
+            let mut read = self.footage_read_by(queued, &mut expressions);
             // Sound is mixed from the originals, whatever proxy the picture is drawn from.
             if modules.iter().any(|(module, _)| self.writes_audio(module)) {
                 read.extend(self.sound_read_by(queued.comp).into_iter().map(|(id, f)| (id, false, f)));
