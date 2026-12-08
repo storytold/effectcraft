@@ -324,6 +324,15 @@ File ▸ Import fallback instead.
 |---|---|
 | x86_64 | `effectcraft-<ver>-freebsd-x86_64.tar.gz` |
 
+The `effectcraft` program links `libasound.so.2`, which the FreeBSD base system does not include.
+It does not start until the `alsa-lib` package is installed. Install the package, then unpack the
+archive into `/usr/local`:
+
+```sh
+pkg install alsa-lib
+tar -xzf effectcraft-<ver>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local
+```
+
 ### Web (WebAssembly)
 
 | Build | File | Notes |

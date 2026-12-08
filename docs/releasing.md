@@ -151,7 +151,8 @@ lint keeps the runtime and sandbox permissions of the two identical.
 GitHub has no FreeBSD runners, so the job builds in a FreeBSD 14.3 VM
 (`vmactions/freebsd-vm`, pinned by commit) with the packages
 [`freebsd.yml`](../.github/workflows/freebsd.yml) uses, and `packaging/freebsd/package.sh` makes a
-`/usr/local`-style tarball: `tar -xzf effectcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
+`/usr/local`-style tarball. Install it with `pkg install alsa-lib` (`bin/effectcraft` links
+`libasound.so.2`, which base FreeBSD lacks) and `tar -xzf effectcraft-<v>-freebsd-x86_64.tar.gz --strip-components 1 -C /usr/local`.
 
 ## Signing
 
