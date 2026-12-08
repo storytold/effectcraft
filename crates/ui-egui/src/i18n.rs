@@ -37,8 +37,31 @@ pub(crate) fn has_arabic_catalog() -> bool {
     ARABIC_CATALOG.get().is_some()
 }
 
+/// An optional Hindi menu catalog loaded dynamically on native or registered by a consumer.
+static HINDI_CATALOG: std::sync::OnceLock<&'static [(&'static str, &'static str, &'static str)]> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_HINDI_CATALOG: std::cell::Cell<Option<&'static [(&'static str, &'static str, &'static str)]>> = const { std::cell::Cell::new(None) };
+}
+
+/// Registers a Hindi menu catalog. Returns whether registration succeeded.
+#[allow(dead_code)]
+pub(crate) fn set_hindi_catalog(catalog: &'static [(&'static str, &'static str, &'static str)]) -> bool {
+    HINDI_CATALOG.set(catalog).is_ok()
+}
+
+/// Whether a Hindi catalog has been loaded into the runtime.
+pub(crate) fn has_hindi_catalog() -> bool {
+    #[cfg(test)]
+    if TEST_HINDI_CATALOG.with(|c| c.get().is_some()) {
+        return true;
+    }
+    HINDI_CATALOG.get().is_some()
+}
+
 /// Every language with a catalog, in the order Settings ▸ General ▸ Language lists them.
-const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "ja", "zh-hans", "zh-hant"];
+const CATALOG_CODES: [&str; 15] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", "ru", "uk", "ka", "ar", "hi", "ja", "zh-hans", "zh-hant"];
 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
@@ -52,6 +75,9 @@ pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
 /// Resolve the interface language for `stored` preference on a specific platform (`is_web`).
 pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
     if stored == "ar" && (is_web || !has_arabic_catalog()) {
+        return "en";
+    }
+    if stored == "hi" && (is_web || !has_hindi_catalog()) {
         return "en";
     }
     if stored == "system" {
@@ -120,6 +146,12 @@ pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
     language(app) == "ar"
 }
 
+/// The UI is in Hindi.
+#[cfg(test)]
+pub(crate) fn hindi(app: &EffectcraftApp) -> bool {
+    language(app) == "hi"
+}
+
 /// Whether `language` reads right-to-left.
 pub(crate) fn is_rtl_language(language: &str) -> bool {
     matches!(language, "ar" | "he")
@@ -184,7 +216,7 @@ fn first_supported(requested: Option<&str>, browser: &[String], drawable: impl F
 /// rather than draw boxes; `?lang=` and a language chosen in Settings still select them.
 #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
 fn web_draws(language: &str) -> bool {
-    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar")
+    !matches!(language, "ja" | "zh-hans" | "zh-hant" | "ka" | "ar" | "hi")
 }
 
 /// The language EffectCraft shows for a BCP 47 locale (`ja-JP` → `ja`, `zh-Hans-CN` → `zh-hans`,
@@ -206,6 +238,7 @@ fn supported(locale: Option<&str>) -> &'static str {
         "de" => "de",
         "fr" => "fr",
         "sv" => "sv",
+        "hi" if has_hindi_catalog() => "hi",
         // The only Portuguese catalog: Brazil's, also for Portugal rather than English.
         "pt" => "pt-br",
         "zh" => {
@@ -232,6 +265,7 @@ const REVEAL_FINDER: &[(&str, &str, &str)] = &[
     ("pt-br", "Mostrar no Explorador", "Mostrar no gerenciador de arquivos"),
     ("fr", "Afficher dans l’Explorateur", "Afficher dans le gestionnaire de fichiers"),
     ("ru", "Показать в Проводнике", "Показать в файловом менеджере"),
+    ("hi", "एक्सप्लोरर में दिखाएँ", "फ़ाइल प्रबंधक में दिखाएँ"),
 ];
 
 pub(crate) fn label<'a>(app: &EffectcraftApp, command: &str, source: &'a str) -> &'a str {
@@ -269,6 +303,13 @@ fn menu_catalog(language: &str) -> Option<&'static [(&'static str, &'static str,
             return Some(cat);
         }
         return ARABIC_CATALOG.get().copied();
+    }
+    if language == "hi" {
+        #[cfg(test)]
+        if let Some(cat) = TEST_HINDI_CATALOG.with(|c| c.get()) {
+            return Some(cat);
+        }
+        return HINDI_CATALOG.get().copied();
     }
     Some(match language {
         "ja" => JAPANESE,
@@ -361,6 +402,7 @@ pub(crate) fn entry(app: &EffectcraftApp, e: &MenuEntry, shown: String) -> Strin
         // A colon before the history's (untranslated) action name: "Отменить: Comp1".
         "ru" => Some(("Отменить:", "Нечего отменять", "Повторить:", "Нечего повторять")),
         "sv" => Some(("Ångra", "Det går inte att ångra", "Gör om", "Det går inte att göra om")),
+        "hi" => Some(("पूर्ववत करें", "पूर्ववत नहीं किया जा सकता", "पुनः करें", "पुनः नहीं किया जा सकता")),
         _ => None,
     };
     match e.command.as_str() {
@@ -8941,7 +8983,7 @@ mod tests {
             keys(&parse(TREE, mac).unwrap(), &mut actual);
         }
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || code == "hi") && menu_catalog(code).is_none() {
                 continue;
             }
             let catalog = menu_catalog(code).unwrap_or_else(|| panic!("{code}: missing shipped menu catalog"));
@@ -8992,6 +9034,9 @@ mod tests {
     fn the_reveal_command_names_the_file_manager_in_every_catalog() {
         let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
         for (code, explorer, manager) in REVEAL_FINDER {
+            if *code == "hi" && !has_hindi_catalog() {
+                continue;
+            }
             app.session.execute("prefs.set", json!({"key":"general.language", "value": code})).unwrap();
             assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), *explorer, "{code}");
             assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), *manager, "{code}");
@@ -9213,7 +9258,7 @@ mod tests {
         let new_comp = menu_entry("comp.new", "New Composition...");
         let closed_path = menu_entry("path.toggleClosed", "Closed");
         for code in CATALOG_CODES {
-            if code == "ar" && menu_catalog(code).is_none() {
+            if (code == "ar" || code == "hi") && menu_catalog(code).is_none() {
                 continue;
             }
             assert!(menu_catalog(code).is_some(), "{code}: missing shipped menu catalog");
@@ -9288,5 +9333,56 @@ mod tests {
 
         set_current("en");
         assert!(!is_rtl());
+    }
+
+    #[test]
+    fn web_hindi_preference_falls_back_to_english() {
+        assert_eq!(resolve_language("hi", true), "en");
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+        // On web, stored "hi" preference must fall back to "en".
+        assert_eq!(resolve_language(&app.session.prefs.general.language, true), "en");
+    }
+
+    #[test]
+    fn native_hindi_availability_is_gated_on_catalog_and_verifies_real_translations() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        assert!(!hindi(&app));
+        assert!(!is_rtl_language("hi"));
+
+        // When the catalog is not loaded, native resolution falls back to "en".
+        assert_eq!(resolve_language("hi", false), "en");
+
+        // Now load a Hindi catalog on native (scoped to this test thread so parallel tests remain isolated).
+        static HI_TEST_CATALOG: &[(&str, &str, &str)] = &[("comp.new", "New Composition...", "नया कम्पोज़िशन..."), ("file.new", "New", "नया")];
+        struct Reset(Option<&'static [(&'static str, &'static str, &'static str)]>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HINDI_CATALOG.with(|c| c.set(self.0));
+            }
+        }
+        let prev = TEST_HINDI_CATALOG.with(|c| c.replace(Some(HI_TEST_CATALOG)));
+        let _reset = Reset(prev);
+        assert!(has_hindi_catalog());
+        assert_eq!(resolve_language("hi", false), "hi");
+
+        // With catalog loaded on native, selecting Hindi activates "hi", LTR, and real translations.
+        set_current("hi");
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+        assert!(hindi(&app));
+        assert!(!is_rtl());
+        assert_eq!(language(&app), "hi");
+        assert_eq!(label(&app, "comp.new", "New Composition..."), "नया कम्पोज़िशन...");
+        // The rows that bypass the catalog: the platform's file-manager names, and the history.
+        assert_eq!(label(&app, "file.revealInFinder", "Reveal in Explorer"), "एक्सप्लोरर में दिखाएँ");
+        assert_eq!(label(&app, "layer.revealInFinder", "Reveal in File Manager"), "फ़ाइल प्रबंधक में दिखाएँ");
+        let entry_of = |app: &EffectcraftApp, command: &str| {
+            let (_, e) = effectcraft_engine::menus::entries().into_iter().find(|(_, e)| e.command == command).unwrap();
+            entry(app, e, e.label.clone())
+        };
+        assert_eq!(entry_of(&app, "edit.undo"), "पूर्ववत नहीं किया जा सकता");
+        assert_eq!(entry_of(&app, "edit.redo"), "पुनः नहीं किया जा सकता");
+
+        set_current("en");
     }
 }
