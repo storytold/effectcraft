@@ -334,7 +334,7 @@ fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> 
         _ => None,
     };
     let mut p = op(8);
-    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, 0];
+    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, crate::ops::curve_id(ctx.env.linear_aux_encoding)];
     p.u[1] = sources;
     p.f[0] = [bp, wp, 0.0, 0.0];
     let out = e.scratch(b.img.width, b.img.height);

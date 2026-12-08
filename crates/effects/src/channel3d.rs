@@ -904,6 +904,7 @@ fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
         return b;
     }
     let src = b.img.clone();
+    let curve = ctx.env.linear_aux_encoding.map(|space| space.curve());
     let lv = |v: f32| {
         let o = (v - bp) / (wp - bp).abs().max(1e-9) * (wp - bp).signum();
         if clip { o.clamp(0.0, 1.0) } else { o }
@@ -932,7 +933,14 @@ fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
         }
         let al = o[3].clamp(0.0, 1.0);
-        let c = if unmult && al > 1e-6 { [o[0] / al, o[1] / al, o[2] / al] } else { [o[0], o[1], o[2]] };
+        let mut c = if unmult && al > 1e-6 { [o[0] / al, o[1] / al, o[2] / al] } else { [o[0], o[1], o[2]] };
+        if let Some(curve) = curve {
+            for (rgb, source) in c.iter_mut().zip(&src_ch) {
+                if source.is_some() {
+                    *rgb = curve.encode(*rgb);
+                }
+            }
+        }
         *px = premul(c, al);
     });
     b
