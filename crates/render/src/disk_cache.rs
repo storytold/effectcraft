@@ -547,6 +547,9 @@ pub struct DiskCache {
     /// Frame and layer entries compressed for a queued write ([`DiskCache::encodes`]).
     encodes: AtomicU64,
     tmp_counter: AtomicU64,
+    /// [`DiskCache::link_frame`] may hard-link; not in a Nightly profile, whose launch check
+    /// refuses any file with more than one link (copies instead).
+    hard_links: AtomicBool,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     /// Layer buffers that took less than this to render are not written (ms).
     min_layer_ms: AtomicU64,
@@ -713,6 +716,7 @@ impl DiskCache {
             file_checks: AtomicU64::new(0),
             encodes: AtomicU64::new(0),
             tmp_counter: AtomicU64::new(0),
+            hard_links: AtomicBool::new(PROFILE_ROOT.get().is_none()),
             queue: Arc::new((
                 Mutex::new(Queue {
                     frames: Default::default(),
@@ -1495,8 +1499,9 @@ impl DiskCache {
 
     /// Make the frame at key `from` the frame at key `to` too (an edit that can't change it gave
     /// its comp a new content key): a hard link to the same file, or a copy where the file system
-    /// has no links. `false` when `from` isn't cached, `to` already is, or the file system
-    /// refused. (Entries don't contain their key, so the same file serves both.)
+    /// has no links or the cache is in a Nightly profile. `false` when `from` isn't cached, `to`
+    /// already is, or the file system refused. (Entries don't contain their key, so the same file
+    /// serves both.)
     pub fn link_frame(&self, from: u128, to: u128) -> bool {
         // (while files are being dropped, `from` may be made of one: it renders again instead)
         if !self.contains(Kind::Frame, from) || self.contains(Kind::Frame, to) || self.is_dropping() {
@@ -1506,8 +1511,10 @@ impl DiskCache {
         let Some(parent) = dst.parent() else { return false };
         let n = self.tmp_counter.fetch_add(1, Ordering::Relaxed);
         let tmp = parent.join(format!("{to:032x}.tmp.{}.{n}", std::process::id()));
+        let copy = || std::fs::copy(&src, &tmp).map(|_| ());
+        let hard_links = self.hard_links.load(Ordering::Relaxed);
         let linked = std::fs::create_dir_all(parent)
-            .and_then(|()| std::fs::hard_link(&src, &tmp).or_else(|_| std::fs::copy(&src, &tmp).map(|_| ())))
+            .and_then(|()| if hard_links { std::fs::hard_link(&src, &tmp).or_else(|_| copy()) } else { copy() })
             .and_then(|()| std::fs::metadata(&tmp))
             .and_then(|m| std::fs::rename(&tmp, &dst).map(|()| m.len()));
         let bytes = match linked {
@@ -2249,6 +2256,23 @@ mod tests {
         let _ = std::fs::remove_file(dc.path(Kind::Frame, 1));
         dc.forget(Kind::Frame, 1);
         assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba), "the link outlives the original");
+    }
+
+    /// In a Nightly profile (no hard links) a linked frame is a copy: it serves the new key, and
+    /// neither file has a second link for the profile's launch check to refuse.
+    #[cfg(unix)]
+    #[test]
+    fn link_frame_without_hard_links_leaves_every_file_single_linked() {
+        use std::os::unix::fs::MetadataExt;
+        let dc = DiskCache::open(tmpdir("link-copy"), 1 << 30).unwrap();
+        dc.hard_links.store(false, Ordering::Relaxed);
+        let rgba: Vec<u8> = (0..16).collect();
+        dc.put_frame_now(1, 2, 2, &rgba, &ReadFiles::default());
+        assert!(dc.link_frame(1, 2));
+        assert_eq!(dc.get_frame(2, None).map(|f| f.0).map(|f| f.rgba), Some(rgba));
+        for key in [1, 2] {
+            assert_eq!(std::fs::metadata(dc.path(Kind::Frame, key)).unwrap().nlink(), 1, "key {key}");
+        }
     }
 
     fn buf(seed: u32, w: u32, h: u32) -> Buf {
