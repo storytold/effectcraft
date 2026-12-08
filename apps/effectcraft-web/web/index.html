@@ -46,13 +46,13 @@
     import init, * as ec from "./effectcraft_web.js";
     const t0 = performance.now();
     window.effectcraftLoad = {};
-    // A `File`/`Blob` or a URL to fetch, as [name, bytes].
-    const fileBytes = async (fileOrUrl, name) => {
-      if (typeof fileOrUrl === "string") {
-        return [name ?? fileOrUrl.split("/").pop(), new Uint8Array(await (await fetch(fileOrUrl)).arrayBuffer())];
-      }
-      // (a plain Blob has no name)
-      return [name ?? fileOrUrl.name ?? "untitled", new Uint8Array(await fileOrUrl.arrayBuffer())];
+    // A `File`/`Blob` or a URL to fetch, as [name, bytes]; `unnamed` names a plain Blob (which
+    // has no name) when no `name` is given, and without it such a Blob is refused.
+    const fileBytes = async (fileOrUrl, name, unnamed) => {
+      const url = typeof fileOrUrl === "string";
+      const n = name || (url ? fileOrUrl.split("/").pop() : fileOrUrl.name) || unnamed;
+      if (!n) throw new TypeError("a Blob has no name: pass one as the second argument");
+      return [n, new Uint8Array(await (url ? await fetch(fileOrUrl) : fileOrUrl).arrayBuffer())];
     };
     // The agent / test API: the desktop control channel as promises (docs/web.md).
     window.effectcraft = {
@@ -66,7 +66,8 @@
       readFile: (path) => ec.readFile(path),
       addFile: async (fileOrUrl, name) => ec.addFile(...(await fileBytes(fileOrUrl, name))),
       // A font file (TrueType / OpenType) for this session, on the page and in the render workers.
-      addFont: async (fileOrUrl, name) => ec.addFont(...(await fileBytes(fileOrUrl, name))),
+      // (the name only labels its errors, so a plain Blob needs none)
+      addFont: async (fileOrUrl, name) => ec.addFont(...(await fileBytes(fileOrUrl, name, "untitled"))),
       info: () => ({
         ...ec.info(),
         crossOriginIsolated: self.crossOriginIsolated,
