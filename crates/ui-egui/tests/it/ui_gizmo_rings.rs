@@ -549,3 +549,36 @@ fn the_rotation_tool_turns_a_3d_layer_by_its_rings() {
     assert!(x.abs() > 20.0 && y == 0.0 && z == 0.0, "X Rotation turned: {x} {y} {z}");
     assert_eq!(h.state().session.prefs.three_d.gizmo_mode, "move", "the switch is the Selection tool's");
 }
+
+/// Line pieces the frame paints in the X axis' red (an arrow is three: its shaft and its two barbs).
+fn red_pieces(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let red = egui::Color32::from_rgb(0xe0, 0x50, 0x50);
+    h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::LineSegment { stroke, .. } if stroke.color == red)).count()
+}
+
+/// Paths the frame paints in the X axis' red (a ring is one).
+fn red_paths(h: &Harness<'_, EffectcraftApp>) -> usize {
+    let red = egui::Color32::from_rgb(0xe0, 0x50, 0x50);
+    h.output().shapes.iter().filter(|c| matches!(&c.shape, egui::Shape::Path(p) if p.stroke.color == egui::epaint::ColorMode::Solid(red))).count()
+}
+
+/// A locked 3D layer keeps its arrows on screen in every mode, Rotate and the Rotation tool included,
+/// and never shows a ring. Breaks if the Rotate mode skips the arrows before looking at the lock
+/// (`phase_layers` in `viewer.rs`).
+#[test]
+fn a_locked_layer_keeps_its_arrows_in_every_mode() {
+    let locked_pieces = |mode: &str, tool: Tool| {
+        let (mut h, solid) = harness(mode);
+        h.state_mut().ui.tool = tool;
+        run(&mut h, "view.3d.custom1");
+        h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "locked", "value": true})).unwrap();
+        settle(&mut h);
+        (red_pieces(&h), red_paths(&h))
+    };
+    let (in_move, _) = locked_pieces("move", Tool::Selection);
+    for (mode, tool) in [("scale", Tool::Selection), ("rotate", Tool::Selection), ("move", Tool::Rotate)] {
+        let (pieces, paths) = locked_pieces(mode, tool);
+        assert_eq!(pieces, in_move, "a locked layer in {mode} with {tool:?} paints its X arrow as in Move");
+        assert_eq!(paths, 0, "a locked layer in {mode} with {tool:?} shows no ring");
+    }
+}

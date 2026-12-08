@@ -697,7 +697,9 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                         if parts && mode.scale_handles() {
                             handles.extend(gizmo3d::scale_handle(l.id, i, so, se, dirs.get(i).copied().flatten()));
                         }
-                        if !mode.draws_arrows() {
+                        // Rotate shows rings in place of the arrows; a locked layer has no rings, so it
+                        // keeps its arrows there too.
+                        if !mode.draws_arrows() && parts {
                             continue;
                         }
                         painter.arrow(so, se - so, Stroke::new(2.0, col));
