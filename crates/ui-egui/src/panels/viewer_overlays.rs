@@ -5,9 +5,10 @@
 //! Every edit is an engine command (`mask.*`, `path.freeTransform`, `keys.set`,
 //! `keys.setSpatialTangents`, `prop.set`).
 
-use effectcraft_engine::geom::{Mat3, vec2 as gv2};
+use effectcraft_engine::commands::expr_tools::eval_ctx;
+use effectcraft_engine::geom::{Mat3, Vec2, vec2 as gv2};
 use effectcraft_engine::keyframe::ShapePath;
-use effectcraft_engine::project::{GroupKind, Layer, LayerId, Property};
+use effectcraft_engine::project::{AutoOrient, Comp, GroupKind, Layer, LayerId, Property};
 use effectcraft_engine::render::EvalCtx;
 use effectcraft_engine::time::Tick;
 use effectcraft_engine::{KeyRef, VertexRef};
@@ -16,6 +17,7 @@ use serde_json::json;
 
 use super::viewer::ViewerMap;
 use crate::EffectcraftApp;
+use crate::state::Tool;
 
 /// A vertex or tangent handle drawn this frame (masks and shape paths alike; `mask` is the path
 /// group's uid).
@@ -380,6 +382,23 @@ pub(crate) fn parent_to_comp(ectx: &EvalCtx, l: &Layer) -> Mat3 {
     }
 }
 
+fn parent_chain<'a>(comp: &'a Comp, layer: &Layer) -> impl Iterator<Item = &'a Layer> + use<'a> {
+    std::iter::successors(layer.parent.and_then(|id| comp.layer(id)), move |p| p.parent.and_then(|id| comp.layer(id))).take(65)
+}
+
+/// Intermediate dots are a guide through the child's local trajectory. Blend its projection
+/// between the exact key transforms instead of evaluating parent expressions at every frame dot.
+fn project_path_guide(keys: &[Tick], parents: &[Mat3], t: Tick, position: Vec2) -> Vec2 {
+    let right = keys.partition_point(|&key| key <= t);
+    let previous = right.saturating_sub(1);
+    let start = parents[previous].apply(position);
+    if right == 0 || right == keys.len() {
+        return start;
+    }
+    let fraction = (t - keys[previous]).seconds() / (keys[right] - keys[previous]).seconds();
+    start.lerp(parents[right].apply(position), fraction)
+}
+
 /// Draw the position motion path of a selected 2D layer: frame dots along the path, keyframe
 /// squares (filled when selected) and spatial Bezier tangent handles. Works through parents.
 #[allow(clippy::too_many_arguments)]
@@ -410,23 +429,47 @@ pub(crate) fn motion_path(
         Some((x, y)) => separated_value(x, y, t),
         None => pos.value_at(t).as_vec3(),
     };
-    let p2c = parent_to_comp(ectx, l);
-    let to_scr = |v: [f64; 3]| {
-        let c = p2c.apply(gv2(v[0], v[1]));
-        map.to_screen([c.x, c.y])
-    };
     // Settings ▸ Composition ▸ Motion Path: all keyframes, none, or a window around the CTI.
     let Some((lt0, lt1)) = app.session.prefs.motion_path_span(&key_times, l.layer_time(ectx.time)) else { return };
+    let footage = app.session.footage.clone();
+    let ectx = &EvalCtx { footage: Some(footage.as_ref()), ..*ectx };
+    let p2c = parent_to_comp(ectx, l);
+    let animated_parent =
+        parent_chain(ectx.comp, l).any(|p| p.transform().is_some_and(|tr| tr.any_animated()) || (p.is_3d() && p.auto_orient == AutoOrient::TowardsCamera));
+    let first = key_times.partition_point(|&t| t < lt0).saturating_sub(1);
+    let end = (key_times.partition_point(|&t| t <= lt1) + 1).min(key_times.len());
+    let guide_keys = &key_times[first..end];
+    let key_parents: Vec<_> =
+        if animated_parent { guide_keys.iter().map(|&time| parent_to_comp(&ectx.at(l.comp_time(time)), l)).collect() } else { Vec::new() };
+    let editing_dots = matches!(app.ui.tool, Tool::Pen | Tool::PenAdd);
+    let to_screen = |c: Vec2| map.to_screen([c.x, c.y]);
+    let guide_at = |time| {
+        let [x, y, _] = value_at(time);
+        let p = gv2(x, y);
+        let projected = if key_parents.is_empty() {
+            p2c.apply(p)
+        } else if editing_dots {
+            // An editable frame dot and the key inserted there must share the same projection.
+            let parent = match guide_keys.binary_search(&time) {
+                Ok(i) => key_parents[i],
+                Err(_) => parent_to_comp(&ectx.at(l.comp_time(time)), l),
+            };
+            parent.apply(p)
+        } else {
+            project_path_guide(guide_keys, &key_parents, time, p)
+        };
+        to_screen(projected)
+    };
     let fd = ectx.comp.frame_duration();
     let mut pts = vec![];
     let mut lt = lt0;
     while lt <= lt1 && pts.len() < 20_000 {
-        let q = to_scr(value_at(lt));
+        let q = guide_at(lt);
         frames.push(PathFrame { layer: l.id, prop, time: lt, pos: q, axes: frame_axes });
         pts.push(q);
         lt += fd;
     }
-    pts.push(to_scr(value_at(lt1)));
+    pts.push(guide_at(lt1));
     let faint = col.gamma_multiply(0.8);
     painter.add(egui::Shape::line(pts.clone(), Stroke::new(1.0, faint)));
     for q in &pts {
@@ -440,7 +483,8 @@ pub(crate) fn motion_path(
         // The combined Position key at this time; none with separated dimensions.
         let key = pos.keys.get(i).filter(|_| sep.is_none());
         let v = key.map_or_else(|| value_at(*kt), |k| k.value.as_vec3());
-        let s = to_scr(v);
+        let p2c = key_parents.get(i - first).copied().unwrap_or(p2c);
+        let s = to_screen(p2c.apply(gv2(v[0], v[1])));
         let axes = sep.map(|(x, y)| [x, y].map(|a| (a.uid, a.keys.iter().any(|k| k.time == *kt))));
         let hit = KeyHit { layer: l.id, prop, time: *kt, pos: s, tangent: None, value: v, p2c, axes };
         let selected = hit.key_refs().iter().any(|k| sel.contains(k));
@@ -460,7 +504,7 @@ pub(crate) fn motion_path(
                 if !has || (tg[0] == 0.0 && tg[1] == 0.0) {
                     continue;
                 }
-                let h = to_scr([v[0] + tg[0], v[1] + tg[1], v[2] + tg[2]]);
+                let h = to_screen(p2c.apply(gv2(v[0] + tg[0], v[1] + tg[1])));
                 painter.line_segment([s, h], Stroke::new(1.0, kc));
                 painter.circle_filled(h, 3.0, kc);
                 let side = if out { "out" } else { "in" };
@@ -588,22 +632,8 @@ pub(super) fn point_in_quad(p: Pos2, q: &[Pos2; 4]) -> bool {
 /// Overlay drags owned by this module.
 #[derive(Clone, Debug)]
 pub(crate) enum Drag {
-    /// A motion-path keyframe: its value moves with the pointer (parent space). The other selected
-    /// Position keys (`followers`) move by the same comp-space offset. `index` is the key's place in
-    /// its property (in X and Y with separated dimensions): a roving neighbour's retiming changes
-    /// key times during the drag, never the order.
-    Key {
-        layer: LayerId,
-        prop: u64,
-        time: Tick,
-        index: [usize; 2],
-        start: [f64; 3],
-        press: [f64; 2],
-        inv: Mat3,
-        axes: Option<[u64; 2]>,
-        anc: Ancestry,
-        followers: Vec<KeyFollower>,
-    },
+    /// A motion-path keyframe and the other selected Position keys move together in comp space.
+    Key { press: [f64; 2], display_start: [f64; 2], moved: Vec<LayerId>, edits: Vec<KeyEdit> },
     /// A spatial tangent handle of a motion-path key.
     KeyTangent { layer: LayerId, prop: u64, time: Tick, out: bool, key: [f64; 3], inv: Mat3 },
     /// Free transform: 0 move, 1 scale (anchor, axes), 2 rotate about `anchor`.
@@ -616,72 +646,68 @@ pub(crate) enum Drag {
     Roi { start: [f64; 2], keep: [Option<f64>; 2] },
 }
 
-/// Where a dragged key's layer sits below the other layers the drag moves: a moved parent shifts
-/// the child's parent space by itself, and the child's key must not add that shift again.
+/// A dragged key's parent space at its own composition time.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Ancestry {
+struct KeyParent {
     /// Length of the parent chain: ancestors are edited before their descendants.
     depth: usize,
     /// A layer of the parent chain is moved by the drag.
     under_moved: bool,
-    /// Comp-space origin of the layer's parent space at the press (only read when `under_moved`).
-    origin: [f64; 2],
+    /// Composition time of the key when the drag began.
+    comp_time: Tick,
+    /// Parent/comp conversions before any edits.
+    to_comp: Mat3,
+    inverse: Mat3,
 }
 
-impl Ancestry {
-    fn of(app: &EffectcraftApp, ectx: &EvalCtx, l: &Layer, moved: &[LayerId]) -> Self {
-        let (mut depth, mut under_moved, mut cur) = (0, false, l.parent);
-        while let Some(pid) = cur.filter(|_| depth < 64) {
-            depth += 1;
-            under_moved |= moved.contains(&pid);
-            cur = ectx.comp.layer(pid).and_then(|p| p.parent);
-        }
-        Ancestry { depth, under_moved, origin: if under_moved { parent_origin(app, l.id).unwrap_or([0.0; 2]) } else { [0.0; 2] } }
+impl KeyParent {
+    fn at(ectx: &EvalCtx, layer: &Layer, time: Tick) -> Option<Self> {
+        let comp_time = layer.comp_time(time);
+        let to_comp = parent_to_comp(&ectx.at(comp_time), layer);
+        Some(Self { depth: 0, under_moved: false, comp_time, to_comp, inverse: to_comp.inverse()? })
     }
 
-    /// How far the moved ancestors have carried the layer's parent space since the press.
-    fn shift(&self, app: &EffectcraftApp, layer: LayerId) -> [f64; 2] {
+    fn record_chain(&mut self, ectx: &EvalCtx, l: &Layer, moved: &[LayerId]) {
+        for parent in parent_chain(ectx.comp, l) {
+            self.depth += 1;
+            self.under_moved |= moved.contains(&parent.id);
+        }
+    }
+
+    fn moved_position(&self, app: &EffectcraftApp, layer: LayerId, start: Vec2, delta: Vec2) -> Option<Vec2> {
         if !self.under_moved {
-            return [0.0; 2];
+            return Some(start + self.inverse.apply_vec(delta));
         }
-        parent_origin(app, layer).map_or([0.0; 2], |o| [o[0] - self.origin[0], o[1] - self.origin[1]])
+        let cid = app.session.active_comp_id()?;
+        let comp = app.session.project.comp(cid)?;
+        let ectx = eval_ctx(&app.session, cid, comp, self.comp_time);
+        // A transform can become singular during the drag. Keep the last editable key value
+        // until a later drag step can map back into this parent space again.
+        let inverse = parent_to_comp(&ectx, comp.layer(layer)?).inverse()?;
+        Some(inverse.apply(self.to_comp.apply(start) + delta))
     }
 }
 
-/// Comp-space origin of `layer`'s parent space at the current time, from the live project.
-fn parent_origin(app: &EffectcraftApp, layer: LayerId) -> Option<[f64; 2]> {
-    let cid = app.session.active_comp_id()?;
-    let comp = app.session.project.comp(cid)?;
-    let ectx = EvalCtx::new(&app.session.project, cid, comp, app.session.time());
-    let m = parent_to_comp(&ectx, comp.layer(layer)?).0;
-    Some([m[0][2], m[1][2]])
-}
-
-/// A selected Position key (or X / Y Position key, `axis` 0 / 1) dragged along with the grabbed
-/// motion-path key (#4156): its value at the press (`start[0]` alone for an axis key), its place
-/// `index` in its property and its layer's comp → parent matrix.
-#[derive(Clone, Debug)]
-pub(crate) struct KeyFollower {
+/// A Position key or a scalar X/Y key. The index survives changes in roving key times.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct KeyEdit {
     layer: LayerId,
     prop: u64,
     time: Tick,
     index: usize,
     start: [f64; 3],
-    inv: Mat3,
     axis: Option<usize>,
-    anc: Ancestry,
+    parent: KeyParent,
 }
 
-impl KeyFollower {
-    /// The key's value after the comp-space move `delta`, of which the moved ancestors have already
-    /// carried the layer by `shift`.
-    fn moved(&self, delta: [f64; 2], shift: [f64; 2]) -> serde_json::Value {
-        let d = self.inv.apply_vec(gv2(delta[0] - shift[0], delta[1] - shift[1]));
-        match self.axis {
-            Some(0) => json!(self.start[0] + d.x),
-            Some(_) => json!(self.start[0] + d.y),
-            None => json!([self.start[0] + d.x, self.start[1] + d.y, self.start[2]]),
-        }
+impl KeyEdit {
+    fn moved_value(&self, app: &EffectcraftApp, delta: Vec2) -> Option<serde_json::Value> {
+        let p = self.parent.moved_position(app, self.layer, gv2(self.start[0], self.start[1]), delta)?;
+        Some(match self.axis {
+            Some(0) => json!(p.x),
+            Some(_) => json!(p.y),
+            None => json!([p.x, p.y, self.start[2]]),
+        })
     }
 }
 
@@ -699,8 +725,8 @@ fn live_key_time(app: &EffectcraftApp, layer: LayerId, prop: u64, index: usize, 
 
 /// The selected Position keys of unlocked 2D layers, except `grabbed`: what a drag of one key of
 /// the motion path takes along with it. With separated dimensions these are X and Y Position keys.
-fn selected_position_keys(app: &EffectcraftApp, ectx: &EvalCtx, grabbed: &[KeyRef]) -> Vec<KeyFollower> {
-    let mut out: Vec<KeyFollower> = vec![];
+fn selected_position_keys(app: &EffectcraftApp, ectx: &EvalCtx, grabbed: &[KeyRef]) -> Vec<KeyEdit> {
+    let mut out: Vec<KeyEdit> = vec![];
     for k in app.session.state.selected_keys.iter().filter(|k| !grabbed.contains(k)) {
         let Some(l) = ectx.comp.layer(k.layer).filter(|l| !l.switches.locked && !l.is_3d()) else { continue };
         let Some(tr) = l.transform() else { continue };
@@ -714,19 +740,13 @@ fn selected_position_keys(app: &EffectcraftApp, ectx: &EvalCtx, grabbed: &[KeyRe
             None => continue,
         };
         let Some((index, key)) = l.props.find(k.prop).and_then(|p| p.keys.iter().enumerate().find(|(_, key)| key.time == k.time)) else { continue };
-        let Some(inv) = parent_to_comp(ectx, l).inverse() else { continue };
-        let start = if axis.is_some() { [key.value.as_f64(), 0.0, 0.0] } else { key.value.as_vec3() };
+        let Some(parent) = KeyParent::at(ectx, l, key.time) else { continue };
+        let mut start = sep.map_or_else(|| key.value.as_vec3(), |(x, y)| separated_value(x, y, key.time));
+        if let Some(axis) = axis {
+            start[axis] = key.value.as_f64();
+        }
         if !out.iter().any(|f| f.layer == k.layer && f.prop == k.prop && f.time == k.time) {
-            out.push(KeyFollower {
-                layer: k.layer,
-                prop: k.prop,
-                time: k.time,
-                index,
-                start,
-                inv,
-                axis,
-                anc: Ancestry { depth: 0, under_moved: false, origin: [0.0; 2] },
-            });
+            out.push(KeyEdit { layer: k.layer, prop: k.prop, time: k.time, index, start, axis, parent });
         }
     }
     out
@@ -740,10 +760,16 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
         .filter(|h| h.tangent.is_some())
         .find(|h| h.pos.distance(press) < 6.0)
         .or_else(|| hits.iter().rev().find(|h| h.tangent.is_none() && h.pos.distance(press) < 6.0))?;
-    let inv = h.p2c.inverse().unwrap_or(Mat3::IDENTITY);
     match h.tangent {
-        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv }),
+        Some(out) => Some(Drag::KeyTangent { layer: h.layer, prop: h.prop, time: h.time, out, key: h.value, inv: h.p2c.inverse()? }),
         None => {
+            // Check the grabbed key's transform before making a missing separated key or selecting it.
+            let cid = ectx.comp_id;
+            let parent = {
+                let comp = app.session.project.comp(cid)?;
+                let layer = comp.layer(h.layer)?;
+                KeyParent::at(&eval_ctx(&app.session, cid, comp, ectx.time), layer, h.time)?
+            };
             // Separated dimensions: both X and Y need a key here before the drag moves them.
             let mut h = *h;
             for (uid, has) in h.axes.iter_mut().flatten().filter(|(_, has)| !*has) {
@@ -758,21 +784,33 @@ pub(crate) fn begin_key_drag(app: &mut EffectcraftApp, ectx: &EvalCtx, hits: &[K
                 let _ = app.session.execute("keys.select", json!({"keys": h.select_entries(), "add": add}));
             }
             let axes = h.axes.map(|a| a.map(|(uid, _)| uid));
+            let comp = app.session.project.comp(cid)?;
+            let ectx = eval_ctx(&app.session, cid, comp, ectx.time);
             // The other selected Position keys follow the grabbed one.
-            let mut followers = selected_position_keys(app, ectx, &keys);
-            let moved: Vec<LayerId> = std::iter::once(h.layer).chain(followers.iter().map(|f| f.layer)).collect();
-            for f in &mut followers {
-                if let Some(l) = ectx.comp.layer(f.layer) {
-                    f.anc = Ancestry::of(app, ectx, l, &moved);
+            let grabbed = |prop, axis| KeyEdit {
+                layer: h.layer,
+                prop,
+                time: h.time,
+                index: key_index(app, h.layer, prop, h.time).unwrap_or(usize::MAX),
+                start: h.value,
+                axis,
+                parent,
+            };
+            let mut edits = match axes {
+                Some([x, y]) => vec![grabbed(x, Some(0)), grabbed(y, Some(1))],
+                None => vec![grabbed(h.prop, None)],
+            };
+            edits.extend(selected_position_keys(app, &ectx, &keys));
+            let moved: Vec<LayerId> = edits.iter().map(|e| e.layer).collect();
+            for e in &mut edits {
+                if let Some(l) = comp.layer(e.layer) {
+                    e.parent.record_chain(&ectx, l, &moved);
                 }
             }
-            let anc = ectx.comp.layer(h.layer).map_or(Ancestry { depth: 0, under_moved: false, origin: [0.0; 2] }, |l| Ancestry::of(app, ectx, l, &moved));
-            let at = |prop: u64| key_index(app, h.layer, prop, h.time).unwrap_or(usize::MAX);
-            let index = match axes {
-                Some([ux, uy]) => [at(ux), at(uy)],
-                None => [at(h.prop), 0],
-            };
-            Some(Drag::Key { layer: h.layer, prop: h.prop, time: h.time, index, start: h.value, press: cpt, inv, axes, anc, followers })
+            // Ancestors must finish their edits before descendants solve their positions.
+            edits.sort_by_key(|e| e.parent.depth);
+            let display_start = h.p2c.apply(gv2(h.value[0], h.value[1]));
+            Some(Drag::Key { press: cpt, display_start: [display_start.x, display_start.y], moved, edits })
         }
     }
 }
@@ -824,17 +862,6 @@ pub(crate) fn begin_feather(app: &mut EffectcraftApp, ectx: &EvalCtx, paths: &[P
     }
 }
 
-/// One `keys.set` of a key drag: the key's value is worked out once the moved ancestors' shift of
-/// its parent space is known.
-struct KeyEdit<'a> {
-    anc: Ancestry,
-    layer: LayerId,
-    prop: u64,
-    index: usize,
-    time: Tick,
-    value: Box<dyn Fn([f64; 2]) -> serde_json::Value + 'a>,
-}
-
 /// Advance an overlay drag to the pointer (`cpt` comp, `pos` screen). `snap` corrects a comp
 /// point for snapping. Returns the replacement drag state.
 #[allow(clippy::too_many_arguments)]
@@ -849,48 +876,15 @@ pub(crate) fn update(
     snap: &mut dyn FnMut(&EffectcraftApp, [f64; 2], &[LayerId]) -> [f64; 2],
 ) -> Option<Drag> {
     match d.clone() {
-        Drag::Key { layer, prop, time, index, start, press, inv, axes, anc, followers } => {
+        Drag::Key { press, display_start, moved, edits } => {
             // Snap the key's on-screen position like a layer drag; the layers it takes along move
             // with it, so their edges are no targets.
-            let moved: Vec<LayerId> = std::iter::once(layer).chain(followers.iter().map(|f| f.layer)).collect();
-            let start_c = inv.inverse().map(|m| m.apply(gv2(start[0], start[1]))).map(|v| [v.x, v.y]).unwrap_or([start[0], start[1]]);
-            let mut target = [start_c[0] + cpt[0] - press[0], start_c[1] + cpt[1] - press[1]];
-            let s = snap(app, target, &moved);
-            target = [target[0] + s[0], target[1] + s[1]];
-            // The grabbed key's value for a parent space carried by `shift` (a moved ancestor).
-            let at = move |shift: [f64; 2]| inv.apply(gv2(target[0] - shift[0], target[1] - shift[1]));
-            let mut edits: Vec<KeyEdit> = match axes {
-                Some([ux, uy]) => vec![
-                    KeyEdit { anc, layer, prop: ux, index: index[0], time, value: Box::new(move |s| json!(at(s).x)) },
-                    KeyEdit { anc, layer, prop: uy, index: index[1], time, value: Box::new(move |s| json!(at(s).y)) },
-                ],
-                None => vec![KeyEdit {
-                    anc,
-                    layer,
-                    prop,
-                    index: index[0],
-                    time,
-                    value: Box::new(move |s| {
-                        let p = at(s);
-                        json!([p.x, p.y, start[2]])
-                    }),
-                }],
-            };
-            // Every selected Position key moves by the grabbed key's snapped offset.
-            let delta = [target[0] - start_c[0], target[1] - start_c[1]];
-            edits.extend(followers.iter().map(|f| KeyEdit {
-                anc: f.anc,
-                layer: f.layer,
-                prop: f.prop,
-                index: f.index,
-                time: f.time,
-                value: Box::new(move |s| f.moved(delta, s)),
-            }));
-            // Ancestors first: a descendant's key is worked out from where they have carried it.
-            edits.sort_by_key(|e| e.anc.depth);
+            let raw = [cpt[0] - press[0], cpt[1] - press[1]];
+            let s = snap(app, [display_start[0] + raw[0], display_start[1] + raw[1]], &moved);
+            let delta = gv2(raw[0] + s[0], raw[1] + s[1]);
             for e in edits {
+                let Some(v) = e.moved_value(app, delta) else { continue };
                 let t = live_key_time(app, e.layer, e.prop, e.index, e.time);
-                let v = (e.value)(e.anc.shift(app, e.layer));
                 let r = app.session.execute("keys.set", json!({"layer": e.layer.0, "prop": e.prop, "time": t.seconds(), "value": v, "merge": merge}));
                 if let Err(e) = r {
                     app.ui.status = e.to_string();

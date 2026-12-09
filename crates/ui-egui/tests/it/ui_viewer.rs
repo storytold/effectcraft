@@ -1393,6 +1393,132 @@ fn selected_child_keys_do_not_add_the_move_their_selected_parent_already_gives()
     }
 }
 
+#[test]
+fn dragging_selected_motion_keys_compensates_ancestors_at_each_key_time() {
+    use effectcraft_engine::commands::expr_tools::eval_ctx;
+    use effectcraft_engine::keyframe::Value;
+    use effectcraft_engine::project::{Layer, Property};
+    use effectcraft_engine::render::{EvalCtx, ExprHost};
+
+    struct DrivenParent;
+    impl ExprHost for DrivenParent {
+        fn eval(&self, ctx: &EvalCtx<'_>, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
+            let [x, y, z] = value.as_vec3();
+            let factor = if prop.match_id == "scale" {
+                let position = ctx.position(layer, layer.transform().unwrap());
+                1.0 + (position[0] - 400.0).max(0.0) / 80.0
+            } else {
+                2.0
+            };
+            Ok(Value::Vec3([x * factor, y, z]))
+        }
+    }
+
+    let (mut h, child) = box_with_motion_path([430.0, 200.0], 1.5);
+    let parent = LayerId(layer_id(&h, "Plate"));
+    let s = &mut h.state_mut().session;
+    s.expr = Some(std::sync::Arc::new(DrivenParent));
+    let middle = s.execute("layer.newNull", json!({"name": "Middle"})).unwrap()["layer"].as_u64().unwrap();
+    for path in ["transform/anchor", "transform/position"] {
+        s.execute("prop.set", json!({"layer": middle, "path": path, "value": [0, 0, 0]})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [middle], "parent": parent.0, "compensate": false})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [child.0], "parent": middle, "compensate": false})).unwrap();
+    s.execute("layer.timing", json!({"layers": [child.0], "start": 0.5})).unwrap();
+    let l = s.active_comp().unwrap().layer(child).unwrap();
+    let child_times: Vec<_> = l.props.prop("transform/position").unwrap().keys.iter().map(|k| l.comp_time(k.time)).collect();
+    for (time, x, angle) in [(child_times[0], 140, 0), (child_times[1], 200, 90)] {
+        s.execute("prop.addKey", json!({"layer": parent.0, "path": "transform/position", "time": time.seconds(), "timeBase": "comp", "value": [x, 180, 0]}))
+            .unwrap();
+        s.execute("prop.addKey", json!({"layer": parent.0, "path": "transform/rotation", "time": time.seconds(), "timeBase": "comp", "value": angle})).unwrap();
+    }
+    s.execute("prop.setExpression", json!({"layer": parent.0, "path": "transform/position", "expression": "[value[0] * 2, value[1], value[2]]"})).unwrap();
+    s.execute(
+        "prop.setExpression",
+        json!({"layer": parent.0, "path": "transform/scale", "expression": "[value[0] * (1 + Math.max(transform.position[0] - 400, 0) / 80), value[1], value[2]]"}),
+    )
+    .unwrap();
+    s.execute("layer.select", json!({"layers": [child.0, parent.0]})).unwrap();
+    let parent_position = s.active_comp().unwrap().layer(parent).unwrap().props.prop("transform/position").unwrap();
+    let parent_key = json!({"layer": parent.0, "prop": parent_position.uid, "time": parent_position.keys[1].time.seconds()});
+    select_keys_of(&mut h, child, &["transform/position"]);
+    h.state_mut().session.execute("keys.select", json!({"keys": [parent_key], "add": true})).unwrap();
+    h.run_steps(3);
+
+    let world_positions = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        let (cid, comp) = (s.active_comp_id().unwrap(), s.active_comp().unwrap());
+        let child = comp.layer(child).unwrap();
+        child_times
+            .iter()
+            .map(|&time| {
+                let ctx = eval_ctx(s, cid, comp, time);
+                let anchor = ctx.v3(child, child.transform().unwrap(), "anchor", [0.0; 3]);
+                ctx.world_matrix(child).apply(anchor.into())
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = world_positions(&h);
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    for grabbed in [parent, child] {
+        if grabbed == child {
+            // The parent doesn't move at the playhead. The child's second key must still follow
+            // the pointer because the drawn marker uses its own motion-path key time.
+            h.state_mut().session.set_time(child_times[0]);
+            h.run_steps(3);
+        }
+        let dot = format!("viewer.motionPath.{}.1", grabbed.0);
+        let from = rect(&h, &dot).center();
+        let to = from + vec2(40.0, -25.0) * z;
+        drag(&mut h, from, to);
+        if grabbed == child {
+            assert!(rect(&h, &dot).center().distance(to) < 2.0, "the grabbed child marker must follow the pointer");
+        }
+        // The parent stays put at the first key. At the second it is rotated and moves and scales
+        // through its expressions. Both child keys must travel by the same comp-space distance.
+        for (start, end) in before.iter().zip(world_positions(&h)) {
+            let d = end - *start;
+            assert!((d.x - 40.0).abs() < 2.0 && (d.y + 25.0).abs() < 2.0, "child key moved by {d:?}, expected (40, -25)");
+        }
+        assert!(h.state_mut().session.undo());
+        assert_eq!(world_positions(&h), before);
+    }
+}
+
+#[test]
+fn pen_tools_insert_a_key_at_the_editable_frame_dot_under_an_animated_parent() {
+    use effectcraft_engine::commands::expr_tools::eval_ctx;
+    use effectcraft_engine::time::Tick;
+
+    let (mut h, child) = box_with_motion_path([500.0, 100.0], 1.0);
+    let parent = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setParent", json!({"layers": [child.0], "parent": parent, "compensate": false})).unwrap();
+    for (time, angle) in [(0.0, 0), (1.0, 180), (2.0, 0)] {
+        s.execute("prop.addKey", json!({"layer": parent, "path": "transform/rotation", "time": time, "value": angle})).unwrap();
+    }
+    let comp = s.active_comp().unwrap();
+    let time = comp.frame_rate.snap_nearest(Tick::from_seconds_f64(1.0));
+    let ectx = eval_ctx(s, s.active_comp_id().unwrap(), comp, time);
+    let layer = comp.layer(child).unwrap();
+    let anchor = ectx.v3(layer, layer.transform().unwrap(), "anchor", [0.0; 3]);
+    let world = ectx.world_matrix(layer).apply(anchor.into());
+    // Both child keys have the same parent rotation. The exact midpoint is on the other side
+    // of the parent's anchor from where interpolation between the endpoint transforms puts it.
+    h.run_steps(3);
+    let at = screen(&h, [world.x as f32, world.y as f32]);
+    for tool in [Tool::Pen, Tool::PenAdd] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        click(&mut h, at);
+        let keys = &h.state().session.active_comp().unwrap().layer(child).unwrap().props.prop("transform/position").unwrap().keys;
+        assert_eq!(keys.len(), 3, "{tool:?} should insert a motion-path key");
+        assert_eq!(keys[1].time, time);
+        assert!(rect(&h, &format!("viewer.motionPath.{}.1", child.0)).center().distance(at) < 1.0, "the new key must stay at the dot");
+        assert!(h.state_mut().session.undo());
+    }
+}
+
 /// #4156: roving keys change their times when the keys around them move. The selected keys still
 /// all move by the drag offset, not the key that sits at an old time.
 #[test]
