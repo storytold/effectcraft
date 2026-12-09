@@ -77,6 +77,9 @@ Commands (CLI, MCP, control channel):
 - `appearance.uiScale`: UI Scale, the size of the whole interface (any whole percentage from
   75 to 200, on top of the display's own scaling), dragged or typed; it applies as soon as it is
   dragged or entered
+- `appearance.quickApplyAtPointer`: Open Quick Apply Near the Pointer. Off by default. When enabled,
+  Edit ▸ Quick Apply opens a compact search bar just above the pointer. Type to see matches, use Up
+  and Down to select, and press Enter to apply the selected result or Escape to close the bar.
 - `appearance.useLabelColorForHandles`: Use Label Color for Layer Handles and Paths
 - `grids.gridColor`: Color
 - `grids.gridSpacing`: Gridline Every
