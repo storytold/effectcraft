@@ -613,7 +613,7 @@ mod render_tests {
         assert_eq!((next.active_comp_id().unwrap(), next.active_comp().unwrap().layers[0].id), (cid, id), "the ids are reused");
         let (mut app, cid, id) = opened();
         let old = landed(&app, &ctx, cid, id, None);
-        app.session.replace_project((*next.project).clone(), None);
+        app.session.replace_project((**next.project).clone(), None);
         assert!(frame(&app, &ctx, cid, id).is_none_or(|t| width(&t) < width(&old)), "the old project's texture drawn");
     }
 }

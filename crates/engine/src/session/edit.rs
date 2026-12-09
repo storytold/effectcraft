@@ -53,8 +53,8 @@ impl Session {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
-        let before = self.project.clone();
-        let mut p = (*self.project).clone();
+        let before = Arc::clone(&self.project);
+        let mut p = (**self.project).clone();
         let mut st = self.state.clone();
         f(&mut p, &mut st)?;
         // Layer styles: one Global Light per comp, whichever layer edited it.
@@ -93,8 +93,9 @@ impl Session {
             self.history.abandon_redo(&before);
         }
         self.history.merge_key = merge.map(str::to_string);
-        self.project = Arc::new(p);
+        self.set_project(Arc::new(p));
         self.state = st;
+        self.pending_merged = same;
         self.bump();
         Ok(())
     }
@@ -122,6 +123,13 @@ impl Session {
         }
         self.refresh_aux_footage();
         self.events.push(Event::ProjectChanged { revision: self.revision });
+        let merged = self.pending_merged;
+        self.pending_merged = false;
+        let hooks = self.hooks.clone();
+        let cause = hooks.current_cause();
+        let snapshot = Arc::clone(&self.project);
+        hooks.changed(self.revision, cause, merged, snapshot);
+        self.project.mark_bumped();
     }
 
     /// Set a comp's Resolution. As in After Effects it is saved with the project (which becomes
@@ -134,7 +142,7 @@ impl Session {
         if self.project.comp(comp).ok_or(EngineError::NoComp)?.resolution == r {
             return Ok(());
         }
-        Arc::make_mut(&mut self.project).comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
+        self.project_mut().comp_mut(comp).ok_or(EngineError::NoComp)?.resolution = r;
         self.bump();
         Ok(())
     }
@@ -147,7 +155,7 @@ impl Session {
         if keep.is_empty() {
             return;
         }
-        let p = Arc::make_mut(&mut self.project);
+        let p = self.project_mut();
         for (id, r) in keep {
             if let Some(c) = p.comp_mut(id) {
                 c.resolution = r;
@@ -163,17 +171,20 @@ impl Session {
         if self.script_ui.render_host.is_some() {
             return false;
         }
-        let Some((label, p)) = self.history.undo.pop() else { return false };
-        let edited = commands::text_edit::active_editor_snapshot(self);
-        let probe = commands::kept_crypto_probe(self);
-        let cur = std::mem::replace(&mut self.project, p);
-        self.keep_view_settings(&cur);
-        self.history.merge_key = None;
-        self.sanitize_after_replacement(edited.as_ref());
-        self.bump();
-        commands::keep_crypto_probe(self, probe, &cur);
-        self.history.redo.push((label, cur));
-        true
+        let hooks = self.hooks.clone();
+        hooks.with_cause(craft_command::Cause::Undo, || {
+            let Some((label, p)) = self.history.undo.pop() else { return false };
+            let edited = commands::text_edit::active_editor_snapshot(self);
+            let probe = commands::kept_crypto_probe(self);
+            let cur = self.swap_project(p);
+            self.keep_view_settings(&cur);
+            self.history.merge_key = None;
+            self.sanitize_after_replacement(edited.as_ref());
+            self.bump();
+            commands::keep_crypto_probe(self, probe, &cur);
+            self.history.redo.push((label, cur));
+            true
+        })
     }
 
     /// Redoes one step: the current project goes back onto the undo stack, per-comp Resolution is
@@ -184,17 +195,20 @@ impl Session {
         if self.script_ui.render_host.is_some() {
             return false;
         }
-        let Some((label, p)) = self.history.redo.pop() else { return false };
-        let edited = commands::text_edit::active_editor_snapshot(self);
-        let probe = commands::kept_crypto_probe(self);
-        let cur = std::mem::replace(&mut self.project, p);
-        self.keep_view_settings(&cur);
-        self.history.merge_key = None;
-        self.sanitize_after_replacement(edited.as_ref());
-        self.bump();
-        commands::keep_crypto_probe(self, probe, &cur);
-        self.history.undo.push((label, cur));
-        true
+        let hooks = self.hooks.clone();
+        hooks.with_cause(craft_command::Cause::Redo, || {
+            let Some((label, p)) = self.history.redo.pop() else { return false };
+            let edited = commands::text_edit::active_editor_snapshot(self);
+            let probe = commands::kept_crypto_probe(self);
+            let cur = self.swap_project(p);
+            self.keep_view_settings(&cur);
+            self.history.merge_key = None;
+            self.sanitize_after_replacement(edited.as_ref());
+            self.bump();
+            commands::keep_crypto_probe(self, probe, &cur);
+            self.history.undo.push((label, cur));
+            true
+        })
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -268,7 +282,7 @@ impl Session {
             (None, Some(own)) => self.footage = own,
             (None, None) => {}
         }
-        self.project = Arc::new(p);
+        self.set_project(Arc::new(p));
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;
@@ -295,7 +309,8 @@ impl Session {
         // the stamp observed with those bytes. New/demo projects have no file stamp.
         self.project_stamp = None;
         self.project_stamp_unverified = false;
-        self.bump();
+        let hooks = self.hooks.clone();
+        hooks.with_cause(craft_command::Cause::Load, || self.bump());
         self.mark_saved();
         // (channel selection can't be animated, as in After Effects: a document that animated it
         // keeps its first value; said once, not as an error)

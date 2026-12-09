@@ -446,7 +446,7 @@ mod overlay_tests {
         assert_eq!((next_cid, next_id), (cid, id), "the ids are reused");
         let ctx = egui::Context::default();
         let old = landed(&app, &ctx, cid, id, None);
-        app.session.replace_project((*next.session.project).clone(), None);
+        app.session.replace_project((**next.session.project).clone(), None);
         let drawn = overlay(&app, &ctx, cid, &layer(&app, cid, id), Tick(0));
         assert!(drawn.is_none_or(|ov| !Arc::ptr_eq(&ov, &old)), "the old project's overlay drawn");
     }

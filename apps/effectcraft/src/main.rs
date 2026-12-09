@@ -10,7 +10,7 @@
 //! `--control <port>` (or `EFFECTCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server;
 //! see `effectcraft_ui_egui::control` for the methods. An app started for an agent opens without
 //! taking keyboard focus and skips crash recovery, the Home screen (unless `--home`) and the
-//! startup update check.
+//! startup update check. The Craft Link socket is on for every launch.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -673,11 +673,13 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let (Some(listener), Some(token)) = (control_listener, control_token) {
+            let tcp = control_listener.zip(control_token);
+            if tcp.is_some() {
                 disable_app_nap();
-                let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
-                app = app.with_control(rx);
             }
+            // The Craft Link socket is always on; the token-authenticated TCP server joins it with `--control`.
+            let rx = control_server::start_with(None, tcp, cc.egui_ctx.clone());
+            app = app.with_control(rx);
             // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
             // agents) names EffectCraft, the window serves agents and publishes where. Not in a
             // Nightly session, which the launcher doesn't list. With `--control` the launch options

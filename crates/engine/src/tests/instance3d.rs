@@ -107,7 +107,7 @@ fn instance3d_creates_a_2d_copy_of_the_model() {
     assert!(!layer_in(&s, comp, model).switches.video);
     let j = serde_json::to_string(&*s.project).unwrap();
     let back: Project = serde_json::from_str(&j).unwrap();
-    assert_eq!(back, *s.project);
+    assert_eq!(back, **s.project);
     s.execute("effect.apply", json!({"layer": solid, "effect": "ec.generate.fill"})).unwrap();
     s.execute("prop.set", json!({"layer": solid, "path": "effects/#2/color", "value": [0.0, 0.0, 1.0, 1.0]})).unwrap();
     let with_fx = s.render(comp, Tick::ZERO, RenderOpts::default());

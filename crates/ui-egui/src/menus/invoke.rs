@@ -228,11 +228,32 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
     if id == crate::agents::SETTINGS_COMMAND {
         return agent_settings(app, &params);
     }
-    // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
-    // check, so it is checked here; engine ids are checked when they run.
-    if effectcraft_engine::find_command(id).is_none() {
+    // Engine ids are gated inside `Session::execute`, including commands that emit `Event::Frontend`.
+    // This gate is only for ids execute does not resolve.
+    if app.session.registry.resolve(id).is_none() {
+        // An agent's request or input (`Session::command_gate`): a UI id never reaches the engine's
+        // check, so it is checked here; engine ids are checked when they run.
         app.session.check_gate(id, &params)?;
+        let gate = app.session.open_ui(id, &params)?;
+        let params = gate.params.clone();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| invoke_body(app, ctx, id, params)));
+        match result {
+            Ok(value) => {
+                let outcome = if value.is_ok() { effectcraft_engine::UiOutcome::Ok } else { effectcraft_engine::UiOutcome::Err };
+                app.session.close_ui(gate, outcome);
+                value
+            }
+            Err(payload) => {
+                app.session.close_ui(gate, effectcraft_engine::UiOutcome::Panicked);
+                std::panic::resume_unwind(payload)
+            }
+        }
+    } else {
+        invoke_body(app, ctx, id, params)
     }
+}
+
+fn invoke_body(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: Value) -> Result<Value, String> {
     if matches!(id, "effects.copyPresetsFolderPath" | "mediaBrowser.copySourcePath") {
         return frontend(app, ctx, id, params);
     }
