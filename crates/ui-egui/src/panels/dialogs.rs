@@ -793,6 +793,10 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let return_to_search = up && focused_result == Some(0);
     let focus_result = compact && (down || up && focused_result.is_some_and(|i| i > 0));
+    if !matches.is_empty() && (focus_result || return_to_search) {
+        // Quick Apply handles this arrow even when egui scheduled directional focus earlier in the pass.
+        ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+    }
     let result_key_filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
     let mut content = |ui: &mut egui::Ui| {
         let mut input = |ui: &mut egui::Ui| {
@@ -832,7 +836,13 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if focus_result && i == sel && ui.is_visible() {
                     ctx.memory_mut(|m| m.request_focus_with_filter(resp.id, result_key_filter));
                 } else if compact && resp.has_focus() {
-                    ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, result_key_filter));
+                    // Tab or AccessKit may have just focused this row. Install the filter now
+                    // so the very next Arrow press does not also drive native widget navigation.
+                    ctx.memory_mut(|m| {
+                        if m.focus_lock_filter().is_none_or(|filter| !filter.vertical_arrows) {
+                            m.request_focus_with_filter(resp.id, result_key_filter);
+                        }
+                    });
                 }
                 let p = ui.painter();
                 if i == sel || resp.hovered() {
@@ -1040,6 +1050,11 @@ mod tests {
         assert!(ctx.memory(|m| m.has_focus(result)), "drawing the palette must not steal focus from results");
         frame_with(&mut app, &ctx, vec![key(egui::Key::ArrowUp)]);
         assert!(ctx.memory(|m| m.has_focus(search_id)), "Arrow Up from the first result returns to search");
+        frame_with(&mut app, &ctx, vec![key(egui::Key::Tab)]);
+        assert!(ctx.memory(|m| m.has_focus(result)), "Tab moves from search to the first result");
+        frame_with(&mut app, &ctx, vec![key(egui::Key::ArrowDown)]);
+        let next = app.auto.elements.iter().find(|e| e.id == "quickApply.result.1").unwrap().response_id.unwrap();
+        assert!(ctx.memory(|m| m.has_focus(next)), "Arrow Down immediately after Tab moves exactly one result");
 
         let mut out = ctx.run_ui(egui::RawInput { events: vec![key(egui::Key::Escape)], ..Default::default() }, |ui| {
             crate::menus::handle_shortcuts(&mut app, ui.ctx());
