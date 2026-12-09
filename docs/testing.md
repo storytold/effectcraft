@@ -2,7 +2,7 @@
 
 ```sh
 cargo test --workspace     # everything
-cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, test-binaries, wasm
+cargo xtask ci             # audio backend, fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, budget file, assets, test-binaries, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
 cargo xtask ci --lint      # every check except running the tests (CI's `lint` leg); --tests: the tests
 ```
@@ -35,7 +35,9 @@ in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing t
 and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
-`cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
+`cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise (no `gpu` group,
+no retry profile, and `--shard` errors). The minimum nextest is 0.9.150 (`.config/nextest.toml`):
+`cargo install cargo-nextest --locked --version 0.9.150` or newer. It then
 runs `missing_translations_report` with `--nocapture`, which prints the interface strings each
 language has no translation for. Those strings show in English; the report always passes.
 
@@ -86,12 +88,13 @@ first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` 
 on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
 `gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
 more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
-main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
-inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+main, the nightly run, a manual `workflow_dispatch` run, a merge-train `integration-*` branch
+([`ci-runbook.md`](ci-runbook.md)), the `full-ci` label, or a pull request that changes one of the
+workspace-wide inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
 hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
 `--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
-full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
-together.
+full gate from `FULL_CI_PATHS` in `xtask/src/affected.rs` plus each workspace member's `Cargo.toml`;
+the test `ci_full_gate_paths_match_full_ci_paths` keeps them equal.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -284,7 +287,8 @@ follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its o
   a different glibc fails instead, so the gate cannot stop checking when its runner image
   moves. The gate runs these tests whenever a change can
   affect `effectcraft-effects` (affected-only, see above) and on every full gate.
-- `macos-aarch64`: checked by the macOS legs after merge.
+- `macos-aarch64`: checked by the macOS legs, which run on main at most every 120 minutes
+  (`ci-macos.yml`) and on a pull request only when that workflow changes.
 
 On any other platform the tests only check that every case renders deterministically. A hash
 another libm release gives for unchanged code goes in `LIBM_VARIANTS`
