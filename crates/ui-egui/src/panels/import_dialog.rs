@@ -53,6 +53,14 @@ pub struct Draft {
     rows: Vec<mb::Row>,
     listed: Option<(String, bool)>,
     error: Option<String>,
+    /// The folder's runs of numbered stills (two files or more, in frame order), the run each of
+    /// their files is in, and how many images the folder has of each file type (Force
+    /// Alphabetical Order makes a sequence of those).
+    runs: Vec<Vec<String>>,
+    run_of: std::collections::HashMap<String, usize>,
+    images_by_type: std::collections::HashMap<String, usize>,
+    /// The places on the left, as of when the dialog opened.
+    places: Vec<(String, String)>,
     /// The picked rows, by their entry's path (a sequence row's first file).
     pub selected: Vec<String>,
     /// Where Shift-selection starts, and the row the keyboard is on.
@@ -100,25 +108,45 @@ pub fn open(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     d.command = id.to_string();
     d.params = params.clone();
     d.listed = None;
+    d.places = b.places();
     d.frame_rate = fps;
     d.focus_list = true;
     app.dialog = Some(Dialog::ImportFile);
     true
 }
 
-/// List the folder again when it or Collapse Sequences changed; the selection starts empty.
-fn relist(d: &mut Draft, b: &dyn mb::Browser, services: &dyn effectcraft_engine::Services, collapse: bool) {
+/// Projects File ▸ Import ▸ File… takes besides media (After Effects and EffectCraft projects).
+const PROJECTS: [&str; 4] = ["aep", "aepx", "ecproj", "ecprojx"];
+
+/// The lowercase extension of a path.
+fn extension(path: &str) -> String {
+    path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default()
+}
+
+/// List the folder again when it or Collapse Sequences changed: its folders, media files and
+/// projects. The selection starts empty.
+fn relist(d: &mut Draft, b: &dyn mb::Browser, collapse: bool) {
     if d.listed.as_ref().is_some_and(|(f, c)| *f == d.folder && *c == collapse) {
         return;
     }
     d.listed = Some((d.folder.clone(), collapse));
-    match b.list(&d.folder, true) {
-        Ok(entries) => {
+    match b.list(&d.folder, false) {
+        Ok(mut entries) => {
+            entries.retain(|e| e.is_dir || e.kind.is_some() || PROJECTS.contains(&extension(&e.path).as_str()));
+            let files: Vec<String> = entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
+            d.runs = effectcraft_engine::sequence::collapse_runs(&files).into_iter().filter(|r| r.len() > 1).collect();
+            d.run_of = d.runs.iter().enumerate().flat_map(|(i, r)| r.iter().map(move |f| (f.clone(), i))).collect();
+            d.images_by_type.clear();
+            for e in entries.iter().filter(|e| e.kind == Some("image")) {
+                *d.images_by_type.entry(extension(&e.path)).or_default() += 1;
+            }
             d.rows = if collapse { mb::collapse(entries) } else { entries.into_iter().map(|e| mb::Row { files: vec![e.path.clone()], entry: e }).collect() };
             d.error = None;
         }
         Err(e) => {
             d.rows.clear();
+            d.runs.clear();
+            d.run_of.clear();
             d.error = Some(e);
         }
     }
@@ -126,7 +154,7 @@ fn relist(d: &mut Draft, b: &dyn mb::Browser, services: &dyn effectcraft_engine:
     d.anchor = None;
     d.cursor = None;
     d.offset = 0.0;
-    selection_changed(d, services);
+    selection_changed(d);
 }
 
 /// The picked files: a sequence row's every file, folders left out.
@@ -136,12 +164,17 @@ fn picked_files(d: &Draft) -> Vec<String> {
 
 /// After the selection changed: whether it can import as a sequence (picking a collapsed one ticks
 /// the checkbox), the checkbox's file type, what its sequences hold, and the File Name field.
-fn selection_changed(d: &mut Draft, services: &dyn effectcraft_engine::Services) {
-    use effectcraft_engine::sequence::{missing_report, sequences};
+/// The folder's listing gives the runs, so moving through a large folder lists nothing again.
+fn selection_changed(d: &mut Draft) {
+    use effectcraft_engine::sequence::missing_report;
     let rows: Vec<&mb::Row> = d.rows.iter().filter(|r| d.selected.contains(&r.entry.path)).collect();
     let files = picked_files(d);
-    let runs = sequences(services, &files, false);
-    d.can_sequence = !runs.is_empty() || !sequences(services, &files, true).is_empty();
+    let mut picked_runs: Vec<usize> = files.iter().filter_map(|f| d.run_of.get(f).copied()).collect();
+    picked_runs.sort_unstable();
+    picked_runs.dedup();
+    let runs: Vec<&Vec<String>> = picked_runs.iter().filter_map(|&i| d.runs.get(i)).collect();
+    let alphabetical = files.iter().any(|f| d.images_by_type.get(&extension(f)).is_some_and(|&n| n > 1));
+    d.can_sequence = !runs.is_empty() || alphabetical;
     if rows.iter().any(|r| r.is_sequence()) {
         d.sequence = true;
     }
@@ -149,7 +182,7 @@ fn selection_changed(d: &mut Draft, services: &dyn effectcraft_engine::Services)
     d.note = runs
         .iter()
         .map(|files| {
-            let name = effectcraft_engine::project::sequence::sequence_name(files).unwrap_or_default();
+            let name = effectcraft_engine::project::sequence::sequence_name(files.as_slice()).unwrap_or_default();
             let count = format!("{} {}", files.len(), tr("files"));
             match missing_report(files) {
                 Some(gaps) => format!("{name}: {count}, {gaps}"),
@@ -202,11 +235,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     };
     let services = app.session.services.clone();
     let collapse = app.session.prefs.import.collapse_sequences;
-    relist(&mut app.dialog_state.import, b.as_ref(), services.as_ref(), collapse);
-    let mut places = b.places();
-    places.extend(
-        app.session.state.media_browser.favorites.iter().map(|f| (std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone()), f.clone())),
-    );
+    relist(&mut app.dialog_state.import, b.as_ref(), collapse);
+    let mut places = app.dialog_state.import.places.clone();
+    let favorite_name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
+    places.extend(app.session.state.media_browser.favorites.iter().map(|f| (favorite_name(f), f.clone())));
     let title = if app.dialog_state.import.command == "file.importMultiple" { "Import Multiple Files" } else { "Import File" };
     let mut acts: Vec<Act> = vec![];
     let mut regs: Vec<(String, Rect, String)> = vec![];
@@ -228,7 +260,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                         acts.push(Act::Cancel);
                     }
                     let can_import = !d.selected.is_empty() || !d.file_name.trim().is_empty();
-                    let import = ui.add_enabled(can_import, egui::Button::new(egui::RichText::new(tr("Import")).color(egui::Color32::WHITE)).fill(t.accent));
+                    let label = egui::RichText::new(tr("Import")).color(egui::Color32::WHITE);
+                    let import = ui.add_enabled(can_import, egui::Button::new(label).fill(t.accent));
                     regs.push(("importDialog.import".into(), import.rect, "Import".into()));
                     if import.clicked() {
                         acts.push(Act::Import);
@@ -248,18 +281,20 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 let name = if d.ext.is_empty() { tr("Sequence").to_string() } else { format!("{} {}", d.ext, tr("Sequence")) };
                 let seq = ui.add_enabled(d.can_sequence, egui::Checkbox::new(&mut d.sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
-                let alpha = ui.add_enabled(d.can_sequence && d.sequence, egui::Checkbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
+                let as_sequence = d.can_sequence && d.sequence;
+                let alpha = ui.add_enabled(as_sequence, egui::Checkbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
                 regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
                 ui.add_space(12.0);
-                ui.label(tr("Frame rate (fps)"));
-                let fps = ui.add_enabled(d.can_sequence && d.sequence, egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3));
+                let label = ui.label(tr("Frame rate (fps)"));
+                let rate = egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3);
+                let fps = ui.add_enabled(as_sequence, rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
             });
             foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
             foot.add_space(6.0);
             foot.horizontal(|ui| {
-                ui.label(tr("File name:"));
-                let field = ui.add(egui::TextEdit::singleline(&mut d.file_name).desired_width(ui.available_width()));
+                let label = ui.label(tr("File name:"));
+                let field = ui.add(egui::TextEdit::singleline(&mut d.file_name).desired_width(ui.available_width())).labelled_by(label.id);
                 regs.push(("importDialog.fileName".into(), field.rect, d.file_name.clone()));
                 if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     acts.push(Act::Import);
@@ -280,7 +315,9 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if on != collapse {
                     acts.push(Act::Collapse(on));
                 }
-                let path = ui.add(egui::TextEdit::singleline(&mut d.folder_text).desired_width((ui.available_width() - 160.0).max(120.0)));
+                let label = ui.label(tr("Folder:"));
+                let width = (ui.available_width() - 160.0).max(120.0);
+                let path = ui.add(egui::TextEdit::singleline(&mut d.folder_text).desired_width(width)).labelled_by(label.id);
                 regs.push(("importDialog.path".into(), path.rect, d.folder_text.clone()));
                 if path.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
                     acts.push(Act::Go(d.folder_text.trim().to_string()));
@@ -291,9 +328,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             ui.horizontal_top(|ui| {
                 // Places.
                 ui.allocate_ui(vec2(150.0, list_h), |ui| {
-                    egui::ScrollArea::vertical().id_salt("import-places").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                    let scroll = egui::ScrollArea::vertical().id_salt("import-places").max_height(list_h).auto_shrink([false, false]);
+                    scroll.show(ui, |ui| {
                         for (i, (name, path)) in places.iter().enumerate() {
-                            let r = ui.selectable_label(*path == d.folder, name);
+                            let r = ui.selectable_label(*path == d.folder, tr(name));
                             regs.push((format!("importDialog.place.{i}"), r.rect, name.clone()));
                             if r.clicked() {
                                 acts.push(Act::Go(path.clone()));
@@ -321,7 +359,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         app.auto.add(&id, r, &l);
     }
     if selection_moved {
-        selection_changed(&mut app.dialog_state.import, services.as_ref());
+        selection_changed(&mut app.dialog_state.import);
     }
     for act in acts {
         match act {
@@ -337,7 +375,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     Some((true, path)) => go(app, b.as_ref(), &path),
                     Some((false, path)) => {
                         app.dialog_state.import.selected = vec![path];
-                        selection_changed(&mut app.dialog_state.import, services.as_ref());
+                        selection_changed(&mut app.dialog_state.import);
                         import(app, b.as_ref(), services.as_ref());
                     }
                     None => {}
@@ -403,6 +441,8 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
             }
             if resp.has_focus() {
                 focused = Some(i);
+                // The list moves with the arrow keys itself, so egui doesn't move the focus out.
+                ui.ctx().memory_mut(|m| m.set_focus_lock_filter(id, egui::EventFilter { vertical_arrows: true, ..Default::default() }));
             }
             let p = ui.painter();
             if selected {
@@ -431,6 +471,8 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
             } else if resp.clicked() {
                 let (command, shift) = ui.input(|inp| (inp.modifiers.command, inp.modifiers.shift));
                 pick(d, i, command, shift);
+                // The clicked row takes the keyboard, so the arrow keys and Enter go on from it.
+                resp.request_focus();
                 changed = true;
             }
         }
@@ -461,8 +503,10 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
         d.selected = d.rows.iter().filter(|r| !r.entry.is_dir).map(|r| r.entry.path.clone()).collect();
         changed = true;
     }
+    // Enter opens the folder it is on, or imports what is picked (several rows at once).
     if enter {
-        acts.push(Act::Open(at));
+        let on_folder = d.rows.get(at).is_some_and(|r| r.entry.is_dir);
+        acts.push(if on_folder || d.selected.is_empty() { Act::Open(at) } else { Act::Import });
     }
     if back {
         acts.push(Act::Up);
@@ -604,14 +648,13 @@ mod tests {
         assert!(!asked.load(std::sync::atomic::Ordering::Relaxed), "the system dialog stays closed");
 
         let b = app.session.media_browser().unwrap();
-        let services = app.session.services.clone();
         let d = &mut app.dialog_state.import;
-        relist(d, b.as_ref(), services.as_ref(), true);
+        relist(d, b.as_ref(), true);
         assert_eq!(d.rows.len(), 1, "{:?}", d.rows);
         assert!(d.rows[0].is_sequence());
         d.sequence = false;
         pick(d, 0, false, false);
-        selection_changed(d, services.as_ref());
+        selection_changed(d);
         assert!(d.can_sequence && d.sequence, "picking a collapsed sequence ticks the option");
         assert_eq!(picked_files(d), files);
         let params = import_params(d, true);
@@ -631,7 +674,10 @@ mod tests {
     #[test]
     fn picking_rows_extends_and_toggles() {
         let entry = |n: &str| mb::Entry { name: n.into(), path: format!("/f/{n}"), is_dir: false, size: 1, modified: None, kind: Some("image") };
-        let mut d = Draft { rows: ["a.png", "b.png", "c.png", "d.png"].iter().map(|n| mb::Row { files: vec![format!("/f/{n}")], entry: entry(n) }).collect(), ..Default::default() };
+        let mut d = Draft {
+            rows: ["a.png", "b.png", "c.png", "d.png"].iter().map(|n| mb::Row { files: vec![format!("/f/{n}")], entry: entry(n) }).collect(),
+            ..Default::default()
+        };
         pick(&mut d, 1, false, false);
         pick(&mut d, 3, false, true);
         assert_eq!(d.selected, ["/f/b.png", "/f/c.png", "/f/d.png"]);

@@ -43,11 +43,8 @@ fn browser_list(s: &mut Session, p: &Value) -> Result<Value> {
     let only = b_p(p, "importableOnly").unwrap_or(s.state.media_browser.importable_only);
     let entries = b.list(&dir, only).map_err(EngineError::Other)?;
     // Collapse Sequences: each run of numbered stills as one entry with its frame range.
-    let entries: Value = if b_p(p, "collapseSequences").unwrap_or(false) {
-        Value::Array(mb::collapse(entries).iter().map(mb::Row::to_json).collect())
-    } else {
-        json!(entries)
-    };
+    let entries: Value =
+        if b_p(p, "collapseSequences").unwrap_or(false) { Value::Array(mb::collapse(entries).iter().map(mb::Row::to_json).collect()) } else { json!(entries) };
     let places: Vec<Value> = b.places().into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect();
     let actions: Vec<Value> = b.actions().into_iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
     Ok(json!({

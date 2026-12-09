@@ -77,19 +77,38 @@ impl Browser for FsBrowser {
     /// another drive are a click away.
     fn places(&self) -> Vec<(String, String)> {
         let mut places = vec![("Home".to_string(), home())];
-        if cfg!(windows) {
-            for letter in 'C'..='Z' {
-                let root = format!("{letter}:\\");
-                if std::path::Path::new(&root).is_dir() {
-                    places.push((format!("{letter}:"), root));
-                }
-            }
-        }
+        places.extend(drives());
         places
     }
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         list(dir, importable_only)
     }
+}
+
+/// The drive roots on Windows (`("C:", "C:\\")`…; none elsewhere). Looking at a drive can wait
+/// on a disconnected network drive or an empty disc drive, and the places are drawn every frame,
+/// so the list is kept and looked at again at most every ten seconds.
+fn drives() -> Vec<(String, String)> {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+    static KEPT: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
+    if !cfg!(windows) {
+        return vec![];
+    }
+    let Ok(mut kept) = KEPT.lock() else { return vec![] };
+    if let Some((at, list)) = kept.as_ref()
+        && at.elapsed() < Duration::from_secs(10)
+    {
+        return list.clone();
+    }
+    let list: Vec<(String, String)> = ('C'..='Z')
+        .filter_map(|letter| {
+            let root = format!("{letter}:\\");
+            std::path::Path::new(&root).is_dir().then(|| (format!("{letter}:"), root))
+        })
+        .collect();
+    *kept = Some((Instant::now(), list.clone()));
+    list
 }
 
 impl crate::Session {
