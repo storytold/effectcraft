@@ -167,6 +167,10 @@ pub enum Extra {
     /// (`CryptomatteData`), Output split over EffectCraft's Display and Matte Only; every
     /// parameter is handled by the importer's Cryptomatte step, none by the table.
     Cryptomatte,
+    /// Apply Color LUT: the LUT is embedded in the instance's sequence data (`sdat`) as an ICC
+    /// device link profile, imported as inline `.cube` text (`import/color_lut.rs`); the effect
+    /// has no value parameters, only the group markers.
+    ColorLut,
 }
 
 /// One mapped effect.
@@ -576,6 +580,9 @@ pub const EFFECTS: &[EffectMap] = &[
     // The Cryptomatte plug-in (docs/aep-format.md 3.7): 1 Settings data, 2 Output, 3 Selection
     // Mode, imported by the Cryptomatte step (`Extra::Cryptomatte`).
     EffectMap { match_name: "Cryptomatte", effect: "ec.3d.cryptomatte", params: &[], extra: Extra::Cryptomatte },
+    // Apply Color LUT (#3314): `parT` holds only a group start (`<LUT not set>`) and its end; the LUT
+    // is the device link profile in the instance's `sdat` (`Extra::ColorLut`).
+    EffectMap { match_name: "ADBE Apply Color LUT2", effect: "ec.utility.applylut", params: &[], extra: Extra::ColorLut },
     // Expression controls (070-077, 217-221, 310).
     // Directional Blur (711): Direction in degrees, Blur Length in pixels (valid max 1 000).
     fx(
