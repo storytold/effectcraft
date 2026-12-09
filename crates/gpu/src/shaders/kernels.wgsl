@@ -766,7 +766,10 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ow = P.f[1].x;
                 var o = vec3<f32>(0.0);
                 for (var i = 0; i < 3; i++) {
-                    o[i] = levels_level(c[i], ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
+                    // Levels saturates its own infinite inputs after clipping and gamma (as in
+                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
+                    let v = select(c[i], px[i], levels_is_inf(px[i]));
+                    o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
                 px = vec4<f32>(o * a, a);
             }
