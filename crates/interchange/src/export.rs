@@ -740,6 +740,7 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         }),
         audio_streams: audio
             .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })

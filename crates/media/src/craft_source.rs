@@ -1068,7 +1068,8 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None };
+        let v_info =
+            VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision: None };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
@@ -1188,6 +1189,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             has_alpha: coded_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), container_color, par, rotation, duration)
@@ -1423,6 +1425,7 @@ fn open_parsed_mxf(name: &str, source: SharedBytes, file: mxf::MxfFile) -> Optio
             has_alpha,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation: 0, aperture: None }, duration)
@@ -1478,6 +1481,7 @@ fn default_video_info(width: u32, height: u32, frame_rate: FrameRate, codec: &Co
         has_alpha: false,
         bitrate: None,
         hdr: None,
+        dolby_vision: None,
     }
 }
 

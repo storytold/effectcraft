@@ -58,6 +58,7 @@ fn still(p: &mut fp::Project, path: &str) -> fp::ItemId {
             has_alpha: false,
             bitrate: None,
             hdr: None,
+            dolby_vision: None,
         }),
         audio_streams: Vec::new(),
         container: String::new(),
