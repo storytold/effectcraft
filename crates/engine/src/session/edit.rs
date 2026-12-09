@@ -218,11 +218,10 @@ impl Session {
                 b.parent = self.project.clone();
             }
         }
-        self.bump();
         if was_saved {
-            self.mark_saved();
-            self.saved_by_plugin_upgrade = Some(self.saved_project.clone());
+            self.saved_project = self.project.clone();
         }
+        self.bump();
     }
 
     /// The project was replaced by an older state (undo, redo, a history jump, a rolled-back
@@ -240,13 +239,14 @@ impl Session {
     pub fn mark_saved(&mut self) {
         self.saved_project = self.project.clone();
         self.saved_revision = self.revision;
-        self.saved_by_plugin_upgrade = None;
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
     }
 
     /// The project has changes its file doesn't (a session restored with unsaved changes): it
     /// stays modified until it is saved, whatever is undone.
     pub fn mark_unsaved(&mut self) {
         self.saved_project = Arc::new(Project::default());
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
         self.bump();
     }
 

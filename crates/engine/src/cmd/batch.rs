@@ -68,7 +68,7 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
     let label = str_p(p, "label").unwrap_or("Batch").to_string();
     let atomic = p.get("atomic").and_then(Value::as_bool).unwrap_or(true);
     let (project, history, state) = (s.project.clone(), s.history.clone(), s.state.clone());
-    let was_clean = Arc::ptr_eq(&project, &s.saved_project);
+    let (saved, saved_generation) = (s.saved_project.clone(), s.saved_baseline_generation);
     // The state `fold` looks for in the undo stack: the one before the batch's first undo step. A
     // step that replaces the project without an undo step (a plug-in load upgrading the project's
     // plug-in instances) moves it along.
@@ -111,10 +111,10 @@ fn batch(s: &mut Session, p: &Value) -> Result<Value> {
                     // failed batch did not advance it, so its value stays exactly as it was.
                     let edited = crate::commands::text_edit::active_editor_snapshot(s);
                     let interim_revision = s.ime_revision;
-                    // A plug-in upgrade of a saved project that the rollback undoes is no change:
-                    // the restored project is the saved one again.
-                    if was_clean && s.saved_by_plugin_upgrade.as_ref().is_some_and(|u| Arc::ptr_eq(u, &s.saved_project)) {
-                        s.saved_project = project.clone();
+                    // Undo in-memory adaptations of the saved snapshot. A save inside the
+                    // batch wrote to disk, so its baseline still applies after rollback.
+                    if s.saved_baseline_generation == saved_generation {
+                        s.saved_project = saved;
                     }
                     s.project = project;
                     s.history = history;

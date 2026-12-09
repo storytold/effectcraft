@@ -120,6 +120,9 @@ pub struct Session {
     /// The project as last opened or saved: the project is unmodified while it is this very
     /// snapshot, so undoing back to the saved state clears the modified mark.
     pub saved_project: Arc<Project>,
+    /// Advances when a save, open or restore sets the baseline. An in-memory plug-in upgrade
+    /// keeps the generation because it only adapts the existing baseline.
+    pub saved_baseline_generation: u64,
     pub path: Option<String>,
     /// Size + mtime of `path` as last opened/saved by this session. The project watcher uses it
     /// to tell its own writes from an external edit.
@@ -226,9 +229,6 @@ pub struct Session {
     /// How many plug-in effects were registered when the open project's plug-in instances were
     /// last brought up to date (see [`Session::upgrade_new_plugin_effects`]).
     pub plugins_seen: usize,
-    /// The `saved_project` that [`Session::upgrade_new_plugin_effects`] set when it upgraded a
-    /// saved project, so a rolled-back batch can tell it from a save (see `engine.batch`).
-    pub saved_by_plugin_upgrade: Option<Arc<Project>>,
     /// Renders a module without registering it (`library.preview`; set with `plugin_loader`).
     pub plugin_previewer: Option<PluginPreviewer>,
     /// Where effect plug-ins live (hosts set it; else `Plug-ins` next to the settings): the
@@ -378,6 +378,7 @@ impl Default for Session {
         let project = Arc::new(Project::default());
         Session {
             saved_project: project.clone(),
+            saved_baseline_generation: 0,
             project,
             history: History::default(),
             revision: 0,
@@ -430,7 +431,6 @@ impl Default for Session {
             plugin_loader: None,
             helpers: None,
             plugins_seen: 0,
-            saved_by_plugin_upgrade: None,
             plugin_previewer: None,
             plugins_dir: None,
             library: Default::default(),

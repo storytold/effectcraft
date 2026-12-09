@@ -1646,6 +1646,40 @@ fn a_rolled_back_batch_that_started_a_helper_keeps_the_saved_state() {
     assert!(s.is_dirty(), "a modified project stays modified");
 }
 
+/// A save inside a failed batch survives on disk, even when a helper was loaded after the save.
+#[test]
+fn a_rolled_back_batch_preserves_a_file_saved_before_a_helper_upgrade() {
+    const ID: &str = "org.test.engine.helper-rollback-real-save-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    let uid = add_saved_helper_instance(&mut s, a, ID);
+    s.mark_saved();
+    let cid = s.active_comp_id().unwrap();
+    let layer = LayerId(a);
+    let initial_name = s.active_comp().unwrap().layer(layer).unwrap().name.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.ecproj");
+
+    let result = s.execute_checked(
+        "engine.batch",
+        json!({"steps": [
+            {"command": "layer.rename", "params": {"layer": a, "name": "Saved in batch"}},
+            {"command": "file.save", "params": {"path": path}},
+            {"command": "effect.helpers.scan", "params": {}},
+            {"command": "no.suchCommand", "params": {}},
+        ]}),
+    );
+    assert!(result.unwrap_err().to_string().contains("step 4 (no.suchCommand)"));
+    assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().name, initial_name);
+    assert!(effect_group(&s, a, uid).get("origin").is_some(), "the loaded helper still upgrades the rolled-back instance");
+    assert!(s.is_dirty(), "the restored layer differs from the saved file");
+
+    let written = crate::Project::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let saved_name = &written.comp(cid).unwrap().layer(layer).unwrap().name;
+    assert_eq!(saved_name, "Saved in batch");
+    assert_eq!(&s.saved_project.comp(cid).unwrap().layer(layer).unwrap().name, saved_name);
+}
+
 /// #4210: undone steps kept as a branch survive the helper's upgrade of the state they grow from.
 #[test]
 fn a_helper_started_while_a_branch_grows_from_the_current_state_keeps_the_branch() {
