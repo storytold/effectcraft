@@ -674,6 +674,7 @@ mod tests {
         "ec.blur.ccradialfast",
         "ec.channel.removecolormatting",
         "ec.color.cccolorneutralizer",
+        "ec.color.cctoner",
         "ec.color.colorstabilizer",
         "ec.distort.ccbendit",
         "ec.distort.ccpowerpin",
