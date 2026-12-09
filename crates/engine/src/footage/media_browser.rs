@@ -44,6 +44,10 @@ pub trait Browser: Send + Sync {
     fn places(&self) -> Vec<(String, String)> {
         vec![("Home".into(), self.home())]
     }
+    /// Ask before reading the places to schedule a repaint if they can change in the background.
+    fn places_refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// A folder's entries: folders first, then files, by name.
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String>;
     /// The folder above `dir`.
@@ -76,39 +80,75 @@ impl Browser for FsBrowser {
     /// Home, then on Windows each drive that is there (`C:\`, `D:\`…), so the folders of
     /// another drive are a click away.
     fn places(&self) -> Vec<(String, String)> {
-        let mut places = vec![("Home".to_string(), home())];
-        places.extend(drives());
-        places
+        let home = std::iter::once(("Home".to_string(), home()));
+        #[cfg(windows)]
+        let home = home.chain(windows_drives::cached());
+        home.collect()
+    }
+    #[cfg(windows)]
+    fn places_refresh_interval(&self) -> Option<std::time::Duration> {
+        Some(windows_drives::refresh_interval())
     }
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         list(dir, importable_only)
     }
 }
 
-/// The drive roots on Windows (`("C:", "C:\\")`…; none elsewhere). Looking at a drive can wait
-/// on a disconnected network drive or an empty disc drive, and the places are drawn every frame,
-/// so the list is kept and looked at again at most every ten seconds.
-fn drives() -> Vec<(String, String)> {
+/// A disconnected drive can block a probe. Keep the last list available to the UI during refresh.
+#[cfg(windows)]
+mod windows_drives {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
-    static KEPT: Mutex<Option<(Instant, Vec<(String, String)>)>> = Mutex::new(None);
-    if !cfg!(windows) {
-        return vec![];
+
+    struct DriveCache {
+        places: Vec<(String, String)>,
+        checked_at: Option<Instant>,
+        refreshing: bool,
     }
-    let Ok(mut kept) = KEPT.lock() else { return vec![] };
-    if let Some((at, list)) = kept.as_ref()
-        && at.elapsed() < Duration::from_secs(10)
-    {
-        return list.clone();
+
+    const INTERVAL: Duration = Duration::from_secs(10);
+    static CACHE: Mutex<DriveCache> = Mutex::new(DriveCache { places: Vec::new(), checked_at: None, refreshing: false });
+
+    pub(super) fn cached() -> Vec<(String, String)> {
+        let Ok(mut cache) = CACHE.lock() else { return vec![] };
+        let places = cache.places.clone();
+        if cache.refreshing || cache.checked_at.is_some_and(|at| at.elapsed() < INTERVAL) {
+            return places;
+        }
+        cache.refreshing = true;
+        drop(cache);
+        if std::thread::Builder::new().name("media-browser-drives".into()).spawn(refresh).is_err()
+            && let Ok(mut cache) = CACHE.lock()
+        {
+            // Throttle retries if the worker could not start.
+            cache.checked_at = Some(Instant::now());
+            cache.refreshing = false;
+        }
+        places
     }
-    let list: Vec<(String, String)> = ('C'..='Z')
-        .filter_map(|letter| {
-            let root = format!("{letter}:\\");
-            std::path::Path::new(&root).is_dir().then(|| (format!("{letter}:"), root))
-        })
-        .collect();
-    *kept = Some((Instant::now(), list.clone()));
-    list
+
+    pub(super) fn refresh_interval() -> Duration {
+        let Ok(cache) = CACHE.lock() else { return INTERVAL };
+        if cache.refreshing || cache.checked_at.is_none() {
+            Duration::from_millis(250)
+        } else {
+            cache.checked_at.map_or(INTERVAL, |at| INTERVAL.saturating_sub(at.elapsed()))
+        }
+    }
+
+    fn refresh() {
+        let places = ('C'..='Z')
+            .filter_map(|letter| {
+                let root = format!("{letter}:\\");
+                std::path::Path::new(&root).is_dir().then(|| (format!("{letter}:"), root))
+            })
+            .collect();
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.places = places;
+            cache.checked_at = Some(Instant::now());
+            cache.refreshing = false;
+        }
+    }
 }
 
 impl crate::Session {

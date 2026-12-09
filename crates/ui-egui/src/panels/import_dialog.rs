@@ -60,9 +60,7 @@ pub struct Draft {
     runs: Vec<Vec<String>>,
     run_of: std::collections::HashMap<String, usize>,
     images_by_type: std::collections::HashMap<String, usize>,
-    /// The places on the left, as of when the dialog opened, the folders whose subfolders the
-    /// tree shows, and each listed folder's subfolders (name, path).
-    places: Vec<(String, String)>,
+    /// The folders whose subfolders the tree shows, and each listed folder's subfolders (name, path).
     expanded: std::collections::HashSet<String>,
     subfolders: std::collections::HashMap<String, Vec<(String, String)>>,
     /// When the selection last changed (the preview waits until it rests).
@@ -114,7 +112,6 @@ pub fn open(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     d.command = id.to_string();
     d.params = params.clone();
     d.listed = None;
-    d.places = b.places();
     d.subfolders.clear();
     expand_to(d, b.as_ref());
     d.frame_rate = fps;
@@ -138,13 +135,13 @@ fn relist(d: &mut Draft, b: &dyn mb::Browser, collapse: bool) {
         return;
     }
     d.listed = Some((d.folder.clone(), collapse));
+    d.images_by_type.clear();
     match b.list(&d.folder, false) {
         Ok(mut entries) => {
             entries.retain(|e| e.is_dir || e.kind.is_some() || PROJECTS.contains(&extension(&e.path).as_str()));
             let files: Vec<String> = entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
             d.runs = effectcraft_engine::sequence::collapse_runs(&files).into_iter().filter(|r| r.len() > 1).collect();
             d.run_of = d.runs.iter().enumerate().flat_map(|(i, r)| r.iter().map(move |f| (f.clone(), i))).collect();
-            d.images_by_type.clear();
             for e in entries.iter().filter(|e| e.kind == Some("image")) {
                 *d.images_by_type.entry(extension(&e.path)).or_default() += 1;
             }
@@ -246,7 +243,10 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let services = app.session.services.clone();
     let collapse = app.session.prefs.import.collapse_sequences;
     relist(&mut app.dialog_state.import, b.as_ref(), collapse);
-    let mut places = app.dialog_state.import.places.clone();
+    if let Some(after) = b.places_refresh_interval() {
+        ctx.request_repaint_after(after);
+    }
+    let mut places = b.places();
     let favorite_name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
     places.extend(app.session.state.media_browser.favorites.iter().map(|f| (favorite_name(f), f.clone())));
     let nodes = tree(&mut app.dialog_state.import, b.as_ref(), &places);
@@ -307,7 +307,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 ui.add_space(12.0);
                 let label = ui.label(tr("Frame rate (fps)"));
                 let rate = egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3);
-                let fps = ui.add_enabled(as_sequence, rate).labelled_by(label.id);
+                // Import Folder also reads this rate, even with no files selected.
+                let fps = ui.add(rate).labelled_by(label.id);
                 regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
             });
             foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
@@ -650,6 +651,8 @@ fn go(app: &mut EffectcraftApp, b: &dyn mb::Browser, path: &str) {
     let d = &mut app.dialog_state.import;
     d.folder = path.to_string();
     d.folder_text = d.folder.clone();
+    d.listed = None;
+    d.subfolders.remove(path);
     d.focus_list = true;
     expand_to(d, b);
 }
@@ -711,9 +714,9 @@ fn import_params(d: &Draft, sequence: bool) -> Value {
 /// File Name field (a folder typed there opens).
 fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcraft_engine::Services) {
     let d = &app.dialog_state.import;
-    let typed = d.file_name.trim().to_string();
-    let (paths, can_sequence) = if !typed.is_empty() && typed != d.shown {
-        let path = std::path::Path::new(&typed);
+    let typed = d.file_name.trim();
+    let (paths, can_sequence, preserve_runs) = if d.file_name != d.shown && !typed.is_empty() {
+        let path = std::path::Path::new(typed);
         let path = if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&d.folder).join(path) };
         let path = path.to_string_lossy().to_string();
         if services.is_dir(&path) {
@@ -725,7 +728,7 @@ fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcr
         }
         let one = vec![path];
         let can = !effectcraft_engine::sequence::sequences(services, &one, d.alphabetical).is_empty();
-        (one, can)
+        (one, can, false)
     } else {
         let folders: Vec<String> = d.rows.iter().filter(|r| r.entry.is_dir && d.selected.contains(&r.entry.path)).map(|r| r.entry.path.clone()).collect();
         let files = picked_files(d);
@@ -736,9 +739,11 @@ fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcr
             }
             return;
         }
-        (files, d.can_sequence)
+        let preserve_runs = d.rows.iter().any(|r| r.is_sequence() && d.selected.contains(&r.entry.path));
+        (files, d.can_sequence, preserve_runs)
     };
-    let params = import_params(d, can_sequence && d.sequence);
+    let mut params = import_params(d, can_sequence && d.sequence);
+    params["preserveSequenceRuns"] = json!(preserve_runs && d.alphabetical);
     let command = d.command.clone();
     app.dialog = None;
     crate::menus::import_picked(app, &command, &params, paths);

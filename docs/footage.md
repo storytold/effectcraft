@@ -26,7 +26,8 @@ the Project panel is *Image Sequence*.
 **File ▸ Import ▸ File…:** the desktop app's import file browser lists the folder with the
 sequence options under the file list. Tick **Collapse sequences** to see each numbered run as one
 entry with its frame range and number of files, for example `shot_[0001-0250].png`; pick one or
-several and each imports as its own sequence. Without it, pick any one numbered file of the run.
+several and each imports as its own sequence. With **Collapse sequences** off, pick any one
+numbered file of the run and turn on the file-type sequence option, such as **PNG Sequence**.
 The options below the list show the run it found (and any missing frames). **Import Folder**
 imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
 for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
@@ -35,7 +36,7 @@ the *Import Image Sequence* dialog then asks after the pick. The options:
 | Option | What it does |
 |---|---|
 | **PNG Sequence** (EXR, TIFF, JPG… after the file type) | On: the whole run imports as one sequence. Off (the default, as in After Effects): the picked files import as stills. |
-| **Force alphabetical order** | Imports every image of that type in the folder in name order, whatever the numbering, and plays the files one after another (gaps in the numbering don't count). Use it for files that aren't numbered consistently. |
+| **Force alphabetical order** | Plays frames in name order without gaps. Selected collapsed runs stay separate. With **Collapse sequences** off, select one image to bring in every image of that type in the folder. |
 | **Frame rate (fps)** | The sequence's frame rate. The default comes from Settings ▸ Import ▸ Sequence Footage (30 fps). |
 
 Other ways in:
