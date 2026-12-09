@@ -4,8 +4,9 @@
 //! Iris Rotation, Roundness and Aspect Ratio define the blur kernel; Iris Diffraction Fringe
 //! brightens its rim. Highlight Gain / Threshold / Saturation boost the bright parts of the layer
 //! before blurring so they bloom into visible bokeh shapes. A layer whose depth varies across it
-//! (tilted towards or away from the camera) is blurred progressively: the buffer is blurred at a
-//! few kernel sizes and every pixel blends the two that bracket its own circle of confusion.
+//! (tilted towards or away from the camera) is blurred progressively. Each pixel blends the two
+//! blur sizes that bracket its circle of confusion. The polygonal and round irises gather just
+//! those samples from shared row sums. Fast Rectangle makes a full-image box blur for each level.
 
 use effectcraft_raster::Image;
 use rayon::prelude::*;
@@ -281,9 +282,9 @@ pub fn level_weight(levels: &[f32], k: usize, r: f32) -> f32 {
     }
 }
 
-/// Depth-varying blur: `radius` gives each pixel's blur radius. The image is blurred at up to
-/// eight radii spanning the range and each pixel interpolates between the two levels around
-/// its own radius.
+/// Depth-varying blur for the per-pixel `radius` map. Fast Rectangle blurs the full image at
+/// each level and keeps the adjacent pair. Polygonal and round irises gather only the two
+/// neighboring samples for each pixel, then interpolate between them.
 pub fn progressive_blur(img: &Image, iris: &Iris, radius: &[f32]) -> Image {
     let Some(levels) = blur_levels(radius) else { return img.clone() };
     if levels.len() == 1 {
@@ -434,17 +435,24 @@ mod tests {
         }
         let radius: Vec<_> = (0..img.data.len()).map(|i| (i * 3 % 101) as f32 / 8.0).collect();
         let levels = blur_levels(&radius).expect("multiple blur levels");
-        assert_eq!(levels.len(), 8);
+        assert!(levels.len() > 2, "the fixture exercises more than one pair of levels");
         for iris in [Iris { sides: 3, rotation: 28.0, aspect: 1.6, fringe: 0.9, ..Default::default() }, Iris { sides: 7, roundness: 1.0, ..Default::default() }]
         {
             let full: Vec<_> = levels.iter().map(|&r| bokeh_blur(&img, &iris, r as f64)).collect();
             let out = progressive_blur(&img, &iris, &radius);
             for (i, &r) in radius.iter().enumerate() {
-                let (level, mix) = blur_pair(&levels, r);
-                assert_eq!(
-                    out.data[i].map(f32::to_bits),
-                    mix_levels(full[level].data[i], full[level + 1].data[i], mix).map(f32::to_bits),
-                    "pixel {i}, radius {r}, iris {iris:?}",
+                // Sum the full-image levels independently of the two-sample blend.
+                let mut expected = [0.0; 4];
+                for (k, image) in full.iter().enumerate() {
+                    let weight = level_weight(&levels, k, r);
+                    for (dst, sample) in expected.iter_mut().zip(image.data[i]) {
+                        *dst += sample * weight;
+                    }
+                }
+                let actual = out.data[i];
+                assert!(
+                    actual.iter().zip(expected).all(|(&a, b)| (a - b).abs() <= 4.0 * f32::EPSILON),
+                    "pixel {i}, radius {r}, iris {iris:?}: {actual:?} vs {expected:?}",
                 );
             }
         }
