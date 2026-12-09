@@ -342,7 +342,8 @@ API 2 is for Rust plug-ins and for hosts that bring effects from elsewhere (such
 [external effect helpers](external-helpers.md)); the WebAssembly ABI is versioned separately
 (ABI 2 adds the neighbouring frames, see [WebAssembly ABI](#webassembly-abi)). Manifests with
 `"api": 1` or `2` are accepted, `effect.plugins.list` reports `api: 2`, and up to 1024 plug-in
-effects can be registered.
+effects can be registered. An API 2 manifest can declare up to 4096 parameters per effect,
+including hidden parameters. API 1 manifests can declare up to 256.
 
 * **New parameter types**: `point3` (`default` `[x, y, z]`; x, y arrive in buffer pixels, z as is),
   `layer` (another layer of the composition; flattens to its id, -1 for none, read with
