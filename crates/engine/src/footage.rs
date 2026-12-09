@@ -7,3 +7,4 @@ pub mod media_cache;
 pub mod sequence;
 
 pub(crate) mod availability;
+mod render_check;

@@ -439,8 +439,9 @@ pub struct TimelineState {
     #[serde(skip)]
     pub before_fit: Option<(f64, f64)>,
     pub scroll_y: f32,
-    /// Left column area width.
-    pub columns_w: f32,
+    /// Preferred width of the Timeline outline. None sizes it to the visible columns.
+    #[serde(default)]
+    pub outline_width: Option<f32>,
     /// Horizontal scroll of the outline columns (pixels) when they are wider than the pane.
     #[serde(default)]
     pub outline_scroll: f32,
@@ -549,7 +550,7 @@ impl Default for TimelineState {
             pps: None,
             before_fit: None,
             scroll_y: 0.0,
-            columns_w: 560.0,
+            outline_width: None,
             outline_scroll: 0.0,
             show_modes: false,
             graph_editor: false,
@@ -900,7 +901,7 @@ impl Default for UiState {
             fx_levels_channel: BTreeMap::new(),
             effects_recent: Vec::new(),
             effects_view: EffectsView::default(),
-            snapping: true,
+            snapping: false,
             start_screen: false,
             home_learn: false,
             home_templates: false,

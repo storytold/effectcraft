@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::{Arc, EditorState, EngineError, Event, History, ItemId, Project, Result, Session, camera_track, commands, roto, warp};
 
 impl Session {
@@ -224,6 +226,7 @@ impl Session {
             job.wait();
         }
         self.render_job = None;
+        self.last_render_item = None;
         self.stored_paths = Default::default();
         self.stop_track();
         self.track_job = None;
@@ -270,7 +273,23 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        let same_project_reload = self.reverting && path.is_some() && self.path == path;
+        // Clear inputs now, before another edit can reuse a layer ID discarded by Revert.
+        let project = &self.project;
+        let mut layer_ids = None;
+        self.state.clear_effect_clipboard_layer_references(|id| {
+            if !same_project_reload {
+                return true;
+            }
+            let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
+            !existing.contains(&id)
+        });
+        self.state = EditorState {
+            view_layout: 1,
+            effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),
+            effect_clipboard_cleared_layer_references: self.state.effect_clipboard_cleared_layer_references,
+            ..Default::default()
+        };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
@@ -307,11 +326,12 @@ impl Session {
 pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
-    // Effect bounds per layer: (size, top-left in layer coordinates).
+    // Schema-1 points used the source domain. Keep that historical origin independent of
+    // the current renderer's composition-space policy for effected shapes.
     let mut bounds = std::collections::HashMap::new();
     for (cid, c) in p.comps() {
         for l in &c.layers {
-            bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l));
+            bounds.insert((*cid, l.id), effectcraft_render::source_effect_bounds(p, c, l));
         }
     }
     let mut next = p.next_id;

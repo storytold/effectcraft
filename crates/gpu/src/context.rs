@@ -37,7 +37,8 @@ const EXT_ENTRIES: &[&str] = &["classic3d"];
 
 /// What every kernel module starts with: the shared helpers and bindings, and `kernels.wgsl`
 /// (the compositor's kernels, which declare `out` and helpers the effect files use).
-const BASE_WGSL: [&str; 2] = [include_str!("shaders/common.wgsl"), include_str!("shaders/kernels.wgsl")];
+pub(crate) const HDR_DIVISION_WGSL: &str = include_str!("shaders/hdr_division.wgsl");
+const BASE_WGSL: [&str; 3] = [HDR_DIVISION_WGSL, include_str!("shaders/common.wgsl"), include_str!("shaders/kernels.wgsl")];
 
 /// The family whose module also gets the adapter's median implementation
 /// ([`crate::fx_noise::MedianKernel::source`]), chosen when the context is created.

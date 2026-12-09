@@ -9,8 +9,9 @@ fn demo() -> Session {
 }
 
 #[test]
-fn demo_opens_and_renders() {
+fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
+    assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
     let cid = s.active_comp_id().unwrap();
     let img = s.render(cid, s.time(), effectcraft_render::RenderOpts { scale: 0.25, ..Default::default() });
     assert_eq!((img.width, img.height), (480, 270));

@@ -270,7 +270,7 @@ fn occlusion(c: u32, p: vec3<f32>, l: u32) -> vec3<f32> {
     // loop index without unrolling every loop around the call, and fails (#613).
     var st = vec3<f32>(0.0);
     if (px.w > 0.0) {
-        st = clamp(px.xyz / px.w, vec3<f32>(0.0), vec3<f32>(1.0));
+        st = clamp(unpremul_rgb(px.xyz, px.w), vec3<f32>(0.0), vec3<f32>(1.0));
     }
     let through = (1.0 - alpha) + alpha * tr * st;
     return 1.0 - dark * (1.0 - through);
@@ -303,7 +303,7 @@ fn shade_texel(it: u32, g: u32, u: f32, v: f32, t: vec4<f32>) -> vec4<f32> {
     }
     let gm = geos[g];
     let a = t.w;
-    let rgb = t.xyz / a;
+    let rgb = unpremul_rgb(t.xyz, a);
     let p = affine(gm.w0, gm.w1, gm.w2, vec3<f32>(u, v, 0.0));
     var to_viewer: vec3<f32>;
     if (gm.eye.w > 0.5) {
