@@ -293,7 +293,9 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
             let mut key_delta = vec2(0.0, 0.0);
             if resize.has_focus() {
                 // Keep the arrows on the grip: without the lock egui also reads each press as "move focus".
-                ui.memory_mut(|m| m.set_focus_lock_filter(resize.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
+                ui.memory_mut(|m| {
+                    m.set_focus_lock_filter(resize.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() })
+                });
                 ui.input(|i| {
                     if i.key_pressed(egui::Key::ArrowRight) {
                         key_delta.x += 16.0;

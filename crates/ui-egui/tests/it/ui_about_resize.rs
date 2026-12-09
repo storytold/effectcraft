@@ -11,10 +11,8 @@ use egui_kittest::kittest::Queryable;
 fn about(size: egui::Vec2) -> Harness<'static, EffectcraftApp> {
     let mut session = Session::default();
     session.prefs.disk.disk_cache_enabled = false;
-    let mut h = Harness::builder()
-        .with_size(size)
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(|_| EffectcraftApp::new(session));
+    let mut h =
+        Harness::builder().with_size(size).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| EffectcraftApp::new(session));
     h.run_steps(3);
     h.state_mut().dialog = Some(Dialog::About);
     h.run_steps(4);
@@ -60,7 +58,7 @@ fn arrow_keys_keep_resizing_the_focused_grip() {
 
 #[test]
 fn a_short_window_scrolls_the_about_tab_and_keeps_close_in_view() {
-    let window = vec2(1000.0, 420.0);
+    let window = vec2(1000.0, 330.0);
     let h = about(window);
     let close = h.state().auto.find("about.close").expect("the Close button").rect;
     assert!(close[1] + close[3] <= window.y, "Close is inside the window: {close:?} in {window:?}");
