@@ -13,19 +13,20 @@
 //! automatically too). Footage going offline is not such a change.
 
 use crate::offload::{JobKind, rate};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use effectcraft_effects::warp_stab::{self, ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
 use effectcraft_project::{GroupKind, ItemId, ItemKind, Layer, LayerId, Project, PropGroup, Uid};
-use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, ExprHost, FootageSource, LayerCache, Renderer};
 use effectcraft_time::Tick;
 use effectcraft_track::stabilize::{AnalyzeOpts, Analyzer, WarpAnalysis};
 use serde::Serialize;
 
 use crate::analysis::frames_key;
+use crate::analysis::job::{Job, Progress, Shared};
+use crate::analysis::roto::str_of;
 use crate::tracking::lock;
 use crate::{Event, Session};
 
@@ -57,31 +58,23 @@ impl WarpProgress {
     }
 }
 
-#[derive(Default)]
-pub struct WarpShared {
-    pub cancel: AtomicBool,
-    pub state: Mutex<WarpProgress>,
-    result: Mutex<Option<WarpAnalysis>>,
+impl Progress for WarpProgress {
+    fn finished(&self) -> bool {
+        self.finished
+    }
 }
 
+/// The finished analysis is the job's result.
+pub type WarpShared = Shared<WarpProgress, Mutex<Option<WarpAnalysis>>>;
+
 /// A running (or finished, not yet polled) Warp Stabilizer analysis.
-pub struct WarpJob {
-    pub shared: Arc<WarpShared>,
-    thread: Option<std::thread::JoinHandle<()>>,
-    pub comp: ItemId,
-    pub layer: LayerId,
+pub type WarpJob = Job<WarpProgress, Mutex<Option<WarpAnalysis>>, WarpInfo>;
+
+/// The effect a [`WarpJob`] analyses for.
+pub struct WarpInfo {
     pub effect: Uid,
     /// What the analysis is made from (`frames_key::analysis_key`).
     key: String,
-}
-
-impl WarpJob {
-    pub fn is_finished(&self) -> bool {
-        lock(&self.shared.state).finished
-    }
-    pub fn progress(&self) -> WarpProgress {
-        lock(&self.shared.state).clone()
-    }
 }
 
 /// What the worker needs, detached from the session.
@@ -104,13 +97,6 @@ pub(crate) struct WarpWork {
 
 fn is_warp(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == warp_stab::ID)
-}
-
-fn str_of(g: &PropGroup, m: &str) -> String {
-    match g.get(m).map(|p| &p.value) {
-        Some(Value::Str(s)) => s.clone(),
-        _ => String::new(),
-    }
 }
 
 /// Clear analyses that no longer match their layer, after an edit. Returns the Warp
@@ -150,18 +136,6 @@ pub(crate) fn invalidate(before: &Project, after: &mut Project) -> Vec<(ItemId, 
     todo
 }
 
-/// The layer's input to effect `effect_index` at comp time `t`, in layer pixels at 100 %.
-fn input_frame(r: &Renderer, ctx: &EvalCtx, layer: &Layer, effect_index: usize) -> Option<(Arc<Image>, [f64; 2])> {
-    let buf = r.layer_input(ctx, layer, effect_index)?;
-    if (buf.scale - 1.0).abs() > 1e-9 && buf.scale > 0.0 {
-        let w = (buf.img.width as f64 / buf.scale).round().max(1.0) as u32;
-        let h = (buf.img.height as f64 / buf.scale).round().max(1.0) as u32;
-        let off = [buf.offset[0] / buf.scale, buf.offset[1] / buf.scale];
-        return Some((Arc::new(effectcraft_raster::resample(&buf.img, w, h)), off));
-    }
-    Some((Arc::new(buf.img.clone()), buf.offset))
-}
-
 async fn run_work(w: WarpWork, shared: &WarpShared) {
     let t0 = web_time::Instant::now();
     // A browser job worker's GPU (deferred readbacks): frames render in passes.
@@ -181,7 +155,7 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
     let ctx0 = EvalCtx::new(&w.project, w.comp, comp, Tick::ZERO);
     let ctx0 = EvalCtx { expr: w.expr.as_deref(), ..ctx0 };
     let ctx0 = &ctx0;
-    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
+    let frame_at = |t: Tick| crate::offload::in_passes(accel, move |a| super::camera_track::input_frame(&r.with_accel(a), &ctx0.at(t), layer, w.effect_index));
     {
         let mut s = lock(&shared.state);
         s.step = 1;
@@ -218,7 +192,7 @@ async fn run_work(w: WarpWork, shared: &WarpShared) {
     if !warp_stab::prepare_default_plan(&a.to_json()) {
         return fail("the stabilization could not be computed");
     }
-    *lock(&shared.result) = Some(a);
+    *lock(&shared.out) = Some(a);
     let mut s = lock(&shared.state);
     s.elapsed = t0.elapsed().as_secs_f64();
     s.finished = true;
@@ -315,24 +289,8 @@ impl Session {
             self.offload_analysis(crate::offload::WorkerJob::Warp { comp, layer, effect })?;
             return Ok(n);
         }
-        let wait = wait || cfg!(target_arch = "wasm32");
-        let shared = Arc::new(WarpShared::default());
-        let thread = if wait {
-            crate::offload::run_or_queue({
-                let sh = shared.clone();
-                async move { run_work(work, &sh).await }
-            });
-            None
-        } else {
-            let sh = shared.clone();
-            Some(
-                std::thread::Builder::new()
-                    .name("warp-analyze".into())
-                    .spawn(move || effectcraft_render::passes::block_on(run_work(work, &sh)))
-                    .map_err(|e| e.to_string())?,
-            )
-        };
-        self.warp_job = Some(WarpJob { shared, thread, comp, layer, effect, key });
+        let job = WarpJob::new(comp, layer, WarpInfo { effect, key });
+        self.warp_job = Some(job.start("warp-analyze", wait, |sh| async move { run_work(work, &sh).await })?);
         self.events.push(Event::ProjectChanged { revision: self.revision });
         self.poll_warp_job();
         Ok(n)
@@ -340,18 +298,13 @@ impl Session {
 
     /// Write a finished analysis into its effect (one undo step) and drop the job.
     fn poll_warp_job(&mut self) -> bool {
-        let Some(job) = &self.warp_job else { return false };
-        if !job.is_finished() {
+        if !self.warp_job.as_ref().is_some_and(WarpJob::is_finished) {
             return false;
         }
-        let Some(mut job) = self.warp_job.take() else { return false };
-        if let Some(t) = job.thread.take() {
-            let _ = t.join();
-        }
-        let st = job.progress();
-        let result = lock(&job.shared.result).take();
+        let Some((job, st)) = Job::finish(&mut self.warp_job) else { return false };
+        let result = lock(&job.shared.out).take();
         match (result, &st.error) {
-            (Some(a), None) if !st.cancelled => {
+            (Some(a), None) if !st.cancelled && !job.shared.cancel.load(Ordering::Relaxed) => {
                 let json = a.to_json();
                 let (cid, lid, uid, key) = (job.comp, job.layer, job.effect, job.key.clone());
                 let r = self.edit("Warp Stabilizer Analysis", None, |p, _| {

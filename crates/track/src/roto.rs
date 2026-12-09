@@ -136,6 +136,14 @@ impl RotoData {
     pub fn strokes_at(&self, frame: i64) -> Vec<&Stroke> {
         self.strokes.iter().filter(|s| s.frame == frame).collect()
     }
+    /// Inclusive frame bounds that a segmentation span must contain. With no saved strokes,
+    /// the base frame supplies the bounds of an existing segmentation.
+    pub fn stroke_bounds(&self) -> Option<[i64; 2]> {
+        let base = self.base?;
+        let mut frames = self.strokes.iter().map(|s| s.frame);
+        let first = frames.next().unwrap_or(base);
+        Some(frames.fold([first; 2], |[lo, hi], f| [lo.min(f), hi.max(f)]))
+    }
     /// Frames that carry strokes.
     pub fn stroke_frames(&self) -> Vec<i64> {
         let mut v: Vec<i64> = self.strokes.iter().map(|s| s.frame).collect();

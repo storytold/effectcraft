@@ -82,9 +82,31 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
             "sourceCrops/edgeColourAlpha",
         ],
     ),
-    ("ec.noise.addgrain", &["viewingMode", "preset", "color/redBalance", "color/greenBalance", "color/blueBalance", "previewRegion/"]),
+    (
+        "ec.noise.addgrain",
+        &[
+            "viewingMode",
+            "preset",
+            "color/redBalance",
+            "color/greenBalance",
+            "color/blueBalance",
+            "previewRegion/",
+            "application/channelBalance/",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.blur.cameralens", &["irisProperties/diffractionFringe", "blurMap/blurMapLayer"]),
-    ("ec.noise.removegrain", &["temporalFiltering/enabled"]),
+    (
+        "ec.noise.removegrain",
+        &[
+            "temporalFiltering/enabled",
+            "noiseReductionSettings/channelNoiseReduction/",
+            "fineTuning/chromaSuppression",
+            "fineTuning/noiseSizeBias",
+            "fineTuning/cleanSolidAreas",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.distort.liquify", &["viewFreezeAreaMask", "viewMesh"]),
     ("ec.distort.ccpowerpin", &["unstretch"]),
     // #4368: Two-Point Bend's Distort = Preserve Length.

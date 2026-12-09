@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
-use effectcraft_raster::channels3d::{AuxLookup, BACKGROUND_DEPTH, crypto_hash};
+use effectcraft_raster::channels3d::{AuxLookup, BACKGROUND_DEPTH, crypto_hash, is_depth, split_channel};
 use effectcraft_raster::{AuxChannels, Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
@@ -170,7 +170,7 @@ pub fn id_color(id: f32) -> [f32; 3] {
     if id == 0.0 { [0.0; 3] } else { [r, g, b] }
 }
 
-// ---------------------------------------------------------------- 3D Channel Extract
+// 3D Channel Extract
 
 pub const EXTRACT_CHANNELS: [&str; 8] = ["Z-Depth", "Object ID", "Texture UV", "Surface Normals", "Coverage", "Background RGB", "Unclamped RGB", "Material ID"];
 
@@ -240,8 +240,6 @@ fn map_rgb(b: &Buf, idx: &[Option<usize>], f: impl Fn(usize) -> [f32; 3] + Sync)
     img
 }
 
-// ---------------------------------------------------------------- Depth Matte
-
 fn depth_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some(a) = aux(ctx) else { return b };
     let Some(z) = a.depth() else { return b };
@@ -266,7 +264,7 @@ fn depth_matte(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Depth of Field
+// Depth of Field
 
 /// Blur radius (pixels) for depth `z`.
 pub fn dof_radius(z: f32, focal: f32, thickness: f32, max_r: f32, bias: f32) -> f32 {
@@ -310,8 +308,6 @@ fn depth_of_field(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Fog 3D
-
 fn fog_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let Some(a) = aux(ctx) else { return b };
     let Some(z) = a.depth() else { return b };
@@ -349,7 +345,7 @@ fn fog_3d(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- ID Matte / IDentifier
+// ID Matte / IDentifier
 
 fn id_channel(a: &AuxChannels, which: u32) -> Option<&[f32]> {
     if which == 1 { a.material_id() } else { a.object_id() }
@@ -418,7 +414,7 @@ fn identifier(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Cryptomatte
+// Cryptomatte
 
 /// Does `name` match a selection pattern (`*` wildcards, case-sensitive like the spec)?
 fn wild(pat: &str, name: &str) -> bool {
@@ -860,8 +856,6 @@ fn crypto_index_map(b: &Buf, plane: &CryptoPlane) -> Vec<Option<usize>> {
         .collect()
 }
 
-// ---------------------------------------------------------------- EXtractoR
-
 /// EXtractoR's channel name for After Effects' `(copy)`: the effect input's own channel of the
 /// same position (red's red ... alpha's alpha), as the earlier effects left it, never a footage
 /// channel of some name (an OpenEXR's `A` is the file's alpha, not the input's).
@@ -888,11 +882,21 @@ pub fn extractor_own_channel(k: usize, name: &str) -> Option<usize> {
     }
 }
 
-/// The footage channel an EXtractoR output channel reads by name: none for an empty name or
-/// [`EXTRACTOR_COPY`] (the input's own channel).
-pub fn extractor_aux_channel<'a>(a: &'a AuxChannels, name: &str) -> Option<&'a [f32]> {
+/// The selected footage plane and whether it is linear color. `(copy)` reads the effect input.
+pub fn extractor_aux_channel<'a>(a: &'a AuxChannels, name: &str) -> Option<(&'a [f32], bool)> {
     let n = name.trim();
-    if n.is_empty() || is_extractor_copy(n) { None } else { a.get(n) }
+    if n.is_empty() || is_extractor_copy(n) {
+        return None;
+    }
+    let (name, plane) = a.channels.get(a.get_index(n)?)?;
+    let (layer, component) = split_channel(name);
+    let is_rgb = ["R", "G", "B", "red", "green", "blue"].iter().any(|c| component.eq_ignore_ascii_case(c));
+    let is_cryptomatte = layer
+        .len()
+        .checked_sub(2)
+        .and_then(|i| layer.split_at_checked(i))
+        .is_some_and(|(stem, rank)| rank.bytes().all(|b| b.is_ascii_digit()) && a.manifest(stem).is_some());
+    Some((plane.as_slice(), is_rgb && !is_depth(name) && !is_cryptomatte))
 }
 
 fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -905,11 +909,12 @@ fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
     // Each output channel: an aux channel by name, or the layer's own R/G/B/A (`(copy)`: its
     // own position, never an aux channel).
     let own = |k: usize, n: &str| extractor_own_channel(k, n);
-    let src_ch: Vec<Option<&[f32]>> = names.iter().map(|n| a.as_ref().and_then(|a| extractor_aux_channel(a, n))).collect();
+    let src_ch = names.map(|n| a.as_ref().and_then(|a| extractor_aux_channel(a, n)));
     if src_ch.iter().all(Option::is_none) && bp == 0.0 && wp == 1.0 && !unmult && names.iter().enumerate().all(|(k, n)| own(k, n) == Some(k)) {
         return b;
     }
     let src = b.img.clone();
+    let curve = ctx.env.linear_aux_encoding.map(|space| space.curve());
     let lv = |v: f32| {
         let o = (v - bp) / (wp - bp).abs().max(1e-9) * (wp - bp).signum();
         if clip { o.clamp(0.0, 1.0) } else { o }
@@ -920,7 +925,7 @@ fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o: Px = [0.0; 4];
         for k in 0..4 {
             o[k] = match (src_ch[k], idx.as_ref().and_then(|m| m[i])) {
-                (Some(ch), Some(j)) => ch[j],
+                (Some((ch, _)), Some(j)) => ch[j],
                 (Some(_), None) => 0.0,
                 (None, _) => match own(k, names[k]) {
                     Some(c) => straight[c],
@@ -938,7 +943,14 @@ fn extractor(ctx: &EffectCtx, mut b: Buf) -> Buf {
             }
         }
         let al = o[3].clamp(0.0, 1.0);
-        let c = if unmult && al > 1e-6 { [o[0] / al, o[1] / al, o[2] / al] } else { [o[0], o[1], o[2]] };
+        let mut c = if unmult && al > 1e-6 { [o[0] / al, o[1] / al, o[2] / al] } else { [o[0], o[1], o[2]] };
+        if let Some(curve) = curve {
+            for (rgb, source) in c.iter_mut().zip(&src_ch) {
+                if source.is_some_and(|(_, is_color)| is_color) {
+                    *rgb = curve.encode(*rgb);
+                }
+            }
+        }
         *px = premul(c, al);
     });
     b

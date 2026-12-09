@@ -64,8 +64,6 @@ fn reveal_effect(ctx: &egui::Context, uid: u64) {
     ctx.request_repaint();
 }
 
-// ---------------------------------------------------------------------------------------------
-
 /// Open the rename field on effect `uid` (Enter with the effect selected). It takes the keyboard,
 /// its whole name selected, the pass it is first drawn.
 pub fn start_rename(ctx: &egui::Context, uid: u64, name: &str) {
@@ -298,13 +296,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let comp = app.session.project.comp_arc(cid).unwrap_or_else(|| effectcraft_engine::project::Comp::new(1, 1, Default::default(), Default::default()).into());
     let comp_name = app.session.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
         comp: &comp,
-        time: app.session.time(),
-        expr: snap_expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],

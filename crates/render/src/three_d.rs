@@ -34,8 +34,3 @@ pub fn layer_to_view(ctx: &EvalCtx, layer: &Layer, cam: &CameraState) -> Mat3 {
     let (w, h) = (ctx.comp.width as f64, ctx.comp.height as f64);
     (cam.projection(w, h) * ctx.world_matrix(layer)).plane_to_mat3()
 }
-
-/// Project a world point into comp pixels through `cam` (None behind a perspective camera).
-pub fn project_point(ctx: &EvalCtx, cam: &CameraState, p: [f64; 3]) -> Option<[f64; 2]> {
-    cam.project(ctx.comp.width as f64, ctx.comp.height as f64, p.into()).map(|v| [v.x, v.y])
-}

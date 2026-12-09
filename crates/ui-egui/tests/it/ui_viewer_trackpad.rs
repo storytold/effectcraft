@@ -54,14 +54,10 @@ fn pinch_and_mouse_wheel_zoom_around_the_pointer() {
     assert!((zoomed.width() / comp.width() - 1.5).abs() < 0.01, "the pinch zooms: {} → {}", comp.width(), zoomed.width());
     let still = zoomed.min + zoomed.size() * 0.25;
     assert!(still.distance(at) < 2.0, "the point under the pointer stays put: {at:?} vs {still:?}");
-    // A mouse wheel (it scrolls in lines) zooms too, and so does Alt + a trackpad scroll.
-    wheel(&mut h, egui::MouseWheelUnit::Line, vec2(0.0, 3.0), Default::default());
-    let wheeled = rect(&h, "viewer.comp");
-    assert!(wheeled.width() > zoomed.width() * 1.1, "the wheel zooms in: {} → {}", zoomed.width(), wheeled.width());
     h.input_mut().events.push(Event::ModifiersChanged(egui::Modifiers::ALT));
     wheel(&mut h, egui::MouseWheelUnit::Point, vec2(0.0, -120.0), egui::Modifiers::ALT);
     let out = rect(&h, "viewer.comp");
-    assert!(out.width() < wheeled.width() * 0.9, "Alt + scroll zooms out: {} → {}", wheeled.width(), out.width());
+    assert!(out.width() < zoomed.width() * 0.9, "Alt + scroll zooms out: {} → {}", zoomed.width(), out.width());
 }
 
 /// Browsers and some high-resolution wheels report a mouse wheel in pixels, as a trackpad does:

@@ -8,10 +8,10 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px, gaussian_blur};
 use rayon::prelude::*;
 
-use crate::util::{Plane, gauss_plane, premul, unpremul};
+use crate::util::{Plane, dims_xy, gauss_plane, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Blur & Sharpen", params, render, gpu: false, float: true }
 }
 
@@ -20,7 +20,6 @@ fn plum(p: Px) -> f32 {
     luminance(p[0], p[1], p[2])
 }
 
-// ---------------------------------------------------------------------------------------------
 // Bilateral / Smart Blur
 
 /// Edge-preserving neighbourhood average. `hard` = box spatial kernel + hard luminance range test
@@ -130,17 +129,6 @@ fn smart_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Channel Blur
-
-fn dims_xy(dim: u32) -> (f64, f64) {
-    match dim {
-        1 => (1.0, 0.0),
-        2 => (0.0, 1.0),
-        _ => (1.0, 1.0),
-    }
-}
-
 fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let sig = ["redBlurriness", "greenBlurriness", "blueBlurriness", "alphaBlurriness"].map(|id| ctx.params.f(id).max(0.0) * 0.5 * b.scale);
     if sig.iter().all(|&s| s < 0.05) {
@@ -184,9 +172,6 @@ fn channel_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Compound Blur
-
 fn compound_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let max_sigma = ctx.params.f("maximumBlur").max(0.0) * 0.5 * b.scale;
     if max_sigma < 0.05 {
@@ -224,9 +209,6 @@ fn compound_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------------------------------------
-// Camera Lens Blur
 
 /// Largest Camera Lens Blur radius in buffer pixels. Blur Radius goes to 500 in the UI; a project
 /// or expression value far beyond it would otherwise build an iris table of one row per pixel of
@@ -520,9 +502,6 @@ fn camera_lens_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Fast Radial Blur
-
 /// Transparent pixels Fast Radial Blur adds on every side of a `w` × `h` buffer with Center
 /// at `c` (buffer pixels) and smear `s`: content `r` from Center streaks out to `r / (1 − s)`,
 /// so the farthest corner reaches `d · s / (1 − s)` past itself (at most 4096, as the other
@@ -574,9 +553,6 @@ fn radial_fast_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------------------------------------
-// Vector Blur
 
 fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amount = ctx.params.f("amount").max(0.0) * b.scale;
@@ -655,7 +631,6 @@ fn vector_blur(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Reduce Interlace Flicker / Cross Blur
 
 fn reduce_flicker(ctx: &EffectCtx, mut b: Buf) -> Buf {

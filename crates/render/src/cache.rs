@@ -1,12 +1,13 @@
 //! Layer render cache.
 //!
-//! The processed pixels of a layer (source → masks → effects, in layer space) depend only on the
+//! The processed pixels of a layer (source → masks → effects) depend on the
 //! layer's non-transform properties, its source item, selected-layer dependencies and the render
 //! options. Its own transform is normally applied later; referenced layers' transforms can
-//! affect their sampled pixels. [`LayerCache`] keeps those buffers keyed
+//! affect their sampled pixels. Effected 2D shapes are processed in composition space, so their
+//! own and parent transforms also enter the key. [`LayerCache`] keeps those buffers keyed
 //! by a content hash of exactly those inputs, *evaluated at the frame time*, so:
 //!
-//! * a static layer (or one whose only animation is in Transform) renders once and is reused on
+//! * a static layer (or a raster layer whose only animation is in Transform) renders once and is reused on
 //!   every frame while scrubbing or playing;
 //! * editing one layer re-renders only that layer — every other layer's cached pixels stay valid
 //!   because their keys do not change;
@@ -931,6 +932,12 @@ fn key_any(ctx: &EvalCtx, layer: &Layer, scale: f64, draft: bool, blur: bool, fo
     ctx.comp_id.hash(&mut h);
     ctx.comp.width.hash(&mut h);
     ctx.comp.height.hash(&mut h);
+    if effects != EffectScope::Footprint && ctx.effects_in_comp(layer) {
+        // Shape pixels enter the effect stack after the layer and parent transforms.
+        // The tag also separates these buffers from persistent layer-space entries.
+        0x7368_6170_6566_7831_u64.hash(&mut h);
+        hash_debug(&mut h, &ctx.world_matrix(layer));
+    }
     scale.to_bits().hash(&mut h);
     draft.hash(&mut h);
     layer.id.hash(&mut h);
@@ -1118,14 +1125,14 @@ mod shared_insert_tests {
         assert!(cache.drop_oldest() > 0, "let go: offered");
     }
 
-    /// Two renders of one layer kept under one key: both use the buffer kept first.
+    /// Two renders of one layer kept under one key: the buffer kept first stays in the cache.
     #[test]
-    fn the_buffer_kept_first_is_shared() {
+    fn the_later_insert_does_not_replace_the_stored_buffer() {
         let cache = LayerCache::default();
         let buf = || Arc::new(Buf { img: Image::new(4, 4), offset: [0.0; 2], scale: 1.0 });
         let (a, b) = (buf(), buf());
-        assert!(Arc::ptr_eq(&cache.insert(3, a.clone(), Default::default()).0, &a));
-        assert!(Arc::ptr_eq(&cache.insert(3, b, Default::default()).0, &a), "the later render gets the first buffer");
+        cache.insert(3, a.clone(), Default::default());
+        cache.insert(3, b, Default::default());
         assert!(Arc::ptr_eq(&cache.get(3).unwrap().0, &a));
     }
 

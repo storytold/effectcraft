@@ -8,16 +8,34 @@ impl Session {
     /// epoch. The editor's own typing goes through `edit_text_doc`, which owns that
     /// document and must not treat its own keystrokes as a replacement.
     pub fn edit<T>(&mut self, label: &str, merge: Option<&str>, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<T>) -> Result<T> {
-        let edited = commands::text_edit::active_editor_snapshot(self);
-        let out = self.edit_inner(label, merge, f)?;
-        commands::text_edit::after_external_change(self, edited.as_ref());
-        Ok(out)
+        self.edit_once(label, merge, true, f)
     }
 
     /// [`Session::edit`] for the on-canvas editor's own text changes. Its document is the one
     /// the editor owns, so a change here is typing, not a replacement behind the IME's back.
     pub(crate) fn edit_text_doc<T>(&mut self, label: &str, merge: Option<&str>, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<T>) -> Result<T> {
-        self.edit_inner(label, merge, f)
+        self.edit_once(label, merge, false, f)
+    }
+
+    fn edit_once<T>(&mut self, label: &str, merge: Option<&str>, external: bool, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<T>) -> Result<T> {
+        let mut f = Some(f);
+        let mut out = None;
+        self.edit_dyn(label, merge, external, &mut |p, st| {
+            if let Some(f) = f.take() {
+                out = Some(f(p, st)?);
+            }
+            Ok(())
+        })?;
+        out.ok_or_else(|| EngineError::Other(String::new()))
+    }
+
+    fn edit_dyn(&mut self, label: &str, merge: Option<&str>, external: bool, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
+        let edited = if external { commands::text_edit::active_editor_snapshot(self) } else { None };
+        self.edit_inner(label, merge, f)?;
+        if external {
+            commands::text_edit::after_external_change(self, edited.as_ref());
+        }
+        Ok(())
     }
 
     /// The shared body of [`Session::edit`] and [`Session::edit_text_doc`].
@@ -29,14 +47,14 @@ impl Session {
     /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
     /// undo step under `label`, unless it merges with the current merge key (then the redo branch
     /// is dropped). An `Err` from `f` propagates with the session unchanged.
-    fn edit_inner<T>(&mut self, label: &str, merge: Option<&str>, f: impl FnOnce(&mut Project, &mut EditorState) -> Result<T>) -> Result<T> {
+    fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
         }
         let before = self.project.clone();
         let mut p = (*self.project).clone();
         let mut st = self.state.clone();
-        let r = f(&mut p, &mut st)?;
+        f(&mut p, &mut st)?;
         // Layer styles: one Global Light per comp, whichever layer edited it.
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
@@ -62,7 +80,7 @@ impl Session {
         // Nothing changed (a value set to what it already was): no undo step, not modified.
         if p.same_content(&before) {
             self.state = st;
-            return Ok(r);
+            return Ok(());
         }
         let same = merge.is_some() && merge.map(str::to_string) == self.history.merge_key;
         if !same {
@@ -76,7 +94,7 @@ impl Session {
         self.project = Arc::new(p);
         self.state = st;
         self.bump();
-        Ok(r)
+        Ok(())
     }
 
     /// Note a change to the on-canvas editor's committed text or session.
@@ -232,12 +250,27 @@ impl Session {
         }
         self.drop_crypto_probe();
         self.layer_cache.clear();
+        // A project an agent opens reads its footage only inside the agent folders; the next one
+        // the person opens reads it as before. Reverting the agent's project to its own file (also
+        // the reload after it changed on disk) keeps the agent's limits.
+        let agents_project_again = self.unconfined_footage.is_some() && self.reverting;
+        let own = self.unconfined_footage.take();
+        match (self.agent_footage.clone(), own) {
+            (Some(wrap), own) => {
+                let own = own.unwrap_or_else(|| self.footage.clone());
+                self.footage = wrap(own.clone());
+                self.unconfined_footage = Some(own);
+            }
+            (None, Some(own)) if agents_project_again => self.unconfined_footage = Some(own),
+            (None, Some(own)) => self.footage = own,
+            (None, None) => {}
+        }
         self.project = Arc::new(p);
         // The set of footage effects read the channels of is sent again, even when it is empty.
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        self.state = EditorState { view_layout: 1, ..Default::default() };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
@@ -274,11 +307,12 @@ impl Session {
 pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
-    // Effect bounds per layer: (size, top-left in layer coordinates).
+    // Schema-1 points used the source domain. Keep that historical origin independent of
+    // the current renderer's composition-space policy for effected shapes.
     let mut bounds = std::collections::HashMap::new();
     for (cid, c) in p.comps() {
         for l in &c.layers {
-            bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l));
+            bounds.insert((*cid, l.id), effectcraft_render::source_effect_bounds(p, c, l));
         }
     }
     let mut next = p.next_id;
