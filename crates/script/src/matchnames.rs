@@ -375,6 +375,7 @@ pub const EFFECTS: &[(&str, &str)] = &[
     ("ec.noise.fractal", "ADBE Fractal Noise"),
     ("ec.noise.median", "ADBE Median"),
     ("ec.noise.addgrain", "VISINF Grain Implant"),
+    ("ec.noise.removegrain", "VISINF Grain Removal"),
     ("ec.noise.dustscratches", "ADBE Dust & Scratches"),
     ("ec.noise.turbulent", "ADBE AIF Perlin Noise 3D"),
     ("ec.perspective.dropshadow", "ADBE Drop Shadow"),
