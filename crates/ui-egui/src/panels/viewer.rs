@@ -387,6 +387,7 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let comp = v.comp;
+    let t = app.tokens;
     // Frame.
     let scale = app.viewer_scale(zoom, ppp);
     if !app.playback.playing {
@@ -419,6 +420,16 @@ fn phase_frame(app: &mut EffectcraftApp, v: &mut Vw<'_>) {
     } else {
         let bg = comp.background;
         painter.rect_filled(comp_rect, 0.0, Color32::from_rgb((bg[0] * 255.0) as u8, (bg[1] * 255.0) as u8, (bg[2] * 255.0) as u8));
+    }
+    // A frame's first render can take seconds (a large still, a heavy comp): say it is coming
+    // instead of leaving the viewer black with no sign of work (#1823).
+    if app.frames.get_for_viewer(&key, app.viewer_shown.as_ref().map(|(_, s)| s)).is_none() && app.frames.urgent_pending() {
+        let label = crate::i18n::tr("Rendering…").to_string();
+        let galley = painter.layout_no_wrap(label.clone(), Tokens::ui(10.5), t.text_dim);
+        let r = Rect::from_min_size(comp_rect.left_top() + vec2(8.0, 8.0), vec2(galley.size().x + 16.0, 18.0));
+        painter.rect_filled(r, 9.0, Color32::from_black_alpha(140));
+        painter.galley(pos2(r.min.x + 8.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        app.auto.add("viewer.rendering", r, &label);
     }
     v.time = time;
 }

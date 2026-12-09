@@ -129,6 +129,7 @@ mod ui_workflow_selection;
 mod ui_workspace_focus;
 mod viewer_geometry;
 mod viewer_passive_display;
+mod viewer_rendering_indicator;
 
 /// Register the managed build's canonical craft-fonts checkout (`CRAFT_FONTS_DIR/fonts`) through
 /// the same directory source production scans for `EFFECTCRAFT_FONT_DIRS`. The UI tests then render
