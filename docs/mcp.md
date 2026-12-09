@@ -32,7 +32,8 @@ in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, 
 `ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`
 without roots leaves file access to the app it drives.
 
-The server provides the same core conventions as FilmCraft #28:
+These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
+the full catalog exposed by your current session, including any bridge-only tools:
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -44,9 +45,9 @@ The server provides the same core conventions as FilmCraft #28:
 
 `command_batch` stops at the first error by default; false continues. Each edit has its
 own undo step. The existing `batch` tool retains its atomic undo grouping and result references.
-Existing tools, including `list_commands`, `execute_command`, and `batch`, remain listed
-because existing workflows use them; there are no hidden aliases. See [agents.md](agents.md)
-for the full catalog. Each tool has a title and read-only, destructive, idempotent and
+`list_commands`, `execute_command`, and `batch` remain available to existing workflows.
+See [agents.md](agents.md) for usage examples and the tool reference.
+Each tool has a title and read-only, destructive, idempotent and
 open-world hints. Tools with an optional output path are conservatively annotated as file writers.
 
 Unknown top-level tool argument keys return JSON-RPC `-32602` naming the key and accepted

@@ -250,13 +250,13 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
-- `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
-- `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
-- `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
-  `scripting.autoComplete` (Tab accepts), `scripting.bracketMatching`, `scripting.wordWrap`:
-  the Timeline's expression editor
-- `scripting.errorBanner`: a banner along the bottom of the Composition panel names the first
-  failing expression (click: reveal it)
+- `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
+- `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
+- `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
+  `scripting.autoComplete` (on, Tab accepts), `scripting.bracketMatching` (on), and `scripting.wordWrap` (off)
+  control the Timeline's expression editor.
+- `scripting.errorBanner` (on) shows an error message with the property, layer and composition names along the bottom of the Composition panel. Click the message to reveal the expression in the Timeline.
+  Click the banner to reveal it.
 - `roto.model` (Settings ▸ Roto Brush): the segmentation model Roto Brush 2.0 / 3.0 use,
   `classical` (built in) or `mobilesam` (once installed). The page lists every registered model
   with its authors, licence, size, source and status, with Download, Install from File… and
@@ -275,7 +275,7 @@ step with the schema.
   web; there is no pure-Rust way to open the system colour panels.
 - `composition.hardwareAcceleratePanels`: the Composition, Layer and Footage panels are always
   drawn by the GPU (egui on wgpu).
-- `scripting.enableJsDebugger`: the JavaScript engine has no step debugger; script errors report
+- `scripting.enableJsDebugger` (off): the JavaScript engine has no step debugger; script errors report
   their file and line in the Script Console.
 
 Effect Controls uses compact, fixed 20 pt parameter rows, as After Effects does: each group level is indented beneath its effect, sibling names and values align, and a gap separates effects. The timeline keeps its fixed 19 pt rows. Both follow the whole-interface UI Scale.
