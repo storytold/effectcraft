@@ -291,6 +291,13 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 foot.label(egui::RichText::new(&d.note).color(t.text_dim));
             }
             foot.horizontal(|ui| {
+                let mut on = collapse;
+                let check = ui.checkbox(&mut on, tr("Collapse sequences"));
+                regs.push(("importDialog.collapse".into(), check.rect, "Collapse sequences".into()));
+                if on != collapse {
+                    acts.push(Act::Collapse(on));
+                }
+                ui.add_space(12.0);
                 let name = if d.ext.is_empty() { tr("Sequence").to_string() } else { format!("{} {}", d.ext, tr("Sequence")) };
                 let seq = ui.add_enabled(d.can_sequence, egui::Checkbox::new(&mut d.sequence, name.as_str()));
                 regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
@@ -321,12 +328,6 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 regs.push(("importDialog.up".into(), up.rect, "Up".into()));
                 if up.clicked() {
                     acts.push(Act::Up);
-                }
-                let mut on = collapse;
-                let check = ui.checkbox(&mut on, tr("Collapse sequences"));
-                regs.push(("importDialog.collapse".into(), check.rect, "Collapse sequences".into()));
-                if on != collapse {
-                    acts.push(Act::Collapse(on));
                 }
                 let label = ui.label(tr("Folder:"));
                 let width = (ui.available_width() - 160.0).max(120.0);

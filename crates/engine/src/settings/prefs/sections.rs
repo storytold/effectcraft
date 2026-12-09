@@ -182,7 +182,7 @@ page!(Import {
     system_file_dialog: bool = false,
     /// The import file browser's Collapse Sequences option: each run of numbered stills lists as
     /// one entry with its frame range.
-    collapse_sequences: bool = true,
+    collapse_sequences: bool = false,
 });
 
 page!(Export {

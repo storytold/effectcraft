@@ -189,7 +189,7 @@ Commands (CLI, MCP, control channel):
   dialog, and numbered stills ask about the sequence options after the pick; off (the default),
   they open EffectCraft's import file browser with the options below the file list (desktop)
 - `import.collapseSequences`: the import file browser's Collapse Sequences option, each run of
-  numbered stills listed as one entry with its frame range (remembered from the browser)
+  numbered stills listed as one entry with its frame range (off at first, remembered from the browser)
 - `export.defaultOutputFolder`: where relative Render Queue outputs go
 - `export.segmentSequences`, `export.segmentSequenceFiles`: sequences split into numbered
   folders of N files; `export.segmentMovies`, `export.segmentMovieMb`: movies split into
