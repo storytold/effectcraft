@@ -1,4 +1,5 @@
-//! Continuous numeric scrubbing across native monitor edges.
+//! Continuous scrubbing across native monitor edges: number fields and the Composition viewer's
+//! move, scale, rotate, anchor, pan and camera drags.
 
 use egui::{Context, Event, Id, PointerButton, Pos2, RawInput, Response, Vec2};
 #[cfg(any(not(target_arch = "wasm32"), test))]
@@ -9,80 +10,177 @@ struct State {
     numeric: Option<(Id, u64)>,
     offset: Vec2,
     pending: Option<(Pos2, Pos2)>,
+    /// A number scrub ends its Undo group when it ends; a viewer drag keeps its own merge key.
+    closes_undo: bool,
+    /// The gesture runs on the middle button.
+    middle: bool,
     #[cfg(any(not(target_arch = "wasm32"), test))]
     disabled: bool,
 }
 
-/// The temp-data id of the [`State`] that tracks a numeric scrub across monitor edges.
+impl State {
+    fn button(&self) -> PointerButton {
+        if self.middle { PointerButton::Middle } else { PointerButton::Primary }
+    }
+
+    /// Move an event's position onto the continuous drag line. Rebase first when the OS has
+    /// acknowledged a warp: events from before it must not count as another monitor-width move.
+    fn shift(&mut self, p: &mut Pos2) {
+        if let Some((from, to)) = self.pending
+            && p.distance_sq(to) < p.distance_sq(from)
+        {
+            self.offset += from - to;
+            self.pending = None;
+        }
+        *p += self.offset;
+    }
+}
+
+/// The temp-data id of the [`State`] that tracks a scrub across monitor edges.
 fn state_id() -> Id {
     Id::unique("numeric-pointer-wrap")
 }
 
-/// Opt in only number scrubs, never object, keyframe, panel or scrollbar drags.
-pub(crate) fn track(response: &Response) {
-    if response.dragged_by(PointerButton::Primary) {
+/// Where the real pointer is after a wrapped drag ended: the next frame starts from there.
+fn restore_id() -> Id {
+    Id::unique("pointer-wrap-restore")
+}
+
+fn track_with(response: &Response, button: PointerButton, closes_undo: bool) {
+    if response.dragged_by(button) {
         let pass = response.ctx.cumulative_pass_nr();
         response.ctx.data_mut(|d| {
             let state = d.get_temp_mut_or_default::<State>(state_id());
             state.numeric = Some((response.id, pass));
+            state.middle = button == PointerButton::Middle;
+            state.closes_undo = closes_undo;
         });
     }
 }
+
+/// Opt in only number scrubs, never object, keyframe, panel or scrollbar drags.
+pub(crate) fn track(response: &Response) {
+    track_with(response, PointerButton::Primary, true);
+}
+
+/// Opt in a Composition viewer drag whose result follows the pointer's travel (move, scale,
+/// rotate, anchor, pan, camera), not one that ends where the pointer is (a drawn shape, a marquee).
+/// The gesture keeps its own Undo merge key. The web app keeps stopping at the edge.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn track_viewer(response: &Response, button: PointerButton) {
+    track_with(response, button, false);
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(crate) fn track_viewer(_response: &Response, _button: PointerButton) {}
 
 /// Keep egui's drag coordinates continuous while the visible native pointer wraps.
 /// Rebase only when the OS acknowledges a successful warp: queued events from before
 /// it must not be interpreted as another monitor-width movement. A coalesced event
 /// may include a little real movement beyond the requested destination.
+/// The button-up that ends a drag is moved onto the same line, so the drag's last step sees
+/// where the drawn result is, not where the wrapped pointer is; the next frame then moves egui's
+/// pointer back to the real one.
 /// Returns whether a numeric gesture ended, so the app can close its Undo group. `injected`:
 /// this frame carries pointer events from the control channel (an agent's `ui.drag`), whose
 /// gesture must never move the user's real cursor.
 pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -> bool {
     let lost_focus = !raw.focused || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)));
-    let (down, last_pos, modifiers) = ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers));
+    let (primary_down, middle_down, last_pos, modifiers) =
+        ctx.input(|i| (i.pointer.primary_down(), i.pointer.middle_down(), i.pointer.latest_pos(), i.modifiers));
     ctx.data_mut(|d| {
+        let restore = d.remove_temp::<Pos2>(restore_id());
         let state = d.get_temp_mut_or_default::<State>(state_id());
+        let (button, was_active, closes_undo) = (state.button(), state.numeric.is_some(), state.closes_undo);
+        let down = if state.middle { middle_down } else { primary_down };
         if lost_focus
             && down
-            && state.numeric.is_some()
+            && was_active
             && let Some(pos) = last_pos
         {
             // The OS may deliver the eventual button-up to another app. Explicitly
             // finish this scrub so focus returning cannot restart it or leave Undo merged.
-            raw.events.push(Event::PointerButton { pos: pos - state.offset, button: PointerButton::Primary, pressed: false, modifiers });
+            // It goes in as a real pointer position and is moved onto the drag line with the
+            // other events, after any warp acknowledgement in this frame has been rebased.
+            let real = raw
+                .events
+                .iter()
+                .rev()
+                .find_map(|e| match e {
+                    Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => Some(*p),
+                    _ => None,
+                })
+                .unwrap_or(pos - state.offset);
+            raw.events.push(Event::PointerButton { pos: real, button, pressed: false, modifiers });
         }
         let touch = injected || raw.events.iter().any(|e| matches!(e, Event::Touch { .. }));
-        if lost_focus
-            || touch
-            || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false) | Event::PointerButton { button: PointerButton::Primary, .. }))
-        {
-            let ended = state.numeric.is_some();
-            *state = State {
-                #[cfg(any(not(target_arch = "wasm32"), test))]
-                disabled: touch,
-                ..Default::default()
+        let mut finished = lost_focus || touch;
+        let mut real_pos = None;
+        if was_active && !touch {
+            let ends = |e: &Event| match e {
+                Event::WindowFocused(false) => true,
+                Event::PointerButton { button: b, .. } => *b == button,
+                _ => false,
             };
-            return ended;
+            // Mouse capture can report leaving the client area mid-scrub. Keep the
+            // drag's previous coordinate until its next captured movement arrives.
+            // A frame that ends the drag keeps it: the pointer did leave.
+            if !lost_focus && !raw.events.iter().any(ends) {
+                raw.events.retain(|e| !matches!(e, Event::PointerGone));
+            }
+            for event in &mut raw.events {
+                match event {
+                    Event::WindowFocused(false) => finished = true,
+                    // A new press means the release was missed: no step to finish.
+                    Event::PointerButton { button: b, pressed: true, .. } if *b == button => {
+                        finished = true;
+                        break;
+                    }
+                    // Events after the button-up in the same frame stay on the line too: the drag's
+                    // last step reads the latest of them.
+                    Event::PointerMoved(p) => {
+                        let at = *p;
+                        state.shift(p);
+                        if finished && state.offset != Vec2::ZERO {
+                            real_pos = Some(at);
+                        }
+                    }
+                    Event::PointerButton { pos, button: b, pressed, .. } => {
+                        let at = *pos;
+                        state.shift(pos);
+                        if !*pressed && *b == button {
+                            finished = true;
+                        }
+                        if finished && state.offset != Vec2::ZERO {
+                            real_pos = Some(at);
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
-        if state.numeric.is_none() {
+        // Another button pressed or released while the gesture's own button stays down (Primary
+        // during a middle-button pan) does not end it.
+        finished = finished
+            || raw.events.iter().any(|e| matches!(e, Event::WindowFocused(false)) || matches!(e, Event::PointerButton { button: b, .. } if *b == button));
+        if !finished {
+            if let Some(p) = restore
+                && !touch
+                && !raw.events.iter().any(|e| matches!(e, Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::Touch { .. }))
+            {
+                raw.events.insert(0, Event::PointerMoved(p));
+            }
             return false;
         }
-        // Mouse capture can report leaving the client area mid-scrub. Keep the
-        // drag's previous coordinate until its next captured movement arrives.
-        raw.events.retain(|e| !matches!(e, Event::PointerGone));
-        for event in &mut raw.events {
-            let p = match event {
-                Event::PointerMoved(p) | Event::PointerButton { pos: p, .. } => p,
-                _ => continue,
-            };
-            if let Some((from, to)) = state.pending
-                && p.distance_sq(to) < p.distance_sq(from)
-            {
-                state.offset += from - to;
-                state.pending = None;
-            }
-            *p += state.offset;
+        *state = State {
+            #[cfg(any(not(target_arch = "wasm32"), test))]
+            disabled: touch,
+            ..Default::default()
+        };
+        if let Some(p) = real_pos {
+            d.insert_temp(restore_id(), p);
         }
-        false
+        was_active && closes_undo
     })
 }
 
@@ -108,7 +206,8 @@ fn wrap_target(p: Pos2, bounds: Rect) -> Option<Pos2> {
 fn finish_frame(ctx: &Context, bounds: Rect, warp: impl FnOnce(Pos2) -> Option<Pos2>) {
     let state = ctx.data(|d| d.get_temp::<State>(state_id())).unwrap_or_default();
     let active = state.numeric.is_some_and(|(id, pass)| pass == ctx.cumulative_pass_nr() && ctx.is_being_dragged(id));
-    let (down, focused, virtual_pos) = ctx.input(|i| (i.pointer.primary_down(), i.focused, i.pointer.latest_pos()));
+    let button = state.button();
+    let (down, focused, virtual_pos) = ctx.input(|i| (i.pointer.button_down(button), i.focused, i.pointer.latest_pos()));
     if !active || !down || !focused {
         ctx.data_mut(|d| d.remove::<State>(state_id()));
         return;
@@ -174,7 +273,8 @@ pub(crate) fn finish_native(ctx: &Context, frame: &eframe::Frame) {
             // Remember the actual device pixel to avoid fractional-DPI drift on every wrap.
             Ok(()) => Some(pos2(target.x as f32 / ppp, target.y as f32 / ppp)),
             Err(e) => {
-                log::warn!("numeric cursor wrap is unavailable: {e}");
+                static WARNED: std::sync::Once = std::sync::Once::new();
+                WARNED.call_once(|| log::warn!("cursor wrap is unavailable: {e}"));
                 None
             }
         }

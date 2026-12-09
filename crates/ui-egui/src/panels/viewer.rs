@@ -1139,6 +1139,7 @@ fn middle_pan(app: &mut EffectcraftApp, ui: &egui::Ui, resp: &egui::Response, v:
     }
     // No left button: a stored gesture is one whose release the viewer missed.
     ui.data_mut(|d| d.remove::<Gesture>(v.gid));
+    crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Middle);
     // Movement from before the press (in its frame) is not part of the drag.
     let d = ui.input(|i| if i.pointer.button_pressed(egui::PointerButton::Middle) { egui::Vec2::ZERO } else { i.pointer.delta() });
     if d != egui::Vec2::ZERO && d.x.is_finite() && d.y.is_finite() {
@@ -1562,6 +1563,9 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
+    if gesture.as_ref().is_some_and(Gesture::follows_a_wrapped_pointer) {
+        crate::pointer_wrap::track_viewer(resp, egui::PointerButton::Primary);
+    }
     if let (Some(g), Some(pos)) = (gesture.clone(), resp.interact_pointer_pos()) {
         let map = edge_pan(app, &ctx, &g, map, pos);
         let cpt = map.to_comp(pos);
