@@ -2884,6 +2884,9 @@ fn plane_u16(p: Plane, aperture: Option<Region>) -> Result<Vec<u16>> {
     }
 }
 
+/// The frame's tags where they say something, else the container's. A set full-range flag wins:
+/// craft-video sets it on an RGB frame whose stream states no range, so a container's limited
+/// tag then does not apply.
 fn resolve_color(vui: ColorTags, container: Option<ColorInfo>) -> ColorInfo {
     let base = container.unwrap_or(ColorInfo::REC709);
     let matrix = Matrix::from_code(vui.matrix).unwrap_or(base.matrix);
