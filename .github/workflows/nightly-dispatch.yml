@@ -90,7 +90,10 @@ jobs:
           # Stage 2 admits the producer only on its commit's own SonarCloud analysis, which
           # sonarcloud.yml starts when the commit is pushed to main. Wait for the check that analysis
           # posts; a SonarCloud run that ended without one (failed, or cancelled because a newer push to
-          # main superseded it while it waited) gets 20 minutes before the wait gives up.
+          # main superseded it while it waited) gets 20 minutes before the wait gives up, unless it is re-run.
+          # Only main's analysis counts (the signer policy's exact details_url): a sonar-labelled pull
+          # request whose head is this commit posts the same app and name for its own analysis.
+          main_analysis = 'https://sonarcloud.io/dashboard?id=storytold_effectcraft&branch=main'
           checks_path = '/commits/' + source + '/check-runs?' + urllib.parse.urlencode(
               {'app_id': 12526, 'check_name': 'SonarCloud Code Analysis', 'filter': 'latest'})
           runs_path = '/actions/workflows/sonarcloud.yml/runs?' + urllib.parse.urlencode(
@@ -100,10 +103,13 @@ jobs:
           while True:
               try:
                   checks = read(checks_path).get('check_runs', [])
-                  if any(c.get('head_sha') == source and c.get('status') == 'completed' for c in checks):
+                  if any(c.get('head_sha') == source and c.get('details_url') == main_analysis and
+                         c.get('status') == 'completed' for c in checks):
                       break
                   runs = read(runs_path).get('workflow_runs', [])
-                  if runs and runs[0].get('status') == 'completed' and ended is None:
+                  if not (runs and runs[0].get('status') == 'completed'):
+                      ended = None
+                  elif ended is None:
                       ended = time.monotonic()
                       print('SonarCloud run', runs[0].get('id'), 'ended:', runs[0].get('conclusion'))
               except (urllib.error.URLError, OSError, ValueError) as error:
