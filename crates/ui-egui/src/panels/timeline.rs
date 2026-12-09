@@ -5925,12 +5925,14 @@ pub(crate) fn layer_menu(
     }
     ui.menu_button(crate::i18n::tr("Blending Mode"), |ui| {
         widgets::menu_scroll(ui, false, |ui| {
-            for m in BlendMode::ALL {
-                item(ui, m.label(), "layer.setBlendMode", json!({"layers": layers, "mode": m.label()}));
-                if m.ends_group() {
-                    ui.separator();
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                for m in BlendMode::ALL {
+                    item(ui, m.label(), "layer.setBlendMode", json!({"layers": layers, "mode": m.label()}));
+                    if m.ends_group() {
+                        ui.separator();
+                    }
                 }
-            }
+            });
         })
     });
     ui.menu_button(crate::i18n::tr("Layer Styles"), |ui| layer_styles_submenu(ui, layers, &mut item));
