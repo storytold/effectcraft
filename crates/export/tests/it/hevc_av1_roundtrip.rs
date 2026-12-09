@@ -1,4 +1,4 @@
-//! HEVC (MP4 `hvc1`) and AV1 (MP4 `av01`, WebM `V_AV1`) export, decoded back through
+//! HEVC (MP4 `hvc1`) and AV1 (MP4 `av01`, WebM `V_AV1`, MKV) export, decoded back through
 //! EffectCraft's own import path (FilmCraft's demuxers and HEVC / AV1 decoders) and — when
 //! installed — ffprobe / ffmpeg as external oracles (skipped otherwise).
 //!
@@ -10,6 +10,8 @@ use std::process::Command;
 
 use crate::support::write_tone;
 use crate::support::{H, W, check_frame, project};
+use craft_audio::opus;
+use craft_media::matroska::{self, Codec, TrackKind};
 use effectcraft_export::render_queue::{
     AudioOutput, CodecProfile, OpusApplication, OutputFormat, OutputModule, RateControlMode, RenderSettings, TimeSpan, WebmVideoCodec,
 };
@@ -230,6 +232,54 @@ fn av1_webm_with_opus() {
         assert_eq!(s, "av1|64|48|yuv420p10le|12");
     }
     ffmpeg_check(&path, Some("libdav1d"), 0.08);
+}
+
+/// The MKV entry (AV1 video + Opus audio) reopens through the Matroska demuxer as DocType
+/// `matroska`, with an AV1 video track and a stereo Opus audio track at 48 kHz whose decoded
+/// samples cover the exported project range.
+#[test]
+fn mkv_av1_opus_roundtrip() {
+    let d = out_dir("mkv-av1");
+    let wav = d.join("tone.wav");
+    write_tone(&wav, 2.0);
+    let (p, cid) = project(Some(&wav));
+    let pool = MediaPool::new();
+    let mut om = module(OutputFormat::Mkv, 0);
+    om.audio = AudioOutput::Auto;
+    om.opus_bitrate_kbps = 96;
+    let path = d.join("comp.mkv");
+    let r = run(&p, cid, &pool, &om, &path);
+    assert!(r.audio, "the project has audio");
+
+    let bytes = std::fs::read(&path).expect("read the MKV");
+    let mkv = matroska::open(bytes.as_slice()).expect("reopen the MKV");
+    assert_eq!(mkv.doc_type, "matroska");
+    let v = mkv.track_of_kind(TrackKind::Video).expect("a video track");
+    let a = mkv.track_of_kind(TrackKind::Audio).expect("an audio track");
+    assert!(matches!(mkv.tracks[v].codec, Codec::Av1 { .. }), "video codec {:?}", mkv.tracks[v].codec);
+    let Codec::Opus { head } = &mkv.tracks[a].codec else { panic!("audio codec {:?}", mkv.tracks[a].codec) };
+    let info = mkv.tracks[a].audio.as_ref().expect("the audio track's Audio element");
+    assert_eq!(info.sampling_frequency, 48_000.0);
+    assert_eq!(info.channels, 2, "the output module is stereo");
+
+    // Decode every Opus packet: the samples cover the exported range (the comp's span at
+    // 48 kHz) within the padding the encoder adds to finish its last packet. The per-channel
+    // count is the same for mono or stereo, so the channel count is checked too.
+    let mut dec = opus::Decoder::new(head).expect("OpusHead");
+    dec.set_trim_pre_skip(true);
+    assert_eq!(dec.channels(), 2);
+    let mut decoded = 0usize;
+    for i in 0..mkv.tracks[a].samples.len() {
+        let packet = mkv.read_sample(bytes.as_slice(), a, i).expect("read an Opus packet");
+        decoded += dec.decode(Some(&packet)).expect("decode an Opus packet")[0].len();
+    }
+    let comp = p.comp(cid).expect("the comp");
+    let s = RenderSettings { time_span: TimeSpan::LengthOfComp, ..Default::default() };
+    let (start, end) = s.span(comp);
+    let range = (end.to_units_floor(48_000) - start.to_units_floor(48_000)) as usize;
+    let packet = opus::Encoder::FRAME_SIZE;
+    assert!(decoded >= range, "decoded {decoded} samples, less than the {range}-sample project range");
+    assert!(decoded < range + 2 * packet, "decoded {decoded} samples, more than {range} plus two packets of padding");
 }
 
 /// Low-bitrate WebM audio goes through Opus SILK (voice) or hybrid (audio) coding and still
