@@ -823,6 +823,72 @@ fn atomic_write_does_not_follow_a_link_at_the_old_temp_name() {
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// A save through a symlink edits the file the link points to, and the link stays (#2873).
+#[cfg(unix)]
+#[test]
+fn atomic_write_through_a_symlink_replaces_the_file_it_points_to() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("atomic-through-link");
+    std::fs::create_dir_all(d.join("links")).unwrap();
+    let real = d.join("real.ecproj");
+    std::fs::write(&real, b"before").unwrap();
+    // Relative, from another folder.
+    let link = d.join("links/link.ecproj");
+    symlink("../real.ecproj", &link).unwrap();
+    atomic_write(&link, b"after").unwrap();
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink(), "the save replaced the link");
+    assert_eq!(std::fs::read(&real).unwrap(), b"after", "the file the link points to got the save");
+    // A chain ends at the same file.
+    let second = d.join("links/second.ecproj");
+    symlink("link.ecproj", &second).unwrap();
+    atomic_write(&second, b"chained").unwrap();
+    assert_eq!(std::fs::read(&real).unwrap(), b"chained");
+    assert_eq!(names(&d.join("links")), ["link.ecproj", "second.ecproj"], "no temporary file is left in the links' folder");
+    assert_eq!(names(&d), ["links", "real.ecproj"], "nor in the target's");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A link to nothing, or a loop, is an error that writes nothing (#2873).
+#[cfg(unix)]
+#[test]
+fn atomic_write_refuses_a_dangling_link_or_a_loop() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("atomic-bad-link");
+    let dangling = d.join("dangling.ecproj");
+    symlink("missing.ecproj", &dangling).unwrap();
+    assert!(atomic_write(&dangling, b"x").is_err());
+    assert!(!d.join("missing.ecproj").exists(), "nothing is created at the target");
+    let a = d.join("a.ecproj");
+    let b = d.join("b.ecproj");
+    symlink("b.ecproj", &a).unwrap();
+    symlink("a.ecproj", &b).unwrap();
+    assert!(atomic_write(&a, b"x").is_err(), "a loop is refused");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Forty links are followed (Linux's limit) and a forty-first is refused (#2873).
+#[cfg(unix)]
+#[test]
+fn atomic_write_follows_forty_links_but_not_forty_one() {
+    use std::os::unix::fs::symlink;
+
+    let d = tmp("atomic-link-chain");
+    let real = d.join("real.ecproj");
+    std::fs::write(&real, b"before").unwrap();
+    symlink("real.ecproj", d.join("l0.ecproj")).unwrap();
+    for i in 1..40 {
+        symlink(format!("l{}.ecproj", i - 1), d.join(format!("l{i}.ecproj"))).unwrap();
+    }
+    atomic_write(&d.join("l39.ecproj"), b"forty").unwrap();
+    assert_eq!(std::fs::read(&real).unwrap(), b"forty");
+    symlink("l39.ecproj", d.join("l40.ecproj")).unwrap();
+    assert!(atomic_write(&d.join("l40.ecproj"), b"forty-one").is_err(), "a forty-first link is refused");
+    assert_eq!(std::fs::read(&real).unwrap(), b"forty", "the refused save changed nothing");
+    let _ = std::fs::remove_dir_all(d);
+}
+
 struct AutosaveTestStore {
     config: DirConfig,
     fail_next: std::sync::atomic::AtomicBool,
