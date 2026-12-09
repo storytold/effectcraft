@@ -21,6 +21,15 @@ function __call(id, p) {
 function __get(kind, a) {
   return JSON.parse(__query(kind, JSON.stringify(a || {})));
 }
+// `app.preferences` keys (After Effects' section and key) → our setting, for the scripting
+// permission scripts check before writing files ("Main Pref Section v2" in newer versions).
+var __AE_PREFS = { "Pref_SCRIPTING_FILE_NETWORK_SECURITY": "scripting.allowScriptsWriteFiles" };
+function __aePref(sec, key) {
+  var s = String(sec), k = String(key);
+  if (s !== "Main Pref Section" && s !== "Main Pref Section v2") return undefined;
+  if (!Object.prototype.hasOwnProperty.call(__AE_PREFS, k)) return undefined;
+  return __call("prefs.get", { key: __AE_PREFS[k] });
+}
 function __err(msg) {
   return new Error(msg);
 }
@@ -2082,12 +2091,14 @@ var app = {
     getSetting: function (sec, key) { return __call("script.settings.get", { section: String(sec), key: String(key) }).value; },
     saveSetting: function (sec, key, v) { __call("script.settings.save", { section: String(sec), key: String(key), value: String(v) }); },
   },
+  // After Effects' preference keys that scripts read map to our settings (read-only: the
+  // save functions do nothing, so a script can't grant itself access); others read as unset.
   preferences: {
-    havePref: function () { return false; },
-    getPrefAsString: function () { return ""; },
-    getPrefAsLong: function () { return 0; },
-    getPrefAsBool: function () { return false; },
-    getPrefAsFloat: function () { return 0; },
+    havePref: function (sec, key) { return __aePref(sec, key) !== undefined; },
+    getPrefAsString: function (sec, key) { var v = __aePref(sec, key); return v === undefined ? "" : String(Number(v)); },
+    getPrefAsLong: function (sec, key) { var v = __aePref(sec, key); return v === undefined ? 0 : Number(v); },
+    getPrefAsBool: function (sec, key) { return __aePref(sec, key) === true; },
+    getPrefAsFloat: function (sec, key) { var v = __aePref(sec, key); return v === undefined ? 0 : Number(v); },
     savePrefAsString: function () {},
     savePrefAsLong: function () {},
     savePrefAsBool: function () {},

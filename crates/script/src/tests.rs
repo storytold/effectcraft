@@ -778,6 +778,26 @@ fn a_script_cannot_confirm_executing_a_file_for_itself() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Scripts that check After Effects' file-access preference before writing (as Textevo does)
+/// see the user's Allow Scripts to Write Files setting, and saving it changes nothing.
+#[test]
+fn preferences_report_the_file_access_setting() {
+    let mut s = session();
+    let read = "var p = app.preferences; [p.getPrefAsLong('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
+                p.getPrefAsBool('Main Pref Section v2', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY'), \
+                p.havePref('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY')]";
+    let off = ok(&mut s, read).result;
+    s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
+    let on = ok(&mut s, read).result;
+    assert_ne!(off, on);
+    assert_eq!(on, json!([1, true, true]));
+    // Unknown keys stay unset, and a script can't save its way to access.
+    assert_eq!(ok(&mut s, "app.preferences.havePref('Main Pref Section', 'constructor')").result, json!(false));
+    s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": false})).unwrap();
+    ok(&mut s, "app.preferences.savePrefAsLong('Main Pref Section', 'Pref_SCRIPTING_FILE_NETWORK_SECURITY', 1)");
+    assert!(!s.prefs.scripting.allow_scripts_write_files);
+}
+
 /// #590: a script can't give itself file and network access (or turn off the warning before
 /// executing files) by changing Settings ▸ Scripting & Expressions; the user still can.
 #[test]
