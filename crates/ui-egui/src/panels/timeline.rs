@@ -1824,6 +1824,76 @@ struct KeyHit<'a> {
     this_key: serde_json::Value,
 }
 
+/// Resize the outline independently of the timeline's zoom and horizontal scroll.
+fn outline_splitter(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, natural_w: f32) -> f32 {
+    use egui::accesskit::{Action, Orientation, Role};
+
+    const STEP: f32 = 20.0;
+    let available = (rect.width() - GUTTER_W - 1.0).max(0.0);
+    let min = (available * 0.4).min(280.0);
+    let max = available - (available * 0.35).min(160.0);
+    let default = natural_w.clamp(420.0, (rect.width() * 0.72).max(420.0)).clamp(min, max);
+    let width = app.ui.timeline.outline_width.filter(|w| w.is_finite()).unwrap_or(default).clamp(min, max);
+    if max == min || width < 24.0 {
+        return width;
+    }
+    let handle = Rect::from_min_size(pos2(rect.min.x + width - 24.0, rect.min.y + 10.0), vec2(24.0, 24.0));
+    let name = crate::i18n::tr("Timeline outline width");
+    let response = ui.interact(handle, egui::Id::unique("timeline-outline-splitter"), Sense::click_and_drag()).on_hover_text(name);
+    if response.hovered() || response.dragged() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    }
+    if response.clicked() || response.drag_started() {
+        response.request_focus();
+    }
+    let mut next = width + response.drag_delta().x;
+    if response.has_focus() {
+        ui.ctx().memory_mut(|m| m.set_focus_lock_filter(response.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+        ui.input_mut(|input| {
+            let right = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowRight) as f32;
+            let left = input.count_and_consume_key(egui::Modifiers::NONE, egui::Key::ArrowLeft) as f32;
+            next += (right - left) * STEP;
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::Home) {
+                next = min;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::End) {
+                next = max;
+            }
+        });
+    }
+    let (steps, set) = ui.input(|input| widgets::accesskit_range_requests(input, response.id));
+    next = (set.filter(|v| v.is_finite()).map_or(next, |v| v as f32) + steps as f32 * STEP).clamp(min, max);
+    if response.double_clicked() {
+        app.ui.timeline.outline_width = None;
+        next = default;
+    } else if next != width {
+        app.ui.timeline.outline_width = Some(next);
+    }
+    crate::a11y::role_name(&response, Role::Splitter, name);
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.set_orientation(Orientation::Vertical);
+        node.set_numeric_value(f64::from(next));
+        node.set_min_numeric_value(f64::from(min));
+        node.set_max_numeric_value(f64::from(max));
+        node.set_numeric_value_step(f64::from(STEP));
+        node.add_action(Action::Increment);
+        node.add_action(Action::Decrement);
+        node.add_action(Action::SetValue);
+    });
+    widgets::focus_outline(ui, &response, &app.tokens);
+    let cx = handle.center().x;
+    let y = handle.center().y;
+    let color = if response.hovered() || response.dragged() { app.tokens.accent } else { app.tokens.text_dim };
+    for dx in [-2.0, 2.0] {
+        ui.painter().line_segment([pos2(cx + dx, y - 6.0), pos2(cx + dx, y + 6.0)], Stroke::new(1.0, color));
+    }
+    app.auto.add("timeline.outlineSplitter", handle, "Timeline outline width");
+    if next != width {
+        ui.ctx().request_repaint();
+    }
+    next
+}
+
 /// Computes this frame's layout: zoom, scroll and the panel's regions.
 fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp: &Arc<Comp>) -> Tl {
     let t = app.tokens;
@@ -1832,15 +1902,15 @@ fn layout(app: &mut EffectcraftApp, ui: &egui::Ui, rect: Rect, cid: ItemId, comp
     let time = app.session.time();
     let fr = comp.frame_rate;
     // Geometry.
-    let header_h = 48.0;
     let ruler_h = 34.0;
     let colhdr_h = 22.0;
     let footer_h = NAV_STRIP_H + 24.0;
     let vis = Vis::of(&app.ui.timeline);
-    let left_w = (vis.fixed() + 190.0).clamp(420.0, (rect.width() * 0.72).max(420.0));
     // Columns wider than the pane scroll horizontally (Shift+wheel / trackpad over the outline,
     // or the scroll bar above the footer); the name column keeps its minimum width.
     let natural_w = vis.fixed() + 190.0;
+    let left_w = outline_splitter(app, ui, rect, natural_w);
+    let header_h = if left_w < 460.0 { 72.0 } else { 48.0 };
     let overflow = (natural_w - left_w).max(0.0);
     app.ui.timeline.outline_scroll = app.ui.timeline.outline_scroll.clamp(0.0, overflow);
     let oscroll = app.ui.timeline.outline_scroll;
@@ -2409,12 +2479,20 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
     let top = g.top;
     let tc_rect = g.tc_rect;
     let comp = g.comp.clone();
-    let sr = Rect::from_min_size(pos2(tc_rect.max.x + 14.0, top + 12.0), vec2((left_w - 420.0).clamp(120.0, 220.0), 22.0));
-    let mut search = app.ui.timeline.search.clone();
-    widgets::search_field(ui, sr, &mut search, crate::i18n::tr("Search"), &t);
-    app.ui.timeline.search = search;
-    app.auto.add("timeline.search", sr, "Search");
-    let mut bx = rect.min.x + left_w - 10.0;
+    // Give the controls a second row before they run into the timecode or splitter.
+    let compact = g.header_h > 48.0;
+    let controls_y = top + if compact { 43.0 } else { 11.0 };
+    let search_x = if compact { rect.min.x + 12.0 } else { tc_rect.max.x + 14.0 };
+    let mut bx = rect.min.x + left_w - if compact { 10.0 } else { 30.0 };
+    let min_search_width = if compact { 50.0 } else { 0.0 };
+    let search_width = (bx - 174.0 - search_x).clamp(min_search_width, 220.0).min((bx - search_x).max(0.0));
+    if search_width >= 34.0 {
+        let sr = Rect::from_min_size(pos2(search_x, controls_y + 1.0), vec2(search_width, 22.0));
+        let mut search = app.ui.timeline.search.clone();
+        widgets::search_field(ui, sr, &mut search, crate::i18n::tr("Search"), &t);
+        app.ui.timeline.search = search;
+        app.auto.add("timeline.search", sr, "Search");
+    }
     for (icon, on, id, tip) in [
         (Icon::Graph, app.ui.timeline.graph_editor, "graph", "Graph Editor"),
         (Icon::MotionBlur, comp.enable_motion_blur, "motionBlur", "Enables Motion Blur for all layers with the Motion Blur switch set"),
@@ -2423,7 +2501,10 @@ fn header_search_and_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &T
         (Icon::Draft3D, comp.draft_3d, "draft3d", "Draft 3D"),
         (Icon::Flowchart, false, "flowchart", "Composition Mini-Flowchart"),
     ] {
-        let r = Rect::from_min_size(pos2(bx - 24.0, top + 11.0), vec2(24.0, 24.0));
+        let r = Rect::from_min_size(pos2(bx - 24.0, controls_y), vec2(24.0, 24.0));
+        if r.min.x < search_x + search_width + 6.0 {
+            break;
+        }
         let resp = widgets::icon_button(ui, r, icon, on, &t, egui::Id::unique(("tl-sw", id))).on_hover_text(tip);
         app.auto.add(&format!("timeline.switch.{id}"), r, tip);
         if resp.clicked() {
