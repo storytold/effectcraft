@@ -346,3 +346,119 @@ fn num(v: f64) -> String {
     let s = s.trim_end_matches('0').trim_end_matches('.');
     if s == "-0" { "0".into() } else { s.into() }
 }
+
+// ---------------------------------------------------------------- reading it back
+
+/// One block of keyframe text: a property's header line and its rows.
+pub struct Block {
+    /// The header line, as [`text`] writes it (`Transform\tPosition`).
+    pub header: String,
+    /// Each row: its comp frame (`None` for a static value) and numbers.
+    pub rows: Vec<(Option<f64>, Vec<f64>)>,
+}
+
+/// Whether `text` is After Effects keyframe text (`Adobe After Effects … Keyframe Data`).
+pub fn is_keyframe_text(text: &str) -> bool {
+    text.lines().next().is_some_and(|l| l.starts_with("Adobe After Effects") && l.contains("Keyframe Data"))
+}
+
+/// After Effects keyframe text as its frame rate (`Units Per Second`, when written) and blocks.
+/// `None` when `text` is not keyframe text.
+pub fn parse(text: &str) -> Option<(Option<f64>, Vec<Block>)> {
+    if !is_keyframe_text(text) {
+        return None;
+    }
+    let mut fps = None;
+    let mut blocks: Vec<Block> = Vec::new();
+    let mut current: Option<Block> = None;
+    for line in text.lines().skip(1) {
+        if line.starts_with("End of Keyframe Data") {
+            break;
+        }
+        if line.trim().is_empty() {
+            blocks.extend(current.take());
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("\tUnits Per Second\t") {
+            fps = rest.trim().parse().ok();
+            continue;
+        }
+        if let Some(body) = line.strip_prefix('\t') {
+            let Some(b) = current.as_mut() else { continue };
+            let mut fields = body.split('\t');
+            let frame = fields.next().unwrap_or("").trim();
+            if frame == "Frame" {
+                continue;
+            }
+            let frame = if frame.is_empty() { None } else { frame.parse::<f64>().ok() };
+            let mut nums = Vec::new();
+            let mut ok = true;
+            for f in fields {
+                if f.trim().is_empty() {
+                    continue;
+                }
+                match f.trim().parse::<f64>() {
+                    Ok(v) => nums.push(v),
+                    Err(_) => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok && (frame.is_some() || !nums.is_empty()) {
+                b.rows.push((frame, nums));
+            }
+            continue;
+        }
+        // `Layer` heads the blocks; anything else that isn't indented is a property's header.
+        if line.trim() == "Layer" {
+            continue;
+        }
+        blocks.extend(current.take());
+        current = Some(Block { header: line.trim_end().to_string(), rows: Vec::new() });
+    }
+    blocks.extend(current);
+    blocks.retain(|b| !b.rows.is_empty());
+    Some((fps, blocks))
+}
+
+/// A property of a layer that keyframe text can name.
+pub struct Target {
+    /// The header line [`text`] writes for it.
+    pub header: String,
+    pub uid: Uid,
+    values: Values,
+}
+
+impl Target {
+    /// The value a pasted row of `nums` gives property `pr`.
+    pub fn value(&self, pr: &Property, nums: &[f64]) -> effectcraft_keyframe::Value {
+        pr.value.with_components(&self.values.unrow(nums))
+    }
+}
+
+/// The layer's properties keyframe text can set, with the header each is written under.
+pub fn targets(layer: &Layer) -> Vec<Target> {
+    let mut out = vec![];
+    layer.props.walk("", &mut |_, pr| {
+        if let Some(ch) = channel(layer, pr).filter(|ch| !ch.labels.is_empty()) {
+            out.push(Target { header: ch.header, uid: pr.uid, values: ch.values });
+        }
+    });
+    out
+}
+
+impl Values {
+    /// A pasted row's numbers as the components of a value: the inverse of [`row`](Self::row).
+    fn unrow(self, v: &[f64]) -> Vec<f64> {
+        match self {
+            Values::Plain | Values::Flat(_) => v.to_vec(),
+            Values::Argb => match v {
+                [a, r, g, b, ..] => vec![r / 255.0, g / 255.0, b / 255.0, a / 255.0],
+                _ => v.to_vec(),
+            },
+            Values::OneBased => v.iter().map(|c| c - 1.0).collect(),
+            Values::Scale(s) => v.iter().map(|c| c / s).collect(),
+        }
+    }
+}

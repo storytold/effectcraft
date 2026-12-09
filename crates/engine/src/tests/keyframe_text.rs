@@ -506,3 +506,58 @@ fn widened_effect_ranges_keep_their_keyframe_text_units() {
         }
     }
 }
+
+/// Copied keyframe text pastes back onto the same properties, at the same times.
+#[test]
+fn pasted_keyframe_text_restores_the_copied_keys() {
+    let (mut a, la) = session();
+    for (n, v) in [(2, [960.0, 540.0]), (9, [1100.0, 500.0])] {
+        let t = frame(&a, n);
+        add_key(&mut a, la, "transform/position", t, json!(v));
+    }
+    let pos = uid(&a, la, "transform/position");
+    a.state.selected_keys = [frame(&a, 2), frame(&a, 9)].map(|time| KeyRef { layer: la, prop: pos, time }).to_vec();
+    a.execute("keys.copy", json!({})).unwrap();
+    let text = a.state.keyframe_text.clone().unwrap();
+
+    let (mut b, lb) = session();
+    b.state.selected_layers = vec![lb];
+    let r = b.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 2);
+    let p = b.active_comp().unwrap().layer(lb).unwrap().props.prop("transform/position").unwrap().clone();
+    assert_eq!(p.keys.iter().map(|k| k.time).collect::<Vec<_>>(), [frame(&b, 2), frame(&b, 9)]);
+    assert_eq!(p.keys[0].value, effectcraft_keyframe::Value::Vec3([960.0, 540.0, 0.0]));
+}
+
+/// Pasted After Effects text uses its own frame rate, sets static rows, and names what it could not match.
+#[test]
+fn pasted_keyframe_text_reads_after_effects_text() {
+    let (mut s, l) = session();
+    s.state.selected_layers = vec![l];
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\n\tUnits Per Second\t24\n\nLayer\n\
+                Transform\tPosition\n\tFrame\tX pixels\tY pixels\tZ pixels\t\n\t24\t100\t200\t0\t\n\n\
+                Transform\tOpacity\n\tFrame\tpercent\t\n\t\t50\t\n\n\
+                Unknown\tThing\n\tFrame\tX\t\n\t0\t1\t\n\nEnd of Keyframe Data\n";
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 2);
+    assert_eq!(r["unmatched"], json!(["Unknown\tThing"]));
+    let layer = s.active_comp().unwrap().layer(l).unwrap();
+    let pos = layer.props.prop("transform/position").unwrap();
+    assert_eq!(pos.keys.len(), 1);
+    // 24 frames at the text's 24 fps is 1 s of comp time, on the nearest frame of this 23.976 fps comp.
+    assert_eq!(pos.keys[0].time, Tick(s.active_comp().unwrap().frame_rate.frame_duration().0 * 24));
+    let op = layer.props.prop("transform/opacity").unwrap();
+    assert!(op.keys.is_empty(), "a static row sets the value");
+    assert_eq!(op.value, effectcraft_keyframe::Value::Scalar(50.0));
+}
+
+/// Text that is not keyframe data is refused, and so is a paste with no layer selected.
+#[test]
+fn pasted_text_that_is_not_keyframe_data_is_refused() {
+    let (mut s, _) = session();
+    assert!(s.execute_checked("edit.pasteKeyframeText", json!({"text": "hello"})).is_err());
+    assert!(s.execute_checked("edit.pasteKeyframeText", json!({})).is_err());
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\nEnd of Keyframe Data\n";
+    s.state.selected_layers.clear();
+    assert!(s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).is_err(), "no layer selected");
+}
