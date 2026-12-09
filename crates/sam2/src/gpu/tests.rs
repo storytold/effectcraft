@@ -664,12 +664,36 @@ fn the_gpu_sigmoid_holds_for_large_values() {
 /// them against themselves at least) fits this adapter's buffer limits; says so when it does not, so the caller skips.
 pub(crate) fn attention_scores_fit(g: &Gpu, memory_rows: usize) -> bool {
     let bytes = (4096 * memory_rows.max(4096) * 4) as u64;
+    test_buffer_fits(g, bytes, "attention scores")
+}
+
+/// A Tiny model's largest encoder buffer is the first pooled block's QKV. Its keys and values
+/// use the full patch grid at the second stage's 192 channels.
+pub(crate) fn tiny_encoder_fits(g: &Gpu) -> bool {
+    let tokens = (crate::prompt::INPUT_SIZE / 4).pow(2);
+    test_buffer_fits(g, (tokens * 192 * 3 * 4) as u64, "Tiny encoder's QKV")
+}
+
+fn test_buffer_fits(g: &Gpu, bytes: u64, name: &str) -> bool {
     let limits = g.device.limits();
     let fits = bytes <= limits.max_storage_buffer_binding_size && bytes <= limits.max_buffer_size;
     if !fits {
-        eprintln!("skipped: the {} MiB attention scores are over this GPU's buffer limits", bytes >> 20);
+        eprintln!("skipped: the {name} buffer ({} MiB) exceeds this GPU's limits", bytes >> 20);
     }
     fits
+}
+
+#[test]
+fn an_abandoned_gpu_job_does_not_run_on_the_next_submit() {
+    let Some(g) = gpu() else { return };
+    let src = g.upload(&[7.0]);
+    let dest = g.zeros(1).unwrap();
+    {
+        let _turn = g.exclusive();
+        g.ew((&src, 0), None, (&dest, 0), 1, Post::None).unwrap();
+    }
+    let _turn = g.exclusive();
+    assert_eq!(g.download(&dest).unwrap(), [0.0]);
 }
 
 /// A memory's occlusion embedding and bfloat16 rounding on the GPU equal [`crate::memory::MemoryEncoder::finish`]

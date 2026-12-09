@@ -94,8 +94,9 @@ measured for the others; Base+ and Large also warn when no GPU was found (they t
 The list carries `recommended` and `hint` per model (`roto.models`).
 
 ### Half-precision weights (optional)
-`EFFECTCRAFT_SAM2_F16=1` keeps the weight matrices on the GPU as half precision, halving their memory (Large: about
-900 MB to 450 MB). It is off by default: the video logit error against PyTorch grows from about 0.003 to 0.06 (Tiny)
+`EFFECTCRAFT_SAM2_F16=1` stores eligible GPU weight matrices as half precision. The GPU mask decoder's weights
+remain f32. Before the decoder moved to the GPU, measured weight storage for Large fell from about 900 MB to 450 MB.
+It is off by default: the video logit error against PyTorch grows from about 0.003 to 0.06 (Tiny)
 and 0.12 (Large) with the same masks, and the speed gain is under 10% (Large encode 0.72 s to 0.66 s).
 
 ### What stays on the CPU
@@ -114,7 +115,7 @@ still resized to 1024 × 1024 and normalised on the CPU (`preprocess`): the trac
 than the resized frame that is uploaded now.
 
 Before the decoder moved, it took about 110 ms of a tracked frame on the CPU (attention layers 42 ms, the two upscaling
-convolutions 50 ms), more than half of a GPU frame once the encoder and the memory attention had become fast.
+convolutions 50 ms) in the measurements below.
 
 Every size was checked stage by stage against PyTorch (patch embedding, each Hiera block, neck, prompt encoder,
 decoder, memory encoder, memory attention) and on a whole clip forward and backward, on the CPU and the GPU: the video
@@ -185,7 +186,8 @@ session, and `roto.status` reports `tracker.device` (the GPU's name, or `CPU`).
 The GPU column was measured while the decoder still ran on the CPU; it now runs on the GPU too (see
 [What stays on the CPU](#what-stays-on-the-cpu)). On an RTX 5090 (Vulkan) with a synthetic Tiny checkpoint (median of 7
 rounds), that took a tracked frame from 141 ms to 37 ms with one memory frame and from 170 ms to 66 ms with seven, and a
-click on a 1080p frame from 69 ms to 9 ms; the decoder alone went from about 57 ms to 4 ms.
+click on a 1080p frame from 69 ms to 9 ms. In a separate five-round profile, the best decoder-only time went from about
+57 ms to 4 ms.
 A 300-frame clip takes about 21 minutes on the CPU. The CPU numbers came down from 3.4 s per encode at the start of the speed
 work (parallel GELU and bias add, cached position encodings, pooling without permutes); chunking the attention queries was
 tried and did not help. The GPU kernels (`crates/sam2/src/gpu`) are tested against CPU definitions and PyTorch: the

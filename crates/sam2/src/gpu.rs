@@ -79,6 +79,18 @@ pub struct Gpu {
     adapter: String,
 }
 
+/// Exclusive access to the shared command encoder. Unsubmitted work is dropped at the end of the job.
+pub struct GpuTurn<'a> {
+    gpu: &'a Gpu,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for GpuTurn<'_> {
+    fn drop(&mut self) {
+        drop(self.gpu.encoder.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
+}
+
 fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
     let mut out = [0u32; PARAM_WORDS];
     for (o, x) in out.iter_mut().zip(v) {
@@ -173,8 +185,8 @@ impl Gpu {
 
     /// One GPU pass at a time: a caller holds this while it queues, flushes and reads back a whole job, so
     /// two threads never interleave their dispatches in one command stream.
-    pub fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn exclusive(&self) -> GpuTurn<'_> {
+        GpuTurn { gpu: self, _lock: self.turn.lock().unwrap_or_else(PoisonError::into_inner) }
     }
 
     pub fn adapter_name(&self) -> &str {

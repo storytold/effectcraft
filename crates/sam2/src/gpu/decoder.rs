@@ -293,8 +293,9 @@ impl GpuDecoder {
         Ok(out)
     }
 
-    /// Queue the decoder: `image` is the embedding `[g * g, 256]` (with the no-memory embedding already added when
-    /// there is no memory), `sparse` the prompt's tokens (`n * 256` values), `s0` and `s1` the skip features
+    /// Queue the decoder: `image` is the embedding `[g * g, 256]` selected by the caller. Clicks
+    /// add the no-memory embedding, tracking applies memory attention, and mask prompts use the
+    /// encoder's raw features. `sparse` is the prompt's tokens (`n * 256` values), `s0` and `s1` the skip features
     /// (channels-last `[4g, 4g, 32]` and `[2g, 2g, 64]`). Returns the four masks `[4, 16 g g]` and the heads
     /// `[iou (4), object score (1), mask tokens (4 x 256)]`, both on the GPU. Nothing is submitted.
     pub fn queue(&self, image: &Buf, dense: Dense<'_>, sparse: &[f32], s0: &Buf, s1: &Buf) -> Result<(Buf, Buf)> {
