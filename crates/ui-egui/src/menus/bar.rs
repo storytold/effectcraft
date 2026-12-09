@@ -305,7 +305,11 @@ fn menu_entry(app: &EffectcraftApp, ui: &mut egui::Ui, e: &MenuEntry) -> egui::R
         return out.response;
     }
     let mut b = egui::Button::new((check, label));
-    if let Some(s) = entry_shortcut(app, e) {
+    let shortcut = entry_shortcut(app, e).or_else(|| {
+        // Display the context-sensitive marker key without registering a second native accelerator.
+        (e.command == "layer.addMarker").then(|| app.session.shortcuts().shortcut_of("comp.addMarker", &Value::Null).map(str::to_owned)).flatten()
+    });
+    if let Some(s) = shortcut {
         b = b.shortcut_text(shortcut_text(&s));
     }
     ui.add_enabled(enabled, b)

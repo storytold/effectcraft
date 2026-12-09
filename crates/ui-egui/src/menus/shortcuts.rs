@@ -435,19 +435,17 @@ fn numpad_star_marker(app: &mut EffectcraftApp, ctx: &egui::Context) {
         return;
     }
     let bound = app.session.shortcuts().bindings().into_iter().find(|(k, _)| *k == "Num*").map(|(_, b)| (b.command.clone(), b.params.clone()));
-    // As in After Effects, it marks the selected layers; only with none selected does it add
-    // a composition marker (#976).
-    let bound =
-        bound.map(
-            |(id, params)| {
-                if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { ("layer.addMarker".to_owned(), params) } else { (id, params) }
-            },
-        );
-    if let Some((id, params)) = bound
-        && let Err(e) = invoke(app, ctx, &id, if params.is_null() { json!({}) } else { params })
-    {
-        app.ui.status = e;
+    if let Some((id, params)) = bound {
+        let target = marker_shortcut_target(app, &id);
+        if let Err(e) = invoke(app, ctx, target, if params.is_null() { json!({}) } else { params }) {
+            app.ui.status = e;
+        }
     }
+}
+
+/// Marker keys mark selected layers first, or the composition with no layer selection.
+fn marker_shortcut_target<'a>(app: &EffectcraftApp, id: &'a str) -> &'a str {
+    if id == "comp.addMarker" && !app.session.state.selected_layers.is_empty() { "layer.addMarker" } else { id }
 }
 
 /// Panels that handle Enter themselves (rename, apply, open the row).
@@ -573,7 +571,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, tab_only
             {
                 ctx.data_mut(|d| d.insert_temp(system_paste_id(), t.clone()));
             }
-            if let Err(e) = invoke(app, ctx, &id, params) {
+            let target = marker_shortcut_target(app, &id);
+            if let Err(e) = invoke(app, ctx, target, params) {
                 app.ui.status = e;
             }
             ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
