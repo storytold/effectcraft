@@ -131,11 +131,14 @@ pub(crate) fn prepare_input(ctx: &Context, raw: &mut RawInput, injected: bool) -
             for event in &mut raw.events {
                 match event {
                     Event::WindowFocused(false) => finished = true,
-                    // A new press means the release was missed: no step to finish.
+                    // The new gesture starts at the real pointer, even if its press
+                    // arrives in the same frame as the old gesture's release.
                     Event::PointerButton { button: b, pressed: true, .. } if *b == button => {
+                        real_pos = None;
                         finished = true;
                         break;
                     }
+                    Event::PointerGone if finished => real_pos = None,
                     // Events after the button-up in the same frame stay on the line too: the drag's
                     // last step reads the latest of them.
                     Event::PointerMoved(p) => {

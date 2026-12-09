@@ -356,6 +356,25 @@ fn letting_go_after_a_wrap_ends_where_the_drag_was_drawn_and_hands_back_the_real
     assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), Some(target), "the next frame starts from the real pointer");
 }
 
+#[test]
+fn release_does_not_restore_a_pointer_outdated_by_a_new_press_or_departure() {
+    let press = pos2(345.0, 120.0);
+    for (event, expected) in [
+        (Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }, Some(press)),
+        (Event::PointerGone, None),
+    ] {
+        let mut s = Scrub::new();
+        s.begin();
+        s.move_to(pos2(799.0, 108.0));
+        let target = *s.warps.last().unwrap();
+        s.move_to(target);
+        s.frame(vec![Event::PointerButton { pos: target, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }, event], true);
+        assert_eq!(s.ctx.data(|d| d.get_temp::<Pos2>(restore_id())), None);
+        s.frame(vec![], true);
+        assert_eq!(s.ctx.input(|i| i.pointer.latest_pos()), expected);
+    }
+}
+
 /// The real app, one frame at a time, with the hooks the desktop frame loop runs around egui.
 struct AppRig {
     app: crate::EffectcraftApp,
