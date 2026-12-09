@@ -679,6 +679,24 @@ fn security_gate_for_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #816, #1893: `Folder.userData`, `temp`, `myDocuments` and `desktop` are the platform's folders,
+/// so scripts that build their paths from them (`Folder.userData.absoluteURI + "/Tool/…"`) start
+/// instead of failing on `null` or `undefined`.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn special_folders_are_the_platform_folders() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        "var r = []; ['userData', 'temp', 'myDocuments', 'desktop'].forEach(function (k) { var f = Folder[k]; r.push(f instanceof Folder ? f.fsName : String(f)); }); r",
+    );
+    let paths: Vec<String> = serde_json::from_value(o.result).unwrap();
+    assert!(paths.iter().all(|p| std::path::Path::new(p).is_absolute()), "{paths:?}");
+    assert!(std::path::Path::new(&paths[1]).is_dir(), "Folder.temp {:?} is not a folder", paths[1]);
+    let o = ok(&mut s, "var f = new File(Folder.userData.absoluteURI + '/Tool/preset.bin'); f.parent.parent.fsName");
+    assert_eq!(o.result, json!(paths[0]));
+}
+
 #[test]
 fn save_frame_to_png_writes_behind_the_file_gate() {
     let dir = std::env::temp_dir().join(format!("ec-save-frame-{}", std::process::id()));

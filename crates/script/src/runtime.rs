@@ -256,6 +256,7 @@ fn native_query(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<Js
             "allowFiles": act.session.prefs.scripting.allow_scripts_write_files,
             "projectDir": project_dir(&act.session),
         })),
+        "folders" => Ok(special_folders()),
         _ => crate::model::query(&mut act.session, &kind, &a),
     });
     match r {
@@ -357,6 +358,39 @@ fn native_task(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 pub(crate) fn project_dir(s: &Session) -> Option<String> {
     let p = s.path.as_deref()?;
     std::path::Path::new(p).parent().map(|d| d.to_string_lossy().to_string())
+}
+
+/// The paths of `Folder.userData`, `Folder.temp`, `Folder.myDocuments` and `Folder.desktop`, as
+/// Adobe's JavaScript Tools Guide describes them: the current user's application data folder
+/// (`%APPDATA%`; `~/Library/Application Support`; `$XDG_DATA_HOME` or `~/.local/share` elsewhere),
+/// the temporary folder, and the Documents and Desktop folders in the home folder. A folder whose
+/// platform location is unknown (no home folder) is missing, so the script gets `null`. These are
+/// only paths: reading and writing in them still follow the scripts' file gate.
+#[cfg(not(target_arch = "wasm32"))]
+fn special_folders() -> serde_json::Value {
+    use std::path::PathBuf;
+    let env = |k: &str| std::env::var_os(k).map(PathBuf::from).filter(|p| p.is_absolute());
+    let home = if cfg!(windows) { env("USERPROFILE") } else { env("HOME") };
+    let user_data = if cfg!(windows) {
+        env("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        home.as_ref().map(|h| h.join("Library").join("Application Support"))
+    } else {
+        env("XDG_DATA_HOME").or_else(|| home.as_ref().map(|h| h.join(".local").join("share")))
+    };
+    let text = |p: Option<PathBuf>| p.map(|p| p.to_string_lossy().into_owned());
+    json!({
+        "userData": text(user_data),
+        "temp": text(Some(std::env::temp_dir()).filter(|p| p.is_absolute())),
+        "myDocuments": text(home.as_ref().map(|h| h.join("Documents"))),
+        "desktop": text(home.map(|h| h.join("Desktop"))),
+    })
+}
+
+/// The web has no file system: no special folders.
+#[cfg(target_arch = "wasm32")]
+fn special_folders() -> serde_json::Value {
+    json!({})
 }
 
 /// Lexically normalized absolute path (`a/./b/../c` → `a/c`).
