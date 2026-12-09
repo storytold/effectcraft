@@ -2,6 +2,7 @@ use crate::support::settle;
 use effectcraft_engine::Session;
 use effectcraft_engine::render::three_d::View3D;
 use effectcraft_ui_egui::EffectcraftApp;
+use effectcraft_ui_egui::state::Tool;
 use egui_kittest::Harness;
 use serde_json::json;
 
@@ -270,4 +271,283 @@ fn a_gizmo_arrow_wins_over_the_box_handle_under_it() {
     assert_eq!(transform(&mut h, solid, "scale"), vec![100.0, 100.0, 100.0], "not scaled");
     assert!((p1[0] - p0[0] - 30.0).abs() < 1e-6, "moved 30 px along x: {p0:?} -> {p1:?}");
     assert_eq!(&p1[1..], &p0[1..]);
+}
+
+/// In [`drag_with_keys`]' key list: in the input the button's press arrives in, before the press.
+const BEFORE_BUTTON: usize = usize::MAX - 1;
+/// In [`drag_with_keys`]' key list: in the input the button's press arrives in, after the press.
+const AFTER_BUTTON: usize = usize::MAX;
+
+/// Drags with the primary button from `from` to `to` in eight moves, one frame each. Each
+/// `(move, key, down)` presses or lets go of `key` in that move's frame (0: a frame before the
+/// button goes down; [`BEFORE_BUTTON`] and [`AFTER_BUTTON`]: the input the button's press arrives
+/// in), in list order. Keys still down are let go after the release.
+fn drag_with_keys(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2, keys: &[(usize, egui::Key, bool)]) {
+    drag_with_keys_and(h, from, to, keys, egui::Modifiers::NONE);
+}
+
+/// [`drag_with_keys`] with `mods` held from the first key press until all keys are let go.
+fn drag_with_keys_and(h: &mut Harness<'_, EffectcraftApp>, from: egui::Pos2, to: egui::Pos2, keys: &[(usize, egui::Key, bool)], mods: egui::Modifiers) {
+    let key = |key: egui::Key, pressed: bool| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: mods };
+    // The keys of `step`, added to the frame being put together.
+    let push_keys = |h: &mut Harness<'_, EffectcraftApp>, step: usize| {
+        for &(_, k, down) in keys.iter().filter(|k| k.0 == step) {
+            if down && mods != egui::Modifiers::NONE {
+                h.input_mut().events.push(egui::Event::ModifiersChanged(mods));
+            }
+            h.input_mut().events.push(key(k, down));
+        }
+    };
+    // One frame with `first` and the keys of `step`.
+    let frame = |h: &mut Harness<'_, EffectcraftApp>, first: egui::Event, step: usize| {
+        h.input_mut().events.push(first);
+        push_keys(h, step);
+        h.step();
+    };
+    frame(h, egui::Event::PointerMoved(from), 0);
+    push_keys(h, BEFORE_BUTTON);
+    frame(h, egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE }, AFTER_BUTTON);
+    for k in 1..=8 {
+        frame(h, egui::Event::PointerMoved(from + (to - from) * (k as f32 / 8.0)), k);
+    }
+    h.input_mut().events.push(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    let mut held: Vec<egui::Key> = Vec::new();
+    for &(_, k, down) in keys {
+        held.retain(|x| *x != k);
+        if down {
+            held.push(k);
+        }
+    }
+    for k in held {
+        h.input_mut().events.push(key(k, false));
+    }
+    h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(3);
+}
+
+/// X, Y or Z pressed during a layer drag in a 3D comp keeps the drag on the axis the gizmo arrow
+/// of that colour shows, and runs no shortcut (Y would pick the Pan Behind tool, Z the Zoom
+/// tool). The layer is turned a quarter turn, so its own X arrow points down the world's Y and
+/// its Y arrow along the world's -X.
+#[test]
+fn an_axis_key_pressed_during_a_layer_drag_keeps_it_on_that_arrow_s_axis() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("prop.set", json!({"layer": solid, "path": "transform/rotation", "value": 90.0})).unwrap();
+    settle(&mut h);
+    let a = centre(&h, &format!("viewer.anchor.{solid}"));
+    assert!(centre(&h, &format!("viewer.gizmo.{solid}.x")).y > a.y + 20.0, "the X arrow points down the screen");
+    for (key, moved) in [(egui::Key::X, 1), (egui::Key::Y, 0), (egui::Key::Z, 2)] {
+        settle(&mut h);
+        // Pressed on the layer away from its anchor point and arrows.
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = transform(&mut h, solid, "position");
+        let tool = h.state().ui.tool;
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, key, true)]);
+        let p1 = transform(&mut h, solid, "position");
+        for i in 0..3 {
+            if i == moved {
+                assert!((p1[i] - p0[i]).abs() > 1.0, "{key:?} moved the layer along world axis {i}: {p0:?} -> {p1:?}");
+            } else {
+                assert!((p1[i] - p0[i]).abs() < 1e-6, "{key:?} left world axis {i} alone: {p0:?} -> {p1:?}");
+            }
+        }
+        // X's shortcut picks no tool, so only Y's and Z's show here.
+        if key != egui::Key::X {
+            assert_eq!(h.state().ui.tool, tool, "{key:?} ran no shortcut during the drag");
+        }
+    }
+}
+
+/// The input of the frame a layer drag starts in can bring the pointer's move past the drag
+/// distance and then an axis key. The key keeps that drag on its axis too and runs no shortcut (Y
+/// would pick the Pan Behind tool, whose drag moves the anchor point instead). Breaks if the
+/// shortcuts look for a running layer drag before the viewer has started it in that frame.
+#[test]
+fn an_axis_key_that_arrives_after_the_move_that_starts_the_drag_keeps_it_on_its_axis() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    for (key, moved) in [(egui::Key::Y, 1), (egui::Key::Z, 2)] {
+        h.state_mut().ui.tool = Tool::Selection;
+        settle(&mut h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let (p0, a0) = (transform(&mut h, solid, "position"), transform(&mut h, solid, "anchor"));
+        // The first of the eight moves (12 points) is past the drag distance: the drag starts in
+        // its frame, whose input then has the key.
+        drag_with_keys(&mut h, from, from + egui::vec2(80.0, 50.0), &[(1, key, true)]);
+        assert_eq!(h.state().ui.tool, Tool::Selection, "{key:?} ran no shortcut in the drag's first frame");
+        assert_eq!(transform(&mut h, solid, "anchor"), a0, "{key:?}: the anchor point stays");
+        let p1 = transform(&mut h, solid, "position");
+        for i in 0..3 {
+            if i == moved {
+                assert!((p1[i] - p0[i]).abs() > 1.0, "{key:?} moved the layer along world axis {i}: {p0:?} -> {p1:?}");
+            } else {
+                assert!((p1[i] - p0[i]).abs() < 1e-6, "{key:?} left world axis {i} alone: {p0:?} -> {p1:?}");
+            }
+        }
+    }
+}
+
+/// Y pressed while the button is held still on a layer, so no drag starts, still picks its tool:
+/// a key held back until the viewer has had its frame runs its shortcut then. Breaks if a key held
+/// back that way is dropped.
+#[test]
+fn an_axis_key_with_the_button_held_still_runs_its_shortcut() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    settle(&mut h);
+    let at = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    h.event(egui::Event::PointerMoved(at));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y picked its tool with the button held");
+    h.event(egui::Event::Key { key: egui::Key::Y, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE });
+    h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.step();
+}
+
+/// In a comp with no 3D layer, X, Y and Z pressed during a layer drag do what they do outside a
+/// drag: the drag stays free and the key's shortcut runs.
+#[test]
+fn in_a_2d_comp_x_y_and_z_during_a_layer_drag_keep_their_shortcuts() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    h.state_mut().session.execute("layer.setSwitch", json!({"layer": solid, "switch": "threeD", "value": false})).unwrap();
+    assert!(!h.state().session.active_comp().is_some_and(|c| c.has_3d()), "a 2D comp");
+    for (key, tool) in [(egui::Key::X, Tool::Selection), (egui::Key::Y, Tool::PanBehind), (egui::Key::Z, Tool::Zoom)] {
+        h.state_mut().ui.tool = Tool::Selection;
+        settle(&mut h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = transform(&mut h, solid, "position");
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, key, true)]);
+        let p1 = transform(&mut h, solid, "position");
+        assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "{key:?}: a free drag: {p0:?} -> {p1:?}");
+        assert_eq!(h.state().ui.tool, tool, "{key:?}: the key's shortcut ran");
+    }
+}
+
+/// A key held since before the press is no axis key (it may be held for something else): the
+/// drag stays free. Let go and pressed again during the drag, even within one frame, it keeps the
+/// drag on its axis.
+#[test]
+fn an_axis_key_held_before_the_press_leaves_the_drag_free_until_pressed_again() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    let p0 = transform(&mut h, solid, "position");
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(0, egui::Key::X, true)]);
+    let p1 = transform(&mut h, solid, "position");
+    assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0, "a free drag: {p0:?} -> {p1:?}");
+
+    settle(&mut h);
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    // Let go and pressed again in one frame: the key is down at the end of every frame.
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(0, egui::Key::X, true), (4, egui::Key::X, false), (4, egui::Key::X, true)]);
+    let p2 = transform(&mut h, solid, "position");
+    assert!((p2[0] - p1[0]).abs() > 1.0, "moved along X: {p1:?} -> {p2:?}");
+    assert_eq!(&p2[1..], &p1[1..], "on X once pressed again");
+}
+
+/// When the button's press and a key's press arrive between two frames, their order decides. A
+/// key that went down before the button is held from before the press: the drag stays free. A key
+/// pressed after the button was pressed during the press: it keeps the drag on its axis. (The UI
+/// runtime gives a frame nothing after its first pointer press, so that key leads the next frame.)
+#[test]
+fn a_key_that_arrives_with_the_button_is_held_from_before_the_press_only_if_it_went_down_first() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    // How far a drag with `keys` moved the layer along each world axis.
+    let mut moved = |keys: &[(usize, egui::Key, bool)]| {
+        settle(&mut h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = transform(&mut h, solid, "position");
+        drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), keys);
+        let p1 = transform(&mut h, solid, "position");
+        [p1[0] - p0[0], p1[1] - p0[1], p1[2] - p0[2]]
+    };
+    let d = moved(&[(BEFORE_BUTTON, egui::Key::X, true)]);
+    assert!(d[0].abs() > 1.0 && d[1].abs() > 1.0, "X down before the button: a free drag: {d:?}");
+    let d = moved(&[(AFTER_BUTTON, egui::Key::X, true)]);
+    assert!(d[0].abs() > 1.0 && d[1] == 0.0 && d[2] == 0.0, "X pressed after the button: on X only: {d:?}");
+}
+
+/// A drag started on a gizmo arrow stays on that arrow's axis: X, Y and Z pressed during it are no
+/// axis keys and run their shortcuts as they do outside a drag (Y picks the Pan Behind tool).
+#[test]
+fn a_drag_started_on_an_arrow_stays_on_it_and_the_keys_keep_their_shortcuts() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let x = centre(&h, &format!("viewer.gizmo.{solid}.x"));
+    let p0 = transform(&mut h, solid, "position");
+    drag_with_keys(&mut h, x, x + egui::vec2(80.0, 50.0), &[(4, egui::Key::Y, true)]);
+    let p1 = transform(&mut h, solid, "position");
+    assert!(p1[0] - p0[0] > 10.0, "moved along the X arrow: {p0:?} -> {p1:?}");
+    assert_eq!(&p1[1..], &p0[1..], "only along the X arrow");
+    assert_eq!(h.state().ui.tool, Tool::PanBehind, "Y ran its shortcut");
+}
+
+/// With Cmd, Ctrl or Alt held, X, Y and Z are no axis keys during a layer drag in a 3D comp: the
+/// drag stays free and the chord runs its shortcut (Cmd+Alt+Y adds an adjustment layer).
+#[test]
+fn with_cmd_ctrl_or_alt_the_axis_keys_stay_shortcuts_during_a_layer_drag() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let mac = cfg!(target_os = "macos");
+    let cmd = egui::Modifiers { mac_cmd: mac, ctrl: !mac, command: true, ..egui::Modifiers::NONE };
+    // Cmd+Alt+Y last: its adjustment layer covers the comp, so later presses would grab it.
+    for mods in [egui::Modifiers::CTRL, egui::Modifiers::ALT, cmd | egui::Modifiers::ALT] {
+        settle(&mut h);
+        let layers = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().map_or(0, |c| c.layers.len());
+        let n0 = layers(&h);
+        let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+        let p0 = transform(&mut h, solid, "position");
+        drag_with_keys_and(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::Y, true)], mods);
+        let p1 = transform(&mut h, solid, "position");
+        // A free drag in the default front view: along the world's X and Y, not in depth.
+        assert!((p1[0] - p0[0]).abs() > 1.0 && (p1[1] - p0[1]).abs() > 1.0 && p1[2] == p0[2], "{mods:?}+Y: a free drag: {p0:?} -> {p1:?}");
+        if mods.command {
+            assert_eq!(layers(&h), n0 + 1, "Cmd+Alt+Y ran its shortcut");
+        }
+    }
+}
+
+/// A 3D solid in the gizmo harness's comp, at `position`, turned `rotation` degrees.
+fn add_3d_solid(h: &mut Harness<'_, EffectcraftApp>, position: [f64; 3], rotation: f64) -> u64 {
+    let s = &mut h.state_mut().session;
+    let l = s.execute("layer.newSolid", json!({"color": "#00ff00", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": l, "switch": "threeD", "value": true})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": "transform/position", "value": position})).unwrap();
+    s.execute("prop.set", json!({"layer": l, "path": "transform/rotation", "value": rotation})).unwrap();
+    l
+}
+
+/// Every dragged layer is kept on its own axis of the key's colour: with X, an unturned layer
+/// moves along the world's X while a layer turned a quarter turn moves along the world's Y.
+#[test]
+fn an_axis_key_keeps_each_dragged_layer_on_its_own_axis() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let turned = add_3d_solid(&mut h, [560.0, 70.0, 0.0], 90.0);
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid, turned]})).unwrap();
+    settle(&mut h);
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    let (p0, q0) = (transform(&mut h, solid, "position"), transform(&mut h, turned, "position"));
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+    let (p1, q1) = (transform(&mut h, solid, "position"), transform(&mut h, turned, "position"));
+    assert!((p1[0] - p0[0]).abs() > 1.0 && p1[1..] == p0[1..], "the unturned layer moved along X only: {p0:?} -> {p1:?}");
+    assert!((q1[1] - q0[1]).abs() > 1.0 && q1[0] == q0[0] && q1[2] == q0[2], "the turned layer moved along Y only: {q0:?} -> {q1:?}");
+}
+
+/// A dragged layer whose arrow of the key's colour the camera's near plane clips away (it is
+/// behind the camera) keeps its free drag with that key instead of stopping, while a layer in
+/// view is kept on its axis in the same drag.
+#[test]
+fn a_layer_whose_arrow_is_clipped_keeps_its_free_drag_with_that_key() {
+    let (mut h, solid) = gizmo_harness(200, 200);
+    let behind = add_3d_solid(&mut h, [320.0, 180.0, -5000.0], 0.0);
+    h.state_mut().session.execute("layer.select", json!({"layers": [solid, behind]})).unwrap();
+    settle(&mut h);
+    assert!(h.state().auto.find(&format!("viewer.gizmo.{behind}.x")).is_none(), "no X arrow for the layer behind the camera");
+    let from = centre(&h, &format!("viewer.anchor.{solid}")) + egui::vec2(-50.0, -50.0);
+    let (p0, q0) = (transform(&mut h, solid, "position"), transform(&mut h, behind, "position"));
+    drag_with_keys(&mut h, from, from + egui::vec2(40.0, 25.0), &[(4, egui::Key::X, true)]);
+    let (p1, q1) = (transform(&mut h, solid, "position"), transform(&mut h, behind, "position"));
+    assert!((p1[0] - p0[0]).abs() > 1.0 && p1[1..] == p0[1..], "the layer in view moved along X only: {p0:?} -> {p1:?}");
+    // Its free drag: in the view's plane, so along the world's X and Y and not in depth.
+    assert!(q1[0] != q0[0] && q1[1] != q0[1] && q1[2] == q0[2], "the layer behind the camera moved freely: {q0:?} -> {q1:?}");
 }

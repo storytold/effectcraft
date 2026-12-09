@@ -1,6 +1,7 @@
-use super::geometry::{cam_state, l2c, parent_inverse};
+use super::geometry::{cam_state, l2c, parent_inverse, project_segment};
 use super::gesture::{Gesture, pen_id};
 use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
+use effectcraft_engine::geom::vec3;
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
 /// pointer covers the axis' on-screen vector `s` (comp px); drag across the axis is ignored.
@@ -44,6 +45,57 @@ pub(super) fn drag_axes(ctx: &EvalCtx, l: &Layer) -> ([f64; 3], [f64; 3]) {
     let a = pinv.apply_vec(cam.right() * k);
     let b = pinv.apply_vec(cam.down() * k);
     ([a.x, a.y, a.z], [b.x, b.y, b.z])
+}
+
+/// A 3D layer's move arrow along one of its own axes, as the gizmo draws it through the current
+/// view.
+pub(super) struct MoveArrow {
+    /// Where the arrow starts: the anchor point (comp px).
+    pub(super) from: [f64; 2],
+    /// The arrow (comp px). An axis that points at the camera (Z in the default front view)
+    /// projects to a dot: it gets a short diagonal stub instead, so it can still be grabbed.
+    pub(super) along: [f64; 2],
+    /// The Position change per comp pixel of drag (x, y) that moves the layer along the axis.
+    pub(super) weights: ([f64; 3], [f64; 3]),
+}
+
+/// `l`'s move arrows along its own X, Y and Z axes from its anchor point `anchor` (layer space),
+/// 60 points long at picture magnification `zoom`; `None` for an arrow the camera's near plane
+/// clips away (#572).
+pub(super) fn move_arrows(ectx: &EvalCtx, l: &Layer, anchor: [f64; 3], zoom: f32) -> [Option<MoveArrow>; 3] {
+    let w = ectx.world_matrix(l);
+    let pc = cam_state(ectx).projection(ectx.comp.width as f64, ectx.comp.height as f64) * w;
+    let a3 = vec3(anchor[0], anchor[1], anchor[2]);
+    let len = 60.0 / zoom as f64;
+    let pinv = parent_world_inverse(ectx, l);
+    [vec3(len, 0.0, 0.0), vec3(0.0, len, 0.0), vec3(0.0, 0.0, len)].map(|axis| {
+        let [o, e] = project_segment(&pc, a3, a3 + axis)?;
+        let mut s = [e[0] - o[0], e[1] - o[1]];
+        if (s[0] * s[0] + s[1] * s[1]).sqrt() * (zoom as f64) < 12.0 {
+            let k = 24.0 / zoom as f64;
+            s = [k, -k];
+        }
+        let dir = pinv.apply_vec(w.apply_vec(axis));
+        Some(MoveArrow { from: o, along: s, weights: axis_drag([dir.x, dir.y, dir.z], s) })
+    })
+}
+
+/// The Position change per comp pixel of drag (x, y) that keeps `l` on its axis `axis` (0 X, 1 Y,
+/// 2 Z) while that key is held during a drag. A 3D layer takes its move arrow's, so the key moves
+/// it as dragging that arrow does; `None` when the camera's near plane clips that arrow away. A 2D
+/// layer has no depth: X and Y keep the drag's horizontal or vertical part and Z holds it still.
+pub(super) fn axis_key_weights(ectx: &EvalCtx, l: &Layer, axis: usize, zoom: f32) -> Option<([f64; 3], [f64; 3])> {
+    const STILL: [f64; 3] = [0.0; 3];
+    if !l.is_3d() {
+        let (ax, ay) = drag_axes(ectx, l);
+        return Some(match axis {
+            0 => (ax, STILL),
+            1 => (STILL, ay),
+            _ => (STILL, STILL),
+        });
+    }
+    let anchor = l.transform().map(|tr| ectx.v3(l, tr, "anchor", [0.0; 3])).unwrap_or([0.0; 3]);
+    move_arrows(ectx, l, anchor, zoom).into_iter().nth(axis).flatten().map(|a| a.weights)
 }
 
 /// Wireframes of cameras (frustum, point of interest) and lights (position, direction) as seen

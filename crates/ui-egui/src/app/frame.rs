@@ -630,6 +630,7 @@ impl EffectcraftApp {
         self.ui.timeline.scope_links(self.session.script_ui.project_epoch);
         panels::effect_controls::scope_lock(self);
         self.dock_area(ui, body);
+        menus::handle_waiting_axis_keys(self, &ctx);
         #[cfg(not(target_arch = "wasm32"))]
         prefs_live::dropped_files(self, ui, full);
         if !tab_had_widget_focus {

@@ -39,6 +39,37 @@ pub(crate) fn view3d_label(v: View3D) -> &'static str {
     crate::i18n::command_label(id, v.label())
 }
 
+/// The axis keys of a layer drag: X, Y and Z.
+pub(crate) const AXIS_KEYS: [egui::Key; 3] = [egui::Key::X, egui::Key::Y, egui::Key::Z];
+
+/// With these modifiers X, Y and Z are axis keys: Shift may be held, while Cmd, Ctrl or Alt make
+/// the key a shortcut.
+pub(crate) fn axis_key_mods(m: egui::Modifiers) -> bool {
+    !m.command && !m.ctrl && !m.alt
+}
+
+/// X, Y and Z are axis keys now: a layer drag runs in a comp with 3D layers and no text field or
+/// on-canvas text editing has the keys. In a comp with no 3D layer, and in a drag started on a
+/// gizmo arrow (which keeps to that arrow's axis), they keep their shortcuts.
+pub(crate) fn axis_keys_live(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    app.session.active_comp().is_some_and(Comp::has_3d)
+        && app.session.state.text_edit.is_none()
+        && !ctx.egui_wants_keyboard_input()
+        && matches!(ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))), Some(Gesture::Move { on_arrow: false, .. }))
+}
+
+/// X, Y and Z pressed now may be axis keys of a layer drag that the viewer has yet to start: the
+/// left button is down in a comp with 3D layers and the viewer has no gesture for it yet. The
+/// pointer move that starts the drag can come in the same input as the key, and the viewer starts
+/// the drag only when it is drawn, after the shortcuts. Their shortcuts wait until then
+/// ([`crate::menus::handle_waiting_axis_keys`]).
+pub(crate) fn axis_key_waits(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
+    app.session.active_comp().is_some_and(Comp::has_3d)
+        && app.session.state.text_edit.is_none()
+        && ctx.input(|i| i.pointer.primary_down())
+        && ctx.data(|d| d.get_temp::<Gesture>(egui::Id::unique("viewer-gesture"))).is_none()
+}
+
 /// Viewer mapping published each frame (for the control channel and other panels).
 #[derive(Clone, Copy, Debug)]
 pub struct ViewerMap {
@@ -526,8 +557,6 @@ fn phase_guides(app: &mut EffectcraftApp, ectx: &EvalCtx, v: &mut Vw<'_>) {
 fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: &mut Vw<'_>) {
     let t = v.t;
     let zoom = v.zoom;
-    let cw = v.cw;
-    let ch = v.ch;
     let map = v.map;
     let time = v.time;
     let ctx = v.ctx.clone();
@@ -653,30 +682,13 @@ fn phase_layers(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, v: 
                 app.auto.add(&format!("viewer.anchor.{}", l.id.0), Rect::from_center_size(s, vec2(12.0, 12.0)), "anchor point");
                 // 3D axis gizmo.
                 if l.is_3d() {
-                    let w = ectx.world_matrix(l);
-                    let pc = cam_state(ectx).projection(cw as f64, ch as f64) * w;
-                    let a3 = effectcraft_engine::geom::vec3(a[0], a[1], a[2]);
-                    let len = 60.0 / zoom as f64;
-                    let pinv = parent_world_inverse(ectx, l);
-                    for (axis, col, name) in [
-                        (effectcraft_engine::geom::vec3(len, 0.0, 0.0), Color32::from_rgb(0xe0, 0x50, 0x50), "x"),
-                        (effectcraft_engine::geom::vec3(0.0, len, 0.0), Color32::from_rgb(0x60, 0xd0, 0x60), "y"),
-                        (effectcraft_engine::geom::vec3(0.0, 0.0, len), Color32::from_rgb(0x50, 0x8c, 0xf0), "z"),
-                    ] {
-                        // (clipped at the camera's near plane, #572)
-                        let Some([o, e]) = project_segment(&pc, a3, a3 + axis) else { continue };
-                        // An axis pointing at the camera (Z in the default front view) projects to
-                        // a dot: draw it as a short diagonal stub so it can still be grabbed.
-                        let mut s = [e[0] - o[0], e[1] - o[1]];
-                        if (s[0] * s[0] + s[1] * s[1]).sqrt() * (zoom as f64) < 12.0 {
-                            let k = 24.0 / zoom as f64;
-                            s = [k, -k];
-                        }
+                    let looks =
+                        [(Color32::from_rgb(0xe0, 0x50, 0x50), "x"), (Color32::from_rgb(0x60, 0xd0, 0x60), "y"), (Color32::from_rgb(0x50, 0x8c, 0xf0), "z")];
+                    for (arrow, (col, name)) in move_arrows(ectx, l, a, zoom).into_iter().zip(looks) {
+                        let Some(MoveArrow { from: o, along: s, weights: (ax, ay) }) = arrow else { continue };
                         let (so, se) = (map.to_screen(o), map.to_screen([o[0] + s[0], o[1] + s[1]]));
                         painter.arrow(so, se - so, Stroke::new(2.0, col));
                         if !l.switches.locked {
-                            let dir = pinv.apply_vec(w.apply_vec(axis));
-                            let (ax, ay) = axis_drag([dir.x, dir.y, dir.z], s);
                             // The inner part stays on the anchor point, which drags the layer freely.
                             axis_hits.push((l.id, [so + (se - so) * 0.35, se], ax, ay));
                             app.auto.add(&format!("viewer.gizmo.{}.{name}", l.id.0), Rect::from_center_size(se, vec2(12.0, 12.0)), "3D axis");
@@ -1103,6 +1115,7 @@ fn phase_press(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
     app.ui.viewer.interacting = resp.dragged();
     let mods = ui.input(|i| i.modifiers);
     let space_pan = super::space_hand(&ctx);
+    note_axis_keys(ui);
     // Pen tool: each press places a vertex (dragging pulls Bezier tangents); pressing on the
     // first vertex closes the path, pressing an open path's last vertex resumes it.
     if app.ui.tool == Tool::Pen
@@ -1401,7 +1414,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                         // Alt duplicates the layer and moves the copy along the axis.
                         let layers = vec![(lid, p0, ax, ay)];
                         let layers = if mods.alt { alt_duplicate(app, ui, layers) } else { layers };
-                        Gesture::Move { layers, start: cpt, snap_src: None }
+                        Gesture::Move { layers, start: cpt, snap_src: None, on_arrow: true }
                     })
                 } else if let Some((lid, hi, ..)) = handle_hits.iter().find(|(_, _, h, _)| h.distance(press) < HANDLE + 2.0).cloned() {
                     let layer = comp.layer(lid).cloned();
@@ -1457,7 +1470,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                     // drag are one undo step.
                     let layers = if mods.alt && !layers.is_empty() { alt_duplicate(app, ui, layers) } else { layers };
                     let layers: Vec<MoveLayer> = layers.into_iter().zip(led).filter(|(_, led)| !led).map(|(l, _)| l).collect();
-                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src })
+                    (!layers.is_empty()).then_some(Gesture::Move { layers, start: map.to_comp(press), snap_src, on_arrow: false })
                 } else {
                     // With path vertices on screen the marquee selects vertices (layers stay
                     // selected); otherwise it starts from a clean selection.
@@ -1552,6 +1565,75 @@ fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Op
     }
 }
 
+/// The egui data key of which axis keys have been held without a break since the left button went
+/// down.
+fn axis_keys_held_since_press_id() -> egui::Id {
+    egui::Id::unique("viewer-axis-keys-held-since-press")
+}
+
+/// Every frame, keep track of which of X, Y and Z have been held since the left button went down:
+/// a key held since before the press may be held for something else, so it is no axis key for
+/// the drag the press starts until it is let go and pressed again. A key counts as let go when
+/// the frame has its release, so letting go and pressing again within one frame counts too.
+/// Another button pressed during the drag changes nothing.
+fn note_axis_keys(ui: &egui::Ui) {
+    let id = axis_keys_held_since_press_id();
+    let (pressed, down, released) = ui.input(|i| (i.pointer.primary_pressed(), AXIS_KEYS.map(|k| i.key_down(k)), AXIS_KEYS.map(|k| i.key_released(k))));
+    let was: [bool; 3] = ui.data(|d| d.get_temp(id)).unwrap_or_default();
+    let held = if pressed { down } else { std::array::from_fn(|n| was[n] && down[n] && !released[n]) };
+    if held != was {
+        ui.data_mut(|d| d.insert_temp(id, held));
+    }
+}
+
+/// The axis (0 X, 1 Y, 2 Z) the running layer drag is kept on: the first of X, Y and Z that is
+/// down and was pressed since the drag's press ([`note_axis_keys`]), while [`axis_keys_live`] and
+/// no Cmd, Ctrl or Alt makes the key a shortcut.
+fn held_axis(app: &EffectcraftApp, ctx: &egui::Context) -> Option<usize> {
+    if !axis_keys_live(app, ctx) {
+        return None;
+    }
+    let (down, plain) = ctx.input(|i| (AXIS_KEYS.map(|k| i.key_down(k)), axis_key_mods(i.modifiers)));
+    if !plain {
+        return None;
+    }
+    let since_press = ctx.data(|d| d.get_temp::<[bool; 3]>(axis_keys_held_since_press_id())).unwrap_or_default();
+    down.iter().zip(since_press).position(|(now, before)| *now && !before)
+}
+
+/// The layers of a drag kept on one axis: the axis, the drag's start (comp px), and per layer its
+/// id, start Position and weights along that axis.
+type AxisWeights = (usize, [f64; 2], Vec<MoveLayer>);
+
+fn axis_weights_id() -> egui::Id {
+    egui::Id::unique("viewer-axis-weights")
+}
+
+/// The layers of the drag that started at `start`, with the weights that keep each on its axis
+/// `axis` ([`axis_key_weights`]). A layer whose arrow for `axis` the camera's near plane clips
+/// away (it is behind the camera) shows no direction to keep to: it keeps its free drag. The
+/// weights are worked out once when the key goes down, so the move stays steady while the layers
+/// travel; the Positions are set from the drag's start, so the layers stay on the axis whatever
+/// the weights.
+fn axis_key_layers(ui: &egui::Ui, ectx: &EvalCtx, start: [f64; 2], layers: &[MoveLayer], axis: usize, zoom: f32) -> Vec<MoveLayer> {
+    let same = |w: &AxisWeights| w.0 == axis && w.1 == start && w.2.len() == layers.len() && w.2.iter().zip(layers).all(|(a, b)| a.0 == b.0 && a.1 == b.1);
+    if let Some(w) = ui.data(|d| d.get_temp::<AxisWeights>(axis_weights_id())).filter(same) {
+        return w.2;
+    }
+    let found: Option<Vec<MoveLayer>> = layers
+        .iter()
+        .map(|&(lid, p0, ax, ay)| {
+            let (ax, ay) = axis_key_weights(ectx, ectx.comp.layer(lid)?, axis, zoom).unwrap_or((ax, ay));
+            Some((lid, p0, ax, ay))
+        })
+        .collect();
+    // A copy made by Alt in this frame isn't in the frame's comp yet: the drag stays free for
+    // this frame and tries again in the next.
+    let Some(out) = found else { return layers.to_vec() };
+    ui.data_mut(|d| d.insert_temp(axis_weights_id(), (axis, start, out.clone())));
+    out
+}
+
 /// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let t = v.t;
@@ -1574,9 +1656,18 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                     app.ui.viewer.pan = [start_pan[0] + d.x, start_pan[1] + d.y];
                 }
             }
-            Gesture::Move { layers, start, snap_src } => {
+            Gesture::Move { layers, start, snap_src, .. } => {
                 let raw = [cpt[0] - start[0], cpt[1] - start[1]];
                 let mut d = one_axis(raw, mods.shift);
+                // X, Y or Z pressed during the drag keeps it on that axis of each layer, as dragging
+                // the gizmo arrow of that colour does (so with no snapping); let go, it is free again.
+                let (layers, snap_src) = match held_axis(app, &ctx) {
+                    Some(axis) => (axis_key_layers(ui, ectx, start, &layers, axis, zoom), None),
+                    None => {
+                        ui.data_mut(|dd| dd.remove::<AxisWeights>(axis_weights_id()));
+                        (layers, snap_src)
+                    }
+                };
                 if let Some(src) = snap_src {
                     let ids: Vec<LayerId> = layers.iter().map(|x| x.0).collect();
                     // Shift: only the coordinate along the axis snaps, so the layer stays on it (#3229).
@@ -1868,6 +1959,7 @@ fn phase_stopped(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, re
         }
         ui.data_mut(|d| {
             d.remove::<Gesture>(gid);
+            d.remove::<AxisWeights>(axis_weights_id());
             let n: u64 = d.get_temp(egui::Id::unique("viewer-drag-n")).unwrap_or(0);
             d.insert_temp(egui::Id::unique("viewer-drag-n"), n + 1);
         });
@@ -2180,18 +2272,20 @@ mod view;
 use frame::{empty_state, rect_of, show_frame};
 pub(crate) use frame::{extended_region, minify_factor, snap_to_pixels, styled_line, zoom_sampler, zoom_texture_options};
 use geometry::{
-    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, project_segment, quad_intersects_box,
-    rotate_value, rotation_sign, selected_others, snap_handle, turn_delta,
+    HandleDrag, anchor_in_comp, cam_state, drag_axis, drag_ratio, handle_axes, handle_cursor, handle_point, one_axis, quad_intersects_box, rotate_value,
+    rotation_sign, selected_others, snap_handle, turn_delta,
 };
 #[cfg(test)]
-use geometry::{box_corners, project_clipped};
+use geometry::{box_corners, project_clipped, project_segment};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad};
 use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
+use tools::{
+    MoveArrow, add_motion_key, axis_at, axis_key_weights, drag_axes, draw_rigs, move_arrows, pen_cursor, pen_cursor_icon, pen_press, select_motion_key,
+};
 #[cfg(test)]
-use tools::constrain_45;
-use tools::{add_motion_key, axis_at, axis_drag, drag_axes, draw_rigs, parent_world_inverse, pen_cursor, pen_cursor_icon, pen_press, select_motion_key};
+use tools::{axis_drag, constrain_45};
 pub(crate) use view::checker;
 use view::{aux_views, locked_pane};
 
