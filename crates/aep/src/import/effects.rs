@@ -124,8 +124,13 @@ pub(crate) fn import_effects<'f, 'a>(
             set_enabled(&fx, &mut group, cx, &shown, col);
             // A pseudo effect renders nothing in After Effects either: its controls are all it
             // holds, so keeping them is no loss (and it is not a plug-in to find). A third-party
-            // one is reported.
-            if !crate::import::placeholder::is_pseudo(fx.match_name()) {
+            // one is reported. A pseudo effect that cannot answer every reference the original
+            // did is noted in the report's limitations instead.
+            if crate::import::placeholder::is_pseudo(fx.match_name()) {
+                if !crate::import::placeholder::fully_addressable(&params) {
+                    col.pseudo_reference_gap = true;
+                }
+            } else {
                 col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
             }
             col.imported.placeholder_effects = col.imported.placeholder_effects.saturating_add(1);

@@ -38,6 +38,20 @@ pub(crate) fn is_pseudo(match_name: &str) -> bool {
     match_name.starts_with("Pseudo/")
 }
 
+/// Whether every control in `params` can still be addressed as After Effects addresses it: no
+/// twirl-down group boundary (After Effects counts it in a numeric control index, the flat
+/// placeholder drops it) and no match name with characters a property path segment cannot hold
+/// (the control is then named `param<index>`, and an expression naming its match name misses it).
+pub(crate) fn fully_addressable(params: &[EffectParam<'_, '_>]) -> bool {
+    params.iter().all(|p| {
+        if carries_nothing(p) {
+            !matches!(p.kind, ParamKind::GroupStart | ParamKind::GroupEnd)
+        } else {
+            p.match_name.is_empty() || p.match_name.chars().all(plain)
+        }
+    })
+}
+
 /// Most items read from one placeholder popup.
 const MAX_POPUP_ITEMS: usize = 1024;
 

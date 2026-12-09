@@ -320,6 +320,10 @@ pub(crate) struct Collector {
     /// The properties and popup items the placeholders of this import hold so far (at most
     /// `placeholder::MAX_COST`).
     pub placeholder_cost: usize,
+    /// A kept pseudo effect whose controls cannot all be addressed as After Effects addresses
+    /// them (it has twirl-down groups, dropped from the flat placeholder, or a match name that is
+    /// no path segment). Its import is no loss, but the report says so.
+    pub pseudo_reference_gap: bool,
 }
 
 /// How many different unmapped effects get a line of their own (a file names at most this many).
@@ -371,12 +375,16 @@ impl Collector {
             });
             loss.details.splice(0..0, lines);
         }
+        let mut limitations: Vec<String> = LIMITATIONS.iter().map(|s| (*s).to_string()).collect();
+        if self.pseudo_reference_gap {
+            limitations.push("A pseudo effect's controls are kept flat: an expression that addresses them by match name, or by a numeric index that counts twirl-down groups, can resolve differently than in After Effects.".into());
+        }
         ImportReport {
             imported: self.imported,
             losses: self.losses.into_values().collect(),
             missing_footage: self.missing_footage,
             missing_fonts: self.missing_fonts,
-            limitations: LIMITATIONS.iter().map(|s| (*s).to_string()).collect(),
+            limitations,
             ae_version: AeVersionInfo::default(),
         }
     }

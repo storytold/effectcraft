@@ -101,6 +101,8 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
     assert_eq!(g.prop("param2").map(|p| (p.name.as_str(), p.value.clone())), Some(("Mode", Value::Enum(1))));
     assert!(losses(&r, LossCategory::Effects, "Pseudo/0.25").is_empty(), "a pseudo effect is not a loss");
     assert_eq!(r.report.imported.placeholder_effects, 1, "still kept and counted");
+    // Its match names (`Pseudo/0.25-0001`) are no path segment, so match-name lookups are noted.
+    assert!(r.report.limitations.iter().any(|l| l.contains("pseudo effect")), "{:?}", r.report.limitations);
     // The effect id stays the match name (Find Missing Effects, expressions); the group's match id
     // is one path segment, so a match path (keyframe paste, pick whip) finds its parameters again.
     assert_eq!(g.kind, GroupKind::Effect { effect: "Pseudo/0.25".into() });
