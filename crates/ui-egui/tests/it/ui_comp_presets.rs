@@ -92,7 +92,7 @@ fn a_preset_name_cannot_be_a_built_in_one() {
 /// at any interface scale: the tabs' heights are measured, not assumed.
 #[test]
 fn composition_settings_buttons_stay_put_between_tabs() {
-    for zoom in [1.0, 1.3] {
+    for zoom in [0.8, 1.0, 1.3] {
         let mut h = harness();
         h.ctx.set_zoom_factor(zoom);
         h.run_steps(3);
@@ -204,6 +204,31 @@ fn composition_settings_refits_when_the_language_changes() {
         assert!(view.contains_rect(ok), "{language}: after {steps} steps OK {ok:?} is outside the dialog {view:?}");
         assert_eq!(view.width() > 600.0 - 36.0, wider, "{language}: the dialog is {} wide", view.width());
     }
+}
+
+#[test]
+fn new_composition_settings_scrolls_stably_at_a_fractional_scale() {
+    let mut s = Session::default();
+    s.prefs.appearance.ui_scale = 80;
+    s.prefs.previews.cache_frames_when_idle = false;
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1000.0, 520.0))
+        .with_pixels_per_point(2.0)
+        .with_step_dt(1.0 / 60.0)
+        .with_max_steps(45)
+        // This checks layout settling. The existing Composition Name and timecode inputs have no AccessKit names.
+        .with_accessibility_check(false)
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let ctx = h.ctx.clone();
+    effectcraft_ui_egui::menus::invoke(h.state_mut(), &ctx, "comp.new", json!({})).unwrap();
+    h.run_ok().expect("New Composition Settings must settle at 80% UI scale");
+    let view = rect_of(&h, "dialog.comp.view");
+    let buttons = [rect_of(&h, "dialog.comp.ok"), rect_of(&h, "dialog.comp.cancel")];
+    h.run_steps(5);
+    assert_eq!(rect_of(&h, "dialog.comp.view"), view);
+    assert_eq!([rect_of(&h, "dialog.comp.ok"), rect_of(&h, "dialog.comp.cancel")], buttons);
 }
 
 /// OK in the New Composition dialog opened over the Home screen (the native menu shows it there)

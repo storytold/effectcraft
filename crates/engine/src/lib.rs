@@ -383,7 +383,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
-            state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
+            state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
             expr: None,
