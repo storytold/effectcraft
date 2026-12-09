@@ -5,7 +5,7 @@
 
 fn fxt_straight(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -535,7 +535,10 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             var r = c;
             if (!straight_skip) {
                 for (var i = 0u; i < 3u; i++) {
-                    r[i] = fxt_level(0u, c[i]);
+                    // Levels saturates its own infinite inputs after clipping and gamma.
+                    // Keep that case distinct from a finite colour that needed scaled division.
+                    let v = select(c[i], px[i], a > 1e-6 && levels_is_inf(px[i]));
+                    r[i] = fxt_level(0u, v);
                 }
             }
             // The master pass writes premultiplied values; the channel pass reads them back.

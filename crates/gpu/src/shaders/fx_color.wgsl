@@ -7,7 +7,7 @@
 // util::unpremul: straight colour (0 when alpha ≤ 1e-6).
 fn fxc_unpremul(px: vec4<f32>) -> vec3<f32> {
     if (px.w > 1e-6) {
-        return px.xyz / px.w;
+        return unpremul_rgb(px.xyz, px.w);
     }
     return vec3<f32>(0.0);
 }
@@ -148,7 +148,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
     switch P.u[0].x {
         case 1u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let l = clamp(luminance(c), 0.0, 1.0);
                 let ws = clamp(1.0 - l * 2.0, 0.0, 1.0);
                 let wh = clamp(l * 2.0 - 1.0, 0.0, 1.0);
@@ -163,7 +163,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 2u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 let hsl = rgb_to_hsl(c);
                 let vib = P.f[0].x;
                 let sat = P.f[0].y;
@@ -173,7 +173,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 3u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var w = array<f32, 6>(P.f[0].x, P.f[0].y, P.f[0].z, P.f[0].w, P.f[1].x, P.f[1].y);
                 let hsl = rgb_to_hsl(c);
                 let hp = hsl.x * 6.0;
@@ -192,7 +192,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 4u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 // Rec. 601 weights, as effects::color_fx::tritone: effects::LUMA_601 (checked by
                 // the test shader_constants_match_the_cpu).
                 let l = clamp(dot(c, vec3<f32>(0.299, 0.587, 0.114)), 0.0, 1.0);
@@ -207,7 +207,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 5u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var ph = fract_euclid(fxc_colorama_phase(c, a, P.u[0].y) * P.f[0].x + P.f[0].y);
                 if (P.u[0].z == 0u) {
                     ph = floor(ph * 6.0) / 6.0;
@@ -218,7 +218,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         case 6u: {
             if (a > 0.0) {
-                let c = px.xyz / a;
+                let c = unpremul_rgb(px.xyz, a);
                 var o: vec3<f32>;
                 for (var i = 0; i < 3; i++) {
                     let r = P.f[i];
