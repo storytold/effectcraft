@@ -3,7 +3,7 @@
 <!-- Generated from the effect registry (crates/effects/src/catalog.rs); do not edit by hand.
      Regenerate: UPDATE_DOCS=1 cargo test -p effectcraft-effects --lib effects_doc_is_current -->
 
-EffectCraft ships 308 effects with 3217 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
+EffectCraft ships 308 effects with 3219 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
 
 - **GPU**: 280 effects also run on the GPU compositor with identical results.
 - **32**: 308 effects process 32-bit float (HDR, overbright) pixels without clamping.
@@ -223,7 +223,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | VR Blur | `ec.vr.blur` | 4 | GPU | 32 | Implemented |
 | VR Chromatic Aberrations | `ec.vr.chromaticaberrations` | 10 | GPU | 32 | Implemented |
 | VR Color Gradients | `ec.vr.colorgradients` | 31 | GPU | 32 | Implemented |
-| VR Converter | `ec.vr.converter` | 10 | GPU | 32 | Implemented |
+| VR Converter | `ec.vr.converter` | 12 | GPU | 32 | Implemented |
 | VR De-Noise | `ec.vr.denoise` | 6 | GPU | 32 | Implemented |
 | VR Digital Glitch | `ec.vr.digitalglitch` | 42 | GPU | 32 | Implemented |
 | VR Fractal Noise | `ec.vr.fractalnoise` | 21 | GPU | 32 | Implemented |

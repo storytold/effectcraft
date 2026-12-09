@@ -10,6 +10,15 @@ pub(super) enum Gesture {
         /// The grabbed layer's feature nearest the pointer (comp px at the start): it snaps.
         snap_src: Option<[f64; 2]>,
     },
+    /// A light source or its Point of Interest dragged in its camera-facing plane.
+    Light {
+        layer: LayerId,
+        path: &'static str,
+        start: [f64; 2],
+        initial: [f64; 3],
+        ax: [f64; 3],
+        ay: [f64; 3],
+    },
     Camera {
         tool: Tool,
         /// Where the drag began (comp pixels): the cursor variants' point is under it.

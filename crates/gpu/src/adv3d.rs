@@ -633,7 +633,7 @@ impl Post {
     fn new(device: &wgpu::Device) -> Post {
         let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("effectcraft advanced 3d post"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("shaders/adv3d.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl([crate::context::HDR_DIVISION_WGSL, include_str!("shaders/adv3d.wgsl")].concat().into()),
         });
         let tex = |binding, sample_type| wgpu::BindGroupLayoutEntry {
             binding,
