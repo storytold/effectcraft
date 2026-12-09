@@ -1204,6 +1204,21 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::Identifier,
     },
+    // Block Dissolve (definitions read from an After Effects 26.1 file, #4155): 1 Transition
+    // Completion (fixed, valid 100), 2 / 3 Block Width / Height and 4 Feather (fixed, valid 32 000),
+    // 5 Soft Edges (Best Quality). EffectCraft's sliders stop at 4 000 and 400, but the effect
+    // renders any value, so a larger one is imported as stored.
+    fx(
+        "ADBE Block Dissolve",
+        "ec.transition.blockdissolve",
+        &[
+            pm(1, K::FixedSlider, "completion", Conv::Plain { valid_max: 100.0 }),
+            pm(2, K::FixedSlider, "blockWidth", Conv::Plain { valid_max: 32000.0 }),
+            pm(3, K::FixedSlider, "blockHeight", Conv::Plain { valid_max: 32000.0 }),
+            pm(4, K::FixedSlider, "feather", Conv::Plain { valid_max: 32000.0 }),
+            pm(5, K::Checkbox, "softEdges", Conv::Checkbox),
+        ],
+    ),
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
