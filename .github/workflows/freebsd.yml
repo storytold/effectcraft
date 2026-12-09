@@ -55,11 +55,9 @@ jobs:
         cargo nextest run --workspace --locked --no-fail-fast --test-threads=1 || failed=1
         cargo test --workspace --locked --doc --no-fail-fast || failed=1
         exit "$failed"
+      # Checks the archive's binaries against a FreeBSD base system with no runtime packages, so a
+      # build that starts linking libasound.so.2 again fails here.
       run-package-check: true
-      # bin/effectcraft links libasound.so.2, which the FreeBSD base system does not include. The
-      # package check installs these packages on a base system before it looks for missing
-      # shared libraries in the archive.
-      runtime-packages: alsa-lib
 
   # Cross-compiled on x86_64 and runs no tests, so it needs no test command. Pull requests build
   # x86_64 only, as the shared workflow does when no architectures are given.
