@@ -4,15 +4,17 @@ use super::{
     str_p, unlocked,
 };
 
-/// Move Position by `(dx, dy)`, including every key. Separated dimensions move X and Y as well
-/// as the combined property the channels were split from.
-pub(crate) fn offset_position(tr: &mut PropGroup, dx: f64, dy: f64) {
-    if dx == 0.0 && dy == 0.0 {
+/// Move Position and every key, keeping spatial handles relative to their key values.
+/// Separated channels and the combined property they came from move together.
+pub(crate) fn offset_position(tr: &mut PropGroup, [dx, dy, dz]: [f64; 3]) {
+    if dx == 0.0 && dy == 0.0 && dz == 0.0 {
         return;
     }
     if tr.get("positionX").is_some() {
-        for (name, d) in [("positionX", dx), ("positionY", dy)] {
-            if let Some(pr) = tr.get_mut(name) {
+        for (name, d) in [("positionX", dx), ("positionY", dy), ("positionZ", dz)] {
+            if d != 0.0
+                && let Some(pr) = tr.get_mut(name)
+            {
                 pr.value = KV::Scalar(pr.value.as_f64() + d);
                 for k in &mut pr.keys {
                     k.value = KV::Scalar(k.value.as_f64() + d);
@@ -25,7 +27,7 @@ pub(crate) fn offset_position(tr: &mut PropGroup, dx: f64, dy: f64) {
             KV::Vec2(a) => KV::Vec2([a[0] + dx, a[1] + dy]),
             other => {
                 let a = other.as_vec3();
-                KV::Vec3([a[0] + dx, a[1] + dy, a[2]])
+                KV::Vec3([a[0] + dx, a[1] + dy, a[2] + dz])
             }
         };
         pr.value = shift(&pr.value);
@@ -72,6 +74,22 @@ pub(super) fn transform_op(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.transform")?;
     let op = str_p(p, "op").unwrap_or("reset").to_string();
+    if op == "offsetPosition" {
+        let delta: [f64; 3] =
+            serde_json::from_value(p.get("delta").cloned().unwrap_or(Value::Null)).map_err(|_| bad("layer.transform", "delta must contain three numbers"))?;
+        if delta != [0.0; 3] {
+            s.edit("Move Motion Path", str_p(p, "merge"), |proj, _| {
+                let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
+                for layer in comp.layers.iter_mut_where(|layer| ids.contains(&layer.id)) {
+                    if let Some(transform) = layer.transform_mut() {
+                        offset_position(transform, delta);
+                    }
+                }
+                Ok(())
+            })?;
+        }
+        return Ok(Value::Null);
+    }
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let t = s.time();
     // A shape or text layer has no source item, so source_size is (0, 0): the fit ops size it by
