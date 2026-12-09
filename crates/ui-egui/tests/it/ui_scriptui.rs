@@ -341,7 +341,13 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
     assert!(!dock.contains(rect(&h, &pad).center()));
     h.input_mut().events.extend([
         Event::PointerMoved(dock.center()),
-        Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: vec2(0.0, -4000.0), modifiers: Default::default() },
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -4000.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        },
     ]);
     h.run_steps(20);
 
