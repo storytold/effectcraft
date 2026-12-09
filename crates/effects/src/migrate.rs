@@ -763,7 +763,7 @@ mod tests {
         let mode = prop_at(&mut g, "mode").unwrap();
         mode.ui = ParamUi::Hidden;
         mode.value = Value::Enum(3);
-        mode.keys.push(effectcraft_keyframe::Keyframe::new(effectcraft_time::Tick::ZERO, Value::Enum(0)).hold());
+        mode.keys.push(effectcraft_keyframe::Keyframe::new(Default::default(), Value::Enum(0)).hold());
         assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
         assert_eq!(prop_at(&mut g, "gain").unwrap().value, Value::Scalar(7.0));
         let origin = prop_at(&mut g, "origin").unwrap();
@@ -773,7 +773,7 @@ mod tests {
         assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Hidden), "the companion stays");
         let mode = prop_at(&mut g, "mode").unwrap();
         assert_eq!((&mode.ui, &mode.value, &mode.keys[0].value), (&ParamUi::Hidden, &Value::Enum(3), &Value::Enum(0)));
-        let evaluated = crate::flatten_params(&g, &mut |p| p.value_at(effectcraft_time::Tick::ZERO));
+        let evaluated = crate::flatten_params(&g, &mut |p| p.value_at(Default::default()));
         assert!(evaluated.get("mode").is_none(), "the helper must not receive an index whose original labels are unknown");
         assert!(evaluated.get("otherSource").is_some(), "hidden layer source data still reaches the helper");
         assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]), "a second upgrade changes nothing");
