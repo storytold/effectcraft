@@ -28,6 +28,7 @@ mod placeholders;
 mod puppet;
 mod resaved_defaults;
 mod robustness;
+mod roughen_edges;
 mod shape_path_expression;
 mod shapes;
 mod shapes_round2;

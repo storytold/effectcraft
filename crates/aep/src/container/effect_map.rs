@@ -383,6 +383,8 @@ pub const ECHO_OPERATOR: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Com
 pub const STABILIZE: &[&str] = &["Brightness", "Levels", "Curves"];
 /// IDentifier's Display (`identifier-04` ... `identifier-06`, `1300-thirdparty.aep`).
 pub const IDENTIFIER_DISPLAY: &[&str] = &["Colors", "Luma Matte", "Alpha Matte", "Raw"];
+/// Roughen Edges' Edge Type.
+pub const ROUGHEN_EDGE_TYPE: &[&str] = &["Roughen", "Roughen Color", "Cut", "Spiky", "Rusty", "Rusty Color", "Photocopy", "Photocopy Color"];
 
 /// The effects the importer converts.
 pub const EFFECTS: &[EffectMap] = &[
@@ -1135,6 +1137,31 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::Identifier,
     },
+    // Roughen Edges (definitions as After Effects 2026 writes them): 1 Edge Type, 2 Edge Color,
+    // fixed sliders 3-7 (valid maxima 500, 10, 1, 1000, 100), 8 Offset (Turbulence), 9 Complexity
+    // (integer, 10), 10 Evolution; 11 / 15 the Evolution Options group around 12 Cycle Evolution and
+    // the integer sliders 13 Cycle (in Revolutions) (valid 88) and 14 Random Seed (valid 100 000).
+    // EffectCraft's Stretch (-10..10) and Random Seed (0..10 000) sliders are narrower, but the
+    // effect renders any value, so a larger one is imported as stored.
+    fx(
+        "ADBE Roughen Edges",
+        "ec.stylize.roughenedges",
+        &[
+            pm(1, K::Popup, "edgeType", Conv::Popup { default: 1, items: ROUGHEN_EDGE_TYPE }),
+            pm(2, K::Color, "edgeColor", Conv::Color),
+            pm(3, K::FixedSlider, "border", Conv::Plain { valid_max: 500.0 }),
+            pm(4, K::FixedSlider, "edgeSharpness", Conv::Plain { valid_max: 10.0 }),
+            pm(5, K::FixedSlider, "fractalInfluence", Conv::Plain { valid_max: 1.0 }),
+            pm(6, K::FixedSlider, "scale", Conv::Plain { valid_max: 1000.0 }),
+            pm(7, K::FixedSlider, "stretch", Conv::Plain { valid_max: 100.0 }),
+            pm(8, K::Point, "offset", Conv::Point),
+            pm(9, K::IntSlider, "complexity", Conv::Plain { valid_max: 10.0 }),
+            pm(10, K::Angle, "evolution", Conv::Angle),
+            pm(12, K::Checkbox, "evolutionOptions/cycleEvolution", Conv::Checkbox),
+            pm(13, K::IntSlider, "evolutionOptions/cycle", Conv::Plain { valid_max: 88.0 }),
+            pm(14, K::IntSlider, "evolutionOptions/randomSeed", Conv::Plain { valid_max: 100_000.0 }),
+        ],
+    ),
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
