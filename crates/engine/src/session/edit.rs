@@ -270,7 +270,7 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        self.state = EditorState { view_layout: 1, ..Default::default() };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
