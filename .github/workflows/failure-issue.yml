@@ -1,10 +1,14 @@
 name: Failure issues
 
 # Opens an issue when a main-line run fails (a push to main or a schedule), comments on the open one for
-# later failures, and closes it when the same workflow passes again on the same branch. The nightly signer
-# is the one dispatched workflow watched: it only runs as a workflow_dispatch on the nightly-signer branch.
-# Pull request, fork and other manually dispatched runs are ignored. The job checks out no code and runs no
-# repository scripts: it reads the run's metadata and writes issues.
+# later failures, and closes it when the same workflow passes again on the same branch. Pull request, fork and
+# manually dispatched runs of those workflows are ignored. The jobs check out no code and run no repository
+# scripts: they read run metadata and write issues.
+#
+# The nightly signer (nightly-sign.yml on the nightly-signer branch) cannot be watched through workflow_run:
+# nightly-dispatch.yml starts it with GITHUB_TOKEN, and GitHub creates no workflow_run event for runs that token
+# started (the chain would also pass the three-level workflow_run limit). The signer job below polls it on a
+# schedule after the nightly instead, and treats a night with no signer run as a failure.
 on:
   workflow_run:
     workflows:
@@ -16,8 +20,11 @@ on:
       - EffectCraft unsigned nightly
       - Release
       - SonarCloud
-      - EffectCraft release-ref nightly signer
     types: [completed]
+  schedule:
+    # After the nightly signer, which starts around 02:45-03:30 and takes about 15 minutes.
+    - cron: "20 5 * * *"
+  workflow_dispatch:
 
 permissions: {}
 
@@ -29,10 +36,8 @@ jobs:
       group: ${{ github.event.workflow_run.name }}-${{ github.event.workflow_run.head_branch }}-${{ github.event.workflow_run.event }}
       cancel-in-progress: false
     if: >-
-      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule' ||
-        (github.event.workflow_run.event == 'workflow_dispatch' &&
-          github.event.workflow_run.name == 'EffectCraft release-ref nightly signer' &&
-          github.event.workflow_run.head_branch == 'nightly-signer')) &&
+      github.event_name == 'workflow_run' &&
+      (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'schedule') &&
       github.event.workflow_run.head_repository.full_name == github.repository &&
       (github.event.workflow_run.conclusion == 'failure' ||
         github.event.workflow_run.conclusion == 'startup_failure' ||
@@ -66,7 +71,8 @@ jobs:
             motd.ubuntu.com:443
             api.github.com:443
       - name: Open, update or close the issue for this workflow and branch
-        run: |
+        # Shared with the signer job.
+        run: &issue-script |
           set -euo pipefail
           # Scheduled runs get their own issue: the nightly cold CI run restores no cache, so its failures
           # differ from a warm push run on main.
@@ -89,10 +95,75 @@ jobs:
             exit 0
           fi
 
-          failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
-          body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
+          if [ "$CONCLUSION" = missed ]; then
+            body=$(printf 'No run started in the last 26 hours.\nLatest run: %s' "${RUN_URL:-none}")
+          else
+            failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
+            body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
+          fi
           if [ -n "$number" ]; then
             gh issue comment "$number" --body "$body"
           else
             gh issue create --title "$title" --label ci-failure --body "$body"
           fi
+
+  signer:
+    # The nightly signer's own runs never trigger workflow_run (see the header), so its latest run is looked
+    # up here instead. Issue title, label and body follow the track job's convention.
+    if: >-
+      github.repository == 'storytold/effectcraft' &&
+      (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch')
+    concurrency:
+      group: failure-issue-signer
+      cancel-in-progress: false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Allows only api.github.com:443, for gh api, gh run view and gh issue (no step uses github.com),
+          # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+      - name: Find the latest nightly signer run
+        id: latest
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/workflows/nightly-sign.yml/runs?branch=nightly-signer&per_page=1" \
+            --jq '.workflow_runs[0] // {} | {id, html_url, head_sha, status, conclusion, created_at}' > run.json
+          cat run.json
+          # A night without a signer run counts as a failure. A run still in progress, cancelled or
+          # skipped leaves the issue alone, as the track job does.
+          conclusion=$(jq -r '
+            if .id == null or (.created_at | fromdateiso8601) < (now - 26 * 3600) then "missed"
+            elif .status != "completed" then ""
+            elif .conclusion == "failure" or .conclusion == "startup_failure" or .conclusion == "timed_out" or .conclusion == "success" then .conclusion
+            else "" end' run.json)
+          {
+            echo "conclusion=$conclusion"
+            echo "run_id=$(jq -r '.id // empty' run.json)"
+            echo "run_url=$(jq -r '.html_url // empty' run.json)"
+            echo "sha=$(jq -r '.head_sha // empty' run.json)"
+          } >> "$GITHUB_OUTPUT"
+      - name: Open, update or close the issue for the nightly signer
+        if: steps.latest.outputs.conclusion != ''
+        env:
+          WORKFLOW: EffectCraft release-ref nightly signer
+          BRANCH: nightly-signer
+          EVENT: workflow_dispatch
+          RUN_ID: ${{ steps.latest.outputs.run_id }}
+          RUN_URL: ${{ steps.latest.outputs.run_url }}
+          SHA: ${{ steps.latest.outputs.sha }}
+          CONCLUSION: ${{ steps.latest.outputs.conclusion }}
+        run: *issue-script
