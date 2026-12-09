@@ -70,3 +70,7 @@ fmv-macos-events = "=0.1.0"
 craft-update = { workspace = true }
 # SetCurrentProcessExplicitAppUserModelID: the Nightly window's own taskbar identity.
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+
+# GhostBSD ships a PulseAudio server.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }
