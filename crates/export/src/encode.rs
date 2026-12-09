@@ -5,7 +5,7 @@
 use std::io::Write;
 
 use craft_media::isobmff::{Brand, CodecConfig, ColorInfo, FieldInfo, FourCc, Mp4Writer, PcmConfig, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile};
+use effectcraft_project::render_queue::{AudioFormat, Channels, FieldRender, OutputFormat, ProResProfile, ResizeQuality};
 use effectcraft_project::{Comp, ProjectSettings};
 use effectcraft_time::{FrameRate, Tick};
 use rayon::prelude::*;
@@ -185,29 +185,23 @@ impl VideoEncoder for H264 {
 
 pub(crate) use effectcraft_raster::yuv::rgba_to_yuv420;
 
-/// The QuickTime `fiel` atom of a render with Field Render on (#4215): two fields per frame,
-/// stored and displayed in the order the written frames hold them (upper field first = detail 1,
-/// lower field first = detail 6). The fields are woven before Crop, so a `top` edge (pixels cut
-/// from, or padded above, the woven frame) of odd size moves the first written row onto the other
-/// field and swaps the order. `None` for a progressive render, which writes no `fiel`.
-fn field_info(fields: FieldRender, top: i32) -> Option<FieldInfo> {
+/// Mark a QuickTime sample entry when its rows still represent two fields. An odd top crop or
+/// padding swaps the field at the first stored row because the frames are woven before Crop.
+fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
     let upper = match fields {
-        FieldRender::Off => return None,
+        FieldRender::Off => return,
         FieldRender::UpperFirst => true,
         FieldRender::LowerFirst => false,
     };
     let upper = upper != (top % 2 != 0);
-    Some(FieldInfo { fields: 2, detail: if upper { 1 } else { 6 } })
-}
-
-/// Mark the frames of a QuickTime movie as interlaced when they were rendered as two fields.
-fn tag_fields(entry: &mut SampleEntry, fields: FieldRender, top: i32) {
-    let Some(info) = field_info(fields, top) else { return };
     if let CodecConfig::Unknown { raw, .. } = &mut entry.codec {
-        // A `raw ` entry is written verbatim, so its `fiel` box goes into the bytes.
-        raw.extend_from_slice(&[0, 0, 0, 10, b'f', b'i', b'e', b'l', info.fields, info.detail]);
+        // Apple TN2162: rows stored woven in spatial order use detail 9 when the first row's
+        // field is earlier and 14 when it is later. The raw sample entry is written verbatim.
+        let detail = if upper { 9 } else { 14 };
+        raw.extend_from_slice(&[0, 0, 0, 10, b'f', b'i', b'e', b'l', 2, detail]);
     } else if let Some(v) = entry.video.as_mut() {
-        v.field_info = Some(info);
+        // Preserve the ProRes container convention. This does not change the codec's scan mode.
+        v.field_info = Some(FieldInfo { fields: 2, detail: if upper { 1 } else { 6 } });
     }
 }
 
@@ -436,12 +430,18 @@ pub(crate) async fn movie(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut St
     job.add_time(Stage::Write, t);
     let mut mux: Writer = mux?;
     let mut entry = venc.sample_entry();
-    if brand == Brand::Mov {
-        // The ProRes frame header stays progressive (the encoder codes whole frames, which holds the
-        // interleaved fields as they are); `fiel` is what MOV readers take the scan order from.
+    if brand == Brand::Mov && job.settings.field_render != FieldRender::Off {
         let (fw, fh) = job.settings.output_size(comp);
-        let top = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp)).0;
-        tag_fields(&mut entry, job.settings.field_render, top);
+        let (top, left, bottom, right) = job.output.crop.edges(fw, fh, job.settings.effective_scale(comp));
+        let cropped_width = (fw as i32 - left - right).max(1) as u32;
+        let cropped_height = (fh as i32 - top - bottom).max(1) as u32;
+        // Resize works on the woven frame. Changing its height mixes the fields. Low quality
+        // also halves both axes as a prefilter at mean scale < 0.5 (sqrt of the scale product),
+        // even at unchanged height when the new width is less than a quarter of the old one.
+        let mixes_rows = h != cropped_height || (job.output.resize.quality == ResizeQuality::Low && w * 4 < cropped_width);
+        if !mixes_rows {
+            tag_fields(&mut entry, job.settings.field_render, top);
+        }
     }
     let mut vcfg = TrackConfig::new(entry, rate.num as u32);
     if let Some(start) = venc.media_start() {
