@@ -115,6 +115,7 @@ mod tests {
     fn mkv_av1_format_metadata() {
         assert_eq!(OutputFormat::Mkv.extension(), "mkv");
         assert_eq!(OutputFormat::from_name("mkv"), Some(OutputFormat::Mkv));
+        assert_eq!(OutputFormat::from_name(OutputFormat::Mkv.label()), Some(OutputFormat::Mkv));
         assert!(OutputFormat::Mkv.is_movie());
         assert!(OutputFormat::Mkv.supports_audio());
         assert!(!OutputFormat::Mkv.supports_alpha());

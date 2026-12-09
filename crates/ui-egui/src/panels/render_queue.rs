@@ -284,13 +284,12 @@ fn output_menu(it: &RenderQueueItem, available: &[OutputFormat], templates: &Ren
                 v.push((mark(o.webm_bitrate, &format!("Target Bitrate ({} kbps)…", o.bitrate_kbps)), json!({"form": "bitrate"})));
                 v.push((mark(o.keyframe_interval > 0, "Key Frame Interval…"), json!({"form": "keyframes"})));
             }
-            v.push(("-".into(), Value::Null));
-            for kbps in [24u32, 32, 64, 96, 128, 192, 256] {
-                v.push((mark(o.opus_bitrate_kbps == kbps, &tr_args("Opus Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
-            }
-            for (a, k) in [(OpusApplication::Audio, "audio"), (OpusApplication::Voip, "voice")] {
-                v.push((mark(o.opus_application == a, &tr_args("Opus Tuning: {}", &[&(a.label())])), json!({"opusApplication": k})));
-            }
+            opus_menu(o, &mut v);
+        }
+        OutputFormat::Mkv => {
+            // MKV always writes AV1, so there is no video codec selector, only its options.
+            codec_menu(o, &mut v);
+            opus_menu(o, &mut v);
         }
         OutputFormat::JpegSequence => {
             v.push(("-".into(), Value::Null));
@@ -419,6 +418,17 @@ fn codec_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &m
         v.push((mark(o.keyframe_interval == k, &l), json!({"keyframeInterval": k})));
     }
     v.push((mark(false, "Key Frame Interval…"), json!({"form": "keyframes"})));
+}
+
+/// Opus audio options, shared by the Matroska-family outputs (WebM and MKV).
+fn opus_menu(o: &effectcraft_engine::project::render_queue::OutputModule, v: &mut Vec<(String, Value)>) {
+    v.push(("-".into(), Value::Null));
+    for kbps in [24u32, 32, 64, 96, 128, 192, 256] {
+        v.push((mark(o.opus_bitrate_kbps == kbps, &tr_args("Opus Bitrate: {} kbps", &[&kbps])), json!({"audioBitrate": kbps})));
+    }
+    for (a, k) in [(OpusApplication::Audio, "audio"), (OpusApplication::Voip, "voice")] {
+        v.push((mark(o.opus_application == a, &tr_args("Opus Tuning: {}", &[&(a.label())])), json!({"opusApplication": k})));
+    }
 }
 
 /// Open the form behind a `{"form": …}` menu entry.
