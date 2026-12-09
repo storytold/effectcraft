@@ -1513,8 +1513,14 @@ fn pen_tools_insert_a_key_at_the_editable_frame_dot_under_an_animated_parent() {
         click(&mut h, at);
         let keys = &h.state().session.active_comp().unwrap().layer(child).unwrap().props.prop("transform/position").unwrap().keys;
         assert_eq!(keys.len(), 3, "{tool:?} should insert a motion-path key");
-        assert_eq!(keys[1].time, time);
-        assert!(rect(&h, &format!("viewer.motionPath.{}.1", child.0)).center().distance(at) < 1.0, "the new key must stay at the dot");
+        assert_eq!(keys[1].time, time, "{tool:?} should insert at the chosen frame");
+        // Add Vertex commits on release, after that frame's overlays were gathered. The previous
+        // frame can still report the old second key under the same index.
+        let id = format!("viewer.motionPath.{}.1", child.0);
+        let marker = h.state().auto.elements.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{tool:?} did not draw the new key"));
+        let [x, y, width, height] = marker.rect;
+        let center = pos2(x + width * 0.5, y + height * 0.5);
+        assert!(center.distance(at) < 1.0, "{tool:?} moved the new key from {at:?} to {center:?}");
         assert!(h.state_mut().session.undo());
     }
 }
