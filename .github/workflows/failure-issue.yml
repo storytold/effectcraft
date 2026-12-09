@@ -22,8 +22,9 @@ on:
       - SonarCloud
     types: [completed]
   schedule:
-    # After the nightly signer, which starts around 02:45-03:30 and takes about 15 minutes.
-    - cron: "20 5 * * *"
+    # After the nightly signer, which starts around 02:45-03:30 and takes about 15 minutes; the 06:23 slot leaves
+    # about three hours of slack before a missing run is reported (the window is 30 hours).
+    - cron: "23 6 * * *"
   workflow_dispatch:
 
 permissions: {}
@@ -96,7 +97,7 @@ jobs:
           fi
 
           if [ "$CONCLUSION" = missed ]; then
-            body=$(printf 'No run started in the last 26 hours.\nLatest run: %s' "${RUN_URL:-none}")
+            body=$(printf 'No run started in the last 30 hours.\nLatest run: %s' "${RUN_URL:-none}")
           else
             failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
             body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
@@ -146,7 +147,7 @@ jobs:
           # A night without a signer run counts as a failure. A run still in progress, cancelled or
           # skipped leaves the issue alone, as the track job does.
           conclusion=$(jq -r '
-            if .id == null or (.created_at | fromdateiso8601) < (now - 26 * 3600) then "missed"
+            if .id == null or (.created_at | fromdateiso8601) < (now - 30 * 3600) then "missed"
             elif .status != "completed" then ""
             elif .conclusion == "failure" or .conclusion == "startup_failure" or .conclusion == "timed_out" or .conclusion == "success" then .conclusion
             else "" end' run.json)
@@ -191,7 +192,7 @@ jobs:
           fi
 
           if [ "$CONCLUSION" = missed ]; then
-            body=$(printf 'No run started in the last 26 hours.\nLatest run: %s' "${RUN_URL:-none}")
+            body=$(printf 'No run started in the last 30 hours.\nLatest run: %s' "${RUN_URL:-none}")
           else
             failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
             body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
