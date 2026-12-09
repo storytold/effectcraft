@@ -856,6 +856,8 @@ fn a_project_save_through_a_symlink_replaces_the_file_it_points_to() {
         assert!(is_link(&relative) && is_link(&chained), "{link:?} replaced a link");
         assert!(std::fs::read_to_string(&real).unwrap().contains(&format!("Through link {n}")), "{link:?}");
         assert_eq!(mode(&real), 0o600, "{link:?} reset the project's mode");
+        // the file watcher must take this save as ours, not as an edit by another process
+        assert!(s.project_stamp.is_some() && !s.project_stamp_unverified, "{link:?}: the save wasn't recognised as ours");
     }
     assert_eq!(std::fs::read_link(&relative).unwrap(), std::path::Path::new("../real.ecproj"));
     assert_eq!(names(&d), ["links", "real.ecproj"], "no temporary file is left");
