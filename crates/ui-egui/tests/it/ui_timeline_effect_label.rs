@@ -5,7 +5,7 @@ use effectcraft_engine::project::LayerId;
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui::vec2;
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
 
 fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
