@@ -528,7 +528,7 @@ fn send_to_text_field(app: &mut EffectcraftApp, ctx: &egui::Context, window: egu
 pub fn activate(app: &mut EffectcraftApp, ctx: &egui::Context, menu: &NativeMenu, id: &str) -> Result<Value, String> {
     let item = menu.find(id).ok_or_else(|| format!("no native menu item `{id}`"))?;
     let (command, params) = (item.command.clone(), item.params.clone());
-    // The menu bar takes Cmd+D and Cmd+R before the window sees them: while a confirmation that
+    // The menu bar takes Cmd+D before the window sees it: while a confirmation that
     // answers to the key is open, hand it back. Choosing the item with the mouse (no Cmd held)
     // still runs it.
     if let Some(key) = crate::panels::dialogs::command_key(app)

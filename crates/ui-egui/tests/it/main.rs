@@ -115,6 +115,7 @@ mod ui_timeline_zoom;
 mod ui_toolbar_gradient;
 mod ui_tracker;
 mod ui_unreadable_footage;
+mod ui_unsaved_prompt;
 mod ui_video_preview_off;
 mod ui_view_layout;
 mod ui_viewer;

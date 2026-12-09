@@ -350,6 +350,7 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
         }
         if app.dialog == Some(crate::Dialog::UnsavedChanges) {
             app.dialog_state.unsaved.command = None;
+            app.framework_dialogs.cancel::<craft_ui::dialog::UnsavedChangesDialog>(ctx);
         }
         // Escape is Cancel: a Preview that edited the project rolls back.
         crate::panels::live_preview::cancel(app);
