@@ -72,7 +72,8 @@ fn the_table_names_tint_gradient_ramp_and_exposure() {
     ] {
         assert!(t.contains(&want), "{want:?}");
     }
-    assert_eq!(t.len(), 68);
+    // No count: the table grows with every effect the import maps, and a pinned count failed main whenever two
+    // branches each added one (#4692).
     for (_, id) in t {
         assert!(effectcraft_effects::find(id).is_some(), "{id}");
     }

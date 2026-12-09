@@ -5,7 +5,7 @@
 
 fn fxd_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -245,7 +245,7 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             let al = clamp(v.w, 0.0, 1.0);
             var c = v.xyz;
             if (P.u[0].y != 0u && al > 1e-6) {
-                c = v.xyz / al;
+                c = unpremul_rgb(v.xyz, al);
             }
             if (P.u[0].w != 0u) {
                 for (var k = 0; k < 3; k++) {

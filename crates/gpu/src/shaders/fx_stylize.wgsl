@@ -37,7 +37,7 @@ fn fxs_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 // x / a rounded like the CPU's IEEE division (GPU division may be off by an ulp, which flips
 // thresholds on 8 / 16 bpc colours that sit exactly on them): one residual correction.
-fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
+fn fxs_corrected_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
     let q = x / a;
     let r = fma(-q, vec3<f32>(a), x);
     // `q + r / a`, written as an fma so drivers (NVIDIA Vulkan) can't contract it another way
@@ -47,6 +47,15 @@ fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
         select(corrected.x, unit_div(x.x, a), x.x >= 0.0 && x.x <= a),
         select(corrected.y, unit_div(x.y, a), x.y >= 0.0 && x.y <= a),
         select(corrected.z, unit_div(x.z, a), x.z >= 0.0 && x.z <= a));
+}
+
+fn fxs_qdiv(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+    let scale = unpremul_scale_mask(rgb, a);
+    if (any(scale)) {
+        let ordinary = select(rgb, vec3<f32>(0.0), scale);
+        return restore_scaled_quotients(rgb, a, scale, fxs_corrected_qdiv(ordinary, a));
+    }
+    return fxs_corrected_qdiv(rgb, a);
 }
 
 fn fxs_rem2(i: i32) -> i32 {
@@ -170,7 +179,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(out, p, vec4<f32>(r * a, a));
         }
         case 5u: {
-            let c = px.xyz / a;
+            let c = unpremul_rgb(px.xyz, a);
             let k = P.f[0].xyz;
             let op = P.u[0].y;
             let o = vec3<f32>(fxs_strobe_op(op, c.x, k.x), fxs_strobe_op(op, c.y, k.y), fxs_strobe_op(op, c.z, k.z));
@@ -966,7 +975,7 @@ fn fxs_glow_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }
