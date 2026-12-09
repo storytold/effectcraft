@@ -713,6 +713,30 @@ fn ruler_label(fno: i64, fps_i: i64, settings: &effectcraft_engine::project::Pro
     }
 }
 
+/// Frames between ruler labels at `pps` pixels per second: the smallest step from a 1-2-5
+/// ladder that leaves at least 52 points between labels. Past a minute the step keeps doubling,
+/// so a long composition zoomed to fit still gets labels that don't overlap (#1800).
+fn ruler_label_frames(fps_i: i64, fd: f64, pps: f64) -> i64 {
+    let fps_i = fps_i.max(1);
+    let half = (fps_i / 2).max(1);
+    let min_px = 52.0;
+    let px_per_frame = fd * pps;
+    let fits = |f: i64| f as f64 * px_per_frame >= min_px;
+    let ladder = [1, 2, 5, 10, half, fps_i, 2 * fps_i, 5 * fps_i, 10 * fps_i, 30 * fps_i, 60 * fps_i];
+    if let Some(f) = ladder.into_iter().find(|f| fits(*f)) {
+        return f;
+    }
+    // A frame duration or zoom that isn't a positive number would never fit; keep the minute.
+    if !px_per_frame.is_finite() || px_per_frame <= 0.0 {
+        return 60 * fps_i;
+    }
+    let mut f = 60 * fps_i;
+    while !fits(f) && f <= i64::MAX / 2 {
+        f *= 2;
+    }
+    f
+}
+
 /// The `egui::Id` under which [`show`] records this frame's time mapping as `(x0, start, pps)`,
 /// i.e. the [`TMap`] fields it lays the ruler and graph out with.
 fn tl_map_id() -> egui::Id {
@@ -2731,11 +2755,7 @@ fn ruler_ticks(app: &mut EffectcraftApp, g: &Tl) {
     // Ticks + labels.
     // Label spacing in whole frames (AE: `00:15f`-style seconds:frames labels).
     let fps_i = fr.as_f64().round().max(1.0) as i64;
-    let half = (fps_i / 2).max(1);
-    let label_frames = [1, 2, 5, 10, half, fps_i, 2 * fps_i, 5 * fps_i, 10 * fps_i, 30 * fps_i, 60 * fps_i]
-        .into_iter()
-        .find(|f| *f as f64 * fd * pps >= 52.0)
-        .unwrap_or(60 * fps_i);
+    let label_frames = ruler_label_frames(fps_i, fd, pps);
     let secs_per_label = label_frames as f64 * fd;
     let first = (tm.start / secs_per_label).floor() * secs_per_label;
     let mut s = first;
