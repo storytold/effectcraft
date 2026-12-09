@@ -474,7 +474,7 @@ fn dragging_the_layer_can_translate_the_entire_animated_position() {
     let at = before.value_at(h.state().session.time()).as_vec3();
     let from = screen(&h, [at[0] as f32 + 14.0, at[1] as f32 + 12.0]);
     let to = screen(&h, [at[0] as f32 + 54.0, at[1] as f32 + 32.0]);
-    hold_drag(&mut h, from, to, Default::default());
+    drag_while_pressed(&mut h, from, to, Default::default());
 
     let after = position(&h);
     assert_eq!(after.keys.len(), before.keys.len());
@@ -654,7 +654,7 @@ fn settle_viewer(h: &mut Harness<'_, EffectcraftApp>) {
 }
 
 /// Move the pointer with the button down. egui takes modifiers from the event before the press.
-fn hold_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
+fn drag_while_pressed(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) {
     h.input_mut().events.push(Event::ModifiersChanged(mods));
     h.input_mut().events.push(Event::PointerMoved(from));
     h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: mods });
@@ -667,7 +667,7 @@ fn hold_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: eg
 
 /// Capture the frame the user sees with the drag still in progress.
 fn mid_drag(h: &mut Harness<'_, EffectcraftApp>, from: Pos2, to: Pos2, mods: egui::Modifiers) -> image::RgbaImage {
-    hold_drag(h, from, to, mods);
+    drag_while_pressed(h, from, to, mods);
     h.render_serialized().expect("the mid-drag frame")
 }
 
