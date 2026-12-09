@@ -2061,7 +2061,9 @@ pub type SharedVirtualFileId = Arc<dyn Fn(&str) -> Option<(u64, u64)> + Send + S
 /// Layer entries with their source files (#3184), part of every layer disk key: entries of the
 /// earlier format (keyed by a project-wide footage salt instead) are never looked up again;
 /// least recently used, they are evicted.
-const LAYER_ENTRY_VERSION: &[u8] = b"layer-entry-files-2";
+// #4301 S1: layer keys are built by a new algorithm (cache/key.rs), so entries kept under the
+// old keys are never read as the new ones: the version moves on and they are evicted unread.
+const LAYER_ENTRY_VERSION: &[u8] = b"layer-entry-files-3";
 
 /// Disk key of a layer buffer: the layer cache's content key ([`crate::cache::layer_key`] and
 /// the keys derived from it), the layer entry format and the renderer version. The content key
@@ -3135,6 +3137,16 @@ mod tests {
         assert_ne!(layer_disk_key(1), layer_disk_key(2));
         // Not the layout of the salted keys before #3184 (`salt << 64 | key`).
         assert_ne!(layer_disk_key(1) as u64, 1);
+        // #4301 S1: an entry kept under the layer keys before the new key algorithm is not
+        // looked up again (it would hold the pixels of whatever the old key named).
+        let old = |key: u64| {
+            let mut h = Hash128::default();
+            h.write(b"layer-entry-files-2");
+            h.write(RENDER_VERSION.as_bytes());
+            h.write_u64(key);
+            h.finish()
+        };
+        assert_ne!(layer_disk_key(1), old(1));
     }
 
     /// A layer entry is used only while the files it lists are what the buffer was made of: a

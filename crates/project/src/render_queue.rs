@@ -1505,13 +1505,18 @@ pub struct RenderTiming {
     pub gpu_fallback_frames: u64,
     /// The encoder: name, software or hardware, codec settings.
     pub encoder: String,
+    /// The job's work counters per frame (#4301 S0): buffers allocated, layer-cache hits and
+    /// misses, key-build time, nested comps rendered and reused. Empty when not counted.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub work: String,
 }
 
 impl RenderTiming {
-    /// The one-line summary for the render log.
+    /// The one-line summary for the render log (with the work counters when counted).
     pub fn summary(&self) -> String {
         let head = format!("export took {:.2} s for {} frames ({:.2} frames/s)", self.wall_seconds, self.frames, self.frames_per_second);
-        self.line(&head)
+        let line = self.line(&head);
+        if self.work.is_empty() { line } else { format!("{line}. {}", self.work) }
     }
 
     /// The summary of a job that was stopped or failed `how` (the frames done are not counted).
