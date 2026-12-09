@@ -1561,7 +1561,15 @@ fn text_commands_edit_the_layer_of_the_composition_they_name() {
     s.execute("text.endEdit", json!({})).unwrap();
     let b = new_other_comp(&mut s);
     assert_eq!(s.state.active_comp.map(|c| c.0), Some(b), "the second composition is the active one");
-    let other = s.execute("layer.newText", json!({"text": "xyz"})).unwrap()["layer"].as_u64().unwrap();
+    let other = s.execute("layer.newText", json!({"text": "xyz", "size": 20})).unwrap()["layer"].as_u64().unwrap();
+    let size_in = |s: &Session, comp: u64, t: u64| {
+        let l = s.project.comp(effectcraft_project::ItemId(comp)).unwrap().layer(effectcraft_project::LayerId(t)).unwrap();
+        match &l.props.prop("text/sourceText").unwrap().value {
+            effectcraft_keyframe::Value::Text(d) => d.style_at(0).size,
+            other => panic!("not a text document: {other:?}"),
+        }
+    };
+    assert_ne!(size_in(&s, a, t), size_in(&s, b, other), "the copied text and the target start in different styles");
     begin_edit(&mut s, other);
     s.execute("edit.copy", json!({})).unwrap();
     begin_edit_at(&mut s, other, 1);
@@ -1582,6 +1590,7 @@ fn text_commands_edit_the_layer_of_the_composition_they_name() {
 
     // The paste commands take the named layer whole, not the active composition's selection.
     s.execute_checked("edit.pasteTextFormattingOnly", json!({"comp": a, "layer": t})).unwrap();
+    assert_eq!(size_in(&s, a, t), size_in(&s, b, other), "the named layer takes the copied formatting");
     assert_eq!(s.state.text_edit, editor, "the caret of the active composition takes no pending style");
     s.execute_checked("edit.pasteTextMatchFormatting", json!({"comp": a, "layer": t, "text": "abc"})).unwrap();
     assert_eq!((text_in(&s, a, t), text_in(&s, b, other)), ("abc".to_string(), "xyz".to_string()));
@@ -1589,12 +1598,14 @@ fn text_commands_edit_the_layer_of_the_composition_they_name() {
 
     for (id, params) in [
         ("text.edit", json!({"comp": a, "layer": t})),
+        // With no layer too, the answer is to open the composition, not to name a layer in it.
+        ("text.edit", json!({"comp": a})),
         ("text.setSelection", json!({"comp": a, "layer": t, "start": 0, "end": 1})),
         ("text.moveCaret", json!({"comp": a, "layer": t, "to": "start"})),
         ("text.deleteSurrounding", json!({"comp": a, "layer": t, "before": 1})),
     ] {
         let err = s.execute_checked(id, params).unwrap_err().to_string();
-        assert!(err.contains("not the active one"), "{id}: {err}");
+        assert!(err.contains("comp.open"), "{id}: {err}");
         assert_eq!(s.state.text_edit, editor, "{id} left the editor alone");
     }
     assert_eq!(text_in(&s, a, t), "abc");
@@ -1604,4 +1615,39 @@ fn text_commands_edit_the_layer_of_the_composition_they_name() {
     s.execute_checked("text.insert", json!({"comp": a, "layer": t, "text": "!", "range": [3, 3]})).unwrap();
     assert_eq!(text_in(&s, a, t), "abc!");
     assert_eq!(s.state.text_edit.as_ref().map(|e| e.layer.0), Some(t), "an active composition's edit starts its editor, as before");
+}
+
+/// While one text layer is being edited, `edit.pasteTextFormattingOnly` with `layer` formats the
+/// layer it names, not the editor's selection or caret.
+#[test]
+fn paste_formatting_only_formats_the_layer_it_names_while_another_is_edited() {
+    let (mut s, t) = session("abc");
+    let src = s.execute("layer.newText", json!({"text": "xyz", "size": 20})).unwrap()["layer"].as_u64().unwrap();
+    let edited = s.execute("layer.newText", json!({"text": "pqr", "size": 30})).unwrap()["layer"].as_u64().unwrap();
+    begin_edit(&mut s, src);
+    s.execute("edit.copy", json!({})).unwrap();
+    let copied = doc(&s, src).style_at(0).size;
+    assert_ne!(doc(&s, t).style_at(0).size, copied);
+
+    // A selection in the editor: the named layer is formatted, the selected text is not.
+    begin_edit(&mut s, edited);
+    let before = doc(&s, edited);
+    s.execute_checked("edit.pasteTextFormattingOnly", json!({"layer": t})).unwrap();
+    assert_eq!(doc(&s, t).style_at(0).size, copied, "the named layer takes the formatting");
+    assert_eq!(doc(&s, edited), before, "the edited layer keeps its own");
+
+    // A caret in the editor: it takes no pending style for a layer that was named.
+    s.execute("edit.undo", json!({})).unwrap();
+    begin_edit_at(&mut s, edited, 1);
+    let editor = s.state.text_edit.clone();
+    s.execute_checked("edit.pasteTextFormattingOnly", json!({"layer": t})).unwrap();
+    assert_eq!(doc(&s, t).style_at(0).size, copied);
+    assert_eq!(s.state.text_edit, editor, "the caret takes no pending style");
+
+    // Naming the edited layer is the same as naming none: the selection is formatted.
+    s.execute("text.setSelection", json!({"start": 0, "end": 1})).unwrap();
+    s.execute_checked("edit.pasteTextFormattingOnly", json!({"layer": edited})).unwrap();
+    let d = doc(&s, edited);
+    assert_eq!(d.style_at(0).size, copied);
+    assert_ne!(d.style_at(2).size, copied, "only the selection");
 }

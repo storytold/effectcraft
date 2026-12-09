@@ -292,12 +292,14 @@ fn is_active(s: &Session, cid: ItemId) -> bool {
 /// [`target`] for a command that works on the on-canvas editor (its selection and caret), which
 /// exists only in the active composition: a `comp` that is not active is refused by name.
 fn editor_target(s: &Session, p: &Value, cmd: &str) -> Result<LayerId> {
-    let (cid, lid) = target(s, p, cmd)?;
-    if is_active(s, cid) {
-        Ok(lid)
-    } else {
-        Err(bad(cmd, format!("composition {} is not the active one, and text is selected only in the active composition: open it first (comp.open)", cid.0)))
+    let cid = comp_id(s, p)?;
+    if !is_active(s, cid) {
+        return Err(bad(
+            cmd,
+            format!("composition {} is not the active one, and text is selected only in the active composition: open it first (comp.open)", cid.0),
+        ));
     }
+    Ok(target(s, p, cmd)?.1)
 }
 
 /// The editor a command acts through: the session on `lid` in the active composition (started
@@ -764,31 +766,31 @@ fn paste_formatting(s: &mut Session, p: &Value) -> Result<Value> {
     let clip = s.state.text_clipboard.clone().ok_or_else(|| bad("edit.pasteTextFormattingOnly", "copy some text first"))?;
     let style = clip.style_at(0);
     let para = clip.para(0);
-    // A layer of a composition that is not active is formatted whole: the editor and the layer
-    // selection are the active composition's.
-    let elsewhere = if is_active(s, comp_id(s, p)?) { None } else { Some(target(s, p, "edit.pasteTextFormattingOnly")?) };
+    // A layer that is named is formatted whole unless the editor is on it: the editor and the
+    // layer selection are the active composition's, so a composition that is not active needs it.
+    let named = if p.get("layer").is_some() || !is_active(s, comp_id(s, p)?) { Some(target(s, p, "edit.pasteTextFormattingOnly")?) } else { None };
     let active = s.active_comp_id();
-    let targets: Vec<(ItemId, LayerId, Option<std::ops::Range<usize>>)> = match (elsewhere, &s.state.text_edit) {
-        (Some((cid, lid)), _) => vec![(cid, lid, None)],
-        (None, Some(e)) => vec![(active.ok_or(EngineError::NoComp)?, e.layer, (!e.is_empty()).then(|| e.range()))],
+    let editor = s.state.text_edit.as_mut().filter(|e| named.is_none_or(|(cid, lid)| active == Some(cid) && e.layer == lid));
+    let targets: Vec<(ItemId, LayerId, Option<std::ops::Range<usize>>)> = match (editor, named) {
+        (Some(e), _) if e.is_empty() => {
+            // Caret only: the next typed text takes the formatting.
+            e.pending = Some(style);
+            return Ok(state_json(s));
+        }
+        (Some(e), _) => vec![(active.ok_or(EngineError::NoComp)?, e.layer, Some(e.range()))],
+        (None, Some((cid, lid))) => vec![(cid, lid, None)],
         (None, None) => {
             let cid = active.ok_or(EngineError::NoComp)?;
             let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-            let ids: Vec<LayerId> = match p.get("layer") {
-                Some(_) => vec![target(s, p, "edit.pasteTextFormattingOnly")?.1],
-                None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text))).collect(),
-            };
-            ids.into_iter().map(|l| (cid, l, None)).collect()
+            s.state
+                .selected_layers
+                .iter()
+                .copied()
+                .filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Text)))
+                .map(|l| (cid, l, None))
+                .collect()
         }
     };
-    if elsewhere.is_none()
-        && let Some(e) = s.state.text_edit.as_mut()
-        && e.is_empty()
-    {
-        // Caret only: the next typed text takes the formatting.
-        e.pending = Some(style);
-        return Ok(state_json(s));
-    }
     for (cid, lid, r) in targets {
         edit_doc_in(s, "Paste Text Formatting Only", None, cid, lid, |doc, _| {
             let n = doc.char_len();
@@ -1071,7 +1073,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Paste Text Formatting Only",
             ["Edit"],
             None,
-            "{comp?, layer?} (the copied text's formatting on the selected text or text layers; on all of the layer's text with a comp that is not active)",
+            "{comp?, layer?} (the copied text's formatting on the selected text or text layers; on all of the text of a layer that is named, unless it is the one being edited)",
             has_text_clip,
             paste_formatting
         ),
