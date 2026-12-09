@@ -116,7 +116,7 @@ pub fn open(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     d.listed = None;
     d.places = b.places();
     d.subfolders.clear();
-    expand_to(d, b);
+    expand_to(d, b.as_ref());
     d.frame_rate = fps;
     d.focus_list = true;
     app.dialog = Some(Dialog::ImportFile);
@@ -531,7 +531,7 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
         for i in range {
             let Some(row) = d.rows.get(i) else { continue };
             let (rect, _) = ui.allocate_exact_size(vec2(width - 12.0, ROW_H), Sense::hover());
-            let id = egui::Id::new(("import-row", &row.entry.path));
+            let id = egui::Id::unique(("import-row", &row.entry.path));
             let resp = ui.interact(rect, id, Sense::click());
             let selected = d.selected.contains(&row.entry.path);
             let name = if row.entry.is_dir { format!("▣ {}", row.entry.name) } else { row.entry.name.clone() };
@@ -650,7 +650,7 @@ fn go(app: &mut EffectcraftApp, b: &dyn mb::Browser, path: &str) {
     d.folder = path.to_string();
     d.folder_text = d.folder.clone();
     d.focus_list = true;
-    expand_to(d, b);
+    expand_to(d, b.as_ref());
 }
 
 /// Open the tree down to the folder shown: it and every folder above it.
