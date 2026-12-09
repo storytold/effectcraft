@@ -52,6 +52,36 @@ fn the_unchanged_project_imports_its_sequence() {
     assert_eq!((seq.kind, seq.sequence.len()), (FootageKind::Sequence, 3));
 }
 
+/// #4503: a file item whose path is only in the older binary alias record keeps its path (and so
+/// shows its file's name and can be relinked), instead of being reported as having no path.
+#[test]
+fn an_old_binary_alias_reads_the_path_and_names_the_item() {
+    let path = "C:\\x\\stills\\art.png";
+    let (p, r) = run(&with_legacy_alias(*b"PNGf", path, None), true);
+    let r = r.unwrap();
+    let item = p.items.values().find(|i| matches!(i.kind, ItemKind::Footage(_))).expect("the footage item");
+    assert_eq!(item.name, "art.png", "an item without a stored name takes its file's name");
+    assert_eq!(the_footage(&p).path, path);
+    assert!(r.report.missing_footage.iter().any(|m| m == path), "{:?}", r.report.missing_footage);
+    assert!(!r.report.missing_footage.iter().any(|m| m.ends_with("(no path stored)")), "{:?}", r.report.missing_footage);
+}
+
+/// #4503: an older binary alias whose file type is `ff ff ff fe` is a sequence: its `pfix` /
+/// `sfix` naming and the `sspc` numbering import its files.
+#[test]
+fn an_old_binary_sequence_alias_reads_its_naming() {
+    let folder = "C:\\x\\seq";
+    let (p, r) = run(&with_legacy_alias([0xff, 0xff, 0xff, 0xfe], folder, Some(("shot_", ".png"))), true);
+    let r = r.unwrap();
+    let f = the_footage(&p);
+    assert_eq!(f.kind, FootageKind::Sequence);
+    let names = file_names(&f);
+    assert!(!names.is_empty());
+    assert!(names.iter().all(|n| n.starts_with("shot_") && n.ends_with(".png")), "{names:?}");
+    assert!(f.path.starts_with(folder), "{}", f.path);
+    assert!(!r.report.missing_footage.iter().any(|m| m.ends_with("(no path stored)")), "{:?}", r.report.missing_footage);
+}
+
 #[test]
 fn a_sequence_with_long_names_is_not_expanded_past_the_byte_budget() {
     // 100 000 frames (within the frame limits) of 400-character names are 40 MB of strings.
@@ -115,6 +145,65 @@ fn with_first_file(bytes: &[u8], name: &str) -> Vec<u8> {
         }
     });
     assert_eq!(patched, 1, "the synthetic project has one png item");
+    write(&file).unwrap()
+}
+
+/// The project whose one footage item has the older binary alias record (`Pin /LIST Alas/alas`)
+/// instead of the JSON `Als2`, its own name emptied, and `pfix` / `sfix` naming when given.
+///
+/// The `alas` body is the record the issue describes: `01 00 00 0d`, the file type, four zero
+/// bytes, the NUL-terminated path length as a little-endian `u16`, the path and a NUL, `01 1d`.
+fn with_legacy_alias(file_type: [u8; 4], path: &str, naming: Option<(&str, &str)>) -> Vec<u8> {
+    let mut body = vec![0x01, 0x00, 0x00, 0x0d];
+    body.extend_from_slice(&file_type);
+    body.extend_from_slice(&[0; 4]);
+    let len = u16::try_from(path.len() + 1).unwrap();
+    body.extend_from_slice(&len.to_le_bytes());
+    body.extend_from_slice(path.as_bytes());
+    body.push(0);
+    body.extend_from_slice(&[0x01, 0x1d]);
+    let mut file: AepFile<'_> = parse(SYNTHETIC).unwrap();
+    let mut patched = 0;
+    visit(&mut file.chunks, &mut |c| {
+        if c.is_list(b"Item") {
+            let Body::List { children, .. } = &mut c.body else { return };
+            if !children.iter().any(|k| k.is_list(b"Pin ")) {
+                return;
+            }
+            for k in children.iter_mut().filter(|k| k.is(b"Utf8")) {
+                k.body = Body::Data(Vec::<u8>::new().into());
+            }
+        }
+        if !c.is_list(b"Pin ") {
+            return;
+        }
+        let Body::List { children, .. } = &mut c.body else { return };
+        let Some(als) = children.iter().position(|k| k.is_list(b"Als2")) else { return };
+        let Some(opti) = children.iter().position(|k| k.is(b"opti")) else { return };
+        assert!(als < opti);
+        let tail = children.split_off(opti);
+        children.truncate(als);
+        children.push(Chunk::list(*b"Alas", vec![Chunk::data(*b"alas", body.clone())]));
+        if let Some((prefix, suffix)) = naming {
+            for (id, text) in [(*b"pfix", prefix), (*b"sfix", suffix)] {
+                let mut z = text.as_bytes().to_vec();
+                z.push(0);
+                children.push(Chunk::data(id, z));
+            }
+        }
+        children.extend(tail);
+        // The items of the issue have no stored name either: their `opti` name is empty, so the
+        // item falls back to its file name.
+        if let Some(opti) = children.iter_mut().find(|k| k.is(b"opti"))
+            && let Body::Data(d) = &mut opti.body
+        {
+            for b in d.to_mut().iter_mut().skip(58).take(256) {
+                *b = 0;
+            }
+        }
+        patched += 1;
+    });
+    assert_eq!(patched, 1, "the synthetic project has one footage item");
     write(&file).unwrap()
 }
 
