@@ -8,9 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use candle_core::{Device, Tensor};
 use effectcraft_segment::{MaskModel, ModelInfo, SAM2_TINY};
 
-use crate::model::Encoded;
 use crate::prompt::{INPUT_SIZE, Prompt};
-use crate::session::VideoModel;
+use crate::session::{FrameFeatures, VideoModel};
 use crate::{Error, Result};
 
 /// Largest frame accepted (pixels per side and in total).
@@ -57,7 +56,7 @@ fn fingerprint(rgb: &[[f32; 3]], w: usize, h: usize) -> u64 {
 pub struct Sam2Mask {
     model: Arc<VideoModel>,
     info: &'static ModelInfo,
-    last: Mutex<Option<(u64, Arc<Encoded>)>>,
+    last: Mutex<Option<(u64, Arc<FrameFeatures>)>>,
     used: Mutex<std::time::Instant>,
     pub(crate) peak: std::sync::atomic::AtomicU64,
 }
@@ -82,14 +81,14 @@ impl Sam2Mask {
         &self.model
     }
 
-    fn encoded(&self, rgb: &[[f32; 3]], w: usize, h: usize) -> Result<Arc<Encoded>> {
+    fn encoded(&self, rgb: &[[f32; 3]], w: usize, h: usize) -> Result<Arc<FrameFeatures>> {
         let key = fingerprint(rgb, w, h);
         if let Some((k, e)) = self.last.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
             && *k == key
         {
             return Ok(e.clone());
         }
-        let enc = Arc::new(self.model.encode(&preprocess(rgb, w, h)?)?);
+        let enc = Arc::new(self.model.frame_features(&preprocess(rgb, w, h)?)?);
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some((key, enc.clone()));
         Ok(enc)
     }
@@ -105,11 +104,15 @@ impl Sam2Mask {
             return Err(Error::Input("SAM 2 needs at least one point or a box".into()));
         }
         let multimask = p.points.len() + 2 * usize::from(p.bbox.is_some()) <= 1;
-        let out = self.model.image.segment(&enc, &p, multimask)?;
-        let ious = out.iou.flatten_all()?.to_vec1::<f32>()?;
-        let best = ious.iter().enumerate().fold((0usize, f32::NEG_INFINITY), |b, (i, v)| if *v > b.1 { (i, *v) } else { b }).0;
-        let logits = out.masks.narrow(1, best, 1)?.upsample_bilinear2d(h, w, false)?;
-        Ok(candle_nn::ops::sigmoid(&logits)?.flatten_all()?.to_vec1::<f32>()?)
+        // the decoder and the resize to the frame run on the GPU when the frame was encoded there
+        let result = self.model.click(&enc, &p, multimask, (w, h), || preprocess(rgb, w, h));
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, features)) = last.as_mut()
+            && !self.model.retain_usable_features(features)
+        {
+            *last = None;
+        }
+        result
     }
 }
 

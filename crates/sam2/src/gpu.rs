@@ -1,8 +1,8 @@
 // Original work for EffectCraft (wgpu compute kernels); the maths follows the Hugging Face
 // `transformers` SAM 2 implementation (Apache-2.0, see NOTICE).
-//! An optional GPU path for the heavy parts of SAM 2 (the Hiera backbone, the neck and the memory
-//! attention), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike, where candle has
-//! no backend for the first. The CPU path stays the reference: every kernel is tested against it,
+//! An optional GPU path for SAM 2 (the Hiera backbone, the neck, the memory attention, the mask
+//! decoder and the memory encoder), as wgpu compute kernels: it runs on AMD, NVIDIA and Intel alike,
+//! where candle has no backend for the first. The CPU path stays the reference: every kernel is tested against it,
 //! and any GPU failure (no adapter, an out-of-memory error, a lost device) is an `Err` the caller
 //! answers by running the CPU path.
 
@@ -13,7 +13,7 @@ use wgpu::util::DeviceExt;
 
 use crate::{Error, Result};
 
-const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"));
+const SHADER: &str = concat!(include_str!("gpu/kernels.wgsl"), include_str!("gpu/kernels_ops.wgsl"), include_str!("gpu/kernels_decoder.wgsl"));
 /// Words in a kernel's parameter block.
 const PARAM_WORDS: usize = 24;
 
@@ -77,6 +77,18 @@ pub struct Gpu {
     turn: Mutex<()>,
     error: Arc<Mutex<Option<String>>>,
     adapter: String,
+}
+
+/// Exclusive access to the shared command encoder. Unsubmitted work is dropped at the end of the job.
+pub struct GpuTurn<'a> {
+    gpu: &'a Gpu,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl Drop for GpuTurn<'_> {
+    fn drop(&mut self) {
+        drop(self.gpu.encoder.lock().unwrap_or_else(PoisonError::into_inner).take());
+    }
 }
 
 fn words(v: &[u32]) -> [u32; PARAM_WORDS] {
@@ -173,8 +185,8 @@ impl Gpu {
 
     /// One GPU pass at a time: a caller holds this while it queues, flushes and reads back a whole job, so
     /// two threads never interleave their dispatches in one command stream.
-    pub fn exclusive(&self) -> std::sync::MutexGuard<'_, ()> {
-        self.turn.lock().unwrap_or_else(PoisonError::into_inner)
+    pub fn exclusive(&self) -> GpuTurn<'_> {
+        GpuTurn { gpu: self, _lock: self.turn.lock().unwrap_or_else(PoisonError::into_inner) }
     }
 
     pub fn adapter_name(&self) -> &str {
@@ -324,6 +336,51 @@ impl Gpu {
         Ok(out)
     }
 
+    /// Copy several buffers back to the CPU (after submitting everything queued) with one submission and one wait.
+    pub fn download_many(&self, bufs: &[&Buf]) -> Result<Vec<Vec<f32>>> {
+        let sizes: Vec<u64> = bufs.iter().map(|b| b.len as u64 * 4).collect();
+        let total: u64 = sizes.iter().sum();
+        if total == 0 {
+            return Ok(bufs.iter().map(|_| vec![]).collect());
+        }
+        let staging = self.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: total,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc =
+            self.encoder.lock().unwrap_or_else(PoisonError::into_inner).take().unwrap_or_else(|| self.device.create_command_encoder(&Default::default()));
+        let mut at = 0;
+        for (b, bytes) in bufs.iter().zip(&sizes) {
+            if *bytes > 0 {
+                enc.copy_buffer_to_buffer(&b.buffer, 0, &staging, at, *bytes);
+            }
+            at += bytes;
+        }
+        self.queue.submit([enc.finish()]);
+        let (tx, rx) = std::sync::mpsc::channel();
+        staging.map_async(wgpu::MapMode::Read, .., move |r| {
+            let _ = tx.send(r);
+        });
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        self.take_error()?;
+        rx.recv().map_err(|_| Error::Compute("GPU readback never completed".into()))?.map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+        let out = {
+            let view = staging.get_mapped_range(..).map_err(|e| Error::Compute(format!("GPU readback: {e}")))?;
+            let all = bytemuck::cast_slice::<u8, f32>(&view);
+            let mut parts = Vec::with_capacity(bufs.len());
+            let mut start = 0usize;
+            for b in bufs {
+                parts.push(all.get(start..start + b.len).map(<[f32]>::to_vec).ok_or_else(|| Error::Compute("GPU readback is short".into()))?);
+                start += b.len;
+            }
+            parts
+        };
+        staging.unmap();
+        Ok(out)
+    }
+
     /// Queue `C[b] = act(alpha * A[b] . B[b] + bias) (+ residual)`.
     pub fn matmul(&self, op: &Matmul<'_>) -> Result<()> {
         let (a, sa) = op.a;
@@ -394,20 +451,60 @@ impl Gpu {
                 &dummy_res
             }
         };
-        self.run(
-            if b.f16 { "matmul_w16" } else { "matmul" },
-            &[(0, a), (1, b), (2, bias), (3, c), (4, res)],
-            &params,
-            (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?, u32_of(op.batch, "batch")?),
-        );
+        let entry = if b.f16 { "matmul_w16" } else { "matmul" };
+        let groups = (u32_of(op.n.div_ceil(64), "groups")?, u32_of(op.m.div_ceil(64), "groups")?);
+        let splits = split_k(op.m, op.n, op.k, op.batch);
+        // the raw partial sums of the splits, [batch * splits, m, n]; without the room for them, one pass
+        let partial = if splits > 1 {
+            op.batch.checked_mul(splits).and_then(|v| v.checked_mul(op.m)?.checked_mul(op.n)).and_then(|len| {
+                // Native wgpu reports allocation errors when creating the buffer. Catch only OOM for this optional scratch.
+                let oom = self.device.push_error_scope(wgpu::ErrorFilter::OutOfMemory);
+                let buffer = self.zeros(len);
+                if pollster::block_on(oom.pop()).is_some() { None } else { buffer.ok() }
+            })
+        } else {
+            None
+        };
+        let Some(partial) = partial else {
+            self.run(entry, &[(0, a), (1, b), (2, bias), (3, c), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch, "batch")?));
+            return Ok(());
+        };
+        let mut params = params.to_vec();
+        params.extend([u32_of(splits, "splits")?, u32_of(op.k.div_ceil(splits).next_multiple_of(16), "split")?]);
+        self.run(entry, &[(0, a), (1, b), (2, bias), (3, &partial), (4, res)], &params, (groups.0, groups.1, u32_of(op.batch * splits, "batch")?));
+        let elements = op.batch * op.m * op.n;
+        let gx = elements.div_ceil(256).clamp(1, 65535);
+        let grid = (u32_of(gx, "groups")?, u32_of(elements.div_ceil(256).div_ceil(gx).max(1), "groups")?, 1);
+        self.run("matmul_reduce", &[(0, &partial), (2, bias), (3, c), (4, res)], &params, grid);
         Ok(())
     }
 }
 
+/// Workgroups (64 x 64 tiles of C) a matrix product should have to keep a large GPU busy.
+const BUSY_GROUPS: usize = 1024;
+/// The least k one split of a matrix product covers.
+const MIN_SPLIT_K: usize = 256;
+
+/// Into how many parts a matrix product splits its k (1: none). A product with few output tiles and a long k, like
+/// attention's `scores . v` (4096 x 256 outputs, 28736 long), would leave most of a large GPU idle: each split of k
+/// runs as its own workgroups, and a second pass sums them.
+fn split_k(m: usize, n: usize, k: usize, batch: usize) -> usize {
+    let tiles = m.div_ceil(64) * n.div_ceil(64) * batch;
+    let splits = BUSY_GROUPS.div_ceil(tiles.max(1)).min(k / MIN_SPLIT_K);
+    if splits < 2 || batch * splits > 65535 {
+        return 1;
+    }
+    // the splits actually needed once each covers a multiple of 16
+    k.div_ceil(k.div_ceil(splits).next_multiple_of(16))
+}
+
+pub mod decoder;
 pub mod encoder;
 pub mod memattn;
 pub mod memenc;
 mod ops;
+
+pub use ops::{Map, Post, Resize};
 
 /// A linear layer's weight `[out, in]` and bias `[out]` on the GPU.
 pub struct GLinear {
@@ -494,4 +591,4 @@ impl Gpu {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

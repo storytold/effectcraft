@@ -81,7 +81,8 @@ fn conv2d(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec
 }
 
 // ---------------------------------------------------------------- softmax over rows, in place on out0
-//  words: 0 rows, 1 cols. One workgroup per row.
+//  words: 0 rows, 1 cols. One workgroup per row. Two passes over the row: each thread keeps its running maximum
+//  and its sum of exponentials relative to it (rescaled when the maximum grows), then writes exp(x - max) / sum.
 @compute @workgroup_size(64)
 fn softmax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: vec3<u32>, @builtin(local_invocation_id) li: vec3<u32>) {
     let row = wg.y * nw.x + wg.x;
@@ -89,14 +90,16 @@ fn softmax(@builtin(workgroup_id) wg: vec3<u32>, @builtin(num_workgroups) nw: ve
     if (row >= rows) { return; }
     let base = row * cols;
     var mx = -3.0e38;
-    for (var c = li.x; c < cols; c += 64u) { mx = max(mx, out0[base + c]); }
+    var s = 0.0;
+    for (var c = li.x; c < cols; c += 64u) {
+        let x = out0[base + c];
+        if (x > mx) { s = s * exp(mx - x) + 1.0; mx = x; } else { s += exp(x - mx); }
+    }
     red[li.x] = mx;
     let m = reduce_max(li.x);
-    var s = 0.0;
-    for (var c = li.x; c < cols; c += 64u) { let e = exp(out0[base + c] - m); out0[base + c] = e; s += e; }
-    red[li.x] = s;
+    red[li.x] = s * exp(mx - m);
     let inv = 1.0 / reduce_sum(li.x);
-    for (var c = li.x; c < cols; c += 64u) { out0[base + c] = out0[base + c] * inv; }
+    for (var c = li.x; c < cols; c += 64u) { out0[base + c] = exp(out0[base + c] - m) * inv; }
 }
 
 // ---------------------------------------------------------------- elementwise add: out0 = in0 + in1 (n items)
