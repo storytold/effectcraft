@@ -186,6 +186,15 @@ fn channel_combiner(ctx: &EffectCtx, mut b: Buf) -> Buf {
 /// Minimax's Direction options.
 pub(crate) const MINIMAX_DIRECTIONS: [&str; 3] = ["Horizontal & Vertical", "Just Horizontal", "Just Vertical"];
 
+/// Minimax's largest Radius, the end of its slider: a larger value (an imported project, an
+/// expression) renders as this, since each plane is padded by the radius on every side.
+const MINIMAX_MAX_RADIUS: f64 = 500.0;
+
+/// Minimax's Radius `radius` in buffer pixels at `scale`, within [`MINIMAX_MAX_RADIUS`].
+pub fn minimax_radius(radius: f64, scale: f64) -> usize {
+    (radius.clamp(0.0, MINIMAX_MAX_RADIUS) * scale).round().max(0.0) as usize
+}
+
 /// `p` with `rx` / `ry` zero pixels added on every side.
 fn pad_plane(p: &Plane, rx: usize, ry: usize) -> Plane {
     let (w, h) = (p.w + 2 * rx, p.h + 2 * ry);
@@ -206,7 +215,7 @@ fn crop_plane(p: &Plane, rx: usize, ry: usize, w: usize, h: usize) -> Plane {
 }
 
 fn minimax(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let r = minimax_radius(ctx.params.f("radius"), b.scale);
     if r == 0 {
         return b;
     }
@@ -440,7 +449,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "Minimax",
             vec![
                 p("operation", "Operation", Value::Enum(1), popup(&["Minimum", "Maximum", "Minimum Then Maximum", "Maximum Then Minimum"])),
-                p("radius", "Radius", num(0.0), slider(0.0, 500.0, 0.0, 100.0, 0)),
+                p("radius", "Radius", num(0.0), slider(0.0, MINIMAX_MAX_RADIUS, 0.0, 100.0, 0)),
                 p("channel", "Channel", Value::Enum(0), popup(&["Color", "Alpha", "Alpha and Color", "Red", "Green", "Blue"])),
                 p("direction", "Direction", Value::Enum(0), popup(&MINIMAX_DIRECTIONS)),
                 p("dontShrinkEdges", "Don't Shrink Edges", Value::Bool(false), ParamUi::Checkbox),
@@ -720,6 +729,18 @@ mod tests {
         assert_eq!(shrunk.get(4, 4)[0], 1.0);
         let kept = run("ec.channel.minimax", &[("radius", num(2.0)), ("operation", Value::Enum(0)), ("dontShrinkEdges", Value::Bool(true))], img);
         assert_eq!(kept.get(0, 4)[0], 1.0);
+    }
+
+    #[test]
+    fn minimax_radius_beyond_the_slider_renders_as_its_end() {
+        // An imported Radius can reach After Effects' 32 000; unclamped, the padded planes alone
+        // would take about 16 GB each.
+        assert_eq!((minimax_radius(32000.0, 1.0), minimax_radius(32000.0, 0.5), minimax_radius(-3.0, 1.0)), (500, 250, 0));
+        let mut img = Image::filled(5, 5, [0.0, 0.0, 0.0, 1.0]);
+        img.set(2, 2, [1.0, 1.0, 1.0, 1.0]);
+        let huge = run("ec.channel.minimax", &[("radius", num(32000.0))], img.clone());
+        let end = run("ec.channel.minimax", &[("radius", num(500.0))], img);
+        assert_eq!(huge.data, end.data);
     }
 
     #[test]

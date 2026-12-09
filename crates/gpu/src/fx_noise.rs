@@ -515,7 +515,7 @@ fn morph(e: &mut Enc, img: &GpuImage, rx: usize, ry: usize, modes: [u32; 4]) -> 
 }
 
 fn minimax(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
-    let r = (ctx.params.f("radius") * b.scale).round().max(0.0) as usize;
+    let r = effectcraft_effects::minimax_radius(ctx.params.f("radius"), b.scale);
     if r == 0 {
         return Some(b);
     }
