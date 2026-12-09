@@ -4660,25 +4660,7 @@ fn background_menus(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw) {
     }
     for (response, area) in [(&outline_empty, "outline"), (&empty, "graph")] {
         crate::widgets::context_menu(response, |ui| {
-            let menu = ui.menu_button(crate::i18n::tr("New"), |ui| {
-                for (key, label, command, params) in [
-                    ("text", "Text", "layer.newText", json!({})),
-                    ("solid", "Solid…", "layer.newSolid", json!({})),
-                    ("light", "Light…", "layer.newLight", json!({})),
-                    ("camera", "Camera…", "layer.newCamera", json!({})),
-                    ("null", "Null Object", "layer.newNull", json!({})),
-                    ("shape", "Shape Layer", "layer.newShape", json!({"kind": "none"})),
-                    ("adjustment", "Adjustment Layer", "layer.newAdjustment", json!({})),
-                ] {
-                    let response = ui.button(crate::i18n::context_item(command, &params, label));
-                    app.auto.add(&format!("timeline.context.{area}.{key}"), response.rect, label);
-                    if response.clicked() {
-                        actions.push((command.into(), params));
-                        ui.close();
-                    }
-                }
-            });
-            app.auto.add(&format!("timeline.context.{area}.new"), menu.response.rect, "New");
+            new_layer_menu(ui, &mut app.auto, &format!("timeline.context.{area}"), &[], actions);
             let response = ui.button(crate::i18n::tr("Composition Settings…"));
             app.auto.add(&format!("timeline.context.{area}.settings"), response.rect, "Composition Settings…");
             if response.clicked() {
@@ -5863,6 +5845,48 @@ impl LayerMenuCaps {
     }
 }
 
+/// The same layer-creation submenu in the Composition viewer and both Timeline areas.
+pub(crate) fn new_layer_menu(
+    ui: &mut egui::Ui,
+    auto: &mut crate::automation::Registry,
+    prefix: &str,
+    layers: &[u64],
+    actions: &mut Vec<(String, serde_json::Value)>,
+) {
+    let menu = ui.menu_button(crate::i18n::tr("New"), |ui| {
+        let mut item = |ui: &mut egui::Ui, key: &str, label: &str, command: &str, params: serde_json::Value| {
+            let response = ui.button(crate::i18n::context_item(command, &params, label));
+            auto.add_response(&format!("{prefix}.{key}"), &response, label);
+            if response.clicked() {
+                if !layers.is_empty() {
+                    actions.push(("layer.select".into(), json!({"layers": layers})));
+                }
+                actions.push((command.into(), params));
+                ui.close();
+            }
+        };
+        for (key, label, command, params) in [
+            ("text", "Text", "layer.newText", json!({})),
+            ("solid", "Solid…", "layer.newSolid", json!({})),
+            ("light", "Light…", "layer.newLight", json!({})),
+            ("camera", "Camera…", "layer.newCamera", json!({})),
+            ("null", "Null Object", "layer.newNull", json!({})),
+            ("shape", "Shape Layer", "layer.newShape", json!({"kind": "none"})),
+            ("adjustment", "Adjustment Layer", "layer.newAdjustment", json!({})),
+        ] {
+            item(ui, key, label, command, params);
+        }
+        let heading = crate::i18n::command_label("layer.newPrimitive", "3D Primitive...").trim_end_matches(['.', '…']);
+        let primitive = ui.menu_button(heading, |ui| {
+            for (kind, label) in [("cube", "Cube"), ("sphere", "Sphere"), ("plane", "Plane"), ("torus", "Torus"), ("cone", "Cone"), ("cylinder", "Cylinder")] {
+                item(ui, kind, label, "layer.new3dPrimitive", json!({"kind": kind}));
+            }
+        });
+        auto.add_response(&format!("{prefix}.primitive"), &primitive.response, "3D Primitive");
+    });
+    auto.add_response(&format!("{prefix}.new"), &menu.response, "New");
+}
+
 /// A layer row's or bar's context menu. As in After Effects, right-clicking a layer that is part
 /// of the selection keeps the selection and the menu acts on all of it; right-clicking an
 /// unselected layer selects only that layer.
@@ -5902,6 +5926,7 @@ pub(crate) fn layer_menu(
 ) {
     let Some(&id) = layers.first() else { return };
     let (auto, prefix) = auto;
+    new_layer_menu(ui, auto, prefix, layers, actions);
     let mut item = |ui: &mut egui::Ui, label: &str, cmd: &str, params: serde_json::Value| {
         if ui.button(crate::i18n::context_item(cmd, &params, label)).clicked() {
             actions.push(("layer.select".into(), json!({"layers": layers})));
@@ -5909,15 +5934,6 @@ pub(crate) fn layer_menu(
             ui.close();
         }
     };
-    ui.menu_button(crate::i18n::tr("New"), |ui| {
-        item(ui, "Text", "layer.newText", json!({}));
-        item(ui, "Solid…", "layer.newSolid", json!({}));
-        item(ui, "Light…", "layer.newLight", json!({}));
-        item(ui, "Camera…", "layer.newCamera", json!({}));
-        item(ui, "Null Object", "layer.newNull", json!({}));
-        item(ui, "Shape Layer", "layer.newShape", json!({"kind": "none"}));
-        item(ui, "Adjustment Layer", "layer.newAdjustment", json!({}));
-    });
     item(ui, "Layer Settings…", "layer.settings", json!({}));
     if caps.source {
         item(ui, "Reveal Layer Source in Project", "layer.revealSource", json!({"layers": layers}));
