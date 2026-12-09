@@ -2225,10 +2225,53 @@ fn layer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
 fn group_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
     let shown = group_background(app, g, rc);
     group_switches(app, ui, g, rc);
-    group_name(app, ui, g, rc, &shown);
+    let name_right = group_reset_button(app, ui, g, rc, &shown);
+    group_name(app, ui, g, rc, &shown, name_right);
     group_popups(app, ui, g, rc);
     group_mask_mode(ui, g, rc);
-    group_row_click(app, ui, g, rc);
+    group_row_click(app, ui, g, rc, name_right);
+}
+
+/// Expose the existing reset actions without taking over the group's selection or rename target.
+fn group_reset_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str) -> f32 {
+    let right = g.tl.cw.switches;
+    let layer = rc.layer;
+    let RowKind::Group { uid, .. } = &rc.row.kind else { return right };
+    if layer.switches.locked {
+        return right;
+    }
+    let effect = layer.props.find_group(*uid).and_then(|group| match &group.kind {
+        GroupKind::Effect { effect } => effectcraft_engine::effects::find(effect),
+        _ => None,
+    });
+    let transform = layer.transform().is_some_and(|group| group.uid == *uid);
+    if effect.is_none() && !transform {
+        return right;
+    }
+    let t = g.tl.t;
+    let text = tr("Reset");
+    let galley = g.lp.layout_no_wrap(text.into(), Tokens::ui(11.5), egui::Color32::PLACEHOLDER);
+    let width = galley.size().x + 16.0;
+    let rect = Rect::from_min_size(pos2(g.tl.cw.name_end - width, rc.r.min.y), vec2(width, rc.r.height()));
+    if rect.min.x < rc.indent + 58.0 || !g.lp.clip_rect().contains(rect.center()) {
+        return right;
+    }
+    let response = ui.interact(rect.intersect(g.lp.clip_rect()), egui::Id::unique(("timeline-group-reset", uid)), Sense::click());
+    let label = tr_args("Reset {}", &[&shown]);
+    crate::a11y::button(&response, &label, true);
+    widgets::focus_outline(ui, &response, &t);
+    let color = if response.hovered() { t.hot_text } else { t.text };
+    g.lp.galley(rect.center() - galley.size() * 0.5, galley, color);
+    app.auto.add(&format!("timeline.group.{uid}.reset"), response.rect, &label);
+    if response.clicked() {
+        let action = if transform {
+            ("layer.transform", json!({"layer": layer.id.0, "op": "reset"}))
+        } else {
+            ("effect.reset", json!({"layer": layer.id.0, "effect": uid}))
+        };
+        g.tl.actions.push((action.0.into(), action.1));
+    }
+    rect.min.x
 }
 
 /// An expression row: its controls and the editor.
@@ -3718,12 +3761,12 @@ fn group_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
 }
 
 /// The group name, or its rename field.
-fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str) {
+fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str, name_right: f32) {
     let t = g.tl.t;
     let ctx = g.tl.ctx.clone();
-    let cw = &g.tl.cw;
     let actions = &mut g.tl.actions;
-    let lp = g.lp.clone();
+    let clip = g.lp.clip_rect();
+    let lp = g.lp.with_clip_rect(Rect::from_min_max(clip.min, pos2(clip.max.x.min(name_right), clip.max.y)));
     let layer = rc.layer;
     let r = rc.r;
     let cy = rc.cy;
@@ -3731,7 +3774,7 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
     let RowKind::Group { uid, name, .. } = &rc.row.kind else { return };
     let group_edit: Option<(u64, u64, String)> = ctx.data(|d| d.get_temp(group_rename_id()));
     if let Some((_, _, mut buf)) = group_edit.filter(|(rl, ru, _)| *rl == layer.id.0 && ru == uid) {
-        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((cw.switches - 4.0).max(indent + 60.0), r.max.y - 2.0));
+        let field = Rect::from_min_max(pos2(indent + 8.0, r.min.y + 2.0), pos2((name_right - 4.0).max(indent + 42.0), r.max.y - 2.0));
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(field));
         let er = child.add(egui::TextEdit::singleline(&mut buf).font(Tokens::ui(12.0)).desired_width(field.width()));
         app.auto.add(&format!("timeline.group.{uid}.nameEdit"), er.rect, &buf);
@@ -3812,16 +3855,15 @@ fn group_mask_mode(ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
 }
 
 /// Group row click and double-click.
-fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
+fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_right: f32) {
     let cid = g.tl.cid;
-    let cw = &g.tl.cw;
     let actions = &mut g.tl.actions;
     let ui_actions = &mut g.ui_actions;
     let layer = rc.layer;
     let r = rc.r;
     let indent = rc.indent;
     let RowKind::Group { uid, name, fx, .. } = &rc.row.kind else { return };
-    let gr_rect = Rect::from_min_max(pos2(indent + 8.0, r.min.y), pos2(cw.switches, r.max.y));
+    let gr_rect = Rect::from_min_max(pos2(indent + 8.0, r.min.y), pos2(name_right, r.max.y));
     // Effects, masks, shape items and animators drag to a new place among their siblings.
     let group = layer.props.find_group(*uid);
     let movable = !layer.switches.locked && group.is_some_and(PropGroup::is_instance);
