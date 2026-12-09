@@ -297,15 +297,67 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
     let nav_h = if super::precomp::has_flow(app) { 0.0 } else { 24.0 };
     let nav = Rect::from_min_size(rect.min, vec2(rect.width(), nav_h));
     p.rect_filled(nav, 0.0, t.panel_bg);
-    let mut x = nav.min.x + 10.0;
     let open = if nav_h > 0.0 { app.session.state.open_comps.clone() } else { vec![] };
-    for oc in open {
-        let name = app.session.project.item(oc).map(|i| i.name.clone()).unwrap_or_default();
-        let g = p.layout_no_wrap(name.clone(), Tokens::ui(11.5), t.text);
+    let chips: Vec<(effectcraft_engine::project::ItemId, String, std::sync::Arc<egui::Galley>)> = open
+        .into_iter()
+        .map(|oc| {
+            let name = app.session.project.item(oc).map(|i| i.name.clone()).unwrap_or_default();
+            let g = p.layout_no_wrap(name.clone(), Tokens::ui(11.5), t.text);
+            (oc, name, g)
+        })
+        .collect();
+    // A row longer than the viewer scrolls sideways: the mouse wheel or a trackpad swipe over it,
+    // the arrows at its ends, or a composition button taking the keyboard focus (#4721). The
+    // offset is kept per viewer position, and the composition shown is scrolled into view when
+    // it changes.
+    let content_w = 20.0 + chips.iter().map(|(_, _, g)| g.size().x + 20.0).sum::<f32>();
+    let overflow = content_w > nav.width();
+    let arrow_w = if overflow { 18.0 } else { 0.0 };
+    let inner = Rect::from_min_max(pos2(nav.min.x + arrow_w, nav.min.y), pos2(nav.max.x - arrow_w, nav.max.y));
+    let max_off = (content_w - inner.width()).max(0.0);
+    let off_id = egui::Id::unique(("viewer-nav-offset", nav.min.x.round() as i32, nav.min.y.round() as i32));
+    let (mut offset, shown_before) = ui.data(|d| d.get_temp::<(f32, u64)>(off_id)).unwrap_or((0.0, u64::MAX));
+    if overflow && ui.rect_contains_pointer(nav) {
+        let d = ui.input(|i| i.smooth_scroll_delta);
+        offset -= if d.x.abs() > d.y.abs() { d.x } else { d.y };
+    }
+    // Where each button starts, from the row's start.
+    let mut starts = Vec::with_capacity(chips.len());
+    let mut x = 10.0;
+    for (_, _, g) in &chips {
+        starts.push(x);
+        x += g.size().x + 20.0;
+    }
+    let widths: Vec<f32> = chips.iter().map(|(_, _, g)| g.size().x + 16.0).collect();
+    let reveal = |offset: f32, i: usize| -> f32 {
+        let (Some(start), Some(width)) = (starts.get(i), widths.get(i)) else { return offset };
+        let end = start + width;
+        if *start - 10.0 < offset {
+            start - 10.0
+        } else if end + 10.0 > offset + inner.width() {
+            end + 10.0 - inner.width()
+        } else {
+            offset
+        }
+    };
+    if shown_before != cid.0
+        && let Some(i) = chips.iter().position(|(oc, ..)| *oc == cid)
+    {
+        offset = reveal(offset, i);
+    }
+    offset = offset.clamp(0.0, max_off);
+    let row = p.with_clip_rect(inner);
+    let mut focused: Option<usize> = None;
+    for (i, (oc, name, g)) in chips.into_iter().enumerate() {
+        let x = inner.min.x + starts.get(i).copied().unwrap_or(0.0) - offset;
         let r = Rect::from_min_size(pos2(x, nav.min.y + 3.0), vec2(g.size().x + 16.0, 18.0));
-        let resp = ui.interact(r, egui::Id::unique(("nav", oc.0)), Sense::click());
         let active = oc == cid;
-        p.rect_filled(
+        let resp = ui.interact(r.intersect(inner), egui::Id::unique(("nav", oc.0)), Sense::click());
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &name));
+        if resp.has_focus() {
+            focused = Some(i);
+        }
+        row.rect_filled(
             r,
             9.0,
             if active {
@@ -316,13 +368,37 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
                 Color32::TRANSPARENT
             },
         );
-        p.galley_with_override_text_color(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, if active { t.tab_text_active } else { t.text_dim });
-        app.auto.add(&format!("viewer.nav.{}", oc.0), r, &name);
+        row.galley_with_override_text_color(pos2(r.min.x + 8.0, r.center().y - g.size().y / 2.0), g, if active { t.tab_text_active } else { t.text_dim });
+        app.auto.add(&format!("viewer.nav.{}", oc.0), r.intersect(inner), &name);
         if resp.clicked() {
             app.session.open_comp(oc);
         }
-        x = r.max.x + 4.0;
     }
+    if let Some(i) = focused {
+        offset = reveal(offset, i);
+    }
+    if overflow {
+        for (back, id, label) in [(true, "viewer.nav.back", "Scroll compositions left"), (false, "viewer.nav.forward", "Scroll compositions right")] {
+            let r = if back {
+                Rect::from_min_size(nav.min, vec2(arrow_w, nav_h))
+            } else {
+                Rect::from_min_size(pos2(nav.max.x - arrow_w, nav.min.y), vec2(arrow_w, nav_h))
+            };
+            let can = if back { offset > 0.5 } else { offset < max_off - 0.5 };
+            let resp = ui.interact(r, egui::Id::unique((id, nav.min.x.round() as i32, nav.min.y.round() as i32)), Sense::click());
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, can, crate::i18n::tr(label)));
+            if can && resp.hovered() {
+                p.rect_filled(r, 0.0, t.hover);
+            }
+            p.text(r.center(), egui::Align2::CENTER_CENTER, if back { "‹" } else { "›" }, Tokens::ui(14.0), if can { t.text } else { t.text_faint });
+            app.auto.add(id, r, label);
+            if can && resp.clicked() {
+                offset += if back { -inner.width() * 0.6 } else { inner.width() * 0.6 };
+            }
+        }
+    }
+    let offset = offset.clamp(0.0, max_off);
+    ui.data_mut(|d| d.insert_temp(off_id, (offset, cid.0)));
     v.nav = nav;
 }
 
