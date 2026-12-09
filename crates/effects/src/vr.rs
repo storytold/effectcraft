@@ -453,13 +453,13 @@ impl Proj {
             }
             FULL_DOME => {
                 let half = (self.fov.clamp(1.0, 360.0) / 2.0).to_radians();
-                let th = d[1].clamp(-1.0, 1.0).acos();
+                let l = d[0].hypot(d[2]);
+                let th = l.atan2(d[1]);
                 if th > half + 1e-9 {
                     return None;
                 }
                 let s = w.min(h) / 2.0;
                 let r = th / half;
-                let l = (d[0] * d[0] + d[2] * d[2]).sqrt();
                 let (cu, cv) = if l > 1e-12 { (d[0] / l, d[2] / l) } else { (0.0, 0.0) };
                 Some((w / 2.0 + cu * r * s, h / 2.0 + cv * r * s, None))
             }

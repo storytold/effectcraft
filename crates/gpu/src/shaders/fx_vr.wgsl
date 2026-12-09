@@ -234,13 +234,14 @@ fn fxv_proj_sample(kind: u32, fov: f32, d: vec3<f32>) -> vec4<f32> {
     }
     if (kind == 8u) {
         let half = radians(clamp(fov, 1.0, 360.0) / 2.0);
-        let th = acos_p(clamp(d.y, -1.0, 1.0));
+        // The transverse components retain small angles after d.y rounds to 1.
+        let l = length(d.xz);
+        let th = atan2(l, d.y);
         if (th > half + 1e-6) {
             return vec4<f32>(0.0);
         }
         let s = min(w, h) / 2.0;
         let r = th / half;
-        let l = sqrt(d.x * d.x + d.z * d.z);
         var cu = 0.0;
         var cv = 0.0;
         if (l > 1e-12) {

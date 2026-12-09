@@ -128,6 +128,31 @@ fn converter() {
 }
 
 #[test]
+fn narrow_fulldome_keeps_small_angles_near_the_center() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.vr.converter").unwrap();
+    let size = [1024.0, 1024.0];
+    let mut params =
+        effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+    for (key, value) in [("sourceProjection", e(8)), ("targetProjection", e(8)), ("sourceFullDomeFov", n(1.0)), ("targetFullDomeFov", n(2.0))] {
+        params.values.insert(key.into(), value);
+    }
+    let mut img = effectcraft_raster::Image::filled(1024, 1024, [0.0, 0.0, 0.0, 1.0]);
+    for y in 509..517 {
+        for x in 520..527 {
+            img.set(x, y, [1.0, 0.0, 0.0, 1.0]);
+        }
+    }
+    let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
+    let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 11, adjustment: false, env: Default::default() };
+    let expected = (spec.render)(&ctx(), buf.clone()).img.get(517, 512);
+    let rendered = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap();
+    let actual = rendered.img.get(517, 512);
+    assert!(expected[0] > 0.9, "the CPU reaches the bright patch beyond the center");
+    assert!((actual[0] - expected[0]).abs() < 1e-3, "GPU {actual:?}, CPU {expected:?}");
+}
+
+#[test]
 fn generated() {
     layouts("ec.vr.chromaticaberrations", &[("aberrationRed", n(40.0)), ("aberrationBlue", n(-30.0))]);
     case("ec.vr.chromaticaberrations", &[("centerTilt", n(30.0)), ("centerPan", n(-60.0)), ("falloff", n(10.0)), ("falloffInvert", on())]);
