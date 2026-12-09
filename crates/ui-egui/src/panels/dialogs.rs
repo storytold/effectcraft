@@ -281,9 +281,9 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
             let corner = Rect::from_min_size(outer_rect.max - vec2(16.0, 16.0), vec2(16.0, 16.0));
             let resize = ui.interact(corner, id.with("resize"), Sense::click_and_drag()).on_hover_cursor(egui::CursorIcon::ResizeNwSe);
             let grip_stroke = egui::Stroke::new(1.0, if resize.hovered() || resize.has_focus() { t.tab_text_active } else { t.text_dim });
-            for offset in [4.0, 8.0, 12.0] {
+            for inset in [4.0, 8.0, 12.0] {
                 ui.painter()
-                    .line_segment([egui::pos2(corner.max.x - offset, corner.max.y - 2.0), egui::pos2(corner.max.x - 2.0, corner.max.y - offset)], grip_stroke);
+                    .line_segment([egui::pos2(corner.max.x - inset, corner.max.y - 2.0), egui::pos2(corner.max.x - 2.0, corner.max.y - inset)], grip_stroke);
             }
             resize.widget_info(|| {
                 let mut info = egui::WidgetInfo::labeled(egui::Role::Button, true, tr("Resize dialog"));
@@ -292,6 +292,8 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
             });
             let mut key_delta = vec2(0.0, 0.0);
             if resize.has_focus() {
+                // Keep the arrows on the grip: without the lock egui also reads each press as "move focus".
+                ui.memory_mut(|m| m.set_focus_lock_filter(resize.id, egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() }));
                 ui.input(|i| {
                     if i.key_pressed(egui::Key::ArrowRight) {
                         key_delta.x += 16.0;
@@ -308,8 +310,16 @@ fn modal_resizable(ctx: &egui::Context, title: &str, default_size: egui::Vec2, m
                 });
             }
             if resize.dragged() || key_delta != vec2(0.0, 0.0) {
-                size = (size + resize.drag_delta() + key_delta).clamp(min_clamped, space);
-                ui.ctx().data_mut(|d| d.insert_temp(size_id, size));
+                let grown = (size + resize.drag_delta() + key_delta).clamp(min_clamped, space);
+                // The dialog is centred, so growing it by d moves its corner by d / 2. Shift the anchor by
+                // the other d / 2 so the top-left stays put and the grip follows the pointer.
+                let new_room = ((ctx.content_rect().size() - grown) * 0.5).max(vec2(0.0, 0.0));
+                let shifted = (offset + (grown - size) * 0.5).clamp(-new_room, new_room);
+                size = grown;
+                ui.ctx().data_mut(|d| {
+                    d.insert_temp(size_id, size);
+                    d.insert_temp(offset_id, shifted);
+                });
             }
             crate::color_picker::note_overlay(ui.ctx(), outer_rect);
         });
@@ -438,7 +448,11 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                 });
             }
-            _ => about_main(app, ui, t, &mut cmd),
+            _ => {
+                // Scrolls on a short window, so the links stay reachable and the footer (Close) stays in view.
+                let h = (body_h - 68.0).max(0.0);
+                egui::ScrollArea::vertical().max_height(h).auto_shrink([false, true]).show(ui, |ui| about_main(app, ui, t, &mut cmd));
+            }
         }
         ui.add_space(8.0);
         ui.horizontal(|ui| {
