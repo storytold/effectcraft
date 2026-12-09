@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use crate::i18n::{tr, tr_args};
 use effectcraft_engine::effects::paint;
+use effectcraft_engine::geom::{Mat3, vec2 as gv2};
 use effectcraft_engine::project::{Comp, ItemId, Layer, LayerId, Project};
 use effectcraft_engine::render::{EvalCtx, ExprHost, FootageSource, LayerCache, RenderOpts, Renderer};
 use effectcraft_engine::time::Tick;
@@ -371,7 +372,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let canvas_bottom = if roto.is_some() { bar.min.y - 18.0 } else { bar.min.y };
     let area = Rect::from_min_max(pos2(rect.min.x, top.max.y), pos2(rect.max.x, canvas_bottom));
     // The layer's effect bounds, in effect space (where paint and Roto Brush strokes are).
-    let [lw, lh] = effectcraft_engine::render::effect_bounds(&app.session.project, &comp, &layer).0;
+    let ([lw, lh], eo) = effectcraft_engine::render::effect_bounds(&app.session.project, &comp, &layer);
     let fit = ((area.width() - 40.0) as f64 / lw).min((area.height() - 40.0) as f64 / lh).max(0.01) as f32;
     ctx.data_mut(|d| d.insert_temp(fit_id(), fit));
     let zoom = app.ui.layer_zoom.filter(|z| z.is_finite() && *z > 0.0).unwrap_or(fit) as f64;
@@ -422,6 +423,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     if roto.is_some_and(|r| r == view) {
         super::roto_tool::draw_overlay(app, &ctx, &painter, &comp, &layer, scale, &to_screen);
     }
+    // The current track's points (Tracker panel), as the Composition panel shows them, here in
+    // effect space: the layer's own pixels for footage and solids (#3900).
+    let track = super::tracker::viewer_track(app).filter(|(tl, _)| *tl == layer.id && layer.is_active_at(time)).map(|(_, tu)| tu);
+    let map = super::viewer::ViewerMap { origin, zoom: zoom as f32, comp: [lw as f32, lh as f32], area };
+    let l2e = Mat3::translate(gv2(-eo[0], -eo[1]));
+    let track_hits = track.map(|tu| super::tracker::draw_overlay(app, &painter, &map, &l2e, (&layer, tu), time, "layerPanel")).unwrap_or_default();
     painter.rect_stroke(frame, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
     app.auto.add("layerPanel.canvas", frame, &layer.name);
     app.auto.add("layerPanel.area", area, "Layer panel");
@@ -482,6 +489,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         super::roto_tool::interact(app, ui, &painter, area, &layer, zoom, super::roto_tool::LayerXform { to_screen: &to_screen, to_layer: &to_layer });
         return;
     }
+    // Interaction: the Selection tool drags the track points.
+    if app.ui.tool == Tool::Selection
+        && let Some(tu) = track
+    {
+        track_drag(app, ui, &map, &l2e, (&layer, tu), time, &track_hits);
+        return;
+    }
     // Interaction: paint tools.
     let resp = ui.interact(area, egui::Id::unique("layer-panel-interact"), Sense::click_and_drag());
     let kind = app.ui.tool.paint_kind();
@@ -537,6 +551,63 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     {
         let stroke = StrokeCtx { layer: layer.id.0, kind, zoom, did, diameter: o.diameter, color: o.color, to_layer: &to_layer, to_screen: &to_screen };
         paint_stroke(app, ui, &painter, &resp, &stroke);
+    }
+}
+
+/// A track point drag in the Layer panel and its undo merge key.
+#[derive(Clone)]
+struct TrackDrag {
+    drag: super::tracker::Drag,
+    merge: String,
+}
+
+/// The Selection tool on the current track's points (`hits`, drawn this frame): a press on a
+/// point, its search region, a region corner or the attach point starts a drag, and each step
+/// runs `track.setPoint` like the Composition panel does, merged into one undo step per drag.
+fn track_drag(
+    app: &mut EffectcraftApp,
+    ui: &egui::Ui,
+    map: &super::viewer::ViewerMap,
+    l2e: &Mat3,
+    (layer, tracker): (&Layer, effectcraft_engine::project::Uid),
+    time: Tick,
+    hits: &[super::tracker::Hit],
+) {
+    let resp = ui.interact(map.area, egui::Id::unique("layer-panel-track"), Sense::click_and_drag());
+    let did = egui::Id::unique("layer-panel-track-drag");
+    if let Some(hp) = resp.hover_pos() {
+        let lp = map.to_comp(hp);
+        app.pointer_comp = Some([lp[0] as f32, lp[1] as f32]);
+        if super::tracker::hit_at(hits, hp).is_some() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Move);
+        }
+    }
+    if resp.drag_started_by(egui::PointerButton::Primary)
+        && let Some(press) = ui.input(|i| i.pointer.press_origin())
+        && let Some(hit) = super::tracker::hit_at(hits, press)
+        && let Some(drag) = super::tracker::begin_drag(layer, tracker, time, l2e, hit, map.to_comp(press))
+    {
+        let n = ui.data_mut(|d| {
+            let n: u64 = d.get_temp(egui::Id::unique("layer-panel-track-n")).unwrap_or(0) + 1;
+            d.insert_temp(egui::Id::unique("layer-panel-track-n"), n);
+            n
+        });
+        ui.data_mut(|d| d.insert_temp(did, TrackDrag { drag, merge: format!("layer-panel-track-{n}") }));
+    }
+    let Some(td) = ui.data(|d| d.get_temp::<TrackDrag>(did)) else { return };
+    if let Some(pos) = resp.interact_pointer_pos()
+        && resp.dragged_by(egui::PointerButton::Primary)
+    {
+        let mut q = super::tracker::drag_params(&td.drag, map.to_comp(pos));
+        q["layer"] = json!(layer.id.0);
+        q["tracker"] = json!(tracker);
+        q["merge"] = json!(td.merge);
+        if let Err(e) = app.session.execute("track.setPoint", q) {
+            app.ui.status = e.to_string();
+        }
+    }
+    if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
+        ui.data_mut(|d| d.remove::<TrackDrag>(did));
     }
 }
 

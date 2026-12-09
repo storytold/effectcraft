@@ -141,3 +141,40 @@ fn zoomed_out_track_point_can_be_grabbed() {
         assert_eq!(rect(&h, "viewer.track.1.attach").width(), 12.0, "{mag}×");
     }
 }
+
+/// #3900: a double-clicked layer opens in the Layer panel, where After Effects places track
+/// points. The current track's points are drawn there too, and dragging one moves it in layer
+/// pixels at the panel's own zoom, one undo step per drag.
+#[test]
+fn track_points_show_and_drag_in_the_layer_panel() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Track", "width": 1920, "height": 1080, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Plate", "width": 1280, "height": 720, "color": "#406080"})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Plate"]})).unwrap();
+    s.execute("track.motion", json!({})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Layer);
+    h.run_steps(3);
+    let all = ids(&h);
+    for want in ["layerPanel.track.1.feature", "layerPanel.track.1.search", "layerPanel.track.1.attach"] {
+        assert!(all.iter().any(|i| i == want), "missing {want} in the Layer panel");
+    }
+    let zoom = rect(&h, "layerPanel.canvas").width() as f64 / 1280.0;
+    let point = |h: &mut Harness<'_, EffectcraftApp>| h.state_mut().session.execute("track.status", json!({})).unwrap()["tracker"]["points"][0].clone();
+    let p0 = point(&mut h);
+    let fr = rect(&h, "layerPanel.track.1.feature");
+    let from = fr.center() + egui::vec2(fr.width() * 0.35, 0.0);
+    drag(&mut h, from, from + egui::vec2(40.0, 20.0));
+    let p1 = point(&mut h);
+    let dx = p1["center"][0].as_f64().unwrap() - p0["center"][0].as_f64().unwrap();
+    let dy = p1["center"][1].as_f64().unwrap() - p0["center"][1].as_f64().unwrap();
+    assert!((dx - 40.0 / zoom).abs() < 1.0 && (dy - 20.0 / zoom).abs() < 1.0, "moved by ({dx}, {dy}) at zoom {zoom}");
+    let undo = h.state().session.history.undo.iter().filter(|(l, _)| l == "Move Track Point").count();
+    assert_eq!(undo, 1, "one undo step per drag");
+    // The drawn point follows the move.
+    let moved = rect(&h, "layerPanel.track.1.feature");
+    assert!(moved.center().x > fr.center().x + 30.0 && moved.center().y > fr.center().y + 10.0, "{fr:?} → {moved:?}");
+}

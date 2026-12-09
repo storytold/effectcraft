@@ -694,9 +694,18 @@ pub struct Drag {
 
 const TRACK_COL: Color32 = Color32::from_rgb(0xf0, 0xc8, 0x3c);
 
-/// Draw the current track's points (layer → comp matrix `m`) and return their hit areas, from the
-/// most to the least specific.
-pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &ViewerMap, m: &Mat3, layer: &Layer, tracker: Uid, comp_time: Tick) -> Vec<Hit> {
+/// Draw the current track's points (layer → `map` space matrix `m`) and return their hit areas,
+/// from the most to the least specific. `panel` prefixes their automation ids (`viewer`, or
+/// `layerPanel` in the Layer panel).
+pub fn draw_overlay(
+    app: &mut EffectcraftApp,
+    painter: &egui::Painter,
+    map: &ViewerMap,
+    m: &Mat3,
+    (layer, tracker): (&Layer, Uid),
+    comp_time: Tick,
+    panel: &str,
+) -> Vec<Hit> {
     let Some((g, _)) = layer.tracker(tracker) else { return vec![] };
     let lt = layer.layer_time(comp_time);
     let scr = |p: [f64; 2]| {
@@ -749,14 +758,14 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
         let grab = if super::viewer_overlays::point_in_quad(a, &fq) { 12.0f32.min(fr.width().min(fr.height()) * 0.5) } else { 12.0 };
         let hr = Rect::from_center_size(a, vec2(grab, grab));
         hits.push(Hit { point: n, part: Part::Attach, rect: hr, quad: None });
-        app.auto.add(&format!("viewer.track.{n}.attach"), hr, "Attach Point");
+        app.auto.add(&format!("{panel}.track.{n}.attach"), hr, "Attach Point");
         for (k, q) in fq.iter().enumerate() {
             let r = Rect::from_center_size(*q, vec2(5.0, 5.0));
             if fbig {
                 painter.rect_filled(r, 0.0, TRACK_COL);
             }
             hits.push(Hit { point: n, part: Part::FeatureCorner(k), rect: r.expand(2.0), quad: None });
-            app.auto.add(&format!("viewer.track.{n}.feature.{k}"), r, "Feature region corner");
+            app.auto.add(&format!("{panel}.track.{n}.feature.{k}"), r, "Feature region corner");
         }
         for (k, q) in sq.iter().enumerate() {
             let r = Rect::from_center_size(*q, vec2(5.0, 5.0));
@@ -764,11 +773,11 @@ pub fn draw_overlay(app: &mut EffectcraftApp, painter: &egui::Painter, map: &Vie
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, TRACK_COL), StrokeKind::Middle);
             }
             hits.push(Hit { point: n, part: Part::SearchCorner(k), rect: r.expand(2.0), quad: None });
-            app.auto.add(&format!("viewer.track.{n}.search.{k}"), r, "Search region corner");
+            app.auto.add(&format!("{panel}.track.{n}.search.{k}"), r, "Search region corner");
         }
         let sr = Rect::from_points(&sq);
-        app.auto.add(&format!("viewer.track.{n}.feature"), fr, "Feature region");
-        app.auto.add(&format!("viewer.track.{n}.search"), sr, "Search region");
+        app.auto.add(&format!("{panel}.track.{n}.feature"), fr, "Feature region");
+        app.auto.add(&format!("{panel}.track.{n}.search"), sr, "Search region");
         inside.push(Hit { point: n, part: Part::Point, rect: fr, quad: Some(fq) });
         inside.push(Hit { point: n, part: Part::Search, rect: sr, quad: Some(sq) });
     }
