@@ -43,3 +43,22 @@ fn the_effect_row_wears_its_colour_label() {
     h.run_steps(3);
     assert!(h.state().auto.find(&id).is_none(), "clearing the label removes the bar");
 }
+
+#[test]
+fn the_effect_row_toggle_reports_off_and_can_be_reenabled_from_the_keyboard() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, layer, fx) = harness();
+    h.state_mut().session.execute("effect.toggle", json!({"layer": layer, "effect": fx})).unwrap();
+    h.run_steps(3);
+
+    let name = "Effect: Gaussian Blur";
+    let node = h.get_by_role_and_label(Role::CheckBox, name);
+    assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False));
+    node.focus();
+    h.run_steps(3);
+    crate::support::key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, name).accesskit_node().toggled(), Some(Toggled::True));
+}

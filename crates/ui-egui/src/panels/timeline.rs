@@ -3691,7 +3691,12 @@ fn group_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
     }
     if let Some(en) = fx {
         let fr_ = Rect::from_center_size(pos2(cw.switches + SW * 3.0 + SW / 2.0, cy), vec2(16.0, 16.0));
-        if widgets::icon_toggle(ui, fr_, Icon::Fx, *en, &t, egui::Id::unique(("gfx", uid)), Sense::click()).clicked() {
+        let icon = if *en { Icon::Fx } else { Icon::FxOff };
+        let label = tr_args("Effect: {}", &[name]);
+        // Both glyphs are visible at rest. The crossed glyph distinguishes the off state.
+        let response = widgets::icon_toggle(ui, fr_, icon, true, &t, egui::Id::unique(("gfx", uid)), Sense::click()).on_hover_text(&label);
+        crate::a11y::check_box(&response, &label, *en, true);
+        if response.clicked() {
             actions.push(("effect.toggle".into(), json!({"layer": layer.id.0, "effect": uid})));
         }
         app.auto.add(&format!("timeline.group.{uid}.fx"), fr_, name);
