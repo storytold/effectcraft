@@ -428,7 +428,8 @@ pub fn set_column(tl: &mut crate::state::TimelineState, id: &str, on: bool) -> R
     }
 }
 
-const KEYS_W: f32 = 56.0;
+/// Room for the keyframe navigator's three pointer targets ([`Tokens::target`] wide each).
+const KEYS_W: f32 = 76.0;
 const COMMENT_W: f32 = 120.0;
 const TIME_W: f32 = 72.0;
 const STRETCH_W: f32 = 60.0;
@@ -4195,32 +4196,43 @@ fn prop_key_navigator(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, r
     if prop.is_animated() && (vis.keys || vis.av) {
         let lt = layer.layer_time(time);
         let at_key = effectcraft_engine::keyframe::key_at(&prop.keys, lt).is_some();
-        let nav_x = if vis.keys { cw.keys + 12.0 } else { cw.av + 18.0 };
-        let prev = Rect::from_center_size(pos2(nav_x, cy), vec2(12.0, 14.0));
-        let mid = Rect::from_center_size(pos2(nav_x + 16.0, cy), vec2(14.0, 14.0));
-        let next = Rect::from_center_size(pos2(nav_x + 32.0, cy), vec2(12.0, 14.0));
-        icons::paint(&lp, prev.shrink(2.0), Icon::ChevronLeft, t.text_dim);
-        icons::paint(&lp, next.shrink(2.0), Icon::ChevronRight, t.text_dim);
+        // Three full pointer targets, centred in the column.
+        let (col_x, col_w) = if vis.keys { (cw.keys, KEYS_W) } else { (cw.av, AV_W) };
+        let [prev, mid, next] = widgets::key_nav_cells(col_x + (col_w - 3.0 * t.target) / 2.0, cy, rc.r.height(), &t);
+        // Made in the order they show, so Tab walks them from left to right.
+        let name = |action: &str| format!("{}: {} ({})", tr(action), prop.name, layer.name);
+        let prev_r = ui.interact(prev, egui::Id::unique(("kprev", uid)), Sense::click());
+        crate::a11y::button(&prev_r, &name("Previous keyframe"), true);
+        let mid_r = ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click());
+        crate::a11y::toggle_button(&mid_r, &name("Add or remove keyframe"), at_key);
+        let next_r = ui.interact(next, egui::Id::unique(("knext", uid)), Sense::click());
+        crate::a11y::button(&next_r, &name("Next keyframe"), true);
+        let col = |r: &egui::Response| if r.hovered() { t.text } else { t.text_dim };
+        let glyph = |r: Rect| Rect::from_center_size(r.center(), vec2(t.glyph, t.glyph));
+        icons::paint(&lp, glyph(prev), Icon::ChevronLeft, col(&prev_r));
+        icons::paint(&lp, glyph(next), Icon::ChevronRight, col(&next_r));
         let kc = if at_key { t.keyframe_selected } else { Color32::TRANSPARENT };
-        lp.add(egui::Shape::convex_polygon(
-            vec![mid.center() + vec2(0.0, -5.0), mid.center() + vec2(5.0, 0.0), mid.center() + vec2(0.0, 5.0), mid.center() + vec2(-5.0, 0.0)],
-            kc,
-            Stroke::new(1.0, t.text_dim),
-        ));
-        if ui.interact(prev, egui::Id::unique(("kprev", uid)), Sense::click()).clicked()
+        let (c, d) = (mid.center(), t.glyph / 2.0 - 0.5);
+        lp.add(egui::Shape::convex_polygon(vec![c + vec2(0.0, -d), c + vec2(d, 0.0), c + vec2(0.0, d), c + vec2(-d, 0.0)], kc, Stroke::new(1.0, col(&mid_r))));
+        for r in [&prev_r, &mid_r, &next_r] {
+            widgets::focus_outline(ui, r, &t);
+        }
+        if prev_r.clicked()
             && let Some(k) = prop.keys.iter().rev().find(|k| layer.comp_time(k.time).0 < time.0 - fr.frame_duration().0 / 2)
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(next, egui::Id::unique(("knext", uid)), Sense::click()).clicked()
+        if next_r.clicked()
             && let Some(k) = prop.keys.iter().find(|k| layer.comp_time(k.time).0 > time.0 + fr.frame_duration().0 / 2)
         {
             ui_actions.push(UiAct::SetTime(layer.comp_time(k.time)));
         }
-        if ui.interact(mid, egui::Id::unique(("kmid", uid)), Sense::click()).clicked() {
+        if mid_r.clicked() {
             actions.push(("prop.toggleKey".into(), json!({"layer": layer.id.0, "prop": uid})));
         }
+        app.auto.add(&format!("timeline.prop.{uid}.prevKey"), prev, "Previous keyframe");
         app.auto.add(&format!("timeline.prop.{uid}.addKey"), mid, "Add or remove keyframe");
+        app.auto.add(&format!("timeline.prop.{uid}.nextKey"), next, "Next keyframe");
     }
 }
 
