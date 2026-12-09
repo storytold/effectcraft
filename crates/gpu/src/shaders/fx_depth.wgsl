@@ -220,7 +220,9 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 8u: {
             let s = fxd_unpremul(px);
             let straight = vec4<f32>(s.xyz, s.w);
-            var v = vec4<f32>(0.0);
+            // An array, not a vec4: FXC (DirectX 12) aborts on a vector component written
+            // through a loop index inside a switch case (#613).
+            var v = array<f32, 4>(0.0, 0.0, 0.0, 0.0);
             for (var k = 0; k < 4; k++) {
                 let kind = P.u[1][k];
                 var x: f32;
@@ -241,10 +243,11 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
                 v[k] = x;
             }
-            let al = clamp(v.w, 0.0, 1.0);
-            var c = v.xyz;
+            let vv = vec4<f32>(v[0], v[1], v[2], v[3]);
+            let al = clamp(vv.w, 0.0, 1.0);
+            var c = vv.xyz;
             if (P.u[0].y != 0u && al > 1e-6) {
-                c = v.xyz / al;
+                c = vv.xyz / al;
             }
             o = vec4<f32>(c * al, al);
         }
