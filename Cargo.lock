@@ -1393,6 +1393,15 @@ dependencies = [
 [[package]]
 name = "craft-cms"
 version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6778913eac2a45e46f95195524f6d64445ff5379#6778913eac2a45e46f95195524f6d64445ff5379"
+dependencies = [
+ "md-5",
+ "rayon",
+]
+
+[[package]]
+name = "craft-cms"
+version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21#8fa4db64a9bb943520259ea95331a303ba788f21"
 dependencies = [
  "md-5",
@@ -1409,6 +1418,24 @@ name = "craft-color"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
 dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "craft-color"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6778913eac2a45e46f95195524f6d64445ff5379#6778913eac2a45e46f95195524f6d64445ff5379"
+dependencies = [
+ "serde",
+]
+
+[[package]]
+name = "craft-color-transform"
+version = "0.1.0"
+source = "git+https://github.com/storytold/craft-libs?rev=6778913eac2a45e46f95195524f6d64445ff5379#6778913eac2a45e46f95195524f6d64445ff5379"
+dependencies = [
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6778913eac2a45e46f95195524f6d64445ff5379)",
+ "craft-color 0.1.0 (git+https://github.com/storytold/craft-libs?rev=6778913eac2a45e46f95195524f6d64445ff5379)",
  "serde",
 ]
 
@@ -1530,7 +1557,7 @@ name = "craft-frame"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
 dependencies = [
- "craft-color",
+ "craft-color 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
  "craft-time",
  "rayon",
  "serde",
@@ -1650,7 +1677,7 @@ version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d#33be35625e252cc4f06aa375b3b428521faea37d"
 dependencies = [
  "craft-audio",
- "craft-color",
+ "craft-color 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
  "craft-frame",
  "craft-media",
  "craft-time",
@@ -2514,7 +2541,7 @@ name = "effectcraft-aep"
 version = "0.26.0"
 dependencies = [
  "craft-aep",
- "craft-cms",
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
  "craft-mime",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2570,6 +2597,7 @@ dependencies = [
 name = "effectcraft-color"
 version = "0.26.0"
 dependencies = [
+ "craft-color-transform",
  "serde",
 ]
 
@@ -2578,7 +2606,7 @@ name = "effectcraft-effects"
 version = "0.26.0"
 dependencies = [
  "chrono",
- "craft-cms",
+ "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=8fa4db64a9bb943520259ea95331a303ba788f21)",
  "effectcraft-color",
  "effectcraft-geom",
  "effectcraft-keyframe",
@@ -2693,6 +2721,7 @@ name = "effectcraft-gpu"
 version = "0.26.0"
 dependencies = [
  "bytemuck",
+ "craft-color-transform",
  "effectcraft-color",
  "effectcraft-effects",
  "effectcraft-geom",
@@ -2804,7 +2833,7 @@ name = "effectcraft-media"
 version = "0.26.0"
 dependencies = [
  "craft-audio",
- "craft-color",
+ "craft-color 0.1.0 (git+https://github.com/storytold/craft-libs?rev=33be35625e252cc4f06aa375b3b428521faea37d)",
  "craft-doc",
  "craft-docpath",
  "craft-dpx",
