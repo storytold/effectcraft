@@ -25,14 +25,12 @@ pub fn sprite_plan(id: &str, ctx: &EffectCtx, b: &Buf) -> Option<SpritePlan> {
     }
 }
 
-// ------------------------------------------------------------------ specs
-
 pub fn specs() -> Vec<EffectSpec> {
     let transfer = || popup(&["Composite", "Lighten"]);
     vec![
         spec(
             "ec.sim.ccrainfall",
-            "CC Rainfall",
+            "Rainfall",
             vec![
                 p("drops", "Drops", num(5000.0), slider(0.0, 100_000.0, 0.0, 20_000.0, 0)),
                 p("size", "Size", num(1.0), slider(0.0, 50.0, 0.0, 10.0, 2)),
@@ -53,7 +51,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccsnowfall",
-            "CC Snowfall",
+            "Snowfall",
             vec![
                 p("flakes", "Flakes", num(10_000.0), slider(0.0, 200_000.0, 0.0, 50_000.0, 0)),
                 p("size", "Size", num(3.0), slider(0.0, 50.0, 0.0, 20.0, 2)),
@@ -79,7 +77,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccbubbles",
-            "CC Bubbles",
+            "Bubbles",
             vec![
                 p("bubbleAmount", "Bubble Amount", num(100.0), slider(0.0, 10_000.0, 0.0, 1000.0, 0)),
                 p("bubbleSpeed", "Bubble Speed", num(0.5), slider(-10.0, 10.0, -2.0, 2.0, 2)),
@@ -93,7 +91,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccdrizzle",
-            "CC Drizzle",
+            "Water Ripples",
             vec![
                 p("dripRate", "Drip Rate", num(10.0), slider(0.0, 200.0, 0.0, 50.0, 2)),
                 p("longevity", "Longevity (sec)", num(1.0), slider(0.0, 30.0, 0.0, 5.0, 2)),
@@ -114,7 +112,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccstarburst",
-            "CC Star Burst",
+            "Starfield",
             vec![
                 p("scatter", "Scatter", num(100.0), slider(0.0, 1000.0, 0.0, 300.0, 1)),
                 p("speed", "Speed", num(1.0), slider(-10.0, 10.0, -4.0, 4.0, 2)),
@@ -127,7 +125,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccparticleworld",
-            "CC Particle World",
+            "Particle Emitter 3D",
             vec![
                 p("birthRate", "Birth Rate", num(0.5), slider(0.0, 100.0, 0.0, 10.0, 2)),
                 p("longevity", "Longevity (sec)", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
@@ -170,7 +168,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccparticlesystems2",
-            "CC Particle Systems II",
+            "Particle Emitter 2D",
             vec![
                 p("birthRate", "Birth Rate", num(2.0), slider(0.0, 100.0, 0.0, 20.0, 2)),
                 p("longevity", "Longevity (sec)", num(1.0), slider(0.0, 100.0, 0.0, 10.0, 2)),
@@ -198,7 +196,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.sim.ccmrmercury",
-            "CC Mr. Mercury",
+            "Liquid Particles",
             vec![
                 p("radiusX", "Radius X", num(50.0), slider(0.0, 2000.0, 0.0, 300.0, 1)),
                 p("radiusY", "Radius Y", num(50.0), slider(0.0, 2000.0, 0.0, 300.0, 1)),

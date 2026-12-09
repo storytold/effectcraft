@@ -407,11 +407,13 @@ fn fxn_echo(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 3u: {
             acc = acc + q - acc * q;
         }
+        // Composite In Back: each echo over what is there (time_fx.rs echo).
         case 4u: {
-            acc += q * (1.0 - acc.w);
-        }
-        case 5u: {
             acc = q + acc * (1.0 - q.w);
+        }
+        // Composite In Front: each echo behind what is there.
+        case 5u: {
+            acc += q * (1.0 - acc.w);
         }
         default: {
             acc += q;
@@ -420,7 +422,7 @@ fn fxn_echo(@builtin(global_invocation_id) gid: vec3<u32>) {
     textureStore(out, p, acc);
 }
 
-// Echo's finish. u[0].x = operator; f[0].x = number of frames.
+// Echo's finish. u[0].x = operator. Blend sums like Add (time_fx.rs echo), so nothing divides.
 @compute @workgroup_size(16, 16)
 fn fxn_echo_fin(@builtin(global_invocation_id) gid: vec3<u32>) {
     let p = fxn_pixel(gid);
@@ -429,9 +431,6 @@ fn fxn_echo_fin(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let op = P.u[0].x;
     var acc = textureLoad(src, p, 0);
-    if (op == 6u) {
-        acc = acc / P.f[0].x;
-    }
     if (op == 2u && acc.x == FXN_MAX) {
         acc = vec4<f32>(0.0);
     }
@@ -466,10 +465,13 @@ fn fxn_slice(ix: i32, iy: i32, iz: i32, tx: f32, ty: f32, seed: u32, nt: u32) ->
 }
 
 // noise3::typed_noise.
-fn fxn_typed_noise(x: f32, y: f32, z: f32, seed: u32, nt: u32) -> f32 {
+fn fxn_typed_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32, nt: u32) -> f32 {
     if (nt == 2u) {
-        return soft_linear_noise(x, y, z, seed);
+        return soft_linear_noise(x_in, y_in, z_in, seed);
     }
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
@@ -551,8 +553,8 @@ fn fxn_fractal(@builtin(global_invocation_id) gid: vec3<u32>) {
             u = u2;
         }
         let f = data[o + 4u];
-        u = u * f;
-        v = v * f;
+        u = scaled_lattice_coordinate(u, f);
+        v = scaled_lattice_coordinate(v, f);
         let z = data[o + 8u];
         let seed = P.u[0].w + oi;
         if (kind >= 4u && kind <= 6u) {

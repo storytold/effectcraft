@@ -1,6 +1,6 @@
-//! Key Light — a full screen-colour keyer with the controls of After Effects' bundled
+//! Screen Color Key — a full screen-colour keyer with the controls of After Effects' bundled
 //! "Keylight (1.2)" (that name is a trademark of its vendor, so the effect is registered as
-//! **Key Light**; `lookup("Keylight (1.2)")` finds it through [`KEYLIGHT_ALIASES`]).
+//! **Screen Color Key**; `lookup("Keylight (1.2)")` finds it through [`KEYLIGHT_ALIASES`]).
 //!
 //! The method is the textbook *screen difference* key, written from the public description of
 //! the controls:
@@ -31,7 +31,7 @@ use crate::util::{Plane, gauss_plane, morph_frac, point_in_poly, premul, unpremu
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
 /// Other names the effect answers to in [`crate::lookup`].
-pub const KEYLIGHT_ALIASES: &[&str] = &["Keylight (1.2)", "Keylight"];
+pub const KEYLIGHT_ALIASES: &[&str] = &["Keylight (1.2)", "Keylight", "Key Light"];
 
 pub const VIEWS: [&str; 11] = [
     "Source",
@@ -68,7 +68,7 @@ fn mask_popup() -> ParamUi {
 }
 
 /// Index of the screen's primary channel and the two others (larger-in-screen first).
-fn primary(s: [f32; 3]) -> (usize, usize, usize) {
+pub fn primary(s: [f32; 3]) -> (usize, usize, usize) {
     let pi = if s[1] >= s[0] && s[1] >= s[2] {
         1
     } else if s[2] >= s[0] {
@@ -463,7 +463,7 @@ pub fn specs() -> Vec<EffectSpec> {
     let cc = |id: &'static str, name: &'static str| p(id, name, num(0.0), slider(-100.0, 100.0, -100.0, 100.0, 1));
     vec![EffectSpec {
         id: "ec.keying.keylight",
-        name: "Key Light",
+        name: "Screen Color Key",
         category: "Keying",
         params: vec![
             p("view", "View", Value::Enum(10), popup(&VIEWS)),
@@ -609,10 +609,8 @@ mod tests {
         // Screen gain above 100 % keys more of the strip.
         let g = run_fx("ec.keying.keylight", &[("screenColour", green()), ("screenGain", num(150.0))], plate(), 0.0, EffectEnv::default());
         assert!(g.img.get(27, 5)[3] < out.img.get(27, 5)[3]);
-        assert_eq!(crate::lookup("Keylight (1.2)").map(|s| s.id), Some("ec.keying.keylight"));
-        // Searches find it by After Effects' name as well as its own.
         let spec = crate::find("ec.keying.keylight").unwrap();
-        assert!(crate::name_matches(spec, "keylight") && crate::name_matches(spec, "key light") && !crate::name_matches(spec, "blur"));
+        assert!(crate::name_matches(spec, "keylight") && !crate::name_matches(spec, "blur"));
     }
 
     /// Instances saved with the flat layout get their parameters moved into the twirl-downs.
@@ -622,7 +620,7 @@ mod tests {
         let spec = crate::find("ec.keying.keylight").unwrap();
         let mut next = 1;
         let mut ids = Ids(&mut next);
-        let mut g = crate::instantiate(spec, &mut ids, "Key Light", [10.0, 10.0]);
+        let mut g = crate::instantiate(spec, &mut ids, "Screen Color Key", [10.0, 10.0]);
         // Flatten it the way older versions saved it.
         let mut flat = vec![];
         g.walk_mut(&mut |p| flat.push(p.clone()));

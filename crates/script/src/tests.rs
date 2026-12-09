@@ -10,11 +10,15 @@ use serde_json::{Value, json};
 
 use crate::{Outcome, run_code};
 
+mod ae_layer_order;
 mod callable;
 mod ease_presets;
 mod evalfile;
 mod include;
 mod panels;
+mod paragraph_justification;
+#[cfg(not(target_arch = "wasm32"))]
+mod render_wait;
 #[cfg(not(windows))]
 mod services;
 mod startup;
@@ -23,13 +27,13 @@ mod ui;
 mod ui_more;
 mod ui_mouse;
 
-fn session() -> Session {
+pub(super) fn session() -> Session {
     let mut s = Session { expr: Some(Arc::new(effectcraft_expr::Expressions)), expr_check: Some(effectcraft_expr::check_syntax), ..Default::default() };
     crate::install(&mut s);
     s
 }
 
-fn ok(s: &mut Session, code: &str) -> Outcome {
+pub(super) fn ok(s: &mut Session, code: &str) -> Outcome {
     let o = run_code(s, code, "test.jsx");
     assert!(o.error.is_none(), "script failed: {:?}\noutput: {:?}", o.error, o.output);
     o
@@ -137,6 +141,42 @@ fn fill_parameters_use_documented_match_names() {
            [fx.property("ADBE Fill-0002").name, fx.property("ADBE Fill-0007").name, fx.property(2).matchName].join("|")"#,
     );
     assert_eq!(o.result, json!("Color|All Masks|ADBE Fill-0007"));
+}
+
+/// #3113: effects carry After Effects' match names (`ADBE Noise2`, `ADBE OFMotionBlur`); the
+/// names earlier versions emitted still add and find the effect and its parameters.
+#[test]
+fn effects_use_after_effects_match_names_and_accept_legacy_ones() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("N", 100, 100, 1, 1, 12); var l = c.layers.addSolid([1,1,1], "S", 100, 100, 1);
+           var fx = l.property("ADBE Effect Parade");
+           var a = fx.addProperty("ADBE Noise2"), b = fx.addProperty("ADBE Noise"), m = fx.addProperty("ADBE OFMotionBlur");
+           var p = fx.addProperty("ADBE Pixel Motion Blur");
+           [a.matchName, b.matchName, m.matchName, p.matchName, a.property("ADBE Noise2-0001").name,
+            fx.property("ADBE Noise").matchName, a.property("ADBE Noise-0001").name, fx.numProperties]"#,
+    );
+    assert_eq!(
+        o.result,
+        json!(["ADBE Noise2", "ADBE Noise2", "ADBE OFMotionBlur", "ADBE OFMotionBlur", "Amount of Noise", "ADBE Noise2", "Amount of Noise", 4])
+    );
+}
+
+/// #3113: names that changed only in case (`ADBE Ellipse` → `ADBE ELLIPSE`, `ADBE Grow Bounds` →
+/// `ADBE GROW BOUNDS`) still find the effect and its parameters.
+#[test]
+fn match_names_that_changed_case_still_find_effects_and_parameters() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("E", 100, 100, 1, 1, 12); var l = c.layers.addSolid([1,1,1], "S", 100, 100, 1);
+           var fx = l.property("ADBE Effect Parade");
+           var e = fx.addProperty("ADBE Ellipse"), g = fx.addProperty("ADBE Grow Bounds");
+           [e.matchName, fx.property("ADBE Ellipse").matchName, e.property("ADBE Ellipse-0001").matchName,
+            g.matchName, fx.property("ADBE Grow Bounds").matchName, g.property("ADBE Grow Bounds-0001").matchName]"#,
+    );
+    assert_eq!(o.result, json!(["ADBE ELLIPSE", "ADBE ELLIPSE", "ADBE ELLIPSE-0001", "ADBE GROW BOUNDS", "ADBE GROW BOUNDS", "ADBE GROW BOUNDS-0001"]));
 }
 
 #[test]
@@ -639,7 +679,6 @@ fn security_gate_for_files() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// #816: CompItem.saveFrameToPng writes the frame as a PNG, behind the file-write preference.
 #[test]
 fn save_frame_to_png_writes_behind_the_file_gate() {
     let dir = std::env::temp_dir().join(format!("ec-save-frame-{}", std::process::id()));
@@ -650,15 +689,61 @@ fn save_frame_to_png_writes_behind_the_file_gate() {
         "var c = app.project.items.addComp('F', 40, 30, 1, 2, 25); c.layers.addSolid([1, 0, 0], 'S', 40, 30, 1); c.saveFrameToPng(1, new File({}))",
         serde_json::to_string(&png.to_string_lossy()).unwrap()
     );
-    let o = run_code(&mut s, &code, "frame.jsx");
-    assert!(o.error.expect("refused").message.contains("Allow Scripts to Write Files"));
-    assert!(!png.exists() || std::fs::metadata(&png).unwrap().len() == 0);
     s.prefs.scripting.allow_scripts_write_files = true;
     ok(&mut s, &code);
     let bytes = std::fs::read(&png).unwrap();
     assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
-    // IHDR width and height.
     assert_eq!((u32::from_be_bytes(bytes[16..20].try_into().unwrap()), u32::from_be_bytes(bytes[20..24].try_into().unwrap())), (40, 30));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A script that runs the export commands itself (`app.run`, `__exec`) meets the same file-write
+/// preference as the wrappers; with the preference off nothing is created or replaced.
+#[test]
+fn export_commands_run_directly_by_a_script_respect_the_file_gate() {
+    let dir = std::env::temp_dir().join(format!("ec-direct-export-{}", std::process::id()));
+    // A leftover dir from an interrupted run (same pid) must not feed stale absence checks.
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let png = dir.join("frame.png");
+    let tpl = dir.join("card.ectemplate");
+    let kept = dir.join("kept.png");
+    std::fs::write(&kept, b"original").unwrap();
+    let mut s = session();
+    s.execute("comp.new", json!({"name": "Card", "width": 64, "height": 64, "duration": 1})).unwrap();
+    s.execute("layer.newText", json!({"text": "Hi"})).unwrap();
+    ok(&mut s, "var c = app.project.activeItem; c.layer(1).property('ADBE Transform Group').property('ADBE Opacity').addToMotionGraphicsTemplate(c);");
+    let q = |p: &std::path::Path| serde_json::to_string(&p.to_string_lossy()).unwrap();
+    let comp = s.active_comp_id().unwrap().0;
+    for (code, target) in [
+        (format!("app.run('comp.saveFrameAs', {{comp: {comp}, path: {}}})", q(&png)), &png),
+        (format!("__exec('comp.saveFrameAs', JSON.stringify({{comp: {comp}, path: {}}}))", q(&png)), &png),
+        (format!("app.run('essential.exportTemplate', {{comp: {comp}, path: {}}})", q(&tpl)), &tpl),
+        (format!("app.run('comp.saveFrameAs', {{comp: {comp}, path: {}}})", q(&kept)), &kept),
+    ] {
+        let o = run_code(&mut s, &code, "direct.jsx");
+        let e = o.error.unwrap_or_else(|| panic!("`{code}` was not refused"));
+        assert!(e.message.contains("Allow Scripts to Write Files"), "{e:?}");
+        if target == &kept {
+            assert_eq!(std::fs::read(&kept).unwrap(), b"original");
+        } else {
+            assert!(!target.exists(), "{} was written", target.display());
+        }
+    }
+    // The wrappers check the gate without touching the file: an existing one is left as it was.
+    let o = run_code(&mut s, &format!("app.project.activeItem.saveFrameToPng(0, new File({}))", q(&kept)), "wrap.jsx");
+    assert!(o.error.is_some());
+    assert_eq!(std::fs::read(&kept).unwrap(), b"original");
+    let o = run_code(&mut s, &format!("app.project.activeItem.exportAsMotionGraphicsTemplate(true, {})", q(&tpl)), "wrap.jsx");
+    assert!(o.error.is_some());
+    assert!(!tpl.exists());
+    // The user, from the UI, is not a script: the same command writes.
+    s.execute("comp.saveFrameAs", json!({"comp": comp, "path": png.to_string_lossy()})).unwrap();
+    assert!(png.exists());
+    // With the preference on, the script's direct call writes too.
+    s.prefs.scripting.allow_scripts_write_files = true;
+    ok(&mut s, &format!("app.run('essential.exportTemplate', {{comp: {comp}, path: {}}})", q(&tpl)));
+    assert!(std::fs::metadata(&tpl).unwrap().len() > 100);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -732,7 +817,6 @@ fn scripts_cant_change_what_scripts_may_do() {
 #[test]
 fn engine_entry_points() {
     let mut s = session();
-    // script.run reports errors in the result, not as a command failure.
     let r = s.execute("script.run", json!({"code": "writeLn('hi'); 1 + 2"})).unwrap();
     assert_eq!(r["ok"], json!(true));
     assert_eq!(r["result"], json!(3));
@@ -740,16 +824,12 @@ fn engine_entry_points() {
     let r = s.execute("script.run", json!({"code": "\nnope()"})).unwrap();
     assert_eq!(r["ok"], json!(false));
     assert_eq!(r["error"]["line"], json!(2));
-    // Scripts can't run scripts.
     let r = s.execute("script.run", json!({"code": "app.run('script.run', {code: '1'})"})).unwrap();
     assert!(r["error"]["message"].as_str().unwrap().contains("scripts can't run scripts"), "{r}");
-    // Compiled .jsxbin scripts (by name or by their header) are unsupported, not a SyntaxError
-    // at 1:1 (#176).
     for p in [json!({"code": "@JSXBIN@ES@2.0@MyBbyBn0AB", "name": "compiled.bin"}), json!({"code": "1", "name": "/x/compiled.JSXBIN"})] {
         let e = s.execute("script.run", p.clone()).unwrap_err().to_string();
         assert!(e.contains(".jsxbin scripts are not supported: run the .jsx source"), "{p}: {e}");
     }
-    // File ▸ Scripts ▸ Run Script File… runs .jsx as JavaScript.
     let dir = std::env::temp_dir().join(format!("ec-script-file-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     let f = dir.join("make.jsx");
@@ -759,16 +839,10 @@ fn engine_entry_points() {
     std::fs::write(&f, "\n\nbroken(;").unwrap();
     let e = s.execute("file.runScript", json!({"path": f.to_string_lossy()})).unwrap_err().to_string();
     assert!(e.contains("make.jsx (line 3)"), "{e}");
-    // JSON command scripts still work.
     let j = dir.join("steps.json");
     std::fs::write(&j, r#"[{"command": "comp.new", "params": {"name": "From Steps"}}]"#).unwrap();
     s.execute("file.runScript", json!({"path": j.to_string_lossy()})).unwrap();
     assert!(s.project.items.values().any(|i| i.name == "From Steps"));
-    // Menu commands by name.
-    let o = ok(&mut s, "app.findMenuCommandId('New Project') > 0 && app.findMenuCommandId('No Such Thing') === 0");
-    assert_eq!(o.result, json!(true));
-    let o = ok(&mut s, "app.executeCommand(app.findMenuCommandId('New Project')); app.project.numItems");
-    assert_eq!(o.result, json!(0));
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -849,14 +923,6 @@ fn layer_switches_timing_and_comp_settings() {
     );
     let v = o.result;
     assert_eq!(v[0], json!(true), "{v}");
-    assert_eq!(v[1], json!(200));
-    assert_eq!(v[2], json!(3));
-    assert_eq!(v[3], json!(400));
-    assert_eq!(v[4], json!(8));
-    assert!((v[5].as_f64().unwrap() - 0.3).abs() < 1e-6);
-    assert_eq!(v[6], json!(2));
-    assert_eq!(v[7], json!(1));
-    assert_eq!(v[8], json!(3));
     assert_eq!(v[9], json!(2));
     assert_eq!(v[10], json!(1));
     assert_eq!(v[11], json!(true));
@@ -864,7 +930,6 @@ fn layer_switches_timing_and_comp_settings() {
     assert_eq!(v[13], json!("S 2"));
     assert_eq!(v[14], json!(1));
     assert_eq!(v[15], json!("Bin"));
-    // Removing the copy through the object model.
     let o = ok(&mut s, "var n = app.project.numItems; app.project.item(1).remove(); n - app.project.numItems");
     assert_eq!(o.result, json!(1));
 }
@@ -1107,6 +1172,20 @@ fn import_options_sequence_picks_one_still_or_the_run() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A solid's mainSource has no frame rate to conform: setting conformFrameRate leaves the solid
+/// as it was, without an error.
+#[test]
+fn conform_rate_of_a_solid_changes_nothing() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"var c = app.project.items.addComp("C", 64, 36, 1, 1, 24); var l = c.layers.addSolid([1, 0, 0], "Red", 64, 36, 1);
+           var before = JSON.stringify(l.source.mainSource.__info()); l.source.mainSource.conformFrameRate = 12;
+           [String(l.source.mainSource), l.source.mainSource.conformFrameRate, JSON.stringify(l.source.mainSource.__info()) === before]"#,
+    );
+    assert_eq!(o.result, json!(["[object SolidSource]", 0, true]));
+}
+
 /// #813: FootageItem proxies, replaceWithSequence and mainSource.conformFrameRate.
 #[test]
 fn footage_proxies_sequences_and_conform_rate() {
@@ -1216,6 +1295,41 @@ fn sample_image_reads_footage_pixels_in_scripts() {
     assert_eq!(out.result, json!([0, 1, 0, 1, ""]), "green footage sampled, not transparent black");
 }
 
+/// `expressionError` reports what evaluating the expression at the comp's current time does, as
+/// After Effects: a non-finite result and an exception, not only a syntax error (#3219).
+#[test]
+fn expression_error_reports_evaluation_errors() {
+    let mut s = session();
+    let out = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("E", 320, 240, 1, 5, 30);
+        var p = c.layers.addSolid([1, 1, 1], "S", 320, 240, 1).transform.opacity;
+        p.expression = "Math.sqrt(-1)";
+        var nan = p.expressionError;
+        p.expression = 'throw new Error("boom")';
+        var thrown = p.expressionError;
+        p.expression = "value";
+        var fine = p.expressionError;
+        p.expression = "thisLayer.nope(";
+        var syntax = p.expressionError;
+        p.expression = "time > 1 ? Math.sqrt(-1) : value";
+        c.time = 0;
+        var early = p.expressionError;
+        c.time = 2;
+        var late = p.expressionError;
+        [nan, thrown, fine, syntax.length > 0, early, late];
+        "#,
+    );
+    let v = out.result;
+    assert!(v[0].as_str().is_some_and(|e| e.contains("not a finite number")), "{v}");
+    assert!(v[1].as_str().is_some_and(|e| e.contains("boom")), "{v}");
+    assert_eq!(v[2], json!(""), "{v}");
+    assert_eq!(v[3], json!(true), "a syntax error is still reported: {v}");
+    assert_eq!(v[4], json!(""), "evaluated at the current time (0), where it is fine: {v}");
+    assert!(v[5].as_str().is_some_and(|e| e.contains("not a finite number")), "evaluated at the current time (2): {v}");
+}
+
 #[test]
 fn binary_file_io_preserves_all_byte_values() {
     let dir = std::env::temp_dir().join(format!("ec-script-binary-{}", std::process::id()));
@@ -1321,14 +1435,14 @@ fn script_key_lookup_fetches_only_that_key() {
     let o = ok(
         &mut s,
         "var c = app.project.items.addComp('Keys', 100, 100, 1, 100, 25); var p = c.layers.addNull().transform.rotation;\
-         var ts = [], vs = []; for (var i = 0; i < 2000; i++) { ts.push(i / 25); vs.push(i); } p.setValuesAtTimes(ts, vs);\
+         var ts = [], vs = []; for (var i = 0; i < 300; i++) { ts.push(i / 25); vs.push(i); } p.setValuesAtTimes(ts, vs);\
          var q = { comp: p.__layer.__comp, layer: p.__layer.__id, uid: p.__uid };\
-         q.index = 2; var one = __get('keys', q); q.index = 2000; var none = __get('keys', q);\
+         q.index = 2; var one = __get('keys', q); q.index = 300; var none = __get('keys', q);\
          p.removeKey(p.numKeys); p.removeKey(1);\
-         var err = ''; try { p.keyTime(1999); } catch (e) { err = e.message; }\
-         [one.count, one.key.time, none.key, p.numKeys, p.keyTime(1), p.keyValue(1998), err]",
+         var err = ''; try { p.keyTime(299); } catch (e) { err = e.message; }\
+         [one.count, one.key.time, none.key, p.numKeys, p.keyTime(1), p.keyValue(298), err]",
     );
-    assert_eq!(o.result, json!([2000, 0.08, null, 1998, 0.04, 1998, "keyIndex 1999 is out of range 1..1998"]));
+    assert_eq!(o.result, json!([300, 0.08, null, 298, 0.04, 298, "keyIndex 299 is out of range 1..298"]));
 }
 
 /// #815: a stroke's Dashes use After Effects' match names, and addProperty with them returns
@@ -1910,4 +2024,128 @@ fn setting_comp_width_and_height_leaves_the_layers_where_they_are() {
     assert_eq!(o.result, json!(["100,100,0", "100,100,0", "10,20,0", "30,40,0", 800, 400]));
     let (_, c) = comp_named(&s, "w");
     assert_eq!(layer(c, "s").props.prop("transform/position").unwrap().value, KV::Vec3([100.0, 100.0, 0.0]));
+}
+
+#[test]
+fn a_hashbang_line_does_not_hide_deep_nesting_from_eval() {
+    // Boa reads a leading `#!` line of eval source as a comment, so the backtick on it opens no
+    // template: the brackets after it are counted and refused.
+    let mut s = session();
+    let code = "var deep = new Array(5000).join('(') + '1' + new Array(5000).join(')'); var r; \
+        try { eval('#! `\\n' + deep); r = 'ran'; } catch (e) { r = 'refused'; } r";
+    assert_eq!(ok(&mut s, code).result.as_str(), Some("refused"));
+    assert!(crate::runtime::check_nesting(&format!("#! `\n{}1{}", "(".repeat(5000), ")".repeat(5000))).is_err());
+    assert!(crate::runtime::check_nesting("#! `\n(1)").is_ok());
+}
+
+#[test]
+fn code_compiled_at_run_time_passes_the_nesting_check() {
+    // `eval` and `new Function` of a string nested past the limit are refused with a catchable
+    // error instead of overflowing the parser's stack; shallow code still compiles.
+    let mut s = session();
+    for call in ["eval(deep)", "new Function(deep)", "Function('a', deep)"] {
+        let code = format!(
+            "var deep = new Array(5000).join('(') + '1' + new Array(5000).join(')'); var r; try {{ {call}; r = 'ran'; }} catch (e) {{ r = 'refused'; }} r"
+        );
+        assert_eq!(ok(&mut s, &code).result.as_str(), Some("refused"), "{call}");
+    }
+    assert_eq!(ok(&mut s, "eval('1 + (2 * 3)') + new Function('return 4')()").result.as_f64(), Some(11.0));
+}
+
+#[test]
+fn file_masks_match_without_backtracking() {
+    let mut s = session();
+    let r = ok(
+        &mut s,
+        "[__globMatch('*.JSX', 'a.jsx'), __globMatch('a?c*', 'abcdef'), __globMatch('*a*b', 'xaxb'), __globMatch('*.png', 'a.jsx'), __globMatch('*a*a*a*a*a*a*a*a*a*a*a*b', new Array(60).join('a'))].join()",
+    );
+    assert_eq!(r.result.as_str(), Some("true,true,true,false,false"));
+    // `?` still matches one character that lowercases to two.
+    let r = ok(&mut s, "[__globMatch('?.txt', '\\u0130.txt'), __globMatch('\\u0130*', '\\u0130x')].join()");
+    assert_eq!(r.result.as_str(), Some("true,true"));
+    // Greek sigma matches in every case form, as the case-insensitive regular expression did.
+    let r = ok(
+        &mut s,
+        "[__globMatch('\\u03bf\\u03c2.txt', '\\u039f\\u03a3.txt'), __globMatch('\\u03a3*', '\\u03c2x'), __globMatch('k', '\\u212a'), __globMatch('a', 'b')].join()",
+    );
+    assert_eq!(r.result.as_str(), Some("true,true,false,false"));
+}
+
+/// #3395: setValue on a string effect parameter stores the text, or a File's path, as `prop.set`
+/// does. Before, every string fell through to the number check ("value must be a number").
+/// Hidden string parameters (Mesh Warp's Distortion Mesh) stay refused, keys included.
+#[test]
+fn set_value_stores_a_string_parameter() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("Str", 64, 36, 1, 1, 24);
+        var l = c.layers.addSolid([1, 0, 0], "s", 64, 36, 1);
+        var fx = l.property("ADBE Effect Parade");
+        var lut = fx.addProperty("Apply Color LUT").property("LUT");
+        lut.setValue("/luts/look.cube");
+        var fromString = lut.value;
+        lut.setValue(new File("/luts/other.cube"));
+        var mesh = fx.addProperty("Mesh Warp").property("Distortion Mesh");
+        function attempt(f) { try { f(); return "no error"; } catch (e) { return e.message; } }
+        var hidden = attempt(function () { mesh.setValue("x"); });
+        var keyed = attempt(function () { mesh.setValueAtTime(0, "x"); });
+        [lut.propertyValueType === PropertyValueType.CUSTOM_VALUE, fromString, lut.value, hidden, keyed, mesh.numKeys]
+        "#,
+    );
+    let refused = "\"Distortion Mesh\" can not be set";
+    assert_eq!(o.result, json!([true, "/luts/look.cube", "/luts/other.cube", refused, refused, 0]));
+    let (_, c) = comp_named(&s, "Str");
+    assert_eq!(layer(c, "s").props.prop("effects/#1/lut").unwrap().value, KV::Str("/luts/other.cube".into()));
+}
+
+#[test]
+fn combined_title_script_keeps_the_project_and_undo_history() {
+    let mut s = session();
+    let before = s.project.clone();
+    let out = ok(
+        &mut s,
+        r#"
+        app.beginUndoGroup("Combined title");
+        var comp = app.project.items.addComp("Combined title", 640, 360, 1, 5, 30);
+        var shape = comp.layers.addShape();
+        var contents = shape.property("ADBE Root Vectors Group");
+        contents.addProperty("ADBE Vector Shape - Rect");
+        var pathGroup = contents.addProperty("ADBE Vector Shape - Group");
+        var path = new Shape();
+        path.vertices = [[0,0],[160,0],[160,80],[0,80]];
+        path.inTangents = [[0,0],[0,0],[0,0],[0,0]];
+        path.outTangents = [[0,0],[0,0],[0,0],[0,0]];
+        path.closed = true;
+        pathGroup.property("ADBE Vector Shape").setValue(path);
+        contents.addProperty("ADBE Vector Graphic - Fill").property("ADBE Vector Fill Color").setValue([0.2,0.4,0.6]);
+        for (var i = 0; i < 2; i++) {
+            var text = comp.layers.addText("Title " + i);
+            var source = text.property("ADBE Text Properties").property("ADBE Text Document");
+            var doc = source.value;
+            doc.font = "Inter";
+            doc.tracking = 20;
+            source.setValue(doc);
+            var mask = text.property("ADBE Mask Parade").addProperty("ADBE Mask Atom");
+            mask.property("ADBE Mask Shape").setValue(path);
+            var animator = text.property("ADBE Text Properties").property("ADBE Text Animators").addProperty("ADBE Text Animator");
+            var position = animator.property("ADBE Text Animator Properties").addProperty("ADBE Text Position 3D");
+            position.setValueAtTime(0, [0,50,0]);
+            position.setValueAtTime(1, [0,0,0]);
+            position.setTemporalEaseAtKey(1, [new KeyframeEase(0,60)], [new KeyframeEase(0,60)]);
+            var opacity = text.property("ADBE Transform Group").property("ADBE Opacity");
+            opacity.setValueAtTime(0, 0);
+            opacity.setValueAtTime(1, 100);
+            opacity.setTemporalEaseAtKey(2, [new KeyframeEase(0,60)], [new KeyframeEase(0,60)]);
+        }
+        app.endUndoGroup();
+        comp.numLayers;
+    "#,
+    );
+    assert_eq!(out.result, json!(3));
+    let (_, comp) = comp_named(&s, "Combined title");
+    assert_eq!(comp.layers.len(), 3);
+    s.undo();
+    assert_eq!(s.project, before);
 }

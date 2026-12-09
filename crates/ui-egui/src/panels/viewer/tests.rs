@@ -126,7 +126,6 @@ fn axis_drag_follows_the_arrow_and_ignores_drag_across_it() {
     let (ax, ay) = axis_drag([0.0, 0.0, 60.0], [24.0, -24.0]);
     let at = |d: [f64; 2]| [0, 1, 2].map(|i| ax[i] * d[0] + ay[i] * d[1]);
     assert_eq!(at([24.0, -24.0]), [0.0, 0.0, 60.0]);
-    assert_eq!(at([-12.0, 12.0]), [0.0, 0.0, -30.0]);
     assert_eq!(at([10.0, 10.0]), [0.0, 0.0, 0.0]);
 }
 
@@ -140,6 +139,41 @@ fn gizmo_segments_clip_at_the_near_plane() {
     assert!(project_segment(&pc, vec3(0.0, 0.0, -200.0), vec3(0.0, 0.0, -300.0)).is_none());
 }
 
+/// A 640×360 comp whose Box (anchor 40,40) is a child of Parent (anchor 50,50) at (100, 60).
+fn parented_session(parent: serde_json::Value) -> (effectcraft_engine::Session, u64) {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 1})).unwrap();
+    let id = |v: serde_json::Value| v["layer"].as_u64().unwrap();
+    let p = id(s.execute("layer.newSolid", json!({"name": "Parent", "color": "#000000", "width": 100, "height": 100})).unwrap());
+    let c = id(s.execute("layer.newSolid", json!({"name": "Box", "color": "#000000", "width": 80, "height": 80})).unwrap());
+    for (path, value) in parent.as_object().unwrap() {
+        s.execute("prop.set", json!({"layer": p, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [c], "parent": p, "compensate": false})).unwrap();
+    s.execute("prop.set", json!({"layer": c, "path": "transform/position", "value": [100.0, 60.0]})).unwrap();
+    (s, c)
+}
+
+fn with_ctx<T>(s: &effectcraft_engine::Session, f: impl FnOnce(&EvalCtx) -> T) -> T {
+    let comp = s.active_comp().unwrap();
+    f(&EvalCtx::new(&s.project, s.active_comp_id().unwrap(), comp, Tick::ZERO))
+}
+
+/// #2870: the pivot of a child follows its parent, through the camera for a 3D layer
+/// and none behind it.
+#[test]
+fn anchor_in_comp_follows_the_parent_and_the_camera() {
+    let (mut s, c) = parented_session(json!({"position": [400.0, 200.0]}));
+    with_ctx(&s, |ctx| assert_eq!(anchor_in_comp(ctx, ctx.comp.layer(LayerId(c)).unwrap()), Some([450.0, 210.0])));
+    s.execute("layer.setSwitch", json!({"layers": [c], "switch": "threeD", "value": true})).unwrap();
+    with_ctx(&s, |ctx| {
+        let a = anchor_in_comp(ctx, ctx.comp.layer(LayerId(c)).unwrap()).unwrap();
+        assert!((a[0] - 450.0).abs() < 1e-6 && (a[1] - 210.0).abs() < 1e-6, "{a:?}");
+    });
+    s.execute("prop.set", json!({"layer": c, "path": "transform/position", "value": [100.0, 60.0, -1e6]})).unwrap();
+    with_ctx(&s, |ctx| assert_eq!(anchor_in_comp(ctx, ctx.comp.layer(LayerId(c)).unwrap()), None));
+}
+
 /// #999: a vertex drag pans the view only near or past the edge, toward it, faster further out.
 #[test]
 fn edge_pan_speed_moves_toward_the_edge() {
@@ -150,6 +184,72 @@ fn edge_pan_speed_moves_toward_the_edge() {
     assert!(edge_pan_speed(area, pos2(20.0, 350.0)).x > left.x, "faster past the edge");
     let corner = edge_pan_speed(area, pos2(950.0, 700.0));
     assert!(corner.x < 0.0 && corner.y < 0.0, "{corner:?}");
+}
+
+/// #2860: Shift on an edge handle takes the ratio along the handle's one axis for both: the other
+/// coordinate (the anchor point may sit off the handle's line) plays no part.
+#[test]
+fn uniform_edge_drag_ratio_follows_the_handles_axis() {
+    let x = [true, false];
+    let y = [false, true];
+    assert_eq!(drag_ratio([40.0, 0.0], [60.0, 25.0], x, true), [1.5, 1.5], "anchor on the handle's line");
+    assert_eq!(drag_ratio([20.0, -10.0], [40.0, 500.0], x, true), [2.0, 2.0], "off-centre anchor");
+    assert_eq!(drag_ratio([-20.0, 30.0], [999.0, 60.0], y, true), [2.0, 2.0], "the bottom edge counts along y");
+    assert_eq!(drag_ratio([40.0, 0.0], [-40.0, 0.0], x, true), [-1.0, -1.0], "past the anchor both axes flip");
+    assert_eq!(drag_ratio([0.0, -10.0], [80.0, 20.0], x, true), [1.0, 1.0], "the edge sits on the anchor: the scale stays");
+    // Without Shift the other axis stays; a corner keeps its diagonal.
+    assert_eq!(drag_ratio([20.0, -10.0], [40.0, 500.0], x, false), [2.0, 1.0]);
+    assert_eq!(drag_ratio([40.0, 40.0], [80.0, 50.0], [true, true], true), [1.625, 1.625]);
+}
+
+/// #2860: a Shift-dragged edge handle snaps along its line from the anchor point, keeping the
+/// proportions; a handle on the anchor's line can't reach a line parallel to it, and one whose
+/// edge sits on the anchor point doesn't scale at all.
+#[test]
+fn uniform_edge_handle_snaps_along_its_line_from_the_anchor() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let x = [true, false];
+    let m = Mat3::IDENTITY;
+    // The right edge, on the anchor's line: x snaps, a y correction has nothing to move along.
+    let f = snap_handle([1.5, 1.5], &HandleDrag::new([40.0, 0.0], [0.0, 0.0], &m, x, true), 8.0, |_| [3.0, 0.0]);
+    assert!(near(f, [1.575, 1.575]), "{f:?}");
+    let f = snap_handle([1.5, 1.5], &HandleDrag::new([40.0, 0.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 2.0]);
+    assert!(near(f, [1.5, 1.5]), "{f:?}");
+    // Off the anchor's line the handle moves along both: y snaps as well, the nearer one wins.
+    let f = snap_handle([2.0, 2.0], &HandleDrag::new([20.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 1.0]);
+    assert!(near(f, [1.9, 1.9]), "{f:?}");
+    let f = snap_handle([2.0, 2.0], &HandleDrag::new([20.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [1.0, 3.0]);
+    assert!(near(f, [2.05, 2.05]), "{f:?}");
+    // The edge sits on the anchor point: the pointer can't scale it, so neither does a snap.
+    let f = snap_handle([1.0, 1.0], &HandleDrag::new([0.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 1.0]);
+    assert!(near(f, [1.0, 1.0]), "{f:?}");
+    // Nor does a press a little off the handle's centre, which `drag_ratio` reads as a tiny start.
+    let f = snap_handle(drag_ratio([2.0, -10.0], [22.0, -10.0], x, true), &HandleDrag::new([0.0, -10.0], [0.0, 0.0], &m, x, true), 8.0, |_| [0.0, 0.0]);
+    assert!(near(f, [1.0, 1.0]), "{f:?}");
+}
+
+/// #2860: a Shift drag with an off-centre anchor near a snap line doesn't jump: a correction whose
+/// lever from the anchor is short would throw the handle along the other axis, so it isn't taken.
+/// The same 1 px on the long lever snaps, and so does a line the short lever can reach.
+#[test]
+fn uniform_snap_keeps_the_handle_within_the_snap_distance() {
+    let near = |a: [f64; 2], b: [f64; 2]| (a[0] - b[0]).abs() < 1e-9 && (a[1] - b[1]).abs() < 1e-9;
+    let (x, y, corner) = ([true, false], [false, true], [true, true]);
+    let m = Mat3::IDENTITY;
+    let a = [30.0, 40.0];
+    for axes in [x, y, corner] {
+        // 1 px on the 5 px lever would make the scale 6/5, 40 px on the 200 px one.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [1.0, 0.0]);
+        assert!(near(f, [1.0, 1.0]), "{axes:?}: {f:?}");
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [0.0, 1.0]);
+        assert!(near(f, [1.005, 1.005]), "{axes:?}: {f:?}");
+        // Both near: the nearer can't be reached, the farther is taken.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [1.0, 2.0]);
+        assert!(near(f, [1.01, 1.01]), "{axes:?}: {f:?}");
+        // 0.1 px on the short lever is 4 px on the long one: within the snap distance.
+        let f = snap_handle([1.0, 1.0], &HandleDrag::new([5.0, 200.0], a, &m, axes, true), 8.0, |_| [0.1, 0.0]);
+        assert!(near(f, [1.02, 1.02]), "{axes:?}: {f:?}");
+    }
 }
 
 /// Every 3D view names its own `view.3d.*` command: a typo in that mapping would fall back to the

@@ -60,10 +60,7 @@ fn page() -> (Session, Arc<Manual>) {
 #[test]
 fn render_queue_jobs_render_on_the_worker_gpu() {
     let _gpu = crate::gpu_test::lock();
-    let Some(g) = Gpu::headless_deferred() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let Some(g) = crate::gpu_test::require_gpu(module_path!(), pollster::block_on(Gpu::request_deferred())) else { return };
     let (mut s, off) = page();
     s.execute("renderQueue.add", json!({"format": "png", "output": "/job/f_[#####].png"})).unwrap();
     s.execute("renderQueue.render", json!({"wait": false})).unwrap();
@@ -99,10 +96,7 @@ fn render_queue_jobs_render_on_the_worker_gpu() {
 #[test]
 fn analyses_render_their_input_on_the_worker_gpu() {
     let _gpu = crate::gpu_test::lock();
-    let Some(g) = Gpu::headless_deferred() else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let Some(g) = crate::gpu_test::require_gpu(module_path!(), pollster::block_on(Gpu::request_deferred())) else { return };
     let (mut s, off) = page();
     let l = s.active_comp().unwrap().layers[0].id;
     s.execute("layer.select", json!({"layers": [l.0]})).unwrap();

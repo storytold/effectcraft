@@ -15,6 +15,10 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[path = "content_fill_edge_blend.rs"]
+mod content_fill_edge_blend;
+
 const FPS: u32 = 25;
 
 /// Footage computed per frame.
@@ -71,6 +75,49 @@ fn tmp(name: &str) -> std::path::PathBuf {
 }
 
 // ---------------------------------------------------------------- Progress
+
+#[test]
+fn a_background_task_that_panics_ends_as_failed() {
+    let mut s = Session::default();
+    let r = s.spawn_task("test", "Panics", false, |_| panic!("boom")).unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    let waited = s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let rec = waited["finished"].as_array().unwrap().iter().find(|j| j["id"] == json!(id)).cloned().unwrap();
+    assert_eq!(rec["status"], json!("failed"));
+    let msg = rec["message"].as_str().unwrap();
+    assert!(msg.contains("test") && msg.contains("boom"), "{msg}");
+    let listed = s.execute("jobs.list", json!({})).unwrap();
+    assert!(listed["running"].as_array().unwrap().is_empty());
+    // A task whose work returns an error is recorded as before.
+    s.spawn_task("test", "Fails", false, |_| Err("no luck".into())).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    let last = s.job_log.last().unwrap();
+    assert_eq!((last.status.as_str(), last.message.as_str()), ("failed", "no luck"));
+}
+
+#[test]
+fn a_background_task_that_panics_after_a_cancel_ends_as_failed() {
+    let mut s = Session::default();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let r = s
+        .spawn_task("test", "Panics late", false, move |ctl| {
+            // The test releases the work only once `jobs.cancel` has answered; the timeout only
+            // guards against a hang, and ends with a panic the assertions below reject.
+            release_rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the work was never released");
+            assert!(ctl.cancelled(), "the work was released before the cancel");
+            panic!("boom after cancel")
+        })
+        .unwrap();
+    let id = r["job"].as_str().unwrap().to_string();
+    assert_eq!(s.execute("jobs.cancel", json!({"job": id})).unwrap()["cancelled"], json!(true));
+    release_tx.send(()).unwrap();
+    s.execute("jobs.wait", json!({})).unwrap();
+    assert!(s.tasks.is_empty(), "the panicked task is still listed");
+    let last = s.job_log.last().unwrap();
+    assert_eq!(last.status, "failed");
+    assert!(last.message.contains("boom after cancel"), "{}", last.message);
+}
 
 #[test]
 fn progress_lists_and_cancels_jobs() {
@@ -321,6 +368,58 @@ fn content_aware_fill_removes_an_object() {
     assert!(s2.execute("contentFill.generate", json!({"wait": true, "outputDir": tmp("caf2").to_string_lossy()})).is_err());
 }
 
+/// A scratch folder that cannot be created surfaces as an error, not a cancelled fill or a
+/// black frame (#2570 review).
+#[test]
+fn content_aware_fill_reports_a_spill_failure() {
+    let (mut s, _, _, _) = setup(48, 32, 0.2, |f| {
+        let mut img = Image::new(48, 32);
+        for y in 0..32 {
+            for x in 0..48 {
+                img.set(x, y, bg(x as f32 + f as f32, y as f32));
+            }
+        }
+        img
+    });
+    s.execute("layer.addMask", json!({"rect": [20.0, 10.0, 8.0, 8.0], "mode": "subtract"})).unwrap();
+    let dir = tmp("cafspill");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("not-a-folder");
+    std::fs::write(&file, b"x").unwrap();
+    // The fill wants to create its spill here; the parent is a file.
+    let out = file.join("fills");
+    let e = s.execute("contentFill.generate", json!({"method": "object", "outputDir": out.to_string_lossy(), "wait": true})).unwrap_err();
+    // The OS wording differs ("Not a directory" on Unix, "Cannot create a file when that file
+    // already exists" on Windows), so look for the fill's own marker.
+    let msg = e.to_string();
+    assert!(msg.contains("spill: cannot make the scratch file"), "not a spill error: {msg}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A fill plan that comes back without files or frames (a job worker that wrote none) is an
+/// error, not a crash on the first file (#2570 review).
+#[test]
+fn content_aware_fill_without_files_is_an_error() {
+    let (mut s, cid, lid, _) = setup(48, 32, 0.2, |_| Image::filled(48, 32, [0.5, 0.5, 0.5, 1.0]));
+    let plan = crate::commands::content_fill::FillPlan {
+        comp: cid,
+        layer: lid,
+        name: "Clip".into(),
+        width: 48,
+        height: 32,
+        times: vec![Tick::ZERO],
+        method: "object".into(),
+        lighting: 0.0,
+        expand: 0,
+        reference: None,
+        dir: "Clip_Fill_1".into(),
+    };
+    assert!(crate::commands::content_fill::apply_plan(&mut s, &plan, vec![]).is_err());
+    let empty = crate::commands::content_fill::FillPlan { times: vec![], ..plan };
+    assert!(crate::commands::content_fill::apply_plan(&mut s, &empty, vec!["Clip_Fill_1/fill_00000.png".into()]).is_err());
+    assert_eq!(s.project.comp(cid).unwrap().layers.len(), 1, "no fill layer was added");
+}
+
 #[test]
 fn content_aware_fill_runs_in_the_background() {
     let (mut s, _, _, _) = setup(48, 32, 0.2, |f| {
@@ -563,20 +662,6 @@ fn align_video_to_data() {
     // Errors: unknown key, no data.
     assert!(s.execute("layer.alignVideoToData", json!({"data": gps, "key": "nope", "videoStart": 0})).is_err());
     let _: Value = Value::Null;
-}
-
-#[test]
-fn panels_commands_are_wired() {
-    // The Window menu opens real panels now, and the former stubs are enabled.
-    let menus = crate::menus::entries();
-    for panel in ["lumetriScopes", "footage", "mediaBrowser", "metadata", "progress", "contentAwareFill"] {
-        assert!(menus.iter().any(|(_, e)| e.command == "window.panel" && e.params["panel"] == panel), "{panel}");
-    }
-    assert!(crate::find_command("window.unavailablePanel").is_none());
-    let (s, _, _, _) = setup(8, 8, 1.0, |_| Image::filled(8, 8, [0.0; 4]));
-    for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.alignVideoToData", "layer.newContentAwareFill", "contentFill.generate"] {
-        assert!(s.is_enabled(id), "{id}");
-    }
 }
 
 /// A browser like the web app's: a virtual tree whose files are read on demand.

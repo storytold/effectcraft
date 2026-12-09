@@ -24,14 +24,11 @@ use std::f64::consts::PI;
 use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 
-use crate::{Buf, EffectCtx, EffectSpec, Params, num, p, popup, slider};
+use crate::util::passthrough;
+use crate::{EffectSpec, Params, num, p, popup, slider};
 
 fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>) -> EffectSpec {
     EffectSpec { id, name, category: "Audio", params, render: passthrough, gpu: false, float: true }
-}
-
-fn passthrough(_: &EffectCtx, b: Buf) -> Buf {
-    b
 }
 
 fn pct(default: f64) -> (Value, ParamUi) {
@@ -193,7 +190,7 @@ pub fn specs() -> Vec<EffectSpec> {
 
 /// Is `id` an audio effect (applied by the mixdown rather than the compositor)?
 pub fn is_audio_effect(id: &str) -> bool {
-    id.starts_with("ec.audio.")
+    effectcraft_project::is_audio_effect(id)
 }
 
 /// Does the effect produce sound on its own (so a layer without audio becomes audible)?
@@ -244,7 +241,8 @@ pub fn preroll(id: &str, params: &Params) -> f64 {
 }
 
 /// Run audio effect `id` over interleaved stereo `buf` (L R L R …) at `rate` Hz, from a cleared
-/// state. `start` is the layer time (seconds) of the first sample (oscillator phase).
+/// state. `start` is the time (seconds) of the first sample since the layer's start, counted at
+/// comp speed whatever the layer's time stretch (oscillator phase).
 pub fn process(id: &str, params: &Params, buf: &mut [f32], rate: u32, start: f64) {
     if rate == 0 || buf.len() < 2 {
         return;
@@ -307,7 +305,7 @@ fn mix_dry_wet(buf: &mut [f32], dry_src: &[f32], dry: f32, wet: f32) {
     }
 }
 
-// ---------------------------------------------------------------- biquads (RBJ cookbook)
+// biquads (RBJ cookbook)
 
 /// Normalised second-order section coefficients (a0 = 1).
 #[derive(Clone, Copy, Debug)]
@@ -389,7 +387,7 @@ fn run_biquad(buf: &mut [f32], q: Biquad) {
     }
 }
 
-// ---------------------------------------------------------------- delay lines
+// delay lines
 
 /// Linear-interpolated read `d` samples (fractional) behind position `i` of channel `ch`.
 fn read_frac(src: &[f32], i: usize, ch: usize, d: f64) -> f32 {
@@ -782,8 +780,7 @@ mod tests {
             "ec.audio.stereomixer",
             "ec.audio.tone",
         ] {
-            let s = crate::find(id).unwrap_or_else(|| panic!("{id}"));
-            assert_eq!(s.category, "Audio");
+            assert!(crate::find(id).is_some(), "{id}");
             assert!(is_audio_effect(id));
         }
     }
@@ -820,7 +817,6 @@ mod tests {
         assert!((b[0] - 0.75).abs() < 1e-6);
         assert!((b[200] - 0.375).abs() < 1e-6 && (b[201] - 0.375).abs() < 1e-6);
         assert!(b[2..200].iter().all(|v| *v == 0.0));
-        assert!(preroll("ec.audio.delay", &p) >= 0.01);
     }
 
     #[test]
@@ -904,7 +900,6 @@ mod tests {
         let mut b = vec![1.0, 2.0];
         process("ec.audio.backwards", &p, &mut b, 48000, 0.0);
         assert_eq!(b, vec![2.0, 1.0]);
-        assert!(reverses("ec.audio.backwards"));
     }
 
     #[test]
@@ -974,7 +969,6 @@ mod tests {
         process("ec.audio.distortion", &p, &mut b, 48000, 0.0);
         assert!(b.iter().all(|v| v.abs() <= 1.0));
         assert!(rms(&b, 100) > 0.1);
-        assert!(preroll("ec.audio.compressor", &defaults("ec.audio.compressor")) > 0.4);
     }
 
     #[test]

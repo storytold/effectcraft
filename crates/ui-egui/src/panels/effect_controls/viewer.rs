@@ -6,7 +6,6 @@ use super::{
     Align2, Color32, EffectcraftApp, EvalCtx, GroupKind, Layer, Mat3, Node, ParamUi, PropGroup, Property, Rect, Sense, Stroke, Tokens, fw, json, vec2,
 };
 
-// ---------------------------------------------------------------------------------------------
 // Viewer hook
 
 /// Collect point controls through visible parameter groups. Hidden optional slots do not
@@ -133,6 +132,19 @@ fn color_pick_preview(app: &EffectcraftApp, painter: &egui::Painter, map: &crate
     }
 }
 
+/// The `layer.setText` target of an armed text-colour pick: the edited layer and its range, else
+/// the layers it was armed on that are still in `comp` (not those selected now, #2862). `None`
+/// when they are all gone.
+fn text_color_pick_target(pick: &crate::state::TextColorPick, comp: &effectcraft_engine::project::Comp) -> Option<serde_json::Value> {
+    let exists = |id: &u64| comp.layer(effectcraft_engine::project::LayerId(*id)).is_some();
+    if let Some(range) = pick.range {
+        return exists(&pick.layer).then(|| json!({"layer": pick.layer, "range": range}));
+    }
+    let armed = if pick.layers.is_empty() { std::slice::from_ref(&pick.layer) } else { pick.layers.as_slice() };
+    let layers: Vec<u64> = armed.iter().copied().filter(exists).collect();
+    (!layers.is_empty()).then(|| json!({"layers": layers}))
+}
+
 /// An armed text-colour pick: sample the shown frame on click, Esc cancels.
 fn text_color_pick(
     app: &mut EffectcraftApp,
@@ -146,36 +158,33 @@ fn text_color_pick(
     let Some(pick) = app.ui.text_color_pick.clone() else {
         return;
     };
-    if ectx.comp.layer(effectcraft_engine::project::LayerId(pick.layer)).is_none() {
+    let Some(target) = text_color_pick_target(&pick, ectx.comp) else {
         app.ui.text_color_pick = None;
         app.ui.status.clear();
-    } else {
-        app.viewer_pixels();
-        let resp = ui.interact(map.area, egui::Id::unique("viewer-text-color-pick"), Sense::click());
-        app.auto.add("viewer.textColorPick", map.area, &pick.field);
-        color_pick_preview(app, painter, map, &crate::i18n::tr_args("Click to sample text {}", &[&pick.field]), resp.hover_pos());
-        if let Some(pos) = resp.hover_pos() {
-            ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
-            let c = map.to_comp(pos);
-            app.pointer_comp = Some([c[0] as f32, c[1] as f32]);
-        }
-        if resp.clicked()
-            && let Some(pos) = resp.interact_pointer_pos()
-            && let Some(s) = crate::panels::viewer_tools::sample_displayed(app, &ctx, map.to_comp(pos))
-        {
-            let mut params = json!({"layer": pick.layer});
-            params[&pick.field] = json!([s[0], s[1], s[2]]);
-            if let Some(range) = pick.range {
-                params["range"] = json!(range);
-            }
-            actions.push(("layer.setText".into(), params));
-            app.ui.text_color_pick = None;
-            app.ui.status.clear();
-        }
-        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-            app.ui.text_color_pick = None;
-            app.ui.status.clear();
-        }
+        return;
+    };
+    app.viewer_pixels();
+    let resp = ui.interact(map.area, egui::Id::unique("viewer-text-color-pick"), Sense::click());
+    app.auto.add("viewer.textColorPick", map.area, &pick.field);
+    color_pick_preview(app, painter, map, &crate::i18n::tr_args("Click to sample text {}", &[&pick.field]), resp.hover_pos());
+    if let Some(pos) = resp.hover_pos() {
+        ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+        let c = map.to_comp(pos);
+        app.pointer_comp = Some([c[0] as f32, c[1] as f32]);
+    }
+    if resp.clicked()
+        && let Some(pos) = resp.interact_pointer_pos()
+        && let Some(s) = crate::panels::viewer_tools::sample_displayed(app, &ctx, map.to_comp(pos))
+    {
+        let mut params = target;
+        params[&pick.field] = json!([s[0], s[1], s[2]]);
+        actions.push(("layer.setText".into(), params));
+        app.ui.text_color_pick = None;
+        app.ui.status.clear();
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.ui.text_color_pick = None;
+        app.ui.status.clear();
     }
 }
 
@@ -221,9 +230,31 @@ pub fn viewer_hook(
     let ctx = ui.ctx().clone();
     crate::color_picker::note_viewer(&ctx, map.area);
     let mut actions: Actions = vec![];
-    let point_preview = match fx_pick_session(app, ui, painter, map, ectx, l2c, &mut actions) {
-        ControlFlow::Break(()) => return,
-        ControlFlow::Continue(p) => p,
+    // The armed Cryptomatte eyedropper, or the Selection tool while the effect is selected (#2839).
+    let crypto = app.ui.fx_pick.clone().filter(|p| p.kind == crate::panels::crypto_pick::KIND).map(|p| (p, false));
+    let crypto = crypto.or_else(|| crate::panels::crypto_pick::implicit_pick(app, &ctx).map(|p| (p, true)));
+    let point_preview = if let Some((pick, implicit)) = crypto {
+        match ectx.comp.layer(effectcraft_engine::project::LayerId(pick.layer)) {
+            Some(l) => crate::panels::crypto_pick::viewer_hook(
+                app,
+                ui,
+                painter,
+                map,
+                ectx,
+                l,
+                &crate::panels::viewer::from_effect_space(ectx, l, l2c(ectx, l)),
+                &pick,
+                implicit,
+            ),
+            None if !implicit => app.ui.fx_pick = None,
+            None => {}
+        }
+        None
+    } else {
+        match fx_pick_session(app, ui, painter, map, ectx, l2c, &mut actions) {
+            ControlFlow::Break(()) => return,
+            ControlFlow::Continue(p) => p,
+        }
     };
     text_color_pick(app, ui, painter, map, ectx, &mut actions);
     popup_eyedropper(app, ui, painter, map);

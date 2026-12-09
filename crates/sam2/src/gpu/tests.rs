@@ -1,4 +1,5 @@
-//! Each kernel against a plain CPU computation. They skip when there is no GPU.
+//! Each kernel against a plain CPU computation. They skip when there is no GPU, unless
+//! `EFFECTCRAFT_REQUIRE_GPU=1` (set on CI), and on an adapter SAM 2 refuses (a software one).
 
 use std::sync::{Mutex, PoisonError};
 
@@ -15,11 +16,17 @@ impl std::ops::Deref for Shared {
     }
 }
 
+/// The shared device, or `None` (the test skips). With `EFFECTCRAFT_REQUIRE_GPU=1` a missing adapter or
+/// device fails the test; an adapter SAM 2 refuses ([`refusal`]: CI's lavapipe is a software one) still skips,
+/// since SAM 2 runs on the CPU there.
 pub(crate) fn gpu() -> Option<Shared> {
     static TURN: Mutex<()> = Mutex::new(());
     let guard = TURN.lock().unwrap_or_else(PoisonError::into_inner);
     match Gpu::shared() {
         Ok(g) => Some(Shared(guard, g)),
+        Err(e) if REFUSED.get().is_none() && std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
+            panic!("EFFECTCRAFT_REQUIRE_GPU=1 but there is no GPU: {e}")
+        }
         Err(e) => {
             eprintln!("skipped: {e}");
             None
@@ -451,4 +458,39 @@ fn half_precision_weights_give_the_same_product_to_half_precision() {
     // f16 keeps 11 bits: each weight is off by at most 2^-11 relative
     assert_close(&got, &want, 2e-3 * (k as f32).sqrt(), "f16 vs f32 weights");
     assert!(got != want, "the weights really were rounded to half precision");
+}
+
+/// The instance reads wgpu's environment variables, as the render context's does (#2900): with
+/// `WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER=1` wgpu lists Mesa's Dozen, the only Vulkan driver on WSL2. Run in a
+/// child process, which has them set.
+#[test]
+fn the_instance_reads_the_wgpu_environment() {
+    const CHILD: &str = "EFFECTCRAFT_TEST_SAM2_WGPU_ENV_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "gpu::tests::the_instance_reads_the_wgpu_environment", "--nocapture"])
+            .env(CHILD, "1")
+            .env("WGPU_ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER", "1")
+            .env("WGPU_BACKEND", "vulkan")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success() && stdout.contains("1 passed"), "{stdout}\n{}", String::from_utf8_lossy(&out.stderr));
+        return;
+    }
+    let desc = instance_descriptor();
+    assert!(desc.flags.contains(wgpu::InstanceFlags::ALLOW_UNDERLYING_NONCOMPLIANT_ADAPTER), "{:?}", desc.flags);
+    assert_eq!(desc.backends, wgpu::Backends::VULKAN);
+}
+
+/// An adapter without compute shaders (a GL one, here) is refused before a device is made on it, with one error
+/// instead of a validation error per kernel; so is a software one.
+#[test]
+fn adapters_without_compute_shaders_are_refused() {
+    use wgpu::{Backend, DeviceType, DownlevelFlags};
+    assert_eq!(refusal("GPU", Backend::Vulkan, DeviceType::DiscreteGpu, DownlevelFlags::all()), None);
+    let gl = refusal("GPU", Backend::Gl, DeviceType::Other, DownlevelFlags::all() - DownlevelFlags::COMPUTE_SHADERS);
+    assert_eq!(gl.as_deref(), Some("the GPU adapter GPU (Gl) has no compute shaders"));
+    let software = refusal("llvmpipe", Backend::Vulkan, DeviceType::Cpu, DownlevelFlags::all());
+    assert_eq!(software.as_deref(), Some("only a software adapter (llvmpipe) is available"));
 }

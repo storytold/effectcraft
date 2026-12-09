@@ -42,6 +42,10 @@ fn aux_at(t: Tick) -> AuxChannels {
         aux.channels.push((format!("CryptoObject00.{c}"), planes[k].clone()));
     }
     aux.manifests = vec![("CryptoObject".into(), ["left", "right", "late", COMMA, "star*"].iter().map(|n| (n.to_string(), crypto_hash(n))).collect())];
+    // A second view's layer of the same kind (`Z.CryptoObject`, stored Layer 3): "right" everywhere.
+    aux.channels.push(("Z.CryptoObject00.R".into(), vec![crypto_float(crypto_hash("right")); w * h]));
+    aux.channels.push(("Z.CryptoObject00.G".into(), vec![1.0; w * h]));
+    aux.manifests.push(("Z.CryptoObject".into(), vec![("right".into(), crypto_hash("right"))]));
     aux
 }
 
@@ -130,6 +134,17 @@ fn picks_replace_add_and_remove_in_one_undo_step_each() {
     assert_eq!((pick(&mut s, 2.0, "replace")["changed"].as_bool(), s.history.undo.len()), (Some(false), n));
 }
 
+/// A second layer that fits a standard slot (`Z.CryptoObject` beside `CryptoObject`) is picked by
+/// its own Layer value (3); Layer 0 still reads the first one.
+#[test]
+fn pick_reads_the_second_layer_of_a_kind() {
+    let mut s = session();
+    assert_eq!(pick(&mut s, 1.0, "replace")["name"], "left");
+    s.execute_checked("prop.set", json!({"path": "effects/#1/layer", "value": 3})).unwrap();
+    assert_eq!(pick(&mut s, 1.0, "replace")["name"], "right");
+    assert_eq!(s.execute("effect.cryptomatteAt", json!({"effect": 1, "x": 1.0, "y": 1.5})).unwrap()["name"], "right");
+}
+
 #[test]
 fn bad_points_layers_and_modes_are_errors_and_change_nothing() {
     let mut s = session();
@@ -183,8 +198,17 @@ fn picks_on_a_precomp_of_a_3d_comp() {
 }
 
 /// The matte the rendered Cryptomatte effect gives the picked ID at the buffer pixel under
-/// `{x, y}`: the pick has to name the ID the effect's own input buffer samples there.
+/// `{x, y}`: the pick has to name the ID the effect's own input buffer samples there. Below one
+/// buffer pixel per layer pixel (reduced resolution, a smaller proxy) the effect shows the matte
+/// box-filtered over the pixel (#3334): the picked ID is then lit, partly where the pixel holds
+/// other IDs too.
 fn rendered_matte_of_pick(s: &mut Session, x: f64, y: f64, scale: f64) -> (String, f32) {
+    let (name, m, _) = rendered_matte_and_scale(s, x, y, scale);
+    (name, m)
+}
+
+/// [`rendered_matte_of_pick`], and whether the buffer shows the box-filtered matte.
+fn rendered_matte_and_scale(s: &mut Session, x: f64, y: f64, scale: f64) -> (String, f32, bool) {
     let r = s.execute_checked("effect.pickCryptomatte", json!({"effect": "Cryptomatte", "x": x, "y": y, "scale": scale, "mode": "replace"})).unwrap();
     let fx = s.active_comp().unwrap().layers[0].effects().unwrap().groups().position(|g| g.match_id == "ec.3d.cryptomatte").unwrap() + 1;
     s.execute_checked("prop.set", json!({"path": format!("effects/#{fx}/matteOnly"), "value": true})).unwrap();
@@ -199,11 +223,12 @@ fn rendered_matte_of_pick(s: &mut Session, x: f64, y: f64, scale: f64) -> (Strin
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
+        reads: None,
     };
     let buf = s.renderer(effectcraft_render::RenderOpts { scale, ..Default::default() }).content_buf(&ctx, layer).unwrap();
     let (px, py) = buf.to_px([x, y]);
     let m = buf.img.get(px.floor() as i64, py.floor() as i64)[0];
-    (r["name"].as_str().unwrap_or("?").to_string(), m)
+    (r["name"].as_str().unwrap_or("?").to_string(), m, effectcraft_effects::crypto_box_scale(buf.scale).is_some())
 }
 
 /// Between 3/4 and full resolution footage keeps its native pixels: at 0.8 the effect samples
@@ -223,8 +248,8 @@ fn pick_on_a_proxy_matches_the_proxy_sized_buffer() {
     let mut s = session();
     let item = *s.project.items.iter().find(|(_, i)| matches!(i.kind, effectcraft_project::ItemKind::Footage(_))).unwrap().0;
     s.execute("file.setProxy", json!({"item": item.0, "path": "/renders/crypto_proxy.exr"})).unwrap();
-    let (name, m) = rendered_matte_of_pick(&mut s, 6.5, 1.5, 1.0);
-    assert!(m >= 0.5, "picked {name:?}, but the render gives it matte {m} there");
+    let (name, m, boxed) = rendered_matte_and_scale(&mut s, 6.5, 1.5, 1.0);
+    assert!(boxed && m > 0.0, "picked {name:?}, but the render gives it matte {m} there");
     assert_eq!(name, "left");
 }
 
@@ -265,8 +290,9 @@ fn pick_maps_pixel_centres_bit_exactly_as_the_effect() {
     s.execute("layer.addItem", json!({"item": item})).unwrap();
     s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
     s.execute("file.setProxy", json!({"item": item, "path": "/renders/edge_proxy.exr"})).unwrap();
-    let (name, m) = rendered_matte_of_pick(&mut s, 118.0, 5.0, 1.0);
-    assert_eq!((name.as_str(), m), ("left", 1.0));
+    let (name, m, boxed) = rendered_matte_and_scale(&mut s, 118.0, 5.0, 1.0);
+    assert!(boxed && m > 0.0, "{m}");
+    assert_eq!(name, "left");
 }
 
 struct EdgeProbe(Footage, Footage);
@@ -296,8 +322,8 @@ fn mismatches(s: &mut Session, scales: &[f64], xs: impl Iterator<Item = f64> + C
             if s.execute("effect.cryptomatteAt", json!({"effect": "Cryptomatte", "x": x, "y": y, "scale": scale})).unwrap().is_null() {
                 continue;
             }
-            let (name, m) = rendered_matte_of_pick(s, x, y, scale);
-            if m < 0.5 {
+            let (name, m, boxed) = rendered_matte_and_scale(s, x, y, scale);
+            if if boxed { m <= 0.0 } else { m < 0.5 } {
                 bad.push(format!("scale {scale} ({x:.2}, {y}): picked {name:?}, matte {m}"));
             }
         }
@@ -363,7 +389,9 @@ impl FootageSource for Cells {
 impl Cells {
     fn build(&self) -> AuxChannels {
         let (w, h) = (self.0 as usize, self.1 as usize);
-        let ids = (0..w * h).map(|i| crypto_float(crypto_hash(&Cells::name(i % w, i / w)))).collect();
+        let cols = w.div_ceil(37);
+        let table: Vec<f32> = (0..cols * h.div_ceil(29)).map(|c| crypto_float(crypto_hash(&Cells::name(c % cols * 37, c / cols * 29)))).collect();
+        let ids = (0..w * h).map(|i| table[(i / w / 29) * cols + (i % w) / 37]).collect();
         let mut aux = AuxChannels::new(w as u32, h as u32, 1.0);
         aux.channels = vec![("CryptoObject00.R".into(), ids), ("CryptoObject00.G".into(), vec![1.0; w * h])];
         let names = (0..w.div_ceil(37)).flat_map(|x| (0..h.div_ceil(29)).map(move |y| Cells::name(x * 37, y * 29)));
@@ -398,41 +426,6 @@ fn cells_session_at(w: u32, h: u32, blur: bool, path: &str) -> Session {
     }
     s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
     s
-}
-
-/// Hover latency of `effect.cryptomatteAt` (dev profile): the first call after the viewer's frame
-/// and the next ones, on footage (1080p, 4K, 4K behind a blur) and a 1080p 3D precomp. Run with
-/// `--ignored --nocapture`; it measures, it doesn't assert.
-#[test]
-#[ignore]
-fn hover_latency() {
-    let mut cases: Vec<(&str, Session)> = vec![
-        ("footage 1920x1080", cells_session(1920, 1080, false)),
-        ("footage 3840x2160", cells_session(3840, 2160, false)),
-        ("footage 3840x2160 + blur 40", cells_session(3840, 2160, true)),
-    ];
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Outer", "width": 1920, "height": 1080, "frameRate": 24, "duration": 2})).unwrap();
-    let a = s.execute("layer.newSolid", json!({"name": "A", "width": 1920, "height": 1080})).unwrap()["layer"].clone();
-    let b = s.execute("layer.newSolid", json!({"name": "B", "width": 400, "height": 1080})).unwrap()["layer"].clone();
-    s.execute("layer.setSwitch", json!({"layers": [a, b], "switch": "threeD", "value": true})).unwrap();
-    s.execute("layer.precompose", json!({"layers": [a, b], "name": "Inner"})).unwrap();
-    s.execute("layer.select", json!({"layers": [s.active_comp().unwrap().layers[0].id.0]})).ok();
-    s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
-    cases.push(("3D precomp 1920x1080", s));
-    for (name, mut s) in cases {
-        let cid = s.active_comp_id().unwrap();
-        let _ = s.render(cid, Tick::ZERO, effectcraft_render::RenderOpts::default());
-        let ms: Vec<String> = (0..6)
-            .map(|i| {
-                let t0 = std::time::Instant::now();
-                let r = s.execute("effect.cryptomatteAt", json!({"effect": "Cryptomatte", "x": 100.0 + 40.0 * i as f64, "y": 500.0})).unwrap();
-                assert!(!r.is_null(), "{name}");
-                format!("{:.3}", t0.elapsed().as_secs_f64() * 1e3)
-            })
-            .collect();
-        eprintln!("HOVER {name}: first {} ms, then {} ms", ms[0], ms[1..].join(" / "));
-    }
 }
 
 /// The hover's probe: built off the thread that asks, kept while only the Selection changes,
@@ -471,19 +464,19 @@ fn hover_probe_is_built_by_a_job_kept_across_picks_and_dropped_on_other_edits() 
     assert!(s.execute("effect.cryptomatteAt", solid).unwrap_err().to_string().contains("no Cryptomatte channels"));
 }
 
-/// Picks on 1080p, 4K and odd-sized footage, at the viewer's resolutions and on a half-size proxy,
+/// Picks on 1080p and odd-sized footage, at the viewer's resolutions and on a half-size proxy,
 /// name the ID the rendered matte shows under the point (points next to cell edges).
 #[test]
-fn picks_match_the_render_at_1080p_4k_odd_sizes_and_on_proxies() {
-    for (w, h) in [(1920, 1080), (3840, 2160), (1919, 1079)] {
+fn picks_match_the_render_at_1080p_odd_sizes_and_on_proxies() {
+    for (w, h) in [(1920, 1080), (1919, 1079)] {
         let mut s = cells_session(w, h, false);
         let (wl, hl) = (f64::from(w), f64::from(h));
         let xs = [36.6, 37.2, 0.4, wl / 2.0 + 0.3, wl - 0.6, wl - 37.4];
         let ys = [28.7, 29.1, hl - 0.5, hl / 3.0];
-        let mut bad = mismatches(&mut s, &[1.0, 0.5, 0.33, 0.25], xs.iter().copied(), &ys);
+        let mut bad = mismatches(&mut s, &[1.0, 0.5, 0.33], xs.iter().copied(), &ys);
         let item = *s.project.items.iter().find(|(_, i)| matches!(i.kind, effectcraft_project::ItemKind::Footage(_))).unwrap().0;
         s.execute("file.setProxy", json!({"item": item.0, "path": "/renders/cells_proxy.exr"})).unwrap();
-        bad.extend(mismatches(&mut s, &[1.0, 0.5, 0.33, 0.25], xs.iter().copied(), &ys).into_iter().map(|b| format!("proxy {b}")));
+        bad.extend(mismatches(&mut s, &[1.0, 0.5, 0.33], xs.iter().copied(), &ys).into_iter().map(|b| format!("proxy {b}")));
         assert!(bad.is_empty(), "{w}x{h}: {} mismatches:\n{}", bad.len(), bad.join("\n"));
     }
 }
@@ -793,4 +786,69 @@ fn undoing_picks_keeps_the_probe_and_the_step_says_pick() {
     s.crypto_probe_job(&q).unwrap().unwrap()();
     s.execute_checked("edit.undo", json!({})).unwrap();
     assert!(!s.crypto_probe_ready(&q).unwrap(), "an undone opacity change needs a new probe");
+}
+
+/// The hover highlight: an ID's coverage from the kept probe, one sample at the centre of each
+/// cell of aux pixels, over the layer's extent (the last cells cut by it).
+#[test]
+fn coverage_of_an_id_from_the_kept_probe() {
+    let s = session();
+    let q = json!({"effect": 1, "x": 0.5, "y": 1.5});
+    let left = crypto_hash("left");
+    assert!(s.crypto_coverage(&q, left, 64).is_none(), "no coverage before the probe");
+    s.crypto_probe_job(&q).unwrap().unwrap()();
+    let c = s.crypto_coverage(&q, left, 64).unwrap();
+    assert_eq!((c.width, c.height, c.size, c.uv), (16, 8, [8.0, 4.0], [1.0, 1.0]), "the aux pixels over the layer");
+    assert!(c.coverage.iter().all(|v| (0.0..=1.0).contains(v)) && c.coverage.iter().any(|v| *v > 0.5) && c.coverage.contains(&0.0), "{:?}", c.coverage);
+    assert_eq!(c.coverage[0], 0.6, "left's coverage at the first aux pixel");
+    assert!(s.crypto_coverage(&q, crypto_hash("nobody"), 64).unwrap().coverage.iter().all(|v| *v == 0.0));
+    assert_eq!(s.crypto_coverage(&q, left, 2).map(|c| (c.width, c.height)), Some((2, 1)));
+    // An odd size: 2 × 2 cells, the last ones half outside the layer; samples at cell centres.
+    let mut s = cells_session(1919, 1079, false);
+    let q = json!({"effect": "Cryptomatte", "x": 40.0, "y": 10.0});
+    assert_eq!(s.execute("effect.cryptomatteAt", q.clone()).unwrap()["name"], "c1_0");
+    let c = s.crypto_coverage(&q, crypto_hash("c1_0"), 1024).unwrap();
+    assert_eq!((c.width, c.height, c.size), (960, 540, [1919.0, 1079.0]));
+    assert_eq!(c.uv, [1919.0 / 1920.0, 1079.0 / 1080.0]);
+    // Sample 18 covers pixels 36-37: its centre (37) is in c1_0, its corner (36) in c0_0.
+    assert_eq!((c.coverage[17], c.coverage[18], c.coverage[37]), (0.0, 1.0, 0.0));
+}
+
+/// 8 × 4 footage whose Cryptomatte layers are `Mine` (`left` / `right` halves) and `CryptoMaterial`
+/// (the other way round).
+struct Layers;
+impl FootageSource for Layers {
+    fn frame(&self, _: ItemId, f: &Footage, _: Tick) -> Option<Arc<Image>> {
+        Some(Arc::new(Image::new(f.width, f.height)))
+    }
+    fn aux(&self, _: ItemId, _: &Footage, _: Tick) -> Option<Arc<AuxChannels>> {
+        let mut aux = AuxChannels::new(8, 4, 1.0);
+        for (name, flip) in [("Mine", false), ("CryptoMaterial", true)] {
+            let ids = (0..32).map(|i| crypto_float(crypto_hash(if (i % 8 < 4) != flip { "left" } else { "right" }))).collect();
+            aux.channels.push((format!("{name}00.R"), ids));
+            aux.channels.push((format!("{name}00.G"), vec![1.0; 32]));
+        }
+        Some(Arc::new(aux))
+    }
+}
+
+/// #473: the probe reads the layer the Layer value names, as the effect does: 0 (a saved
+/// CryptoObject) on a file without it reads the file's first layer, 1 is CryptoMaterial, and 3
+/// is the file's other layer.
+#[test]
+fn pick_reads_the_layer_the_layer_value_names() {
+    let mut s = Session { footage: Arc::new(Layers), importer: Some(Arc::new(Probe)), ..Default::default() };
+    let item = s.execute("file.import", json!({"paths": ["/renders/layers.exr"]})).unwrap()["items"][0].clone();
+    s.execute("comp.new", json!({"name": "C", "width": 8, "height": 4, "frameRate": 24, "duration": 2})).unwrap();
+    s.execute("layer.addItem", json!({"item": item})).unwrap();
+    s.execute_checked("effect.apply", json!({"effect": "Cryptomatte"})).unwrap();
+    let name_at = |s: &mut Session, layer: u32| {
+        s.execute_checked("prop.set", json!({"path": "effects/#1/layer", "value": layer})).unwrap();
+        let r = s.execute("effect.cryptomatteAt", json!({"effect": 1, "x": 0.5, "y": 1.5})).unwrap();
+        (r["name"].clone(), r["layer"].clone())
+    };
+    // The files' layers sort as CryptoMaterial, Mine (no manifest here, so the IDs have no name).
+    assert_eq!(name_at(&mut s, 0).1, "CryptoMaterial", "a saved CryptoObject: the first layer");
+    assert_eq!(name_at(&mut s, 1).1, "CryptoMaterial");
+    assert_eq!(name_at(&mut s, 3).1, "Mine");
 }

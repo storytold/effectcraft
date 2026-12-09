@@ -270,7 +270,7 @@ fn line_get(horizontal: bool, line: i32, i: i32, n: i32, repeat: bool) -> vec4<f
 }
 
 // One box pass of radius r along rows (horizontal) or columns, as running sums over blocks of
-// `block` pixels (each block restarts its sum, as the CPU's vertical pass does).
+// `block` pixels (each block restarts its sum, as the CPU's vertical pass does; rows are one block).
 fn box_pass(gid: vec3<u32>, horizontal: bool) {
     let dims = out_dims();
     let r = i32(P.u[0].x);
@@ -289,8 +289,24 @@ fn box_pass(gid: vec3<u32>, horizontal: bool) {
     }
     let norm = 1.0 / f32(2 * r + 1);
     var acc = vec4<f32>(0.0);
-    for (var i = b0 - r; i <= b0 + r; i++) {
+    // The starting window, as the CPU sums it: the pixels inside the line once each, and the
+    // repeated edge pixels counted rather than visited (a radius far past the line, such as
+    // Gaussian Blur's at Blurriness 30000, would otherwise loop over it once per pixel).
+    let lo = b0 - r;
+    let hi = b0 + r;
+    for (var i = max(lo, 0); i <= min(hi, n - 1); i++) {
         acc += line_get(horizontal, line, i, n, repeat);
+    }
+    if (repeat) {
+        let before = f32(max(-lo, 0));
+        let after = f32(max(hi - (n - 1), 0));
+        // A zero count adds nothing (0 * NaN would be NaN).
+        if (before > 0.0) {
+            acc += line_get(horizontal, line, 0, n, repeat) * before;
+        }
+        if (after > 0.0) {
+            acc += line_get(horizontal, line, n - 1, n, repeat) * after;
+        }
     }
     let b1 = min(b0 + block, n);
     for (var i = b0; i < b1; i++) {
@@ -520,6 +536,17 @@ fn lattice(ix: i32, iy: i32, iz: i32, seed: u32) -> f32 {
     return f32(h & 0xffffu) / 65535.0;
 }
 
+const LATTICE_COORDINATE_MAX: f32 = 2147483520.0;
+
+fn lattice_coordinate(x: f32) -> f32 {
+    return clamp(x, -LATTICE_COORDINATE_MAX, LATTICE_COORDINATE_MAX);
+}
+
+fn scaled_lattice_coordinate(x: f32, scale: f32) -> f32 {
+    let reach = 2.0 * LATTICE_COORDINATE_MAX / scale;
+    return lattice_coordinate(clamp(x, -reach, reach) * scale);
+}
+
 fn fade(t: f32) -> f32 {
     return t * t * t * (t * (t * 6.0 - 15.0) + 10.0);
 }
@@ -534,7 +561,10 @@ fn value_noise_linear_z(x: f32, y: f32, z: f32, seed: u32) -> f32 {
     return value_noise_z(x, y, z, seed, false);
 }
 
-fn value_noise_z(x: f32, y: f32, z: f32, seed: u32, ease_z: bool) -> f32 {
+fn value_noise_z(x_in: f32, y_in: f32, z_in: f32, seed: u32, ease_z: bool) -> f32 {
+    let x = lattice_coordinate(x_in);
+    let y = lattice_coordinate(y_in);
+    let z = lattice_coordinate(z_in);
     let x0 = floor(x);
     let y0 = floor(y);
     let z0 = floor(z);
@@ -582,12 +612,15 @@ fn soft_linear_slice(ix: i32, iy: i32, iz: i32, wx: vec3<f32>, wy: vec3<f32>, se
     return sum;
 }
 
-fn soft_linear_noise(x: f32, y: f32, z: f32, seed: u32) -> f32 {
-    let x0 = floor(x + 0.5);
-    let y0 = floor(y + 0.5);
+fn soft_linear_noise(x_in: f32, y_in: f32, z_in: f32, seed: u32) -> f32 {
+    let x = lattice_coordinate(x_in + 0.5);
+    let y = lattice_coordinate(y_in + 0.5);
+    let z = lattice_coordinate(z_in);
+    let x0 = floor(x);
+    let y0 = floor(y);
     let z0 = floor(z);
-    let wx = bspline(x + 0.5 - x0);
-    let wy = bspline(y + 0.5 - y0);
+    let wx = bspline(x - x0);
+    let wy = bspline(y - y0);
     let a = soft_linear_slice(i32(x0), i32(y0), i32(z0), wx, wy, seed);
     let b = soft_linear_slice(i32(x0), i32(y0), i32(z0) + 1, wx, wy, seed);
     let n = a + (b - a) * (z - z0);
@@ -618,7 +651,8 @@ fn straight(px: vec4<f32>) -> vec3<f32> {
 //  9 Gradient Ramp   f[0] = (sx, sy, ex, ey); f[1] = start colour; f[2] = end colour;
 //                    f[3] = (len2, scatter, blend); u[0] = (_, radial, seed)
 // 10 Fractal Noise   f[0] = (contrast, brightness, scale x, frac); f[1] = (ox, oy, sr, cr);
-//                    f[2] = (evo, blend, opacity, scale y); f[3] = (sub influence, 1 / sub scaling);
+//                    f[2] = (evo, blend, opacity, scale y); f[3] = (sub influence, 1 / sub scaling,
+//                    OCTAVE_SCALE_MAX);
 //                    u[0] = (_, kind, n_oct, seed); u[1] = (invert, overflow, normal blend)
 @compute @workgroup_size(16, 16)
 fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -732,20 +766,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ow = P.f[1].x;
                 var o = vec3<f32>(0.0);
                 for (var i = 0; i < 3; i++) {
-                    var t = (c[i] - ib) / max(iw - ib, 1e-6);
-                    if (P.u[0].y != 0u) {
-                        t = max(t, 0.0);
-                    }
-                    if (P.u[0].z != 0u) {
-                        t = min(t, 1.0);
-                    }
-                    // color_fx::levels_gamma: unclipped values below 0 mirror the curve.
-                    if (t >= 0.0) {
-                        t = powz(t, 1.0 / g);
-                    } else {
-                        t = -powz(-t, 1.0 / g);
-                    }
-                    o[i] = ob + (ow - ob) * t;
+                    o[i] = levels_level(c[i], ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
                 px = vec4<f32>(o * a, a);
             }
@@ -856,6 +877,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
             let scale_y = P.f[2].w;
             let infl = P.f[3].x;
             let fmul = P.f[3].y;
+            let fmax = P.f[3].z;
             let frac = P.f[0].w;
             let ox = P.f[1].x;
             let oy = P.f[1].y;
@@ -878,7 +900,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 if (o + 1u == n_oct && frac > 0.0) {
                     w = frac;
                 }
-                var n = soft_linear_noise(u * f, v * f, evo + f32(o) * 7.31, seed + o);
+                var n = soft_linear_noise(scaled_lattice_coordinate(u, f), scaled_lattice_coordinate(v, f), evo + f32(o) * 7.31, seed + o);
                 let s = n * 2.0 - 1.0;
                 if (kind == 1u) {
                     n = 1.0 - s * s;
@@ -888,7 +910,8 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 sum += n * amp * w;
                 norm += amp * w;
                 amp *= infl;
-                f *= fmul;
+                // noise3::next_octave: the frequency stays within OCTAVE_SCALE_MAX (#3486).
+                f = clamp(f * fmul, 1.0 / fmax, fmax);
             }
             var val = sum / max(norm, 1e-6);
             val = (val - 0.5) * contrast + 0.5 + brightness;

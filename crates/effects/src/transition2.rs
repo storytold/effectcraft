@@ -1,5 +1,5 @@
-//! Transition effects, batch 2: CC Glass Wipe, CC Image Wipe, CC Jaws, CC Line Sweep,
-//! CC Twister and CC WarpoMatic.
+//! Transition effects, batch 2: Glass Wipe, Luminance Image Wipe, Serrated Wipe, Line Sweep,
+//! Twist Wipe and Warp Dissolve.
 //!
 //! Written from the public descriptions of these transitions (gradient-driven wipes with glass
 //! refraction or warping, jagged "jaws" opening, staggered line sweeps, a ribbon twist that
@@ -12,20 +12,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::{Image, Px};
 use rayon::prelude::*;
 
+use crate::transition::spec;
 use crate::util::{Plane, fit_layer, gauss_plane, layer_or_self, lerp4, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Transition", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-fn pt(x: f64, y: f64) -> Value {
-    Value::Vec2([x, y])
-}
+use crate::{Buf, EffectCtx, EffectSpec, num, p, pct, popup, pt, slider};
 
 fn completion(ctx: &EffectCtx) -> f32 {
     (ctx.params.f("completion") / 100.0).clamp(0.0, 1.0) as f32
@@ -68,8 +57,6 @@ fn grad(pl: &Plane, x: usize, y: usize) -> (f32, f32) {
     ((pl.get_clamped(xi + 1, yi) - pl.get_clamped(xi - 1, yi)) * 0.5, (pl.get_clamped(xi, yi + 1) - pl.get_clamped(xi, yi - 1)) * 0.5)
 }
 
-// ------------------------------------------------------------------ CC Glass Wipe
-
 fn glass_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx);
     if c <= 0.0 {
@@ -105,7 +92,7 @@ fn glass_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Image Wipe
+// Luminance Image Wipe
 
 fn image_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx);
@@ -132,7 +119,7 @@ fn image_wipe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Jaws
+// Serrated Wipe
 
 fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx) as f64;
@@ -193,8 +180,6 @@ fn jaws(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Line Sweep
-
 fn line_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx) as f64;
     if c <= 0.0 {
@@ -235,7 +220,7 @@ fn line_sweep(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC Twister
+// Twist Wipe
 
 fn twister(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx) as f64;
@@ -283,7 +268,7 @@ fn twister(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ CC WarpoMatic
+// Warp Dissolve
 
 fn warpomatic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = completion(ctx);
@@ -343,14 +328,12 @@ fn warpomatic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ------------------------------------------------------------------ specs
-
 pub fn specs() -> Vec<EffectSpec> {
     let done = || p("completion", "Completion", num(0.0), pct());
     vec![
         spec(
             "ec.transition.ccglasswipe",
-            "CC Glass Wipe",
+            "Glass Wipe",
             vec![
                 done(),
                 p("layerToReveal", "Layer to Reveal", Value::Layer(None), ParamUi::Layer),
@@ -362,7 +345,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.transition.ccimagewipe",
-            "CC Image Wipe",
+            "Luminance Image Wipe",
             vec![
                 done(),
                 p("borderSoftness", "Border Softness", num(0.0), pct()),
@@ -376,7 +359,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.transition.ccjaws",
-            "CC Jaws",
+            "Serrated Wipe",
             vec![
                 done(),
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
@@ -389,7 +372,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.transition.cclinesweep",
-            "CC Line Sweep",
+            "Line Sweep",
             vec![
                 done(),
                 p("direction", "Direction", num(0.0), ParamUi::Angle),
@@ -401,7 +384,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.transition.cctwister",
-            "CC Twister",
+            "Twist Wipe",
             vec![
                 done(),
                 p("backside", "Backside", Value::Layer(None), ParamUi::Layer),
@@ -413,7 +396,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.transition.ccwarpomatic",
-            "CC WarpoMatic",
+            "Warp Dissolve",
             vec![
                 done(),
                 p("layerToReveal", "Layer to Reveal", Value::Layer(None), ParamUi::Layer),

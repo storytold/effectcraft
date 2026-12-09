@@ -8,12 +8,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, lerp3, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
 
 fn pct() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -36,7 +33,6 @@ fn map_ca(img: &mut Image, f: impl Fn([f32; 3], f32) -> ([f32; 3], f32) + Sync) 
     });
 }
 
-// ---------------------------------------------------------------------------------------------
 // Curves
 
 /// A tone curve through control points, interpolated with a monotone cubic (Fritsch–Carlson
@@ -208,9 +204,6 @@ fn curves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Levels (Individual Controls)
-
 /// Levels (Individual Controls) parameter ids: each channel's controls sit in its own
 /// twirl-down group (RGB, Red, Green, Blue, Alpha).
 const LV_IDS: [[&str; 5]; 5] = [
@@ -252,9 +245,17 @@ impl Lv {
         if clip_w {
             t = t.min(1.0);
         }
-        self.ob + (self.ow - self.ob) * crate::color_fx::levels_gamma(t, self.g.max(0.01))
+        let curve = crate::color_fx::levels_gamma(t, self.g.max(0.01)).clamp(-LEVELS_IC_CURVE_LIMIT, LEVELS_IC_CURVE_LIMIT);
+        self.ob + (self.ow - self.ob) * curve
     }
 }
+
+/// How far Levels (Individual Controls)' curve may reach: with gamma down to 0 (rendered as 0.01,
+/// an exponent of 100) an HDR value a few times Input White overflows `f32`, and an infinite curve
+/// times an empty output range is NaN. 1e30 times the widest output range (2e4) is still finite
+/// (`f32::MAX` is 3.4e38), and every curve that was finite before stays as it was below it. The
+/// GPU (`fxt_lv`) uses the same.
+const LEVELS_IC_CURVE_LIMIT: f32 = 1e30;
 
 fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let lv = LV_IDS.map(|ids| Lv {
@@ -275,7 +276,6 @@ fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Histograms and automatic corrections
 
 const BINS: usize = 1024;
@@ -504,9 +504,6 @@ fn equalize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shadow/Highlight
-
 /// Shadow/Highlight's shadow and highlight amounts for `img` (Auto Amounts measures them).
 pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
     let (mut s_amt, mut h_amt) = (ctx.params.f("shadowAmount") as f32 / 100.0, ctx.params.f("highlightAmount") as f32 / 100.0);
@@ -571,7 +568,6 @@ fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Selective Color
 
 const SC_IDS: [[&str; 4]; 9] = [
@@ -650,7 +646,6 @@ fn selective_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Color Balance (HLS), Color Link, Broadcast Colors
 
 fn color_balance_hls(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -877,8 +872,7 @@ fn broadcast_colors(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// CC Toner, CC Color Offset, CC Kernel
+// Multi-Tone Tint, Channel Offset, Convolution Kernel
 
 fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let g = |id: &str| {
@@ -888,6 +882,7 @@ fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let stops: Vec<[f32; 3]> = match ctx.params.e("tones") {
         0 => vec![g("shadows"), g("highlights")],
         2 => vec![g("shadows"), g("darktones"), g("midtones"), g("brights"), g("highlights")],
+        3 => vec![g("midtones"); 2],
         _ => vec![g("shadows"), g("midtones"), g("highlights")],
     };
     let blend = (ctx.params.f("blend") / 100.0).clamp(0.0, 1.0) as f32;
@@ -940,6 +935,7 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let scale = ctx.params.f("scale") as f32;
     let offset = ctx.params.f("offset") as f32;
     let abs = ctx.params.b("absolute");
+    let blend = (ctx.params.f("blendWithOriginal") as f32 / 100.0).clamp(0.0, 1.0);
     let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
     if identity && scale == 1.0 && offset == 0.0 {
         return b;
@@ -965,10 +961,14 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     }
                 }
             }
-            let o = acc.map(|v| {
+            let mut o = acc.map(|v| {
                 let v = v * scale + offset;
                 (if abs { v.abs() } else { v }).max(0.0)
             });
+            if blend > 0.0 {
+                let (orig, _) = unpremul(*px);
+                o = [0, 1, 2].map(|i| if blend >= 1.0 { orig[i] } else { o[i] + (orig[i] - o[i]) * blend });
+            }
             *px = premul(o, a);
         }
     });
@@ -978,11 +978,14 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
 pub fn specs() -> Vec<EffectSpec> {
     let mut lv_params = Vec::new();
     for (ids, names) in LV_IDS.iter().zip(LV_NAMES.iter()) {
-        lv_params.push(p(ids[0], names[0], num(0.0), slider(-1.0, 2.0, 0.0, 1.0, 3)));
-        lv_params.push(p(ids[1], names[1], num(1.0), slider(-1.0, 2.0, 0.0, 1.0, 3)));
-        lv_params.push(p(ids[2], names[2], num(1.0), slider(0.1, 10.0, 0.1, 3.0, 2)));
-        lv_params.push(p(ids[3], names[3], num(0.0), slider(-1.0, 2.0, 0.0, 1.0, 3)));
-        lv_params.push(p(ids[4], names[4], num(1.0), slider(-1.0, 2.0, 0.0, 1.0, 3)));
+        // After Effects' valid ranges (#3487-#3491): levels -10000..10000 and gamma from 0 (the
+        // renderer floors it at 0.01); gamma keeps its wider maximum. The sliders stay 0..1.
+        let level = || slider(-10000.0, 10000.0, 0.0, 1.0, 3);
+        lv_params.push(p(ids[0], names[0], num(0.0), level()));
+        lv_params.push(p(ids[1], names[1], num(1.0), level()));
+        lv_params.push(p(ids[2], names[2], num(1.0), slider(0.0, 10.0, 0.1, 3.0, 2)));
+        lv_params.push(p(ids[3], names[3], num(0.0), level()));
+        lv_params.push(p(ids[4], names[4], num(1.0), level()));
     }
     lv_params.push(p("clipToOutputBlack", "Clip To Output Black", Value::Enum(2), popup(&crate::color_fx::LEVELS_CLIP)));
     lv_params.push(p("clipToOutputWhite", "Clip To Output White", Value::Enum(2), popup(&crate::color_fx::LEVELS_CLIP)));
@@ -1012,6 +1015,7 @@ pub fn specs() -> Vec<EffectSpec> {
     k_params.push(p("scale", "Scale", num(1.0), slider(-100.0, 100.0, 0.0, 4.0, 3)));
     k_params.push(p("offset", "Offset", num(0.0), slider(-1.0, 1.0, -1.0, 1.0, 3)));
     k_params.push(p("absolute", "Absolute Value", Value::Bool(false), ParamUi::Checkbox));
+    k_params.push(p("blendWithOriginal", "Blend w. Original", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
     let curve = |id: &'static str, name: &'static str| p(id, name, Value::Str("0,0 1,1".into()), ParamUi::Hidden);
     vec![
         spec(
@@ -1101,9 +1105,9 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.color.cctoner",
-            "CC Toner",
+            "Multi-Tone Tint",
             vec![
-                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone"])),
+                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone", "Solid"])),
                 p("highlights", "Highlights", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("brights", "Brights", col(0.86, 0.78, 0.64), ParamUi::Color),
                 p("midtones", "Midtones", col(0.55, 0.43, 0.28), ParamUi::Color),
@@ -1115,7 +1119,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.color.cccoloroffset",
-            "CC Color Offset",
+            "Channel Offset",
             vec![
                 p("redPhase", "Red Phase", num(0.0), ParamUi::Angle),
                 p("greenPhase", "Green Phase", num(0.0), ParamUi::Angle),
@@ -1124,7 +1128,7 @@ pub fn specs() -> Vec<EffectSpec> {
             ],
             cc_color_offset,
         ),
-        spec("ec.color.cckernel", "CC Kernel", k_params, cc_kernel),
+        spec("ec.color.cckernel", "Convolution Kernel", k_params, cc_kernel),
     ]
 }
 

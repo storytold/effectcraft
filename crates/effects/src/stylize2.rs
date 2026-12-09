@@ -9,17 +9,13 @@ use rayon::prelude::*;
 
 use crate::noise::fbm;
 use crate::util::{Plane, gauss_plane, guided_filter, hash1, join, layer_rect, lerp3, lerp4, morph_frac, premul, smoothstep, split, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category: "Stylize", params, render, gpu: false, float: true }
 }
 
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
-
-// ---- Cartoon ----
+// Cartoon
 
 fn sobel(pl: &Plane) -> Plane {
     let mut out = Plane::new(pl.w, pl.h);
@@ -138,8 +134,6 @@ fn cartoon(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Roughen Edges ----
-
 fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let kind = ctx.params.e("edgeType");
     let ec = ctx.params.color("edgeColor");
@@ -201,8 +195,6 @@ fn roughen_edges(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Scatter ----
-
 fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("amount") * b.scale;
     if amt <= 0.0 {
@@ -221,7 +213,11 @@ fn scatter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Strobe Light ----
+/// The seed of Strobe Light's random flashes: the effect's own seed moved by Random Seed (0 keeps
+/// it, so projects from before Random Seed flash as they did).
+pub fn strobe_seed(ctx: &EffectCtx) -> u32 {
+    ctx.seed.wrapping_add((ctx.params.f("randomSeed").round() as i64 as u32).wrapping_mul(0x9e37_79b9))
+}
 
 /// Whether Strobe Light flashes at `time` (also used by the GPU kernels).
 pub fn strobe_on(time: f64, duration: f64, period: f64, prob: f64, seed: u32) -> bool {
@@ -234,7 +230,8 @@ pub fn strobe_on(time: f64, duration: f64, period: f64, prob: f64, seed: u32) ->
 }
 
 fn strobe(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let on = strobe_on(ctx.time, ctx.params.f("strobeDuration"), ctx.params.f("strobePeriod"), ctx.params.f("randomStrobeProbability") / 100.0, ctx.seed);
+    let on =
+        strobe_on(ctx.time, ctx.params.f("strobeDuration"), ctx.params.f("strobePeriod"), ctx.params.f("randomStrobeProbability") / 100.0, strobe_seed(ctx));
     if !on {
         return b;
     }
@@ -264,8 +261,6 @@ fn strobe(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Texturize ----
-
 fn texturize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("lightDirection").to_radians();
     let k = ctx.params.f("textureContrast") as f32;
@@ -289,8 +284,6 @@ fn texturize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- Brush Strokes ----
 
 fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("strokeAngle");
@@ -343,7 +336,7 @@ fn brush_strokes(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- CC Kaleida ----
+// Kaleidoscope
 
 fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let c = b.to_px(ctx.params.v2("center"));
@@ -353,6 +346,14 @@ fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let n = [6.0, 8.0, 4.0, 12.0, 3.0][mode.min(4) as usize];
     let seg = std::f64::consts::TAU / n;
     let mirror = mode != 3;
+    // Floating Center: the pattern follows Center but keeps showing the middle of the layer,
+    // instead of the image around Center.
+    let origin = if ctx.params.b("floatingCenter") {
+        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
+        (lx + lw * 0.5, ly + lh * 0.5)
+    } else {
+        c
+    };
     let src = b.img.clone();
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
@@ -362,13 +363,13 @@ fn kaleida(ctx: &EffectCtx, mut b: Buf) -> Buf {
             if mirror && a > seg * 0.5 {
                 a = seg - a;
             }
-            *px = src.sample_bilinear_clamped(c.0 + r * (a + rot).cos(), c.1 + r * (a + rot).sin());
+            *px = src.sample_bilinear_clamped(origin.0 + r * (a + rot).cos(), origin.1 + r * (a + rot).sin());
         }
     });
     b
 }
 
-// ---- CC RepeTile ----
+// Edge Tile Repeat
 
 #[inline]
 fn tile_coord(v: f64, size: f64) -> (i64, f64) {
@@ -392,34 +393,59 @@ fn repetile(ctx: &EffectCtx, b: Buf) -> Buf {
     if w < 1.0 || h < 1.0 {
         return b;
     }
+    // Blend Borders: within this share of the layer's size either side of a tile border the
+    // two edge pixels cross-fade, so both sides of the border meet on the same colour.
+    let blend = (ctx.params.f("blendBorders") / 100.0).clamp(0.0, 1.0);
+    let (bw, bh) = (blend * 0.5 * w, blend * 0.5 * h);
+    let fade = |d: f64, span: f64| if span > 0.0 && d < span { 0.5 * (1.0 - d / span) as f32 } else { 0.0 };
     let (nw, nh) = ((w + l + r).round().max(1.0) as u32, (h + u + d).round().max(1.0) as u32);
     let mut out = Image::new(nw, nh);
     let src = &b.img;
+    // The tiled picture at tiling-space point (tx, ty) (origin at the original tile's corner),
+    // each tile flipped as the Tiling mode has it.
+    let tiled = |tx: f64, ty: f64| {
+        let (ix, mut fx) = tile_coord(tx, w);
+        let (iy, mut fy) = tile_coord(ty, h);
+        let odd = (ix + iy).rem_euclid(2) == 1;
+        let (flip_x, flip_y) = match mode {
+            1 => (ix.rem_euclid(2) == 1, iy.rem_euclid(2) == 1),
+            2 => (odd, false),
+            3 => (false, odd),
+            4 => (odd, odd),
+            _ => (false, false),
+        };
+        if flip_x {
+            fx = w - fx;
+        }
+        if flip_y {
+            fy = h - fy;
+        }
+        src.sample_bilinear(x0 + fx, y0 + fy)
+    };
     out.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
-            let (ix, mut fx) = tile_coord(x as f64 + 0.5 - l, w);
-            let (iy, mut fy) = tile_coord(y as f64 + 0.5 - u, h);
-            let odd = (ix + iy).rem_euclid(2) == 1;
-            let (flip_x, flip_y) = match mode {
-                1 => (ix.rem_euclid(2) == 1, iy.rem_euclid(2) == 1),
-                2 => (odd, false),
-                3 => (false, odd),
-                4 => (odd, odd),
-                _ => (false, false),
+            let (tx, ty) = (x as f64 + 0.5 - l, y as f64 + 0.5 - u);
+            *px = if blend > 0.0 {
+                // Blend with what the neighbouring tile shows at the mirror point across the
+                // nearest border (with that tile's own flip), so both sides meet on one colour.
+                let (_, lx) = tile_coord(tx, w);
+                let (_, ly) = tile_coord(ty, h);
+                let mx = if lx < w - lx { tx - 2.0 * lx } else { tx + 2.0 * (w - lx) };
+                let my = if ly < h - ly { ty - 2.0 * ly } else { ty + 2.0 * (h - ly) };
+                let (fx, fy) = (fade(lx.min(w - lx), bw), fade(ly.min(h - ly), bh));
+                let row = |ty: f64| {
+                    let a = tiled(tx, ty);
+                    if fx > 0.0 { crate::util::lerp4(a, tiled(mx, ty), fx) } else { a }
+                };
+                let a = row(ty);
+                if fy > 0.0 { crate::util::lerp4(a, row(my), fy) } else { a }
+            } else {
+                tiled(tx, ty)
             };
-            if flip_x {
-                fx = w - fx;
-            }
-            if flip_y {
-                fy = h - fy;
-            }
-            *px = src.sample_bilinear(x0 + fx, y0 + fy);
         }
     });
     Buf { img: out, offset: [l, u], scale: s }
 }
-
-// ---- Motion Tile ----
 
 fn motion_tile(ctx: &EffectCtx, b: Buf) -> Buf {
     let s = b.scale;
@@ -457,13 +483,15 @@ fn motion_tile(ctx: &EffectCtx, b: Buf) -> Buf {
                     fy = 1.0 - fy;
                 }
             }
-            *px = src.sample_bilinear(fx * lw * s + b.offset[0], fy * lh * s + b.offset[1]);
+            // Clamped: a tile edge lands exactly on a pixel centre whenever the boundary does
+            // (#2820's animated Tile Center walks it across the grid), and the plain sampler
+            // would mix in the transparent outside at the source's geometric edge, leaving a
+            // half-faded seam pixel along the fold.
+            *px = src.sample_bilinear_clamped(fx * lw * s + b.offset[0], fy * lh * s + b.offset[1]);
         }
     });
     Buf { img: out, offset: noff, scale: s }
 }
-
-// ---- Color Emboss ----
 
 fn color_emboss(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ang = ctx.params.f("direction").to_radians();
@@ -486,8 +514,6 @@ fn color_emboss(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---- CC Vignette ----
 
 fn vignette(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let amt = ctx.params.f("amount") as f32 / 100.0;
@@ -519,7 +545,7 @@ fn vignette(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- CC Threshold / CC Threshold RGB ----
+// Channel Threshold / RGB Threshold
 
 fn cc_threshold(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let t = ctx.params.f("threshold") as f32 / 255.0;
@@ -608,7 +634,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.stylize.scatter",
             "Scatter",
             vec![
-                p("amount", "Scatter Amount", num(0.0), slider(0.0, 127.0, 0.0, 127.0, 1)),
+                p("amount", "Scatter Amount", num(0.0), slider(0.0, 1000.0, 0.0, 127.0, 1)),
                 p("grain", "Grain", Value::Enum(0), popup(&["Both", "Horizontal", "Vertical"])),
                 p("randomizeEveryFrame", "Scatter Randomness", Value::Bool(false), ParamUi::Checkbox),
             ],
@@ -630,6 +656,7 @@ pub fn specs() -> Vec<EffectSpec> {
                     Value::Enum(0),
                     popup(&["Copy", "Add", "Subtract", "Multiply", "Difference", "Screen", "Lighten", "Darken"]),
                 ),
+                p("randomSeed", "Random Seed", num(0.0), slider(0.0, 100000.0, 0.0, 1000.0, 0)),
             ],
             strobe,
         ),
@@ -665,24 +692,26 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.cckaleida",
-            "CC Kaleida",
+            "Kaleidoscope",
             vec![
                 p("center", "Center", pt(0.5, 0.5), ParamUi::Point),
                 p("size", "Size", num(100.0), slider(1.0, 1000.0, 1.0, 400.0, 1)),
                 p("mirroring", "Mirroring", Value::Enum(0), popup(&["Flower", "Starlish", "Unfold", "Wheel", "Triangles"])),
                 p("rotation", "Rotation", num(0.0), ParamUi::Angle),
+                p("floatingCenter", "Floating Center", Value::Bool(false), ParamUi::Checkbox),
             ],
             kaleida,
         ),
         spec(
             "ec.stylize.ccrepetile",
-            "CC RepeTile",
+            "Edge Tile Repeat",
             vec![
                 p("expandRight", "Expand Right", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("expandLeft", "Expand Left", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("expandDown", "Expand Down", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("expandUp", "Expand Up", num(0.0), slider(0.0, 4000.0, 0.0, 500.0, 0)),
                 p("tiling", "Tiling", Value::Enum(0), popup(&["Repeat", "Unfold", "Checker Flip H", "Checker Flip V", "Checker Flip"])),
+                p("blendBorders", "Blend Borders", num(0.0), pct()),
             ],
             repetile,
         ),
@@ -714,7 +743,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.ccvignette",
-            "CC Vignette",
+            "Vignette",
             vec![
                 p("amount", "Amount", num(50.0), slider(-100.0, 100.0, -100.0, 100.0, 1)),
                 p("angleOfView", "Angle of View", num(60.0), slider(0.0, 179.0, 0.0, 179.0, 1)),
@@ -725,7 +754,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.ccthreshold",
-            "CC Threshold",
+            "Channel Threshold",
             vec![
                 p("threshold", "Threshold", num(127.0), thr()),
                 p("channel", "Channel", Value::Enum(0), popup(&["Luminance", "RGB", "Saturation", "Alpha"])),
@@ -736,7 +765,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.stylize.ccthresholdrgb",
-            "CC Threshold RGB",
+            "RGB Threshold",
             vec![
                 p("redThreshold", "Red Threshold", num(127.0), thr()),
                 p("greenThreshold", "Green Threshold", num(127.0), thr()),
@@ -805,6 +834,37 @@ mod tests {
         let img = ramp(10, 8);
         for (a, b) in same.img.data.iter().zip(img.data.iter()) {
             assert!((a[0] - b[0]).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn motion_tile_mirror_folds_stay_opaque() {
+        // A fold that lands exactly on a pixel centre samples the source's geometric edge, where
+        // the plain bilinear tap reaches half a texel into the transparent outside — a faint
+        // seam line on the mirrored boundary that sweeps the tile while Tile Center animates
+        // (#2820). The fold must repeat the edge texel instead: opaque, and exactly the pixel
+        // it mirrors.
+        let img = ramp(10, 8);
+        let out = run_at(
+            "ec.stylize.motiontile",
+            &[("tileCenter", Value::Vec2([5.0, 4.0])), ("tileWidth", num(50.0)), ("mirrorEdges", Value::Bool(true))],
+            img.clone(),
+            0.0,
+        );
+        assert_eq!((out.img.width, out.img.height), (10, 8));
+        for (x, mirrored) in [(2i64, 0i64), (7, 9)] {
+            for y in 0..i64::from(out.img.height) {
+                let a = out.img.get(x, y);
+                assert!((a[3] - 1.0).abs() < 1e-5, "fold x={x},y={y} faded to alpha {}", a[3]);
+                let b = img.get(mirrored, y);
+                for c in 0..4 {
+                    assert!((a[c] - b[c]).abs() < 1e-5, "fold x={x},y={y} channel {c}");
+                }
+            }
+        }
+        // And no pixel anywhere in the tile faded either.
+        for px in out.img.data.iter() {
+            assert!((px[3] - 1.0).abs() < 1e-5, "tile pixel faded to alpha {}", px[3]);
         }
     }
 

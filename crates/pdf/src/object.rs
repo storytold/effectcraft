@@ -82,6 +82,91 @@ impl<'a> Lexer<'a> {
         }
     }
 
+    /// Whether the next token opens an array or a dictionary (skipping white space first).
+    pub fn at_compound(&mut self) -> bool {
+        self.skip_ws();
+        match self.data.get(self.pos) {
+            Some(b'[') => true,
+            Some(b'<') => self.data.get(self.pos + 1) == Some(&b'<'),
+            _ => false,
+        }
+    }
+
+    /// Skip the array or dictionary at the current position (see [`Lexer::at_compound`]) as
+    /// [`Lexer::next`] would read it, without building it: for readers that have no use for one
+    /// and must not allocate a vector per element of a hostile stream.
+    pub fn skip_compound(&mut self) {
+        let mut open = 0usize;
+        loop {
+            self.skip_ws();
+            match self.data.get(self.pos) {
+                None => return,
+                Some(b'[') => {
+                    open += 1;
+                    self.pos += 1;
+                }
+                Some(b'<') if self.data.get(self.pos + 1) == Some(&b'<') => {
+                    open += 1;
+                    self.pos += 2;
+                }
+                Some(b']') | Some(b'>') if self.data[self.pos] == b']' || self.data.get(self.pos + 1) == Some(&b'>') => {
+                    open = open.saturating_sub(1);
+                    self.pos += if self.data[self.pos] == b']' { 1 } else { 2 };
+                    if open == 0 {
+                        return;
+                    }
+                }
+                // Anything else is one token (a string, name, number or word), passed over
+                // without building it.
+                Some(_) => self.skip_scalar(),
+            }
+        }
+    }
+
+    /// Pass over one token that is not an array or dictionary bracket, as [`Lexer::next`] reads
+    /// it but without building its value.
+    fn skip_scalar(&mut self) {
+        let Some(&c) = self.data.get(self.pos) else { return };
+        match c {
+            b'(' => {
+                // A literal string: balanced parentheses, a backslash escapes the next byte.
+                let mut depth = 0usize;
+                while let Some(&d) = self.data.get(self.pos) {
+                    self.pos += 1;
+                    match d {
+                        b'\\' => self.pos += 1,
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                self.pos = self.pos.min(self.data.len());
+            }
+            b'<' => {
+                // A hexadecimal string.
+                while self.data.get(self.pos).is_some_and(|d| *d != b'>') {
+                    self.pos += 1;
+                }
+                self.pos = (self.pos + 1).min(self.data.len());
+            }
+            b'/' => {
+                self.pos += 1;
+                self.word();
+            }
+            b']' | b'{' | b'}' | b')' | b'>' => self.pos += 1,
+            _ => {
+                if self.word().is_empty() {
+                    self.pos += 1;
+                }
+            }
+        }
+    }
+
     fn word(&mut self) -> &'a [u8] {
         let s = self.pos;
         while self.pos < self.data.len() && !is_white(self.data[self.pos]) && !is_delim(self.data[self.pos]) {
@@ -266,7 +351,7 @@ impl<'a> Lexer<'a> {
     }
 }
 
-fn hexv(c: u8) -> u8 {
+pub(crate) fn hexv(c: u8) -> u8 {
     match c {
         b'0'..=b'9' => c - b'0',
         b'a'..=b'f' => c - b'a' + 10,
@@ -306,7 +391,7 @@ pub fn parse_num(w: &[u8]) -> Option<f64> {
     s.parse::<f64>().ok().or_else(|| s.trim_start_matches(['+', '-']).parse::<f64>().ok().map(|v| if s.starts_with('-') { -v } else { v }))
 }
 
-// ------------------------------------------------------------------ filters
+// filters
 
 /// The most bytes one stream filter may decode to. Deflate expands up to about 1000:1, so
 /// unbounded, a few MB of PDF ask for gigabytes and a failed allocation aborts the process. The
@@ -429,12 +514,6 @@ fn ascii_hex(data: &[u8], max: usize) -> Option<Vec<u8>> {
         out.push(h << 4);
     }
     Some(out)
-}
-
-pub fn ascii85(data: &[u8]) -> Vec<u8> {
-    // The PostScript reader uses this unbounded entry point. No Vec can hold more
-    // than usize::MAX bytes, so its output cannot exceed this bound.
-    ascii85_within(data, usize::MAX).unwrap_or_default()
 }
 
 fn ascii85_within(data: &[u8], max: usize) -> Option<Vec<u8>> {
@@ -574,6 +653,9 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     }
     let g = |k: &str, d: f64| p.get(k).and_then(Obj::num).unwrap_or(d) as usize;
     let pred = g("Predictor", 1.0);
+    if pred == 2 {
+        return Some(tiff_undo(data, g("Colors", 1.0), g("BitsPerComponent", 8.0), g("Columns", 1.0)));
+    }
     if pred < 10 {
         return Some(data.to_vec());
     }
@@ -623,7 +705,43 @@ fn predict(data: &[u8], p: &Dict, max: usize) -> Option<Vec<u8>> {
     Some(out)
 }
 
-// ------------------------------------------------------------------ the file
+/// TIFF predictor 2 (ISO 32000-1 §7.4.4.4): each sample adds the one a pixel to its left in the
+/// same row, modulo 2^`bpc`. Sub-byte samples are packed high bits first and each row starts on a
+/// byte boundary; depths other than 1, 2, 4, 8 and 16 bits pass through.
+fn tiff_undo(data: &[u8], colors: usize, bpc: usize, columns: usize) -> Vec<u8> {
+    let Some(row) = columns.checked_mul(colors).and_then(|n| n.checked_mul(bpc)).and_then(|n| n.checked_add(7)).map(|n| n / 8).filter(|&n| n > 0) else {
+        return vec![];
+    };
+    let mut out = data.to_vec();
+    let step = colors * bpc / 8;
+    for r in out.chunks_mut(row) {
+        match bpc {
+            8 => {
+                for i in step..r.len() {
+                    r[i] = r[i].wrapping_add(r[i - step]);
+                }
+            }
+            16 => {
+                for i in (step..r.len().saturating_sub(1)).step_by(2) {
+                    let v = u16::from_be_bytes([r[i], r[i + 1]]).wrapping_add(u16::from_be_bytes([r[i - step], r[i - step + 1]]));
+                    r[i..i + 2].copy_from_slice(&v.to_be_bytes());
+                }
+            }
+            1 | 2 | 4 => {
+                let mask = (1u8 << bpc) - 1;
+                // (byte, shift) of sample `s`; the padding bits after the last sample stay as they are.
+                let at = |s: usize| (s * bpc / 8, 8 - bpc - s * bpc % 8);
+                for s in colors..(r.len() * 8 / bpc).min(columns * colors) {
+                    let ((lb, ls), (cb, cs)) = (at(s - colors), at(s));
+                    let v = (r[cb] >> cs).wrapping_add(r[lb] >> ls) & mask;
+                    r[cb] = (r[cb] & !(mask << cs)) | (v << cs);
+                }
+            }
+            _ => break,
+        }
+    }
+    out
+}
 
 /// Every indirect object of a PDF file, plus the trailer dictionaries found.
 pub struct File {

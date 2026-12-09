@@ -1,5 +1,5 @@
-//! Color Correction effects, batch 3: Change Color, Video Limiter, CC Color Neutralizer,
-//! PS Arbitrary Map and Lumetri Color (Basic Correction, Creative, Curves, Color Wheels,
+//! Color Correction effects, batch 3: Change Color, Video Limiter, Color Neutralizer,
+//! PS Arbitrary Map and Color Grading (Basic Correction, Creative, Curves, Color Wheels,
 //! Vignette).
 
 use effectcraft_color::{hsl_to_rgb, luminance, rgb_to_hsl};
@@ -7,16 +7,9 @@ use effectcraft_keyframe::Value;
 use effectcraft_project::ParamUi;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, layer_rect, lerp, premul, smoothstep, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
-}
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
 fn bipolar() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -33,7 +26,7 @@ fn map_colour(b: &mut Buf, f: impl Fn(usize, [f32; 3]) -> [f32; 3] + Sync) {
     });
 }
 
-// ---------------------------------------------------------------- Change Color
+// Change Color
 
 /// Similarity mask (1 = matches) of colour `c` to `key`.
 #[inline]
@@ -101,7 +94,7 @@ fn change_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Video Limiter
+// Video Limiter
 
 const CLIP_LEVELS: [f32; 5] = [0.9, 0.95, 1.0, 1.05, 1.09];
 
@@ -154,8 +147,6 @@ fn video_limiter(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- CC Color Neutralizer
-
 fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let pairs = [("shadowsUnbalance", "shadowsBalance"), ("midtonesUnbalance", "midtonesBalance"), ("highlightsUnbalance", "highlightsBalance")];
     let off: Vec<[f32; 3]> = pairs
@@ -170,6 +161,8 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let contrast = (ctx.params.f("contrast") / 100.0) as f32;
     let darks = (ctx.params.f("darks") / 100.0) as f32;
     let brights = (ctx.params.f("brights") / 100.0) as f32;
+    // View: Correction shows the colour shift being applied, as a deviation from mid grey.
+    let correction_view = ctx.params.e("view") == 1;
     map_colour(&mut b, |_, c| {
         let l = luminance(c[0], c[1], c[2]).clamp(0.0, 1.0);
         let ws = 1.0 - smoothstep(0.0, 0.5, l);
@@ -180,21 +173,28 @@ fn color_neutralizer(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let mut o = [0.0; 3];
         for k in 0..3 {
             let d = off[0][k] * ws + off[1][k] * wm + off[2][k] * wh;
+            if correction_view {
+                o[k] = (0.5 + d * keep).max(0.0);
+                continue;
+            }
             let mut v = c[k] + d * keep;
             v = 0.5 + (v - 0.5) * (1.0 + contrast);
             v += darks * 0.25 * (1.0 - l).powi(2) + brights * 0.25 * l * l;
             o[k] = v.max(0.0);
+        }
+        if correction_view {
+            return o;
         }
         [lerp(o[0], c[0], orig), lerp(o[1], c[1], orig), lerp(o[2], c[2], orig)]
     });
     b
 }
 
-// ---------------------------------------------------------------- PS Arbitrary Map
+// PS Arbitrary Map
 
 /// Parse a map string of 256 comma/space separated values (0..255, or 0..1 floats). An empty or
 /// malformed map is the identity.
-fn parse_map(s: &str) -> Vec<f32> {
+pub fn parse_map(s: &str) -> Vec<f32> {
     let vals: Vec<f32> = s.split(|ch: char| ch == ',' || ch.is_whitespace()).filter(|t| !t.is_empty()).filter_map(|t| t.parse::<f32>().ok()).collect();
     if vals.len() < 2 {
         return (0..256).map(|i| i as f32 / 255.0).collect();
@@ -225,7 +225,7 @@ fn arbitrary_map(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Lumetri Color
+// Color Grading
 
 /// Smooth tone-curve adjustment: offsets for shadows/midtones/highlights (each -1..1), with the
 /// end points fixed.
@@ -244,7 +244,7 @@ fn tone_curve(x: f32, s: f32, m: f32, h: f32) -> f32 {
 
 /// The colour part of a wheel/tint colour (offset from its own grey), 0 for neutral colours.
 #[inline]
-fn tint_offset(c: [f32; 4]) -> [f32; 3] {
+pub fn tint_offset(c: [f32; 4]) -> [f32; 3] {
     let l = (c[0] + c[1] + c[2]) / 3.0;
     [c[0] - l, c[1] - l, c[2] - l]
 }
@@ -431,7 +431,7 @@ impl HslKey {
     }
 }
 
-/// Lumetri Color: Basic Correction (input LUT, white balance, HDR range, tone, saturation),
+/// Color Grading: Basic Correction (input LUT, white balance, HDR range, tone, saturation),
 /// Creative (look, adjustments), Curves (tone sliders, RGB curves, hue/saturation curves),
 /// Color Wheels, HSL Secondary (key, refine, correction), Vignette, in that order.
 fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -482,7 +482,6 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let vround = (pr.f("vignette/vignetteRoundness") / 100.0) as f32;
     let vfeather = (pr.f("vignette/vignetteFeather") / 100.0) as f32;
     let sharpen = (pr.f("creative/adjustments/sharpen") / 100.0) as f32;
-    // HSL Secondary.
     let sec = |id: &str, d: f64| pr.get(&format!("hslSecondary/{id}")).map(Value::as_f64).unwrap_or(d) as f32;
     let s_temp = sec("correction/temperature", 0.0) / 100.0;
     let s_tint = sec("correction/tint", 0.0) / 100.0;
@@ -705,32 +704,37 @@ fn lumetri(ctx: &EffectCtx, mut b: Buf) -> Buf {
 
 pub fn specs() -> Vec<EffectSpec> {
     let grey = || col(0.5, 0.5, 0.5);
+    // After Effects' valid ranges (a value past the slider's drag range is still kept: .aep
+    // import, 1200), the slider over the range After Effects' slider covers.
+    let wb = || slider(-300.0, 300.0, -100.0, 100.0, 1);
+    let tone = || slider(-150.0, 150.0, -100.0, 100.0, 1);
+    let sat = || slider(0.0, 300.0, 0.0, 200.0, 1);
     let mut lum = vec![
         p("highDynamicRange", "High Dynamic Range", Value::Bool(false), ParamUi::Checkbox),
         p("basicCorrection/inputLut", "Input LUT", Value::Enum(0), popup(&["None", "Custom"])),
         // A .cube file path (or the file's text) for Input LUT = Custom.
         p("basicCorrection/inputLutFile", "Input LUT File", Value::Str(String::new()), ParamUi::Text),
-        p("basicCorrection/whiteBalance/temperature", "Temperature", num(0.0), bipolar()),
-        p("basicCorrection/whiteBalance/tint", "Tint", num(0.0), bipolar()),
-        p("basicCorrection/tone/exposure", "Exposure", num(0.0), slider(-5.0, 5.0, -5.0, 5.0, 2)),
-        p("basicCorrection/tone/contrast", "Contrast", num(0.0), bipolar()),
-        p("basicCorrection/tone/highlights", "Highlights", num(0.0), bipolar()),
-        p("basicCorrection/tone/shadows", "Shadows", num(0.0), bipolar()),
-        p("basicCorrection/tone/whites", "Whites", num(0.0), bipolar()),
-        p("basicCorrection/tone/blacks", "Blacks", num(0.0), bipolar()),
+        p("basicCorrection/whiteBalance/temperature", "Temperature", num(0.0), wb()),
+        p("basicCorrection/whiteBalance/tint", "Tint", num(0.0), wb()),
+        p("basicCorrection/tone/exposure", "Exposure", num(0.0), slider(-7.0, 7.0, -5.0, 5.0, 2)),
+        p("basicCorrection/tone/contrast", "Contrast", num(0.0), tone()),
+        p("basicCorrection/tone/highlights", "Highlights", num(0.0), tone()),
+        p("basicCorrection/tone/shadows", "Shadows", num(0.0), tone()),
+        p("basicCorrection/tone/whites", "Whites", num(0.0), tone()),
+        p("basicCorrection/tone/blacks", "Blacks", num(0.0), tone()),
         p("basicCorrection/tone/hdrWhite", "HDR White", num(100.0), slider(100.0, 10000.0, 100.0, 4000.0, 0)),
-        p("basicCorrection/tone/hdrSpecular", "HDR Specular", num(0.0), bipolar()),
-        p("basicCorrection/saturation", "Saturation", num(100.0), slider(0.0, 200.0, 0.0, 200.0, 1)),
+        p("basicCorrection/tone/hdrSpecular", "HDR Specular", num(0.0), tone()),
+        p("basicCorrection/saturation", "Saturation", num(100.0), sat()),
         p("creative/look", "Look", Value::Enum(0), popup(&LUMETRI_LOOKS)),
         p("creative/lookFile", "Look File", Value::Str(String::new()), ParamUi::Text),
         p("creative/lookIntensity", "Intensity", num(100.0), slider(0.0, 200.0, 0.0, 200.0, 1)),
-        p("creative/adjustments/fadedFilm", "Faded Film", num(0.0), pct()),
+        p("creative/adjustments/fadedFilm", "Faded Film", num(0.0), slider(0.0, 150.0, 0.0, 100.0, 1)),
         p("creative/adjustments/sharpen", "Sharpen", num(0.0), bipolar()),
         p("creative/adjustments/vibrance", "Vibrance", num(0.0), bipolar()),
-        p("creative/adjustments/creativeSaturation", "Saturation", num(100.0), slider(0.0, 200.0, 0.0, 200.0, 1)),
+        p("creative/adjustments/creativeSaturation", "Saturation", num(100.0), sat()),
         p("creative/adjustments/shadowTint", "Shadow Tint", grey(), ParamUi::Color),
         p("creative/adjustments/highlightTint", "Highlight Tint", grey(), ParamUi::Color),
-        p("creative/adjustments/tintBalance", "Tint Balance", num(0.0), bipolar()),
+        p("creative/adjustments/tintBalance", "Tint Balance", num(0.0), tone()),
     ];
     const CURVES: [(&str, &str); 12] = [
         ("curves/curveMasterShadows", "RGB Curve Shadows"),
@@ -786,13 +790,13 @@ pub fn specs() -> Vec<EffectSpec> {
         p("hslSecondary/key/maskStyle", "Mask Style", Value::Enum(0), popup(&HSL_MASK_STYLES)),
         p("hslSecondary/key/invertMask", "Invert Mask", Value::Bool(false), ParamUi::Checkbox),
         p("hslSecondary/refine/denoise", "Denoise", num(0.0), pct()),
-        p("hslSecondary/refine/blur", "Blur", num(0.0), pct()),
+        p("hslSecondary/refine/blur", "Blur", num(0.0), slider(0.0, 1000.0, 0.0, 100.0, 1)),
         p("hslSecondary/correction/correctionWheel", "Correction", grey(), ParamUi::Color),
-        p("hslSecondary/correction/temperature", "Temperature", num(0.0), bipolar()),
-        p("hslSecondary/correction/tint", "Tint", num(0.0), bipolar()),
-        p("hslSecondary/correction/contrast", "Contrast", num(0.0), bipolar()),
+        p("hslSecondary/correction/temperature", "Temperature", num(0.0), wb()),
+        p("hslSecondary/correction/tint", "Tint", num(0.0), wb()),
+        p("hslSecondary/correction/contrast", "Contrast", num(0.0), tone()),
         p("hslSecondary/correction/sharpen", "Sharpen", num(0.0), bipolar()),
-        p("hslSecondary/correction/saturation", "Saturation", num(100.0), slider(0.0, 200.0, 0.0, 200.0, 1)),
+        p("hslSecondary/correction/saturation", "Saturation", num(100.0), sat()),
         p("vignette/vignetteAmount", "Amount", num(0.0), slider(-5.0, 5.0, -5.0, 5.0, 2)),
         p("vignette/vignetteMidpoint", "Midpoint", num(50.0), pct()),
         p("vignette/vignetteRoundness", "Roundness", num(0.0), bipolar()),
@@ -804,7 +808,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "Change Color",
             vec![
                 p("view", "View", Value::Enum(0), popup(&["Corrected Layer", "Color Correction Mask"])),
-                p("hueTransform", "Hue Transform", num(0.0), slider(-360.0, 360.0, -180.0, 180.0, 1)),
+                p("hueTransform", "Hue Transform", num(0.0), slider(-1800.0, 1800.0, -180.0, 180.0, 1)),
                 p("lightnessTransform", "Lightness Transform", num(0.0), bipolar()),
                 p("saturationTransform", "Saturation Transform", num(0.0), bipolar()),
                 p("colorToChange", "Color To Change", col(0.8, 0.2, 0.2), ParamUi::Color),
@@ -829,7 +833,7 @@ pub fn specs() -> Vec<EffectSpec> {
         ),
         spec(
             "ec.color.cccolorneutralizer",
-            "CC Color Neutralizer",
+            "Color Neutralizer",
             vec![
                 p("shadowsUnbalance", "Shadows Unbalance", col(0.0, 0.0, 0.0), ParamUi::Color),
                 p("shadowsBalance", "Shadows Balance", col(0.0, 0.0, 0.0), ParamUi::Color),
@@ -842,6 +846,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p("darks", "Darks", num(0.0), bipolar()),
                 p("brights", "Brights", num(0.0), bipolar()),
                 p("contrast", "Contrast", num(0.0), bipolar()),
+                p("view", "View", Value::Enum(0), popup(&["Final Output", "Correction"])),
             ],
             color_neutralizer,
         ),
@@ -855,7 +860,7 @@ pub fn specs() -> Vec<EffectSpec> {
             ],
             arbitrary_map,
         ),
-        spec("ec.color.lumetri", "Lumetri Color", lum, lumetri),
+        spec("ec.color.lumetri", "Color Grading", lum, lumetri),
     ]
 }
 

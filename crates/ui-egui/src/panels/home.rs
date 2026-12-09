@@ -67,30 +67,10 @@ pub fn recent_entries(prefs: &effectcraft_engine::prefs::Prefs) -> Vec<RecentEnt
         .collect()
 }
 
-/// Unix seconds → (proleptic Gregorian year, the same wall-clock instant moved into chrono's range
-/// by whole 400-year cycles). The Gregorian calendar repeats every 400 years (146_097 days), so
-/// month, day and time of day come from chrono and only the year is carried, which keeps every
-/// `i64` exact instead of collapsing out-of-range years to the epoch.
-fn utc_parts(secs: i64) -> (i64, chrono::NaiveDateTime) {
-    use chrono::Datelike;
-    let (days, sod) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
-    let (cycles, rest) = (days.div_euclid(146_097), days.rem_euclid(146_097));
-    // `rest + 719_163` (1970-01-01 is CE day 719_163) is always a valid CE day, and `sod` < 86_400.
-    let date = i32::try_from(rest + 719_163).ok().and_then(chrono::NaiveDate::from_num_days_from_ce_opt);
-    let time = u32::try_from(sod).ok().and_then(|s| chrono::NaiveTime::from_num_seconds_from_midnight_opt(s, 0));
-    match (date, time) {
-        (Some(d), Some(t)) => {
-            let y = i128::from(d.year()) + i128::from(cycles) * 400;
-            (i64::try_from(y).unwrap_or(if y < 0 { i64::MIN } else { i64::MAX }), d.and_time(t))
-        }
-        _ => (1970, chrono::NaiveDateTime::default()), // unreachable
-    }
-}
-
 /// Unix seconds → `YYYY-MM-DD HH:MM` (UTC). Years far outside chrono's own range are preserved
 /// (the old hand-rolled conversion kept them) rather than collapsing to the epoch.
 pub fn format_utc(secs: i64) -> String {
-    let (y, t) = utc_parts(secs);
+    let (y, t) = effectcraft_engine::logging::utc_parts(secs.into(), 0);
     // `{:04}` rather than `%Y`, which writes a `+` before years past 9999.
     format!("{y:04}-{}", t.format("%m-%d %H:%M"))
 }
@@ -228,11 +208,21 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let p = ui.painter().with_clip_rect(rect);
     p.rect_filled(rect, 0.0, t.app_bg);
     let mut actions: Vec<(&str, serde_json::Value)> = vec![];
-    let rail = Rect::from_min_size(rect.min, vec2(RAIL_W.min(rect.width() * 0.4), rect.height()));
-    p.rect_filled(rail, 0.0, t.panel_bg);
-    p.line_segment([rail.right_top(), rail.right_bottom()], Stroke::new(1.0, t.separator));
+    let rail_w = RAIL_W.min(rect.width() * 0.4);
+    let (rail, main) = if crate::i18n::is_rtl() {
+        let rail = Rect::from_min_max(pos2(rect.max.x - rail_w, rect.min.y), rect.max);
+        p.rect_filled(rail, 0.0, t.panel_bg);
+        p.line_segment([rail.left_top(), rail.left_bottom()], Stroke::new(1.0, t.separator));
+        let main = Rect::from_min_max(pos2(rect.min.x + 40.0, rect.min.y + 32.0), pos2(rail.min.x - 40.0, rect.max.y - 16.0));
+        (rail, main)
+    } else {
+        let rail = Rect::from_min_size(rect.min, vec2(rail_w, rect.height()));
+        p.rect_filled(rail, 0.0, t.panel_bg);
+        p.line_segment([rail.right_top(), rail.right_bottom()], Stroke::new(1.0, t.separator));
+        let main = Rect::from_min_max(pos2(rail.max.x + 40.0, rect.min.y + 32.0), pos2(rect.max.x - 40.0, rect.max.y - 16.0));
+        (rail, main)
+    };
     rail_ui(app, ui, &p, rail, &mut actions);
-    let main = Rect::from_min_max(pos2(rail.max.x + 40.0, rect.min.y + 32.0), pos2(rect.max.x - 40.0, rect.max.y - 16.0));
     if app.ui.home_learn {
         super::learn::home_tab(app, ui, main);
     } else if app.ui.home_templates {
@@ -475,13 +465,15 @@ fn home_page(
     }
 }
 
+/// Run the commands the Home screen's buttons and recent files asked for, and leave Home once one
+/// opened something (not while a dialog it opened waits, nor when only the list changed).
 fn run_actions(app: &mut EffectcraftApp, ctx: &egui::Context, actions: Vec<(&str, serde_json::Value)>) {
     for (id, params) in actions {
         let before = (app.session.path.clone(), app.session.revision);
         match crate::menus::invoke(app, ctx, id, params) {
             Err(e) => app.ui.status = e,
             // Asking to save the open project first: Home stays until it is answered.
-            Ok(r) if r.get("dialog").is_some() => {}
+            Ok(r) if crate::menus::waits_on_dialog(&r) => {}
             // Leave Home unless only the list changed or a file dialog was cancelled.
             Ok(_) => {
                 let cancelled = matches!(id, "file.open" | "file.import") && (app.session.path.clone(), app.session.revision) == before;
@@ -581,6 +573,7 @@ mod tests {
         s.prefs.push_recent("/projects/Alpha.ecproj");
         let mut app = EffectcraftApp::new(s);
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         ctx.run_ui(Default::default(), |_| {}).textures_delta.clear();
         ctx.run_ui(Default::default(), |ui| {
@@ -614,6 +607,7 @@ mod tests {
         app.ui.start_screen = true;
         app.ui.home_learn = true;
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         crate::theme::install(&ctx, &app.tokens, crate::i18n::language(&app));
         let frame = |app: &mut EffectcraftApp| {
             ctx.run_ui(Default::default(), |ui| {

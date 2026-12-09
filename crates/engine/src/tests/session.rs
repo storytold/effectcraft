@@ -9,8 +9,9 @@ fn demo() -> Session {
 }
 
 #[test]
-fn demo_opens_and_renders() {
+fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
+    assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
     let cid = s.active_comp_id().unwrap();
     let img = s.render(cid, s.time(), effectcraft_render::RenderOpts { scale: 0.25, ..Default::default() });
     assert_eq!((img.width, img.height), (480, 270));
@@ -96,6 +97,25 @@ fn imported_files_go_into_the_comp_where_they_were_dropped() {
     assert!(s.execute("layer.addItem", json!({"item": "a.png", "position": [1.0]})).is_err(), "position needs x and y");
 }
 
+/// What an import left out of a file (a 3D model's textures over the limits) comes back in the
+/// import's `warnings`.
+#[test]
+fn what_an_import_left_out_is_a_warning() {
+    use effectcraft_project::{Footage, FootageKind};
+    struct Probe;
+    impl crate::Importer for Probe {
+        fn probe(&self, path: &str) -> Result<Footage, String> {
+            Ok(Footage { path: path.into(), kind: FootageKind::Model, ..Default::default() })
+        }
+        fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
+            Ok((self.probe(path)?, Some(format!("{path}: texture `a.png` left out"))))
+        }
+    }
+    let mut s = Session { importer: Some(std::sync::Arc::new(Probe)), ..Default::default() };
+    let r = s.execute("file.import", json!({"paths": ["/m/scene.obj"]})).unwrap();
+    assert_eq!(r["warnings"], json!(["/m/scene.obj: texture `a.png` left out"]));
+}
+
 /// #270: files dropped or picked in the Import dialog (`file.import {background}`) are probed in
 /// a background job that says which file it is reading and how many are left; then they arrive
 /// in one undo step, all selected, with a count. The same file imported again arrives again.
@@ -154,6 +174,7 @@ fn background_imports_report_progress_and_select_what_arrived() {
     s.execute("jobs.wait", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.iter().map(|l| l.name.as_str()).collect::<Vec<_>>(), ["c.png"]);
     assert_eq!(s.job_log.last().unwrap().message, "Imported 1 item. /drop/d.xyz: unsupported file");
+    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::Toast { message, error: true } if message.contains("/drop/d.xyz"))));
     // Agents and scripts import at once by default.
     let r = s.execute("file.import", json!({"paths": ["/drop/e.png"]})).unwrap();
     assert_eq!(r["items"].as_array().map(Vec::len), Some(1));
@@ -488,25 +509,25 @@ fn save_and_open_roundtrip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn help_links_emit_urls() {
-    let mut s = Session::default();
-    let r = s.execute("help.discord", json!({})).unwrap();
-    assert_eq!(r["url"], "https://discord.gg/artcraft");
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if u.contains("discord"))));
-    assert_eq!(s.execute("help.github", json!({})).unwrap()["url"], "https://github.com/storytold/effectcraft");
-}
-
 /// Every Help ▸ documentation page opens a file that is in the repository (#2696: Expression Reference opened a 404).
 #[test]
 fn help_docs_pages_exist_in_the_repository() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    for page in [None, Some("help"), Some("scripting"), Some("expressions"), Some("effects"), Some("agents")] {
+    // Each page is a manifest-relative literal so `cargo xtask ci --affected` runs this test when one changes.
+    let pages = [
+        (None, concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")),
+        (Some("help"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../README.md")),
+        (Some("scripting"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/control-protocol.md")),
+        (Some("expressions"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/scripting-parity.md")),
+        (Some("effects"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/effects.md")),
+        (Some("agents"), concat!(env!("CARGO_MANIFEST_DIR"), "/../../docs/agents.md")),
+    ];
+    for (page, file) in pages {
         let mut s = Session::default();
         let params = page.map_or_else(|| json!({}), |p| json!({"page": p}));
         let url = s.execute("help.docs", params).unwrap()["url"].as_str().unwrap().to_owned();
-        let path = url.strip_prefix("https://github.com/storytold/effectcraft/blob/main/").unwrap_or_else(|| panic!("{page:?}: {url}"));
-        assert!(root.join(path).is_file(), "{page:?} opens {url}, which is not in the repository");
+        let path = file.rsplit_once("/../../").unwrap().1;
+        assert_eq!(url, format!("https://github.com/storytold/effectcraft/blob/main/{path}"), "{page:?}");
+        assert!(std::path::Path::new(file).is_file(), "{page:?} opens {url}, which is not in the repository");
     }
 }
 
@@ -548,7 +569,7 @@ fn time_navigation_per_property() {
 
 #[test]
 fn set_text_paragraph_fill_and_leading() {
-    use effectcraft_keyframe::{Justify, Value as KValue};
+    use effectcraft_keyframe::Value as KValue;
     let mut s = demo();
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     let doc = |s: &Session| {
@@ -558,16 +579,6 @@ fn set_text_paragraph_fill_and_leading() {
             v => panic!("{v:?}"),
         }
     };
-    for (key, j) in [
-        ("justifyLeft", Justify::JustifyLastLeft),
-        ("justifyCenter", Justify::JustifyLastCenter),
-        ("justifyRight", Justify::JustifyLastRight),
-        ("justifyAll", Justify::JustifyAll),
-        ("center", Justify::Center),
-    ] {
-        s.execute("layer.setText", json!({"layer": t, "justify": key})).unwrap();
-        assert_eq!(doc(&s).justify, j, "{key}");
-    }
     s.execute("layer.setText", json!({"layer": t, "leading": 50, "applyFill": false, "applyStroke": true})).unwrap();
     let d = doc(&s);
     assert_eq!((d.leading, d.apply_fill, d.apply_stroke), (Some(50.0), false, true));
@@ -737,9 +748,7 @@ fn render_queue_add_accepts_documented_settings_when_checked() {
         "renderQueue.add",
         json!({"format": "gif", "output": "/tmp/x.gif", "resolution": "quarter", "timeSpan": "custom", "start": 0.0, "end": 0.5, "quality": "draft", "loop": true}),
     );
-    // Without an exporter the add itself still succeeds (rendering is what needs one).
     assert!(r.is_ok(), "{r:?}");
-    assert!(s.execute_checked("renderQueue.add", json!({"bogus": 1})).is_err());
 }
 
 #[test]

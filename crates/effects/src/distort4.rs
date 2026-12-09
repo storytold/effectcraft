@@ -1,6 +1,6 @@
-//! Distort: CC Flo Motion, Liquify and Rolling Shutter Repair.
+//! Distort: Dual Lens Warp, Liquify and Rolling Shutter Repair.
 //!
-//! * **CC Flo Motion** — two knots that pull the image toward themselves (positive amount) or
+//! * **Dual Lens Warp** — two knots that pull the image toward themselves (positive amount) or
 //!   push it away (negative), with a falloff exponent, optional tiling and supersampled
 //!   antialiasing.
 //! * **Liquify** — brush strokes build a displacement mesh (a grid of layer-space offsets). The
@@ -25,17 +25,16 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
+use crate::distort::spec;
 use crate::util::{hash1, point_in_poly};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Distort", params, render, gpu: false, float: true }
-}
-
-// ---------------------------------------------------------------- CC Flo Motion
+// Dual Lens Warp
 
 fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0)];
+    // Finer Controls: both Amounts act at a tenth of their strength, for precise adjustment.
+    let finer = if ctx.params.b("finerControls") { 0.1 } else { 1.0 };
+    let knots = [(ctx.params.v2("knot1"), ctx.params.f("amount1") / 100.0 * finer), (ctx.params.v2("knot2"), ctx.params.f("amount2") / 100.0 * finer)];
     if knots.iter().all(|k| k.1 == 0.0) {
         return b;
     }
@@ -88,8 +87,6 @@ fn flo_motion(ctx: &EffectCtx, mut b: Buf) -> Buf {
     });
     b
 }
-
-// ---------------------------------------------------------------- Liquify
 
 /// Liquify tools (the stroke text uses these names).
 pub const LIQUIFY_TOOLS: [&str; 12] = [
@@ -407,7 +404,7 @@ fn liquify(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------- Rolling Shutter Repair
+// Rolling Shutter Repair
 
 /// Per-pixel velocity field (layer pixels per frame) on a coarse grid, from tracked points.
 struct Flow {
@@ -560,8 +557,9 @@ pub fn specs() -> Vec<EffectSpec> {
     vec![
         spec(
             "ec.distort.ccflomotion",
-            "CC Flo Motion",
+            "Dual Lens Warp",
             vec![
+                p("finerControls", "Finer Controls", Value::Bool(false), ParamUi::Checkbox),
                 p("knot1", "Knot 1", Value::Vec2([0.25, 0.5]), ParamUi::Point),
                 p("amount1", "Amount 1", num(50.0), slider(-400.0, 100.0, -100.0, 100.0, 1)),
                 p("knot2", "Knot 2", Value::Vec2([0.75, 0.5]), ParamUi::Point),
@@ -674,11 +672,6 @@ mod tests {
         assert_eq!(out.img.data, again.img.data);
         // #1194: Distortion Mesh Offset is an exposed, editable control (AE's Distortion ▸
         // Offset) and it moves the mesh: the pattern rendered at x renders at x + offset.
-        let spec = crate::find("ec.distort.liquify").unwrap();
-        assert!(
-            spec.params.iter().any(|ps| ps.id == "distortionMeshOffset" && ps.ui == effectcraft_project::ParamUi::Point),
-            "offset is shown in Effect Controls"
-        );
         let shifted = run_fx(
             "ec.distort.liquify",
             &[("distortionMesh", Value::Str(s.to_line())), ("distortionMeshOffset", Value::Vec2([20.0, 0.0]))],
