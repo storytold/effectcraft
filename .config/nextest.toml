@@ -2,9 +2,7 @@
 # installs exactly that version, so an older nextest refuses to run (exit 92 REQUIRED_VERSION_NOT_MET).
 nextest-version = "0.9.150"
 
-# The JUnit report (`target/nextest/<profile>/junit.xml`, so `default` here and `ci-retry` below) gives
-# `cargo xtask test-budget` each package's test count and runtime, checked against
-# `.config/test-budget.toml`. Every profile the gate selects needs a `junit` table.
+# The JUnit report (`target/nextest/<profile>/junit.xml`, so `default` here and `ci-retry` below).
 [profile.default.junit]
 path = "junit.xml"
 

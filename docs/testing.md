@@ -161,39 +161,6 @@ a leg that runs them, also the GPU and translation binaries' lookups and the doc
 actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
 1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
 
-## Test budget
-
-Every test runs on every pull request, so each crate's nextest test count and total test time (the
-sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on a full CI run of
-main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
-the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
-`default` when unset) for the crates the run tested. When that report is missing the check prints a
-warning and checks nothing. One of several `--shard` legs skips the check with a notice: its report
-holds only its share of each crate's tests, so a rise would pass as under budget (an unsharded or
-`1/1` leg still checks). The lint leg checks that the budget file parses:
-
-- the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
-  runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
-- an affected-only pull request run is held to its base's budget file, so raising the numbers in the
-  same change does not pass by itself. A full run reads its base's file only when
-  `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (today a `full-ci` pull request,
-  main and the nightly run);
-- `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
-  the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
-  the former); the check then prints the entries to paste into the file. ci.yml sets the first from
-  a maintainer's `test-budget` label, and adding or removing the label re-runs the gate; on a bug
-  fix's pull request the gate's own red-check passes its count in-process instead of the second
-  (below);
-- a decrease passes and prints the entries to lower.
-- with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
-  fail.
-
-Locally, `cargo xtask test-budget [--profile NAME]` checks the last nextest run (Mac times differ
-from CI's), and `cargo xtask test-budget --junit FILE --write [--report-only]` updates the file from a
-full run's report (CI's gate leg writes it to `target/nextest/<profile>/junit.xml`). `--write` keeps
-the file's comments, its tolerance and the entries of packages the report did not run, and names
-those packages, so regenerate from a full run.
-
 ## A bug fix's test fails without the fix
 
 `cargo xtask red-check [--base REV] [--dry-run] [--share-target]` (also `--base=REV`) checks that a fix's new or
@@ -235,8 +202,7 @@ In CI, ci.yml sets `RED_CHECK=true` on a pull request labelled `bug` or titled `
 as a race forced N/N). `cargo xtask ci --affected` then runs red-check against its own base after the
 tests, with `--share-target`, on the unsharded test leg or on leg 1 of a sharded gate. Only "not
 proven" fails the gate; "inconclusive" and a check that could not run pass with a warning
-annotation giving the reason. The number of tests it proves goes to the test budget, which accepts
-a count rise of exactly that many. Adding or removing either label re-runs the gate; a run with the
+annotation giving the reason. Adding or removing either label re-runs the gate; a run with the
 `full-ci` label does not run red-check.
 
 ## What the tests cover
