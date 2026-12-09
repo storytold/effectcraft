@@ -328,6 +328,12 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
                 pad.addEventListener("mousedown", function (e) { log.text = "down " + Math.round(e.clientY); });
                 pad.addEventListener("mousemove", function (e) { if (e.buttons) log.text += "|move"; });
                 pad.addEventListener("mouseup", function (e) { log.text += "|up " + Math.round(e.clientY); });
+                // The host gives the panel the dock's height on resize. Keep this script's
+                // canvas taller than the dock so the pad can scroll into view.
+                p.onResize = function () {
+                    p.size = [p.size.width, Math.max(p.size.height, 1280)];
+                    p.layout.layout(true);
+                };
                 p.layout.layout(true);
             "#,
         )
@@ -354,7 +360,7 @@ fn a_custom_control_receives_drags_after_its_dock_scrolls() {
     let scrolled = rect(&h, &pad);
     let from = scrolled.min + vec2(20.0, 18.0);
     let to = from + vec2(0.0, 36.0);
-    assert!(dock.contains(from) && dock.contains(to), "the scroll brings the pad inside the dock");
+    assert!(dock.contains(from) && dock.contains(to), "the scroll brings the pad {scrolled:?} inside the dock {dock:?}");
     h.input_mut().events.push(Event::PointerMoved(from));
     h.run_steps(1);
     h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
