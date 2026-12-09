@@ -430,7 +430,7 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
         for i in range {
             let Some(row) = d.rows.get(i) else { continue };
             let (rect, _) = ui.allocate_exact_size(vec2(width - 12.0, ROW_H), Sense::hover());
-            let id = ui.id().with(("import-row", &row.entry.path));
+            let id = egui::Id::new(("import-row", &row.entry.path));
             let resp = ui.interact(rect, id, Sense::click());
             let selected = d.selected.contains(&row.entry.path);
             let name = if row.entry.is_dir { format!("▣ {}", row.entry.name) } else { row.entry.name.clone() };
