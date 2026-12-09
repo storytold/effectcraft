@@ -868,14 +868,44 @@ fn stop(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"stopped": s.stop_render()}))
 }
 
-fn list(s: &mut Session, _: &Value) -> Result<Value> {
+fn poll_render_query(s: &mut Session) {
     // The suspended script's frontend applies post-render edits before resuming it. A
     // control inspection must not apply those edits while the undo-group guard is active.
     if s.script_ui.render_host.is_none() {
         s.poll_render();
+    } else {
+        s.drain_remote_render();
     }
+}
+
+fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
     Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+}
+
+fn progress(s: &mut Session, _: &Value) -> Result<Value> {
+    poll_render_query(s);
+    if let Some(p) = s.render_progress().filter(|p| !p.finished) {
+        return Ok(json!({
+            "rendering": true,
+            "item": p.current,
+            "compName": p.comp_name,
+            "output": p.output,
+            "framesDone": p.done,
+            "framesTotal": p.total,
+            "percent": p.frame_fraction() * 100.0,
+            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then(|| p.done as f64 / p.output_elapsed),
+            "elapsed": p.elapsed,
+            "itemElapsed": p.item_elapsed,
+            "remaining": p.remaining,
+            "itemsDone": p.items_done,
+            "itemsTotal": p.items_total,
+        }));
+    }
+    let last =
+        s.last_render_outcome().map(|item| json!({"item": item.id, "status": item.status, "statusLabel": item.status.label(), "renderTime": item.seconds}));
+    Ok(json!({"rendering": false, "lastItem": last}))
 }
 
 fn formats(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1279,6 +1309,7 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
+        query!("renderQueue.progress", "Render Queue Progress", "{}", progress),
         query!("renderQueue.templates", "Render Templates", "{}", templates),
         cmd!(
             "renderQueue.saveTemplate",
