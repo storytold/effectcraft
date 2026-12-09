@@ -306,11 +306,19 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
             (oc, name, g)
         })
         .collect();
+    let padding = 10.0;
+    let mut bounds = Vec::with_capacity(chips.len());
+    let mut start = padding;
+    for (_, _, g) in &chips {
+        let width = g.size().x + 16.0;
+        bounds.push((start, width));
+        start += width + 4.0;
+    }
     // A row longer than the viewer scrolls sideways: the mouse wheel or a trackpad swipe over it,
     // the arrows at its ends, or a composition button taking the keyboard focus (#4721). The
     // offset is kept per viewer position, and the composition shown is scrolled into view when
     // it changes.
-    let content_w = 20.0 + chips.iter().map(|(_, _, g)| g.size().x + 20.0).sum::<f32>();
+    let content_w = bounds.last().map_or(0.0, |&(start, width)| start + width + padding);
     let overflow = content_w > nav.width();
     let arrow_w = if overflow { 18.0 } else { 0.0 };
     let inner = Rect::from_min_max(pos2(nav.min.x + arrow_w, nav.min.y), pos2(nav.max.x - arrow_w, nav.max.y));
@@ -321,21 +329,13 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
         let d = ui.input(|i| i.smooth_scroll_delta);
         offset -= if d.x.abs() > d.y.abs() { d.x } else { d.y };
     }
-    // Where each button starts, from the row's start.
-    let mut starts = Vec::with_capacity(chips.len());
-    let mut x = 10.0;
-    for (_, _, g) in &chips {
-        starts.push(x);
-        x += g.size().x + 20.0;
-    }
-    let widths: Vec<f32> = chips.iter().map(|(_, _, g)| g.size().x + 16.0).collect();
     let reveal = |offset: f32, i: usize| -> f32 {
-        let (Some(start), Some(width)) = (starts.get(i), widths.get(i)) else { return offset };
+        let Some(&(start, width)) = bounds.get(i) else { return offset };
         let end = start + width;
-        if *start - 10.0 < offset {
-            start - 10.0
-        } else if end + 10.0 > offset + inner.width() {
-            end + 10.0 - inner.width()
+        if start - padding < offset {
+            start - padding
+        } else if end + padding > offset + inner.width() {
+            end + padding - inner.width()
         } else {
             offset
         }
@@ -346,16 +346,17 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
         offset = reveal(offset, i);
     }
     offset = offset.clamp(0.0, max_off);
+    let drawn_offset = offset;
     let row = p.with_clip_rect(inner);
-    let mut focused: Option<usize> = None;
-    for (i, (oc, name, g)) in chips.into_iter().enumerate() {
-        let x = inner.min.x + starts.get(i).copied().unwrap_or(0.0) - offset;
-        let r = Rect::from_min_size(pos2(x, nav.min.y + 3.0), vec2(g.size().x + 16.0, 18.0));
+    let mut newly_focused = None;
+    for (i, ((oc, name, g), &(start, width))) in chips.into_iter().zip(&bounds).enumerate() {
+        let x = inner.min.x + start - offset;
+        let r = Rect::from_min_size(pos2(x, nav.min.y + 3.0), vec2(width, 18.0));
         let active = oc == cid;
         let resp = ui.interact(r.intersect(inner), egui::Id::unique(("nav", oc.0)), Sense::click());
         resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &name));
-        if resp.has_focus() {
-            focused = Some(i);
+        if resp.gained_focus() {
+            newly_focused = Some(i);
         }
         row.rect_filled(
             r,
@@ -374,7 +375,7 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
             app.session.open_comp(oc);
         }
     }
-    if let Some(i) = focused {
+    if let Some(i) = newly_focused {
         offset = reveal(offset, i);
     }
     if overflow {
@@ -398,6 +399,9 @@ fn phase_nav(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, v: &mut Vw
         }
     }
     let offset = offset.clamp(0.0, max_off);
+    if offset != drawn_offset {
+        ui.ctx().request_repaint();
+    }
     ui.data_mut(|d| d.insert_temp(off_id, (offset, cid.0)));
     v.nav = nav;
 }
