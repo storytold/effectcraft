@@ -7,7 +7,11 @@ use serde_json::Value;
 
 /// Test targets allowed besides `tests/it/main.rs`: (package, target name, why it cannot be a
 /// module of `it`). Keep this the only place exceptions are listed, each with its reason.
-const EXCEPTIONS: &[(&str, &str, &str)] = &[];
+const EXCEPTIONS: &[(&str, &str, &str)] = &[(
+    "effectcraft-ui-egui",
+    "ui_link_close",
+    "it installs the process-wide live link, which every other app in the same process would tick, dropping the links this test tracks",
+)];
 
 /// A test target of a workspace package: its package, its name and its source path relative to
 /// the package directory, with `/` separators.

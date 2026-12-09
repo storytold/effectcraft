@@ -10,7 +10,7 @@
 //! `--control <port>` (or `EFFECTCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server;
 //! see `effectcraft_ui_egui::control` for the methods. An app started for an agent opens without
 //! taking keyboard focus and skips crash recovery, the Home screen (unless `--home`) and the
-//! startup update check.
+//! startup update check. The Craft Link socket is on for every launch.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -190,6 +190,26 @@ fn control_auth(port: u16) -> Result<(String, Option<craft_control::auth::TokenF
 /// AppImage's desktop integration belong to a stable installation, never to a Nightly session.
 fn stable_services() -> bool {
     effectcraft_ui_egui::channel::stable_services_allowed()
+}
+
+/// Start what answers control requests: the Craft Link socket, which is always on, the
+/// token-authenticated TCP server when `--control` bound one, and the agents' link.
+fn attach_control(
+    app: effectcraft_ui_egui::EffectcraftApp,
+    ctx: &egui::Context,
+    tcp: Option<(std::net::TcpListener, String)>,
+    control_serving: Option<u16>,
+) -> effectcraft_ui_egui::EffectcraftApp {
+    if tcp.is_some() {
+        disable_app_nap();
+    }
+    let rx = control_server::start_with(None, tcp, ctx.clone());
+    let app = app.with_control(rx);
+    // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI agents) names
+    // EffectCraft, the window serves agents and publishes where. Not in a Nightly session, which the
+    // launcher doesn't list. With `--control` the launch options manage the connection for the whole
+    // run instead.
+    if stable_services() { app.with_agents(agents(ctx, control_serving)) } else { app }
 }
 
 /// The window's agents link: the launcher's switch, the agent settings saved in the settings
@@ -597,6 +617,9 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             // Scripts in Scripts/Startup run before a project opens (a failing one is reported in
             // a toast).
             let _ = session.execute("file.runStartupScripts", json!({}));
+            // The plug-in host starts before any file opens, so a reader a saved plug-in provides
+            // is registered when the launch files import.
+            let plugins = start_plugins(&mut session);
             let recovery = if control_port.is_none() { session.begin_recovery() } else { None };
             let project = files.iter().find(|f| is_project_file(f)).cloned();
             if let Some(p) = project {
@@ -607,16 +630,31 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 let _ = session.execute("file.openDemoProject", json!({}));
             }
             let media: Vec<String> = files.iter().filter(|f| !is_project_file(f)).cloned().collect();
-            if !media.is_empty()
-                && let Err(e) = session.execute("file.import", json!({"paths": media}))
-            {
-                log::warn!("import: {e}");
+            if !media.is_empty() {
+                match session.execute("file.import", json!({"paths": media})) {
+                    // A file that does not import is listed in the result, and the command still succeeds.
+                    Ok(result) => {
+                        let errors: Vec<&str> = result["errors"].as_array().into_iter().flatten().filter_map(serde_json::Value::as_str).collect();
+                        for error in &errors {
+                            log::warn!("import: {error}");
+                        }
+                        if let Some(first) = errors.first() {
+                            session.toast(format!("{} of {} launch files did not import: {first}", errors.len(), media.len()));
+                        }
+                    }
+                    Err(e) => log::warn!("import: {e}"),
+                }
             }
             let show_home = home.unwrap_or(session.prefs.startup.show_home_on_launch && files.is_empty() && control_port.is_none());
             // The ScriptUI panels open when the app last quit open again (a failing one is
             // reported in a toast and forgotten).
             let _ = session.execute("window.restoreScriptPanels", json!({}));
             let mut app = EffectcraftApp::new(session);
+            if let Some(host) = plugins {
+                let serving = std::sync::Arc::clone(&host);
+                app.hooks.per_tick = Some(Box::new(move |ctx, session| effectcraft_plugins::ui::serve(&serving, ctx, session)));
+                app.hooks.per_frame = Some(Box::new(move |ctx, session| effectcraft_plugins::ui::frame(&host, ctx, session)));
+            }
             app.set_startup_update_check(stable_services() && startup_update_check(control_port));
             app.set_gpu_failure_bridge(gpu_failures);
             app.ui.start_screen = show_home;
@@ -673,18 +711,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
                 app.hooks.app_action = Some(Box::new(native_menu::app_action));
                 app.hooks.clipboard_text = Some(Box::new(native_menu::clipboard_text));
             }
-            if let (Some(listener), Some(token)) = (control_listener, control_token) {
-                disable_app_nap();
-                let rx = control_server::start(listener, cc.egui_ctx.clone(), token);
-                app = app.with_control(rx);
-            }
-            // Agents in the open window: while the ArtCraft Launcher's switch (Settings › AI
-            // agents) names EffectCraft, the window serves agents and publishes where. Not in a
-            // Nightly session, which the launcher doesn't list. With `--control` the launch options
-            // manage the connection for the whole run instead.
-            if stable_services() {
-                app = app.with_agents(agents(&cc.egui_ctx, control_serving));
-            }
+            let app = attach_control(app, &cc.egui_ctx, control_listener.zip(control_token), control_serving);
             log::info!("app created; the window shows after its first frame");
             Ok(Box::new(Desktop {
                 #[cfg(target_os = "macos")]
@@ -717,6 +744,27 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     // interruption keeps the record for the next start (on macOS `on_exit` may have run first).
     nightly_session::finish_once(&session_after_loop, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
+}
+
+/// The plug-in host (craft-abi 1). Plug-ins live in `<config dir>/Plug-ins-host`; legacy `ec_` modules in
+/// `<config dir>/Plug-ins` keep loading through `effect.plugins.load`. A failure leaves the app
+/// running without the host.
+fn start_plugins(session: &mut effectcraft_engine::Session) -> Option<std::sync::Arc<effectcraft_plugins::PluginHost>> {
+    let cfg = effectcraft_plugins::HostConfig {
+        store_dir: effectcraft_host::config_dir().map(|d| d.join("Plug-ins-host")),
+        link: effectcraft_plugins::host::system_link_client(),
+        ..Default::default()
+    };
+    match effectcraft_plugins::PluginHost::start(session, cfg) {
+        Ok(host) => {
+            host.set_file_picker(Box::new(file_dialogs::pick_plugin));
+            Some(host)
+        }
+        Err(e) => {
+            log::error!("plug-ins are unavailable: {e}");
+            None
+        }
+    }
 }
 
 /// The window's wgpu device asks for the adapter's own limits (textures up to 16384 px)

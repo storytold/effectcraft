@@ -2147,5 +2147,5 @@ fn combined_title_script_keeps_the_project_and_undo_history() {
     let (_, comp) = comp_named(&s, "Combined title");
     assert_eq!(comp.layers.len(), 3);
     s.undo();
-    assert_eq!(s.project, before);
+    assert_eq!(*s.project, before);
 }
