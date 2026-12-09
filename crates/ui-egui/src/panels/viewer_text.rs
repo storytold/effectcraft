@@ -888,6 +888,8 @@ fn keyboard_focus(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
 
 /// Viewer hook: draws the edit overlay and handles text pointer and keyboard input. Returns
 /// true when it owns this frame's pointer interaction (the viewer then skips its own gestures).
+/// `nav_key`: Spacebar, or Z with held-key navigation, is held, so a press is the viewer's
+/// navigation and not the text's.
 pub fn hook(
     app: &mut EffectcraftApp,
     ui: &mut egui::Ui,
@@ -895,7 +897,7 @@ pub fn hook(
     map: &ViewerMap,
     ectx: &EvalCtx,
     resp: &egui::Response,
-    space_pan: bool,
+    nav_key: bool,
 ) -> bool {
     let tool = app.ui.tool;
     let type_tool = matches!(tool, Tool::Type | Tool::TypeVertical);
@@ -936,7 +938,7 @@ pub fn hook(
     let pointer = ui.input(|i| i.pointer.interact_pos());
 
     if pressed
-        && !space_pan
+        && !nav_key
         && resp.hovered()
         && !matches!(tool, Tool::Hand | Tool::Zoom)
         && let Some(pos) = press

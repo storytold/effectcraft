@@ -941,6 +941,98 @@ fn space_hand_and_zoom_clicks_do_not_pick() {
     let _ = std::fs::remove_dir_all(&ids.dir);
 }
 
+/// With held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp with 3D layers, Z held is the
+/// Zoom tool held and keeps its click as Space does: no pick.
+#[test]
+fn z_held_with_held_key_navigation_does_not_pick() {
+    let (mut s, ids) = crypto_session("znav", 320, 180, false);
+    // A 3D null makes the comp a 3D one; the Cryptomatte layer stays 2D.
+    let null_layer = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    s.state.selected_layers = vec![LayerId(ids.layer)];
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    let mut h = harness(s, vec2(1400.0, 800.0), 1.0, 420.0);
+    arm(&mut h, &ids);
+    let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
+    assert_eq!(hover(&mut h, a), "c1_1");
+    let z = |pressed| Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    h.event(z(true));
+    h.step();
+    click(&mut h, a, Modifiers::NONE);
+    h.event(z(false));
+    h.run_steps(2);
+    assert_eq!(selection(&h, &ids), "", "Z + click");
+    let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
+/// The eyedropper armed over a 3D comp (a 3D null beside the Cryptomatte layer) on Custom View 1,
+/// with held-key navigation on.
+fn armed_on_custom1(tag: &str) -> (Harness<'static, EffectcraftApp>, Ids) {
+    let (mut s, ids) = crypto_session(tag, 320, 180, false);
+    let null_layer = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    s.state.selected_layers = vec![LayerId(ids.layer)];
+    s.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    s.execute("view.3d.custom1", json!({})).unwrap();
+    let mut h = harness(s, vec2(1400.0, 800.0), 1.0, 420.0);
+    arm(&mut h, &ids);
+    (h, ids)
+}
+
+/// Where Custom View 1 looks from.
+fn custom1_eye(h: &Harness<'_, EffectcraftApp>) -> [f64; 3] {
+    let s = &h.state().session;
+    let views = s.active_comp_id().and_then(|c| s.state.views3d.get(&c).cloned()).unwrap_or_default();
+    views.cam(effectcraft_engine::render::three_d::View3D::Custom1, 320.0, 180.0).eye
+}
+
+/// A drag of `button` with `mods` held, from `a` by `by`.
+fn button_drag(h: &mut Harness<'_, EffectcraftApp>, button: PointerButton, mods: Modifiers, a: Pos2, by: egui::Vec2) {
+    h.event(Event::PointerButton { pos: a, button, pressed: true, modifiers: mods });
+    h.step();
+    for k in 1..=5 {
+        h.event(Event::PointerMoved(a + by * (k as f32 / 5.0)));
+        h.step();
+    }
+    h.event(Event::PointerButton { pos: a + by, button, pressed: false, modifiers: mods });
+    h.run_steps(3);
+}
+
+/// With held-key navigation on a custom 3D view the middle button pans the view itself, with the
+/// eyedropper armed as without it: the view's eye moves, the flat picture stays and nothing is
+/// picked. Breaks if the armed overlay, which lies on top of the viewer and so gets the press,
+/// keeps its own picture pan while navigation is on.
+#[test]
+fn a_middle_drag_over_the_armed_eyedropper_pans_a_custom_3d_view() {
+    let (mut h, ids) = armed_on_custom1("midnav");
+    let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
+    assert_eq!(hover(&mut h, a), "c1_1");
+    let (eye0, pan0) = (custom1_eye(&h), h.state().ui.viewer.pan);
+    button_drag(&mut h, PointerButton::Middle, Modifiers::NONE, a, vec2(50.0, 0.0));
+    assert_ne!(custom1_eye(&h), eye0, "the middle button panned the 3D view");
+    assert_eq!(h.state().ui.viewer.pan, pan0, "the flat picture stayed");
+    assert!(h.state().ui.fx_pick.is_some() && selection(&h, &ids).is_empty(), "and picks nothing");
+    let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
+/// With held-key navigation on a custom 3D view Alt + right-drag dollies the view, with the
+/// eyedropper armed as without it: the view's eye moves, nothing is picked and no menu opens.
+/// Breaks if the armed overlay, which gets the press, has no way to hand the drag to navigation.
+#[test]
+fn an_alt_right_drag_over_the_armed_eyedropper_dollies_a_custom_3d_view() {
+    let (mut h, ids) = armed_on_custom1("altright");
+    let a = comp_to_screen(&h.ctx, [50.0, 40.0]).unwrap();
+    assert_eq!(hover(&mut h, a), "c1_1");
+    let eye0 = custom1_eye(&h);
+    h.event(Event::ModifiersChanged(Modifiers::ALT));
+    h.step();
+    button_drag(&mut h, PointerButton::Secondary, Modifiers::ALT, a, vec2(0.0, -50.0));
+    assert_ne!(custom1_eye(&h), eye0, "Alt + right-drag dollied the 3D view");
+    assert!(h.state().ui.fx_pick.is_some() && selection(&h, &ids).is_empty(), "and picks nothing");
+    assert!(!egui::Popup::is_any_open(&h.ctx), "and opens no menu");
+    let _ = std::fs::remove_dir_all(&ids.dir);
+}
+
 /// A layer without Cryptomatte channels says so on hover, in a chip no wider than allowed (the
 /// long message ends in an ellipsis; the whole text stays in its automation label).
 #[test]

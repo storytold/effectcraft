@@ -338,6 +338,10 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.showReferenceAxes", "Show 3D Reference Axes", B, true),
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
+                s("threeD.navigation", "Navigation", Kind::Choice(&[("Camera tools only", "effectcraft"), ("Held keys and mouse buttons", "heldKeys")]), true),
+                Note(
+                    "Held keys and mouse buttons move the 3D view, never the camera layer: Alt-drag on empty space orbits (Selection tool), Space-drag or a middle-drag pans, Z-drag or Alt + right-drag dollies, and Shift keeps a drag on one direction. The wheel dollies and a trackpad swipe orbits.",
+                ),
             ],
         },
         Page {

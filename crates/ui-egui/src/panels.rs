@@ -201,6 +201,13 @@ pub(crate) struct ViewerScroll {
     pub wheel_lines: f32,
     /// This frame has a Ctrl/Cmd/Alt mouse-wheel event, which keeps zooming.
     pub wheel_modified: bool,
+    /// The pan is the smoothed tail of a trackpad swipe after the fingers lifted (momentum).
+    pub momentum: bool,
+    /// Shift is held, or was with the gesture's last wheel event.
+    pub shift: bool,
+    /// This frame has a pinch of its own (a zoom gesture or two fingers on a touch screen): part
+    /// of `zoom` that is never a swipe's momentum.
+    pub pinch: bool,
 }
 
 /// Splits the frame's scroll input into a viewer pan and a zoom: a mouse wheel zooms and a
@@ -260,7 +267,21 @@ pub(crate) fn viewer_scroll(ctx: &egui::Context) -> ViewerScroll {
     } else {
         (egui::vec2(scroll.x, 0.0), pinch * (scroll.y / 300.0).exp())
     };
-    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified }
+    // Momentum and Shift belong to the gesture's last wheel event, so they hold for its smoothed tail.
+    let latch = egui::Id::unique("viewer-scroll-latch");
+    let latched: (bool, bool) = ctx.data(|d| d.get_temp(latch)).unwrap_or_default();
+    let (momentum, shift) = ctx.input(|i| {
+        i.events.iter().fold(latched, |(m, s), e| match e {
+            egui::Event::MouseWheel { source, modifiers, .. } => (matches!(source, egui::MouseWheelSource::Momentum), modifiers.shift),
+            _ => (m, s),
+        })
+    });
+    if (momentum, shift) != latched {
+        ctx.data_mut(|d| d.insert_temp(latch, (momentum, shift)));
+    }
+    let shift = shift || ctx.input(|i| i.modifiers.shift);
+    let pinch = ctx.input(|i| i.multi_touch().is_some() || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))));
+    ViewerScroll { pan, zoom, trackpad, wheel_lines, wheel_modified, momentum, shift, pinch }
 }
 
 pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: PanelKind, rect: Rect) {

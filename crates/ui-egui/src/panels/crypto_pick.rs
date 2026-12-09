@@ -634,8 +634,9 @@ pub fn viewer_hook(
             json!({"comp": ectx.comp_id.0, "layer": layer.id.0, "effect": fx, "x": x, "y": y, "scale": scale.clamp(1e-3, 1.0), "time": time, "probeOnly": true}),
         )
     };
-    // The Hand and Zoom tools (Space held too) and other buttons keep their own clicks and drags.
-    let tools = super::space_hand(&ctx) || matches!(app.ui.tool, Tool::Hand | Tool::Zoom);
+    // The Hand and Zoom tools (Space held too, and Z with held-key navigation) and other buttons
+    // keep their own clicks and drags.
+    let tools = super::viewer::navigate::nav_key_held(app, &ctx) || matches!(app.ui.tool, Tool::Hand | Tool::Zoom);
     let nav = tools || ctx.input(|i| i.pointer.middle_down() || i.pointer.secondary_down());
     let oid = egui::Id::unique("viewer-fx-pick");
     // The Selection tool picks only over the effect's layer (#2839): the viewer's press there acts
@@ -667,7 +668,11 @@ pub fn viewer_hook(
         if !tools {
             st.sensed = Some(pass);
         }
-        viewer_pan_and_secondary(app, &ctx, &resp);
+        // (With held-key navigation the middle button pans the 3D view and Alt + right-drag
+        // dollies it, as on the bare viewer.)
+        if !super::viewer::navigate::overlay_drag(app, ui, &resp, ectx.comp_id, map) {
+            viewer_pan_and_secondary(app, &ctx, &resp);
+        }
         app.auto.add(if implicit { "viewer.cryptoSelect" } else { "viewer.fxPick" }, map.area, &pick.name);
         reading = hover_read(app, &ctx, map, &mut st, &resp, start, &at);
     } else {

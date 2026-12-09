@@ -571,15 +571,68 @@ fn tool_pivot(s: &Session, cid: ItemId, p: &Value, mode: ToolMode, cam: &camera:
     Some(camera::point_under(cam, w, h, px, &layer_quads(s, cid, &ids, t), poi))
 }
 
+/// The view that viewer navigation (`navigate: true`) moves when the Active Camera view is shown,
+/// so the camera layer stays put: the first custom view the user has not changed
+/// ([`Views3D::unchanged_custom`]), started where the Active Camera view looks from (the camera
+/// layer, or the default camera without one) and made the current view. Its point of interest is
+/// the camera's when it has one (two-node), else the point one Zoom ahead. It starts level, with the
+/// world's down on screen as every orbitable view has: a camera's roll is not carried over. A
+/// custom view the user changed is never overwritten: with all three changed this refuses and
+/// nothing moves.
+fn leave_camera_view(s: &mut Session, cid: ItemId, t: Tick, cmd: &str) -> Result<View3D> {
+    let v = s.state.views3d.get(&cid).map_or(Some(View3D::Custom1), Views3D::unchanged_custom).ok_or_else(|| {
+        bad(
+            cmd,
+            "Custom Views 1 to 3 have all been changed and navigation never moves the camera layer: reset one (View ▸ Reset 3D View) to orbit from the camera",
+        )
+    })?;
+    let start = s.project.comp(cid).map(|comp| {
+        let ctx = EvalCtx {
+            project: &s.project,
+            comp_id: cid,
+            comp,
+            time: t,
+            expr: s.expr.as_deref(),
+            footage: None,
+            property_overrides: &[],
+            media_overrides: &[],
+            reads: None,
+        };
+        let cam = camera::active_camera(&ctx);
+        // What the view turns about: a two-node camera's point of interest, at its depth on the
+        // view axis (Rotation can turn the camera away from it, and the view starts looking where
+        // the camera looks). A camera without one, or with it not in front, gets the point one
+        // Zoom ahead, the one its own orbit turns about.
+        let ahead = comp
+            .active_camera(t)
+            .filter(|l| camera::is_two_node(l))
+            .and_then(|l| Some((l, ctx.v3(l, l.transform()?, "poi", [comp.width as f64 / 2.0, comp.height as f64 / 2.0, 0.0]))))
+            .map(|(l, poi)| (camera::parent_world(&ctx, l).apply(Vec3::from(poi)) - cam.eye).dot(cam.forward()))
+            .filter(|d| d.is_finite() && *d > 1e-6)
+            .unwrap_or(cam.zoom);
+        ViewCam { eye: camera::arr(cam.eye), poi: camera::arr(cam.eye + cam.forward() * ahead), down: [0.0, 1.0, 0.0], zoom: cam.zoom, ortho: false }
+    });
+    let vs = views(s, cid);
+    if let Some(c) = start {
+        vs.cams.insert(v, c);
+    }
+    vs.last = vs.current;
+    vs.current = v;
+    Ok(v)
+}
+
 /// Applies one orbit, pan or dolly step to the active camera, or to the current custom view, about the pivot its mode picks.
 /// A step that would leave a non-finite camera is dropped; returns the layer and the view it came from.
 fn camera_tool(s: &mut Session, p: &Value, op: ToolOp, cmd: &str, label: &str) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let (w, h) = (comp.width as f64, comp.height as f64);
-    let cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
     let mode = ToolMode::parse(p, op, cmd)?;
     let t = s.state.times.get(&cid).copied().unwrap_or(Tick::ZERO);
+    let mut cur = s.state.views3d.get(&cid).map(|v| v.current).unwrap_or_default();
+    if cur == View3D::ActiveCamera && p.get("navigate").and_then(Value::as_bool).unwrap_or(false) {
+        cur = leave_camera_view(s, cid, t, cmd)?;
+    }
     // One step of the tool; a step that would leave a non-finite camera is dropped.
     let apply = |r: &mut Rig, layer: bool, pivot: Option<Vec3>, mode: ToolMode| {
         let before = *r;
@@ -943,7 +996,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Orbit Camera",
             [],
             None,
-            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?} — current 3D view (camera layer in Active Camera); returns `pivot`, the world point used (null when the tool works about the point of interest)",
+            "{yaw|dx deg, pitch|dy deg, mode?: aroundCursor|aroundScene|aroundCameraPoi (default; alias aroundCameraTarget), cursor? [x,y] comp px, point? [x,y,z] pivot, layer?, merge?, navigate?: bool} — current 3D view (camera layer in Active Camera; with navigate: true the camera layer never moves, Active Camera switches to the first custom view not yet changed, started at the camera, and refuses when all three are changed); returns `pivot`, the world point used (null when the tool works about the point of interest)",
             has_comp,
             orbit
         ),
@@ -952,7 +1005,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pan Camera",
             [],
             None,
-            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest)",
+            "{dx, dy (comp px), mode?: underCursor|cameraPoi (default; alias toCameraTarget), cursor? [x,y], point? [x,y,z], layer?, merge?, navigate?: bool (as for camera.orbit)} — returns `pivot` (null: the point of interest)",
             has_comp,
             pan
         ),
@@ -961,7 +1014,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Dolly Camera",
             [],
             None,
-            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
+            "{amount (px, + = forward), mode?: towardsCursor|toCursor|toCameraPoi (alias toCameraTarget; default: along the view axis), cursor? [x,y], point? [x,y,z], layer?, merge?, navigate?: bool (as for camera.orbit)} — returns `pivot` (null: the point of interest or, without mode, the view axis)",
             has_comp,
             dolly
         ),

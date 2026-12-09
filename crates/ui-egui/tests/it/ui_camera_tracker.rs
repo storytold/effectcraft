@@ -260,3 +260,109 @@ fn viewer_zooms_and_pans_over_the_track_points() {
     assert!((end[0] - after[0] - 80.0).abs() < 1.0 && (end[1] - after[1] - 40.0).abs() < 1.0, "{after:?} → {end:?}");
     assert!(h.state().session.state.camera_points.is_empty(), "a Spacebar pan selects no points");
 }
+
+/// With held-key navigation (Settings ▸ 3D ▸ Navigation) in a comp with 3D layers, Z held is the
+/// Zoom tool held and steps aside like Spacebar: a primary drag from a point is the viewer's
+/// navigation (on the Active Camera view it magnifies the picture) and selects no points.
+#[test]
+fn z_held_with_held_key_navigation_navigates_over_the_track_points() {
+    let (mut a, plate, uid) = app();
+    // A 3D null makes the comp a 3D one; the plate and its points stay as they are.
+    let null_layer = a.session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    a.session.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    a.session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    a.session.state.selected_props = vec![(effectcraft_engine::project::LayerId(plate), uid)];
+    a.session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(4);
+    let at = rect(&h, "viewer.cameraTracker.point.7").center();
+    assert_eq!(h.state().ui.viewer.zoom, None);
+    let z = |h: &mut Harness<'_, EffectcraftApp>, pressed: bool| {
+        h.input_mut().events.push(egui::Event::Key { key: egui::Key::Z, physical_key: None, pressed, repeat: false, modifiers: Default::default() });
+        h.step();
+    };
+    z(&mut h, true);
+    drag_with(&mut h, egui::PointerButton::Primary, at, at + egui::vec2(80.0, -40.0));
+    z(&mut h, false);
+    assert!(h.state().ui.viewer.zoom.is_some(), "the drag magnified the picture");
+    assert!(h.state().session.state.camera_points.is_empty(), "a Z drag selects no points");
+}
+
+/// The track points shown in a 3D comp (a 3D null beside the plate) on 3D view `view`, with
+/// held-key navigation on.
+fn held_key_navigation(view: &str) -> Harness<'static, EffectcraftApp> {
+    let (mut a, plate, uid) = app();
+    let null_layer = a.session.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+    a.session.execute("layer.setSwitch", json!({"layer": null_layer, "switch": "threeD", "value": true})).unwrap();
+    a.session.execute("layer.select", json!({"layers": [plate]})).unwrap();
+    a.session.state.selected_props = vec![(effectcraft_engine::project::LayerId(plate), uid)];
+    a.session.execute("prefs.set", json!({"key": "threeD.navigation", "value": "heldKeys"})).unwrap();
+    a.session.execute(view, json!({})).unwrap();
+    let mut h =
+        Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).with_context_setup(effectcraft_ui_egui::framework::install_headless).build_eframe(|_| a);
+    h.state_mut().show_panel(PanelKind::Composition);
+    h.run_steps(4);
+    h
+}
+
+/// Where Custom View 1 looks from.
+fn custom1_eye(h: &Harness<'_, EffectcraftApp>) -> [f64; 3] {
+    let s = &h.state().session;
+    let views = s.active_comp_id().and_then(|c| s.state.views3d.get(&c).cloned()).unwrap_or_default();
+    views.cam(effectcraft_engine::render::three_d::View3D::Custom1, W, H).eye
+}
+
+/// With held-key navigation on a custom 3D view the middle button pans the view itself, over the
+/// track points as on the bare viewer: the view's eye moves, the flat picture stays and no point
+/// is selected. Breaks if the overlay, which lies on top of the viewer and so gets the press,
+/// keeps its own picture pan while navigation is on.
+#[test]
+fn a_middle_drag_over_the_track_points_pans_a_custom_3d_view() {
+    let mut h = held_key_navigation("view.3d.custom1");
+    let at = rect(&h, "viewer.cameraTracker.point.7").center();
+    let (eye0, pan0) = (custom1_eye(&h), h.state().ui.viewer.pan);
+    drag_with(&mut h, egui::PointerButton::Middle, at, at + egui::vec2(120.0, 60.0));
+    assert_ne!(custom1_eye(&h), eye0, "the middle button panned the 3D view");
+    assert_eq!(h.state().ui.viewer.pan, pan0, "the flat picture stayed");
+    assert!(h.state().session.state.camera_points.is_empty(), "a pan selects no points");
+}
+
+/// With held-key navigation Alt + right-drag dollies over the track points as on the bare viewer:
+/// a custom view's eye moves, the Active Camera view's picture magnifies, and no point is
+/// selected. Breaks if the overlay, which gets the press, keeps the drag for its marquee.
+#[test]
+fn an_alt_right_drag_over_the_track_points_dollies_the_3d_view() {
+    for view in ["view.3d.custom1", "view.3d.activeCamera"] {
+        let mut h = held_key_navigation(view);
+        let at = rect(&h, "viewer.cameraTracker.point.7").center();
+        let before = (custom1_eye(&h), h.state().ui.viewer.zoom);
+        h.input_mut().events.push(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        h.step();
+        h.input_mut().events.push(egui::Event::PointerMoved(at));
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: at,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: egui::Modifiers::ALT,
+        });
+        h.step();
+        for i in 1..=8 {
+            h.input_mut().events.push(egui::Event::PointerMoved(at + egui::vec2(0.0, -8.0 * i as f32)));
+            h.step();
+        }
+        let to = at + egui::vec2(0.0, -64.0);
+        h.input_mut().events.push(egui::Event::PointerButton {
+            pos: to,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: egui::Modifiers::ALT,
+        });
+        h.run_steps(3);
+        let after = (custom1_eye(&h), h.state().ui.viewer.zoom);
+        assert_eq!((after.0 != before.0, after.1 != before.1), (view == "view.3d.custom1", view != "view.3d.custom1"), "{view}: dollied (eye, picture)");
+        assert!(h.state().session.state.camera_points.is_empty(), "{view}: a dolly selects no points");
+        assert!(!egui::Popup::is_any_open(&h.ctx), "{view}: and opens no menu");
+    }
+}
