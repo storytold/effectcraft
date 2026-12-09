@@ -185,7 +185,8 @@ fn viewer_click_selects_a_group_on_its_projecting_stroke_cap() {
         let path = s.execute("shape.newPath", json!({"vertices": [[200, 120], [300, 220]], "fill": false, "stroke": "#0088ff", "strokeWidth": 40})).unwrap();
         let layer = LayerId(path["layer"].as_u64().unwrap());
         let group = path["group"].as_u64().unwrap();
-        let cap = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(group).unwrap().sub("stroke").unwrap().get("cap").unwrap().uid;
+        let shape_layer = s.active_comp().unwrap().layer(layer).unwrap();
+        let cap = shape_layer.props.find_group(group).unwrap().prop("contents/stroke/cap").unwrap().uid;
         s.execute("prop.set", json!({"layer": layer.0, "prop": cap, "value": 2})).unwrap();
         s.execute("shape.newShape", json!({"layer": layer.0, "kind": "rect", "position": [230, 155], "size": [10, 10], "fill": "#ff8800"})).unwrap();
         s.execute("edit.deselectAll", json!({})).unwrap();
