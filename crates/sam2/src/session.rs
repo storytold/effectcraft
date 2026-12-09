@@ -739,22 +739,40 @@ impl<'a> VideoTracker<'a> {
         self.cache.retain_mut(|(_, f)| self.model.retain_usable_features(f));
     }
 
-    fn features(&mut self, frame: usize) -> Result<Arc<FrameFeatures>> {
+    /// Keep a cache miss's pixels through its first GPU attempt so the CPU can retry without refetching.
+    fn features(&mut self, frame: usize) -> Result<(Arc<FrameFeatures>, Option<Tensor>)> {
         self.release_disabled_gpu_copies();
         if let Some((_, f)) = self.cache.iter().find(|(i, _)| *i == frame) {
-            return Ok(f.clone());
+            return Ok((f.clone(), None));
         }
         let pixels = self.frames.frame(frame)?;
         let features = self.model.frame_features(&pixels);
         self.release_disabled_gpu_copies();
         let f = Arc::new(features?);
         if self.gpu_copies_possible || f.gpu.is_none() {
-            self.cache.push_back((frame, f.clone()));
-            while self.cache.len() > 2 {
-                self.cache.pop_front();
-            }
+            self.cache_features(frame, f.clone());
         }
-        Ok(f)
+        let pixels = f.gpu.is_some().then_some(pixels);
+        Ok((f, pixels))
+    }
+
+    fn cache_features(&mut self, frame: usize, features: Arc<FrameFeatures>) {
+        self.cache.push_back((frame, features));
+        while self.cache.len() > 2 {
+            self.cache.pop_front();
+        }
+    }
+
+    fn cpu_features(&mut self, frame: usize, features: Arc<FrameFeatures>, pixels: Option<Tensor>) -> Result<CpuFeatures> {
+        let cpu = self.model.cpu_features(&features, || pixels.map_or_else(|| self.frames.frame(frame), Ok));
+        drop(features);
+        self.release_disabled_gpu_copies();
+        let cpu = cpu?;
+        // Disabling the GPU can evict this frame before its CPU features exist.
+        if !self.gpu_copies_possible && !self.cache.iter().any(|(i, _)| *i == frame) {
+            self.cache_features(frame, Arc::new(FrameFeatures { gpu: None, cpu: OnceLock::from(cpu.clone()) }));
+        }
+        Ok(cpu)
     }
 
     /// The memory bank for `frame`: memory frames and object pointers with their position
@@ -835,7 +853,7 @@ impl<'a> VideoTracker<'a> {
             }
             lap = std::time::Instant::now();
         };
-        let feats = self.features(frame)?;
+        let (feats, pixels) = self.features(frame)?;
         mark("encode");
         let model = self.model.clone();
         let s = Step { id, frame, prompt, reverse, conditioning };
@@ -850,7 +868,7 @@ impl<'a> VideoTracker<'a> {
                 }
             }
         }
-        let feats = model.cpu_features(&feats, || self.frames.frame(frame))?;
+        let feats = self.cpu_features(frame, feats, pixels)?;
         let conditioned = if conditioning {
             feats.low.broadcast_add(model.image.no_memory())?
         } else {
@@ -900,6 +918,8 @@ impl<'a> VideoTracker<'a> {
         } else {
             let obj = self.objects.get(&s.id).ok_or_else(|| GpuStepError::Host(Error::Input("unknown object".into())))?;
             let (frames, pointers) = self.bank_parts(obj, s.frame, s.reverse).map_err(GpuStepError::Host)?;
+            let pointer_rows = pointers.as_ref().map(|(tokens, _)| tokens.dim(0)).transpose().map_err(|e| GpuStepError::Host(e.into()))?.unwrap_or(0);
+            g.attention.check_score_size(frames.len() * GRID * GRID + pointer_rows)?;
             let pointers = match pointers {
                 Some((t, pe)) => {
                     let key = (&t + &pe).map_err(|e| GpuStepError::Host(e.into()))?;
@@ -1038,7 +1058,7 @@ impl<'a> VideoTracker<'a> {
 
     /// The reference's `_use_mask_as_output`: the mask is the output, the decoder makes the pointer.
     fn step_mask(&mut self, id: ObjectId, frame: usize, mask: &Tensor, values: &[f32], conditioning: bool) -> Result<FrameMask> {
-        let feats = self.features(frame)?;
+        let (feats, pixels) = self.features(frame)?;
         let model = self.model.clone();
         let present = values.iter().any(|v| *v > 0.0);
         let high = ((mask * 20.0)? - 10.0)?;
@@ -1062,7 +1082,7 @@ impl<'a> VideoTracker<'a> {
         let (out, memory, gpu_memory) = match done {
             Some(d) => d,
             None => {
-                let feats = model.cpu_features(&feats, || self.frames.frame(frame))?;
+                let feats = self.cpu_features(frame, feats, pixels)?;
                 let out = model.image.decode_embedded(&feats.low, &feats.high, &model.image.prompt.sparse_none()?, &dense, true)?;
                 (out, model.memorize(&feats.low, &high, present)?, None)
             }
@@ -1307,15 +1327,15 @@ mod tests {
         crate::gpu::tests::random_map(tiny, |w| VideoModel::load_with(w, Backend::Cpu).map(|_| ()))
     }
 
-    /// A GPU model and a frame it encoded there. The caller found a GPU, so a model that does not load on it fails.
-    fn encoded_on_gpu() -> (Arc<VideoModel>, Arc<FrameFeatures>) {
+    /// A GPU model, its input pixels and a frame it encoded there. The caller found a GPU, so a model that does not load on it fails.
+    fn encoded_on_gpu() -> (Arc<VideoModel>, Arc<FrameFeatures>, Tensor) {
         let model = VideoModel::load_with(&Weights::from_map_unchecked(tiny_weights()), Backend::Gpu)
             .unwrap_or_else(|e| panic!("the model does not load on the GPU: {e}"));
         let pixels =
             Tensor::from_vec(crate::gpu::tests::noise(3 * INPUT_SIZE * INPUT_SIZE, 400), (1, 3, INPUT_SIZE, INPUT_SIZE), &candle_core::Device::Cpu).unwrap();
         let f = model.frame_features(&pixels).unwrap();
         assert!(f.gpu.is_some(), "the frame is encoded on the GPU");
-        (Arc::new(model), Arc::new(f))
+        (Arc::new(model), Arc::new(f), pixels)
     }
 
     /// A frame read back from the GPU keeps its GPU copy for the GPU path, so the tracker's budget counts the CPU copy
@@ -1326,7 +1346,7 @@ mod tests {
         if !crate::gpu::tests::tiny_encoder_fits(&turn) {
             return;
         }
-        let (model, f) = encoded_on_gpu();
+        let (model, f, _) = encoded_on_gpu();
         let mut t = VideoTracker::new(model.clone(), Box::new(NoFrames(1))).unwrap();
         t.cache.push_back((0, f.clone()));
         let on_gpu = t.state_bytes();
@@ -1341,17 +1361,20 @@ mod tests {
         assert_eq!(t.state_bytes(), FEATURE_BYTES, "the cached CPU copy survives after the GPU copy is released");
     }
 
-    /// After `disable_gpu` nothing is read back from the device: a frame with no CPU copy is encoded again on the CPU.
+    /// A failed GPU can neither return its features nor count on the source giving the frame back.
     #[test]
-    fn a_disabled_gpu_gives_no_features_back() {
+    fn gpu_failure_reuses_input_and_keeps_cpu_features_for_the_next_object() {
         let Some(turn) = crate::gpu::tests::gpu() else { return };
         if !crate::gpu::tests::tiny_encoder_fits(&turn) {
             return;
         }
-        let (model, f) = encoded_on_gpu();
+        let (model, f, pixels) = encoded_on_gpu();
         let bad = Tensor::zeros((1, 3, 32, 32), DType::F32, &candle_core::Device::Cpu).unwrap();
         assert!(matches!(model.frame_features(&bad), Err(Error::Input(_))) && model.gpu_on().is_some(), "invalid sizes leave the GPU enabled");
+        let mut tracker = VideoTracker::new(model.clone(), Box::new(NoFrames(1))).unwrap();
+        tracker.cache_features(0, f.clone());
         model.disable_gpu();
+        tracker.release_disabled_gpu_copies();
         let encoded_again = std::cell::Cell::new(false);
         let r = model.cpu_features(&f, || {
             encoded_again.set(true);
@@ -1359,6 +1382,9 @@ mod tests {
         });
         assert!(r.is_err() && encoded_again.get(), "the CPU path asked for the frame's pixels");
         assert!(f.cpu.get().is_none(), "nothing was read back");
+        tracker.cpu_features(0, f, Some(pixels)).unwrap();
+        let (cached, pixels) = tracker.features(0).unwrap();
+        assert!(pixels.is_none() && cached.gpu.is_none() && cached.cpu.get().is_some(), "the next object reuses the CPU features");
     }
 
     /// The GPU path of a tracked frame, a mask prompt and a click (the memory bank, the no-memory embedding, the

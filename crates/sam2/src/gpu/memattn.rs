@@ -16,6 +16,11 @@ use crate::{Error, Result};
 const DIM: usize = 256;
 const LAYERS: usize = 4;
 
+fn score_len(memory_rows: usize) -> usize {
+    let queries = GRID * GRID;
+    queries * queries.max(memory_rows)
+}
+
 struct GAttn {
     q: GLinear,
     k: GLinear,
@@ -51,6 +56,11 @@ fn attn(g: &Gpu, w: &Weights, prefix: &str, kv: usize) -> Result<GAttn> {
 }
 
 impl GpuMemoryAttention {
+    /// Reject a bank that cannot fit the score matrix before preparing or uploading its buffers.
+    pub(crate) fn check_score_size(&self, memory_rows: usize) -> Result<()> {
+        self.gpu.buffer_size(score_len(memory_rows)).map(|_| ())
+    }
+
     pub fn load(gpu: Arc<Gpu>, w: &Weights) -> Result<GpuMemoryAttention> {
         let layers = (0..LAYERS)
             .map(|i| {
@@ -128,7 +138,6 @@ impl GpuMemoryAttention {
     /// `memory_pos` `[M, 64]`, the last `num_pointers` memory rows being object pointers (not rotated).
     pub fn forward(&self, current: &Tensor, current_pos: &Tensor, memory: &Tensor, memory_pos: &Tensor, num_pointers: usize) -> Result<Tensor> {
         let g = &self.gpu;
-        let _turn = g.exclusive();
         let n = GRID * GRID;
         if current.dims() != [n, DIM] || current_pos.dims() != [n, DIM] {
             return Err(Error::Input(format!("current features must be [{n}, {DIM}], got {:?}", current.dims())));
@@ -141,6 +150,8 @@ impl GpuMemoryAttention {
         if rotated % n != 0 {
             return Err(Error::Input(format!("memory length {rotated} is not a multiple of {n}")));
         }
+        self.check_score_size(m)?;
+        let _turn = g.exclusive();
         let flat = |t: &Tensor| -> Result<Vec<f32>> { Ok(t.contiguous()?.flatten_all()?.to_vec1::<f32>()?) };
         let x = g.upload(&flat(&(current + (current_pos * 0.1)?)?)?);
         let mem = g.upload(&flat(memory)?);
@@ -190,7 +201,7 @@ impl GpuMemoryAttention {
     fn layers(&self, mut x: Buf, mem: &Buf, keys_in: &Buf, m: usize, rotated: usize) -> Result<Buf> {
         let g = &self.gpu;
         let n = GRID * GRID;
-        let scores = g.zeros(n * n.max(m))?;
+        let scores = g.zeros(score_len(m))?;
         for l in &self.layers {
             // self-attention over the frame
             let q_in = self.norm(&x, n, &l.ln1)?;

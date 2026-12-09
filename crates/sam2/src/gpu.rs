@@ -244,15 +244,21 @@ impl Gpu {
         Buf { buffer, len: data.len(), f16: true }
     }
 
-    /// A zeroed buffer of `len` elements.
-    pub fn zeros(&self, len: usize) -> Result<Buf> {
+    /// Size of a storage buffer of `len` floats if it fits the device limits.
+    fn buffer_size(&self, len: usize) -> Result<u64> {
         let bytes = (len.max(1) as u64).checked_mul(4).ok_or_else(|| Error::Budget("GPU buffer size overflows".into()))?;
-        if bytes > self.device.limits().max_buffer_size || bytes > self.device.limits().max_storage_buffer_binding_size {
+        let limits = self.device.limits();
+        if bytes > limits.max_buffer_size || bytes > limits.max_storage_buffer_binding_size {
             return Err(Error::Budget(format!("a {} MB GPU buffer is over this GPU's limit", bytes >> 20)));
         }
+        Ok(bytes)
+    }
+
+    /// A zeroed buffer of `len` elements.
+    pub fn zeros(&self, len: usize) -> Result<Buf> {
         let buffer = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: None,
-            size: bytes,
+            size: self.buffer_size(len)?,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
