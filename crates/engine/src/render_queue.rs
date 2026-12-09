@@ -632,27 +632,48 @@ impl Session {
     /// The ids of the enabled effects that the next Render would run through and that nothing
     /// provides: a project made with a plug-in or external helper that is not loaded here. The
     /// render leaves such an effect out without an error. Looks at the queued items'
-    /// compositions and the compositions nested in them, on layers that draw effects, with each
-    /// item's own Render Settings ▸ Effects (All On / All Off) applied as the render does.
+    /// compositions and the compositions nested in them, with each item's sampled time range
+    /// and Render Settings ▸ Effects (All On / All Off) applied.
     pub fn queued_missing_effects(&self) -> Vec<String> {
-        use effectcraft_project::render_queue::EffectsMode;
-        let mut stack: Vec<(ItemId, EffectsMode)> = self.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| (i.comp, i.settings.effects)).collect();
-        let mut seen: Vec<(ItemId, EffectsMode)> = Vec::new();
+        use effectcraft_project::render_queue::{EffectsMode, FrameSample};
+        use effectcraft_time::Tick;
+        let sample_bounds = |sample| match sample {
+            FrameSample::Progressive(time) => (time, time),
+            FrameSample::Fields { first, second, .. } => (first, second),
+        };
+        let mut stack: Vec<(ItemId, EffectsMode, Option<(Tick, Tick)>)> = self
+            .project
+            .render_queue
+            .iter()
+            .filter(|item| item.is_queued())
+            .filter_map(|item| {
+                let comp = self.project.comp(item.comp)?;
+                let settings = &item.settings;
+                let (first, _) = sample_bounds(settings.sample(comp, 0));
+                let (_, last) = sample_bounds(settings.sample(comp, settings.frame_count(comp) - 1));
+                Some((item.comp, settings.effects, Some((first, last))))
+            })
+            .collect();
+        let mut seen = Vec::new();
         let mut missing = std::collections::BTreeSet::new();
-        while let Some((id, mode)) = stack.pop() {
-            if seen.contains(&(id, mode)) {
+        while let Some((id, mode, samples)) = stack.pop() {
+            if seen.contains(&(id, mode, samples)) {
                 continue;
             }
-            seen.push((id, mode));
+            seen.push((id, mode, samples));
             let Some(comp) = self.project.comp(id) else { continue };
             for layer in &comp.layers {
-                // A layer that is never inside its composition's time draws nothing, and neither
-                // does a composition nested in it.
-                if layer.in_point >= comp.duration || layer.out_point <= effectcraft_time::Tick::from_seconds_f64(0.0) {
+                // Nested comps may be stretched or time-remapped. Keep their full duration
+                // as a conservative bound once their wrapper can take part in the render.
+                let outside = match samples {
+                    Some((first, last)) => layer.in_point > last || layer.out_point <= first,
+                    None => layer.in_point >= comp.duration || layer.out_point <= Tick::ZERO,
+                };
+                if outside {
                     continue;
                 }
                 if let LayerSource::Comp { item } = layer.source {
-                    stack.push((item, mode));
+                    stack.push((item, mode, None));
                 }
                 // The renderer runs no effect of a layer with its Effects switch off (after the
                 // item's All On / All Off has been applied to it).

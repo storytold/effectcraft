@@ -1158,8 +1158,14 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
         "run",
         "comp.new",
         r#"{"name":"T","width":64,"height":36,"duration":1}"#,
+        "comp.workArea",
+        r#"{"start":0,"end":0.1}"#,
         "layer.newSolid",
         r#"{"width":64,"height":36}"#,
+        "layer.newSolid",
+        r#"{"width":64,"height":36}"#,
+        "layer.timing",
+        r#"{"in":0.5}"#,
         "effect.apply",
         r#"{"effect":"Gaussian Blur"}"#,
         "--empty",
@@ -1172,18 +1178,26 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
     std::fs::write(&project, saved.replace("ec.blur.gaussian", "vendor.helper.gone")).unwrap();
     let out = root.join("out.gif");
     let render = |extra: &[&str]| {
-        let mut args =
-            vec!["render", "--project", p, "--format", "gif", "--start", "0", "--end", "0.1", "--resolution", "quarter", "--out", out.to_str().unwrap()];
-        args.extend_from_slice(extra);
-        bin().args(&args).arg("--json").output().unwrap()
+        bin()
+            .args(["render", "--project", p, "--format", "gif", "--resolution", "quarter", "--out", out.to_str().unwrap()])
+            .args(extra)
+            .arg("--json")
+            .output()
+            .unwrap()
     };
-    let refused = render(&[]);
+    for short_span in [&["--work-area"][..], &["--start", "0", "--end", "0.1"][..]] {
+        let rendered = render(short_span);
+        assert!(rendered.status.success(), "{}", String::from_utf8_lossy(&rendered.stderr));
+        assert!(out.exists(), "rendering before the affected layer writes the output");
+        std::fs::remove_file(&out).unwrap();
+    }
+    let refused = render(&["--start", "0", "--end", "0.6"]);
     assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
     let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
     let error = reply["error"].as_str().unwrap();
     assert!(error.contains("vendor.helper.gone") && error.contains("--allow-missing-effects"), "{error}");
     assert!(!out.exists(), "a refused render writes nothing");
-    let allowed = render(&["--allow-missing-effects"]);
+    let allowed = render(&["--start", "0", "--end", "0.6", "--allow-missing-effects"]);
     assert!(allowed.status.success(), "{}", String::from_utf8_lossy(&allowed.stderr));
     assert!(String::from_utf8_lossy(&allowed.stderr).contains("vendor.helper.gone"), "the warning names the effect");
     assert!(out.exists());
