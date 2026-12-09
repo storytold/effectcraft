@@ -1612,6 +1612,32 @@ fn camera_drag(app: &mut EffectcraftApp, tool: Tool, cursor: [f64; 2], pivot: Op
 }
 
 /// Continues the viewer gesture that `phase_dragstart` began, applying the pointer's movement to it.
+/// Undo or another edit replaced the state an incremental whole-path move had offset: drop the gesture.
+fn drop_stale_move(app: &EffectcraftApp, ui: &mut egui::Ui, gid: egui::Id, gesture: Option<&Gesture>) -> bool {
+    let Some(Gesture::Move { applied_path: Some((_, project)), .. }) = gesture else { return false };
+    if std::ptr::eq(project.as_ptr(), Arc::as_ptr(&app.session.project)) {
+        return false;
+    }
+    ui.data_mut(|d| d.remove::<Gesture>(gid));
+    true
+}
+
+/// Offset every moved layer's whole Position animation by the comp-space drag step.
+fn offset_move_layers(app: &mut EffectcraftApp, layers: &[MoveLayer], step: [f64; 2], merge: &str) {
+    for (lid, _, ax, ay) in layers {
+        let delta: [f64; 3] = std::array::from_fn(|i| ax[i] * step[0] + ay[i] * step[1]);
+        let _ = app.session.execute("layer.transform", json!({"layer": lid.0, "op": "offsetPosition", "delta": delta, "merge": merge}));
+    }
+}
+
+/// Set every moved layer's Position to its start plus the comp-space drag offset.
+fn set_move_positions(app: &mut EffectcraftApp, layers: &[MoveLayer], d: [f64; 2], merge: &str) {
+    for (lid, p0, ax, ay) in layers {
+        let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
+        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
+    }
+}
+
 fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp: &egui::Response, v: &mut Vw<'_>) {
     let t = v.t;
     let zoom = v.zoom;
@@ -1621,11 +1647,7 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
     let ctx = v.ctx.clone();
     let painter = v.painter.clone();
     let gesture: Option<Gesture> = ui.data(|d| d.get_temp(gid));
-    if let Some(Gesture::Move { applied_path: Some((_, project)), .. }) = &gesture
-        && !std::ptr::eq(project.as_ptr(), Arc::as_ptr(&app.session.project))
-    {
-        // Undo or another edit replaced the state this incremental drag had offset.
-        ui.data_mut(|d| d.remove::<Gesture>(gid));
+    if drop_stale_move(app, ui, gid, gesture.as_ref()) {
         return;
     }
     if let (Some(g), Some(pos)) = (gesture.clone(), resp.interact_pointer_pos()) {
@@ -1656,19 +1678,13 @@ fn phase_drag(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp:
                 if let Some((previous, _)) = applied_path {
                     let step = [d[0] - previous[0], d[1] - previous[1]];
                     if step != [0.0; 2] {
-                        for (lid, _, ax, ay) in &layers {
-                            let delta: [f64; 3] = std::array::from_fn(|i| ax[i] * step[0] + ay[i] * step[1]);
-                            let _ = app.session.execute("layer.transform", json!({"layer": lid.0, "op": "offsetPosition", "delta": delta, "merge": merge}));
-                        }
+                        offset_move_layers(app, &layers, step, &merge);
                         ui.data_mut(|dd| {
                             dd.insert_temp(gid, Gesture::Move { layers, start, snap_src, applied_path: Some((d, Arc::downgrade(&app.session.project))) })
                         });
                     }
                 } else {
-                    for (lid, p0, ax, ay) in layers {
-                        let v = json!([p0[0] + ax[0] * d[0] + ay[0] * d[1], p0[1] + ax[1] * d[0] + ay[1] * d[1], p0[2] + ax[2] * d[0] + ay[2] * d[1]]);
-                        let _ = app.session.execute("prop.set", json!({"layer": lid.0, "path": "transform/position", "value": v, "merge": merge}));
-                    }
+                    set_move_positions(app, &layers, d, &merge);
                 }
             }
             Gesture::Light { layer, path, start, initial, ax, ay } => {
