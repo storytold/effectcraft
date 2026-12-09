@@ -1157,13 +1157,13 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
     ok_json(&[
         "run",
         "comp.new",
-        r#"{"name":"T","width":64,"height":36,"duration":1}"#,
+        r#"{"name":"T","width":64,"height":36,"duration":1,"frameRate":30}"#,
         "layer.newSolid",
         r#"{"width":64,"height":36}"#,
         "layer.newSolid",
         r#"{"width":64,"height":36}"#,
         "layer.timing",
-        r#"{"in":0.5}"#,
+        r#"{"in":0.5,"out":0.533333}"#,
         "effect.apply",
         r#"{"effect":"Gaussian Blur"}"#,
         "comp.workArea",
@@ -1191,6 +1191,11 @@ fn render_refuses_effects_that_are_not_installed_unless_allowed() {
         assert!(out.exists(), "rendering before the affected layer writes the output");
         std::fs::remove_file(&out).unwrap();
     }
+    // At 5 fps the layer lies between the 0.4 s and 0.6 s output frames.
+    let skipped = render(&["--start", "0", "--end", "0.7", "--fps", "5"]);
+    assert!(skipped.status.success(), "{}", String::from_utf8_lossy(&skipped.stderr));
+    assert!(out.exists(), "an unsampled layer does not prevent rendering");
+    std::fs::remove_file(&out).unwrap();
     let refused = render(&["--start", "0", "--end", "0.6"]);
     assert_eq!(refused.status.code(), Some(1), "{}", String::from_utf8_lossy(&refused.stdout));
     let reply: Value = serde_json::from_slice(&refused.stdout).unwrap();
