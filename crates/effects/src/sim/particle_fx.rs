@@ -34,17 +34,20 @@ fn spin_history(ctx: &EffectCtx, particles: &[Particle], end: u64, speed: f64, v
     let count = end - first;
     let sample = |id, time| host.param_at(index, id, time).map(|v| v.as_f64()).filter(|v| v.is_finite());
     let mut total = [0.0; 2];
+    let mut varies = false;
     let mut angles = Vec::with_capacity(count as usize + 1);
     angles.push(total);
     for step in (first..end).rev() {
         let t = step as f64 / SPS;
         let rate = if speed_static { speed } else { sample(PW_SPEED, t).map_or(speed, spin_radians) };
         let spread = if variation_static { variation } else { sample(PW_VARIATION, t).map_or(variation, |v| v.clamp(0.0, 100.0) / 100.0) };
+        varies |= rate != speed || spread != variation;
         total[0] += rate / SPS;
         total[1] += rate * spread / SPS;
         angles.push(total);
     }
-    Some(angles)
+    // With no varying samples, preserve the original age-based angle and its rounding.
+    varies.then_some(angles)
 }
 
 /// CC Particle World's physics.
