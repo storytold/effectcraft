@@ -169,6 +169,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// Save Current View as Preset: the preset's name (`panels::view_presets`).
+    SavePreset,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).

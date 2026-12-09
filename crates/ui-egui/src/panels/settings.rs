@@ -27,6 +27,18 @@ pub fn open(app: &mut EffectcraftApp, page: &str) {
     app.dialog = Some(Dialog::Settings);
 }
 
+/// Cancel (the button or Escape): back to the settings from when the dialog opened, except the
+/// view presets, which their own commands saved at once (renamed or deleted here, or saved from
+/// the viewer).
+pub(crate) fn cancel_changes(app: &mut EffectcraftApp) {
+    if let Some(mut p) = app.dialog_state.prefs_snapshot.take() {
+        p.view_presets = std::mem::take(&mut app.session.prefs.view_presets);
+        p.view_preset_next_id = app.session.prefs.view_preset_next_id;
+        app.session.prefs = p;
+        app.session.prefs_changed();
+    }
+}
+
 enum Act {
     Set(String, Value),
     Run(String, Value),
@@ -76,6 +88,10 @@ fn page_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, page: &Page, cur: &Value
             Item::MemoryUse => memory_use_ui(app, ui, t),
             Item::Models(task) => models_ui(app, ui, t, acts, task),
             Item::PluginLibrary => library_ui(app, ui, t, acts),
+            Item::ViewPresets => {
+                let runs = super::view_presets::settings_ui(app, ui, t);
+                acts.extend(runs.into_iter().map(|(cmd, params)| Act::Run(cmd.to_string(), params)));
+            }
             Item::AudioDevices { key } => {
                 let devices: Vec<String> = app.hooks.audio_devices.as_ref().map(|f| f()).unwrap_or_default();
                 let sel = get(key).as_str().unwrap_or("").to_string();
@@ -1299,10 +1315,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         }
     }
     if cancel {
-        if let Some(p) = app.dialog_state.prefs_snapshot.take() {
-            app.session.prefs = p;
-            app.session.prefs_changed();
-        }
+        cancel_changes(app);
         app.dialog = None;
     } else if ok {
         app.dialog_state.prefs_snapshot = None;

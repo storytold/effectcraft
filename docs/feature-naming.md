@@ -117,3 +117,21 @@ The entry reads Final Cut Pro XML, FCPXML, OpenTimelineIO, EDL, AAF and OMF file
 so it is named by what it imports (2026-12-06). The import error for a `.prproj` file still names
 Premiere Pro as a factual compatibility message. File ▸ Export ▸ Adobe Premiere Pro Project… is
 unchanged here.
+
+## Name checks
+
+Records of the check in rule 4 of the Craft naming standard (`standards/naming.md` in
+storytold/craft-contrib). Finding nothing does not mean a name is free.
+
+### 3D view presets (checked 2026-12-03)
+
+Names: **View Presets** (Settings ▸ 3D), **Save Current View as Preset…** (the viewer's 3D View
+menu and its dialog), **Update Preset “name”**. The other new labels are plain interface words:
+Preset Name, Preset 2 (the name offered), Replace, No Shortcut for This View.
+
+| Check | Result |
+|---|---|
+| Owner trademark lists | Adobe's trademark list (as of 2026-05-21): no entry with "View", "Preset" or "Custom"; "Camera" only in Camera Raw and Camera to Cloud. Autodesk's list refused the automated request and was not read. No Maxon list was found. |
+| US, EU and WIPO registers | Not run. The USPTO, EUIPO eSearch / TMview and WIPO Global Brand Database searches need an interactive browser session. |
+| Unrelated products using the words | Bluebeam Revu ("Views are saved presets defining how to display a 3D model"); DraftSight ("Saving and Retrieving User-defined Views", saving the current view); Altair HyperWorks ("Store and Recall Custom Views"); Bentley ConstructSim ("Using Saved Views in 3D"). |
+| Decision | Kept, as plain descriptive words that several unrelated products use for their own version of the feature. No one product's phrase is copied: Saved Viewpoints, Stored Views and Named Views were avoided. The register searches are still open; whoever runs them updates this record. |

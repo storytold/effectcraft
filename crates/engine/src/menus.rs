@@ -117,6 +117,12 @@ pub fn dynamic(s: &Session, name: &str, cx: &DynCtx) -> (Vec<MenuEntry>, Option<
             s.history.undo.iter().rev().enumerate().map(|(i, (l, _))| dyn_entry(format!("Undo {l}"), "edit.history", json!({"steps": i + 1}))).collect(),
             Some("No History"),
         ),
+        // A view preset has no command a key could run.
+        "view3dShortcuts"
+            if crate::commands::view_command(s.active_comp_id().and_then(|c| s.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default()).is_empty() =>
+        {
+            (vec![], Some("No Shortcut for This View"))
+        }
         "view3dShortcuts" => (
             ["F10", "F11", "F12"]
                 .iter()
@@ -205,7 +211,8 @@ pub fn submenu_label(s: &Session, label: &str, cx: &DynCtx) -> String {
     match label {
         "Assign Shortcut to 3D View" => {
             let v = s.active_comp_id().and_then(|c| s.state.views3d.get(&c)).map(|v| v.current).unwrap_or_default();
-            let name = crate::commands::find(crate::commands::view_command(v)).map(|c| c.label).unwrap_or("Active Camera");
+            let name =
+                crate::commands::find(crate::commands::view_command(v)).map_or_else(|| crate::commands::view_presets::view_name(s, v), |c| c.label.to_string());
             format!("Assign Shortcut to “{name}”")
         }
         "Assign Shortcut to Workspace" => format!("Assign Shortcut to “{}” Workspace", cx.workspace.unwrap_or("Default")),

@@ -119,6 +119,8 @@ impl Session {
             self.saved_revision = self.revision;
         }
         self.refresh_aux_footage();
+        // A comp may have another size now: its view presets are framed for the size it has.
+        commands::view_presets::fit_bases_to_comps(self);
         self.events.push(Event::ProjectChanged { revision: self.revision });
     }
 

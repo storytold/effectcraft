@@ -100,13 +100,13 @@ pub(super) fn aux_views(
         }
         if comp.has_3d() {
             let map = ViewerMap { origin: cr.min, zoom: fit, comp: [cw, ch], area: r };
-            draw_rigs(app, &p.with_clip_rect(r), &map, &ectx, &selected, cam, through_active, Some(v.id()));
+            draw_rigs(app, &p.with_clip_rect(r), &map, &ectx, &selected, cam, through_active, Some(v.id().as_ref()));
         }
-        let label = if comp.has_3d() { super::view3d_label(v) } else { crate::i18n::tr("Active Camera") };
-        p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, label, Tokens::ui(11.0), Color32::from_white_alpha(200));
-        app.auto.add(&format!("viewer.view.{}", v.id()), r, label);
+        let label = if comp.has_3d() { crate::panels::view_presets::view_name(app, Some(cid), v) } else { crate::i18n::tr("Active Camera").to_string() };
+        p.text(r.left_bottom() + vec2(8.0, -8.0), Align2::LEFT_BOTTOM, &label, Tokens::ui(11.0), Color32::from_white_alpha(200));
+        app.auto.add(&format!("viewer.view.{}", v.id()), r, &label);
         if comp.has_3d()
-            && let Some(chosen) = pane_selector(app, ui, i + 1, r, v)
+            && let Some(chosen) = pane_selector(app, ui, cid, i + 1, r, v)
         {
             picked = Some((i + 1, chosen));
         }
@@ -121,11 +121,19 @@ pub(super) fn aux_views(
 
 /// The view selector in the top-left corner of pane `pane` (1 to 3) of a multi-view layout, a
 /// popup of every 3D view like the toolbar's 3D View menu. Returns the view chosen this frame.
-fn pane_selector(app: &mut EffectcraftApp, ui: &mut egui::Ui, pane: usize, area: Rect, current: View3D) -> Option<View3D> {
+fn pane_selector(
+    app: &mut EffectcraftApp,
+    ui: &mut egui::Ui,
+    cid: effectcraft_engine::project::ItemId,
+    pane: usize,
+    area: Rect,
+    current: View3D,
+) -> Option<View3D> {
     let t = app.tokens;
     let r = Rect::from_min_size(area.min + vec2(6.0, 6.0), vec2(124.0, 20.0));
     let pid = egui::Id::unique(("viewer-pane-view", pane));
-    let response = widgets::dropdown(ui, r, super::view3d_label(current), &t, pid);
+    let shown = crate::panels::view_presets::view_name(app, Some(cid), current);
+    let response = widgets::dropdown(ui, r, &shown, &t, pid);
     if response.clicked() {
         let open = widgets::popup_is_open(ui, pid);
         ui.data_mut(|d| d.insert_temp(pid.with("open"), !open));
@@ -201,8 +209,8 @@ pub(super) fn locked_pane(app: &mut EffectcraftApp, ui: &mut egui::Ui, full: Rec
     p.rect_filled(cr, 0.0, Color32::from_rgb((b[0] * 255.0) as u8, (b[1] * 255.0) as u8, (b[2] * 255.0) as u8));
     p.image(tex.id(), cr, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
     p.rect_stroke(cr, 0.0, Stroke::new(1.0, Color32::from_black_alpha(160)), StrokeKind::Outside);
-    let label =
-        crate::i18n::tr_args("Locked: {} — {}", &[&name, &(if comp.has_3d() { super::view3d_label(lv.view) } else { crate::i18n::tr("Active Camera") })]);
+    let view = if comp.has_3d() { crate::panels::view_presets::view_name(app, Some(lv.comp), lv.view) } else { crate::i18n::tr("Active Camera").to_string() };
+    let label = crate::i18n::tr_args("Locked: {} — {}", &[&name, &view]);
     p.text(r.left_top() + vec2(8.0, 8.0), Align2::LEFT_TOP, &label, Tokens::ui(11.0), Color32::from_white_alpha(210));
     app.auto.add("viewer.locked", r, &label);
     // Close the locked viewer.

@@ -75,6 +75,7 @@ pub mod time;
 mod timeline;
 mod track;
 mod view;
+pub(crate) mod view_presets;
 pub mod viewer_cmds;
 pub(crate) mod vpe;
 pub(crate) mod vr_editor;
@@ -184,6 +185,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(layer::specs());
         v.extend(styles::specs());
         v.extend(three_d::specs());
+        v.extend(view_presets::specs());
         v.extend(model3d::specs());
         v.extend(rig3d::specs());
         v.extend(text_anim::specs());
