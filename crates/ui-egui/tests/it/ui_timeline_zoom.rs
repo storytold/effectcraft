@@ -492,6 +492,28 @@ fn numpad_star_marks_the_selected_layer() {
     assert_eq!((layer_markers(&h), comp_markers(&h)), (vec![2.0], vec![]));
 }
 
+#[test]
+fn the_main_keyboard_marker_shortcut_targets_the_current_selection() {
+    let (mut h, layer) = harness();
+    let marker = |h: &mut Harness<'_, EffectcraftApp>| {
+        for pressed in [true, false] {
+            h.event(Event::Key { key: egui::Key::M, physical_key: Some(egui::Key::M), pressed, repeat: false, modifiers: Modifiers::COMMAND | Modifiers::ALT });
+            h.step();
+        }
+        h.run_steps(2);
+    };
+    h.state_mut().session.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    h.state_mut().session.execute("time.set", json!({"time": 2.0})).unwrap();
+    marker(&mut h);
+    h.state_mut().session.execute("layer.select", json!({"layers": []})).unwrap();
+    h.state_mut().session.execute("time.set", json!({"time": 3.0})).unwrap();
+    marker(&mut h);
+
+    let comp = h.state().session.active_comp().unwrap();
+    assert_eq!(comp.layer(effectcraft_engine::project::LayerId(layer)).unwrap().markers[0].time.seconds(), 2.0);
+    assert_eq!(comp.markers[0].time.seconds(), 3.0);
+}
+
 /// #468: zoomed in, a CTI scrub held past the right end of the ruler scrolls the timeline (the
 /// CTI rides the edge), past the left end scrolls it back; during playback the view pages to
 /// keep the CTI in sight.

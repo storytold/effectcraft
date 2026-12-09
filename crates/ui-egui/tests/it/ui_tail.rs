@@ -65,6 +65,35 @@ fn timeline_outline_columns_scroll_horizontally() {
     assert!(h.state().auto.find("timeline.outlineScroll").is_none());
 }
 
+#[test]
+fn timeline_outline_splitter_resizes_the_graph_and_saves_the_width() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let mut h = harness(1400.0);
+    h.state_mut().session.prefs.general.language = "en".into();
+    h.run_steps(3);
+    let label = "Timeline outline width";
+    let before = rect(&h, "timeline.ruler");
+    h.get_by_role_and_label(Role::Splitter, label).focus();
+    h.run_steps(3);
+    h.key_press(egui::Key::ArrowLeft);
+    h.run_steps(3);
+    let after_key = rect(&h, "timeline.ruler");
+    assert!(after_key.min.x < before.min.x);
+    assert_eq!(after_key.max.x, before.max.x);
+    assert_eq!(h.ctx.memory(|m| m.focused()), Some(egui::Id::unique("timeline-outline-splitter")));
+
+    let handle = rect(&h, "timeline.outlineSplitter").center();
+    drag(&mut h, handle, handle + vec2(60.0, 0.0));
+    assert!(rect(&h, "timeline.ruler").min.x > after_key.min.x);
+    let saved = h.state().ui.timeline.outline_width.unwrap();
+    assert_eq!(h.get_by_role_and_label(Role::Splitter, label).accesskit_node().numeric_value(), Some(f64::from(saved)));
+    let serialized = serde_json::to_value(&h.state().ui.timeline).unwrap();
+    let restored: effectcraft_ui_egui::state::TimelineState = serde_json::from_value(serialized).unwrap();
+    assert_eq!(restored.outline_width, Some(saved));
+}
+
 fn click(h: &mut Harness<'_, EffectcraftApp>, at: Pos2) {
     for pressed in [true, false] {
         h.input_mut().events.push(Event::PointerMoved(at));

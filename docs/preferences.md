@@ -68,6 +68,12 @@ Commands (CLI, MCP, control channel):
   background, from the current time on, until it is cached or the budget is full. On by default,
   as in After Effects, so the first playback of a comp left alone for a second is already cached
 - `previews.fastPreviews`: Fast Previews (Draft 3D, Faster Effects)
+- `previews.freezePropertyValuesDuringPlayback`: Freeze Property Values During Playback. Off
+  by default. Holds the Timeline, Properties, Effect Controls and Essential Graphics readouts during preview;
+  active controls remain live, and stopping or editing the project refreshes them. The viewer,
+  expressions used for rendering and engine commands keep their normal time. Project panel
+  composition thumbnails automatically hold their last image during video preview and catch up
+  after stopping, independently of this preference.
 - `appearance.appearanceMode`: Appearance Mode (`auto` / `dark` / `light`). `auto` (Sync with System) follows the operating system's light or dark appearance while the app runs: on Linux the desktop app reads the XDG desktop portal (`org.freedesktop.appearance` `color-scheme`) once and then listens for its `SettingChanged` signal on a worker thread, repainting only when the value changes (nothing polls); `gsettings` runs at most once at start-up, by absolute path, when the portal gives no answer. Elsewhere it uses what the window system reports. With no answer it shows the dark theme. New installs stay `dark`; Sync with System is opt-in. The Tools bar's appearance button (a monitor, sun or moon) cycles Sync with System, Light and Dark (`view.theme.toggle`, Next Appearance Mode).
 - `appearance.darkTheme`: Dark Theme (`dark` / `darker`), shown in dark appearance
 - `appearance.lightTheme`: Light Theme (`light`), shown in light appearance. Settings ▸ Appearance shows the mode above a light and a dark theme card, each with a preview of the EffectCraft window in that theme.
@@ -77,6 +83,9 @@ Commands (CLI, MCP, control channel):
 - `appearance.uiScale`: UI Scale, the size of the whole interface (any whole percentage from
   75 to 200, on top of the display's own scaling), dragged or typed; it applies as soon as it is
   dragged or entered
+- `appearance.quickApplyAtPointer`: Open Quick Apply Near the Pointer. Off by default. When enabled,
+  Edit ▸ Quick Apply opens a compact search bar just above the pointer. Type to see matches, use Up
+  and Down to select, and press Enter to apply the selected result or Escape to close the bar.
 - `appearance.useLabelColorForHandles`: Use Label Color for Layer Handles and Paths
 - `grids.gridColor`: Color
 - `grids.gridSpacing`: Gridline Every
@@ -250,13 +259,13 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
-- `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
-- `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
-- `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
-  `scripting.autoComplete` (Tab accepts), `scripting.bracketMatching`, `scripting.wordWrap`:
-  the Timeline's expression editor
-- `scripting.errorBanner`: a banner along the bottom of the Composition panel names the first
-  failing expression (click: reveal it)
+- `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
+- `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
+- `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
+  `scripting.autoComplete` (on, Tab accepts), `scripting.bracketMatching` (on), and `scripting.wordWrap` (off)
+  control the Timeline's expression editor.
+- `scripting.errorBanner` (on) shows an error message with the property, layer and composition names along the bottom of the Composition panel. Click the message to reveal the expression in the Timeline.
+  Click the banner to reveal it.
 - `roto.model` (Settings ▸ Roto Brush): the segmentation model Roto Brush 2.0 / 3.0 use,
   `classical` (built in) or `mobilesam` (once installed). The page lists every registered model
   with its authors, licence, size, source and status, with Download, Install from File… and
@@ -275,7 +284,7 @@ step with the schema.
   web; there is no pure-Rust way to open the system colour panels.
 - `composition.hardwareAcceleratePanels`: the Composition, Layer and Footage panels are always
   drawn by the GPU (egui on wgpu).
-- `scripting.enableJsDebugger`: the JavaScript engine has no step debugger; script errors report
+- `scripting.enableJsDebugger` (off): the JavaScript engine has no step debugger; script errors report
   their file and line in the Script Console.
 
 Effect Controls uses compact, fixed 20 pt parameter rows, as After Effects does: each group level is indented beneath its effect, sibling names and values align, and a gap separates effects. The timeline keeps its fixed 19 pt rows. Both follow the whole-interface UI Scale.

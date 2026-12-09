@@ -107,3 +107,18 @@ fn escape_still_cancels_with_the_keyboard_on_the_page_list() {
     key(&mut h, Key::Escape, Modifiers::NONE);
     assert!(h.state().dialog.is_none(), "Escape closes the dialog");
 }
+
+#[test]
+fn playback_value_freeze_is_named_and_can_be_enabled_from_the_keyboard() {
+    let mut h = harness("previews");
+    let name = "Freeze Property Values During Playback";
+    let control = h.get_by_role_and_label(Role::CheckBox, name);
+    assert_eq!(control.accesskit_node().toggled(), Some(Toggled::False));
+    control.focus();
+    h.run_steps(3);
+    key(&mut h, Key::Space, Modifiers::NONE);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, name).accesskit_node().toggled(), Some(Toggled::True));
+    h.get_by_label("   OK   ").click();
+    h.run_steps(3);
+    assert!(h.state().session.prefs.previews.freeze_property_values_during_playback);
+}
