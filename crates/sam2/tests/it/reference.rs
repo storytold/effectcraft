@@ -256,13 +256,12 @@ fn check_video_tracking(backend: effectcraft_sam2::session::Backend) {
     use effectcraft_sam2::prompt::Prompt;
     use effectcraft_sam2::session::{Cancel, Direction, ObjectId, VideoModel, VideoTracker};
     let Some((w, r)) = load_video() else { return };
-    let model = std::sync::Arc::new(match VideoModel::load_with(&w, backend) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return;
-        }
-    });
+    // the GPU is decided first (a refused adapter skips, a missing one fails under the variable); then any
+    // load error is a failure
+    if backend == effectcraft_sam2::session::Backend::Gpu && shared_gpu().is_none() {
+        return;
+    }
+    let model = std::sync::Arc::new(VideoModel::load_with(&w, backend).unwrap());
     let clip = r.get("clip.pixel_values").unwrap().clone();
     let mut tracker = VideoTracker::new(model, Box::new(Clip(clip))).unwrap();
     let obj = ObjectId(1);
@@ -738,11 +737,10 @@ fn switching_the_gpu_off_mid_clip_keeps_the_tracking_right() {
     use effectcraft_sam2::prompt::Prompt;
     use effectcraft_sam2::session::{Backend, Cancel, Direction, ObjectId, VideoModel, VideoTracker};
     let Some((w, r)) = load_video() else { return };
-    let Ok(model) = VideoModel::load_with(&w, Backend::Gpu) else {
-        eprintln!("skipped: no GPU");
+    if shared_gpu().is_none() {
         return;
-    };
-    let model = std::sync::Arc::new(model);
+    }
+    let model = std::sync::Arc::new(VideoModel::load_with(&w, Backend::Gpu).unwrap());
     assert_ne!(model.device_name(), "CPU");
     let mut t = VideoTracker::new(model.clone(), Box::new(Clip(r.get("clip.pixel_values").unwrap().clone()))).unwrap();
     t.prompt(2, ObjectId(1), &Prompt { points: vec![([416.0, 512.0], true)], bbox: None }).unwrap();

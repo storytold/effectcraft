@@ -1,5 +1,6 @@
 //! The display pass on a real device (any wgpu adapter; CI runs lavapipe), held to its CPU
-//! reference `DisplayPass::pixel`. Skips without an adapter.
+//! reference `DisplayPass::pixel`. Skips without an adapter or device, unless
+//! `EFFECTCRAFT_REQUIRE_GPU=1` (set on CI): then it fails (`crate::gpu_test::require_gpu`).
 
 use std::sync::{Arc, Mutex};
 
