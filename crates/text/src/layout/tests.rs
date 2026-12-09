@@ -138,6 +138,19 @@ fn bidi_tracking_with_a_separator_does_not_underestimate_the_wrapped_line() {
 }
 
 #[test]
+fn negative_rtl_tracking_does_not_wrap_the_earlier_ltr_line() {
+    let ltr = "II II II II\t";
+    let text = "II II II II\tאבג";
+    let base = st(100.0);
+    let narrow = TextStyle { tracking: -300.0, ..base.clone() };
+    let width = measure("II II", &base) + 2.0;
+    let runs = [(0..ltr.len(), base), (ltr.len()..text.len(), narrow)];
+    let p = ParagraphStyle { width: Some(width), ..ParagraphStyle::default() };
+    let tracked = layout_rich_uncached(text, &runs, &[p]);
+    assert_eq!(text[tracked.lines[0].range.clone()].trim_end(), "II II");
+}
+
+#[test]
 fn tracking_does_not_wrap_a_line_that_fits_without_a_trailing_step() {
     let spaced = TextStyle { tracking: 100.0, ..st(100.0) };
     let width = measure("II II", &spaced) + 2.0;

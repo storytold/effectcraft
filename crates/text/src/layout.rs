@@ -800,7 +800,7 @@ impl BidiTrackingEdges {
 enum BidiTracking {
     Logical,
     Visual(BidiTrackingEdges),
-    Conservative(f32),
+    Conservative { smallest: f32, nonzero_levels: Vec<usize> },
 }
 
 /// A paragraph shaped and measured, ready to be broken into lines.
@@ -891,7 +891,14 @@ impl<'a> Para<'a> {
             // Removing the smallest possible tracking step is an upper bound on the width
             // after placement removes the visual end's step, including with negative tracking.
             let smallest = items.iter().flat_map(|it| &it.glyphs).map(|g| g.tracking.unwrap_or_default()).fold(0.0, f32::min);
-            BidiTracking::Conservative(smallest)
+            let mut count = 0;
+            let nonzero_levels = std::iter::once(0)
+                .chain(bidi.levels.iter().map(|level| {
+                    count += usize::from(level.number() != 0);
+                    count
+                }))
+                .collect();
+            BidiTracking::Conservative { smallest, nonzero_levels }
         };
         Para {
             text,
@@ -944,7 +951,13 @@ impl<'a> Para<'a> {
             match &self.bidi_tracking {
                 BidiTracking::Logical => trailing(ce),
                 BidiTracking::Visual(edges) => trailing(edges.visual_end(&content, &self.bidi.levels) + 1),
-                BidiTracking::Conservative(smallest) => *smallest,
+                BidiTracking::Conservative { smallest, nonzero_levels } => {
+                    if nonzero_levels[ce] == nonzero_levels[content.start] {
+                        trailing(ce)
+                    } else {
+                        *smallest
+                    }
+                }
             }
         };
         self.content_w(content, step) - hl - hr
