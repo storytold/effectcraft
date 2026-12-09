@@ -122,7 +122,12 @@ pub(crate) fn import_effects<'f, 'a>(
             // No counterpart: kept as a placeholder that renders nothing, for expressions (#3087).
             let mut group = crate::import::placeholder::placeholder(&fx, &params, cx, &shown, ids, refs, col);
             set_enabled(&fx, &mut group, cx, &shown, col);
-            col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            // A pseudo effect renders nothing in After Effects either: its controls are all it
+            // holds, so keeping them is no loss (and it is not a plug-in to find). A third-party
+            // one is reported.
+            if !crate::import::placeholder::is_pseudo(fx.match_name()) {
+                col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            }
             col.imported.placeholder_effects = col.imported.placeholder_effects.saturating_add(1);
             target.children.push(Node::Group(group));
             continue;
