@@ -428,31 +428,30 @@ fn loss(r: &ImportReport, c: LossCategory) -> usize {
 
 #[test]
 fn unsupported_features_are_reported_per_category() {
-    let expect: [(&str, LossCategory, usize); 1] = [("077-fx-dropdown-default.aep", LossCategory::Effects, 1)];
-    for (name, category, n) in expect {
+    let expect: [(&str, LossCategory, usize, &str); 1] = [("712-fx-eleven-effects-defaults-on-M.aep", LossCategory::Effects, 1, "M")];
+    for (name, category, n, layer) in expect {
         let (p, r) = load!(name);
         assert_eq!(loss(&r.report, category), n, "{name}: {:?}", r.report.losses);
         assert_eq!(r.report.total_losses(), n, "{name}: {:?}", r.report.losses);
-        // The solid layer L still arrived.
-        let (_, c) = comp(&p, &r, "C");
-        assert!(c.layers.iter().any(|l| l.name == "L"), "{name}");
+        // The layer with the unsupported parameter still arrived.
+        assert!(p.comps().any(|(_, c)| c.layers.iter().any(|l| l.name == layer)), "{name}");
     }
     // Effect detail names the effect.
-    let (_, r) = load!("077-fx-dropdown-default.aep");
-    assert!(r.report.losses[0].details[0].contains("Dropdown"), "{:?}", r.report.losses);
+    let (_, r) = load!("712-fx-eleven-effects-defaults-on-M.aep");
+    assert!(r.report.losses[0].details[0].contains("CC Radial Blur"), "{:?}", r.report.losses);
 }
 
 #[test]
 fn losses_are_refused_unless_allowed_and_a_refusal_changes_nothing() {
     let mut p = Project::default();
     let before = p.clone();
-    let err = try_import!(&mut p, "077-fx-dropdown-default.aep", false).unwrap_err();
+    let err = try_import!(&mut p, "712-fx-eleven-effects-defaults-on-M.aep", false).unwrap_err();
     let AepImportError::Refused(report) = &err else { panic!("{err:?}") };
     assert_eq!(report.count(LossCategory::Effects), 1);
     assert!(err.to_string().contains("effects: 1"), "{err}");
     assert_eq!(p, before);
     // Allowed: imported, the report is the same.
-    let r = try_import!(&mut p, "077-fx-dropdown-default.aep", true).unwrap();
+    let r = try_import!(&mut p, "712-fx-eleven-effects-defaults-on-M.aep", true).unwrap();
     assert_eq!(&r.report, report.as_ref());
     assert!(p.items.len() > before.items.len());
     // A lossless file needs no permission.
@@ -460,22 +459,33 @@ fn losses_are_refused_unless_allowed_and_a_refusal_changes_nothing() {
     assert!(try_import!(&mut p, "000-base.aep", false).is_ok());
 }
 
+/// #3543: a pseudo effect (expression controls) is kept as a placeholder, but it renders
+/// nothing in After Effects either, so it is no loss and the import needs no permission.
+#[test]
+fn a_pseudo_effect_is_kept_without_a_loss() {
+    let mut p = Project::default();
+    let r = try_import!(&mut p, "077-fx-dropdown-default.aep", false).unwrap();
+    assert_eq!(r.report.count(LossCategory::Effects), 0, "{:?}", r.report.losses);
+    assert_eq!(r.report.imported.placeholder_effects, 1);
+    assert!(!p.items.is_empty());
+}
+
 #[test]
 fn the_report_round_trips_through_json() {
-    let (_, r) = load!("077-fx-dropdown-default.aep");
+    let (_, r) = load!("712-fx-eleven-effects-defaults-on-M.aep");
     let json = serde_json::to_string(&r.report).unwrap();
     let v: serde_json::Value = serde_json::from_str(&json).unwrap();
     assert_eq!(v["losses"][0]["category"], "effects");
-    assert_eq!(v["imported"]["layers"], 1);
+    assert!(v["imported"]["layers"].as_u64().unwrap() >= 1);
     assert!(v["limitations"].as_array().unwrap().len() >= 2);
 }
 
 #[test]
 fn analyze_is_a_dry_run() {
-    let bytes = fixture!("077-fx-dropdown-default.aep");
+    let bytes = fixture!("712-fx-eleven-effects-defaults-on-M.aep");
     let report = analyze(&bytes, &|_| false).unwrap();
     assert_eq!(report.count(LossCategory::Effects), 1);
-    assert_eq!(report.imported.layers, 1);
+    assert!(report.imported.layers >= 1);
 }
 
 #[test]

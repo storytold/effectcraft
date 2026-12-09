@@ -3,7 +3,7 @@
 //! parameters are reported.
 
 use crate::import::helpers::comp;
-use effectcraft_aep::import::{LossCategory, analyze, supported_effects};
+use effectcraft_aep::import::{LossCategory, supported_effects};
 use effectcraft_keyframe::{Interp, Value};
 use effectcraft_project::{GroupKind, Layer, Project, PropGroup};
 use effectcraft_time::{TICKS_PER_SECOND, Tick};
@@ -324,14 +324,21 @@ fn exposure_keyframes() {
 
 #[test]
 fn unmapped_effects_stay_reported_by_match_name() {
-    // A dropdown is not in the table (a Layer Control is since 905).
-    {
-        let (name, matchname) = ("077-fx-dropdown-default.aep", "Pseudo/");
-        let report = analyze(&fixture!(name), &|_| false).unwrap();
-        assert_eq!(report.count(LossCategory::Effects), 1, "{name}");
-        assert_eq!(report.imported.effects, 0);
-        assert!(report.losses[0].details[0].contains(matchname), "{:?}", report.losses);
-    }
+    // A third-party effect is not in the table: it is kept as a placeholder and reported by its
+    // match name (a pseudo effect is no loss, #3543).
+    let fx = crate::import::fx_inject::Fx {
+        match_name: "CC Cylinder",
+        name: "CC Cylinder",
+        defs: vec![crate::import::fx_inject::slider(effectcraft_aep::ParamKind::FloatSlider, "Radius", 30.0, (0.0, 100.0))],
+        values: vec![],
+        data: vec![],
+        keys: vec![],
+    };
+    let (_, r) = crate::import::fx_inject::run(&fx, "CC Cylinder");
+    let found = crate::import::fx_inject::losses(&r, LossCategory::Effects, "CC Cylinder");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("CC Cylinder"), "{found:?}");
+    assert_eq!(r.report.imported.placeholder_effects, 1);
 }
 
 #[test]
