@@ -136,6 +136,71 @@ fn selection_harness() -> Harness<'static, EffectcraftApp> {
 }
 
 #[test]
+fn viewer_click_selects_the_painted_group_inside_a_shape_layer() {
+    let mut h = harness();
+    let (layer, left, right) = {
+        let s = &mut h.state_mut().session;
+        let left = s.execute("shape.newShape", json!({"kind": "rect", "position": [200, 150], "size": [100, 100], "fill": "#ff8800"})).unwrap();
+        let layer = left["layer"].as_u64().unwrap();
+        let right = s
+            .execute(
+                "shape.newShape",
+                json!({
+                    "layer": layer,
+                    "kind": "ellipse",
+                    "position": [260, 150],
+                    "size": [100, 100],
+                    "fill": "#0088ff"
+                }),
+            )
+            .unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (LayerId(layer), left["group"].as_u64().unwrap(), right["group"].as_u64().unwrap())
+    };
+    h.run_steps(3);
+
+    for (point, group) in [([200.0, 150.0], left), ([260.0, 150.0], right), ([230.0, 150.0], right)] {
+        let target = screen(&h, point);
+        click(&mut h, target);
+        assert_eq!(h.state().session.state.selected_layers, [layer]);
+        assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+        assert!(h.state().auto.find(&format!("timeline.group.{group}.name")).is_some());
+    }
+
+    let s = &mut h.state_mut().session;
+    let group = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(right).unwrap();
+    let opacity = group.sub("transform").unwrap().get("opacity").unwrap().uid;
+    s.execute("prop.set", json!({"layer": layer.0, "prop": opacity, "value": 0.0})).unwrap();
+    h.run_steps(40);
+    let overlap = screen(&h, [230.0, 150.0]);
+    click(&mut h, overlap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, left)], "transparent front paint does not intercept the pick");
+}
+
+#[test]
+fn viewer_click_selects_a_group_on_its_projecting_stroke_cap() {
+    let mut h = harness();
+    let (layer, group) = {
+        let s = &mut h.state_mut().session;
+        let path = s.execute("shape.newPath", json!({"vertices": [[200, 120], [300, 220]], "fill": false, "stroke": "#0088ff", "strokeWidth": 40})).unwrap();
+        let layer = LayerId(path["layer"].as_u64().unwrap());
+        let group = path["group"].as_u64().unwrap();
+        let shape_layer = s.active_comp().unwrap().layer(layer).unwrap();
+        let cap = shape_layer.props.find_group(group).unwrap().prop("contents/stroke/cap").unwrap().uid;
+        s.execute("prop.set", json!({"layer": layer.0, "prop": cap, "value": 2})).unwrap();
+        s.execute("shape.newShape", json!({"layer": layer.0, "kind": "rect", "position": [230, 155], "size": [10, 10], "fill": "#ff8800"})).unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (layer, group)
+    };
+    h.run_steps(3);
+
+    // The usual layer bounds reach x=320, but the diagonal projecting cap reaches beyond them.
+    let cap = screen(&h, [324.0, 220.0]);
+    click(&mut h, cap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+}
+
+#[test]
 fn viewer_click_skips_hidden_and_unsoloed_layers() {
     for switch in ["video", "solo"] {
         let mut h = selection_harness();
@@ -439,8 +504,86 @@ fn rulers_make_guides_and_guides_move() {
 }
 
 #[test]
+fn dragging_light_handles_moves_the_source_and_target_independently() {
+    let mut h = harness();
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [220, 130, -120], "poi": [410, 210, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let values = |h: &Harness<'_, EffectcraftApp>| {
+        let layer = h.state().session.active_comp().unwrap().layer(LayerId(light)).unwrap();
+        ["transform/position", "transform/poi"].map(|p| layer.props.prop(p).unwrap().value.as_vec3())
+    };
+    let [position0, target0] = values(&h);
+    let source = rect(&h, &format!("viewer.light.{light}.position")).center();
+    drag(&mut h, source, source + vec2(50.0, 15.0));
+    let [position1, target1] = values(&h);
+    assert!(position1[0] > position0[0] && position1[1] > position0[1]);
+    assert_eq!(target1, target0);
+
+    let target = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    drag(&mut h, target, target + vec2(-35.0, 20.0));
+    let [position2, target2] = values(&h);
+    assert_eq!(position2, position1);
+    assert!(target2[0] < target0[0] && target2[1] > target0[1]);
+    assert!(h.state_mut().session.undo());
+    assert_eq!(values(&h), [position1, target0]);
+}
+
+#[test]
+fn light_handles_only_appear_when_their_transform_can_be_edited() {
+    let mut h = harness();
+    let parent = layer_id(&h, "Box");
+    let s = &mut h.state_mut().session;
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [80, 70, -120], "poi": [150, 100, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("prop.separateDimensions", json!({"layer": light, "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    h.run_steps(3);
+    let (source, target) = (format!("viewer.light.{light}.position"), format!("viewer.light.{light}.pointOfInterest"));
+    assert!(h.state().auto.find(&source).is_some());
+
+    h.state_mut().session.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": "120"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_some(), "Point of Interest remains editable");
+
+    let s = &mut h.state_mut().session;
+    s.execute("prop.setExpression", json!({"layer": light, "path": "transform/positionX", "expression": ""})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [parent], "switch": "threeD", "value": true})).unwrap();
+    for (path, value) in [("anchor", [0, 0, 0]), ("position", [100, 100, 0]), ("scale", [200, 100, 0])] {
+        s.execute("prop.set", json!({"layer": parent, "path": format!("transform/{path}"), "value": value})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [light], "parent": parent, "compensate": false})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.light.{light}")).is_some(), "the light wireframe stays visible");
+    assert!(h.state().auto.find(&source).is_none());
+    assert!(h.state().auto.find(&target).is_none());
+}
+
+#[test]
+fn double_clicking_a_light_handle_does_not_open_the_precomp_under_it() {
+    let mut s = Session::default();
+    let inner = s.execute("comp.new", json!({"name": "Inner", "width": 80, "height": 80, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    let main = s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    s.execute("layer.addItem", json!({"item": inner})).unwrap();
+    let light = s.execute("layer.newLight", json!({"kind": "Spot", "position": [200, 100, -120], "poi": [320, 180, 0]})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [light]})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    let at = rect(&h, &format!("viewer.light.{light}.pointOfInterest")).center();
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().session.active_comp_id().map(|c| c.0), Some(main));
+    assert_eq!(h.state().session.state.selected_layers, vec![LayerId(light)]);
+}
+
+#[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.run_steps(2);
@@ -453,6 +596,25 @@ fn layer_drag_snaps_to_comp_centre() {
     };
     let p = pos(&h);
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
+}
+
+#[test]
+fn the_viewer_projects_a_selected_3d_layers_motion_path() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 0.0, "value": [220.0, 130.0, 0.0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 1.0, "value": [220.0, 130.0, 220.0]})).unwrap();
+    h.run_steps(3);
+
+    let first = rect(&h, &format!("viewer.motionPath.{layer}.0")).center();
+    let last = rect(&h, &format!("viewer.motionPath.{layer}.1")).center();
+    assert!(first.distance(last) > 5.0, "a change in depth projects away from the first key");
+    h.state_mut().session.execute("prefs.set", json!({"key": "composition.motionPath", "value": "none"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{layer}.0")).is_none());
 }
 
 /// #253: a dragged layer's feature nearest the pointer snaps to other layers' edges; Cmd/Ctrl
@@ -486,15 +648,14 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
     };
     let snapped = |p: [f64; 3]| (p[0] - 410.0).abs() < 0.01;
     let p = drop(&mut h, Default::default());
-    assert!(snapped(p), "snapping on: {p:?}");
+    assert!(!snapped(p), "fresh viewer: {p:?}");
     let p = drop(&mut h, ctrl);
-    assert!(!snapped(p), "Ctrl turns it off: {p:?}");
-    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
-    let p = drop(&mut h, Default::default());
-    assert!(!snapped(p), "snapping off: {p:?}");
-    let p = drop(&mut h, ctrl);
-    assert!(snapped(p), "Ctrl turns it on: {p:?}");
+    assert!(snapped(p), "Ctrl temporarily turns it on: {p:?}");
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let p = drop(&mut h, Default::default());
+    assert!(snapped(p), "snapping checkbox on: {p:?}");
+    let p = drop(&mut h, ctrl);
+    assert!(!snapped(p), "Ctrl temporarily turns it off: {p:?}");
     let menu = rect(&h, "header.snappingOptions").center();
     click(&mut h, menu);
     let item = h.query_by_label("✓ Snap Edges Extended").expect("the Snapping options menu").rect().center();
@@ -509,6 +670,7 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
 #[test]
 fn layer_drag_snaps_to_other_layers_midpoints() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150, centre (500, 100).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -546,6 +708,7 @@ fn layer_drag_snaps_to_other_layers_midpoints() {
 #[test]
 fn shift_drag_snaps_a_layer_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150: its bottom left corner at (450, 150).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -994,6 +1157,7 @@ fn shift_drag_keeps_a_mask_vertex_to_one_axis() {
 #[test]
 fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let plate = layer_id(&h, "Plate");
     // The Box (80×80 at the comp centre) has its top left corner at (280, 140); the mask's first
     // vertex starts 3 px below that row.
@@ -1206,6 +1370,383 @@ fn motion_path_key_drag_edits_that_key() {
     let v1 = k[1].value.as_vec3();
     assert!((v1[1] - 300.0).abs() < 2.0 && (v1[0] - 500.0).abs() < 2.0, "{v1:?}");
     assert_eq!(k[0].value.as_vec3(), [100.0, 100.0, 0.0]);
+}
+
+/// Select every key of the given properties of `layer` (match paths, e.g. `transform/position`).
+fn select_keys_of(h: &mut Harness<'_, EffectcraftApp>, layer: LayerId, paths: &[&str]) {
+    select_keys_of_layers(h, &[layer], paths);
+}
+
+/// [`select_keys_of`] for several layers at once.
+fn select_keys_of_layers(h: &mut Harness<'_, EffectcraftApp>, layers: &[LayerId], paths: &[&str]) {
+    let comp = h.state().session.active_comp().unwrap().clone();
+    let mut entries = vec![];
+    for layer in layers {
+        let props = &comp.layer(*layer).unwrap().props;
+        for path in paths {
+            let p = props.prop(path).unwrap_or_else(|| panic!("no {path}"));
+            entries.extend(p.keys.iter().map(|k| json!({"layer": layer.0, "prop": p.uid, "time": k.time.seconds()})));
+        }
+    }
+    h.state_mut().session.execute("keys.select", json!({"keys": entries})).unwrap();
+    h.run_steps(2);
+}
+
+/// #4156: with all Position keys of a motion path selected, dragging one of them moves every one of
+/// them by the same offset, as in After Effects. A selected key of another property (Scale) stays,
+/// and dragging a key that is not selected still moves only that key.
+#[test]
+fn dragging_a_selected_motion_path_key_moves_all_selected_position_keys() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 1.0, "value": [300, 250, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/scale", "time": 0.0, "value": [100, 100, 100]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/scale", "time": 2.0, "value": [150, 150, 100]})).unwrap();
+    let position = |h: &Harness<'_, EffectcraftApp>, path: &str| -> Vec<[f64; 3]> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop(path).unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    h.run_steps(3);
+    let before = position(&h, "transform/position");
+    assert_eq!(before.len(), 3);
+    let scale_before = position(&h, "transform/scale");
+    select_keys_of(&mut h, box_id, &["transform/position", "transform/scale"]);
+    let (from, to) = (screen(&h, [500.0, 100.0]), screen(&h, [540.0, 220.0]));
+    drag(&mut h, from, to);
+    let after = position(&h, "transform/position");
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        assert!((a[0] - b[0] - 40.0).abs() < 2.0 && (a[1] - b[1] - 120.0).abs() < 2.0, "Position key {i} moved from {b:?} to {a:?}, not by (40, 120)");
+        assert_eq!(a[2], b[2], "Position key {i} keeps its Z");
+    }
+    assert_eq!(position(&h, "transform/scale"), scale_before, "the Scale keys are not Position keys");
+    // Only the grabbed key moves when it is not part of the selection.
+    select_keys_of(&mut h, box_id, &["transform/scale"]);
+    let (from, to) = (screen(&h, [540.0, 220.0]), screen(&h, [540.0, 100.0]));
+    drag(&mut h, from, to);
+    let last = position(&h, "transform/position");
+    assert!((last[2][1] - before[2][1]).abs() < 2.0, "the grabbed key moved: {:?}", last[2]);
+    assert_eq!(last[..2], after[..2], "the keys outside the selection stay");
+}
+
+/// #4156: the keys of a child layer follow in comp space: under a parent rotated by 90 degrees the
+/// stored offset is the drag offset turned back by that rotation, equal for every selected key, and
+/// one undo restores them all.
+#[test]
+fn selected_motion_path_keys_under_a_rotated_parent_follow_the_pointer_and_undo_together() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let plate = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("prop.set", json!({"layer": plate, "path": "transform/rotation", "value": 90})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [box_id.0], "parent": plate, "compensate": false})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 1.0, "value": [300, 250, 0]})).unwrap();
+    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.run_steps(3);
+    let keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<[f64; 3]> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop("transform/position").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    let before = keys(&h);
+    select_keys_of(&mut h, box_id, &["transform/position"]);
+    let from = rect(&h, &format!("viewer.motionPath.{}.2", box_id.0)).center();
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    drag(&mut h, from, from + vec2(40.0, 120.0) * z);
+    let after = keys(&h);
+    // A comp offset (40, 120) is (120, -40) in the space of a parent turned by 90 degrees.
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        assert!((a[0] - b[0] - 120.0).abs() < 2.0 && (a[1] - b[1] + 40.0).abs() < 2.0, "key {i} moved from {b:?} to {a:?}, not by (120, -40)");
+    }
+    assert!(h.state_mut().session.undo());
+    assert_eq!(keys(&h), before, "one undo takes back the whole drag");
+}
+
+/// #4156: the same with Separate Dimensions on, where the dots stand for X and Y Position keys.
+#[test]
+fn dragging_a_selected_separated_motion_path_key_moves_all_selected_x_and_y_keys() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    for (path, value) in [("transform/positionX", 300), ("transform/positionY", 250)] {
+        s.execute("prop.addKey", json!({"layer": box_id.0, "path": path, "time": 1.0, "value": value})).unwrap();
+    }
+    h.run_steps(3);
+    let axis = |h: &Harness<'_, EffectcraftApp>, path: &str| -> Vec<f64> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop(path).unwrap().keys.iter().map(|k| k.value.as_f64()).collect()
+    };
+    let (x0, y0) = (axis(&h, "transform/positionX"), axis(&h, "transform/positionY"));
+    assert_eq!((x0.len(), y0.len()), (3, 3));
+    select_keys_of(&mut h, box_id, &["transform/positionX", "transform/positionY"]);
+    let (from, to) = (screen(&h, [x0[2] as f32, y0[2] as f32]), screen(&h, [x0[2] as f32 + 40.0, y0[2] as f32 + 120.0]));
+    drag(&mut h, from, to);
+    for (name, before, d) in [("X", &x0, 40.0), ("Y", &y0, 120.0)] {
+        let after = axis(&h, if name == "X" { "transform/positionX" } else { "transform/positionY" });
+        for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+            assert!((a - b - d).abs() < 2.0, "{name} Position key {i} moved from {b} to {a}, not by {d}");
+        }
+    }
+}
+
+/// #4156: grabbing a dot of which only the X key is selected keeps the other selected X keys in the
+/// selection: they follow, and the dot's Y key moves with its X key.
+#[test]
+fn dragging_a_partly_selected_separated_dot_keeps_the_selected_x_keys() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 3.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.separateDimensions", json!({"layer": box_id.0, "value": true})).unwrap();
+    for (path, value) in [("transform/positionX", 300), ("transform/positionY", 250)] {
+        s.execute("prop.addKey", json!({"layer": box_id.0, "path": path, "time": 1.0, "value": value})).unwrap();
+    }
+    h.run_steps(3);
+    let axis = |h: &Harness<'_, EffectcraftApp>, path: &str| -> Vec<f64> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop(path).unwrap().keys.iter().map(|k| k.value.as_f64()).collect()
+    };
+    let (x0, y0) = (axis(&h, "transform/positionX"), axis(&h, "transform/positionY"));
+    select_keys_of(&mut h, box_id, &["transform/positionX"]);
+    let (from, to) = (screen(&h, [x0[2] as f32, y0[2] as f32]), screen(&h, [x0[2] as f32 + 40.0, y0[2] as f32 + 120.0]));
+    drag(&mut h, from, to);
+    let (x1, y1) = (axis(&h, "transform/positionX"), axis(&h, "transform/positionY"));
+    for (i, (b, a)) in x0.iter().zip(&x1).enumerate() {
+        assert!((a - b - 40.0).abs() < 2.0, "X Position key {i} moved from {b} to {a}, not by 40");
+    }
+    assert!((y1[2] - y0[2] - 120.0).abs() < 2.0, "the dot's Y key moves with its X key: {} to {}", y0[2], y1[2]);
+    assert_eq!(y1[..2], y0[..2], "the Y keys outside the dot were not selected");
+}
+
+/// #4156: a parent's and its child's Position keys selected together: the parent's move already
+/// carries the child, so the child's own keys must not move on top of it.
+#[test]
+fn selected_child_keys_do_not_add_the_move_their_selected_parent_already_gives() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let plate = LayerId(layer_id(&h, "Plate"));
+    let s = &mut h.state_mut().session;
+    s.execute("prop.addKey", json!({"layer": plate.0, "path": "transform/position", "time": 0.0, "value": [320, 180, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": plate.0, "path": "transform/position", "time": 2.0, "value": [320, 300, 0]})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [box_id.0], "parent": plate.0, "compensate": false})).unwrap();
+    s.execute("layer.select", json!({"layers": [box_id.0, plate.0]})).unwrap();
+    h.run_steps(3);
+    let keys = |h: &Harness<'_, EffectcraftApp>, layer: LayerId| -> Vec<[f64; 3]> {
+        let l = h.state().session.active_comp().unwrap().layer(layer).unwrap().clone();
+        l.props.prop("transform/position").unwrap().keys.iter().map(|k| k.value.as_vec3()).collect()
+    };
+    let (plate_before, box_before) = (keys(&h, plate), keys(&h, box_id));
+    select_keys_of_layers(&mut h, &[box_id, plate], &["transform/position"]);
+    let from = rect(&h, &format!("viewer.motionPath.{}.1", plate.0)).center();
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    drag(&mut h, from, from + vec2(40.0, -60.0) * z);
+    for (i, (b, a)) in plate_before.iter().zip(keys(&h, plate)).enumerate() {
+        assert!((a[0] - b[0] - 40.0).abs() < 2.0 && (a[1] - b[1] + 60.0).abs() < 2.0, "parent key {i} moved from {b:?} to {a:?}, not by (40, -60)");
+    }
+    for (i, (b, a)) in box_before.iter().zip(keys(&h, box_id)).enumerate() {
+        assert!((a[0] - b[0]).abs() < 2.0 && (a[1] - b[1]).abs() < 2.0, "child key {i} moved from {b:?} to {a:?}: the parent carries it");
+    }
+    // The same drag grabbing the child's dot: the parent's keys still move by the drag, the child's stay.
+    assert!(h.state_mut().session.undo());
+    assert_eq!((keys(&h, plate), keys(&h, box_id)), (plate_before.clone(), box_before.clone()), "one undo takes back the whole drag");
+    h.run_steps(2);
+    let from = rect(&h, &format!("viewer.motionPath.{}.0", box_id.0)).center();
+    drag(&mut h, from, from + vec2(40.0, -60.0) * z);
+    for (i, (b, a)) in plate_before.iter().zip(keys(&h, plate)).enumerate() {
+        assert!(
+            (a[0] - b[0] - 40.0).abs() < 2.0 && (a[1] - b[1] + 60.0).abs() < 2.0,
+            "parent key {i} moved from {b:?} to {a:?}, not by (40, -60), child dot grabbed"
+        );
+    }
+    for (i, (b, a)) in box_before.iter().zip(keys(&h, box_id)).enumerate() {
+        assert!((a[0] - b[0]).abs() < 2.0 && (a[1] - b[1]).abs() < 2.0, "child key {i} moved from {b:?} to {a:?}, child dot grabbed");
+    }
+}
+
+#[test]
+fn dragging_selected_motion_keys_compensates_ancestors_at_each_key_time() {
+    use effectcraft_engine::commands::expr_tools::eval_ctx;
+    use effectcraft_engine::keyframe::Value;
+    use effectcraft_engine::project::{Layer, Property};
+    use effectcraft_engine::render::{EvalCtx, ExprHost};
+
+    struct DrivenParent;
+    impl ExprHost for DrivenParent {
+        fn eval(&self, ctx: &EvalCtx<'_>, layer: &Layer, prop: &Property, value: &Value) -> Result<Value, String> {
+            let [x, y, z] = value.as_vec3();
+            let factor = if prop.match_id == "scale" {
+                let position = ctx.position(layer, layer.transform().unwrap());
+                1.0 + (position[0] - 400.0).max(0.0) / 80.0
+            } else {
+                2.0
+            };
+            Ok(Value::Vec3([x * factor, y, z]))
+        }
+    }
+
+    let (mut h, child) = box_with_motion_path([430.0, 200.0], 1.5);
+    let parent = LayerId(layer_id(&h, "Plate"));
+    let s = &mut h.state_mut().session;
+    s.expr = Some(std::sync::Arc::new(DrivenParent));
+    let middle = s.execute("layer.newNull", json!({"name": "Middle"})).unwrap()["layer"].as_u64().unwrap();
+    for path in ["transform/anchor", "transform/position"] {
+        s.execute("prop.set", json!({"layer": middle, "path": path, "value": [0, 0, 0]})).unwrap();
+    }
+    s.execute("layer.setParent", json!({"layers": [middle], "parent": parent.0, "compensate": false})).unwrap();
+    s.execute("layer.setParent", json!({"layers": [child.0], "parent": middle, "compensate": false})).unwrap();
+    s.execute("layer.timing", json!({"layers": [child.0], "start": 0.5})).unwrap();
+    let l = s.active_comp().unwrap().layer(child).unwrap();
+    let child_times: Vec<_> = l.props.prop("transform/position").unwrap().keys.iter().map(|k| l.comp_time(k.time)).collect();
+    for (time, x, angle) in [(child_times[0], 140, 0), (child_times[1], 200, 90)] {
+        s.execute("prop.addKey", json!({"layer": parent.0, "path": "transform/position", "time": time.seconds(), "timeBase": "comp", "value": [x, 180, 0]}))
+            .unwrap();
+        s.execute("prop.addKey", json!({"layer": parent.0, "path": "transform/rotation", "time": time.seconds(), "timeBase": "comp", "value": angle})).unwrap();
+    }
+    s.execute("prop.setExpression", json!({"layer": parent.0, "path": "transform/position", "expression": "[value[0] * 2, value[1], value[2]]"})).unwrap();
+    s.execute(
+        "prop.setExpression",
+        json!({"layer": parent.0, "path": "transform/scale", "expression": "[value[0] * (1 + Math.max(transform.position[0] - 400, 0) / 80), value[1], value[2]]"}),
+    )
+    .unwrap();
+    s.execute("layer.select", json!({"layers": [child.0, parent.0]})).unwrap();
+    let parent_position = s.active_comp().unwrap().layer(parent).unwrap().props.prop("transform/position").unwrap();
+    let parent_key = json!({"layer": parent.0, "prop": parent_position.uid, "time": parent_position.keys[1].time.seconds()});
+    select_keys_of(&mut h, child, &["transform/position"]);
+    h.state_mut().session.execute("keys.select", json!({"keys": [parent_key], "add": true})).unwrap();
+    h.run_steps(3);
+
+    let world_positions = |h: &Harness<'_, EffectcraftApp>| {
+        let s = &h.state().session;
+        let (cid, comp) = (s.active_comp_id().unwrap(), s.active_comp().unwrap());
+        let child = comp.layer(child).unwrap();
+        child_times
+            .iter()
+            .map(|&time| {
+                let ctx = eval_ctx(s, cid, comp, time);
+                let anchor = ctx.v3(child, child.transform().unwrap(), "anchor", [0.0; 3]);
+                ctx.world_matrix(child).apply(anchor.into())
+            })
+            .collect::<Vec<_>>()
+    };
+    let before = world_positions(&h);
+    let z = rect(&h, "viewer.comp").width() / 640.0;
+    for grabbed in [parent, child] {
+        if grabbed == child {
+            // The parent doesn't move at the playhead. The child's second key must still follow
+            // the pointer because the drawn marker uses its own motion-path key time.
+            h.state_mut().session.set_time(child_times[0]);
+            h.run_steps(3);
+        }
+        let dot = format!("viewer.motionPath.{}.1", grabbed.0);
+        let from = rect(&h, &dot).center();
+        let to = from + vec2(40.0, -25.0) * z;
+        drag(&mut h, from, to);
+        if grabbed == child {
+            assert!(rect(&h, &dot).center().distance(to) < 2.0, "the grabbed child marker must follow the pointer");
+        }
+        // The parent stays put at the first key. At the second it is rotated and moves and scales
+        // through its expressions. Both child keys must travel by the same comp-space distance.
+        for (start, end) in before.iter().zip(world_positions(&h)) {
+            let d = end - *start;
+            assert!((d.x - 40.0).abs() < 2.0 && (d.y + 25.0).abs() < 2.0, "child key moved by {d:?}, expected (40, -25)");
+        }
+        assert!(h.state_mut().session.undo());
+        assert_eq!(world_positions(&h), before);
+    }
+}
+
+#[test]
+fn pen_tools_insert_a_key_at_the_editable_frame_dot_under_an_animated_parent() {
+    use effectcraft_engine::commands::expr_tools::eval_ctx;
+    use effectcraft_engine::time::Tick;
+
+    let (mut h, child) = box_with_motion_path([500.0, 100.0], 1.0);
+    let parent = layer_id(&h, "Plate");
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setParent", json!({"layers": [child.0], "parent": parent, "compensate": false})).unwrap();
+    for (time, angle) in [(0.0, 0), (1.0, 180), (2.0, 0)] {
+        s.execute("prop.addKey", json!({"layer": parent, "path": "transform/rotation", "time": time, "value": angle})).unwrap();
+    }
+    let comp = s.active_comp().unwrap();
+    let time = comp.frame_rate.snap_nearest(Tick::from_seconds_f64(1.0));
+    let ectx = eval_ctx(s, s.active_comp_id().unwrap(), comp, time);
+    let layer = comp.layer(child).unwrap();
+    let anchor = ectx.v3(layer, layer.transform().unwrap(), "anchor", [0.0; 3]);
+    let world = ectx.world_matrix(layer).apply(anchor.into());
+    // Both child keys have the same parent rotation. The exact midpoint is on the other side
+    // of the parent's anchor from where interpolation between the endpoint transforms puts it.
+    h.run_steps(3);
+    let at = screen(&h, [world.x as f32, world.y as f32]);
+    for tool in [Tool::Pen, Tool::PenAdd] {
+        h.state_mut().ui.tool = tool;
+        h.run_steps(2);
+        click(&mut h, at);
+        let keys = &h.state().session.active_comp().unwrap().layer(child).unwrap().props.prop("transform/position").unwrap().keys;
+        assert_eq!(keys.len(), 3, "{tool:?} should insert a motion-path key");
+        assert_eq!(keys[1].time, time, "{tool:?} should insert at the chosen frame");
+        // Add Vertex commits on release, after that frame's overlays were gathered. The previous
+        // frame can still report the old second key under the same index.
+        let id = format!("viewer.motionPath.{}.1", child.0);
+        let marker = h.state().auto.elements.iter().find(|e| e.id == id).unwrap_or_else(|| panic!("{tool:?} did not draw the new key"));
+        let [x, y, width, height] = marker.rect;
+        let center = pos2(x + width * 0.5, y + height * 0.5);
+        assert!(center.distance(at) < 1.0, "{tool:?} moved the new key from {at:?} to {center:?}");
+        assert!(h.state_mut().session.undo());
+    }
+}
+
+/// #4156: roving keys change their times when the keys around them move. The selected keys still
+/// all move by the drag offset, not the key that sits at an old time.
+#[test]
+fn dragging_selected_motion_path_keys_with_roving_keys_between_moves_every_key() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    let s = &mut h.state_mut().session;
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 1.0, "value": [150, 100, 0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": box_id.0, "path": "transform/position", "time": 3.0, "value": [600, 100, 0]})).unwrap();
+    let uid = s.active_comp().unwrap().layer(box_id).unwrap().props.prop("transform/position").unwrap().uid;
+    let entries: Vec<_> = [1.0, 2.0].iter().map(|t| json!({"layer": box_id.0, "prop": uid, "time": t})).collect();
+    s.execute("keys.select", json!({"keys": entries})).unwrap();
+    s.execute("keys.interpolation", json!({"roving": true})).unwrap();
+    h.run_steps(3);
+    let keys = |h: &Harness<'_, EffectcraftApp>| -> Vec<(f64, [f64; 3])> {
+        let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+        l.props.prop("transform/position").unwrap().keys.iter().map(|k| (k.time.seconds(), k.value.as_vec3())).collect()
+    };
+    let before = keys(&h);
+    assert!((before[1].0 - 1.0).abs() > 0.1, "the roving key was retimed along the path: {before:?}");
+    select_keys_of(&mut h, box_id, &["transform/position"]);
+    // One big pointer step: the key that sits at an old time after the first write is a neighbour.
+    let (from, to) = (screen(&h, [100.0, 100.0]), screen(&h, [100.0, 350.0]));
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.step();
+    h.input_mut().events.push(Event::PointerMoved(to));
+    h.step();
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(2);
+    let after = keys(&h);
+    assert_eq!(after.len(), 4);
+    for (i, (b, a)) in before.iter().zip(&after).enumerate() {
+        assert!((a.1[0] - b.1[0]).abs() < 2.0 && (a.1[1] - b.1[1] - 250.0).abs() < 2.0, "key {i} moved from {:?} to {:?}, not by (0, 250)", b.1, a.1);
+    }
+}
+
+/// #4156: the layers a key drag takes along are no snap targets: a layer edge next to the grabbed
+/// key does not pull the key back and forth while the edge itself moves with the drag.
+#[test]
+fn dragged_along_layers_are_not_snap_targets_of_a_motion_path_key_drag() {
+    let (mut h, box_id) = box_with_motion_path([500.0, 100.0], 1.0);
+    // A 100×100 layer whose left edge, x 102, is 4 px from where the grabbed key is dragged to.
+    let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
+        .as_u64()
+        .unwrap();
+    let s = &mut h.state_mut().session;
+    for t in [0.0, 2.0] {
+        s.execute("prop.addKey", json!({"layer": target, "path": "transform/position", "time": t, "value": [152, 100, 0]})).unwrap();
+    }
+    s.execute("view.snapping", json!({"value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
+    h.run_steps(3);
+    select_keys_of_layers(&mut h, &[box_id, LayerId(target)], &["transform/position"]);
+    let (from, to) = (screen(&h, [100.0, 100.0]), screen(&h, [106.0, 100.0]));
+    hold_drag(&mut h, from, to, Default::default());
+    let l = h.state().session.active_comp().unwrap().layer(box_id).unwrap().clone();
+    let key = l.props.prop("transform/position").unwrap().keys[0].value.as_vec3();
+    assert!((key[0] - 106.0).abs() < 0.5 && (key[1] - 100.0).abs() < 0.5, "the key lands where the pointer is: {key:?}");
 }
 
 /// The first mask path of layer `name`.
@@ -1489,6 +2030,7 @@ fn region_of_interest_resizes_by_its_handles() {
 #[test]
 fn pan_behind_snaps_the_anchor_point() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
@@ -1509,6 +2051,7 @@ fn pan_behind_snaps_the_anchor_point() {
 #[test]
 fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y -3–97: its bottom left corner at (450, 97), 3 px above
     // the anchor point's row. The anchor point (100, 100) sits 10 px above the box's centre, so
@@ -1538,6 +2081,7 @@ fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
 #[test]
 fn pan_behind_snaps_the_anchor_to_its_own_layer() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
@@ -3045,6 +3589,7 @@ fn handle_drags_scale_every_selected_layer() {
 #[test]
 fn handle_drags_snap_to_the_comp_edges() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id.0;
     let scale = |h: &Harness<'_, EffectcraftApp>, id: u64| {
         let l = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap().clone();
@@ -3831,6 +4376,7 @@ fn unselected_null_keeps_its_outline() {
 #[test]
 fn a_handle_drag_only_shows_the_snap_it_took() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // The handle's lever from the anchor point: 2 px in x, 70 px in y, with its corner at (320, 100).
     for (path, value) in [("transform/anchor", json!([78, 10, 0])), ("transform/position", json!([318, 30, 0]))] {

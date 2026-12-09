@@ -11,10 +11,15 @@ pub(super) fn add_mask(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = layer_p(s, p, "layer.addMask")?;
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?.clone();
     let (w, h) = effectcraft_render::source_size(&s.project, &layer);
+    let fit = b_p(p, "fitToLayer").unwrap_or(false);
+    if fit && (!matches!(layer.source, LayerSource::Footage { .. }) || w == 0 || h == 0) {
+        return Err(bad("layer.addMask", "select an image or video layer to fit a mask"));
+    }
     let (w, h) = if w == 0 { (400.0, 300.0) } else { (w as f64, h as f64) };
     let shape = str_p(p, "shape").unwrap_or("rect");
     let r = p.get("rect").and_then(Value::as_array).map(|a| [0, 1, 2, 3].map(|i| a.get(i).and_then(Value::as_f64).unwrap_or(0.0)));
     let (cx, cy, rw, rh) = match r {
+        _ if fit => (w / 2.0, h / 2.0, w, h),
         Some([x, y, rw, rh]) => (x + rw / 2.0, y + rh / 2.0, rw, rh),
         None => (if w > 0.0 { w / 2.0 } else { 0.0 }, h / 2.0, w * 0.6, h * 0.6),
     };

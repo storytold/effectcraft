@@ -28,7 +28,7 @@ fn fxn_div4(a: vec4<f32>, b: vec4<f32>) -> vec4<f32> {
 // util::unpremul: (straight colour, alpha).
 fn fxn_unpremul(p: vec4<f32>) -> vec4<f32> {
     if (p.w > 1e-6) {
-        return vec4<f32>(p.xyz / p.w, p.w);
+        return vec4<f32>(unpremul_rgb(p.xyz, p.w), p.w);
     }
     return vec4<f32>(0.0, 0.0, 0.0, max(p.w, 0.0));
 }
@@ -91,7 +91,13 @@ fn fxn_median_px(o: vec4<f32>, m: vec4<f32>, on_alpha: bool) -> vec4<f32> {
     if (m.w <= 1e-4) {
         return o;
     }
-    return vec4<f32>(min(fxn_div4(m, vec4<f32>(m.w)).xyz, vec3<f32>(1.0)) * o.w, o.w);
+    var straight_rgb: vec3<f32>;
+    if (unpremul_needs_scaling(m.xyz, m.w)) {
+        straight_rgb = unpremul_rgb(m.xyz, m.w);
+    } else {
+        straight_rgb = fxn_div4(m, vec4<f32>(m.w)).xyz;
+    }
+    return vec4<f32>(min(straight_rgb, vec3<f32>(1.0)) * o.w, o.w);
 }
 
 // src = the layer, aux = the median. u[0] = (mode, operate on alpha): 0 Median, 1 Dust &
@@ -174,7 +180,7 @@ fn fxn_edge(@builtin(global_invocation_id) gid: vec3<u32>) {
         o = acc / wsum;
     }
     if (P.u[1].x != 0u && o.w > 0.0) {
-        let l = luminance(o.xyz / o.w);
+        let l = luminance(unpremul_rgb(o.xyz, o.w));
         o = vec4<f32>(vec3<f32>(l * o.w), o.w);
     }
     textureStore(out, p, o);

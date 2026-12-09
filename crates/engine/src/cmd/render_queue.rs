@@ -834,6 +834,13 @@ fn duplicate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn render(s: &mut Session, p: &Value) -> Result<Value> {
     let wait = b_p(p, "wait").unwrap_or(true);
+    // Absent: the engine renders anyway. A value that is not true or false is refused: it must
+    // not read as "allowed".
+    let allow_missing = match p.get("allowMissing") {
+        None => true,
+        Some(Value::Bool(allow)) => *allow,
+        Some(other) => return Err(bad("renderQueue.render", format!("allowMissing is true or false, not {other}"))),
+    };
     // Settings ▸ Project ▸ Auto-Save ▸ Save When Starting Render Queue.
     if s.prefs.auto_save.enabled
         && s.prefs.auto_save.save_on_render_start
@@ -843,7 +850,7 @@ fn render(s: &mut Session, p: &Value) -> Result<Value> {
         log::warn!("{e}");
     }
     let queued: std::collections::HashSet<u64> = s.project.render_queue.iter().filter(|i| i.is_queued()).map(|i| i.id).collect();
-    let ids = s.start_render(wait).map_err(EngineError::Other)?;
+    let ids = s.start_render_with(wait, allow_missing).map_err(EngineError::Other)?;
     // Source refusals fail before the exporter starts. Report them just like encoding
     // failures, so CLI/MCP callers do not mistake a partly refused queue for full success.
     let items: Vec<Value> = s
@@ -861,14 +868,44 @@ fn stop(s: &mut Session, _: &Value) -> Result<Value> {
     Ok(json!({"stopped": s.stop_render()}))
 }
 
-fn list(s: &mut Session, _: &Value) -> Result<Value> {
+fn poll_render_query(s: &mut Session) {
     // The suspended script's frontend applies post-render edits before resuming it. A
     // control inspection must not apply those edits while the undo-group guard is active.
     if s.script_ui.render_host.is_none() {
         s.poll_render();
+    } else {
+        s.drain_remote_render();
     }
+}
+
+fn list(s: &mut Session, _: &Value) -> Result<Value> {
+    poll_render_query(s);
     let items: Vec<Value> = s.project.render_queue.iter().enumerate().map(|(k, i)| item_json(s, i, k)).collect();
     Ok(json!({"items": items, "rendering": s.is_rendering(), "progress": s.render_progress()}))
+}
+
+fn progress(s: &mut Session, _: &Value) -> Result<Value> {
+    poll_render_query(s);
+    if let Some(p) = s.render_progress().filter(|p| !p.finished) {
+        return Ok(json!({
+            "rendering": true,
+            "item": p.current,
+            "compName": p.comp_name,
+            "output": p.output,
+            "framesDone": p.done,
+            "framesTotal": p.total,
+            "percent": p.frame_fraction() * 100.0,
+            "fps": (p.total > 0 && p.done > 0 && p.output_elapsed > 0.0).then(|| p.done as f64 / p.output_elapsed),
+            "elapsed": p.elapsed,
+            "itemElapsed": p.item_elapsed,
+            "remaining": p.remaining,
+            "itemsDone": p.items_done,
+            "itemsTotal": p.items_total,
+        }));
+    }
+    let last =
+        s.last_render_outcome().map(|item| json!({"item": item.id, "status": item.status, "statusLabel": item.status.label(), "renderTime": item.seconds}));
+    Ok(json!({"rendering": false, "lastItem": last}))
 }
 
 fn formats(s: &mut Session, _: &Value) -> Result<Value> {
@@ -1261,9 +1298,18 @@ pub fn specs() -> Vec<CommandSpec> {
             move_item
         ),
         cmd!("renderQueue.duplicate", "Duplicate Render Item", [], None, "{item?|index?}", has_items, duplicate),
-        cmd!("renderQueue.render", "Render", [], None, "{wait?: bool (default true; the UI renders in the background)}", has_queued, render),
+        cmd!(
+            "renderQueue.render",
+            "Render",
+            [],
+            None,
+            "{wait?: bool (default true; the UI renders in the background), allowMissing?: bool (default true; false refuses an item whose footage is missing or unreadable; MCP and the CLI default to false)}",
+            has_queued,
+            render
+        ),
         cmd!("renderQueue.stop", "Stop Rendering", [], None, "{}", rendering, stop),
         query!("renderQueue.list", "Render Queue Items", "{}", list),
+        query!("renderQueue.progress", "Render Queue Progress", "{}", progress),
         query!("renderQueue.templates", "Render Templates", "{}", templates),
         cmd!(
             "renderQueue.saveTemplate",

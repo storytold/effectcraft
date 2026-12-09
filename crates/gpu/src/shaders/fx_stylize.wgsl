@@ -37,7 +37,7 @@ fn fxs_smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 
 // x / a rounded like the CPU's IEEE division (GPU division may be off by an ulp, which flips
 // thresholds on 8 / 16 bpc colours that sit exactly on them): one residual correction.
-fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
+fn fxs_corrected_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
     let q = x / a;
     let r = fma(-q, vec3<f32>(a), x);
     // `q + r / a`, written as an fma so drivers (NVIDIA Vulkan) can't contract it another way
@@ -47,6 +47,15 @@ fn fxs_qdiv(x: vec3<f32>, a: f32) -> vec3<f32> {
         select(corrected.x, unit_div(x.x, a), x.x >= 0.0 && x.x <= a),
         select(corrected.y, unit_div(x.y, a), x.y >= 0.0 && x.y <= a),
         select(corrected.z, unit_div(x.z, a), x.z >= 0.0 && x.z <= a));
+}
+
+fn fxs_qdiv(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+    let scale = unpremul_scale_mask(rgb, a);
+    if (any(scale)) {
+        let ordinary = select(rgb, vec3<f32>(0.0), scale);
+        return restore_scaled_quotients(rgb, a, scale, fxs_corrected_qdiv(ordinary, a));
+    }
+    return fxs_corrected_qdiv(rgb, a);
 }
 
 fn fxs_rem2(i: i32) -> i32 {
@@ -170,7 +179,7 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             textureStore(out, p, vec4<f32>(r * a, a));
         }
         case 5u: {
-            let c = px.xyz / a;
+            let c = unpremul_rgb(px.xyz, a);
             let k = P.f[0].xyz;
             let op = P.u[0].y;
             let o = vec3<f32>(fxs_strobe_op(op, c.x, k.x), fxs_strobe_op(op, c.y, k.y), fxs_strobe_op(op, c.z, k.z));
@@ -219,7 +228,8 @@ fn fxs_point(@builtin(global_invocation_id) gid: vec3<u32>) {
 //    speed); f[1] = (time span, wavelength, height)
 // 12 CC Power Pin, full perspective (distort3::cc_power_pin): f[2..5] = inverse of the
 //    square → quad matrix (rows); f[5] = source rect in layer pixels (x0, y0, w, h);
-//    f[6] = (scale, buffer offset x, y)
+//    f[6] = (scale, buffer offset x, y); f[10] = (min u, min v, max u, max v), including expansion;
+//    f[11] = (forward projective denominator coefficients, perspective).
 
 fn fxs_mesh_d(i: u32, j: u32) -> vec2<f32> {
     let k = (j * P.u[0].y + i) * 2u;
@@ -453,6 +463,11 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             var u = r0.x * x + r0.y * y + r0.z;
             var v = r1.x * x + r1.y * y + r1.z;
             let w = r2.x * x + r2.y * y + r2.z;
+            // In an extended domain, blending must not bring the inverse's back sheet into the source.
+            if (P.f[11].w > 0.0 && w <= 0.0) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
+            }
             if (w != 1.0 && w != 0.0) {
                 u = u / w;
                 v = v / w;
@@ -490,12 +505,23 @@ fn fxs_warp(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The CPU's 1e-9 edge allowance disappears in f32 at 1.0. Allow eight
             // f32 ULPs for the inverse solve so exact quad-edge pixels remain covered.
             let edge = 0.00000095367431640625;
-            if (u < -edge || u > 1.0 + edge || v < -edge || v > 1.0 + edge) {
+            let bounds = P.f[10];
+            if (u < bounds.x - edge || u > bounds.z + edge || v < bounds.y - edge || v > bounds.w + edge) {
                 textureStore(out, p, vec4<f32>(0.0));
                 return;
             }
-            u = clamp(u, 0.0, 1.0);
-            v = clamp(v, 0.0, 1.0);
+            u = clamp(u, bounds.x, bounds.z);
+            v = clamp(v, bounds.y, bounds.w);
+            // The blended source must remain front-facing too; bilinear pinning has no pole.
+            let terms = vec3<f32>(P.f[11].x * u, P.f[11].y * v, P.f[11].z);
+            let forward_w = terms.x + terms.y + terms.z;
+            // The shared rounding allowance makes an ambiguous source plane transparent,
+            // using the same absolute-term scale as the CPU's representable plane dot.
+            let tolerance = P.f[9].z * (abs(terms.x) + abs(terms.y) + abs(terms.z));
+            if (P.f[11].w > 0.0 && forward_w <= tolerance) {
+                textureStore(out, p, vec4<f32>(0.0));
+                return;
+            }
             let rc = P.f[5];
             let lx = rc.x + u * rc.z;
             let ly = rc.y + v * rc.w;
@@ -949,7 +975,7 @@ fn fxs_glow_map(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }

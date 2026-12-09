@@ -139,18 +139,40 @@ pub const CANCELLED: &str = "cancelled";
 pub struct JobState {
     /// Item being rendered.
     pub current: Option<u64>,
+    /// Names from the render snapshot, including the output module currently writing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comp_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output: Option<String>,
     /// Frames done / total of the current item.
     pub done: u64,
     pub total: u64,
     /// Seconds since the job started / since the current item started.
     pub elapsed: f64,
     pub item_elapsed: f64,
-    /// Estimated seconds left for the current item.
+    /// Seconds since the current output module started.
+    #[serde(default)]
+    pub output_elapsed: f64,
+    /// Estimated seconds left for the current output module.
     pub remaining: Option<f64>,
     /// Items rendered so far / items in this job.
     pub items_done: usize,
     pub items_total: usize,
     pub finished: bool,
+}
+
+impl JobState {
+    pub fn frame_fraction(&self) -> f32 {
+        if self.total == 0 { 0.0 } else { (self.done as f32 / self.total as f32).clamp(0.0, 1.0) }
+    }
+}
+
+/// The last item outcome delivered by the render job, including items removed from the queue.
+#[derive(Clone)]
+pub struct LastRenderItem {
+    pub id: u64,
+    pub status: RenderStatus,
+    pub seconds: f64,
 }
 
 /// Per-item status changes from the job thread, applied to the project by `poll_render`.
@@ -170,6 +192,15 @@ pub enum ItemUpdate {
         #[serde(default)]
         timing: Option<RenderTiming>,
     },
+}
+
+impl ItemUpdate {
+    fn outcome(&self) -> Option<LastRenderItem> {
+        match self {
+            Self::Finished { id, status, seconds, .. } => Some(LastRenderItem { id: *id, status: status.clone(), seconds: *seconds }),
+            Self::Started { .. } => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -401,7 +432,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let caches = RunCaches::new(w.cache_budget);
     let _run_end = RunEnd(w.accel.as_deref());
     for (k, modules) in w.items.iter().enumerate() {
-        let Some((item, _)) = modules.first() else { continue };
+        let Some((item, output)) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
             lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
@@ -411,9 +442,14 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         {
             let mut s = lock(&shared.state);
             s.current = Some(item.id);
+            s.comp_name = w.project.item(item.comp).map(|i| i.name.clone());
+            s.output = Some(output.clone());
             s.done = 0;
             s.total = 0;
             s.items_done = k;
+            s.elapsed = t0.elapsed().as_secs_f64();
+            s.item_elapsed = 0.0;
+            s.output_elapsed = 0.0;
             s.remaining = None;
         }
         notify(shared);
@@ -422,8 +458,22 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
         for (mi, (mitem, path)) in modules.iter().enumerate() {
+            let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
             let index = w.project.render_queue.iter().position(|i| i.id == mitem.id).map_or(0, |i| i + 1);
+            if mi != 0 {
+                {
+                    let mut s = lock(&shared.state);
+                    s.output = Some(path.clone());
+                    s.done = 0;
+                    s.total = 0;
+                    s.elapsed = t0.elapsed().as_secs_f64();
+                    s.item_elapsed = t1.elapsed().as_secs_f64();
+                    s.output_elapsed = 0.0;
+                    s.remaining = None;
+                }
+                notify(shared);
+            }
             let job = ExportJob {
                 project: &w.project,
                 footage: w.footage.as_ref(),
@@ -448,7 +498,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                         s.total = total;
                         s.elapsed = t0.elapsed().as_secs_f64();
                         s.item_elapsed = t1.elapsed().as_secs_f64();
-                        s.remaining = (done > 0).then(|| s.item_elapsed / done as f64 * total.saturating_sub(done) as f64);
+                        s.output_elapsed = output_start.elapsed().as_secs_f64();
+                        s.remaining = (done > 0 && total > 0).then(|| s.output_elapsed / done as f64 * total.saturating_sub(done) as f64);
                     }
                     notify(shared);
                     !shared.cancel.load(Ordering::Relaxed)
@@ -480,6 +531,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     let mut s = lock(&shared.state);
     s.items_done = w.items.len();
     s.current = None;
+    s.comp_name = None;
+    s.output = None;
     s.elapsed = t0.elapsed().as_secs_f64();
     s.finished = true;
 }
@@ -591,6 +644,13 @@ impl Session {
         self.render_job.as_ref().map(|j| j.shared.snapshot())
     }
 
+    /// The latest item result, including a terminal update still awaiting application.
+    pub(crate) fn last_render_outcome(&self) -> Option<LastRenderItem> {
+        // Workers enqueue their item outcomes before publishing the finished job snapshot.
+        // Leave those updates pending for poll_render to apply status and post-render edits.
+        self.render_job.as_ref().and_then(|job| lock(&job.shared.updates).iter().rev().find_map(ItemUpdate::outcome)).or_else(|| self.last_render_item.clone())
+    }
+
     /// The (item, resolved output path) of each output of `it`: one per output module and, with
     /// Segment Sequences / Segment Movie Files, per segment. `formats`: the ones that can be
     /// written (`None`: all). Fails with the status the item gets instead.
@@ -633,6 +693,13 @@ impl Session {
     /// the project file. Other existing outputs keep the exporter's usual replacement policy.
     /// `wait`: block until done, otherwise render in the background and poll regularly.
     pub fn start_render(&mut self, wait: bool) -> Result<Vec<u64>, String> {
+        self.start_render_with(wait, true)
+    }
+
+    /// [`Session::start_render`]; without `allow_missing`, an item whose composition uses footage
+    /// that cannot be read (a file that is not there, or one outside the automation read roots)
+    /// is refused too, as it would render without that footage (#4365).
+    pub fn start_render_with(&mut self, wait: bool, allow_missing: bool) -> Result<Vec<u64>, String> {
         let offload = self.offload.clone().filter(|_| !wait);
         let wait = wait || (cfg!(target_arch = "wasm32") && offload.is_none());
         if self.is_rendering() {
@@ -642,7 +709,9 @@ impl Session {
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
         let (mut items, mut problems) = self.queued_outputs(&formats);
-        let refused = self.check_outputs(&items);
+        let replacing = self.check_outputs(&items);
+        let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
+        let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
         if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
@@ -671,7 +740,8 @@ impl Session {
             return Err(match refused.as_slice() {
                 [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
                 [only] => only.reason.clone(),
-                [first, ..] => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
@@ -801,6 +871,7 @@ impl Session {
                         }
                     }
                     ItemUpdate::Finished { id, status, seconds, output, timing } => {
+                        self.last_render_item = u.outcome();
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
                             i.render_time = Some(*seconds);

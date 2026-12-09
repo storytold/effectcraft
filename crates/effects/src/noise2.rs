@@ -387,7 +387,7 @@ pub fn specs() -> Vec<EffectSpec> {
             .into_iter()
             .chain(preview_params())
             .chain([p("compensateForExistingNoise", "Compensate for Existing Noise", num(0.0), pct())])
-            .chain([tweaking, color, application, sampling_params(true), animation, blend_params()].into_iter().flatten())
+            .chain([tweaking, color, application, sampling_params(true, 64.0), animation, blend_params()].into_iter().flatten())
             .collect(),
             match_grain,
         ),

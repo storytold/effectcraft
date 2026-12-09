@@ -78,6 +78,7 @@ pub fn start_rename(ctx: &egui::Context, uid: u64, name: &str) {
 struct EffectHdr<'a> {
     g: &'a PropGroup,
     shown: &'a str,
+    missing: bool,
     r: Rect,
     tw: Rect,
     reset: Rect,
@@ -87,17 +88,35 @@ struct EffectHdr<'a> {
 
 fn paint_header_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Painter, h: &EffectHdr, effect: &str, name_area: Rect) {
     let painter = bp.with_clip_rect(name_area);
-    let name = painter.text(pos2(h.tw.max.x + 6.0, h.r.center().y), Align2::LEFT_CENTER, h.shown, Tokens::semibold(12.0), app.tokens.text);
+    let mut at = pos2(h.tw.max.x + 6.0, h.r.center().y);
+    if h.missing {
+        let mark = painter.text(at, Align2::LEFT_CENTER, "⚠", Tokens::semibold(12.0), app.tokens.warning);
+        app.auto.add(&format!("effectControls.effect.{}.missing", h.g.uid), mark, crate::i18n::tr("Effect not installed"));
+        at.x = mark.max.x + 4.0;
+    }
+    let name = painter.text(at, Align2::LEFT_CENTER, h.shown, Tokens::semibold(12.0), app.tokens.text);
     let visible = name.intersect(name_area);
     if visible.is_positive() {
         app.auto.add(&format!("effectControls.effect.{}.name", h.g.uid), visible, &h.g.name);
     }
-    render_error_mark(app, ui, bp, effect, h.g, pos2(name.max.x + 8.0, h.r.center().y));
+    if !h.missing {
+        render_error_mark(app, ui, bp, effect, h.g, pos2(name.max.x + 8.0, h.r.center().y));
+    }
+}
+
+fn describe_header(response: &egui::Response, header: &EffectHdr<'_>, active: bool) {
+    response.widget_info(|| {
+        let label = if header.missing { crate::i18n::tr_args("{} (effect not installed)", &[&header.shown]) } else { header.shown.to_owned() };
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
+    });
+    if header.missing {
+        response.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
+    }
 }
 
 /// The effect header's name field while renaming: Enter or blur commits, Escape cancels.
 fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut value: String, actions: &mut Actions) {
-    let EffectHdr { g, shown, r, tw, reset, rename_id, layer_id } = *h;
+    let EffectHdr { g, shown, r, tw, reset, rename_id, layer_id, .. } = *h;
     let ctx = ui.ctx().clone();
     let name_rect = Rect::from_min_max(pos2(tw.max.x + 6.0, r.min.y + 2.0), pos2(reset.min.x - 6.0, r.max.y - 2.0));
     // The field opens with the name the header draws (in the interface language), however it
@@ -296,13 +315,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     let comp = app.session.project.comp_arc(cid).unwrap_or_else(|| effectcraft_engine::project::Comp::new(1, 1, Default::default(), Default::default()).into());
     let comp_name = app.session.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let snap_project = app.session.project.clone();
-    let snap_expr = app.session.expr.clone();
+    let display = crate::property_display::PropertyDisplay::new(app, ui, rect, app.session.time());
     let ectx = EvalCtx {
         project: &snap_project,
         comp_id: cid,
         comp: &comp,
-        time: app.session.time(),
-        expr: snap_expr.as_deref(),
+        time: display.time,
+        expr: display.expr(),
         footage: None,
         property_overrides: &[],
         media_overrides: &[],
@@ -373,7 +392,8 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         let rename_id = egui::Id::unique(("ec-rename", g.uid));
         let editing: Option<String> = ctx.data(|d| d.get_temp(rename_id));
         let (reset, name_area) = dropdown_edit_button(app, ui, &editor_cx, g, r, tw, &mut y);
-        let hdr_cx = EffectHdr { g, shown: &shown, r, tw, reset, rename_id, layer_id: layer.id.0 };
+        let missing = effectcraft_engine::effects::find(effect).is_none();
+        let hdr_cx = EffectHdr { g, shown: &shown, missing, r, tw, reset, rename_id, layer_id: layer.id.0 };
         if let Some(value) = editing.as_ref().cloned() {
             rename_field(app, ui, &hdr_cx, value, &mut actions);
         } else {
@@ -395,7 +415,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ctx.data_mut(|d| d.insert_temp(rename_id, shown.clone()));
             ctx.data_mut(|d| d.insert_temp(rename_id.with("start"), true));
         }
-        hresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, active, &shown));
+        describe_header(&hresp, &hdr_cx, active);
         app.auto.add(&format!("effectControls.effect.{}", g.uid), r, &g.name);
         if hresp.clicked() || hresp.drag_started() || hresp.secondary_clicked() {
             let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
