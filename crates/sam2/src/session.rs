@@ -98,8 +98,9 @@ pub enum Backend {
 }
 
 /// The GPU path: kernels for the backbone, the memory attention, the mask decoder and the memory encoder. A frame's
-/// features, its memory and everything in between stay on the GPU. Device failures disable it; budget limits (a
-/// buffer larger than the GPU allows) fall back to the CPU for that call only.
+/// features, its memory and everything in between stay on the GPU. Device failures disable it.
+/// Variable-size steps fall back for the affected call. An encoder buffer limit applies to every
+/// frame of the fixed-size model, so later frames skip the GPU encoder.
 struct GpuParts {
     gpu: Arc<Gpu>,
     encoder: GpuEncoder,
@@ -112,6 +113,8 @@ struct GpuParts {
     current_pos: Buf,
     /// The memory position encoding plus each temporal row, `[4096, 64]`, uploaded on first use.
     memory_pos: Mutex<HashMap<usize, Buf>>,
+    /// Held through encode so two callers cannot repeat the same limit failure.
+    encoder_fits: Mutex<bool>,
     ok: AtomicBool,
     adapter: String,
 }
@@ -278,6 +281,7 @@ impl VideoModel {
             no_memory: gpu.upload(&values(image.no_memory())?),
             current_pos: gpu.upload(&values(&current_pos)?),
             memory_pos: Mutex::default(),
+            encoder_fits: Mutex::new(true),
             ok: AtomicBool::new(true),
             adapter: gpu.adapter_name().to_string(),
             gpu,
@@ -313,16 +317,42 @@ impl VideoModel {
         }
     }
 
+    fn try_gpu_encode<T>(&self, encode: impl FnOnce(&GpuEncoder) -> Result<T>) -> Option<T> {
+        let g = self.gpu_on()?;
+        let mut fits = g.encoder_fits.lock().unwrap_or_else(PoisonError::into_inner);
+        if !*fits || !g.ok.load(Ordering::Relaxed) {
+            return None;
+        }
+        match encode(&g.encoder) {
+            Ok(frame) => Some(frame),
+            Err(Error::Budget(reason)) => {
+                *fits = false;
+                log::info!("SAM 2 fixed-size encoder on the CPU for this model: {reason}");
+                None
+            }
+            Err(e) => {
+                self.gpu_failed("encoding", &e);
+                None
+            }
+        }
+    }
+
+    /// Keep a cached frame after the GPU is disabled only if its CPU copy already exists.
+    pub(crate) fn retain_usable_features(&self, frame: &mut Arc<FrameFeatures>) -> bool {
+        if frame.gpu.is_none() || self.gpu_on().is_some() {
+            return true;
+        }
+        let Some(cpu) = frame.cpu.get().cloned() else { return false };
+        *frame = Arc::new(FrameFeatures { gpu: None, cpu: OnceLock::from(cpu) });
+        true
+    }
+
     /// Encode a normalised `[1, 3, 1024, 1024]` frame: on the GPU if it is working, the features left there, else on the
     /// CPU.
     pub(crate) fn frame_features(&self, pixels: &Tensor) -> Result<FrameFeatures> {
         validate_frame(pixels)?;
-        if let Some(g) = self.gpu_on() {
-            match g.encoder.encode_frame(pixels) {
-                Ok(f) => return Ok(FrameFeatures { gpu: Some(f), cpu: OnceLock::new() }),
-                Err(Error::Budget(reason)) => log::info!("SAM 2 encoding on the CPU for this frame: {reason}"),
-                Err(e) => self.gpu_failed("encoding", &e),
-            }
+        if let Some(f) = self.try_gpu_encode(|encoder| encoder.encode_frame(pixels)) {
+            return Ok(FrameFeatures { gpu: Some(f), cpu: OnceLock::new() });
         }
         let cpu = OnceLock::new();
         let _ = cpu.set(CpuFeatures::from_encoded(self.image.encode(pixels)?)?);
@@ -501,17 +531,11 @@ impl VideoModel {
     /// Encode a normalised `[1, 3, 1024, 1024]` frame on the GPU if it is working, else on the CPU.
     pub fn encode(&self, pixels: &Tensor) -> Result<Encoded> {
         validate_frame(pixels)?;
-        if let Some(g) = self.gpu.as_ref().filter(|g| g.ok.load(Ordering::Relaxed)) {
-            match g.encoder.encode(pixels) {
-                Ok(f) => {
-                    let none = || Tensor::zeros((1, 0, 0, 0), DType::F32, &candle_core::Device::Cpu);
-                    let pos = self.image.vision.neck.position(GRID, GRID)?;
-                    let features = ImageFeatures { features: vec![none()?, none()?, f.low], positions: vec![none()?, none()?, pos] };
-                    return Ok(Encoded { features, high: f.high });
-                }
-                Err(Error::Budget(reason)) => log::info!("SAM 2 encoding on the CPU for this frame: {reason}"),
-                Err(e) => self.gpu_failed("encoding", &e),
-            }
+        if let Some(f) = self.try_gpu_encode(|encoder| encoder.encode(pixels)) {
+            let none = || Tensor::zeros((1, 0, 0, 0), DType::F32, &candle_core::Device::Cpu);
+            let pos = self.image.vision.neck.position(GRID, GRID)?;
+            let features = ImageFeatures { features: vec![none()?, none()?, f.low], positions: vec![none()?, none()?, pos] };
+            return Ok(Encoded { features, high: f.high });
         }
         self.image.encode(pixels)
     }
@@ -712,14 +736,7 @@ impl<'a> VideoTracker<'a> {
         for out in self.objects.values_mut().flat_map(|o| o.cond.values_mut().chain(o.non_cond.values_mut())) {
             out.gpu_memory = None;
         }
-        self.cache.retain_mut(|(_, f)| {
-            if f.gpu.is_none() {
-                return true;
-            }
-            let Some(cpu) = f.cpu.get().cloned() else { return false };
-            *f = Arc::new(FrameFeatures { gpu: None, cpu: OnceLock::from(cpu) });
-            true
-        });
+        self.cache.retain_mut(|(_, f)| self.model.retain_usable_features(f));
     }
 
     fn features(&mut self, frame: usize) -> Result<Arc<FrameFeatures>> {
@@ -1314,6 +1331,9 @@ mod tests {
         t.cache.push_back((0, f.clone()));
         let on_gpu = t.state_bytes();
         assert!(on_gpu > 0, "the GPU copy counts");
+        assert!(model.try_gpu_encode::<()>(|_| Err(Error::Budget("test device buffer limit".into()))).is_none());
+        assert!(model.try_gpu_encode(|_| Ok(())).is_none(), "later encoder calls must skip the same device limit");
+        assert!(model.gpu_on().is_some(), "other GPU work remains available");
         model.cpu_features(&f, || Err(Error::Input("no frame".into()))).unwrap();
         assert_eq!(t.state_bytes(), on_gpu + FEATURE_BYTES, "the CPU copy counts as well");
         model.disable_gpu();

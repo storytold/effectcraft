@@ -105,7 +105,14 @@ impl Sam2Mask {
         }
         let multimask = p.points.len() + 2 * usize::from(p.bbox.is_some()) <= 1;
         // the decoder and the resize to the frame run on the GPU when the frame was encoded there
-        self.model.click(&enc, &p, multimask, (w, h), || preprocess(rgb, w, h))
+        let result = self.model.click(&enc, &p, multimask, (w, h), || preprocess(rgb, w, h));
+        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((_, features)) = last.as_mut()
+            && !self.model.retain_usable_features(features)
+        {
+            *last = None;
+        }
+        result
     }
 }
 
