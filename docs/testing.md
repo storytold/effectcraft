@@ -278,9 +278,11 @@ follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its o
 
 - `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). The table's
   `# glibc <release>` line names the release it was rendered with, and the table applies only
-  under that release. On another glibc the tests check determinism only and print a note; on
-  GitHub Actions (`GITHUB_ACTIONS=true`) a different glibc fails instead, so the gate cannot
-  stop checking when its runner image moves. The gate runs these tests whenever a change can
+  under that release. On another glibc (a contributor's distribution, or another workflow's
+  runner image, such as SonarCloud's coverage run on `ubuntu-latest`) the tests check
+  determinism only and print a note. The gate sets `GOLDEN_GLIBC_STRICT=1` (ci.yml), and there
+  a different glibc fails instead, so the gate cannot stop checking when its runner image
+  moves. The gate runs these tests whenever a change can
   affect `effectcraft-effects` (affected-only, see above) and on every full gate.
 - `macos-aarch64`: checked by the macOS legs after merge.
 

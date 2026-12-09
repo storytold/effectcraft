@@ -140,8 +140,11 @@ jobs:
       # Pull requests and train cars retry a failing test once (nextest profile `ci-retry`, which also
       # writes JUnit); the `flaky-report` job below records every test that passed only on its retry.
       # Main, the nightly run and manual runs keep the default profile: no retries.
+      # GOLDEN_GLIBC_STRICT=1: a Linux golden table pinned with another glibc than the runner's fails
+      # the effects golden tests instead of checking determinism only (docs/testing.md, Golden hashes).
       env: |
         EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
+        GOLDEN_GLIBC_STRICT=1
         ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
       # A maintainer's `test-budget` label accepts a rise of the test budget (docs/testing.md, "Test
       # budget"); the check runs on Linux legs only.
