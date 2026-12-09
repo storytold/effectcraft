@@ -184,3 +184,30 @@ fn a_switched_off_style_arrives_switched_off() {
     assert!(!ds.enabled);
     assert_eq!(v(ds, "opacity"), s(75.0));
 }
+
+#[test]
+fn a_style_in_switch_state_3_arrives_on() {
+    // #4601: a Stroke's (frameFX) switch group in state 3 (bit 1 set next to the eye) still
+    // holds written parameter records and is drawn, so it imports like state 1.
+    let mut bytes = fixture!("977-styles-all-params-changed.aep");
+    let (mut patched, mut at) = (0, 0);
+    let name = b"frameFX/enabled";
+    while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name).map(|i| at + i) {
+        let t = i + bytes[i..].windows(4).position(|w| w == b"tdsb").expect("tdsb");
+        // Only the applied ones (1): an unused style stays 2 and imports nothing.
+        if u32::from_be_bytes(bytes[t + 8..t + 12].try_into().unwrap()) == 1 {
+            bytes[t + 8..t + 12].copy_from_slice(&3u32.to_be_bytes());
+            patched += 1;
+        }
+        at = t + 12;
+    }
+    assert!(patched >= 1, "an applied Stroke switch group");
+    let mut p = Project::default();
+    let none = |_: &str| false;
+    let opts = effectcraft_aep::import::ImportOptions { allow_losses: true, ..effectcraft_aep::import::ImportOptions::new(&none) };
+    let r = effectcraft_aep::import::import(&mut p, &bytes, &opts).expect("import");
+    let (_, c) = comp(&p, &r, "C");
+    let st = style(b(c), "stroke");
+    assert!(st.enabled);
+    assert_eq!(v(st, "size"), s(6.0));
+}

@@ -6,9 +6,11 @@
 //! records, keys and expressions are applied. Global Light Angle / Altitude are one setting per
 //! composition in EffectCraft: they land on the layer's Blending Options and the composition
 //! adopts them afterwards ([`effectcraft_project::styles::sync_comp`]). Not imported, reported:
-//! gradients (`GCst`, not decoded), Pattern Overlay, switch groups in the state 3 (not
-//! sampled; state 0 is a style switched off, 988), keys on popups and
+//! gradients (`GCst`, not decoded), Pattern Overlay, keys on popups and
 //! checkboxes, and styles on layers that take none here (adjustment layers, cameras, lights).
+//! Bit 0 of a switch group's flags is the eye: 0 is a style switched off (988), and 2 is a
+//! style that is not applied. State 3 (bits 0 and 1) is an applied style with the eye on
+//! (#4601: a Stroke imported with written parameter records); it is imported like state 1.
 
 use crate::style_map::{self as sm, StyleConv, StyleParam};
 use crate::{Layer as AepLayer, PropGroup as AepGroup, PropNode, Property as AepProp};
@@ -94,15 +96,14 @@ pub(crate) fn import_layer_styles(layer: &AepLayer<'_, '_>, l: &mut Layer, gl: &
         let PropNode::Group(g) = e.node else { continue };
         let Some(prefix) = e.match_name.strip_suffix("/enabled") else { continue };
         let flags = g.flags();
-        if flags == Some(sm::FLAGS_UNUSED) {
-            continue;
-        }
-        // 1 applied, 0 applied but switched off (988); any other state (3) is not sampled.
+        // Bit 0 is the eye (as on shape items): 1 applied, 0 applied but switched off (988).
+        // 2 is not applied; 3 is applied with the eye on (#4601: bit 1 set too, the group
+        // holds written parameter records), so it is imported like 1.
         let on = match flags {
-            Some(sm::FLAGS_ON) => true,
-            Some(sm::FLAGS_OFF) => false,
-            other => {
-                col.lose_with(LossCategory::LayerStyles, || format!("{what}: style {prefix} in state {} (not sampled), not imported", other.unwrap_or(0)));
+            Some(sm::FLAGS_UNUSED) => continue,
+            Some(f) => f & 1 == 1,
+            None => {
+                col.lose_with(LossCategory::LayerStyles, || format!("{what}: style {prefix} has no switch state, not imported"));
                 continue;
             }
         };
