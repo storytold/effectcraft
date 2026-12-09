@@ -150,7 +150,7 @@ impl Backend {
             for lookup in c.check_command(id, &params)? {
                 let found = match lookup {
                     Lookup::ProjectFile | Lookup::ProjectRead | Lookup::QueueDefault => self.run("project.summary", json!({}))?,
-                    Lookup::RenderOutputs => self.run("renderQueue.list", json!({}))?,
+                    Lookup::RenderOutputs | Lookup::PreviewOverflow => self.run("renderQueue.list", json!({}))?,
                 };
                 c.check_lookup(&lookup, &found)?;
             }
