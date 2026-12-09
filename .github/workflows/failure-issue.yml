@@ -71,8 +71,8 @@ jobs:
             motd.ubuntu.com:443
             api.github.com:443
       - name: Open, update or close the issue for this workflow and branch
-        # Shared with the signer job.
-        run: &issue-script |
+        # The signer job runs a copy of this script: change both together.
+        run: |
           set -euo pipefail
           # Scheduled runs get their own issue: the nightly cold CI run restores no cache, so its failures
           # differ from a warm push run on main.
@@ -166,4 +166,38 @@ jobs:
           RUN_URL: ${{ steps.latest.outputs.run_url }}
           SHA: ${{ steps.latest.outputs.sha }}
           CONCLUSION: ${{ steps.latest.outputs.conclusion }}
-        run: *issue-script
+        # A copy of the track job's script: change both together.
+        run: |
+          set -euo pipefail
+          # Scheduled runs get their own issue: the nightly cold CI run restores no cache, so its failures
+          # differ from a warm push run on main.
+          suffix=""
+          if [ "$EVENT" = schedule ]; then suffix=" (scheduled)"; fi
+          title="$WORKFLOW$suffix is failing on $BRANCH"
+          commit="${SHA:0:7}"
+          # Exact title match among open ci-failure issues.
+          number=$(gh issue list --label ci-failure --state open --limit 100 --json number,title \
+            | jq -r --arg t "$title" '[.[] | select(.title == $t)][0].number // empty')
+
+          if [ "$CONCLUSION" = success ]; then
+            [ -n "$number" ] || exit 0
+            # A superseded run ends in success without testing anything (main CI turn skips every leg),
+            # so only a run where another job succeeded may close the issue.
+            ran=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "success" and (.name | endswith("main CI turn") | not))] | length')
+            [ "$ran" -gt 0 ] || exit 0
+            gh issue comment "$number" --body "Passing again at $commit: $RUN_URL"
+            gh issue close "$number" --reason completed
+            exit 0
+          fi
+
+          if [ "$CONCLUSION" = missed ]; then
+            body=$(printf 'No run started in the last 26 hours.\nLatest run: %s' "${RUN_URL:-none}")
+          else
+            failed=$(gh run view "$RUN_ID" --json jobs --jq '[.jobs[] | select(.conclusion == "failure" or .conclusion == "timed_out") | .name] | join(", ")')
+            body=$(printf 'Run: %s\nCommit: %s\nFailed jobs: %s' "$RUN_URL" "$commit" "${failed:-none listed}")
+          fi
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --body "$body"
+          else
+            gh issue create --title "$title" --label ci-failure --body "$body"
+          fi
