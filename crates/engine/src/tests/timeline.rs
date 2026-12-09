@@ -1739,15 +1739,23 @@ fn convert_expression_to_keyframes_refuses_a_layer_of_millions_of_frames() {
 }
 
 #[test]
-fn convert_expression_to_keyframes_refuses_a_zero_frame_duration() {
+fn convert_expression_to_keyframes_refuses_a_frame_rate_that_is_not_positive() {
     let (mut s, l) = setup();
     s.execute("prop.setExpression", json!({"layer": l, "path": "transform/rotation", "expression": "value"})).unwrap();
-    // A saved frame rate of 0/1 s has a frame duration of 0: the sampling loop never advanced.
+    // A denominator of 0 makes a frame duration of 0: the sampling loop never advanced.
     let cid = s.active_comp_id().unwrap();
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate.den = 0;
-    let e = s.execute("prop.convertExpressionToKeyframes", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
-    assert!(e.contains("frame duration"), "{e}");
-    assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    let num = {
+        let rate = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate;
+        rate.den = 0;
+        rate.num
+    };
+    // the named property, then the selected ones
+    s.execute("prop.select", json!({"layer": l, "path": "transform/rotation"})).unwrap();
+    for params in [json!({"layer": l, "path": "transform/rotation"}), json!({})] {
+        let e = s.execute("prop.convertExpressionToKeyframes", params).unwrap_err().to_string();
+        assert!(e.contains(&format!("frame rate, {num}/0,")), "{e}");
+        assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    }
 }
 
 /// Source Text of text layer `t`, its static value set to `doc` (no keyframes touched).
