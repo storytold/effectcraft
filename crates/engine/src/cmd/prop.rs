@@ -1498,7 +1498,7 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(CMD, "no `path` given and no selected property has an expression"));
         }
         // Every layer is checked before the first is converted: a refusal leaves them all as they were.
-        let step = comp.frame_duration().0;
+        let step = sampling_step(comp);
         for (lid, _) in &sel {
             if let Some(l) = comp.layer(*lid) {
                 check_convertible(step, l)?;
@@ -1518,6 +1518,13 @@ fn convert_expr_to_keys(s: &mut Session, p: &Value) -> Result<Value> {
 /// compositions run to 3 hours, 648,000 frames at 60 fps).
 const MAX_CONVERTED_KEYS: u64 = 1 << 20;
 const _: () = assert!(MAX_CONVERTED_KEYS >= 3 * 3600 * 60);
+
+/// The step Convert Expression to Keyframes samples at: the composition's frame duration, or 0 for
+/// a rate that isn't positive, which craft-time times at its 23.976 fps fallback rather than the
+/// composition's own rate.
+fn sampling_step(comp: &effectcraft_project::Comp) -> i64 {
+    if comp.frame_rate.sane() == comp.frame_rate { comp.frame_duration().0 } else { 0 }
+}
 
 /// One evaluation and one key per frame of the layer: its In and Out points and the composition's
 /// frame duration are saved data, so the step must advance and the count (a partial last frame
@@ -1546,7 +1553,7 @@ fn convert_one_expr(s: &mut Session, cid: ItemId, lid: LayerId, uid: Uid) -> Res
         return Err(bad("prop.convertExpressionToKeyframes", format!("{} can't be animated", pr.name)));
     }
     let fd = comp.frame_duration();
-    check_convertible(fd.0, &layer)?;
+    check_convertible(sampling_step(&comp), &layer)?;
     let mut keys = vec![];
     let mut t = layer.in_point;
     while t < layer.out_point {

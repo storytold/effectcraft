@@ -4,8 +4,8 @@ use craft_color::ColorInfo;
 use craft_frame::VideoFrame;
 use craft_media::{ByteSource, avi};
 use craft_media_source::{MediaError, Result, VideoStreamInfo};
-use craft_time::{FrameRate, Tick};
 use craft_video::raw_video::{self, RawFormat, RawPixels};
+use effectcraft_time::{FrameRate, Tick};
 
 pub(super) struct RawAvi {
     format: RawFormat,

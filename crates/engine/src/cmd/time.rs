@@ -66,13 +66,13 @@ pub fn parse_display_time(s: &Session, comp: &Comp, text: &str, current: i64) ->
                 && !body.starts_with(['+', '-'])
             {
                 let drop_frame = fr.supports_drop_frame() && body.contains(';');
-                let shown = effectcraft_time::parse_timecode(body, fr, drop_frame, current).map_err(|e| e.0)?;
+                let shown = effectcraft_time::parse_timecode_relative(body, fr, drop_frame, current).map_err(|e| e.0)?;
                 return Ok(shown.saturating_neg().saturating_sub(fr.frame_at(comp.display_start)));
             }
             // The Timeline shows non-drop timecode (`:`), so typed `:`/`.` text is read as non-drop
             // too; only explicit `;` fields mean drop-frame (#890).
             let drop_frame = fr.supports_drop_frame() && text.contains(';');
-            let parsed = effectcraft_time::parse_timecode(text, fr, drop_frame, current).map_err(|e| e.0)?;
+            let parsed = effectcraft_time::parse_timecode_relative(text, fr, drop_frame, current).map_err(|e| e.0)?;
             let relative = text.trim().starts_with('+') || text.trim().starts_with('-');
             if relative {
                 Ok(parsed)

@@ -45,7 +45,7 @@ fn apply_settings(c: &mut Comp, p: &Value) {
     if let Some(t) = f_p(p, "startTime") {
         c.display_start = Tick::from_seconds_f64(t);
     } else if let Some(tc) = str_p(p, "startTimecode")
-        && let Ok(f) = effectcraft_time::parse_timecode(tc, c.frame_rate, c.frame_rate.supports_drop_frame(), 0)
+        && let Ok(f) = effectcraft_time::parse_timecode_relative(tc, c.frame_rate, c.frame_rate.supports_drop_frame(), 0)
     {
         c.display_start = c.frame_rate.tick_of(f);
     }
