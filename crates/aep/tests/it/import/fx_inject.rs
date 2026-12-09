@@ -191,7 +191,12 @@ fn sspc(fx: &Fx, template: &Chunk<'_>) -> Chunk<'static> {
     let mut values = vec![Chunk::data(*b"tdsb", 1u32.to_be_bytes().to_vec())];
     for (i, v) in &fx.values {
         values.push(tdmn(&param_name(fx, *i)));
-        values.push(record(template, *v));
+        let mut rec = record(template, *v);
+        // A layer control's value is the chosen layer's id, in a `tdpi` beside the record's header.
+        if let (Some(Def { kind: ParamKind::Layer, .. }), Body::List { children, .. }) = (fx.defs.get(*i - 1), &mut rec.body) {
+            children.push(Chunk::data(*b"tdpi", (*v as u32).to_be_bytes().to_vec()));
+        }
+        values.push(rec);
         if let Some((_, d)) = fx.data.iter().find(|(j, _)| j == i) {
             values.push(Chunk::list(*b"aRbs", vec![Chunk::data(*b"aRbp", d.clone())]));
         }

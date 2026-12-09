@@ -383,6 +383,50 @@ pub const ECHO_OPERATOR: &[&str] = &["Add", "Maximum", "Minimum", "Screen", "Com
 pub const STABILIZE: &[&str] = &["Brightness", "Levels", "Curves"];
 /// IDentifier's Display (`identifier-04` ... `identifier-06`, `1300-thirdparty.aep`).
 pub const IDENTIFIER_DISPLAY: &[&str] = &["Colors", "Luma Matte", "Alpha Matte", "Raw"];
+/// CC Composite's Transfer Mode (`CS Composite-0002`; the fresh default is In front).
+pub const CC_COMPOSITE_TRANSFER: &[&str] = &[
+    "Copy",
+    "Behind",
+    "In front",
+    "(-",
+    "Darken",
+    "Multiply",
+    "Linear Burn",
+    "Color Burn",
+    "Classic Color Burn",
+    "(-",
+    "Add",
+    "Lighten",
+    "Screen",
+    "Linear Dodge",
+    "Color Dodge",
+    "Classic Color Dodge",
+    "(-",
+    "Overlay",
+    "Soft Light",
+    "Hard Light",
+    "Linear Light",
+    "Vivid Light",
+    "Pin Light",
+    "Hard Mix",
+    "(-",
+    "Difference",
+    "Classic Difference",
+    "Exclusion",
+    "(-",
+    "Hue",
+    "Saturation",
+    "Color",
+    "Luminosity",
+    "(-",
+    "Stencil Alpha",
+    "Stencil Luma",
+    "Silhouette Alpha",
+    "Silhouette Luma",
+    "(-",
+    "Add Alpha",
+    "Luminescent Premul",
+];
 
 /// The effects the importer converts.
 pub const EFFECTS: &[EffectMap] = &[
@@ -1135,6 +1179,22 @@ pub const EFFECTS: &[EffectMap] = &[
         ],
         extra: Extra::Identifier,
     },
+    // CC Composite (definitions as After Effects 2026 writes them): 1 Top Layer (None: the
+    // original), 2 Opacity (fixed, valid 100), 3 Transfer Mode, 4 RGB Only (on by default).
+    // Transfer Mode maps by item name, Behind as EffectCraft's In Back (`popup_alias`); 18 of its
+    // 34 modes (Copy, the Burn, Dodge and Light modes, Hard Mix, Classic Difference, Exclusion,
+    // Stencil Luma, Silhouette Alpha / Luma, Add Alpha, Luminescent Premul) have no counterpart in
+    // Source Composite and are reported.
+    fx(
+        "CS Composite",
+        "ec.channel.cccomposite",
+        &[
+            pm(1, K::Layer, "topLayer", Conv::LayerRef { own: false }),
+            pm(2, K::FixedSlider, "opacity", Conv::Plain { valid_max: 100.0 }),
+            pm(3, K::Popup, "compositeOriginal", Conv::Popup { default: 3, items: CC_COMPOSITE_TRANSFER }),
+            pm(4, K::Checkbox, "rgbOnly", Conv::Checkbox),
+        ],
+    ),
     // Layer Control (076, 220, 320, 321): the default is the owning layer, None is unset.
     fx("ADBE Layer Control", "ec.control.layer", &[pm(1, K::Layer, "layer", Conv::LayerRef { own: true })]),
     fx("ADBE Slider Control", "ec.control.slider", &[pm(1, K::FloatSlider, "slider", Conv::Plain { valid_max: 1_000_000.0 })]),
@@ -1190,9 +1250,13 @@ pub(crate) fn popup_keys_match(a: &str, b: &str) -> bool {
 /// project saved by an After Effects set to another UI language never matches them by name and
 /// the parameter falls back to its default (observed on a real "Niveaux" project, French After
 /// Effects 2026 26.0.0x67: Levels' Channel and Clip to Output Black / White). Add an entry only
-/// from a confirmed After Effects label, never a guess at a whole menu's translation.
+/// from a confirmed After Effects label, never a guess at a whole menu's translation. An entry
+/// can also name an English After Effects item EffectCraft calls differently; it applies only
+/// when no option matches the item itself.
 pub fn popup_alias(key: &str) -> Option<&'static str> {
     Some(match key {
+        // CC Composite's Transfer Mode (`CS Composite-0002`): Source Composite calls it In Back.
+        "behind" => "in back",
         // French: Levels' Channel popup (`ADBE Easy Levels2-0001`). "Alpha" is the same word in
         // both languages, so it needs no entry.
         "rvb" => "rgb",

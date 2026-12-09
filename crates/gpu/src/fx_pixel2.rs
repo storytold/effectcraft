@@ -253,8 +253,8 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             p.f[0] = pr.color("highlightColor");
         }
         "ec.channel.cccomposite" => {
-            if matches!(pr.get("topLayer"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
-                // A Top Layer is composited on the CPU.
+            if matches!(pr.get("topLayer"), Some(effectcraft_keyframe::Value::Layer(Some(id))) if *id != effectcraft_project::NO_LAYER) {
+                // A Top Layer is composited on the CPU; an explicit None uses the original, as unset does.
                 return None;
             }
             if let Some(source) = ctx.env.host.and_then(|h| h.original()) {
