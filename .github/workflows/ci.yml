@@ -97,7 +97,6 @@ jobs:
         crates/render/@(src/*|build.rs|Cargo.toml)
         crates/segment/@(src/*|build.rs|Cargo.toml)
         crates/text/@(src/*|build.rs|Cargo.toml)
-        crates/time/@(src/*|build.rs|Cargo.toml)
         crates/track/@(src/*|build.rs|Cargo.toml)
 
   gate:
