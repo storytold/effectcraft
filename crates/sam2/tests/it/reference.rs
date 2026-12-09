@@ -256,13 +256,12 @@ fn check_video_tracking(backend: effectcraft_sam2::session::Backend) {
     use effectcraft_sam2::prompt::Prompt;
     use effectcraft_sam2::session::{Cancel, Direction, ObjectId, VideoModel, VideoTracker};
     let Some((w, r)) = load_video() else { return };
-    let model = std::sync::Arc::new(match VideoModel::load_with(&w, backend) {
-        Ok(m) => m,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return;
-        }
-    });
+    // the GPU is decided first (a refused adapter skips, a missing one fails under the variable); then any
+    // load error is a failure
+    if backend == effectcraft_sam2::session::Backend::Gpu && shared_gpu().is_none() {
+        return;
+    }
+    let model = std::sync::Arc::new(VideoModel::load_with(&w, backend).unwrap());
     let clip = r.get("clip.pixel_values").unwrap().clone();
     let mut tracker = VideoTracker::new(model, Box::new(Clip(clip))).unwrap();
     let obj = ObjectId(1);
@@ -640,6 +639,23 @@ fn the_tracker_stops_at_its_budget() {
     assert!(matches!(r, Err(Error::Budget(_))), "{r:?}");
 }
 
+/// The shared GPU device, or `None` (the test skips). With `EFFECTCRAFT_REQUIRE_GPU=1` a missing adapter or
+/// device (`Gpu::shared`'s "no GPU adapter" / "no GPU device") fails the test; an adapter SAM 2 refuses (a
+/// software one, as CI's lavapipe) still skips, since SAM 2 runs on the CPU there.
+fn shared_gpu() -> Option<std::sync::Arc<effectcraft_sam2::gpu::Gpu>> {
+    match effectcraft_sam2::gpu::Gpu::shared() {
+        Ok(g) => Some(g),
+        Err(e) => {
+            let missing = ["no GPU adapter", "no GPU device"].iter().any(|m| e.to_string().contains(m));
+            if missing && std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") {
+                panic!("EFFECTCRAFT_REQUIRE_GPU=1 but there is no GPU: {e}");
+            }
+            eprintln!("skipped: {e}");
+            None
+        }
+    }
+}
+
 /// The GPU encoder (wgpu kernels, any vendor) against the CPU path and PyTorch on the same image. The two
 /// float implementations differ by accumulation order and the GPU's erf (1.5e-7), compounded through 12
 /// blocks. Measured (RX 7900 GRE, 2026-10-15): 6.8e-6 against PyTorch, 1.2e-5 against the CPU path.
@@ -647,16 +663,10 @@ const GPU_TOL: f32 = 1e-4;
 
 #[test]
 fn gpu_encoder_matches_the_cpu_path_and_pytorch() {
-    use effectcraft_sam2::gpu::{Gpu, encoder::GpuEncoder};
+    use effectcraft_sam2::gpu::encoder::GpuEncoder;
     use effectcraft_sam2::model::ImageModel;
     let Some((w, r)) = load() else { return };
-    let gpu = match Gpu::shared() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return;
-        }
-    };
+    let Some(gpu) = shared_gpu() else { return };
     eprintln!("GPU: {}", gpu.adapter_name());
     let model = ImageModel::load(&w).unwrap();
     let pixels = r.get("input.pixel_values").unwrap();
@@ -686,15 +696,9 @@ const GPU_ATTN_TOL: f32 = 1e-3;
 
 #[test]
 fn gpu_memory_attention_matches_pytorch() {
-    use effectcraft_sam2::gpu::{Gpu, memattn::GpuMemoryAttention};
+    use effectcraft_sam2::gpu::memattn::GpuMemoryAttention;
     let Some((w, r)) = load_video() else { return };
-    let gpu = match Gpu::shared() {
-        Ok(g) => g,
-        Err(e) => {
-            eprintln!("skipped: {e}");
-            return;
-        }
-    };
+    let Some(gpu) = shared_gpu() else { return };
     let att = GpuMemoryAttention::load(gpu, &w).unwrap();
     let get = |k: &str| r.get(k).unwrap().squeeze(1).unwrap();
     let pointers = r.get("mem.attn.num_pointers").unwrap().to_vec1::<f32>().unwrap()[0] as usize;
@@ -733,11 +737,10 @@ fn switching_the_gpu_off_mid_clip_keeps_the_tracking_right() {
     use effectcraft_sam2::prompt::Prompt;
     use effectcraft_sam2::session::{Backend, Cancel, Direction, ObjectId, VideoModel, VideoTracker};
     let Some((w, r)) = load_video() else { return };
-    let Ok(model) = VideoModel::load_with(&w, Backend::Gpu) else {
-        eprintln!("skipped: no GPU");
+    if shared_gpu().is_none() {
         return;
-    };
-    let model = std::sync::Arc::new(model);
+    }
+    let model = std::sync::Arc::new(VideoModel::load_with(&w, Backend::Gpu).unwrap());
     assert_ne!(model.device_name(), "CPU");
     let mut t = VideoTracker::new(model.clone(), Box::new(Clip(r.get("clip.pixel_values").unwrap().clone()))).unwrap();
     t.prompt(2, ObjectId(1), &Prompt { points: vec![([416.0, 512.0], true)], bbox: None }).unwrap();
@@ -757,12 +760,9 @@ fn switching_the_gpu_off_mid_clip_keeps_the_tracking_right() {
 /// path matches PyTorch to 3.5e-6; the GPU is held to the same output.
 #[test]
 fn gpu_memory_encoder_matches_the_cpu_one() {
-    use effectcraft_sam2::gpu::{Gpu, memenc::GpuMemoryEncoder};
+    use effectcraft_sam2::gpu::memenc::GpuMemoryEncoder;
     let Some((w, r)) = load_video() else { return };
-    let Ok(gpu) = Gpu::shared() else {
-        eprintln!("skipped: no GPU");
-        return;
-    };
+    let Some(gpu) = shared_gpu() else { return };
     let cpu = effectcraft_sam2::memory::MemoryEncoder::load(&w).unwrap();
     let enc = GpuMemoryEncoder::load(gpu, &w).unwrap();
     let (features, mask) = (r.get("mem.enc.vision_features").unwrap(), r.get("mem.enc.masks").unwrap());

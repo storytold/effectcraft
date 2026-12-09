@@ -68,6 +68,12 @@ Commands (CLI, MCP, control channel):
   background, from the current time on, until it is cached or the budget is full. On by default,
   as in After Effects, so the first playback of a comp left alone for a second is already cached
 - `previews.fastPreviews`: Fast Previews (Draft 3D, Faster Effects)
+- `previews.freezePropertyValuesDuringPlayback`: Freeze Property Values During Playback. Off
+  by default. Holds the Timeline, Properties, Effect Controls and Essential Graphics readouts during preview;
+  active controls remain live, and stopping or editing the project refreshes them. The viewer,
+  expressions used for rendering and engine commands keep their normal time. Project panel
+  composition thumbnails automatically hold their last image during video preview and catch up
+  after stopping, independently of this preference.
 - `appearance.appearanceMode`: Appearance Mode (`auto` / `dark` / `light`). `auto` (Sync with System) follows the operating system's light or dark appearance while the app runs: on Linux the desktop app reads the XDG desktop portal (`org.freedesktop.appearance` `color-scheme`) once and then listens for its `SettingChanged` signal on a worker thread, repainting only when the value changes (nothing polls); `gsettings` runs at most once at start-up, by absolute path, when the portal gives no answer. Elsewhere it uses what the window system reports. With no answer it shows the dark theme. New installs stay `dark`; Sync with System is opt-in. The Tools bar's appearance button (a monitor, sun or moon) cycles Sync with System, Light and Dark (`view.theme.toggle`, Next Appearance Mode).
 - `appearance.darkTheme`: Dark Theme (`dark` / `darker`), shown in dark appearance
 - `appearance.lightTheme`: Light Theme (`light`), shown in light appearance. Settings ▸ Appearance shows the mode above a light and a dark theme card, each with a preview of the EffectCraft window in that theme.
@@ -77,6 +83,9 @@ Commands (CLI, MCP, control channel):
 - `appearance.uiScale`: UI Scale, the size of the whole interface (any whole percentage from
   75 to 200, on top of the display's own scaling), dragged or typed; it applies as soon as it is
   dragged or entered
+- `appearance.quickApplyAtPointer`: Open Quick Apply Near the Pointer. Off by default. When enabled,
+  Edit ▸ Quick Apply opens a compact search bar just above the pointer. Type to see matches, use Up
+  and Down to select, and press Enter to apply the selected result or Escape to close the bar.
 - `appearance.useLabelColorForHandles`: Use Label Color for Layer Handles and Paths
 - `grids.gridColor`: Color
 - `grids.gridSpacing`: Gridline Every
@@ -94,7 +103,14 @@ Commands (CLI, MCP, control channel):
   frames the Render Queue renders on the GPU at once. Auto measures the GPU memory after the
   job's first GPU frame and fits up to 3 frames into the GPU memory cap (by default a
   conservative 3 GiB on a discrete card, less when its memory is known, 2 GiB on an integrated
-  one; `EFFECTCRAFT_GPU_MEMCAP_MB` sets it), keeping room for the upload cache to fill. It
+  one; `EFFECTCRAFT_GPU_MEMCAP_MB` sets it), keeping room for the upload cache to fill (the
+  textures of uploaded layers: 1.5 GiB, or three eighths of the card's memory where it is
+  known: on Linux with amdgpu, on Windows, and on NVIDIA cards through `nvidia-smi`; the
+  default cap grows with it, never above
+  three quarters of the card, and a cap above 0 set with `EFFECTCRAFT_GPU_MEMCAP_MB` can only
+  lower the default budget: to at most the larger of half that cap and 1.5 GiB, so a smaller
+  default, like the 768 MiB of a 2 GiB card, stays; `EFFECTCRAFT_GPU_UPLOAD_MB` sets the budget
+  in whole MiB, 0 = default, and a budget set there is kept). It
   renders one frame at a time where the memory can't be measured (Metal, WebGPU, GL, or the
   cap turned off) and once frames have had to wait for memory. The render log names the count.
   `EFFECTCRAFT_GPU_INFLIGHT` overrides it. CPU renders have no such setting. A job on GPU
@@ -111,6 +127,14 @@ Commands (CLI, MCP, control channel):
   names it and why). `EFFECTCRAFT_RQ_RENDERER` set to `gpu` or `cpu` skips it and renders on
   that compositor; `auto` (the default) measures. A queue item's later output modules reuse its
   first one's choice, and Software Rendering projects always render on the CPU.
+  When a job ends, the log target `effectcraft_export` gets one timing line, and the render log
+  gets it as a `Timing:` line when its Log setting writes a log for that outcome (under the
+  default Errors Only, failed jobs only; a failed job's line says how long it ran and what ran
+  before it stopped): the wall time, the busy time of rendering, the encoder and writing the file
+  (the stages overlap, so they are not a sum), the compositor chosen at the start and why (with
+  the attached GPU adapter), how many frames fell back to the CPU when the GPU became unavailable
+  later, the encoder and its settings, and frames per second ([#3713](https://github.com/storytold/effectcraft/issues/3713)).
+  `effectcraft-cli render --json` returns it as `timing` and `timingSummary`.
 - `threeD.defaultRenderer`: Default 3D Renderer
 - `labels.N.name` / `labels.N.color`: the 16 label names and colours, used by the Label menu,
   the timeline, project panel, render queue and viewer handles
@@ -136,7 +160,6 @@ Commands (CLI, MCP, control channel):
 - `appearance.useLabelColorForTabs`: Composition / Timeline tabs show the comp's label colour,
   Effect Controls / Properties the layer's
 - `appearance.cycleMaskColors`: new masks cycle through the mask colours (off: all the first)
-- `appearance.useGradients`: soft gradient on panel tab strips
 - `appearance.inWindowMenuBarMac`: on macOS, draw the menu bar inside the window instead of the
   native menu bar
 - `grids.gridStyle`, `grids.guideStyle`: lines, dashed lines or dots (grid, proportional grid,
@@ -236,13 +259,13 @@ Commands (CLI, MCP, control channel):
 - `threeD.extendedViewer`: 3D layers reaching beyond the comp frame are outlined on the
   pasteboard
 - `threeD.realtimeShadows`: draft (Fast Previews) renders keep 3D shadows
-- `scripting.allowScriptsWriteFiles`: the scripting file / network gate (and `File.execute()`)
-- `scripting.warnExecutingFiles`: `File.execute()` asks before opening a file
-- `scripting.editorFontSize`, `scripting.syntaxHighlighting`, `scripting.lineNumbers`,
-  `scripting.autoComplete` (Tab accepts), `scripting.bracketMatching`, `scripting.wordWrap`:
-  the Timeline's expression editor
-- `scripting.errorBanner`: a banner along the bottom of the Composition panel names the first
-  failing expression (click: reveal it)
+- `scripting.allowScriptsWriteFiles` (off): the scripting file / network gate, including `File.execute()`.
+- `scripting.warnExecutingFiles` (on): `File.execute()` asks before opening a file.
+- `scripting.editorFontSize` (13 pt), `scripting.syntaxHighlighting` (on), `scripting.lineNumbers` (on),
+  `scripting.autoComplete` (on, Tab accepts), `scripting.bracketMatching` (on), and `scripting.wordWrap` (off)
+  control the Timeline's expression editor.
+- `scripting.errorBanner` (on) shows an error message with the property, layer and composition names along the bottom of the Composition panel. Click the message to reveal the expression in the Timeline.
+  Click the banner to reveal it.
 - `roto.model` (Settings ▸ Roto Brush): the segmentation model Roto Brush 2.0 / 3.0 use,
   `classical` (built in) or `mobilesam` (once installed). The page lists every registered model
   with its authors, licence, size, source and status, with Download, Install from File… and
@@ -261,7 +284,7 @@ step with the schema.
   web; there is no pure-Rust way to open the system colour panels.
 - `composition.hardwareAcceleratePanels`: the Composition, Layer and Footage panels are always
   drawn by the GPU (egui on wgpu).
-- `scripting.enableJsDebugger`: the JavaScript engine has no step debugger; script errors report
+- `scripting.enableJsDebugger` (off): the JavaScript engine has no step debugger; script errors report
   their file and line in the Script Console.
 
 Effect Controls uses compact, fixed 20 pt parameter rows, as After Effects does: each group level is indented beneath its effect, sibling names and values align, and a gap separates effects. The timeline keeps its fixed 19 pt rows. Both follow the whole-interface UI Scale.
@@ -304,6 +327,11 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
   Untitled projects go to the custom folder, or to `EffectCraft Auto-Save` in the config directory.
 - Every project and auto-save write is atomic: a temporary file is written and flushed, then
   renamed over the target, so a crash mid-write leaves the previous file intact.
+- The desktop app watches the open project file (1 s while the window is in front, 5 s otherwise).
+  A save by another process reloads the project into the running session once it has no unsaved
+  changes or active render; otherwise the status line asks for File ▸ Revert. Auto-save keeps
+  writing its recovery copies while such a change is pending: they go to their own files, so a
+  crash still has the local work and the external edit is never overwritten.
 - While the app runs, `session.lock` in the config directory records the open project and its
   latest auto-save. A clean quit removes it. If it is still there at the next launch, the app
   offers to open the latest auto-save (Settings ▸ Startup & Repair can turn this off).

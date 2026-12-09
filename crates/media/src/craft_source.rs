@@ -1,41 +1,35 @@
-//! ISO-BMFF (MP4/MOV/M4A) and Matroska/WebM (MKV/MKA/WebM) media-reader routes backed by
-//! `craft-media`, `craft-video`, `craft-audio`, and `craft-media-source`.
+//! ISO-BMFF (MP4/MOV/M4A), Matroska/WebM (MKV/MKA/WebM), MXF, AVI, MPEG-TS/PS, YUV4MPEG2 and
+//! standalone audio media-reader routes backed by `craft-media`, `craft-video`, `craft-audio`, and
+//! `craft-media-source`.
 //!
 //! Preserves sync-sample backward seek, B-frame reordering, cooperative cancellation, VUI +
 //! container colour resolution, draft mode for reduced-resolution playback, and bounded worker
 //! threads, while falling back to `filmcraft-codecs` for unsupported codecs or audio streams.
 //!
 //! ## Route Matrix (`crates/media`)
-//! - **ISO-BMFF (`MP4`/`MOV`/`M4A`, video+audio & audio-only)**:
-//!   - Shared (`craft-media::isobmff` + `craft-video` + `craft-audio`): `H264`, `Hevc`, `Av1`,
-//!     `Vp9`, `Vp8`, `ProRes` (coded alpha via `craft_video::prores::probe`, #3999), `Dnxhd`,
-//!     `Mpeg2Video`, and strictly admitted video-only `Apv` MP4;
-//!     audio `Aac`, `Alac`, `Flac`, `Opus`, `Ac3`, `Mp3`/`Mp2`/`Mp1`.
-//!   - Fallback (`filmcraft-codecs`): `Mjpeg`, `Mpeg4Video`, `Ffv1`, other `Apv`, or unsupported audio.
-//! - **Matroska / WebM (`MKV`/`MKA`/`WebM`, video+audio & audio-only)**:
-//!   - Shared (`craft-media::matroska` + `craft-video` + `craft-audio`): `H264`, `Hevc`, `Av1`,
-//!     `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video`; audio `Aac`, `Alac`, `Flac`, `Opus`, `Ac3`,
-//!     `Mp3`/`Mp2`/`Mp1` (with `CodecDelay` + `SeekPreRoll` timing).
-//!   - Fallback (`filmcraft-codecs`): `alpha_mode == 1` (`BlockAdditional` alpha), unreadable/zlib
-//!     encodings, `Mjpeg`/`Ffv1`/`Theora`/`Apv`, or unsupported audio (`Vorbis`/`Pcm`).
-//! - **MXF (`MXF`, video+audio & audio-only OP1a/OP-Atom)**:
-//!   - Shared (`craft-media::mxf` + `craft-video` + `MxfFile::read_pcm`): `H264`, `Hevc`, `Av1`,
-//!     `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video`; sound `Pcm` and `Aes3` (D-10).
-//!   - Fallback (`filmcraft-codecs`): compressed MXF sound or unsupported video codecs.
-//! - **AVI / MPEG-TS / MPEG-PS**:
-//!   - Shared (`craft-media::avi`, `craft-media::mpegts` + `craft-video` + `craft-audio`):
-//!     `H264`, `Hevc`, `Mpeg2Video`, `Av1`, `Vp9`, `Vp8`, `ProRes`, `Dnxhd`; audio `Aac`,
-//!     `Ac3`/`Eac3`, `Mp3`/`Mp2`/`Mp1`, `Pcm`. AVI also accepts complete 24/32-bit `BI_RGB` streams.
-//!   - Fallback (`filmcraft-codecs`): unsupported codecs (`Mjpeg`, `Mpeg4Video`, `Ffv1`, `Theora`,
-//!     `Apv`, other raw AVI layouts) or unsupported audio.
-//! - **Other containers & standalone audio**:
-//!   - Shared (`craft_audio::Decoder` with `decode-native`): standalone `WAV`, `AIFF`, `MP3`/`MP2`/`MP1`,
-//!     `AAC` (ADTS), `AC-3`, and `Ogg` (`Opus`). Bounded standalone FLAC uses the shared native
-//!     FLAC decoder and the same resampling policy.
-//!   - Fallback (`filmcraft-codecs`): `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
-//!     readers decline.
+//! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
+//! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
+//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
+//! sends the whole file to `filmcraft-codecs`.
+//! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
+//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
+//! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
+//!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, or declined audio
+//!   (for example `Vorbis`).
+//! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
+//!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
+//! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
+//!   Fallback: other codecs (`Mjpeg`, `Mpeg4Video`, `Theora`, `Apv`), other raw AVI layouts, or
+//!   declined audio.
+//! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
+//!   (for example a frame above the shared media buffer limit).
+//! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
+//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus`); bounded FLAC uses the shared
+//!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
+//!   readers decline.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use craft_audio::{AudioBuffer, TrackDecoder as AudioTrackDecoder};
 use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
@@ -47,6 +41,7 @@ use craft_media::matroska::{self, MkvFile};
 use craft_media::mpegts;
 use craft_media::mxf::{self, MxfFile, SoundFormat};
 use craft_media::{ByteSource, CodecId, CodecParams};
+use craft_media_source::cancel::cancelled;
 use craft_media_source::{
     AudioStreamInfo, FrameRequest, MAX_AUDIO_STREAMS, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedBytes, SharedSource, VideoStreamInfo,
 };
@@ -63,7 +58,10 @@ mod standalone_flac;
 const MAX_WORKERS: usize = 8;
 
 /// Maximum decoded frames retained in the per-source GOP window cache.
-const MAX_CACHED_FRAMES: usize = 32;
+const MAX_CACHED_FRAMES: usize = 256;
+/// Maximum decoded bytes retained in the per-source GOP window cache. A typical 1080p GOP fits;
+/// the cap bounds 4K or alpha-heavy sources.
+const MAX_CACHED_BYTES: usize = 384 << 20;
 
 /// Maximum audio lookahead packets inspected when initializing `craft_audio::TrackDecoder`.
 const AUDIO_LOOKAHEAD: usize = 8;
@@ -83,6 +81,78 @@ const ISOBMFF_IDENTITY_MATRIX: [i32; 9] = [0x10000, 0, 0, 0, 0x10000, 0, 0, 0, 0
 
 fn worker_cap() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS)
+}
+
+/// Process-wide counters for the shared decoder routes, added to the FilmCraft counters by
+/// [`crate::gop_stats`].
+pub(crate) mod stats {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use filmcraft_codecs::GopStats;
+
+    static HITS: AtomicU64 = AtomicU64::new(0);
+    static MISSES: AtomicU64 = AtomicU64::new(0);
+    static SEEKS: AtomicU64 = AtomicU64::new(0);
+    static DECODED: AtomicU64 = AtomicU64::new(0);
+    static EVICTED: AtomicU64 = AtomicU64::new(0);
+    static DECODE_NS: AtomicU64 = AtomicU64::new(0);
+    static DRAFT: AtomicU64 = AtomicU64::new(0);
+    static FRAMES: AtomicU64 = AtomicU64::new(0);
+
+    pub(crate) fn hit() {
+        HITS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn miss() {
+        MISSES.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn seek() {
+        SEEKS.fetch_add(1, Ordering::Relaxed);
+    }
+    pub(crate) fn decoded(n: u64) {
+        DECODED.fetch_add(n, Ordering::Relaxed);
+    }
+    pub(crate) fn evicted(n: u64) {
+        EVICTED.fetch_add(n, Ordering::Relaxed);
+    }
+    pub(crate) fn draft(n: u64) {
+        DRAFT.fetch_add(n, Ordering::Relaxed);
+    }
+    pub(crate) fn frames(n: u64) {
+        FRAMES.fetch_add(n, Ordering::Relaxed);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) type Timer = std::time::Instant;
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) type Timer = ();
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn timer() -> Timer {
+        std::time::Instant::now()
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn timer() -> Timer {}
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn add_decode_time(start: Timer) {
+        DECODE_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    }
+    #[cfg(target_arch = "wasm32")]
+    pub(crate) fn add_decode_time(_: Timer) {}
+
+    pub(crate) fn snapshot() -> GopStats {
+        GopStats {
+            hits: HITS.load(Ordering::Relaxed),
+            misses: MISSES.load(Ordering::Relaxed),
+            seeks: SEEKS.load(Ordering::Relaxed),
+            decoded: DECODED.load(Ordering::Relaxed),
+            evicted: EVICTED.load(Ordering::Relaxed),
+            decode_ns: DECODE_NS.load(Ordering::Relaxed),
+            skipped: 0,
+            draft: DRAFT.load(Ordering::Relaxed),
+            frames: FRAMES.load(Ordering::Relaxed),
+        }
+    }
 }
 
 fn prores_has_alpha(packet_size: u32, read: impl FnOnce() -> Option<Vec<u8>>) -> Option<bool> {
@@ -137,6 +207,9 @@ pub(crate) fn open_reader(name: &str, head: &[u8], reader: &SharedBytes) -> Opti
     if let Some(fmt) = mpegts::sniff(usual_head) {
         return open_mpeg(name, fmt, reader.clone());
     }
+    if craft_media_source::y4m::sniff(usual_head) {
+        return open_y4m(name, reader.clone());
+    }
     if let Some(source) = standalone_flac::open_reader(name, usual_head, reader) {
         return Some(Ok(source));
     }
@@ -160,6 +233,9 @@ pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSo
     if let Some(fmt) = mpegts::sniff(&bytes) {
         return open_mpeg(name, fmt, Arc::new(bytes));
     }
+    if craft_media_source::y4m::sniff(&bytes) {
+        return open_y4m(name, Arc::new(bytes));
+    }
     if let Some(source) = standalone_flac::open_bytes(name, &bytes) {
         return Some(Ok(source));
     }
@@ -172,6 +248,16 @@ pub(crate) fn open_bytes(name: &str, bytes: Arc<[u8]>) -> Option<Result<SharedSo
     #[cfg(not(any(unix, windows)))]
     {
         None
+    }
+}
+
+/// Open a YUV4MPEG2 stream through the shared indexed source. A stream the shared source reports
+/// as unsupported keeps the FilmCraft route, so a file that opened before still opens.
+fn open_y4m(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
+    match craft_media_source::y4m::Y4mSource::open(name, source) {
+        Ok(y4m) => Some(Ok(Arc::new(y4m))),
+        Err(MediaError::Unsupported(_)) => None,
+        Err(e) => Some(Err(e)),
     }
 }
 
@@ -495,7 +581,7 @@ impl AudioStarts {
         // rounded or laced packets. A first discontinuous seek may still have to
         // index the unread suffix; normal open and sequential decode never do this.
         while let Some(idx) = self.pending.as_ref().map(|prefix| prefix.len) {
-            if filmcraft_media::cancel::cancelled() {
+            if cancelled() {
                 return Err(MediaError::Cancelled);
             }
             // Do not commit a guessed duration after an I/O error; the next
@@ -598,7 +684,7 @@ fn compute_audio_starts(container: &ContainerFile, track_idx: usize, codec: Code
             let den = i128::from(s.rate.max(1));
             let scale = i128::from(s.scale.max(1));
             if s.sample_size > 0 {
-                let mut acc = 0i64;
+                let mut acc = delayed_avi_pcm_start(s).map_or(0, |(start, _)| start);
                 return AudioStarts::complete(
                     s.chunks
                         .iter()
@@ -905,6 +991,12 @@ fn simple_mp4_apv_profile(file: &Mp4File, track: &isobmff::Track) -> Option<craf
 }
 
 fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
+    open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
+}
+
+/// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
+/// for threaded playback or deterministic reordering; production passes [`worker_cap`].
+fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
     let file = isobmff::open(source.clone()).ok()?;
     let video_idx = file.tracks.iter().position(|t| t.kind == isobmff::TrackKind::Video && !t.samples.is_empty() && !t.entries.is_empty() && t.timescale > 0);
     let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
@@ -972,7 +1064,7 @@ fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>>
             let bitrate = video_track.entries.first().and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
             (video_params.codec.name().to_string(), String::new(), bitrate)
         };
-        let video_decoder = match TrackDecoder::with_options(&video_params, TrackDecoderOptions { threads: Some(worker_cap()), draft: false }) {
+        let video_decoder = match TrackDecoder::with_options(&video_params, TrackDecoderOptions { threads: Some(workers), draft: false }) {
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
@@ -1389,6 +1481,33 @@ fn default_video_info(width: u32, height: u32, frame_rate: FrameRate, codec: &Co
     }
 }
 
+/// A byte-timed PCM stream uses one indexed unit per interleaved sample frame.
+/// Convert its stream-clock start to native samples before counting those units.
+fn delayed_avi_pcm_start(stream: &avi::Stream) -> Option<(i64, u32)> {
+    if stream.start == 0 || stream.scale == 0 || stream.rate == 0 {
+        return None;
+    }
+    let wave = stream.audio.as_ref()?;
+    if !matches!((wave.format_tag, wave.bits_per_sample), (1, 8 | 16 | 24 | 32) | (3, 32 | 64)) {
+        return None;
+    }
+    let (sample_rate, channels) = filmcraft_media::bounded_audio_dimensions(wave.sample_rate, u32::from(wave.channels)).ok()?;
+    let packed = u32::from(wave.bits_per_sample.div_ceil(8)) * channels;
+    // The shared decoder consumes packed PCM. Keep the prior route when the
+    // indexed sample size or block padding implies a different packet clock.
+    if stream.sample_size != packed || u32::from(wave.block_align) > packed {
+        return None;
+    }
+    let start = i128::from(stream.start) * i128::from(stream.scale) * i128::from(sample_rate) / i128::from(stream.rate);
+    Some((i64::try_from(start).ok()?, sample_rate))
+}
+
+fn delayed_avi_pcm_end(stream: &avi::Stream) -> Option<Tick> {
+    let (start, sample_rate) = delayed_avi_pcm_start(stream)?;
+    let end = stream.chunks.iter().fold(start, |frames, chunk| frames.saturating_add(i64::from(chunk.size / stream.sample_size)));
+    Some(Tick::from_units(end, i64::from(sample_rate)))
+}
+
 fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     let file = avi::open(&*source).ok()?;
     let video_idx = file.streams.iter().position(|s| s.kind == avi::StreamKind::Video && !s.chunks.is_empty() && s.rate > 0 && s.scale > 0);
@@ -1403,22 +1522,25 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     if video_idx.is_none() && audio_candidates.is_empty() {
         return None;
     }
+    let delayed_audio_end = audio_candidates.iter().filter_map(|&(idx, _, _, _)| delayed_avi_pcm_end(&file.streams[idx])).max().unwrap_or(Tick::ZERO);
 
     if let Some(idx) = video_idx
         && let Some(raw) = RawAvi::new(&file.streams[idx])
     {
-        // Shared AVI audio positions are relative to the first chunk. Keep the
-        // legacy path for a track with a separate stream start.
-        if audio_candidates.iter().any(|&(audio, _, _, _)| file.streams[audio].start != 0) {
+        if audio_candidates.iter().any(|&(audio, _, _, _)| {
+            let stream = &file.streams[audio];
+            stream.start != 0 && delayed_avi_pcm_start(stream).is_none()
+        }) {
             return None;
         }
         let duration = audio_candidates
             .iter()
+            .filter(|&&(audio, _, _, _)| file.streams[audio].start == 0)
             .map(|&(audio, _, _, _)| {
                 let s = &file.streams[audio];
                 Tick::from_units(i64::from(s.length).saturating_mul(i64::from(s.scale.max(1))), i64::from(s.rate.max(1)))
             })
-            .fold(raw.duration(file.streams[idx].chunks.len()), Tick::max);
+            .fold(raw.duration(file.streams[idx].chunks.len()).max(delayed_audio_end), Tick::max);
         let video = ContainerVideoPart { track_idx: idx, info: raw.info(&file.streams[idx]), state: Mutex::new(VideoState::RawAvi(raw)) };
         return finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), Some(video), duration, audio_candidates);
     }
@@ -1452,6 +1574,7 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
     } else {
         let duration = audio_candidates
             .iter()
+            .filter(|&&(idx, _, _, _)| delayed_avi_pcm_start(&file.streams[idx]).is_none())
             .map(|(idx, _, params, _)| {
                 let s = &file.streams[*idx];
                 let units = if params.codec == CodecId::Pcm && s.sample_size > 0 {
@@ -1467,7 +1590,7 @@ fn open_avi(name: &str, source: SharedBytes) -> Option<Result<SharedSource>> {
         (None, duration)
     };
 
-    finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration, audio_candidates)
+    finish_container_source(name, "avi", source, ContainerFile::Avi(Box::new(file)), video, duration.max(delayed_audio_end), audio_candidates)
 }
 
 fn estimate_mpeg_frame_rate_pts(pts: impl IntoIterator<Item = i64>) -> FrameRate {
@@ -1589,8 +1712,24 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
 }
 struct CachedFrame {
     pts: i64,
+    /// Whether this picture was decoded in draft mode, as the decoder reports it. Reference
+    /// pictures stay full-quality even when the decoder is in draft mode.
     draft: bool,
     frame: Arc<VideoFrame>,
+}
+
+impl CachedFrame {
+    /// Whether this picture can answer a request: a draft request accepts a full-quality
+    /// picture too, but a full-quality request never accepts a draft one.
+    fn serves(&self, want_draft: bool) -> bool {
+        want_draft || !self.draft
+    }
+}
+
+/// The cached picture at `pts` that best answers a request: a full-quality one if there is
+/// one, otherwise a draft one when the request accepts it.
+fn cached_picture(decoded: &[CachedFrame], pts: i64, want_draft: bool) -> Option<&CachedFrame> {
+    decoded.iter().find(|c| c.pts == pts && !c.draft).or_else(|| decoded.iter().find(|c| c.pts == pts && want_draft))
 }
 
 enum VideoState {
@@ -1600,7 +1739,16 @@ enum VideoState {
 
 impl VideoState {
     fn packet(decoder: TrackDecoder) -> Mutex<Self> {
-        Mutex::new(Self::Packet(PacketVideoState { decoder, next_decode_idx: 0, gop_start_idx: 0, flushed: false, decoded: Vec::new() }))
+        Mutex::new(Self::Packet(PacketVideoState {
+            decoder,
+            next_decode_idx: 0,
+            gop_start_idx: 0,
+            emitted_max_pts: None,
+            draft_change: None,
+            flushed: false,
+            decoded: Vec::new(),
+            cached_bytes: 0,
+        }))
     }
 }
 
@@ -1608,8 +1756,38 @@ struct PacketVideoState {
     decoder: TrackDecoder,
     next_decode_idx: usize,
     gop_start_idx: usize,
+    /// Highest presentation timestamp the decoder has emitted, in track units. Pictures with
+    /// later timestamps may still be in flight inside a frame-threaded decoder.
+    emitted_max_pts: Option<i64>,
+    /// The sample index at which the decoder last changed draft mode, and the new mode.
+    /// Pictures fed before it may still be in flight in the old mode, even if the request that
+    /// changed the mode returned early (cancelled or failed).
+    draft_change: Option<(usize, bool)>,
     flushed: bool,
     decoded: Vec<CachedFrame>,
+    /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
+    /// the total without re-measuring every cached frame.
+    cached_bytes: usize,
+}
+
+/// Run one ProRes packet's bands on the dedicated decode pool when it exists. That pool runs
+/// codec parallel work and never lets a worker wait for a picture, so band jobs cannot be
+/// starved by frame jobs holding the `VideoState` lock this decode holds (#4028). Without the
+/// pool, decode serially on this thread.
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_prores_pooled<R>(decode: impl FnOnce(&prores::DecodeOptions) -> R + Send) -> R
+where
+    R: Send,
+{
+    match crate::pool::decode_threads() {
+        Some(pool) => pool.install(|| decode(&prores::DecodeOptions { threads: true, ..Default::default() })),
+        None => decode(&prores::DecodeOptions { threads: false, ..Default::default() }),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn decode_prores_pooled<R>(decode: impl FnOnce(&prores::DecodeOptions) -> R) -> R {
+    decode(&prores::DecodeOptions { threads: false, ..Default::default() })
 }
 
 fn decode_track_packet(
@@ -1617,19 +1795,25 @@ fn decode_track_packet(
     is_isobmff: bool,
     packet: &[u8],
     pts: i64,
-    decode_prores: impl FnOnce(&[u8], &prores::DecodeOptions) -> prores::Result<prores::Frame>,
+    decode_prores: impl FnOnce(&[u8], &prores::DecodeOptions) -> prores::Result<prores::Frame> + Send,
 ) -> std::result::Result<Vec<DecodedVideoFrame>, VideoError> {
     if !is_isobmff || decoder.codec() != CodecId::ProRes {
         return decoder.decode(packet, pts);
     }
-    // The caller holds this source's VideoState lock. Do not let a ProRes band
-    // job yield to another request for the same source on the decode Rayon pool.
-    // ProRes packets carry a complete picture: TrackDecoder's ProRes arm adds
-    // the PTS to this same conversion and has no draft, reset or reorder work.
-    let options = prores::DecodeOptions { threads: false, ..Default::default() };
-    let mut frame = DecodedVideoFrame::try_from(decode_prores(packet, &options)?)?;
+    // ProRes packets carry a complete picture: TrackDecoder's ProRes arm adds the PTS to this
+    // same conversion and has no draft, reset or reorder work. The bands run on the decode pool
+    // so their workers are never global-pool threads that a frame job waits on.
+    let decoded = decode_prores_pooled(|options| decode_prores(packet, options))?;
+    let mut frame = DecodedVideoFrame::try_from(decoded)?;
     frame.pts = Some(pts);
     Ok(vec![frame])
+}
+
+fn video_decode_error(error: VideoError) -> MediaError {
+    match error {
+        VideoError::Unsupported(detail) => MediaError::Unsupported(detail),
+        other => MediaError::Decode(other.to_string()),
+    }
 }
 
 struct AudioTrackState {
@@ -1696,7 +1880,10 @@ fn apv_cache_fits_pair(a: usize, b: usize) -> bool {
 impl ApvFrameCache {
     fn get(&self, pts: i64) -> Option<Arc<VideoFrame>> {
         let entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        entries.iter().find(|entry| entry.pts == pts).map(|entry| entry.frame.clone())
+        entries.iter().find(|entry| entry.pts == pts).map(|entry| {
+            stats::hit();
+            entry.frame.clone()
+        })
     }
 
     fn get_or_decode(&self, pts: i64, decode: impl FnOnce() -> Result<VideoFrame>) -> Result<Arc<VideoFrame>> {
@@ -1709,12 +1896,19 @@ impl ApvFrameCache {
         if let Some(frame) = self.get(pts) {
             return Ok(frame);
         }
+        stats::miss();
+        let started = stats::timer();
         let frame = Arc::new(decode()?);
+        stats::add_decode_time(started);
+        stats::decoded(1);
+        stats::frames(1);
         let mut entries = self.entries.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if entries.len() == 2 {
             entries.remove(0);
+            stats::evicted(1);
         }
         if entries.first().is_some_and(|other| !apv_cache_fits_pair(other.frame.byte_size(), frame.byte_size())) {
+            stats::evicted(entries.len() as u64);
             entries.clear();
         }
         // Like Film, keep the current frame even if it alone exceeds the cache ceiling.
@@ -1775,7 +1969,6 @@ impl MediaSource for CraftMediaSource {
             return self.apv_frame(track, video_idx, cache, req.time);
         }
         let (target_idx, target_pts) = self.file.target_sample(video_idx, req.time).ok_or_else(|| MediaError::Decode("no video samples".into()))?;
-        let want_draft = req.scale < 0.99;
 
         let mut state = video_mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = match &mut *state {
@@ -1785,9 +1978,15 @@ impl MediaSource for CraftMediaSource {
                 return raw.frame(file, &*self.source, video_idx, target_idx);
             }
         };
-        if let Some(hit) = state.decoded.iter().find(|c| c.pts == target_pts && c.draft == want_draft) {
+        // Only these codecs change what they output in draft mode; the others would just
+        // reset and clear their cache for the same full-quality picture.
+        let supports_draft = matches!(state.decoder.codec(), CodecId::H264 | CodecId::Hevc | CodecId::Vp9 | CodecId::Av1);
+        let want_draft = req.scale < 0.99 && supports_draft;
+        if let Some(hit) = cached_picture(&state.decoded, target_pts, want_draft) {
+            stats::hit();
             return Ok(hit.frame.clone());
         }
+        stats::miss();
 
         // A scan cannot identify AVI keyframes, but each nonempty ProRes chunk is
         // an independent picture. Do not read an earlier, possibly damaged chunk.
@@ -1796,51 +1995,74 @@ impl MediaSource for CraftMediaSource {
         let draft_changed = state.decoder.draft() != want_draft;
         if draft_changed {
             state.decoder.set_draft(want_draft);
+            state.draft_change = Some((state.next_decode_idx, want_draft));
         }
-        // Backward seek, jump to a later GOP, or draft/full-quality mode switch: reset decoder to
-        // the target sync sample so full-quality frames never reuse draft-decoded references.
-        if draft_changed || target_idx < state.next_decode_idx || sync_idx > state.gop_start_idx {
-            state.decoder.reset().map_err(|e| MediaError::Decode(e.to_string()))?;
+        // A target at or before the highest emitted PTS was already decoded: its frame is no
+        // longer cached, so this is a backward seek. A target whose GOP starts before the
+        // decoder's current one is also behind it. A target in a later GOP whose keyframe has
+        // not been fed is a forward jump. A target the decoder has already been fed but not yet
+        // emitted is still in flight (a frame-threaded decoder holds pictures ahead of its
+        // output): keep feeding it instead of resetting.
+        let target_passed = state.emitted_max_pts.is_some_and(|max| target_pts <= max);
+        let before_gop = sync_idx < state.gop_start_idx;
+        let jump_ahead = sync_idx > state.gop_start_idx && sync_idx >= state.next_decode_idx;
+        // A full-quality request for a picture fed before the last switch to full may still be in
+        // flight as draft: restart so it is decoded at full quality. Use the recorded switch, not
+        // `draft_changed`: the request that changed the mode may have returned early (cancelled or
+        // failed) and left those draft pictures in flight. A draft request accepts them.
+        let mode_changed_in_flight =
+            !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
+        if mode_changed_in_flight || target_passed || before_gop || jump_ahead {
+            stats::seek();
+            stats::evicted(state.decoded.len() as u64);
+            state.decoder.reset().map_err(video_decode_error)?;
             state.decoded.clear();
+            state.cached_bytes = 0;
             state.next_decode_idx = sync_idx;
             state.gop_start_idx = sync_idx;
+            state.emitted_max_pts = None;
+            state.draft_change = None;
             state.flushed = false;
         }
 
         let sample_count = self.file.sample_count(video_idx);
         let is_isobmff = matches!(&self.file, ContainerFile::Isobmff(_));
-        while !state.decoded.iter().any(|c| c.pts >= target_pts && c.draft == want_draft) {
-            if filmcraft_media::cancel::cancelled() {
+        while !state.decoded.iter().any(|c| c.pts >= target_pts && c.serves(want_draft)) {
+            if cancelled() {
                 return Err(MediaError::Cancelled);
             }
             if state.next_decode_idx < sample_count {
                 let idx = state.next_decode_idx;
                 let pts = self.file.sample_pts(video_idx, idx);
                 let pkt = self.file.read_sample(&*self.source, video_idx, idx)?;
-                let frames =
-                    decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(|e| MediaError::Decode(e.to_string()))?;
+                let started = stats::timer();
+                let frames = decode_track_packet(&mut state.decoder, is_isobmff, &pkt, pts, prores::decode_frame_with).map_err(video_decode_error)?;
+                stats::add_decode_time(started);
+                stats::decoded(1);
                 state.next_decode_idx = idx + 1;
-                push_decoded(&mut state.decoded, frames, want_draft, self.presentation, &self.file, video_idx)?;
+                push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)?;
             } else if !state.flushed {
-                let frames = state.decoder.flush().map_err(|e| MediaError::Decode(e.to_string()))?;
+                let started = stats::timer();
+                let frames = state.decoder.flush().map_err(video_decode_error)?;
+                stats::add_decode_time(started);
                 state.flushed = true;
-                push_decoded(&mut state.decoded, frames, want_draft, self.presentation, &self.file, video_idx)?;
+                push_decoded(state, frames, target_pts, want_draft, self.presentation, &self.file, video_idx)?;
                 break;
             } else {
                 break;
             }
         }
 
-        if let Some(exact) = state.decoded.iter().find(|c| c.pts == target_pts && c.draft == want_draft) {
+        if let Some(exact) = cached_picture(&state.decoded, target_pts, want_draft) {
             return Ok(exact.frame.clone());
         }
         // Fallback: latest decoded frame at or before target_pts, or earliest available.
         let best = state
             .decoded
             .iter()
-            .filter(|c| c.draft == want_draft && c.pts <= target_pts)
+            .filter(|c| c.serves(want_draft) && c.pts <= target_pts)
             .max_by_key(|c| c.pts)
-            .or_else(|| state.decoded.iter().find(|c| c.draft == want_draft))
+            .or_else(|| state.decoded.iter().find(|c| c.serves(want_draft)))
             .ok_or_else(|| MediaError::Decode("video decoder produced no frame".into()))?;
         Ok(best.frame.clone())
     }
@@ -1904,7 +2126,7 @@ impl MediaSource for CraftMediaSource {
                 channels
             }
             AudioBackend::MxfPcm { presented_start, presented_len } => {
-                if filmcraft_media::cancel::cancelled() {
+                if cancelled() {
                     return Err(MediaError::Cancelled);
                 }
                 let ContainerFile::Mxf(mxf_file) = &self.file else {
@@ -2077,7 +2299,7 @@ fn decode_standalone_range(native_rate: u32, channels_count: usize, state: &mut 
     }
 
     while state.decoded_pos + state.buf.first().map_or(0, Vec::len) as i64 <= end {
-        if filmcraft_media::cancel::cancelled() {
+        if cancelled() {
             return Err(MediaError::Cancelled);
         }
         let Some(block) = state.decoder.next_block().map_err(|e| MediaError::Decode(e.to_string()))? else {
@@ -2223,7 +2445,7 @@ fn decode_audio_range(
 
     let sample_count = file.sample_count(track_idx);
     while state.next_sample < sample_count {
-        if filmcraft_media::cancel::cancelled() {
+        if cancelled() {
             return Err(MediaError::Cancelled);
         }
         let idx = state.next_sample;
@@ -2277,24 +2499,44 @@ fn decode_audio_range(
 }
 
 fn push_decoded(
-    cache: &mut Vec<CachedFrame>,
+    state: &mut PacketVideoState,
     frames: Vec<DecodedVideoFrame>,
-    draft: bool,
+    target_pts: i64,
+    want_draft: bool,
     presentation: FramePresentation,
     file: &ContainerFile,
     track_idx: usize,
 ) -> Result<()> {
     for vf in frames {
+        let picture_draft = vf.draft;
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick)?);
-        cache.push(CachedFrame { pts, draft, frame });
+        state.emitted_max_pts = Some(state.emitted_max_pts.map_or(pts, |max| max.max(pts)));
+        stats::frames(1);
+        if picture_draft {
+            stats::draft(1);
+        }
+        state.cached_bytes = state.cached_bytes.saturating_add(frame.byte_size());
+        state.decoded.push(CachedFrame { pts, draft: picture_draft, frame });
     }
-    if cache.len() > MAX_CACHED_FRAMES {
-        let excess = cache.len() - MAX_CACHED_FRAMES;
-        cache.drain(..excess);
-    }
+    let evicted = trim_decoded(&mut state.decoded, &mut state.cached_bytes, MAX_CACHED_FRAMES, MAX_CACHED_BYTES, target_pts, want_draft);
+    stats::evicted(evicted);
     Ok(())
+}
+
+/// Evict decoded pictures over `max_frames` or `max_bytes`, never the picture that answers the
+/// request. A frame-threaded decoder or a flush can return a batch larger than the byte limit;
+/// evicting from the front would otherwise drop the requested picture before it is selected.
+fn trim_decoded(decoded: &mut Vec<CachedFrame>, cached_bytes: &mut usize, max_frames: usize, max_bytes: usize, target_pts: i64, want_draft: bool) -> u64 {
+    let mut evicted = 0;
+    while decoded.len() > max_frames || (*cached_bytes > max_bytes && decoded.len() > 1) {
+        let Some(index) = decoded.iter().position(|c| !(c.pts == target_pts && c.serves(want_draft))) else { break };
+        let removed = decoded.remove(index);
+        *cached_bytes = cached_bytes.saturating_sub(removed.frame.byte_size());
+        evicted += 1;
+    }
+    evicted
 }
 
 #[cfg(test)]
@@ -2302,6 +2544,31 @@ mod rgb8_tests;
 
 #[cfg(test)]
 mod wide_rgb_tests;
+
+/// One immutable table per transfer and RGB depth (9 through 16 bits), shared by all sources.
+/// The hot path needs only a lookup. Build fallibly before publication so a failed allocation
+/// leaves the slot available for the next frame.
+fn wide_rgb_transfer_table(bit_depth: u8, curve: Transfer) -> Result<&'static [f32]> {
+    static TABLES: [[OnceLock<Vec<f32>>; 8]; 5] = [const { [const { OnceLock::new() }; 8] }; 5];
+    let curve_index = match curve {
+        Transfer::Bt709 => 0,
+        Transfer::Srgb => 1,
+        Transfer::Linear => 2,
+        Transfer::Pq => 3,
+        Transfer::Hlg => 4,
+    };
+    // The wide RGB branch has already checked the depth.
+    let slot = &TABLES[curve_index][usize::from(bit_depth - 9)];
+    if let Some(table) = slot.get() {
+        return Ok(table);
+    }
+
+    let max_code = (1usize << bit_depth) - 1;
+    let mut table = Vec::new();
+    table.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
+    table.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, curve)));
+    Ok(slot.get_or_init(|| table))
+}
 
 fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: Tick) -> Result<VideoFrame> {
     let FramePresentation { container_color, par: default_par, rotation, aperture } = presentation;
@@ -2357,12 +2624,8 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let b = plane_u16(b, luma)?;
             let alpha_max = alpha.as_ref().map_or(1, |a| ((1u32 << a.bit_depth()) - 1) as u16);
             let alpha = alpha.map(|a| plane_u16(a, luma)).transpose()?.into_iter().flatten().chain(std::iter::repeat(alpha_max));
-            // One transfer lookup per code avoids evaluating the curve per pixel and keeps
-            // every decoded code distinct, including at 16 bits.
-            let max_code = (1usize << bit_depth) - 1;
-            let mut transfer = Vec::new();
-            transfer.try_reserve_exact(max_code + 1).map_err(|_| MediaError::Decode("could not allocate the RGB transfer table".into()))?;
-            transfer.extend((0..=max_code).map(|code| craft_color::to_linear(code as f32 / max_code as f32, color.transfer)));
+            let transfer = wide_rgb_transfer_table(bit_depth, color.transfer)?;
+            let max_code = transfer.len() - 1;
             let linear = |value: u16| transfer[usize::from(value).min(max_code)];
             let mut rgba = Vec::new();
             rgba.try_reserve_exact(samples).map_err(|_| MediaError::Decode("could not allocate the RGB picture".into()))?;
@@ -2822,6 +3085,15 @@ mod raw_avi_tests;
 mod tests {
     use super::*;
 
+    /// A decoder's "unsupported" stays unsupported; anything else is a decode failure.
+    #[test]
+    fn video_decode_errors_keep_unsupported_apart() {
+        assert!(matches!(video_decode_error(VideoError::Unsupported("H.264: 4:2:2".into())), MediaError::Unsupported(s) if s == "H.264: 4:2:2"));
+        assert!(
+            matches!(video_decode_error(VideoError::Malformed("VP9: bad header".into())), MediaError::Decode(s) if s == "malformed video: VP9: bad header")
+        );
+    }
+
     // One 20 ms mono packet from craft-audio's generated tone.opus test fixture.
     // Re-mux it into ordinary small audio-only files without an external encoder.
     const OPUS_TONE: &[u8] = b"\x78\x82\x01\xB7\x6C\x7E\x40\xE6\x00\x00\x0A\xBE\x9A\xA7\xBE\xFF\xB6\x85\xD7\x0A\x71\xE0\xDD\
@@ -2918,6 +3190,20 @@ mod tests {
         let offsets = track.samples.iter().map(|s| s.offset).collect::<Vec<_>>();
         let params = track.codec_params();
         OpusFixture { bytes, file: ContainerFile::Matroska(Box::new(file)), offsets, params, delay: OPUS_CODEC_DELAY_NS as u64 }
+    }
+
+    #[test]
+    fn trim_decoded_keeps_the_requested_picture_over_the_byte_limit() {
+        let frame = |pts| CachedFrame { pts, draft: false, frame: Arc::new(VideoFrame::rgba8(2, 2, vec![0; 16]).expect("frame")) };
+        let mut decoded = vec![frame(0), frame(1), frame(2), frame(3)];
+        let mut bytes: usize = decoded.iter().map(|c| c.frame.byte_size()).sum();
+        assert_eq!(bytes, 64);
+        // One decoder batch larger than the cap, with the requested picture first.
+        let evicted = trim_decoded(&mut decoded, &mut bytes, 256, 32, 0, false);
+        assert_eq!(evicted, 2);
+        assert_eq!(decoded.iter().map(|c| c.pts).collect::<Vec<_>>(), vec![0, 3]);
+        assert_eq!(bytes, 32);
+        assert!(decoded.iter().any(|c| c.pts == 0), "the requested picture stays cached");
     }
 
     #[test]
@@ -3051,6 +3337,82 @@ mod tests {
             }
             assert_eq!(new_alpha.as_deref(), alpha[i].as_ref());
             assert_eq!(new_alpha.as_deref(), old_alpha.as_deref());
+        }
+    }
+
+    /// Two distinct self-generated pictures of `colour` (`W4 H2`), 16-bit little-endian above 8 bits.
+    fn generated_y4m(colour: &str, bits: u8, planes: usize, chroma_len: usize) -> Arc<[u8]> {
+        let mut out = format!("YUV4MPEG2 W4 H2 F25:1 Ip A2:1 C{colour} XCOLORRANGE=FULL\n").into_bytes();
+        for frame in 0..2u16 {
+            out.extend_from_slice(b"FRAME\n");
+            for plane in 0..planes {
+                let len = if plane == 0 || plane == 3 { 8 } else { chroma_len };
+                for i in 0..len as u16 {
+                    let v = (frame * 97 + plane as u16 * 31 + i * 13) % (1 << bits.min(10));
+                    if bits > 8 {
+                        out.extend_from_slice(&v.to_le_bytes());
+                    } else {
+                        out.push(v as u8);
+                    }
+                }
+            }
+        }
+        out.into()
+    }
+
+    #[test]
+    fn y4m_import_uses_the_shared_source_with_film_parity() {
+        use crate::stream::{DecodedFrame, MediaSource as Opened};
+
+        fn planes(frame: DecodedFrame) -> (Vec<Vec<u16>>, Option<Vec<u16>>, u32) {
+            let wide = |p: &[u8]| p.iter().map(|&v| u16::from(v)).collect::<Vec<_>>();
+            match frame {
+                DecodedFrame::Craft(f) => match &f.data {
+                    PixelData::Yuv8 { planes, alpha, .. } => (planes.iter().map(|p| wide(p)).collect(), alpha.as_ref().map(|a| wide(a)), 8u32),
+                    PixelData::Yuv16 { planes, alpha, bits, .. } => (planes.iter().map(|p| p.to_vec()).collect(), alpha.as_ref().map(|a| a.to_vec()), *bits),
+                    _ => panic!("shared Y4M frame is planar YUV"),
+                },
+                DecodedFrame::Film(f) => match &f.data {
+                    filmcraft_frame::PixelData::Yuv8 { planes, alpha, .. } => (planes.iter().map(|p| wide(p)).collect(), alpha.as_ref().map(|a| wide(a)), 8u32),
+                    filmcraft_frame::PixelData::Yuv16 { planes, alpha, bits, .. } => {
+                        (planes.iter().map(|p| p.to_vec()).collect(), alpha.as_ref().map(|a| a.to_vec()), *bits)
+                    }
+                    _ => panic!("legacy Y4M frame is planar YUV"),
+                },
+            }
+        }
+
+        let step = craft_time::TICKS_PER_SECOND / 25;
+        for (colour, bits, plane_count, chroma_len) in
+            [("420jpeg", 8, 3, 2), ("444alpha", 8, 4, 8), ("mono", 8, 1, 0), ("420p10", 10, 3, 2), ("422p12", 12, 3, 4)]
+        {
+            let bytes = generated_y4m(colour, bits, plane_count, chroma_len);
+            let path = "generated.y4m";
+            let shared = crate::stream::open_bytes(path, bytes.clone()).unwrap();
+            assert!(matches!(shared, Opened::Craft(_)), "{colour}: Y4M must use the shared source");
+            let direct = filmcraft_codecs::open_bytes(path, bytes.clone()).unwrap();
+            let old = crate::probe::footage_from_info(path, direct.info());
+            let film = Opened::Film(direct);
+            let footage = crate::probe_bytes(path, bytes.clone()).unwrap();
+            assert_eq!((footage.width, footage.height), (4, 2), "{colour}");
+            assert_eq!(footage.frame_rate, old.frame_rate, "{colour}");
+            assert_eq!(footage.duration, old.duration, "{colour}");
+            assert_eq!(footage.duration.0, step * 2, "{colour}");
+            assert_eq!(footage.pixel_aspect, old.pixel_aspect, "{colour}");
+            assert_eq!(footage.alpha, old.alpha, "{colour}");
+            assert_eq!(footage.color_profile, old.color_profile, "{colour}");
+            assert_eq!(footage.codec, old.codec, "{colour}");
+            let mut seen = Vec::new();
+            for at in [step, 0, step - 1, step, 0] {
+                let time = effectcraft_time::Tick(at);
+                let new = planes(shared.video_frame(time, 1.0).unwrap());
+                let legacy = planes(film.video_frame(time, 1.0).unwrap());
+                assert_eq!(new, legacy, "{colour} at {at}");
+                assert_eq!(new.2, u32::from(bits), "{colour}");
+                assert_eq!(new.1.is_some(), colour == "444alpha", "{colour}");
+                seen.push(new.0);
+            }
+            assert_ne!(seen[0], seen[1], "{colour}: the two pictures differ");
         }
     }
 
@@ -3272,12 +3634,6 @@ mod tests {
             let start = (lead + 151 * OPUS_FRAME + OPUS_GAP) as i64 - delay_frames;
             assert_opus_first_cold_seek_and_retry(&file, &source, params, delay, &expected_positions, laced, start);
         }
-    }
-
-    #[test]
-    fn worker_cap_is_bounded() {
-        let cap = worker_cap();
-        assert!((1..=MAX_WORKERS).contains(&cap), "cap={cap}");
     }
 
     /// Generated AAC permits unequal track/sample clocks, unlike the MOV writer's PCM tracks.
@@ -3987,7 +4343,7 @@ mod tests {
     }
 
     #[test]
-    fn shared_prores_mov_uses_serial_packets_with_edited_frame_and_alpha_parity() {
+    fn shared_prores_mov_uses_the_decode_pool_with_edited_frame_and_alpha_parity() {
         use isobmff::{Brand, Edit, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
 
         let mut encoder = prores::Encoder::new(prores::Profile::P4444, 64, 48);
@@ -4019,15 +4375,23 @@ mod tests {
         assert!(source.info().video.as_ref().expect("video").has_alpha);
 
         let mut decoder = TrackDecoder::new(&params).expect("ProRes decoder");
-        let mut passed_serial_options = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        let has_pool = crate::pool::decode_threads().is_some();
+        #[cfg(target_arch = "wasm32")]
+        let has_pool = false;
+        let mut passed_pool_options = false;
         let selected = decode_track_packet(&mut decoder, true, &packets[1], 40, |packet, options| {
-            assert!(!options.threads);
+            assert_eq!(options.threads, has_pool, "the ISO-BMFF helper must use the decode pool when it exists");
+            if has_pool {
+                let name = std::thread::current().name().unwrap_or_default().to_string();
+                assert!(name.starts_with("ec-decode-"), "ProRes bands ran on {name}");
+            }
             assert!(options.bit_depth.is_none());
-            passed_serial_options = true;
+            passed_pool_options = true;
             prores::decode_frame_with(packet, options)
         })
-        .expect("serial packet");
-        assert!(passed_serial_options, "the ISO-BMFF helper must select explicit serial decoding");
+        .expect("pooled packet");
+        assert!(passed_pool_options, "the ISO-BMFF helper must select the decode pool");
         assert_eq!(selected[0].pts, Some(40));
 
         // Seek late, then backwards, then forwards. The original parallel TrackDecoder is an
@@ -4051,6 +4415,10 @@ mod tests {
             assert_eq!(alpha, expected_alpha);
             assert!(alpha[0] > 0 && alpha[0] < 4_095);
         }
+        // ProRes has no draft mode: a reduced-size request reuses the full-quality frame.
+        let full = source.video_frame(FrameRequest::full(Tick::from_units(60, 1_000))).expect("full ProRes frame");
+        let scaled = source.video_frame(FrameRequest { time: Tick::from_units(60, 1_000), scale: 0.25 }).expect("reduced-size ProRes frame");
+        assert!(Arc::ptr_eq(&full, &scaled), "a reduced-size ProRes request must not reset for draft");
 
         let regular_error = decoder.decode(&[], 0).expect_err("empty ProRes packet").to_string();
         let locked_error = decode_track_packet(&mut decoder, true, &[], 0, prores::decode_frame_with).expect_err("empty ProRes packet").to_string();
@@ -4587,6 +4955,247 @@ mod tests {
         assert_eq!(ts_src.info().container, "MPEG-2 TS");
     }
 
+    struct H264Movie {
+        bytes: Arc<[u8]>,
+        keyframes: Vec<(u64, usize)>,
+        /// Presentation indices of the non-reference B pictures, which draft mode changes.
+        b_frames: Vec<usize>,
+    }
+
+    /// A small H.264 MP4 whose frames differ in luma, with one IDR every `keyint` frames and
+    /// `bframes` reordered pictures between references.
+    fn generated_h264_movie(frames: usize, keyint: u32, bframes: u8) -> H264Movie {
+        use craft_video::h264::{Encoder, EncoderConfig, FrameType, PacketFormat, Profile, YuvFrame};
+        use isobmff::{AvcConfig, Brand, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
+
+        const W: u32 = 320;
+        const H: u32 = 240;
+        let mut config = EncoderConfig::new(W, H, 25, 1);
+        config.profile = Profile::Main;
+        config.format = PacketFormat::LengthPrefixed;
+        config.aud = false;
+        config.bframes = bframes;
+        config.keyint = keyint;
+        config.scenecut = false;
+        config.threads = 1;
+        let mut encoder = Encoder::new(config).expect("H.264 encoder");
+        let uv = vec![128u8; (W * H / 4) as usize];
+        let mut packets = Vec::new();
+        for k in 0..frames {
+            let y = vec![32 + (k % 200) as u8; (W * H) as usize];
+            let picture = YuvFrame { y: &y, u: &uv, v: &uv, y_stride: W as usize, uv_stride: (W / 2) as usize };
+            packets.extend(encoder.encode(&picture, k as i64).expect("encode picture"));
+        }
+        packets.extend(encoder.flush());
+        assert_eq!(packets.len(), frames, "one access unit per frame");
+        let avcc = AvcConfig::parse(&encoder.avcc()).expect("avcC");
+        let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("MP4 writer");
+        let track = writer.add_track(TrackConfig::new(SampleEntry::avc(avcc, W as u16, H as u16), 25)).expect("picture track");
+        for (dts, packet) in packets.iter().enumerate() {
+            // Samples are written in decoding order; the composition offset puts each picture
+            // at its presentation time (negative for B-frames, as ctts version 1 allows).
+            let offset = i32::try_from(packet.pts - dts as i64).expect("composition offset");
+            writer.write_sample(track, WriteSample { data: &packet.data, duration: 1, composition_offset: offset, is_sync: packet.keyframe }).expect("sample");
+        }
+        let bytes: Arc<[u8]> = writer.finish().expect("MP4 finish").into_inner().into();
+        let parsed = isobmff::open(bytes.as_ref()).expect("MP4 demux");
+        let keyframes = parsed.tracks[0].samples.iter().filter(|sample| sample.is_sync).map(|sample| (sample.offset, sample.size as usize)).collect();
+        let b_frames = packets.iter().filter(|packet| packet.frame_type == FrameType::B).map(|packet| packet.pts as usize).collect();
+        H264Movie { bytes, keyframes, b_frames }
+    }
+
+    /// The fixture bytes, counting reads of each keyframe sample.
+    struct CountingKeyReads {
+        bytes: Arc<[u8]>,
+        keyframes: Vec<(u64, usize)>,
+        reads: Vec<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl ByteSource for CountingKeyReads {
+        fn len(&self) -> u64 {
+            self.bytes.len()
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+            if let Some(i) = self.keyframes.iter().position(|&(start, size)| start == offset && size == buf.len()) {
+                self.reads[i].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.bytes.read_at(offset, buf)
+        }
+    }
+
+    #[test]
+    fn sequential_h264_playback_keeps_the_running_decoder() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(40, 40, 0);
+        assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
+        let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
+        let media = open_isobmff_with_workers("sequential.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        source.reads[0].store(0, Ordering::Relaxed);
+        for k in 0..40 {
+            let time = Tick::from_units(k, 25);
+            let frame = media.video_frame(FrameRequest::full(time)).expect("frame");
+            assert_eq!(frame.pts, time, "frame {k}");
+        }
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "sequential playback re-read the keyframe");
+        // The cache now covers the whole short GOP: the backward seek is a cache hit.
+        let back = media.video_frame(FrameRequest::full(Tick::ZERO)).expect("backward seek");
+        assert_eq!(back.pts, Tick::ZERO);
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "a cached backward seek re-read the keyframe");
+    }
+
+    #[test]
+    fn sequential_h264_playback_with_b_frames_keeps_the_running_decoder() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(48, 48, 2);
+        assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
+        let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
+        let media = open_isobmff_with_workers("b-frames.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        source.reads[0].store(0, Ordering::Relaxed);
+        for k in 0..48 {
+            let time = Tick::from_units(k, 25);
+            let frame = media.video_frame(FrameRequest::full(time)).expect("frame");
+            assert_eq!(frame.pts, time, "frame {k}");
+        }
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "sequential playback re-read the keyframe");
+    }
+
+    #[test]
+    fn h264_gop_jumps_still_reset_to_the_target_keyframe() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(40, 20, 0);
+        assert_eq!(movie.keyframes.len(), 2, "the fixture has two GOPs");
+        let source = Arc::new(CountingKeyReads {
+            bytes: movie.bytes,
+            keyframes: movie.keyframes,
+            reads: vec![std::sync::atomic::AtomicUsize::new(0), std::sync::atomic::AtomicUsize::new(0)],
+        });
+        let media = open_isobmff_with_workers("gop.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        for read in &source.reads {
+            read.store(0, Ordering::Relaxed);
+        }
+        // Jump straight into the second GOP: only its keyframe is read.
+        let second = media.video_frame(FrameRequest::full(Tick::from_units(30, 25))).expect("second GOP");
+        assert_eq!(second.pts, Tick::from_units(30, 25));
+        assert_eq!((source.reads[0].load(Ordering::Relaxed), source.reads[1].load(Ordering::Relaxed)), (0, 1), "the jump starts at the second GOP");
+        // Seek back across the GOP boundary: reset to the first keyframe.
+        let first = media.video_frame(FrameRequest::full(Tick::ZERO)).expect("back to the first GOP");
+        assert_eq!(first.pts, Tick::ZERO);
+        assert_eq!((source.reads[0].load(Ordering::Relaxed), source.reads[1].load(Ordering::Relaxed)), (1, 1), "the backward seek re-read the first keyframe");
+    }
+
+    #[test]
+    fn draft_switch_does_not_reset_for_a_frame_not_yet_fed() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(40, 40, 2);
+        assert!(movie.b_frames.contains(&38), "the target is a non-reference B picture");
+        let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
+        let media = open_isobmff_with_workers("draft.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        source.reads[0].store(0, Ordering::Relaxed);
+        let full = media.video_frame(FrameRequest::full(Tick::ZERO)).expect("full frame 0");
+        assert_eq!(full.pts, Tick::ZERO);
+        // A reduced-size request far ahead switches draft mode without resetting: the target
+        // was not fed yet, and draft only changes non-reference pictures.
+        let draft = media.video_frame(FrameRequest { time: Tick::from_units(38, 25), scale: 0.25 }).expect("draft frame 38");
+        assert_eq!(draft.pts, Tick::from_units(38, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
+        // The same non-reference frame at full quality was fed in draft mode: reset and re-decode.
+        let full = media.video_frame(FrameRequest::full(Tick::from_units(38, 25))).expect("full frame 38");
+        assert_eq!(full.pts, Tick::from_units(38, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "a full request for a fed draft frame resets");
+    }
+
+    #[test]
+    fn full_quality_request_rejects_a_draft_picture_left_in_flight() {
+        use std::sync::atomic::Ordering;
+
+        let movie = generated_h264_movie(96, 96, 2);
+        assert_eq!(movie.keyframes.len(), 1, "the fixture starts with one GOP");
+        let b_frames = movie.b_frames;
+        let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
+        let media = open_isobmff_with_workers("draft-in-flight.mp4", source.clone(), 8).expect("shared route").expect("opens");
+        source.reads[0].store(0, Ordering::Relaxed);
+        // Switch to draft for a frame that is not fed yet: the decoder keeps running.
+        let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
+        assert_eq!(draft.pts, Tick::from_units(30, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
+        // Every picture fed so far was fed in draft. How far past frame 30 the decoder was fed
+        // depends on how fast its workers finished it; the latest B picture fed is the one most
+        // likely still in flight.
+        let in_flight = {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            let VideoState::Packet(state) = &*state else { panic!("expected a packet decoder") };
+            let fed = |i: &&usize| media.file.target_sample(0, Tick::from_units(**i as i64, 25)).is_some_and(|(index, _)| index < state.next_decode_idx);
+            *b_frames.iter().filter(fed).max().expect("a B picture fed in draft")
+        };
+        // Switch back to full for a later frame that is not fed yet. B pictures fed while draft
+        // was on and still in flight come out after the switch.
+        let full = media.video_frame(FrameRequest::full(Tick::from_units(80, 25))).expect("full frame 80");
+        assert_eq!(full.pts, Tick::from_units(80, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the full switch re-read the keyframe");
+        // A full-quality request for that B picture must not accept the draft copy: it restarts
+        // at the keyframe and decodes it at full quality.
+        let full = media.video_frame(FrameRequest::full(Tick::from_units(in_flight as i64, 25))).expect("full B picture");
+        assert_eq!(full.pts, Tick::from_units(in_flight as i64, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "a full request accepted a cached draft picture");
+    }
+
+    #[test]
+    fn cancelled_mode_switch_keeps_the_submitted_picture_boundary() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let movie = generated_h264_movie(96, 96, 2);
+        // To emit frame 30, the decoder has submitted the next reference picture (33),
+        // but not necessarily the B pictures (31 and 32) that precede it in presentation order.
+        let in_flight = 33;
+        let source = Arc::new(CountingKeyReads { bytes: movie.bytes, keyframes: movie.keyframes, reads: vec![std::sync::atomic::AtomicUsize::new(0)] });
+        // One worker leaves the reference picture in the presentation reorder buffer without making
+        // the submitted-picture boundary depend on how quickly background workers finish.
+        let media = open_isobmff_with_workers("cancelled-switch.mp4", source.clone(), 1).expect("shared route").expect("opens");
+        source.reads[0].store(0, Ordering::Relaxed);
+        // Leave a picture submitted in draft mode pending in the reorder buffer.
+        let draft = media.video_frame(FrameRequest { time: Tick::from_units(30, 25), scale: 0.25 }).expect("draft frame 30");
+        assert_eq!(draft.pts, Tick::from_units(30, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the draft switch re-read the keyframe");
+        // A full-quality request changes the decoder mode, then is cancelled before feeding any
+        // packet. Pictures submitted before the switch are still in flight.
+        let cancel = Arc::new(AtomicBool::new(true));
+        {
+            let state = media.video.as_ref().unwrap().lock().unwrap();
+            if let VideoState::Packet(state) = &*state {
+                let (index, pts) = media.file.target_sample(0, Tick::from_units(in_flight, 25)).expect("pending picture");
+                assert!(index < state.next_decode_idx, "the fixture must have submitted the target");
+                assert!(state.emitted_max_pts.is_some_and(|max| max < pts), "the fixture must not have emitted the target");
+            } else {
+                panic!("expected a packet decoder");
+            }
+        }
+        let cancelled = craft_media_source::cancel::with_cancel(&cancel, || media.video_frame(FrameRequest::full(Tick::from_units(80, 25))));
+        assert!(matches!(cancelled, Err(craft_media_source::MediaError::Cancelled)), "{cancelled:?}");
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 1, "the cancelled request read nothing");
+        // The source conservatively restarts for any picture submitted before the full-quality
+        // switch: the pending picture could be draft, and cancellation must not erase that boundary.
+        let full = media.video_frame(FrameRequest::full(Tick::from_units(in_flight, 25))).expect("full pending picture");
+        assert_eq!(full.pts, Tick::from_units(in_flight, 25));
+        assert_eq!(source.reads[0].load(Ordering::Relaxed), 2, "the full request forgot the submitted-picture boundary");
+    }
+
+    #[test]
+    fn shared_decoder_stats_reach_the_public_counters() {
+        let before = crate::gop_stats();
+        let movie = generated_h264_movie(2, 2, 0);
+        let source = crate::stream::open_bytes("stats.mp4", movie.bytes).expect("shared route");
+        assert!(matches!(source, crate::stream::MediaSource::Craft(_)), "the stats fixture must use the shared route");
+        let _ = source.video_frame(effectcraft_time::Tick::ZERO, 1.0).expect("frame");
+        let after = crate::gop_stats();
+        assert!(after.decoded > before.decoded, "shared samples are counted");
+        assert!(after.frames > before.frames, "shared output is counted");
+        assert!(after.misses > before.misses, "the first shared read is a miss");
+    }
+
     fn generated_two_frame_ts() -> Vec<u8> {
         use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
         use mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
@@ -4609,6 +5218,22 @@ mod tests {
             mux.write_frame(0, &Frame { data: &packet.data, pts: packet.pts, dts: Some(packet.dts), key: true }).unwrap();
         }
         mux.finish().unwrap()
+    }
+
+    #[test]
+    fn shared_video_read_observes_filmcraft_request_cancellation() {
+        use std::sync::atomic::AtomicBool;
+
+        let source = crate::stream::open_bytes("cancelled.ts", generated_two_frame_ts().into()).unwrap();
+        assert!(matches!(source, crate::stream::MediaSource::Craft(_)));
+        let cancel = Arc::new(AtomicBool::new(true));
+        let request = || source.video_frame(effectcraft_time::Tick::ZERO, 1.0);
+        let interrupted = filmcraft_media::cancel::with_cancel(&cancel, request);
+        assert!(matches!(interrupted, Err(crate::MediaError::Cancelled)));
+
+        let interrupted = craft_media_source::cancel::with_cancel(&cancel, request);
+        assert!(matches!(interrupted, Err(crate::MediaError::Cancelled)));
+        assert!(request().is_ok());
     }
 
     #[test]
