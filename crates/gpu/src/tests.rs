@@ -28,6 +28,7 @@ use crate::Gpu;
 
 mod adjust;
 mod adv3d;
+mod command_budget;
 mod deferred;
 mod deferred_jobs;
 mod footage_share;
@@ -241,7 +242,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 /// `g`, or `None` (the GPU tests skip) when there is no GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`
 /// (as in `tests_init`): then a GPU that didn't start fails the test, with why.
-pub(crate) fn require_gpu<G>(tests: &str, g: Result<G, &String>) -> Option<G> {
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(tests: &str, g: Result<G, E>) -> Option<G> {
     match g {
         Ok(g) => Some(g),
         Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
@@ -649,11 +650,21 @@ fn layer_styles_collapsed_precomps_and_cpu_fallbacks() {
 
 /// The effect alone on a buffer: GPU kernels vs the CPU effect (32-bit float), including the
 /// buffer geometry (padding, offset).
+pub(crate) struct DirectRender {
+    pub(crate) scale: f64,
+    pub(crate) cpu: effectcraft_effects::Buf,
+    pub(crate) gpu: effectcraft_effects::Buf,
+}
+
 pub(crate) fn effect_direct(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<Image> {
     effect_direct_on(id, vals, adjustment, |w, h| pattern(7, w, h))
 }
 
-pub(crate) fn effect_direct_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<Image> {
+pub(crate) fn direct_renders(id: &str, vals: &[(&str, Value)], adjustment: bool) -> Vec<DirectRender> {
+    direct_renders_on(id, vals, adjustment, |w, h| pattern(7, w, h))
+}
+
+pub(crate) fn direct_renders_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<DirectRender> {
     let Some(g) = gpu() else { return vec![] };
     let spec = effectcraft_effects::find(id).unwrap();
     let size = [70.0, 44.0];
@@ -662,23 +673,32 @@ pub(crate) fn effect_direct_on(id: &str, vals: &[(&str, Value)], adjustment: boo
     for (k, v) in vals {
         params.values.insert(k.to_string(), v.clone());
     }
+    [1.0, 0.5]
+        .into_iter()
+        .map(|scale| {
+            let img = source((size[0] * scale) as u32, (size[1] * scale) as u32);
+            let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            let started = std::time::Instant::now();
+            let gpu = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
+                panic!(
+                    "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
+                    started.elapsed(),
+                    g.ctx.check_health(),
+                    g.ctx.unavailable_kernels(),
+                    g.ctx.transfer_stats()
+                )
+            });
+            DirectRender { scale, cpu, gpu }
+        })
+        .collect()
+}
+
+pub(crate) fn effect_direct_on(id: &str, vals: &[(&str, Value)], adjustment: bool, source: impl Fn(u32, u32) -> Image) -> Vec<Image> {
     let expect_empty = id == "ec.distort.ccblobbylize" && vals.iter().any(|(k, v)| *k == "cutAway" && matches!(v, Value::Scalar(x) if *x == 100.0));
     let mut outputs = vec![];
-    for scale in [1.0, 0.5] {
-        let img = source((size[0] * scale) as u32, (size[1] * scale) as u32);
-        let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale };
-        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.25, layer_size: size, seed: 11, adjustment, env: Default::default() };
-        let cpu = (spec.render)(&ctx(), buf.clone());
-        let started = std::time::Instant::now();
-        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap_or_else(|| {
-            panic!(
-                "the GPU runs {id} {vals:?} adj {adjustment} scale {scale}; elapsed={:?}, health={:?}, unavailable={:?}, transfers={:?}",
-                started.elapsed(),
-                g.ctx.check_health(),
-                g.ctx.unavailable_kernels(),
-                g.ctx.transfer_stats()
-            )
-        });
+    for DirectRender { scale, cpu, gpu: out } in direct_renders_on(id, vals, adjustment, source) {
         if expect_empty {
             assert!(out.img.data.iter().all(|p| p[3] == 0.0), "{id} {vals:?} adj {adjustment} scale {scale}: Cut Away 100 produced non-zero alpha");
         }
@@ -979,6 +999,9 @@ fn effect_chains_and_mixed_stacks() {
 
 #[test]
 fn registry_badges_match_the_gpu_implementation() {
+    for id in effectcraft_effects::gpu_ids::GROUPS.iter().copied().flatten() {
+        assert!(effectcraft_effects::registry().iter().any(|s| s.id == *id), "{id}: GPU id is not a registered effect");
+    }
     for s in effectcraft_effects::registry() {
         let implemented = crate::effects::supports(s.id);
         assert_eq!(s.gpu, implemented, "{}: registry gpu = {}, GPU implementation = {implemented}", s.id, s.gpu);
@@ -1133,9 +1156,11 @@ fn wgsl_float_literals_fit_f32() {
 fn devices_with_webgl2_limits_are_declined() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("WebGL2-limits adapter", made) else { return };
     let desc = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_webgl2_defaults(), ..Default::default() };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+    let made = pollster::block_on(adapter.request_device(&desc));
+    let Some((device, queue)) = require_gpu("WebGL2-limits device", made) else { return };
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
@@ -1236,7 +1261,7 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
 #[test]
 fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("invalid texture view", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let err = g.within_memory(|| rejected.create_view(&Default::default())).expect_err("the frame fails");
     assert!(matches!(&err, crate::FrameError::Validation(e) if e.contains("deliberately too wide")), "{err:?}");
@@ -1256,7 +1281,7 @@ fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
 #[test]
 fn a_failed_frame_returns_no_texture_to_the_pool() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("failed frame textures", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let earlier = g.within_memory(|| crate::context::Enc::new(&g.ctx).image(48, 16)).expect("an earlier frame");
     let mut other = crate::context::Enc::new(&g.ctx);
@@ -1282,7 +1307,8 @@ fn a_failed_frame_returns_no_texture_to_the_pool() {
 fn a_failed_buffer_allocation_is_an_error_not_a_panic() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("failed buffer allocation", made) else { return };
     let required_limits =
         wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, max_uniform_buffer_binding_size: 4096, ..Default::default() };
     let desc = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
@@ -1441,6 +1467,8 @@ fn shader_constants_match_the_cpu() {
         kernels.contains(&format!("powz(abs(c[i]), {gamma})")) && kernels.contains(&format!("1.0 / {gamma})")),
         "Exposure's power in kernels.wgsl is not {gamma}"
     );
+    let lattice_max = kernels.lines().find_map(|line| line.strip_prefix("const LATTICE_COORDINATE_MAX: f32 = ")?.strip_suffix(';')?.parse::<f32>().ok());
+    assert_eq!(lattice_max, Some(effectcraft_effects::LATTICE_COORDINATE_MAX), "LATTICE_COORDINATE_MAX in kernels.wgsl is not the CPU bound");
 }
 
 /// A layer whose bounds change every frame reads back at a new size each time: the staging
@@ -1813,7 +1841,7 @@ fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
 /// see the budget nor add to what the pool keeps.
 fn private_gpu(budget: usize) -> Option<Gpu> {
     gpu()?;
-    let g = Gpu::headless()?;
+    let g = require_gpu("private gpu", Gpu::try_headless())?;
     g.context().set_pool_budget(budget);
     Some(g)
 }

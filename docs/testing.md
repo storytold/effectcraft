@@ -2,7 +2,7 @@
 
 ```sh
 cargo test --workspace     # everything
-cargo xtask ci             # fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, assets, test-binaries, wasm
+cargo xtask ci             # audio backend, fmt, clippy -D warnings, tests, pdf-deps, lock-patches, layers, budget file, assets, test-binaries, wasm
 cargo xtask ci --affected  # the same gates, scoped to crates your change can affect
 cargo xtask ci --lint      # every check except running the tests (CI's `lint` leg); --tests: the tests
 ```
@@ -35,7 +35,9 @@ in `.github/workflows/ci.yml` and `.github/workflows/ci-macos.yml`): a failing t
 and line, but backtrace frames there have no names; reproduce locally for a readable backtrace.
 
 `cargo xtask ci` builds in the dev profile and runs the tests with `cargo nextest run` (plus
-`cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise. It then
+`cargo test --doc`) when `cargo-nextest` is installed, and with `cargo test` otherwise (no `gpu` group,
+no retry profile, and `--shard` errors). The minimum nextest is 0.9.150 (`.config/nextest.toml`):
+`cargo install cargo-nextest --locked --version 0.9.150` or newer. It then
 runs `missing_translations_report` with `--nocapture`, which prints the interface strings each
 language has no translation for. Those strings show in English; the report always passes.
 
@@ -53,10 +55,14 @@ test that takes it outside the group; a device test that does not take it gets n
 library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
 and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
 value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
-loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
-with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
-`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
-initialization test ignores it on macOS, which has no OpenGL backend.
+loses its GPU adapter then fails the GPU tests instead of passing them as skips, and with them the
+gate: the `effectcraft-gpu` tests; ui-egui's lib `display_gpu` and `frames` GPU tests (through
+`gpu_test::require_gpu`); ui-egui's `it` modules `ui_gpu`, `ui_env_light_gpu`, `ui_web_job_gpu`,
+`ui_web_gpu_storage` and `ui_crypto_pick::picks_on_the_gpu_viewer`; and the sam2 GPU tests (`gpu::tests`
+and the GPU tests in `tests/it/reference.rs`). A sam2 GPU test still skips under the variable when
+SAM 2 refuses the adapter on purpose (a software one such as CI's lavapipe), since SAM 2 runs on the
+CPU there; only a missing adapter or device fails it. The OpenGL initialization test ignores the
+variable on macOS, which has no OpenGL backend.
 
 The `ci-retry` nextest profile reruns a failed test once and writes
 `target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
@@ -86,12 +92,13 @@ first, and both flags combine with `--affected`. CI runs `--lint` on the `lint` 
 on pull requests). A pull request that changes no library crate runs `--affected --tests` on one
 `gate` leg. One that changes a crate under `crates/` reaches the engine and ui-egui (3,500 tests or
 more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
-main, the nightly run, the `full-ci` label, or a pull request that changes one of the workspace-wide
-inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
+main, the nightly run, a manual `workflow_dispatch` run, a merge-train `integration-*` branch
+([`ci-runbook.md`](ci-runbook.md)), the `full-ci` label, or a pull request that changes one of the
+workspace-wide inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
 hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
 `--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
-full gate from the same path list as `full_ci_reason` in `xtask/src/affected.rs`; change both
-together.
+full gate from `FULL_CI_PATHS` in `xtask/src/affected.rs` plus each workspace member's `Cargo.toml`;
+the test `ci_full_gate_paths_match_full_ci_paths` keeps them equal.
 
 ```sh
 cargo xtask ci --affected                  # base: the merge-base of HEAD with main
@@ -122,6 +129,18 @@ crates are fresh, so the wider build costs nothing. Clippy checks only the affec
 lint leg's cache keeps no workspace crates, so it checks them either way. `--dry-run` prints the
 commands.
 
+`--tests --shard K/N` (or `--shard=K/N`, with or without `--affected`) runs leg K's share of N legs that
+together run the same tests, for CI runners that each build from the cache and run a part. Nextest
+splits its tests, after the package filter, by name hash (`--partition hash:K/N`). When the GPU library
+suite runs (the full gate, or a change that reaches `effectcraft-gpu`), leg N runs it with the
+translation report and the doctests, and nextest splits over legs 1 to N-1 instead
+(`--partition hash:K/(N-1)`), so leg N runs no nextest tests. Otherwise every leg runs a nextest share
+and leg N also runs the rest. With N=1 the only leg runs everything, as an unsharded gate does
+(`hash:1/1` is every nextest test). Every leg works the split out from the same plan, so each test runs
+on exactly one leg. It needs nextest: without it a shard fails, even for a change that selects no
+tests, and so does its dry run, with the same error. `cargo xtask ci --affected --tests --shard 2/4
+--dry-run` shows one leg's commands, also when the change runs the full CI.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -144,38 +163,10 @@ rebuild only the crates their changes reach; the `full-ci` label does not skip t
 nightly scheduled run restores nothing and rebuilds everything from source: it is the safety net
 for a stale cached crate, so a failure that shows only there may be one.
 On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
-appends Cargo's JSON messages for every build it runs (xtask, the tests, the GPU and translation
-binaries' lookups, the doctests) to that file, so actions/cache-trim saves only the units this
-build used.
-
-## Test budget
-
-Every test runs on every pull request, so each crate's nextest test count and total test time (the
-sum of its tests' times) are budgeted in `.config/test-budget.toml`, measured on a full CI run of
-main. After the tests, the Linux CI gate runs `cargo xtask test-budget` on nextest's JUnit report for
-the profile the run used (`target/nextest/<profile>/junit.xml`, the profile from `NEXTEST_PROFILE`,
-`default` when unset) for the crates the run tested. When that report is missing the check prints a
-warning and checks nothing. The lint leg checks that the budget file parses:
-
-- the count may not rise; the time may rise by the file's tolerance (60 % plus 10 s), which absorbs
-  runner noise (two runs of the same commit differed by half). A crate with no entry has a budget of zero;
-- an affected-only pull request run is held to its base's budget file, so raising the numbers in the
-  same change does not pass by itself. A full run reads its base's file only when
-  `TEST_BUDGET_BASE` names it, and the working tree's file otherwise (today a `full-ci` pull request,
-  main and the nightly run);
-- `TEST_BUDGET_ACCEPT=true` accepts any rise, and `TEST_BUDGET_RED_PROVEN=<n>` a count rise of exactly
-  the n new tests `cargo xtask red-check` proved fail without the fix (a runtime rise still needs
-  the former); the check then prints the entries to paste into the file. No workflow sets either
-  yet: passing the `test-budget` label and red-check's count to the gate is a separate CI change;
-- a decrease passes and prints the entries to lower.
-- with `report-only = true` in the file (a provisional baseline) a rise is reported but does not
-  fail.
-
-Locally, `cargo xtask test-budget [--profile NAME]` checks the last nextest run (Mac times differ
-from CI's), and `cargo xtask test-budget --junit FILE --write [--report-only]` updates the file from a
-full run's report (CI's gate leg writes it to `target/nextest/<profile>/junit.xml`). `--write` keeps
-the file's comments, its tolerance and the entries of packages the report did not run, and names
-those packages, so regenerate from a full run.
+appends Cargo's JSON messages for every build that leg runs to that file (xtask and the tests; on
+a leg that runs them, also the GPU and translation binaries' lookups and the doctests), so
+actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
+1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
 
 ## A bug fix's test fails without the fix
 
@@ -213,6 +204,14 @@ pruned and replaced by the next run.
 
 `--dry-run` lists the tests it would run without building anything.
 
+In CI, ci.yml sets `RED_CHECK=true` on a pull request labelled `bug` or titled `fix(…)`, `fix:` or
+`fix!:`, unless a maintainer added `red-check-exempt` (a fix whose test cannot fail on the base, such
+as a race forced N/N). `cargo xtask ci --affected` then runs red-check against its own base after the
+tests, with `--share-target`, on the unsharded test leg or on leg 1 of a sharded gate. Only "not
+proven" fails the gate; "inconclusive" and a check that could not run pass with a warning
+annotation giving the reason. Adding or removing either label re-runs the gate; a run with the
+`full-ci` label does not run red-check.
+
 ## What the tests cover
 
 - **Engine commands** (`crates/engine/src/tests*.rs`): every command family, including undo and
@@ -227,8 +226,8 @@ pruned and replaced by the next run.
   which read the clock are declared time-dependent. `crates/effects/tests/it/sim_golden.rs` pins
   exact pixel hashes of the simulation effects the GPU shares plans with (CC Rainfall … Card
   Wipe) at several settings, times, bit depths and resolutions, so any change to their CPU output
-  fails (re-pin with `SIM_GOLDEN_PRINT=1` after an intended change; pinned for aarch64 macOS,
-  with the hashes another macOS release's libm gives for unchanged code in `LIBM_VARIANTS`).
+  fails. `particle_golden.rs`, `gen_golden.rs` and `timewarp_golden.rs` do the same for the
+  particle, plan-drawn and Timewarp effects (see [Golden hashes](#golden-hashes)).
 - **Export** (`crates/export/tests`): every format is encoded and decoded back, checking frame
   count, size and pixels. When `ffmpeg`/`ffprobe` are installed they are used as an outside
   check; they are never linked or shipped. Without them (or a codec a check needs) those checks
@@ -243,6 +242,47 @@ pruned and replaced by the next run.
 - **Automation** (`crates/automation`, `apps/effectcraft-cli/tests`): MCP protocol round trips and
   the command-line tool's JSON output.
 - **Interface** (`crates/ui-egui`): headless egui_kittest tests for panels and dialogs.
+
+## Golden hashes
+
+The CPU golden tests in `crates/effects/tests/it` hash each rendered frame's `f32` bits. The bits
+follow the platform's libm (`sin`, `cos`, `powf`…), so each platform has its own table in
+`crates/effects/tests/it/golden/<test>.<platform>.txt`:
+
+- `linux-x86_64`: glibc on the PR gate's runner image (`ubuntu-24.04`). The table's
+  `# glibc <release>` line names the release it was rendered with, and the table applies only
+  under that release. On another glibc (a contributor's distribution, or another workflow's
+  runner image, such as SonarCloud's coverage run on `ubuntu-latest`) the tests check
+  determinism only and print a note. The gate sets `GOLDEN_GLIBC_STRICT=1` (ci.yml), and there
+  a different glibc fails instead, so the gate cannot stop checking when its runner image
+  moves. The gate runs these tests whenever a change can
+  affect `effectcraft-effects` (affected-only, see above) and on every full gate.
+- `macos-aarch64`: checked by the macOS legs, which run on main at most every 120 minutes
+  (`ci-macos.yml`) and on a pull request only when that workflow changes.
+
+On any other platform the tests only check that every case renders deterministically. A hash
+another libm release gives for unchanged code goes in `LIBM_VARIANTS`
+(`crates/effects/tests/it/golden.rs`, read by all four tests) instead of the table;
+`sim_golden.rs` says how to tell a libm difference from a change in the code.
+
+To re-pin after an intended change, write the new tables and commit them with the change.
+`GOLDEN_BLESS=1` (exactly `1`) makes the tests write this platform's tables instead of checking
+them; a case that renders one of its variants keeps its pinned hash, and a comment stays above
+its case.
+
+- macOS: `GOLDEN_BLESS=1 cargo test -p effectcraft-effects --test it golden` on an Apple-silicon
+  Mac.
+- Linux: the same command on x86_64 Linux whose glibc is the gate's (Ubuntu 24.04, glibc 2.39,
+  for example an `ubuntu:24.04` container on an x86_64 host). It records that glibc in the
+  tables. glibc picks some libm implementations by CPU feature, so a table blessed on one
+  machine is confirmed by the gate's runners: push, and the PR gate checks it, or run the full
+  gate on the branch with `gh workflow run ci.yml --ref <branch>`. A gate failure lists every
+  changed case with its new hash (`case: 0xnew (pinned 0xold)`), so a table can also be fixed
+  from the gate's log.
+- When the gate's runner image moves to a new glibc, re-pin the Linux tables the same way on that
+  release.
+
+Review a table diff like code: only the cases the change should affect may move.
 
 ## Looking at the interface without a window
 

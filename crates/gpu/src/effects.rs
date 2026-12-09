@@ -8,30 +8,13 @@ use effectcraft_render::FxStep;
 use crate::context::{Enc, GpuImage, Params};
 use crate::ops;
 
-/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::GPU_EFFECTS`,
+/// Effects [`apply`] implements (the registry's GPU badges, `effectcraft_effects::is_gpu_effect`,
 /// must match), plus the expression controls (pass-throughs).
 pub fn supports(id: &str) -> bool {
     id.starts_with("ec.control.") || DIRECT.contains(&id) || MODULES.iter().any(|(ids, _)| ids.contains(&id))
 }
 
-const DIRECT: &[&str] = &[
-    "ec.blur.gaussian",
-    "ec.blur.fastbox",
-    "ec.blur.directional",
-    "ec.stylize.glow",
-    "ec.perspective.dropshadow",
-    "ec.distort.transform",
-    "ec.color.curves",
-    "ec.color.huesaturation",
-    "ec.color.levels",
-    "ec.channel.invert",
-    "ec.noise.fractal",
-    "ec.color.tint",
-    "ec.color.brightnesscontrast",
-    "ec.color.exposure",
-    "ec.generate.fill",
-    "ec.generate.gradientramp",
-];
+const DIRECT: &[&str] = effectcraft_effects::gpu_ids::DIRECT;
 
 type FxApply = fn(&mut Enc, &str, &EffectCtx, GBuf) -> Option<GBuf>;
 
@@ -659,7 +642,7 @@ fn pointwise(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 (sw * effectcraft_effects::NOISE_CELL * b.scale).max(1.0) as f32,
                 (octaves - octaves.floor()) as f32,
             ];
-            p.f[1] = [ox as f32, oy as f32, sr, cr];
+            p.f[1] = [effectcraft_effects::noise_offset_px(ox), effectcraft_effects::noise_offset_px(oy), sr, cr];
             p.f[2] = [
                 f("evolution") as f32 / 360.0,
                 f("blend") as f32 / 100.0,
