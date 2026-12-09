@@ -292,6 +292,7 @@ impl Text {
             missing: _,
             sequence,
             color_profile,
+            color_profile_detected,
             layer,
             fields,
             invert_alpha,
@@ -344,6 +345,10 @@ impl Text {
             self.str("file", s);
         }
         self.opt("profile", color_profile.as_ref(), |t, c| t.word(c.id()));
+        // Written only when set, so keys of footage saved before it existed don't change.
+        if *color_profile_detected {
+            self.field("profileDetected", true);
+        }
         self.opt("layer", layer.as_ref(), |t, l| t.source_layer(l));
         self.field(
             "fields",

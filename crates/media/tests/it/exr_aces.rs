@@ -35,7 +35,10 @@ fn single(space: Option<ColorSpace>) -> Vec<u8> {
 }
 
 fn profile(bytes: Vec<u8>) -> Option<ColorSpace> {
-    probe_bytes("render.exr", bytes.into()).unwrap().color_profile
+    let f = probe_bytes("render.exr", bytes.into()).unwrap();
+    // A profile read from the file is marked so, which decides its unmanaged handling.
+    assert_eq!(f.color_profile_detected, f.color_profile.is_some());
+    f.color_profile
 }
 
 #[test]

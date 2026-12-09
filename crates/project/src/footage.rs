@@ -226,6 +226,11 @@ pub struct Footage {
     /// Colour profile (from the file's metadata, or Interpret Footage). `None` = sRGB.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub color_profile: Option<ColorSpace>,
+    /// `color_profile` was read from the file (an OpenEXR's ACES primaries) rather than assigned
+    /// in Interpret Footage or saved by an earlier version: it decides how a linear profile is
+    /// treated without a working space ([`Footage::detected_linear_profile`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub color_profile_detected: bool,
     /// One layer of a layered file (Photoshop) instead of its merged image.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub layer: Option<SourceLayer>,
@@ -306,6 +311,7 @@ impl Default for Footage {
             missing: false,
             sequence: vec![],
             color_profile: None,
+            color_profile_detected: false,
             fields: FieldOrder::Off,
             invert_alpha: false,
             linear_light: false,
@@ -338,6 +344,14 @@ impl Footage {
     /// Interpret As Linear Light applies (Preserve RGB passes the file's values through).
     pub fn linear_light_applies(&self) -> bool {
         self.linear_light && !self.preserve_rgb
+    }
+
+    /// The footage's colour profile is a linear one (ACES) that was read from the file, not
+    /// assigned by hand: projects without a working space ignore it, and managed ones decode
+    /// float pixels as stored before converting from it. An assigned profile keeps the behaviour
+    /// projects saved it with.
+    pub fn detected_linear_profile(&self) -> bool {
+        self.color_profile_detected && self.color_profile.is_some_and(|c| c.is_linear())
     }
 
     /// How long the footage plays: its duration times Interpret Footage ▸ Loop.

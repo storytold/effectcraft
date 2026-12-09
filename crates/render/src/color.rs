@@ -66,21 +66,23 @@ impl Pipe {
 
     /// The space Interpret As Linear Light encodes footage `f` in: its colour profile, else sRGB
     /// (managed; the working space converts from there) or the Working Gamma's curve (unmanaged).
-    /// Unmanaged, a linear profile (ACES) is ignored too: with no working space to convert from
-    /// it, its curve would leave linear values in the gamma-encoded composition.
+    /// Unmanaged, a linear profile read from the file (an ACES EXR) is ignored too: with no
+    /// working space to convert from it, its curve would leave linear values in the
+    /// gamma-encoded composition. One assigned in Interpret Footage still applies, as it did.
     pub fn linear_footage_space(&self, f: &Footage) -> ColorSpace {
-        let profile = f.color_profile.filter(|c| self.space.is_some() || !c.is_linear());
+        let profile = f.color_profile.filter(|_| self.space.is_some() || !f.detected_linear_profile());
         profile.unwrap_or(if self.space.is_some() { ColorSpace::Srgb } else { self.curve() })
     }
 
     /// How float footage `f` (OpenEXR, float TIFF; linear light) is decoded: as stored when
     /// Interpret As Linear Light encodes it afterwards (once, with
     /// [`Pipe::linear_footage_space`]) or when a managed project converts it from a linear colour
-    /// profile (ACEScg, ACES2065-1: the file's values already are that space's), else with the
+    /// profile read from the file (ACEScg, ACES2065-1: its values already are that space's),
+    /// else with the
     /// Working Gamma's curve when unmanaged and the sRGB curve otherwise (the working space
     /// converts from there).
     pub fn float_curve(&self, f: &Footage) -> crate::FloatCurve {
-        let linear_profile = self.space.is_some() && f.color_profile.is_some_and(|c| c.is_linear());
+        let linear_profile = self.space.is_some() && f.detected_linear_profile();
         if f.linear_light_applies() || linear_profile { crate::FloatCurve::Linear } else { self.float_encoding() }
     }
 
@@ -424,7 +426,7 @@ mod tests {
             let pipe = Pipe::of(&ProjectSettings { working_space: Some(ws), ..Default::default() });
             for profile in [ColorSpace::Aces2065, ColorSpace::AcesCg] {
                 for linear_light in [false, true] {
-                    let f = Footage { color_profile: Some(profile), linear_light, ..Default::default() };
+                    let f = Footage { color_profile: Some(profile), color_profile_detected: true, linear_light, ..Default::default() };
                     let mut got = Image::new(1, 1);
                     let c = file.map(|v| decode(pipe.float_curve(&f), v));
                     got.data[0] = [c[0], c[1], c[2], 1.0];
@@ -448,11 +450,30 @@ mod tests {
         // No working space: an ACES profile changes nothing, Interpret As Linear Light on or off.
         let unmanaged = Pipe::of(&ProjectSettings::default());
         for linear_light in [false, true] {
-            let aces = Footage { color_profile: Some(ColorSpace::Aces2065), linear_light, ..Default::default() };
+            let aces = Footage { color_profile: Some(ColorSpace::Aces2065), color_profile_detected: true, linear_light, ..Default::default() };
             let plain = Footage { linear_light, ..Default::default() };
             assert_eq!(unmanaged.float_curve(&aces), unmanaged.float_curve(&plain), "linear light {linear_light}");
             assert_eq!(unmanaged.linear_footage_space(&aces), unmanaged.linear_footage_space(&plain), "linear light {linear_light}");
         }
     }
 
+    /// A linear profile assigned in Interpret Footage, as projects saved before profiles were
+    /// read from OpenEXR files have them, keeps applying as it did: a PNG assigned ACEScg with
+    /// Interpret As Linear Light in a project without a working space is encoded in ACEScg, not
+    /// the Working Gamma's curve, and a managed project decodes float footage assigned ACES as
+    /// any other float footage. Only profiles read from the file get the new handling.
+    #[test]
+    fn assigned_linear_profiles_keep_their_behaviour() {
+        let unmanaged = Pipe::of(&ProjectSettings::default());
+        for profile in [ColorSpace::AcesCg, ColorSpace::Aces2065] {
+            let assigned = Footage { path: "plate.png".into(), color_profile: Some(profile), linear_light: true, ..Default::default() };
+            assert_eq!(unmanaged.linear_footage_space(&assigned), profile, "{profile:?}");
+            let detected = Footage { color_profile_detected: true, ..assigned.clone() };
+            assert_ne!(unmanaged.linear_footage_space(&detected), profile, "{profile:?}");
+            let managed = Pipe::of(&ProjectSettings { working_space: Some(ColorSpace::AcesCg), ..Default::default() });
+            let float = Footage { path: "plate.exr".into(), color_profile: Some(profile), ..Default::default() };
+            assert_eq!(managed.float_curve(&float), managed.float_encoding(), "{profile:?}");
+            assert_ne!(managed.float_curve(&Footage { color_profile_detected: true, ..float.clone() }), managed.float_encoding(), "{profile:?}");
+        }
+    }
 }

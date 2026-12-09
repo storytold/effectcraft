@@ -385,6 +385,7 @@ impl std::fmt::Debug for FootageText<'_> {
             missing: _,
             sequence,
             color_profile,
+            color_profile_detected: _,
             layer,
             fields,
             invert_alpha,
