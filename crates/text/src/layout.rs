@@ -797,6 +797,12 @@ impl BidiTrackingEdges {
     }
 }
 
+enum BidiTracking {
+    Logical,
+    Visual(BidiTrackingEdges),
+    Conservative(f32),
+}
+
 /// A paragraph shaped and measured, ready to be broken into lines.
 struct Para<'a> {
     text: &'a str,
@@ -816,7 +822,7 @@ struct Para<'a> {
     previous_non_ws: Vec<usize>,
     /// At each byte boundary, the preceding shaped cluster and its tracking. Empty when none is set.
     tracking_before: Vec<(usize, f32)>,
-    bidi_tracking_edges: Option<BidiTrackingEdges>,
+    bidi_tracking: BidiTracking,
 }
 
 impl<'a> Para<'a> {
@@ -877,7 +883,16 @@ impl<'a> Para<'a> {
             let mut steps = items.iter().flat_map(|it| &it.glyphs).filter_map(|g| g.tracking);
             steps.next().is_some_and(|first| steps.any(|step| step != first))
         };
-        let bidi_tracking_edges = if varying_bidi_tracking { BidiTrackingEdges::new(&bidi) } else { None };
+        let bidi_tracking = if !varying_bidi_tracking {
+            BidiTracking::Logical
+        } else if let Some(edges) = BidiTrackingEdges::new(&bidi) {
+            BidiTracking::Visual(edges)
+        } else {
+            // Removing the smallest possible tracking step is an upper bound on the width
+            // after placement removes the visual end's step, including with negative tracking.
+            let smallest = items.iter().flat_map(|it| &it.glyphs).map(|g| g.tracking.unwrap_or_default()).fold(0.0, f32::min);
+            BidiTracking::Conservative(smallest)
+        };
         Para {
             text,
             base,
@@ -894,7 +909,7 @@ impl<'a> Para<'a> {
             prefix_adv,
             previous_non_ws,
             tracking_before,
-            bidi_tracking_edges,
+            bidi_tracking,
         }
     }
 
@@ -921,11 +936,18 @@ impl<'a> Para<'a> {
         let (ce, _) = self.trailing_ws(r);
         let (hl, hr) = self.hang_of(r, ce);
         let content = r.start..ce;
-        // Keep both composers' candidate widths O(1). Explicit or deeply nested bidi uses
-        // the logical end for wrapping; placement still excludes the exact visual end.
-        let edge = self.bidi_tracking_edges.as_ref().filter(|_| !content.is_empty()).map_or(ce, |edges| edges.visual_end(&content, &self.bidi.levels) + 1);
-        let trailing = self.tracking_before.get(edge).copied().filter(|(cluster, _)| content.contains(cluster));
-        self.content_w(content, trailing.map_or(0.0, |(_, step)| step)) - hl - hr
+        // Keep candidate widths O(1) even for bidi with separators or explicit levels.
+        let trailing = |edge| self.tracking_before.get(edge).copied().filter(|(cluster, _)| content.contains(cluster)).map_or(0.0, |(_, step)| step);
+        let step = if content.is_empty() {
+            0.0
+        } else {
+            match &self.bidi_tracking {
+                BidiTracking::Logical => trailing(ce),
+                BidiTracking::Visual(edges) => trailing(edges.visual_end(&content, &self.bidi.levels) + 1),
+                BidiTracking::Conservative(smallest) => *smallest,
+            }
+        };
+        self.content_w(content, step) - hl - hr
     }
 
     fn line_avail(&self, line: usize) -> f32 {

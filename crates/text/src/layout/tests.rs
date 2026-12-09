@@ -122,6 +122,22 @@ fn terminal_tracking_does_not_move_to_a_different_bidi_style_run() {
 }
 
 #[test]
+fn bidi_tracking_with_a_separator_does_not_underestimate_the_wrapped_line() {
+    let prefix = "I\tאבג";
+    let text = "I\tאבג XXXXXXXXXX";
+    let last = "I\tאב".len();
+    let base = st(100.0);
+    let spaced = TextStyle { tracking: 300.0, ..base.clone() };
+    let prefix_runs = [(0..last, base.clone()), (last..prefix.len(), base.clone())];
+    let plain = layout_rich_uncached(prefix, &prefix_runs, &[ParagraphStyle::default()]);
+    let width = plain.lines[0].width + 15.0;
+    let runs = [(0..last, base.clone()), (last..prefix.len(), spaced), (prefix.len()..text.len(), base)];
+    let p = ParagraphStyle { width: Some(width), ..ParagraphStyle::default() };
+    let tracked = layout_rich_uncached(text, &runs, &[p]);
+    assert!(tracked.lines[0].width <= width + 0.01, "the first line can break before the wider RTL run");
+}
+
+#[test]
 fn tracking_does_not_wrap_a_line_that_fits_without_a_trailing_step() {
     let spaced = TextStyle { tracking: 100.0, ..st(100.0) };
     let width = measure("II II", &spaced) + 2.0;
@@ -552,7 +568,8 @@ fn a_later_vertical_run_keeps_the_first_line_baseline() {
 /// with a full scan for ascending, descending and unordered clusters.
 #[test]
 fn item_glyphs_in_matches_a_full_scan() {
-    let glyph = |cluster| ShapedGlyph { face: 0, id: cluster as u32, cluster, adv: 1.0, pre: 0.0, dx: 0.0, dy: 0.0, size: 10.0, run: 0, rise: 0.0 };
+    let glyph =
+        |cluster| ShapedGlyph { face: 0, id: cluster as u32, cluster, adv: 1.0, pre: 0.0, dx: 0.0, dy: 0.0, size: 10.0, run: 0, rise: 0.0, tracking: None };
     let asc: Vec<usize> = vec![0, 0, 1, 3, 3, 3, 5, 8];
     let desc: Vec<usize> = asc.iter().rev().copied().collect();
     let mixed: Vec<usize> = vec![3, 0, 5, 1, 8, 3, 0, 3];
