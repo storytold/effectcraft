@@ -245,8 +245,10 @@ fn refresh(pr: &mut Property, ps: &ParamSpec, spec: &EffectSpec) {
             }
             pr.ui = ps.ui.clone();
         }
-        // A plug-in parameter hidden when its plug-in dropped it shows again when the plug-in
-        // (an older or newer helper) has it.
+        // Hiding a retired dropdown discards its option labels. Its saved indices cannot
+        // safely be mapped to the helper's current choices, so keep its value and keys hidden.
+        (ParamUi::Hidden, ParamUi::Popup { .. }) if !spec.id.starts_with("ec.") => {}
+        // Other retired plug-in parameters can show again when the helper has them.
         (ParamUi::Hidden, ui) if !spec.id.starts_with("ec.") => pr.ui = ui.clone(),
         // A parameter that became internal (superseded by a new one) is hidden.
         (_, ParamUi::Hidden) => pr.ui = ParamUi::Hidden,
@@ -736,7 +738,8 @@ mod tests {
         let params = serde_json::json!([
             {"id": "gain", "name": "Gain", "type": "slider", "default": 7.0, "min": 0.0, "max": 10.0},
             {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]},
-            {"id": "other", "name": "Other", "type": "layer"}
+            {"id": "other", "name": "Other", "type": "layer"},
+            {"id": "mode", "name": "Mode", "type": "popup", "options": ["Blue", "Red"], "default": 1}
         ]);
         let m = PluginManifest {
             api: 2,
@@ -756,6 +759,11 @@ mod tests {
         take_at(&mut g, "origin").unwrap();
         g.children.push(effectcraft_project::Property::new(900, "retired", "Retired", Value::Scalar(9.0)).with_ui(ParamUi::Number).into());
         g.children.push(effectcraft_project::Property::new(901, "origin", "Origin", Value::Scalar(3.0)).with_ui(ParamUi::Number).into());
+        // The helper dropped this popup before returning it with a different option list.
+        let mode = prop_at(&mut g, "mode").unwrap();
+        mode.ui = ParamUi::Hidden;
+        mode.value = Value::Enum(3);
+        mode.keys.push(effectcraft_keyframe::Keyframe::new(effectcraft_time::Tick::ZERO, Value::Enum(0)).hold());
         assert!(upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]));
         assert_eq!(prop_at(&mut g, "gain").unwrap().value, Value::Scalar(7.0));
         let origin = prop_at(&mut g, "origin").unwrap();
@@ -763,6 +771,11 @@ mod tests {
         let retired = prop_at(&mut g, "retired").unwrap();
         assert_eq!((&retired.value, &retired.ui), (&Value::Scalar(9.0), &ParamUi::Hidden));
         assert!(prop_at(&mut g, "otherSource").is_some_and(|p| p.ui == ParamUi::Hidden), "the companion stays");
+        let mode = prop_at(&mut g, "mode").unwrap();
+        assert_eq!((&mode.ui, &mode.value, &mode.keys[0].value), (&ParamUi::Hidden, &Value::Enum(3), &Value::Enum(0)));
+        let evaluated = crate::flatten_params(&g, &mut |p| p.value_at(effectcraft_time::Tick::ZERO));
+        assert!(evaluated.get("mode").is_none(), "the helper must not receive an index whose original labels are unknown");
+        assert!(evaluated.get("otherSource").is_some(), "hidden layer source data still reaches the helper");
         assert!(!upgrade_instance(spec, &mut g, &mut Ids(&mut next), [100.0, 50.0]), "a second upgrade changes nothing");
         // A later version has Retired back: it shows again.
         let again = EffectSpec {

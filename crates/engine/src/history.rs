@@ -8,11 +8,11 @@
 //! every state as a tree and [`Session::goto_history`] jumps to any of them, on any branch: the
 //! path to the target becomes the working line, and the line you left becomes a branch.
 //!
-//! States are whole-project snapshots (`Arc<Project>`), identified by their address while the
-//! history holds them ([`HistoryNode::id`]), so ids stay valid across undo, redo and jumps.
+//! States are whole-project snapshots (`Arc<Project>`). Their original addresses identify them
+//! across undo, redo, jumps and helper metadata upgrades ([`HistoryNode::id`]).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use effectcraft_project::Project;
 use serde::Serialize;
@@ -33,6 +33,15 @@ pub struct History {
     pub merge_key: Option<String>,
     /// Alternative futures kept when a new step was made after undoing.
     pub branches: Vec<Branch>,
+    // Only metadata upgrades change a state's allocation without making a new history step.
+    pub(crate) upgraded: HashMap<usize, UpgradedState>,
+}
+
+#[derive(Clone)]
+pub(crate) struct UpgradedState {
+    // Weak references prevent address reuse without retaining the project contents.
+    snapshot: Weak<Project>,
+    original: Weak<Project>,
 }
 
 /// A line of states that grows from another state of the history.
@@ -155,7 +164,7 @@ impl Arena {
     }
 
     /// Depth-first listing: the working line's child first, then branches in creation order.
-    fn listing(&self) -> Vec<HistoryNode> {
+    fn listing(&self, history: &History) -> Vec<HistoryNode> {
         let on_line = self.on_line();
         let pos_in_line: HashMap<usize, usize> = self.line.iter().enumerate().map(|(k, &i)| (i, k)).collect();
         let cur_pos = pos_in_line[&self.current];
@@ -168,7 +177,7 @@ impl Arena {
             let line = on_line[n];
             out.push(HistoryNode {
                 index: out.len(),
-                id: state_id(&self.state[n]),
+                id: history.state_id(&self.state[n]),
                 label: self.label[n].clone(),
                 parent: self.parent[n].and_then(|p| order.get(&p).copied()),
                 depth,
@@ -189,6 +198,39 @@ impl Arena {
 }
 
 impl History {
+    fn identity(&self, project: &Arc<Project>) -> usize {
+        self.upgraded.get(&key(project)).map_or_else(|| key(project), |state| state.original.as_ptr() as usize)
+    }
+
+    fn state_id(&self, project: &Arc<Project>) -> String {
+        format!("s{:x}", self.identity(project))
+    }
+
+    /// Whether two project snapshots represent the same history state, including helper upgrades.
+    pub fn same_state(&self, a: &Arc<Project>, b: &Arc<Project>) -> bool {
+        self.identity(a) == self.identity(b)
+    }
+
+    /// Replace the storage of a history state after a helper upgrade, preserving its identity.
+    pub(crate) fn preserve_upgraded_state(&mut self, before: &Arc<Project>, after: &Arc<Project>) {
+        self.upgraded.retain(|_, state| state.snapshot.strong_count() > 0);
+        let original = self.upgraded.get(&key(before)).map_or_else(|| Arc::downgrade(before), |state| state.original.clone());
+        self.upgraded.insert(key(after), UpgradedState { snapshot: Arc::downgrade(after), original });
+        for branch in &mut self.branches {
+            if Arc::ptr_eq(&branch.parent, before) {
+                branch.parent = after.clone();
+            }
+        }
+    }
+
+    /// Restore the history before a script group trimmed its starting step. Keep the equivalent
+    /// snapshots created by helper registrations inside the group.
+    pub fn restore_before_group(&mut self, prior: &Self) {
+        let upgrades = std::mem::take(&mut self.upgraded);
+        *self = prior.clone();
+        self.upgraded.extend(upgrades);
+    }
+
     /// Record a new step made from `before`: the redo line (if any) is kept as a branch.
     pub fn record(&mut self, label: &str, before: Arc<Project>, levels: usize) {
         self.abandon_redo(&before);
@@ -261,7 +303,7 @@ impl History {
 
     /// The history as a tree, given the current state.
     pub fn tree(&self, current: &Arc<Project>) -> Vec<HistoryNode> {
-        Arena::build(self, current).listing()
+        Arena::build(self, current).listing(self)
     }
 
     /// Number of states on branches (not on the working line).
@@ -282,7 +324,7 @@ impl Session {
     /// id.
     pub fn goto_history(&mut self, id: &str) -> bool {
         let a = Arena::build(&self.history, &self.project);
-        let Some(target) = a.state.iter().position(|s| state_id(s) == id) else { return false };
+        let Some(target) = a.state.iter().position(|s| self.history.state_id(s) == id) else { return false };
         if target == a.current {
             return true;
         }

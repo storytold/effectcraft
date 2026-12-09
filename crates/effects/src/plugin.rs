@@ -430,6 +430,10 @@ pub fn plugins() -> Vec<&'static EffectSpec> {
     plugin_specs().read().map(|v| v.clone()).unwrap_or_default()
 }
 
+pub(crate) fn find_spec(id: &str) -> Option<&'static EffectSpec> {
+    plugin_specs().read().ok()?.iter().copied().find(|spec| spec.id == id)
+}
+
 /// How many plug-in effects are registered. It only grows, so a changed count tells that effects
 /// were registered since it was last read (helpers and plug-ins load after a project opened).
 pub fn plugin_count() -> usize {

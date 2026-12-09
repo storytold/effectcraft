@@ -1597,6 +1597,31 @@ fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
     assert!(g.get("mode").is_some());
 }
 
+/// A state listed before registration remains reachable when a helper adds parameters to it.
+#[test]
+fn history_ids_survive_helper_upgrades_during_navigation() {
+    const ID: &str = "org.test.engine.helper-history-ids-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    let uid = add_saved_helper_instance(&mut s, a, ID);
+    let current_id = |s: &Session| s.history_tree().into_iter().find(|state| state.current).unwrap().id;
+    let before = current_id(&s);
+    s.execute("layer.rename", json!({"layer": a, "name": "Renamed"})).unwrap();
+    let after = current_id(&s);
+
+    s.execute("effect.helpers.scan", json!({})).unwrap();
+    assert_eq!(current_id(&s), after);
+    assert!(s.goto_history(&before));
+    s.execute("effect.helpers.list", json!({})).unwrap();
+    assert_eq!(current_id(&s), before);
+    assert!(effect_group(&s, a, uid).get("origin").is_some());
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(current_id(&s), after);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(current_id(&s), before);
+    assert!(s.goto_history(&after));
+}
+
 /// #4210: a batch that starts the helper before its first edit is still one undo step.
 #[test]
 fn a_batch_that_starts_a_helper_before_its_first_edit_is_one_undo_step() {

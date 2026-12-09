@@ -234,11 +234,26 @@ impl Params {
 /// are also keyed by their match path (`group/sub/param`, the first group with each match id),
 /// which is how effects with twirl-down groups declare and read them.
 pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -> Params {
-    fn walk(g: &PropGroup, pre: &str, mpre: &str, eval: &mut dyn FnMut(&Property) -> Value, out: &mut HashMap<String, Value>) {
+    let helper = match &g.kind {
+        GroupKind::Effect { effect }
+            if !effect.starts_with("ec.") && g.props().any(|p| matches!(p.ui, ParamUi::Hidden) && matches!(p.value, Value::Enum(_))) =>
+        {
+            plugin::find_spec(effect)
+        }
+        _ => None,
+    };
+    fn walk(g: &PropGroup, pre: &str, mpre: &str, eval: &mut dyn FnMut(&Property) -> Value, out: &mut HashMap<String, Value>, helper: Option<&EffectSpec>) {
         let mut gi = 0;
         for c in &g.children {
             match c {
                 effectcraft_project::Node::Prop(p) => {
+                    // A returning popup without its original labels stays hidden. Omit the
+                    // old index so the helper uses its declared default instead.
+                    if matches!(p.ui, ParamUi::Hidden)
+                        && helper.is_some_and(|s| s.params.iter().any(|ps| ps.id == p.match_id && matches!(ps.ui, ParamUi::Popup { .. })))
+                    {
+                        continue;
+                    }
                     let v = eval(p);
                     if !mpre.is_empty() {
                         out.entry(format!("{mpre}{}", p.match_id)).or_insert_with(|| v.clone());
@@ -252,13 +267,13 @@ pub fn flatten_params(g: &PropGroup, eval: &mut dyn FnMut(&Property) -> Value) -
                     out.insert(format!("{sp}@name"), Value::Str(sg.name.clone()));
                     out.insert(format!("{sp}@enabled"), Value::Bool(sg.enabled));
                     out.insert(format!("{sp}@uid"), Value::Scalar(sg.uid as f64));
-                    walk(sg, &sp, &format!("{mpre}{}/", sg.match_id), eval, out);
+                    walk(sg, &sp, &format!("{mpre}{}/", sg.match_id), eval, out, None);
                 }
             }
         }
     }
     let mut values = HashMap::new();
-    walk(g, "", "", eval, &mut values);
+    walk(g, "", "", eval, &mut values, helper);
     Params { values }
 }
 

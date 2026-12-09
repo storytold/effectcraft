@@ -115,7 +115,7 @@ impl Session {
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
         self.drop_crypto_probe();
         // Back at the saved state (undo, redo, a history jump or a rolled-back batch).
-        if Arc::ptr_eq(&self.project, &self.saved_project) {
+        if self.history.same_state(&self.project, &self.saved_project) {
             self.saved_revision = self.revision;
         }
         self.refresh_aux_footage();
@@ -211,13 +211,7 @@ impl Session {
         let Some(p) = upgrade_plugin_effects(&self.project) else { return };
         let was_saved = !self.is_dirty();
         let old = std::mem::replace(&mut self.project, Arc::new(p));
-        // History identifies a state by its `Arc`: branches growing from the replaced state
-        // follow it, or the next edit would prune them.
-        for b in &mut self.history.branches {
-            if Arc::ptr_eq(&b.parent, &old) {
-                b.parent = self.project.clone();
-            }
-        }
+        self.history.preserve_upgraded_state(&old, &self.project);
         if was_saved {
             self.saved_project = self.project.clone();
         }
