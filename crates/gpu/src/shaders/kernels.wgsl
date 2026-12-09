@@ -217,7 +217,7 @@ fn convert(@builtin(global_invocation_id) gid: vec3<u32>) {
         textureStore(out, p, s);
         return;
     }
-    var c = s.xyz / a;
+    var c = unpremul_rgb(s.xyz, a);
     let dc = P.u[0].x;
     if (dc != 0u) {
         c = vec3<f32>(curve_decode(dc, c.x), curve_decode(dc, c.y), curve_decode(dc, c.z));
@@ -391,7 +391,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
     let thr = P.f[0].x;
-    var l = luminance(px.xyz / a);
+    var l = luminance(unpremul_rgb(px.xyz, a));
     if (P.u[0].y != 0u) {
         l = a;
     }
@@ -413,7 +413,7 @@ fn glow_bright(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Original colours, per channel (effects::misc::glow_bright_channel): gain 8.0 is
         // effects::GLOW_GAIN, 0.0611 is effects::GLOW_KNEE (checked by the test
         // glow_constants_match_the_cpu).
-        let c = max(8.0 * (px.xyz / a - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
+        let c = max(8.0 * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - 0.0611)), vec3<f32>(0.0));
         textureStore(out, p, vec4<f32>(c * a, ga));
     }
 }
@@ -636,7 +636,7 @@ fn put(px: vec4<f32>, g: vec3<f32>, ga: f32, blend_orig: f32) -> vec4<f32> {
 
 // Straight-colour map helper: skips transparent pixels (Image::map_straight).
 fn straight(px: vec4<f32>) -> vec3<f32> {
-    return px.xyz / px.w;
+    return unpremul_rgb(px.xyz, px.w);
 }
 
 // u[0].x = op:
@@ -766,7 +766,10 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let ow = P.f[1].x;
                 var o = vec3<f32>(0.0);
                 for (var i = 0; i < 3; i++) {
-                    o[i] = levels_level(c[i], ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
+                    // Levels saturates its own infinite inputs after clipping and gamma (as in
+                    // fx_tone's Levels), so pass an infinity through rather than unpremul_rgb's F32_MAX.
+                    let v = select(c[i], px[i], levels_is_inf(px[i]));
+                    o[i] = levels_level(v, ib, iw, g, ob, ow, P.u[0].y != 0u, P.u[0].z != 0u);
                 }
                 px = vec4<f32>(o * a, a);
             }
@@ -837,7 +840,7 @@ fn pointwise(@builtin(global_invocation_id) gid: vec3<u32>) {
                 var c = vec3<f32>(0.0);
                 var aa = max(a, 0.0);
                 if (a > 1e-6) {
-                    c = px.xyz / a;
+                    c = unpremul_rgb(px.xyz, a);
                     aa = a;
                 }
                 var o = vec3<f32>(0.0);
@@ -976,7 +979,7 @@ fn bokeh_boost(@builtin(global_invocation_id) gid: vec3<u32>) {
     let satk = P.f[0].z;
     if (c.w > 0.0 && gain > 0.0) {
         let a = c.w;
-        let rgb = c.xyz / a;
+        let rgb = unpremul_rgb(c.xyz, a);
         let l = 0.2126 * rgb.x + 0.7152 * rgb.y + 0.0722 * rgb.z;
         if (!(l < thr || (thr >= 1.0 && l < 1.0))) {
             var over = 1.0;

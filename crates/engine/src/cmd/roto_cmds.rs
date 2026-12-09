@@ -320,9 +320,7 @@ fn span(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let [lo, hi] = rt::frame_limits(comp, l);
     let mut d = data_of(g);
-    let base = d.base.ok_or_else(|| bad(cmd, "no strokes yet"))?;
-    let first = d.strokes.iter().map(|s| s.frame).min().unwrap_or(base);
-    let last = d.strokes.iter().map(|s| s.frame).max().unwrap_or(base);
+    let [first, last] = d.stroke_bounds().ok_or_else(|| bad(cmd, "no strokes yet"))?;
     // Trimming or shortening the comp can leave saved strokes outside the layer. No span
     // inside its new bounds can contain those strokes; keep them for undo or a later untrim.
     if first < lo || last > hi {
@@ -336,7 +334,7 @@ fn span(s: &mut Session, p: &Value) -> Result<Value> {
         *end = (b.round() as i64).clamp(last, hi);
     }
     write_data(s, "Segmentation Span", cid, lid, uid, &d)?;
-    Ok(json!({"layer": lid.0, "effect": uid, "span": d.span, "base": base}))
+    Ok(json!({"layer": lid.0, "effect": uid, "span": d.span, "base": d.base}))
 }
 
 fn freeze(s: &mut Session, p: &Value) -> Result<Value> {

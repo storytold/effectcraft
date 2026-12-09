@@ -62,6 +62,44 @@ pub(crate) fn click_pick(app: &mut EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]
     pick_layer(app, ectx, cpt, toggle, false)
 }
 
+/// Select the shape group under a pointer click, leaving layer/vertex interactions to the viewer.
+pub(super) fn pick_shape_group(app: &mut EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2]) -> bool {
+    let mut target = None;
+    for layer in selectable_layers(ectx.comp, ectx.time) {
+        if matches!(layer.source, LayerSource::Shape)
+            && !layer.is_3d()
+            && let Some(contents) = layer.props.sub("contents")
+            && let Some(inv) = l2c(ectx, layer).0.inverse()
+        {
+            let p = inv.apply(gv2(cpt[0], cpt[1]));
+            // The paint hit test includes stroke caps and miters outside the layer's visual quad.
+            if let Some(uid) = effectcraft_engine::render::shapes::group_at(ectx, layer, contents, [p.x, p.y]) {
+                target = Some((layer, contents, uid));
+                break;
+            }
+        }
+        if layer_quad(ectx, layer).is_some_and(|(_, quad, _)| point_in_quad(cpt, &quad)) {
+            // Preserve the usual click selection if a layer in front claims the point.
+            return false;
+        }
+    }
+    let Some((layer, contents, uid)) = target else { return false };
+    if let Err(e) = app.session.execute("prop.select", json!({"layer": layer.id.0, "prop": uid, "selectKeys": false})) {
+        app.ui.status = e.to_string();
+        return false;
+    }
+    let tl = &mut app.ui.timeline;
+    tl.open_layers.insert(layer.id.0);
+    tl.open_groups.insert(contents.uid);
+    if let Some(kinds) = tl.layer_reveal.get_mut(&layer.id.0).filter(|kinds| !kinds.is_empty()) {
+        tl.reveal_props.insert(uid);
+        if !kinds.iter().any(|kind| kind == "props") {
+            kinds.push("props".into());
+        }
+    }
+    true
+}
+
 fn pick_layer(app: &mut EffectcraftApp, ectx: &EvalCtx, cpt: [f64; 2], toggle: bool, prefer_selected: bool) -> Option<LayerId> {
     if toggle {
         let hit = layer_at(ectx, cpt)?.id;

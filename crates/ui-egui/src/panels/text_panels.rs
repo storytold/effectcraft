@@ -479,16 +479,16 @@ pub fn character(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         }
         y += 20.0 + axes.len().div_ceil(2) as f32 * 24.0;
     }
-    // (Room for the status line at the bottom.)
+    // The status follows the final control and scrolls with the content.
     scroll.end(ui, &mut app.auto, "character.scroll", y + 44.0 - top, &t);
     match &target {
         None => {
-            p.text(pos2(rect.center().x, rect.max.y - 20.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
+            p.text(pos2(rect.center().x, y + 26.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
         }
         Some(tt) if tt.range.is_some() => {
             let [a, b] = tt.range.unwrap_or_default();
             let msg = if a == b { "Editing: caret (applies to typed text)".to_string() } else { format!("Editing: {} characters selected", b - a) };
-            p.text(pos2(x0, rect.max.y - 14.0), Align2::LEFT_CENTER, msg, Tokens::ui(10.5), t.text_faint);
+            p.text(pos2(x0, y + 26.0), Align2::LEFT_CENTER, msg, Tokens::ui(10.5), t.text_faint);
         }
         _ => {}
     }
@@ -750,10 +750,10 @@ pub fn paragraph(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         actions.push(json!({"hangingPunctuation": !doc.hanging_punctuation}));
     }
     app.auto.add("paragraph.hangingPunctuation", hr, "Roman Hanging Punctuation");
-    // (Room for the status line at the bottom.)
+    // The hint follows the final control and scrolls with the content.
     scroll.end(ui, &mut app.auto, "paragraph.scroll", y + 44.0 - top, &t);
     if !enabled {
-        p.text(pos2(rect.center().x, rect.max.y - 20.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
+        p.text(pos2(rect.center().x, y + 26.0), Align2::CENTER_CENTER, tr("Select a text layer"), Tokens::ui(11.0), t.text_faint);
     }
     let Some(tt) = target else { return };
     for a in actions {
@@ -1161,6 +1161,55 @@ fn header_menu<H, R>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_text_panels_keep_hints_and_editing_status_clear_of_controls() {
+        for (panel, editing) in [("character", false), ("character", true), ("paragraph", false)] {
+            let mut session = effectcraft_engine::Session::default();
+            if editing {
+                session.execute("comp.new", json!({"name": "Type", "width": 640, "height": 360, "duration": 2})).unwrap();
+                let layer = session.execute("layer.newText", json!({"text": "Text"})).unwrap()["layer"].as_u64().unwrap();
+                session.execute("text.edit", json!({"layer": layer, "caret": 1})).unwrap();
+            }
+            let mut app = EffectcraftApp::new(session);
+            let ctx = egui::Context::default();
+            crate::framework::install_headless(&ctx);
+            crate::theme::install(&ctx, &app.tokens, "en");
+            for height in [100.0, 150.0, 190.0, 200.0, 250.0, 300.0, 380.0, 500.0] {
+                app.auto.elements.clear();
+                let area = Rect::from_min_size(pos2(20.0, 20.0), vec2(300.0, height));
+                let mut output =
+                    ctx.run_ui(egui::RawInput { screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 800.0))), ..Default::default() }, |ui| {
+                        if panel == "character" { character(&mut app, ui, area) } else { paragraph(&mut app, ui, area) }
+                    });
+                output.textures_delta.clear();
+                let mut status_visible = false;
+                for shape in &output.shapes {
+                    let egui::Shape::Text(text) = &shape.shape else { continue };
+                    if text.galley.text() != "Select a text layer" && !text.galley.text().starts_with("Editing:") {
+                        continue;
+                    }
+                    let visible = Rect::from_min_size(text.pos, text.galley.size()).intersect(shape.clip_rect);
+                    if !visible.is_positive() {
+                        continue;
+                    }
+                    status_visible = true;
+                    for control in app.auto.elements.iter().filter(|e| e.id.starts_with(panel) && !e.id.ends_with(".scroll")) {
+                        let [x, y, w, h] = control.rect;
+                        let control_rect = Rect::from_min_size(pos2(x, y), vec2(w, h)).intersect(area);
+                        assert!(
+                            !control_rect.is_positive() || !visible.intersects(control_rect),
+                            "{panel}, editing={editing}, height={height}: status {visible:?} overlaps {} {control_rect:?}",
+                            control.id
+                        );
+                    }
+                }
+                if height == 500.0 {
+                    assert!(status_visible, "{panel}, editing={editing}: the status remains available below the controls");
+                }
+            }
+        }
+    }
 
     /// #577: every font's "Sample" preview lands inside its row's preview box: at its natural size
     /// when it fits, else scaled down; nothing for no outlines.

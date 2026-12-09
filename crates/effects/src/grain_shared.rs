@@ -74,12 +74,12 @@ const MANUAL: u32 = 1;
 
 /// The Sampling group of Match Grain (`intensity`: with its per-point Intensity) and Remove
 /// Grain, in Effect Controls order.
-pub(crate) fn sampling_params(intensity: bool) -> Vec<ParamSpec> {
+pub(crate) fn sampling_params(intensity: bool, max_sample_size: f64) -> Vec<ParamSpec> {
     let mut v = vec![
         // −1 (projects saved before Source Frame existed) samples the frame being rendered.
         p("sampling/sourceFrame", "Source Frame", num(0.0), slider(-1.0, 100000.0, 0.0, 300.0, 0)),
         p("sampling/numberOfSamples", "Number of Samples", num(80.0), slider(1.0, 500.0, 1.0, 200.0, 0)),
-        p("sampling/sampleSize", "Sample Size", num(9.0), slider(3.0, 64.0, 3.0, 32.0, 0)),
+        p("sampling/sampleSize", "Sample Size", num(9.0), slider(3.0, max_sample_size, 3.0, 32.0, 0)),
         p("sampling/sampleBoxColor", "Sample Box Color", crate::col(1.0, 1.0, 0.0), ParamUi::Color),
         p("sampling/samplingProcess", "Sampling Process", Value::Enum(0), popup(&SAMPLE_SELECTION)),
     ];
@@ -691,7 +691,7 @@ mod tests {
     #[test]
     fn manual_sampling_uses_the_noise_sample_points() {
         let img = noisy(64, 48, 0.1, 2);
-        let mut params = Params { values: sampling_params(true).iter().map(|p| (p.id.to_string(), crate::default_value(p, [64.0, 48.0]))).collect() };
+        let mut params = Params { values: sampling_params(true, 64.0).iter().map(|p| (p.id.to_string(), crate::default_value(p, [64.0, 48.0]))).collect() };
         params.values.insert("sampling/samplingProcess".into(), Value::Enum(1));
         params.values.insert("sampling/numberOfSamples".into(), num(3.0));
         params.values.insert(POINT_IDS[0].into(), Value::Vec2([10.0, 10.0]));

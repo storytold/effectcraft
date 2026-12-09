@@ -320,7 +320,7 @@ fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> 
     let unmult = pr.b("unMult");
     // `(copy)`: the input's own channel of the same position, never an aux channel.
     let own = |k: usize, n: &str| effectcraft_effects::extractor_own_channel(k, n).and_then(|c| u32::try_from(c).ok());
-    let src_ch: Vec<Option<&[f32]>> = names.iter().map(|n| a.and_then(|a| effectcraft_effects::extractor_aux_channel(a, n))).collect();
+    let src_ch = names.map(|n| a.and_then(|a| effectcraft_effects::extractor_aux_channel(a, n)));
     if src_ch.iter().all(Option::is_none) && bp == 0.0 && wp == 1.0 && !unmult && names.iter().enumerate().all(|(k, n)| own(k, n) == Some(k as u32)) {
         return Some(b);
     }
@@ -328,14 +328,15 @@ fn extractor(e: &mut Enc, ctx: &EffectCtx, b: GBuf, a: Option<&AuxChannels>) -> 
     let sources: [u32; 4] = std::array::from_fn(|k| if src_ch[k].is_some() { 4 } else { own(k, names[k]).unwrap_or(5) });
     let plane = match a {
         Some(a) if src_ch.iter().any(Option::is_some) => {
-            let tex = aux_texture(e, a, [src_ch[0], src_ch[1], src_ch[2], src_ch[3]])?;
+            let tex = aux_texture(e, a, src_ch.map(|source| source.map(|(plane, _)| plane)))?;
             Some(lookup(e, &b, a.scale, &tex, [0.5, 0.5], [0.0; 4]))
         }
         _ => None,
     };
     let mut p = op(8);
-    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, 0];
+    p.u[0] = [8, unmult as u32, pr.b("clip") as u32, crate::ops::curve_id(ctx.env.linear_aux_encoding)];
     p.u[1] = sources;
+    p.u[2] = src_ch.map(|source| source.is_some_and(|(_, is_color)| is_color) as u32);
     p.f[0] = [bp, wp, 0.0, 0.0];
     let out = e.scratch(b.img.width, b.img.height);
     e.pixels("fxd_point", &p, &b.img, plane.as_ref(), &out, None);

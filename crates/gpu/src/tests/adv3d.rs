@@ -699,7 +699,8 @@ fn gpu_compositor_draws_split_advanced_3d_runs_and_skies() {
 #[test]
 fn adapters_that_cannot_rasterise_render_advanced_3d_on_the_cpu() {
     crate::tests::hold_gpu_lock();
-    let Some(mut ctx) = crate::context::GpuContext::headless() else { return };
+    let made = pollster::block_on(crate::context::GpuContext::request());
+    let Some(mut ctx) = crate::tests::require_gpu("adapter without rasterisation", made) else { return };
     ctx.adv3d_raster = false;
     let g = Gpu::from_context(ctx);
     let (p, cid) = scene_project();

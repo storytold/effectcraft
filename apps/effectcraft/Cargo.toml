@@ -27,7 +27,6 @@ serde_json = { workspace = true }
 # The window's monitors, size and position (src/window.rs), and macOS event-loop options (no app
 # activation when driven by an agent). The same winit eframe runs on.
 winit = { version = "0.30", default-features = false }
-rfd = { workspace = true }
 pollster = { workspace = true }
 cpal = { workspace = true }
 log = { workspace = true }
@@ -36,6 +35,9 @@ chrono = { workspace = true }
 thiserror = { workspace = true }
 # MIT; safe process handles and target-only memory observation for the crash helper.
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+rfd = { workspace = true }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 # Native GNOME/Wayland controls without a bundled title font.
@@ -53,6 +55,8 @@ winresource = "0.1"
 tempfile = { workspace = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# rfd 0.18 passes the starting directory and suggested filename to AppKit separately.
+rfd-macos = { package = "rfd", version = "0.18", default-features = false }
 # Keep the control channel responsive when the window is covered (App Nap / occlusion throttling).
 objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSProcessInfo", "NSString", "NSObject"] }
 # The native menu bar (NSMenu). MIT OR Apache-2.0; macOS only, never in the web build.
@@ -70,3 +74,7 @@ fmv-macos-events = "=0.1.0"
 craft-update = { workspace = true }
 # SetCurrentProcessExplicitAppUserModelID: the Nightly window's own taskbar identity.
 winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }
+
+# GhostBSD ships a PulseAudio server.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }

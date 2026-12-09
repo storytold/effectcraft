@@ -52,6 +52,27 @@ fn timeline_blank_outline_and_time_graph_offer_the_new_submenu() {
     }
 }
 
+/// The blank viewer can create a primitive and still offers composition commands.
+#[test]
+fn blank_viewer_menu_creates_a_3d_primitive() {
+    use effectcraft_engine::project::{LayerSource, PrimitiveKind};
+
+    let mut h = harness();
+    let p = rect(&h, "viewer.comp").center();
+    right_click(&mut h, p);
+    assert!(h.query_by_label("Reveal Composition in Project").is_some());
+    assert!(h.state().auto.find("viewer.context.preview").is_some());
+    assert!(h.state().auto.find("viewer.context.layout").is_some());
+    h.get_by_label("New").click();
+    h.run_steps(3);
+    h.get_by_label("3D Primitive").click();
+    h.run_steps(3);
+    h.get_by_label("Cube").click();
+    h.run_steps(3);
+    let comp = h.state().session.active_comp().unwrap();
+    assert!(matches!(comp.layers[0].source, LayerSource::Primitive { kind: PrimitiveKind::Cube }));
+}
+
 /// Right-clicking the composition in the viewer offers Composition Settings…, which opens on the
 /// comp the viewer shows.
 #[test]
