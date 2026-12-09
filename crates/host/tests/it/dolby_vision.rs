@@ -1,0 +1,385 @@
+//! Dolby Vision movies through the fully wired session: what the footage records of the
+//! configuration comes from the stream information of the track the source decodes, a
+//! configuration whose base layer doesn't show on its own fails to import, and one that does shows
+//! its base layer exactly as the same HEVC stream without Dolby Vision. The movies, MOV, MP4 and
+//! Matroska, are muxed here with craft-media's writers around a real HEVC stream from craft-video's
+//! encoder.
+
+use std::io::Cursor;
+use std::sync::OnceLock;
+
+use craft_media::isobmff::{
+    Brand, ColorInfo, DolbyVisionConfig, FourCc, FragmentedWriter, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions,
+};
+use craft_media::matroska::{BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
+use effectcraft_engine::Session;
+use effectcraft_engine::render::RenderOpts;
+use effectcraft_project::{Footage, ItemId, ItemKind};
+use effectcraft_time::Tick;
+use serde_json::{Value, json};
+use tempfile::TempDir;
+
+const W: usize = 64;
+const H: usize = 48;
+const FPS: u32 = 30;
+const FRAMES: u16 = 4;
+
+/// An HEVC Main 10 stream tagged BT.2020 HLG, as an iPhone records: [`FRAMES`] flat frames, each
+/// brighter than the one before, so a frame shown out of order, twice or not at all shows.
+struct Stream {
+    hvcc: Vec<u8>,
+    frames: Vec<(Vec<u8>, bool)>,
+}
+
+fn stream() -> &'static Stream {
+    static STREAM: OnceLock<Stream> = OnceLock::new();
+    STREAM.get_or_init(|| {
+        use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile};
+        let mut cfg = EncoderConfig::new(W as u32, H as u32, FPS, 1);
+        cfg.profile = Profile::Main10;
+        (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (9, 18, 9);
+        let mut enc = Encoder::new(cfg).expect("encoder");
+        let chroma = vec![512u16; W * H / 4];
+        let frames = (0..FRAMES)
+            .map(|i| {
+                let luma = vec![200 + 150 * i; W * H];
+                let p = enc.encode(&Frame { y: &luma, u: &chroma, v: &chroma, y_stride: W, uv_stride: W / 2 }).expect("frame");
+                (p.data, p.keyframe)
+            })
+            .collect();
+        Stream { hvcc: enc.hvcc(), frames }
+    })
+}
+
+const HLG: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 18, matrix: 9, full_range: false };
+const SDR: ColorInfo = ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false };
+
+/// The stream's sample entry, of type `format`, tagged `color`, with Dolby Vision configuration `dv`.
+fn entry(format: &[u8; 4], color: ColorInfo, dv: Option<DolbyVisionConfig>) -> SampleEntry {
+    let mut e = SampleEntry::hevc(HevcConfig::parse(&stream().hvcc).expect("hvcC"), W as u16, H as u16);
+    e.format = FourCc(*format);
+    if let Some(v) = e.video.as_mut() {
+        v.color = Some(color);
+        v.dolby_vision = dv;
+    }
+    e
+}
+
+/// A video track of `entry`, with the stream's frames or, without `frames`, none.
+fn track(entry: SampleEntry, frames: bool) -> (TrackConfig, Vec<WriteSample<'static>>) {
+    let samples = if frames { stream().frames.as_slice() } else { &[] };
+    let samples = samples.iter().map(|(data, key)| WriteSample { data, duration: 1, composition_offset: 0, is_sync: *key }).collect();
+    (TrackConfig::new(entry, FPS), samples)
+}
+
+/// A movie of `tracks` (each a track and its frames), in that order: a MOV, or with `fragmented`
+/// an fMP4, whose header lists no samples.
+fn movie_of(tracks: Vec<(TrackConfig, Vec<WriteSample<'static>>)>, fragmented: bool) -> Vec<u8> {
+    // Every track goes in before any frame (the fragmented muxer refuses a track after its first
+    // fragment). The two muxers have the same calls but share no trait, hence a macro.
+    macro_rules! mux {
+        ($writer:expr) => {{
+            let mut w = $writer;
+            let (configs, frames): (Vec<_>, Vec<_>) = tracks.into_iter().unzip();
+            let ids: Vec<_> = configs.into_iter().map(|c| w.add_track(c).expect("track")).collect();
+            for (t, samples) in ids.into_iter().zip(frames) {
+                for s in samples {
+                    w.write_sample(t, s).expect("frame");
+                }
+            }
+            w.finish().expect("finish").into_inner()
+        }};
+    }
+    if fragmented {
+        mux!(FragmentedWriter::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)))
+    } else {
+        mux!(Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).expect("writer"))
+    }
+}
+
+/// The stream in one track of type `format` with configuration `dv`.
+fn movie(format: &[u8; 4], dv: Option<DolbyVisionConfig>, fragmented: bool) -> Vec<u8> {
+    movie_of(vec![track(entry(format, HLG, dv), true)], fragmented)
+}
+
+/// The stream in a Matroska movie's one track, with configuration `dv` where Matroska keeps it: in
+/// a block addition mapping of the track.
+fn matroska(dv: Option<DolbyVisionConfig>) -> Vec<u8> {
+    let frame_ns = 1_000_000_000 / i64::from(FPS);
+    let mut track = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
+    track.codec_private = stream().hvcc.clone();
+    track.video_size = Some((W as u32, H as u32));
+    track.default_duration_ns = Some(frame_ns as u64);
+    track.block_addition_mappings = dv.iter().map(BlockAdditionMapping::dolby_vision).collect();
+    let mut w = MkvWriter::new(Cursor::new(Vec::new()), vec![track], MuxOptions::default()).expect("writer");
+    for (i, (data, key)) in stream().frames.iter().enumerate() {
+        w.write_frame(0, i as i64 * frame_ns, *key, data, None).expect("frame");
+    }
+    w.finish().expect("finish").into_inner()
+}
+
+/// An iPhone recording's configuration: profile 8, base layer compatibility ID 4 (HLG).
+fn iphone() -> Option<DolbyVisionConfig> {
+    Some(DolbyVisionConfig::new(8, 4, true, false, true, 4).expect("fits"))
+}
+
+/// Profile 5: its base layer is only right with the Dolby Vision metadata applied.
+fn profile_5() -> Option<DolbyVisionConfig> {
+    Some(DolbyVisionConfig::new(5, 4, true, false, true, 0).expect("fits"))
+}
+
+/// A test's own folder, removed when it ends.
+fn folder() -> TempDir {
+    tempfile::tempdir().expect("a temporary folder")
+}
+
+/// `name` in `dir`.
+fn path(dir: &TempDir, name: &str) -> String {
+    dir.path().join(name).to_string_lossy().into_owned()
+}
+
+/// Each box on the path `names` from the top level, as its (start, end) in `bytes`.
+fn box_path(bytes: &[u8], names: &[&[u8; 4]]) -> Vec<(usize, usize)> {
+    let mut found: Vec<(usize, usize)> = Vec::new();
+    for name in names {
+        let (mut at, end) = found.last().map_or((0, bytes.len()), |&(start, end)| (start + 8, end));
+        loop {
+            assert!(at + 8 <= end, "no {} box", String::from_utf8_lossy(&name[..]));
+            let size = u32::from_be_bytes(bytes[at..at + 4].try_into().expect("size")) as usize;
+            if bytes[at + 4..at + 8] == name[..] {
+                found.push((at, at + size));
+                break;
+            }
+            at += size;
+        }
+    }
+    found
+}
+
+fn set_word(bytes: &mut [u8], at: usize, f: &dyn Fn(u32) -> u32) {
+    let value = f(u32::from_be_bytes(bytes[at..at + 4].try_into().expect("word")));
+    bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
+}
+
+/// `first`, a movie with frames, with the one sample description of `second`'s track listed
+/// first when `added_first` or last otherwise, and every frame of `first` pointing at
+/// description 2: the added description and the frames' own each in turn is the one that is
+/// listed first and the one the frames use. The writer puts `moov` after `mdat`, so the added
+/// bytes move no chunk offset.
+fn add_a_description(mut first: Vec<u8>, second: &[u8], added_first: bool) -> Vec<u8> {
+    const STBL: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
+    let stsd = [&STBL[..], &[b"stsd"]].concat();
+    let (from, to) = box_path(second, &stsd)[5];
+    // The description itself, after `stsd`'s header, version, flags and count.
+    let added = &second[from + 16..to];
+    let path = box_path(&first, &stsd);
+    for &(start, _) in &path {
+        set_word(&mut first, start, &|size| size + added.len() as u32);
+    }
+    let (start, end) = path[5];
+    set_word(&mut first, start + 12, &|count| count + 1);
+    let insert_at = if added_first { start + 16 } else { end };
+    first.splice(insert_at..insert_at, added.iter().copied());
+    // `stsc` runs of chunks: first chunk, samples per chunk, and the description they use.
+    let (stsc, _) = box_path(&first, &[&STBL[..], &[b"stsc"]].concat())[5];
+    let runs = u32::from_be_bytes(first[stsc + 12..stsc + 16].try_into().expect("runs")) as usize;
+    for run in 0..runs {
+        set_word(&mut first, stsc + 16 + run * 12 + 8, &|_| 2);
+    }
+    first
+}
+
+/// `first` with the sample description of `second`, a movie of the same frames, listed after its
+/// own, and every frame pointed at it: a movie whose first description no frame uses.
+fn frames_on_a_second_description(first: Vec<u8>, second: &[u8]) -> Vec<u8> {
+    add_a_description(first, second, false)
+}
+
+/// A movie of `frames` with the description of `decoy`, a movie of another stream, listed before
+/// its own and used by no frame: a first description of its own the frames never name.
+fn an_unused_description_before_its_own(frames: Vec<u8>, decoy: &[u8]) -> Vec<u8> {
+    add_a_description(frames, decoy, true)
+}
+
+/// A movie whose one track carries an APV sample description and no frames: only the
+/// description is ever taken from it.
+fn apv_description_movie() -> Vec<u8> {
+    use craft_media::isobmff::ApvConfig;
+    use craft_video::apv::{Encoder, Profile};
+    let encoder = Encoder::new(Profile::P422_10, 16, 16).expect("apv encoder");
+    let entry = SampleEntry::apv(ApvConfig::from_record(encoder.decoder_config_record()).expect("apvC"), 16, 16);
+    movie_of(vec![track(entry, false)], false)
+}
+
+/// `bytes` written to `name` in `dir` and imported with File ▸ Import into a new composition: the
+/// session and the import's result.
+fn import(dir: &TempDir, name: &str, bytes: &[u8]) -> (Session, Value) {
+    let p = path(dir, name);
+    std::fs::write(&p, bytes).expect("write");
+    let mut s = effectcraft_host::session();
+    let r = s.execute_checked("file.import", json!({"paths": [p], "newComp": true})).expect("import");
+    (s, r)
+}
+
+fn footage(s: &Session, r: &Value) -> Footage {
+    let id = ItemId(r["items"][0].as_u64().unwrap_or_else(|| panic!("no item: {r}")));
+    match &s.project.item(id).expect("the item").kind {
+        ItemKind::Footage(f) => f.clone(),
+        k => panic!("not footage: {k:?}"),
+    }
+}
+
+/// Every frame of the composition the import made, rendered.
+fn frames(s: &Session) -> Vec<Vec<[f32; 4]>> {
+    let comp = s.active_comp_id().expect("the new composition");
+    (0..FRAMES).map(|i| s.render(comp, Tick::from_seconds_f64((f64::from(i) + 0.5) / f64::from(FPS)), RenderOpts::default()).data).collect()
+}
+
+fn mean(frame: &[[f32; 4]]) -> f32 {
+    frame.iter().map(|p| p[0] + p[1] + p[2]).sum::<f32>() / frame.len() as f32
+}
+
+/// `dvh1`, `dvhe` and an iPhone recording's `hvc1` with Dolby Vision 8.4 show their base layer: every
+/// frame as the same stream in a plain `hvc1` movie shows it, each frame its own. The footage
+/// records the configuration it was read from.
+#[test]
+fn dolby_vision_8_4_shows_every_frame_as_the_plain_hevc_movie_does() {
+    let dir = folder();
+    let (s, r) = import(&dir, "plain.mov", &movie(b"hvc1", None, false));
+    assert_eq!(footage(&s, &r).dolby_vision, None);
+    let plain = frames(&s);
+    for pair in plain.windows(2) {
+        assert!(mean(&pair[1]) > mean(&pair[0]), "each frame is brighter than the one before");
+    }
+    let recorded = iphone().map(|c| c.summary());
+    for format in [b"hvc1", b"dvh1", b"dvhe"] {
+        for fragmented in [false, true] {
+            let name = format!("{}-{fragmented}.mov", String::from_utf8_lossy(format));
+            let (s, r) = import(&dir, &name, &movie(format, iphone(), fragmented));
+            assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
+            assert_eq!(footage(&s, &r).dolby_vision, recorded, "{name}");
+            assert!(frames(&s) == plain, "{name} shows other frames than the plain hvc1 movie");
+        }
+    }
+}
+
+/// An iPhone recording's configuration is named in its metadata and the Media Browser's file
+/// information, and the saved project keeps it.
+#[test]
+fn an_iphone_recording_names_its_configuration_and_keeps_it_when_saved() {
+    let dir = folder();
+    let (mut s, r) = import(&dir, "iphone.mov", &movie(b"hvc1", iphone(), false));
+    // How the footage's information names an iPhone recording's configuration.
+    let named = "Dolby Vision 8.4 (HLG base layer)";
+    let m = s.execute("item.metadata", json!({"item": r["items"][0]})).expect("metadata");
+    assert_eq!(m["item"]["dolbyVision"], named, "{m}");
+    let browsed = s.execute("mediaBrowser.fileInfo", json!({"path": path(&dir, "iphone.mov")})).expect("file info");
+    assert_eq!(browsed["footage"]["dolbyVision"], named, "{browsed}");
+    let saved = path(&dir, "iphone.ecproj");
+    s.execute("file.saveAs", json!({"path": saved})).expect("save");
+    let mut back = effectcraft_host::session();
+    back.execute("file.open", json!({"path": saved})).expect("open");
+    assert_eq!(footage(&back, &r).dolby_vision, footage(&s, &r).dolby_vision);
+}
+
+/// Matroska keeps the configuration in a block addition mapping of the track, not in a box: an
+/// iPhone recording's is read from there, and the footage records and names it as it does the
+/// same recording's in a MOV.
+#[test]
+fn a_matroska_recording_names_its_configuration_as_the_mov_does() {
+    let dir = folder();
+    let (mut mov, m) = import(&dir, "iphone.mov", &movie(b"hvc1", iphone(), false));
+    let (mut mkv, k) = import(&dir, "iphone.mkv", &matroska(iphone()));
+    assert_eq!((&k["errors"], &k["warnings"]), (&json!([]), &json!([])), "{k}");
+    let recorded = footage(&mov, &m).dolby_vision;
+    assert!(recorded.is_some());
+    assert_eq!(footage(&mkv, &k).dolby_vision, recorded);
+    let named = |s: &mut Session, r: &Value| s.execute("item.metadata", json!({"item": r["items"][0]})).expect("metadata")["item"]["dolbyVision"].clone();
+    let shown = named(&mut mkv, &k);
+    assert!(shown.is_string(), "{shown}");
+    assert_eq!(shown, named(&mut mov, &m));
+}
+
+/// Profile 5 has no base layer that shows without the Dolby Vision metadata: File ▸ Import makes
+/// nothing and says so, naming the profile, whatever container and entry type hold it and however
+/// the movie is laid out. The browser's import (from memory) refuses it too.
+#[test]
+fn profile_5_fails_to_import_naming_the_profile() {
+    let dir = folder();
+    let mut movies = vec![("p5.mkv".to_string(), matroska(profile_5()))];
+    for format in [b"dvh1", b"dvhe", b"hvc1"] {
+        for fragmented in [false, true] {
+            movies.push((format!("p5-{}-{fragmented}.mov", String::from_utf8_lossy(format)), movie(format, profile_5(), fragmented)));
+        }
+    }
+    for (name, bytes) in movies {
+        let (s, r) = import(&dir, &name, &bytes);
+        assert_eq!(r["items"], json!([]), "{name}: {r}");
+        let errors = r["errors"].to_string();
+        assert!(errors.contains(&name) && errors.contains("Dolby Vision profile 5"), "{name}: {r}");
+        assert!(!s.project.items.values().any(|i| matches!(i.kind, ItemKind::Footage(_))), "{name}");
+        let e = effectcraft_media::probe_bytes(&name, bytes.into()).err().unwrap_or_else(|| panic!("{name} probed from memory"));
+        assert!(e.to_string().contains("Dolby Vision profile 5"), "{name}: {e}");
+    }
+}
+
+/// A fragmented movie's header can declare a video track whose samples never come. What is read
+/// of the movie is the track that plays: here the first declares profile 5, which would be
+/// refused, and the second, without Dolby Vision, plays.
+#[test]
+fn a_fragmented_movie_is_read_from_the_track_that_plays() {
+    let bytes = movie_of(vec![track(entry(b"dvh1", HLG, profile_5()), false), track(entry(b"hvc1", SDR, None), true)], true);
+    let dir = folder();
+    let (s, r) = import(&dir, "two-tracks.mp4", &bytes);
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(footage(&s, &r).dolby_vision, None);
+    let shown = frames(&s);
+    for pair in shown.windows(2) {
+        assert!(mean(&pair[1]) > mean(&pair[0]), "each frame of the second track is shown");
+    }
+}
+
+/// A track can list more than one sample description, and its frames name the one they use, which
+/// is the one the decoder is handed. The footage is read from that one: a first description of
+/// profile 5 that no frame uses doesn't refuse the movie, and profile 5 that the frames use is
+/// refused behind a first description that would show.
+#[test]
+fn a_movie_is_read_from_the_sample_description_its_frames_use() {
+    let dir = folder();
+    let unused = frames_on_a_second_description(movie(b"dvh1", profile_5(), false), &movie(b"hvc1", iphone(), false));
+    let (s, r) = import(&dir, "unused-profile-5.mov", &unused);
+    assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
+    assert_eq!(footage(&s, &r).dolby_vision, iphone().map(|c| c.summary()));
+    let used = frames_on_a_second_description(movie(b"hvc1", iphone(), false), &movie(b"dvh1", profile_5(), false));
+    let (_, r) = import(&dir, "used-profile-5.mov", &used);
+    assert_eq!(r["items"], json!([]), "{r}");
+    assert!(r["errors"].to_string().contains("Dolby Vision profile 5"), "{r}");
+}
+
+/// The frames' own description decides not just what is read of the movie but how its samples are
+/// decoded: with an APV description listed first and the frames naming their plain HEVC one,
+/// the movie plays as the plain HEVC movie it is, not down the APV route only APV samples
+/// survive.
+#[test]
+fn frames_are_played_when_only_the_unused_description_is_apv() {
+    let dir = folder();
+    let (plain, _) = import(&dir, "plain.mov", &movie(b"hvc1", None, false));
+    let shown = frames(&plain);
+    let with = an_unused_description_before_its_own(movie(b"hvc1", None, false), &apv_description_movie());
+    let (s, r) = import(&dir, "unused-apv-first.mov", &with);
+    assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
+    assert_eq!(frames(&s), shown, "{r}: frames differ from the plain HEVC movie's");
+}
+
+/// File ▸ Reload Footage reads the configuration again: a file that gained one shows it, and one
+/// that lost it no longer does.
+#[test]
+fn reload_footage_reads_the_configuration_again() {
+    let dir = folder();
+    let (mut s, r) = import(&dir, "reloaded.mov", &movie(b"hvc1", None, false));
+    for dv in [iphone(), None] {
+        std::fs::write(path(&dir, "reloaded.mov"), movie(b"hvc1", dv.clone(), false)).expect("rewrite");
+        s.execute_checked("file.reloadFootage", json!({"items": [r["items"][0]]})).expect("reload");
+        assert_eq!(footage(&s, &r).dolby_vision, dv.map(|c| c.summary()));
+    }
+}

@@ -269,6 +269,12 @@ pub struct Footage {
     /// timecodes into footage time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_timecode: Option<i64>,
+    /// The Dolby Vision configuration of the video track the file plays, from the stream
+    /// information its source reported when it was probed. It describes the file and never
+    /// changes the footage's pixels: what is shown is the stream's base layer, without the Dolby
+    /// Vision metadata.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dolby_vision: Option<crate::dolby_vision::DolbyVisionSummary>,
     /// Markers the file carries (a WAV's cue points and XMP markers), at footage time. A layer
     /// made from the footage starts with them, and Update Markers From Source copies new ones.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -317,6 +323,7 @@ impl Default for Footage {
             alphabetical: false,
             start_timecode: None,
             file_timecode: None,
+            dolby_vision: None,
             markers: vec![],
             placed_page: false,
         }

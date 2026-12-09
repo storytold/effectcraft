@@ -97,6 +97,32 @@ fn comp_resolution_is_saved_and_old_projects_load_with_auto() {
     assert_eq!(format!("{:?}", a.pixel_form()), format!("{:?}", b.pixel_form()));
 }
 
+/// Footage without a Dolby Vision configuration is saved without the field, so a project saved
+/// before footage recorded one opens and saves again as the same text, and earlier builds read
+/// what this one writes; footage that has one keeps it through the file.
+#[test]
+fn projects_without_dolby_vision_save_as_before_and_footage_with_it_keeps_it() {
+    use crate::dolby_vision::DolbyVisionSummary;
+    use crate::{Footage, FootageKind};
+    let (mut p, _) = project_with_layer();
+    let movie =
+        Footage { path: "/m/clip.mov".into(), kind: FootageKind::Video, width: 64, height: 36, has_video: true, codec: "HEVC".into(), ..Footage::default() };
+    let plain = p.add_item("clip.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(movie.clone()));
+    let text = p.to_file_json().unwrap();
+    assert!(!text.contains("dolby_vision"), "{text}");
+    assert_eq!(Project::from_json(&text).unwrap().to_file_json().unwrap(), text);
+
+    let iphone = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+    assert!(iphone.is_some());
+    let with = p.add_item("iphone.mov", effectcraft_color::Label::Aqua, None, ItemKind::Footage(Footage { dolby_vision: iphone, ..movie }));
+    let back = Project::from_json(&p.to_file_json().unwrap()).unwrap();
+    let recorded = |id| match &back.item(id).unwrap().kind {
+        ItemKind::Footage(f) => f.dolby_vision,
+        k => panic!("not footage: {k:?}"),
+    };
+    assert_eq!((recorded(plain), recorded(with)), (None, iphone));
+}
+
 #[test]
 fn resolution_factors_and_scales() {
     use crate::Resolution;

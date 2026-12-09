@@ -1014,6 +1014,10 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     let (video_info, video_state, presentation, duration) = if let Some(v_idx) = video_idx {
         let video_track = &file.tracks[v_idx];
         let video_params = video_track.codec_params();
+        // What the footage says of its picture is read from the sample description the decoder is
+        // handed, which is the one the frames name and not always the first the track lists.
+        let entry = video_track.decoded_entry();
+        let video = entry.and_then(|e| e.video.as_ref());
         let apv_profile = if video_params.codec == CodecId::Apv {
             Some(simple_mp4_apv_profile(&file, video_track)?)
         } else {
@@ -1022,23 +1026,20 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        let container_color = video.and_then(|v| v.color.as_ref()).map(color_from_isobmff);
         let color = container_color.unwrap_or(ColorInfo::REC709);
-        let (mut width, mut height) = video_track
-            .video()
-            .map(|v| (u32::from(v.width), u32::from(v.height)))
-            .filter(|&(w, h)| w > 0 && h > 0)
-            .unwrap_or((video_track.width, video_track.height));
+        let (mut width, mut height) =
+            video.map(|v| (u32::from(v.width), u32::from(v.height))).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((video_track.width, video_track.height));
         // Probe needs dimensions before decoding. Retain the original rational aperture separately
         // so frame conversion can use the actual visible size, even with in-band parameter sets.
-        let aperture = video_track.video().and_then(|v| v.clean_aperture);
+        let aperture = video.and_then(|v| v.clean_aperture);
         if let Some(clap) = aperture {
-            (width, height) = nal_visible_size_hint(&video_track.entries[0].codec).unwrap_or((width, height));
+            (width, height) = entry.and_then(|e| nal_visible_size_hint(&e.codec)).unwrap_or((width, height));
             if let Some(region) = clean_aperture_region(clap, (width, height)) {
                 (width, height) = (region.w as u32, region.h as u32);
             }
         }
-        let mut par = video_track.video().and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
+        let mut par = video.and_then(|v| v.pixel_aspect).filter(|&(n, d)| n > 0 && d > 0).unwrap_or((1, 1));
         let rotation = video_track.display_rotation().unwrap_or(0) % 4;
         if rotation % 2 == 1 {
             std::mem::swap(&mut width, &mut height);
@@ -1051,7 +1052,7 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         } else if let Some(profile) = apv_profile {
             profile.default_chroma().has_alpha()
         } else {
-            video_track.video().is_some_and(|v| v.depth == 32)
+            video.is_some_and(|v| v.depth == 32)
         };
         let frame_rate = estimate_isobmff_frame_rate(video_track);
         let duration = Tick::from_units(i64::try_from(video_track.duration).unwrap_or(i64::MAX), i64::from(video_track.timescale));
@@ -1061,15 +1062,17 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             let bitrate = (bytes * 8 * u128::from(video_track.timescale)).checked_div(u128::from(video_track.duration)).and_then(|b| u64::try_from(b).ok());
             (profile.name().into(), format.into(), bitrate)
         } else {
-            let bitrate = video_track.entries.first().and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
+            let bitrate = entry.and_then(|e| e.bitrate).map(|b| u64::from(b.avg_bitrate)).filter(|&b| b > 0);
             (video_params.codec.name().to_string(), String::new(), bitrate)
         };
         let video_decoder = match TrackDecoder::with_options(&video_params, TrackDecoderOptions { threads: Some(workers), draft: false }) {
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        let v_info =
-            VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision: None };
+        // The configuration of the track decoded, never of another the file lists: a fragmented
+        // movie can declare video tracks whose samples never come.
+        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
     } else {
@@ -1085,7 +1088,13 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
     };
 
     let start_timecode = video_idx.zip(video_info.as_ref()).and_then(|(idx, info)| isobmff_timecode_origin(&file, idx, info.frame_rate));
-    let apv_cache = video_idx.is_some_and(|idx| matches!(file.tracks[idx].codec(), Some(isobmff::CodecConfig::Apv(_)))).then(ApvFrameCache::default);
+    // The cache routes frames through the APV decode path, so it follows the sample description
+    // the decoder is handed, not the first the track lists: frames of another description must
+    // not be decoded as APV because an unused description at the front says so.
+    let apv_cache = video_idx
+        .and_then(|idx| file.tracks[idx].decoded_entry())
+        .is_some_and(|entry| matches!(entry.codec, isobmff::CodecConfig::Apv(_)))
+        .then(ApvFrameCache::default);
     let container = ContainerFile::Isobmff(file);
     let (audio_tracks, audio_infos) = open_audio_tracks(&container, &*source, audio_candidates)?;
     if video_info.is_none() && audio_tracks.is_empty() {
@@ -1189,7 +1198,8 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             has_alpha: coded_alpha,
             bitrate: None,
             hdr: None,
-            dolby_vision: None,
+            // the decoded track's own, from its block addition mapping
+            dolby_vision: video_track.dolby_vision,
         };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), container_color, par, rotation, duration)

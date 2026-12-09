@@ -303,6 +303,9 @@ impl Text {
             alphabetical,
             start_timecode,
             file_timecode,
+            // The Dolby Vision configuration describes the file; the frames are its base layer's
+            // whatever it says.
+            dolby_vision: _,
             // Markers annotate the footage; they never change its frames.
             markers: _,
             placed_page,

@@ -336,6 +336,12 @@ fn interpret_footage_form(s: &effectcraft_engine::Session, proxy: bool, base: &m
             m.insert("pointUnits".into(), json!(c.units.id()));
         }
     }
+    // Color: the file's Dolby Vision configuration and what is shown of it (read-only: no
+    // parameter of the command changes it).
+    if let Some(dv) = &f.dolby_vision {
+        let label = effectcraft_engine::project::dolby_vision::captioned(dv, |base| tr(base).to_owned());
+        fields.push(Field::note("dolbyVision", &tr_args("{}: the base layer is shown; the Dolby Vision metadata is not applied.", &[&label])));
+    }
     // After Frame Rate: an image sequence's frames (a missing one holds the previous frame),
     // then Start Timecode.
     let mut timing = Vec::new();
@@ -1547,6 +1553,40 @@ mod tests {
         let Some(FieldKind::Note(text)) = note else { panic!("no sequence note: {note:?}") };
         assert!(text.contains("2 missing frames (3–4)") && text.contains("the previous frame is held"), "{text}");
         assert!(!text.contains("color bars"), "{text}");
+    }
+
+    /// Interpret Footage names a movie's Dolby Vision configuration, read-only (no parameter of the
+    /// command carries it); footage without one has no such line.
+    #[test]
+    fn interpret_footage_names_the_dolby_vision_configuration() {
+        use effectcraft_engine::project::dolby_vision::{DolbyVisionSummary, captioned};
+        use effectcraft_engine::project::{Footage, FootageKind, ItemKind};
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let movie = |dolby_vision| {
+            ItemKind::Footage(Footage {
+                path: "/m/clip.mov".into(),
+                kind: FootageKind::Video,
+                width: 4,
+                height: 4,
+                has_video: true,
+                dolby_vision,
+                ..Default::default()
+            })
+        };
+        let iphone = DolbyVisionSummary::from_record(&[1, 0, 0x10, 0x25, 0x40]);
+        let project = std::sync::Arc::make_mut(&mut app.session.project);
+        let with = project.add_item("iphone.mov", Default::default(), None, movie(iphone));
+        let plain = project.add_item("plain.mov", Default::default(), None, movie(None));
+        let note = |app: &mut EffectcraftApp, item| {
+            app.session.state.project_selection = vec![item];
+            assert!(open_form(app, "file.interpretFootage", &json!({})));
+            assert!(app.dialog_state.form.params().get("dolbyVision").is_none(), "{}", app.dialog_state.form.params());
+            app.dialog_state.form.fields.iter().find(|f| f.key == "dolbyVision").map(|f| f.kind.clone())
+        };
+        let Some(FieldKind::Note(text)) = note(&mut app, with) else { panic!("no Dolby Vision note") };
+        let named = captioned(&iphone.expect("an 8.4 record"), String::from);
+        assert!(text.starts_with(&format!("{named}: ")), "{text}");
+        assert!(note(&mut app, plain).is_none());
     }
 
     /// Interpret Footage shows Cineon Settings for DPX footage only. The converted points show in

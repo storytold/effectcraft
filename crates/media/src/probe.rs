@@ -27,7 +27,7 @@ pub fn probe(path: impl AsRef<Path>) -> Result<Footage> {
     let path = path.as_ref();
     // A movie is read in place (its index), not loaded whole.
     if let Some(src) = crate::stream::probe_source(path) {
-        let mut f = footage_from_source(&path.to_string_lossy(), &src?);
+        let mut f = footage_from_source(&path.to_string_lossy(), &src?)?;
         if ext_of(path) == "wav"
             && let Ok(bytes) = crate::read_regular_file(path)
         {
@@ -140,7 +140,7 @@ pub fn probe_bytes(path: &str, bytes: Arc<[u8]>) -> Result<Footage> {
     // A WAV's cue points and XMP markers become the footage's markers.
     let markers = crate::wav_markers::read(&bytes);
     let src = crate::stream::open_bytes(&name, bytes)?;
-    let mut f = footage_from_source(path, &src);
+    let mut f = footage_from_source(path, &src)?;
     f.markers = markers;
     turn_footage(&mut f, turn);
     correct_rate(&mut f, rate);
@@ -195,10 +195,21 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
     }
 }
 
-pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Footage {
-    match src {
+/// Footage `path` as the source opened for it describes it. A movie whose Dolby Vision base layer
+/// doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile named:
+/// EffectCraft shows only the base layer and doesn't apply the metadata, so its colours would be
+/// wrong. Which configuration that is, and whether its base layer shows, is the source's report
+/// of the track it decodes.
+pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
+    let f = match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
+    };
+    match f.dolby_vision {
+        Some(dv) if !dv.base_layer_compatible() => {
+            Err(MediaError::Unsupported(format!("Dolby Vision profile {} has no HDR10, SDR or HLG base layer, so EffectCraft can't show it", dv.profile)))
+        }
+        _ => Ok(f),
     }
 }
 
@@ -236,6 +247,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         sequence: Vec::new(),
         color_profile: v.and_then(|v| profile_of_craft(&v.color)),
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
 }
@@ -286,6 +298,7 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         color_profile: v.and_then(|v| profile_of(&v.color)),
         // counted in video frames, so only with a video stream
         file_timecode: v.and(info.start_timecode),
+        dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
 }

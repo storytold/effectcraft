@@ -2730,7 +2730,9 @@ dependencies = [
 name = "effectcraft-host"
 version = "0.26.0"
 dependencies = [
+ "craft-media",
  "craft-vectorcraft-format",
+ "craft-video",
  "effectcraft-engine",
  "effectcraft-export",
  "effectcraft-expr",
@@ -2907,6 +2909,7 @@ name = "effectcraft-project"
 version = "0.26.0"
 dependencies = [
  "craft-ecproj-format",
+ "craft-media",
  "effectcraft-color",
  "effectcraft-geom",
  "effectcraft-keyframe",

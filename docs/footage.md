@@ -157,6 +157,25 @@ value; the others, like any other layers, are stored as 3 and up in the file's n
 another file). The popup lists them in Effect Controls and the timeline; scripts and
 `prop.get` still see the three standard options.
 
+## Dolby Vision movies
+
+Phones record HDR video as a Dolby Vision layer over an HEVC stream an ordinary player can show
+(on an iPhone, an HLG one). EffectCraft shows that base layer, in `hvc1`, `dvh1` and `dvhe`
+tracks alike and in Matroska files, which keep the configuration in the video track's block
+addition mapping, and leaves the Dolby Vision metadata out. The Project panel's details, Interpret
+Footage and the Metadata panel name the configuration a movie carries, for example
+`Dolby Vision 8.4 (HLG base layer)`: profile 8, with a base layer compatible with HLG (the second
+number: 1 HDR10, 2 SDR, 4 HLG, 6 Ultra HD Blu-ray).
+
+A Dolby Vision stream without such a base layer (profile 5) has no picture EffectCraft can show
+without the metadata, and File ▸ Import refuses it with a message naming the profile. What is
+read is the video track that plays: a track a fragmented movie declares but never fills is
+passed over.
+
+Agents: `item.metadata` and `mediaBrowser.fileInfo` report it as `dolbyVision`, and the saved
+footage keeps `dolby_vision` (left out when a movie has none, so older projects open and save
+unchanged). `file.import` lists a refused file in `errors`.
+
 ## Replacing and reloading
 
 Importing a layered file as a composition refreshes the decoded sources used by its layers,
