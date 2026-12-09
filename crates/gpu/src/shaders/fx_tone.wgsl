@@ -55,13 +55,13 @@ fn fxt_level_restraight(q: vec4<f32>, straight: vec3<f32>) -> vec3<f32> {
     if (!(q.w > 1e-6)) {
         return vec3<f32>(0.0);
     }
-    var c = straight;
+    var c = array<f32, 3>(straight.x, straight.y, straight.z);
     for (var i = 0u; i < 3u; i++) {
         if (abs(straight[i]) < 0x1p+127f) {
             c[i] = q[i] / q.w;
         }
     }
-    return c;
+    return vec3<f32>(c[0], c[1], c[2]);
 }
 
 fn fxt_level_alpha(o: u32, v: f32) -> f32 {
@@ -196,12 +196,12 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             } else {
                 let aa = max(a, 0.0);
-                var nc: vec3<f32>;
+                var nc = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0u; i < 3u; i++) {
                     nc[i] = fxt_lv(0u, fxt_lv(i + 1u, c[i], cb, cw), cb, cw);
                 }
                 let na = clamp(clamp(fxt_lv(4u, aa, cb, cw), 0.0, 1.0), 0.0, 1.0);
-                o = vec4<f32>(nc * na, na);
+                o = vec4<f32>(vec3<f32>(nc[0], nc[1], nc[2]) * na, na);
             }
         }
         case 2u: {
@@ -209,7 +209,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 break;
             }
             let stretch = P.f[3].x;
-            var r: vec3<f32>;
+            var r = array<f32, 3>(0.0, 0.0, 0.0);
             for (var i = 0; i < 3; i++) {
                 var v = c[i];
                 if (stretch > 0.0 && v > 0.0 && v < 1.0) {
@@ -219,7 +219,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let g = P.f[i];
                 r[i] = max(g.y + (g.z - g.y) * powz(max(v, 0.0), g.x), 0.0);
             }
-            o = vec4<f32>(r * a, a);
+            o = vec4<f32>(vec3<f32>(r[0], r[1], r[2]) * a, a);
         }
         case 3u: {
             if (straight_skip) {
@@ -418,7 +418,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (straight_skip) {
                 break;
             }
-            var r = c;
+            var r = array<f32, 3>(c.x, c.y, c.z);
             for (var k = 0; k < 3; k++) {
                 if (f0[k] == 0.0) {
                     continue;
@@ -434,7 +434,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                     r[k] = fract_euclid(x);
                 }
             }
-            o = vec4<f32>(r * a, a);
+            o = vec4<f32>(vec3<f32>(r[0], r[1], r[2]) * a, a);
         }
         case 11u: {
             if (a <= 0.0) {
@@ -538,7 +538,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             o = vec4<f32>(hsl_to_rgb(h, s, l) * a, a);
         }
         case 15u: {
-            var r = c;
+            var r = array<f32, 3>(c.x, c.y, c.z);
             if (!straight_skip) {
                 for (var i = 0u; i < 3u; i++) {
                     r[i] = fxt_level(0u, c[i]);
@@ -547,9 +547,9 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             // The master pass writes premultiplied values; the channel pass reads them back.
             var q = px;
             if (!straight_skip) {
-                q = vec4<f32>(r * a, a);
+                q = vec4<f32>(vec3<f32>(r[0], r[1], r[2]) * a, a);
             }
-            let qc = fxt_level_restraight(q, r);
+            let qc = fxt_level_restraight(q, vec3<f32>(r[0], r[1], r[2]));
             let qa = max(q.w, 0.0);
             var any_ch = false;
             for (var k = 0u; k < 4u; k++) {
@@ -561,7 +561,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 o = q;
                 break;
             }
-            var oc = qc;
+            var oc = array<f32, 3>(qc.x, qc.y, qc.z);
             for (var i = 0u; i < 3u; i++) {
                 let off = 7u + 7u * i;
                 if (!fxt_level_ident(off)) {
@@ -572,7 +572,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (!fxt_level_ident(28u)) {
                 na = fxt_level_alpha(28u, qa);
             }
-            o = vec4<f32>(oc * na, na);
+            o = vec4<f32>(vec3<f32>(oc[0], oc[1], oc[2]) * na, na);
         }
         case 16u: {
             if (a <= 0.0 && px.x == 0.0 && px.y == 0.0 && px.z == 0.0) {
@@ -581,14 +581,14 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             let lo = f0.xyz;
             let hi = P.f[1].xyz;
             let g = P.f[2];
-            var r: vec3<f32>;
+            var r = array<f32, 3>(0.0, 0.0, 0.0);
             for (var k = 0; k < 3; k++) {
                 let st = clamp((c[k] - lo[k]) / (hi[k] - lo[k]), 0.0, 1.0);
                 r[k] = powz(st, g[k]);
             }
-            r = fxt_mix(r, c, g.w);
+            let rv = fxt_mix(vec3<f32>(r[0], r[1], r[2]), c, g.w);
             let na = clamp(max(a, 0.0), 0.0, 1.0);
-            o = vec4<f32>(r * na, na);
+            o = vec4<f32>(rv * na, na);
         }
         case 17u: {
             if (a <= 0.0 && px.x == 0.0 && px.y == 0.0 && px.z == 0.0) {
@@ -705,7 +705,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             let contrast = P.f[3].z;
             let darks = P.f[4].x;
             let brights = P.f[4].y;
-            var r: vec3<f32>;
+            var r = array<f32, 3>(0.0, 0.0, 0.0);
             for (var k = 0; k < 3; k++) {
                 let d = P.f[0][k] * ws + P.f[1][k] * wm + P.f[2][k] * wh;
                 var v = c[k] + d * keep;
@@ -713,14 +713,14 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 v += darks * 0.25 * (1.0 - l) * (1.0 - l) + brights * 0.25 * l * l;
                 r[k] = max(v, 0.0);
             }
-            r = fxt_mix(r, c, P.f[3].y);
-            o = vec4<f32>(r * a, a);
+            let rv = fxt_mix(vec3<f32>(r[0], r[1], r[2]), c, P.f[3].y);
+            o = vec4<f32>(rv * a, a);
         }
         case 24u: {
             if (a <= 0.0) {
                 break;
             }
-            var r: vec3<f32>;
+            var r = array<f32, 3>(0.0, 0.0, 0.0);
             for (var k = 0u; k < 3u; k++) {
                 let base = k * 11u;
                 let n = u32(data[base]);
@@ -737,7 +737,7 @@ fn fxt_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let cy = data[base + 2u + 2u * i];
                 r[k] = ay + (cy - ay) * (v - ax) / max(cx - ax, 1e-9);
             }
-            o = vec4<f32>(r * a, a);
+            o = vec4<f32>(vec3<f32>(r[0], r[1], r[2]) * a, a);
         }
         default: {}
     }

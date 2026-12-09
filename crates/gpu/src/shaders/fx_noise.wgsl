@@ -219,13 +219,14 @@ fn fxn_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var o = textureLoad(src, p, 0);
     let bl = textureLoad(aux, p, 0);
+    var ch = array<f32, 3>(o.x, o.y, o.z);
     for (var c = 0; c < 3; c++) {
-        let d = o[c] - bl[c];
+        let d = ch[c] - bl[c];
         if (abs(d) * 255.0 >= P.f[0].y) {
-            o[c] = max(o[c] + d * P.f[0].x, 0.0);
+            ch[c] = max(ch[c] + d * P.f[0].x, 0.0);
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], o.w));
 }
 
 // ---------------------------------------------------------------- planes
@@ -240,12 +241,13 @@ fn fxn_pick(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var o = textureLoad(src, p, 0);
     let a = textureLoad(aux, p, 0);
+    var ch = array<f32, 4>(o.x, o.y, o.z, o.w);
     for (var c = 0; c < 4; c++) {
         if (P.u[1][c] != 0u) {
-            o[c] = select(a[c], a.w, P.u[0].x == 1u);
+            ch[c] = select(a[c], a.w, P.u[0].x == 1u);
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], ch[3]));
 }
 
 // Channel Blur's result: src = blurred premultiplied channels, aux = the alpha blurred like
@@ -258,14 +260,14 @@ fn fxn_cblur_out(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let v = textureLoad(src, p, 0);
     let ba = textureLoad(aux, p, 0);
-    var s = vec3<f32>(0.0);
+    var s = array<f32, 3>(0.0, 0.0, 0.0);
     for (var c = 0; c < 3; c++) {
         if (ba[c] > 1e-6) {
             s[c] = v[c] / ba[c];
         }
     }
     let a = clamp(ba.w, 0.0, 1.0);
-    textureStore(out, p, vec4<f32>(s * a, a));
+    textureStore(out, p, vec4<f32>(vec3<f32>(s[0], s[1], s[2]) * a, a));
 }
 
 // Straight colour planes with the raw alpha (Minimax).
@@ -314,7 +316,7 @@ fn fxn_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
         lo = min(lo, v);
         hi = max(hi, v);
     }
-    var o = centre;
+    var o = array<f32, 4>(centre.x, centre.y, centre.z, centre.w);
     for (var c = 0; c < 4; c++) {
         if (P.u[1][c] == 0u) {
             o[c] = lo[c];
@@ -322,7 +324,7 @@ fn fxn_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
             o[c] = hi[c];
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
 }
 
 // Crop: out(p) = src(p + u[0].xy).
@@ -793,12 +795,13 @@ fn fxn_rg_unsharp(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     var v = textureLoad(src, p, 0);
     let l = textureLoad(aux, p, 0);
+    var ch = array<f32, 3>(v.x, v.y, v.z);
     for (var c = 0; c < 3; c++) {
-        if (abs(v[c] - l[c]) > P.f[0].y) {
-            v[c] = v[c] + (v[c] - l[c]) * P.f[0].x;
+        if (abs(ch[c] - l[c]) > P.f[0].y) {
+            ch[c] = ch[c] + (ch[c] - l[c]) * P.f[0].x;
         }
     }
-    textureStore(out, p, v);
+    textureStore(out, p, vec4<f32>(ch[0], ch[1], ch[2], v.w));
 }
 
 // Remove Grain's result: colour clamped to 0..alpha (alpha from aux = the original); with

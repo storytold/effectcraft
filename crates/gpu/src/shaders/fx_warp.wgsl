@@ -96,6 +96,8 @@ fn fxw_style(style: u32, k: f32, u: f32, v: f32) -> vec2<f32> {
             return vec2<f32>(u * c - v * s, u * s + v * c);
         }
     }
+    // FXC wants a return on every path it can see (X3507); the switch above returns in all.
+    return vec2<f32>(u, v);
 }
 
 fn fxw_warp_fwd(q: vec2<f32>) -> vec2<f32> {
