@@ -565,6 +565,9 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
     inner(&mut r, &[a, b]).ok()?;
     let order: Vec<usize> = kfs[1..j].iter().chain(&kfs[j + 1..]).copied().collect();
     let mut done = 0;
+    // Whether `r` was adjusted over all its cameras since its last change (the final adjustment
+    // below is then already done).
+    let mut adjusted = false;
     for k in order {
         if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
             return None;
@@ -573,17 +576,16 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
         let mut ok = r.register(d, k, start, cfg);
         if !ok {
             // The cameras added since the last adjustment may have drifted far enough that the
-            // known points no longer fit this keyframe: adjust everything, triangulate what the
-            // adjusted cameras now see and try once more (#1261). The retry works on a copy, so
-            // a failed one leaves the reconstruction as it was.
+            // known points no longer fit this keyframe: adjust everything (which the final
+            // adjustment would do anyway), triangulate what the adjusted cameras now see on a
+            // copy and try once more (#1261). A failed retry keeps the adjusted reconstruction.
+            let frames: Vec<usize> = r.cams.keys().copied().collect();
+            inner(&mut r, &frames).ok()?;
             let mut retry = r.clone();
-            let frames: Vec<usize> = retry.cams.keys().copied().collect();
-            if inner(&mut retry, &frames).is_ok() {
-                retry.triangulate(d, cfg.kind, 1.0, 1.0);
-                ok = predict(&retry, k).is_some_and(|start| retry.register(d, k, start, cfg));
-                if ok {
-                    r = retry;
-                }
+            retry.triangulate(d, cfg.kind, 1.0, 1.0);
+            ok = predict(&retry, k).is_some_and(|start| retry.register(d, k, start, cfg));
+            if ok {
+                r = retry;
             }
             if debug() {
                 eprintln!("grow: keyframe {k} registered after a full adjustment: {ok}");
@@ -592,6 +594,7 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
         if !ok {
             // A keyframe that still fails ends the reconstruction (a later frame is too far from
             // the known points); the caller resects the rest from what is known.
+            adjusted = true;
             break;
         }
         r.triangulate(d, cfg.kind, 1.0, 1.0);
@@ -601,8 +604,10 @@ fn grow(d: &Data, kfs: &[usize], j: usize, init: &(Pose, HashMap<u32, V3>), f: f
             inner(&mut r, &frames).ok()?;
         }
     }
-    let frames: Vec<usize> = r.cams.keys().copied().collect();
-    inner(&mut r, &frames).ok()?;
+    if !adjusted {
+        let frames: Vec<usize> = r.cams.keys().copied().collect();
+        inner(&mut r, &frames).ok()?;
+    }
     (r.cams.len() >= 2 && r.pts.len() >= 8).then_some(r)
 }
 
