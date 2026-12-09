@@ -95,7 +95,10 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
                 return None;
             }
             p.u[0] = [5, pr.e("inputPhase/mode"), smooth as u32, 0];
-            p.f[0] = [pr.f("outputCycle/cycles").max(0.0) as f32, f("inputPhase/phaseShift") / 360.0, 1.0 - f("blend") / 100.0, 0.0];
+            // Each repetition ends at the cycle's end, as `color_fx::colorama_cycle_phase` (#3925).
+            let cycles = pr.f("outputCycle/cycles").max(0.0) as f32;
+            let end = effectcraft_effects::colorama_cycle_end(pr.e("outputCycle/usePresetPalette"));
+            p.f[0] = [cycles, f("inputPhase/phaseShift") / 360.0, 1.0 - f("blend") / 100.0, end];
         }
         "ec.color.channelmixer" => {
             let g = |k: &str| f(k) / 100.0;
