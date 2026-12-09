@@ -672,41 +672,52 @@ pub(crate) fn corner_fold_offset(len: f64, r: f64) -> f64 {
     0.5 * (lo + hi)
 }
 
+/// Page Curl's Controls value for Bottom Right Corner: the default, as in After Effects, so
+/// dragging Fold Position peels that corner toward the point (#4331). Projects saved before
+/// Controls existed keep Classic UI ([`crate::migrate::legacy_default`]).
+pub(crate) const PAGE_CURL_BOTTOM_RIGHT: u32 = 4;
+
+/// Page Curl's fold, in buffer pixels: a point on the fold line and the fold direction `phi`
+/// (radians; the lifted side lies toward `(-sin phi, cos phi)`). `None` when a corner mode's
+/// corner has not moved, so the page lies flat.
+///
+/// Classic UI takes Fold Position and Fold Direction as set. A corner mode treats Fold Position
+/// as where that corner of the page has been dragged to: the fold line turns to face the drag
+/// (perpendicular to the corner-to-point line) and sits so that, once the page wraps around the
+/// curl, the corner lands exactly on that point.
+pub fn page_curl_fold(ctx: &EffectCtx, b: &Buf) -> Option<((f64, f64), f64)> {
+    let f = b.to_px(ctx.params.v2("foldPosition"));
+    let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
+    let corner = match ctx.params.e("controls") {
+        1 => (0.0, 0.0),
+        2 => (1.0, 0.0),
+        3 => (0.0, 1.0),
+        4 => (1.0, 1.0),
+        _ => return Some((f, ctx.params.f("foldDirection").to_radians())),
+    };
+    let (lx, ly, lw, lh) = layer_rect(ctx, b);
+    let c = (lx + corner.0 * lw, ly + corner.1 * lh);
+    let (vx, vy) = (c.0 - f.0, c.1 - f.1);
+    let len = vx.hypot(vy);
+    if !(len > 1e-6 && len.is_finite()) {
+        return None;
+    }
+    // n = (-sin phi, cos phi) points from the dragged point to the corner.
+    let (nx, ny) = (vx / len, vy / len);
+    let s = corner_fold_offset(len, r);
+    Some(((f.0 + s * nx, f.1 + s * ny), (-nx).atan2(ny)))
+}
+
 fn page_turn(ctx: &EffectCtx, mut b: Buf) -> Buf {
-    let mut f = b.to_px(ctx.params.v2("foldPosition"));
-    let mut phi = ctx.params.f("foldDirection").to_radians();
     let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
     let render = ctx.params.e("render");
-    // Controls: Classic UI takes Fold Position / Direction as set; a corner mode treats Fold
-    // Position as where that corner of the page has been dragged to: the fold line is placed so
-    // that, after the page wraps around the curl of radius `r`, the corner lands exactly on
-    // that point, and the corner side lifts.
-    let corner = match ctx.params.e("controls") {
-        1 => Some((0.0, 0.0)),
-        2 => Some((1.0, 0.0)),
-        3 => Some((0.0, 1.0)),
-        4 => Some((1.0, 1.0)),
-        _ => None,
-    };
-    if let Some((cx, cy)) = corner {
-        let (lx, ly, lw, lh) = layer_rect(ctx, &b);
-        let c = (lx + cx * lw, ly + cy * lh);
-        let (vx, vy) = (c.0 - f.0, c.1 - f.1);
-        let len = (vx * vx + vy * vy).sqrt();
-        if len > 1e-6 {
-            // n = (-sin phi, cos phi) must point from the dragged point to the corner.
-            let (nx, ny) = (vx / len, vy / len);
-            phi = (-nx).atan2(ny);
-            let s = corner_fold_offset(len, r);
-            f = (f.0 + s * nx, f.1 + s * ny);
-        } else {
-            // The corner has not moved: the page lies flat, so there is no back page to show.
-            if render == 1 {
-                b.img.data.iter_mut().for_each(|p| *p = [0.0; 4]);
-            }
-            return b;
+    let Some((f, phi)) = page_curl_fold(ctx, &b) else {
+        // The corner has not moved: the page lies flat, so there is no back page to show.
+        if render == 1 {
+            b.img.data.iter_mut().for_each(|p| *p = [0.0; 4]);
         }
-    }
+        return b;
+    };
     let lam = ctx.params.f("lightDirection").to_radians();
     let bo = (ctx.params.f("backPageOpacity") / 100.0) as f32;
     let paper = ctx.params.color("paperColor");
@@ -939,7 +950,7 @@ pub fn specs() -> Vec<EffectSpec> {
                 p(
                     "controls",
                     "Controls",
-                    Value::Enum(0),
+                    Value::Enum(PAGE_CURL_BOTTOM_RIGHT),
                     popup(&["Classic UI", "Top Left Corner", "Top Right Corner", "Bottom Left Corner", "Bottom Right Corner"]),
                 ),
                 p("foldPosition", "Fold Position", pt(0.7, 0.7), ParamUi::Point),
@@ -1241,6 +1252,7 @@ mod tests {
                         let out = run(
                             "ec.distort.ccpageturn",
                             &[
+                                ("controls", Value::Enum(0)),
                                 ("foldPosition", Value::Vec2([32.5 - d * n[0], 32.5 - d * n[1]])),
                                 ("foldDirection", num(direction)),
                                 ("foldRadius", num(radius)),
