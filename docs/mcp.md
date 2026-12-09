@@ -87,7 +87,9 @@ without automation roots.
 repeatable with `--headless`) confine what the agent can reach: files are read only under a read or write root and
 written only under a write root; with no write root nothing is written. A session without a window
 is always confined, as in every Craft app: a direction without a root grants nothing, so `mcp --headless` without roots opens and saves no file (`--autosave` checkpoints aside, see
-[Without a window](#without-a-window)). Every engine command
+[Without a window](#without-a-window)). In the open window, files are read and written only in the
+agent folders of Settings › AI Agents (`Documents/ArtCraft/Agents/EffectCraft` while they are
+empty); roots given on the command line bind it too, so a call must pass both. Every engine command
 (`execute_command`, `command_run`, each `batch` step) is checked before it runs: its file
 parameters must be absolute paths inside the roots (symbolic links resolved, no `..`), and so must
 any other absolute path in its parameters. Save, Increment and Save and rendering the Render
