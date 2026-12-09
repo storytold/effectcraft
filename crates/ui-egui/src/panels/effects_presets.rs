@@ -656,9 +656,9 @@ fn build_cached_list(key: ListCacheKey, reg: &[&effectcraft_engine::effects::Eff
     };
     let lookup_idx = |id: &str| reg.iter().position(|e| e.id == id);
 
-    let mut favs: Vec<usize> = key.favorites.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(&reg[i])).collect();
+    let mut favs: Vec<usize> = key.favorites.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(reg[i])).collect();
     favs.sort_by_key(|&i| reg[i].name);
-    let recent: Vec<usize> = key.recent.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(&reg[i])).collect();
+    let recent: Vec<usize> = key.recent.iter().filter_map(|id| lookup_idx(id)).filter(|&i| keep(reg[i])).collect();
 
     let mut text_presets = Vec::new();
     let mut builtin_categories: Vec<(String, Vec<(String, String)>)> = Vec::new();
@@ -783,12 +783,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
     if !cached.favs.is_empty() && folder_row(app, ui, &lp, list, &mut y, &mut nav, "favorites", "Favorites", 1, 0.0, searching, Some(Icon::Star)) {
         for &idx in &cached.favs {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.favorites", &mut apply);
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 2, 0.0, &query, "effects.favorites", &mut apply);
         }
     }
     if !cached.recent.is_empty() && !searching && folder_row(app, ui, &lp, list, &mut y, &mut nav, "recent", "Recently Used", 1, 0.0, false, None) {
         for &idx in &cached.recent {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.recent", &mut apply);
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 2, 0.0, &query, "effects.recent", &mut apply);
         }
     }
 
@@ -856,7 +856,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     // Effects: by category, or one alphabetical list.
     if view.alphabetical {
         for &idx in &cached.alphabetical {
-            effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 1, -16.0, &query, "effects.item", &mut apply);
+            effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 1, -16.0, &query, "effects.item", &mut apply);
         }
     } else {
         for &(cat, ref items) in &cached.categories {
@@ -866,7 +866,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
                 continue;
             }
             for &idx in items {
-                effect_row(app, ui, &lp, list, &mut y, &mut nav, &reg[idx], 2, 0.0, &query, "effects.item", &mut apply);
+                effect_row(app, ui, &lp, list, &mut y, &mut nav, reg[idx], 2, 0.0, &query, "effects.item", &mut apply);
             }
         }
     }
