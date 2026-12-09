@@ -312,7 +312,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("comp.close", "Close Composition", [], None, "{comp?}", has_comp, close),
         cmd!("comp.workArea", "Set Work Area", [], None, "{start?, end?, set?: begin|end (at CTI)}", has_comp, work_area),
         cmd!("comp.setSwitch", "Composition Switch", [], None, "{switch: hideShy|motionBlur|frameBlending|draft3d, value?}", has_comp, comp_switch),
-        cmd!("comp.addMarker", "Add Marker", [], Some("Num*"), "{time?, comment?}", has_comp, add_marker),
+        cmd!("comp.addMarker", "Add Marker", [], ["Cmd+Alt+M", "Num*"], "{time?, comment?}", has_comp, add_marker),
         cmd!("comp.deleteAllMarkers", "Delete All Markers", [], None, "{comp?}", has_comp_markers, delete_all_markers),
     ]
 }

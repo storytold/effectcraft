@@ -133,6 +133,56 @@ fn alpha_division_and_posterization_match_f32_rounding() {
     }
 }
 
+#[test]
+fn near_max_straight_hdr_agrees_with_cpu_across_effect_families() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        let edge = [f32::MAX, f32::MAX.next_down(), f32::MAX.next_down().next_down()];
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = [0.75, 0.3][i % 2];
+            let v = edge[i % edge.len()];
+            *px = [v * a, -v * a, 0.125 * a, a];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.invert", vec![("channel", Value::Enum(3))]),
+        ("ec.channel.shiftchannels", vec![("takeRedFrom", Value::Enum(2))]),
+        ("ec.color.cctoner", vec![("blend", Value::Scalar(25.0))]),
+        // Sample both neighbours at the current pixel so the finite quotient is tested without
+        // asking the emboss arithmetic to subtract unrelated, very large straight colours.
+        ("ec.stylize.coloremboss", vec![("relief", Value::Scalar(0.0))]),
+    ] {
+        for DirectRender { scale, cpu, gpu } in direct_renders_on(id, &settings, false, source) {
+            for (backend, rendered) in [("CPU", &cpu), ("GPU", &gpu)] {
+                assert!(rendered.img.data.iter().flatten().all(|v| v.is_finite()), "{id} at {scale}: {backend} produced a non-finite pixel");
+            }
+            assert_eq!((cpu.offset, cpu.scale), (gpu.offset, gpu.scale), "{id} at {scale}: geometry");
+            let delta = diff(&cpu.img, &gpu.img, tolerance(BitDepth::Bpc32));
+            assert_eq!(delta.over, 0, "{id} at {scale}: worst difference {:?}", delta.worst);
+        }
+    }
+}
+
+/// The ordinary red lane lands exactly on a bin or threshold while the blue lane requires the HDR division path.
+#[test]
+fn mixed_hdr_keeps_ordinary_channel_rounding_in_arithmetic_and_threshold() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let alpha = [0.75, 0.3][i % 2];
+            *px = [alpha * 0.5, 0.0, alpha * f32::MAX.next_down(), alpha];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.arithmetic", vec![("operator", Value::Enum(0)), ("redValue", Value::Scalar(128.0))]),
+        ("ec.stylize.ccthresholdrgb", vec![("redThreshold", Value::Scalar(127.5))]),
+    ] {
+        effect_direct_on(id, &settings, false, source);
+    }
+}
+
 /// `round_away` is `f32::round`, also from 2^23 up where every value is already an integer
 /// (integer IDs there must not merge: 8388608 and 8388609 both rounded to 8388609).
 #[test]
@@ -242,7 +292,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 /// `g`, or `None` (the GPU tests skip) when there is no GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`
 /// (as in `tests_init`): then a GPU that didn't start fails the test, with why.
-pub(crate) fn require_gpu<G>(tests: &str, g: Result<G, &String>) -> Option<G> {
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(tests: &str, g: Result<G, E>) -> Option<G> {
     match g {
         Ok(g) => Some(g),
         Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
@@ -1156,9 +1206,11 @@ fn wgsl_float_literals_fit_f32() {
 fn devices_with_webgl2_limits_are_declined() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("WebGL2-limits adapter", made) else { return };
     let desc = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_webgl2_defaults(), ..Default::default() };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+    let made = pollster::block_on(adapter.request_device(&desc));
+    let Some((device, queue)) = require_gpu("WebGL2-limits device", made) else { return };
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
@@ -1259,7 +1311,7 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
 #[test]
 fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("invalid texture view", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let err = g.within_memory(|| rejected.create_view(&Default::default())).expect_err("the frame fails");
     assert!(matches!(&err, crate::FrameError::Validation(e) if e.contains("deliberately too wide")), "{err:?}");
@@ -1279,7 +1331,7 @@ fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
 #[test]
 fn a_failed_frame_returns_no_texture_to_the_pool() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("failed frame textures", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let earlier = g.within_memory(|| crate::context::Enc::new(&g.ctx).image(48, 16)).expect("an earlier frame");
     let mut other = crate::context::Enc::new(&g.ctx);
@@ -1305,7 +1357,8 @@ fn a_failed_frame_returns_no_texture_to_the_pool() {
 fn a_failed_buffer_allocation_is_an_error_not_a_panic() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("failed buffer allocation", made) else { return };
     let required_limits =
         wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, max_uniform_buffer_binding_size: 4096, ..Default::default() };
     let desc = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
@@ -1416,7 +1469,7 @@ fn effect_kernels_build_on_first_use() {
 fn glow_constants_match_the_cpu() {
     use effectcraft_effects::{GLOW_GAIN, GLOW_KNEE};
     let kernels = include_str!("shaders/kernels.wgsl");
-    let want = format!("max({GLOW_GAIN:?} * (px.xyz / a - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
+    let want = format!("max({GLOW_GAIN:?} * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
     assert!(kernels.contains(&want), "Glow's bright pass in kernels.wgsl is not `{want}`");
 }
 
@@ -1838,7 +1891,7 @@ fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
 /// see the budget nor add to what the pool keeps.
 fn private_gpu(budget: usize) -> Option<Gpu> {
     gpu()?;
-    let g = Gpu::headless()?;
+    let g = require_gpu("private gpu", Gpu::try_headless())?;
     g.context().set_pool_budget(budget);
     Some(g)
 }
@@ -2316,3 +2369,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;

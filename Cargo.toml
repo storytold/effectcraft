@@ -150,7 +150,7 @@ eframe = { version = "0.37", default-features = false }
 egui_extras = { version = "0.37", default-features = false }
 egui_kittest = "0.37"
 rfd = "0.17"
-cpal = "0.16"
+cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e042897cf061df6e6ab1" }
 # The operating system's interface language (MIT/Apache-2.0, no dependencies on desktop).
 sys-locale = "0.3"
 

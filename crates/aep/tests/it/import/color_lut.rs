@@ -1,0 +1,214 @@
+//! Apply Color LUT (`ADBE Apply Color LUT2`, #3314) arrives as EffectCraft's Apply Color LUT with
+//! the LUT the file embeds: an ICC device link profile in the instance's `sdat`, built here into
+//! `synthetic.aep` in place of its Glow (the values are made up; the layout is the one the issue
+//! reads from a project of After Effects 2026: a 28-byte header ending in the profile's size, then
+//! the profile with a `mAB ` AToB table).
+
+use crate::import::fx_inject::{Default, Fx, bytes_with_effect, import_bytes, losses, other, sspc, v};
+use craft_cms::lutfile::parse_cube;
+use effectcraft_aep::import::LossCategory;
+use effectcraft_aep::{Body, Chunk, ParamKind as K};
+use effectcraft_keyframe::Value;
+
+const MATCH_NAME: &str = "ADBE Apply Color LUT2";
+
+/// The effect as After Effects writes it: a group start named `<LUT not set>` and its end.
+fn effect() -> Fx {
+    Fx {
+        match_name: MATCH_NAME,
+        name: "Apply Color LUT",
+        defs: vec![other(K::GroupStart, "<LUT not set>", Default::None), other(K::GroupEnd, "", Default::None)],
+        values: vec![],
+        data: vec![],
+        keys: vec![],
+    }
+}
+
+/// `synthetic.aep` with the effect and, when given, `sdat` as its sequence data.
+fn with_sdat(sdat: Option<Vec<u8>>) -> Vec<u8> {
+    bytes_with_effect(MATCH_NAME, |template| {
+        let mut instance = sspc(&effect(), template);
+        if let (Some(sdat), Body::List { children, .. }) = (sdat.clone(), &mut instance.body) {
+            children.push(Chunk::data(*b"sdat", sdat));
+        }
+        instance
+    })
+}
+
+fn be32(v: usize) -> [u8; 4] {
+    u32::try_from(v).expect("fits").to_be_bytes()
+}
+
+/// A `curv` curve: the identity (no entries) or a gamma (one entry, u8Fixed8).
+fn curve(gamma: Option<f64>) -> Vec<u8> {
+    let mut c = b"curv\0\0\0\0".to_vec();
+    match gamma {
+        None => c.extend(be32(0)),
+        Some(g) => {
+            c.extend(be32(1));
+            c.extend(((g * 256.0).round() as u16).to_be_bytes());
+            c.extend([0, 0]);
+        }
+    }
+    c
+}
+
+/// The sequence data of an instance: the header and an ICC v4 device link profile (RGB to RGB)
+/// whose AToB0 is a `mAB ` table with a `grid`^3 CLUT of 16-bit values (the first input channel
+/// slowest, as ICC stores it; `node` gives the output of node `[r, g, b]` in 0..1), identity B
+/// curves and A curves that are the identity or a gamma. With `scale` the table also has an
+/// identity M curves stage and a matrix that multiplies every channel by it (after the CLUT).
+fn device_link_sdat(grid: usize, node: impl Fn([usize; 3]) -> [f64; 3], a_gamma: Option<f64>, scale: Option<f64>) -> Vec<u8> {
+    let b_curves: Vec<u8> = (0..3).flat_map(|_| curve(None)).collect();
+    // The matrix (nine s15Fixed16 numbers, then the three offsets) and the M curves.
+    let mut matrix = Vec::new();
+    let mut m_curves = Vec::new();
+    if let Some(scale) = scale {
+        for k in 0..12 {
+            let v = if k % 4 == 0 && k < 9 { scale } else { 0.0 };
+            matrix.extend(((v * 65536.0).round() as i32).to_be_bytes());
+        }
+        m_curves = (0..3).flat_map(|_| curve(None)).collect();
+    }
+    let (matrix_at, m_curves_at) = (32 + b_curves.len(), 32 + b_curves.len() + matrix.len());
+    let clut_at = m_curves_at + m_curves.len();
+    let mut clut = vec![0u8; 20];
+    clut[..3].fill(u8::try_from(grid).expect("fits"));
+    clut[16] = 2;
+    for r in 0..grid {
+        for g in 0..grid {
+            for b in 0..grid {
+                for value in node([r, g, b]) {
+                    clut.extend(((value * 65535.0).round() as u16).to_be_bytes());
+                }
+            }
+        }
+    }
+    clut.resize(clut.len().next_multiple_of(4), 0);
+    let a_at = clut_at + clut.len();
+    let a_curves: Vec<u8> = (0..3).flat_map(|_| curve(a_gamma)).collect();
+    // The table: signature, the channel counts, then the offsets of the B curves, the matrix, the
+    // M curves, the CLUT and the A curves (no matrix and M curves unless `scale` is given).
+    let mut table = b"mAB \0\0\0\0\x03\x03\0\0".to_vec();
+    let (matrix_off, m_curves_off) = if scale.is_some() { (matrix_at, m_curves_at) } else { (0, 0) };
+    for at in [32, matrix_off, m_curves_off, clut_at, a_at] {
+        table.extend(be32(at));
+    }
+    table.extend(b_curves);
+    table.extend(matrix);
+    table.extend(m_curves);
+    table.extend(clut);
+    table.extend(a_curves);
+    let mut profile = vec![0u8; 128];
+    profile[4..8].copy_from_slice(b"ADBE");
+    profile[8] = 4;
+    profile[9] = 0x30;
+    profile[12..16].copy_from_slice(b"link");
+    profile[16..20].copy_from_slice(b"RGB ");
+    profile[20..24].copy_from_slice(b"RGB ");
+    profile[36..40].copy_from_slice(b"acsp");
+    // One tag, A2B0, right after the tag table.
+    profile.extend(be32(1));
+    profile.extend(b"A2B0");
+    profile.extend(be32(144));
+    profile.extend(be32(table.len()));
+    profile.extend(table);
+    let size = be32(profile.len());
+    profile[..4].copy_from_slice(&size);
+    let mut out = vec![0u8; 24];
+    out.extend(size);
+    out.extend(profile);
+    out
+}
+
+/// The `lut` text of the imported Apply Color LUT.
+fn imported_cube(bytes: &[u8]) -> (String, effectcraft_aep::import::ImportResult) {
+    let (g, r) = import_bytes(bytes, "ec.utility.applylut");
+    let Value::Str(cube) = v(&g.expect("Apply Color LUT"), "lut") else { panic!("the LUT is text") };
+    (cube, r)
+}
+
+/// A table whose output is its input channels turned: red is the node's blue, green its red and
+/// blue its green. Nothing about the order of nodes is symmetric, so a wrong channel or loop order
+/// shows.
+fn turned(node: [usize; 3]) -> [f64; 3] {
+    let at = |i: usize| node[i] as f64 / 2.0;
+    [at(2), at(0), at(1)]
+}
+
+#[test]
+fn apply_color_lut_arrives_with_the_lut_the_file_embeds() {
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, None, None))));
+    let lut = parse_cube(&cube).expect("a cube file");
+    assert_eq!(lut.size, 3);
+    // Red fastest, then green, then blue: row r + 3 g + 9 b holds the output of node [r, g, b].
+    for b in 0..3 {
+        for g in 0..3 {
+            for red in 0..3 {
+                let row = &lut.data[3 * (red + 3 * g + 9 * b)..][..3];
+                let want = turned([red, g, b]);
+                assert!(row.iter().zip(want).all(|(a, w)| (f64::from(*a) - w).abs() < 1e-4), "node {red} {g} {b}: {row:?} != {want:?}");
+            }
+        }
+    }
+    // Through the effect's own reader: red 1, green 0 and blue 0.5 is node [2, 0, 1].
+    let out = effectcraft_effects::load_lut(&cube).expect("the effect reads the text").apply([1.0, 0.0, 0.5]);
+    assert!(out.iter().zip([0.5, 1.0, 0.0]).all(|(a, w)| (a - w).abs() < 1e-3), "{out:?}");
+    // Nothing is lost and nothing is a placeholder.
+    assert!(losses(&r, LossCategory::Effects, MATCH_NAME).is_empty(), "{:?}", losses(&r, LossCategory::Effects, MATCH_NAME));
+    assert_eq!(r.report.imported.placeholder_effects, 0);
+}
+
+#[test]
+fn apply_color_lut_with_input_curves_is_sampled_through_them_and_reported() {
+    // A gamma 2 curve in front of the table: input 0.5 reaches the table as 0.25, so the middle
+    // row of the cube holds 0.25 where the table's own middle node would give 0.5.
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, turned, Some(2.0), None))));
+    let lut = parse_cube(&cube).expect("a cube file");
+    let middle = &lut.data[3 * (1 + 3 + 9)..][..3];
+    assert!(middle.iter().all(|v| (v - 0.25).abs() < 1e-3), "{middle:?}");
+    let found = losses(&r, LossCategory::Effects, MATCH_NAME);
+    assert!(found.len() == 1 && found[0].contains("only approximates"), "{found:?}");
+}
+
+#[test]
+fn apply_color_lut_keeps_outputs_beyond_one_from_a_matrix() {
+    // The identity table followed by a matrix that doubles every channel: white comes out as 2, and
+    // the cube keeps it where a clamp to 0..1 would store 1.
+    let identity = |n: [usize; 3]| n.map(|i| i as f64 / 2.0);
+    let (cube, r) = imported_cube(&with_sdat(Some(device_link_sdat(3, identity, None, Some(2.0)))));
+    let lut = parse_cube(&cube).expect("a cube file");
+    let white = &lut.data[3 * 26..][..3];
+    assert!(white.iter().all(|v| (v - 2.0).abs() < 1e-3), "{white:?}");
+    let middle = &lut.data[3 * (1 + 3 + 9)..][..3];
+    assert!(middle.iter().all(|v| (v - 1.0).abs() < 1e-3), "{middle:?}");
+    // Through the effect's own reader, between nodes: input 0.75 is halfway from 1 to 2 (per channel).
+    let out = effectcraft_effects::load_lut(&cube).expect("the effect reads the text").apply([0.75, 0.75, 0.75]);
+    assert!(out.iter().all(|v| (v - 1.5).abs() < 1e-3), "{out:?}");
+    // The identity curves make the cube exact: nothing is reported.
+    assert!(losses(&r, LossCategory::Effects, MATCH_NAME).is_empty());
+}
+
+#[test]
+fn apply_color_lut_without_a_lut_imports_empty() {
+    // No sequence data and a header with no profile behind it: no LUT is set.
+    for sdat in [None, Some(vec![0u8; 28])] {
+        let (cube, r) = imported_cube(&with_sdat(sdat));
+        assert_eq!(cube, "");
+        assert!(losses(&r, LossCategory::Effects, MATCH_NAME).is_empty());
+        assert_eq!(r.report.imported.placeholder_effects, 0);
+    }
+}
+
+#[test]
+fn apply_color_lut_with_an_unreadable_profile_stays_a_placeholder_and_says_why() {
+    let mut data = vec![0u8; 28];
+    data.extend([7u8; 200]);
+    let bytes = with_sdat(Some(data));
+    let (g, r) = import_bytes(&bytes, MATCH_NAME);
+    assert!(g.is_some(), "kept under its After Effects name");
+    assert_eq!(r.report.imported.placeholder_effects, 1);
+    let found = losses(&r, LossCategory::Effects, MATCH_NAME);
+    assert!(found.iter().any(|l| l.contains("color profile cannot be read")), "{found:?}");
+    assert!(found.iter().any(|l| l.ends_with("kept without rendering")), "{found:?}");
+}
