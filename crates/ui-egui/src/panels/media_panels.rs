@@ -24,12 +24,14 @@ use crate::{EffectcraftApp, widgets};
 
 // Media Browser
 
-type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
+pub(crate) type Thumb = Option<(egui::TextureHandle, [u32; 2])>;
 type Listing = (f64, Arc<Result<Vec<mb::Entry>, String>>);
 
-/// Thumbnail of a file (cached per path; `None` while not decoded or not decodable).
-fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut u32) -> Thumb {
-    let id = egui::Id::unique(("mb-thumb", path));
+/// Thumbnail of a file, at most `max_px` on its longer side (cached per path and size; `None`
+/// while not decoded or not decodable). The Media Browser's tiles and the import file browser's
+/// preview.
+pub(crate) fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut u32, max_px: u32) -> Thumb {
+    let id = egui::Id::unique(("mb-thumb", path, max_px));
     if let Some(t) = ctx.data(|d| d.get_temp::<Thumb>(id)) {
         return t;
     }
@@ -46,7 +48,7 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut
         // A synthetic item id keyed by the path (the frame cache keys on the path).
         let hid = path.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3)) | (1 << 62);
         let img = app.session.footage.frame(ItemId(hid), &f, effectcraft_engine::time::Tick::ZERO)?;
-        let step = (img.width.max(img.height) as f32 / 128.0).ceil().max(1.0) as u32;
+        let step = (img.width.max(img.height) as f32 / max_px.max(1) as f32).ceil().max(1.0) as u32;
         let (w, h) = (img.width.div_ceil(step), img.height.div_ceil(step));
         let full = img.to_rgba8();
         let mut px = Vec::with_capacity((w * h * 4) as usize);
@@ -56,7 +58,11 @@ fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, path: &str, budget: &mut
                 px.extend_from_slice(&full[i..i + 4]);
             }
         }
-        let tex = ctx.load_texture(format!("mb-{path}"), egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px), egui::TextureOptions::LINEAR);
+        let tex = ctx.load_texture(
+            format!("mb-{max_px}-{path}"),
+            egui::ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &px),
+            egui::TextureOptions::LINEAR,
+        );
         Some((tex, [w, h]))
     })();
     ctx.data_mut(|d| d.insert_temp(id, thumb.clone()));
@@ -193,7 +199,7 @@ pub fn media_browser(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         lp.rect_filled(thumb, 3.0, Color32::from_rgb(0x18, 0x18, 0x18));
         let kind = if e.is_dir { "Folder" } else { e.kind.unwrap_or("File") };
         match (e.is_dir, e.kind) {
-            (false, Some("image" | "video")) => match thumbnail(app, &ctx, &e.path, &mut budget) {
+            (false, Some("image" | "video")) => match thumbnail(app, &ctx, &e.path, &mut budget, 128) {
                 Some((tex, [w, h])) => {
                     let s = (thumb.width() / w as f32).min(thumb.height() / h as f32);
                     lp.image(

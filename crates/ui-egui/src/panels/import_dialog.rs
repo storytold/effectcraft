@@ -4,8 +4,9 @@
 //! the image sequence after the pick, in a second dialog. This browser lists the folder and has
 //! the sequence options under its file list, so the pick and the options are one step:
 //!
-//! - the places (Home, the drives, the Media Browser's favourites) on the left, the folder's
-//!   folders and importable files on the right, with their size and date;
+//! - three panes: a folder tree (Home, the drives, the Media Browser's favourites, opened down to
+//!   the folder shown), the folder's folders and importable files with their size and date, and
+//!   a preview of the first picked file;
 //! - Collapse Sequences (`import.collapseSequences`, remembered): each run of numbered stills is
 //!   one entry named with its frame range, `shot_[0500-0650].exr`, with its number of files;
 //!   several can be picked and each imports as its own sequence;
@@ -23,7 +24,7 @@
 //! Keyboard: Tab moves between the controls; in the list the arrow keys move (Shift extends the
 //! selection), Ctrl+A (Cmd+A) picks every file, Enter opens a folder or imports, Backspace goes up
 //! a folder; Esc cancels. Automation ids: `importDialog.up`, `importDialog.path`,
-//! `importDialog.collapse`, `importDialog.place.<n>`, `importDialog.row.<name>`,
+//! `importDialog.collapse`, `importDialog.tree.<n>`, `importDialog.row.<name>`,
 //! `importDialog.fileName`, `importDialog.sequence`, `importDialog.alphabetical`,
 //! `importDialog.frameRate`, `importDialog.system`, `importDialog.importFolder`,
 //! `importDialog.import`, `importDialog.cancel`.
@@ -59,8 +60,13 @@ pub struct Draft {
     runs: Vec<Vec<String>>,
     run_of: std::collections::HashMap<String, usize>,
     images_by_type: std::collections::HashMap<String, usize>,
-    /// The places on the left, as of when the dialog opened.
+    /// The places on the left, as of when the dialog opened, the folders whose subfolders the
+    /// tree shows, and each listed folder's subfolders (name, path).
     places: Vec<(String, String)>,
+    expanded: std::collections::HashSet<String>,
+    subfolders: std::collections::HashMap<String, Vec<(String, String)>>,
+    /// When the selection last changed (the preview waits until it rests).
+    selected_at: f64,
     /// The picked rows, by their entry's path (a sequence row's first file).
     pub selected: Vec<String>,
     /// Where Shift-selection starts, and the row the keyboard is on.
@@ -109,6 +115,8 @@ pub fn open(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
     d.params = params.clone();
     d.listed = None;
     d.places = b.places();
+    d.subfolders.clear();
+    expand_to(d, b);
     d.frame_rate = fps;
     d.focus_list = true;
     app.dialog = Some(Dialog::ImportFile);
@@ -202,6 +210,8 @@ fn selection_changed(d: &mut Draft) {
 /// What the user asked for in this frame.
 enum Act {
     Go(String),
+    /// Open or close a folder in the tree.
+    Toggle(String),
     Up,
     Open(usize),
     Import,
@@ -239,12 +249,15 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut places = app.dialog_state.import.places.clone();
     let favorite_name = |f: &String| std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone());
     places.extend(app.session.state.media_browser.favorites.iter().map(|f| (favorite_name(f), f.clone())));
+    let nodes = tree(&mut app.dialog_state.import, b.as_ref(), &places);
+    let now = ctx.input(|i| i.time);
+    let preview = preview_of(app, ctx, now);
     let title = if app.dialog_state.import.command == "file.importMultiple" { "Import Multiple Files" } else { "Import File" };
     let mut acts: Vec<Act> = vec![];
     let mut regs: Vec<(String, Rect, String)> = vec![];
     let mut selection_moved = false;
     let d = &mut app.dialog_state.import;
-    super::dialogs::modal_fit(ctx, title, vec2(900.0, 620.0), t, |ui, height| {
+    super::dialogs::modal_fit(ctx, title, vec2(1180.0, 760.0), t, |ui, height| {
         let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
             // Bottom up: the buttons, the sequence options, the file name.
             foot.horizontal(|ui| {
@@ -325,23 +338,41 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             });
             ui.add_space(6.0);
             let list_h = (body_h - 40.0).max(60.0);
+            // Three panes: the folder tree, the folder's entries, the preview.
+            let column = |ui: &mut egui::Ui, w: f32, add: &mut dyn FnMut(&mut egui::Ui)| {
+                ui.allocate_ui_with_layout(vec2(w, list_h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                    ui.set_min_size(vec2(w, list_h));
+                    ui.set_max_width(w);
+                    add(ui);
+                });
+            };
             ui.horizontal_top(|ui| {
-                // Places.
-                ui.allocate_ui(vec2(150.0, list_h), |ui| {
-                    let scroll = egui::ScrollArea::vertical().id_salt("import-places").max_height(list_h).auto_shrink([false, false]);
+                let total = ui.available_width();
+                let (tree_w, preview_w) = ((total * 0.24).clamp(160.0, 280.0), (total * 0.22).clamp(140.0, 260.0));
+                column(ui, tree_w, &mut |ui| {
+                    let scroll = egui::ScrollArea::both().id_salt("import-tree").max_height(list_h).auto_shrink([false, false]);
                     scroll.show(ui, |ui| {
-                        for (i, (name, path)) in places.iter().enumerate() {
-                            let r = ui.selectable_label(*path == d.folder, tr(name));
-                            regs.push((format!("importDialog.place.{i}"), r.rect, name.clone()));
-                            if r.clicked() {
-                                acts.push(Act::Go(path.clone()));
-                            }
+                        for (i, node) in nodes.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(node.depth as f32 * 14.0);
+                                let arrow = ui.add(egui::Button::new(if node.open { "▾" } else { "▸" }).frame(false).small());
+                                let arrow = arrow.on_hover_text(tr(if node.open { "Collapse" } else { "Expand" }));
+                                if arrow.clicked() {
+                                    acts.push(Act::Toggle(node.path.clone()));
+                                }
+                                let r = ui.selectable_label(node.path == d.folder, &node.name);
+                                regs.push((format!("importDialog.tree.{i}"), r.rect, node.name.clone()));
+                                if r.clicked() {
+                                    acts.push(Act::Go(node.path.clone()));
+                                }
+                            });
                         }
                     });
                 });
                 ui.separator();
+                let list_w = (ui.available_width() - preview_w - 16.0).max(200.0);
                 // The folder's entries.
-                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+                column(ui, list_w, &mut |ui| {
                     if let Some(e) = &d.error {
                         ui.colored_label(t.danger, e);
                         return;
@@ -352,6 +383,8 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     }
                     selection_moved = rows(ui, d, t, list_h, &mut acts, &mut regs);
                 });
+                ui.separator();
+                column(ui, ui.available_width(), &mut |ui| preview_pane(ui, t, preview.as_ref()));
             });
         });
     });
@@ -360,10 +393,17 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
     if selection_moved {
         selection_changed(&mut app.dialog_state.import);
+        app.dialog_state.import.selected_at = now;
     }
     for act in acts {
         match act {
             Act::Go(path) => go(app, b.as_ref(), &path),
+            Act::Toggle(path) => {
+                let expanded = &mut app.dialog_state.import.expanded;
+                if !expanded.remove(&path) {
+                    expanded.insert(path);
+                }
+            }
             Act::Up => {
                 if let Some(up) = b.parent(&app.dialog_state.import.folder) {
                     go(app, b.as_ref(), &up);
@@ -376,6 +416,7 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                     Some((false, path)) => {
                         app.dialog_state.import.selected = vec![path];
                         selection_changed(&mut app.dialog_state.import);
+                        app.dialog_state.import.selected_at = now;
                         import(app, b.as_ref(), services.as_ref());
                     }
                     None => {}
@@ -406,9 +447,70 @@ pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     }
 }
 
+/// What the preview pane shows for the first picked file: its picture, name, size and date.
+struct Preview {
+    thumb: super::media_panels::Thumb,
+    name: String,
+    lines: Vec<String>,
+}
+
+/// The preview of the first picked file (a sequence: its first frame). The picture is read once
+/// the selection rests for a moment, so moving through the list with the keys stays quick.
+fn preview_of(app: &EffectcraftApp, ctx: &egui::Context, now: f64) -> Option<Preview> {
+    let d = &app.dialog_state.import;
+    let row = d.rows.iter().find(|r| !r.entry.is_dir && d.selected.contains(&r.entry.path))?;
+    let mut lines = vec![];
+    if row.is_sequence() {
+        lines.push(format!("{} {}", row.files.len(), tr("files")));
+    }
+    lines.push(size_text(row.entry.size));
+    lines.push(date_text(row.entry.modified));
+    let thumb = match row.entry.kind {
+        Some("image" | "video") if now - d.selected_at < 0.3 => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(320));
+            None
+        }
+        Some("image" | "video") => super::media_panels::thumbnail(app, ctx, &row.entry.path, &mut 1, 256),
+        _ => None,
+    };
+    Some(Preview { thumb, name: row.entry.name.clone(), lines })
+}
+
+/// The preview pane.
+fn preview_pane(ui: &mut egui::Ui, t: &Tokens, preview: Option<&Preview>) {
+    let Some(p) = preview else {
+        ui.label(egui::RichText::new(tr("No preview")).color(t.text_faint));
+        return;
+    };
+    let w = ui.available_width();
+    match &p.thumb {
+        Some((tex, [tw, th])) => {
+            let scale = (w / (*tw).max(1) as f32).min(w / (*th).max(1) as f32);
+            ui.image((tex.id(), vec2(*tw as f32 * scale, *th as f32 * scale)));
+        }
+        None => {
+            let (r, _) = ui.allocate_exact_size(vec2(w, w * 0.6), Sense::hover());
+            ui.painter().rect_filled(r, 3.0, t.field_bg);
+        }
+    }
+    ui.add(egui::Label::new(egui::RichText::new(&p.name).color(t.text)).wrap());
+    for line in &p.lines {
+        ui.label(egui::RichText::new(line).color(t.text_dim));
+    }
+}
+
 /// The list rows (only those in view are built), their clicks and the list's keys. Returns
 /// whether the selection changed.
 fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Vec<Act>, regs: &mut Vec<(String, Rect, String)>) -> bool {
+    let width = ui.available_width();
+    // The column heads: name, then size and date at the right.
+    let (head, _) = ui.allocate_exact_size(vec2(width - 12.0, 18.0), Sense::hover());
+    let (size_x, date_x) = (head.max.x - 128.0, head.max.x - 118.0);
+    let p = ui.painter();
+    p.text(pos2(head.min.x + 6.0, head.center().y), Align2::LEFT_CENTER, tr("Name"), Tokens::semibold(11.5), t.text_dim);
+    p.text(pos2(size_x, head.center().y), Align2::RIGHT_CENTER, tr("Size"), Tokens::semibold(11.5), t.text_dim);
+    p.text(pos2(date_x, head.center().y), Align2::LEFT_CENTER, tr("Date modified"), Tokens::semibold(11.5), t.text_dim);
+    let list_h = list_h - 18.0 - ui.spacing().item_spacing.y;
     let step = ROW_H + ui.spacing().item_spacing.y;
     let mut scroll = egui::ScrollArea::vertical().id_salt("import-list").max_height(list_h).auto_shrink([false, false]);
     if d.focus_list {
@@ -425,7 +527,6 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
     }
     let mut changed = false;
     let mut focused: Option<usize> = None;
-    let width = ui.available_width();
     let out = scroll.show_rows(ui, ROW_H, d.rows.len(), |ui, range| {
         for i in range {
             let Some(row) = d.rows.get(i) else { continue };
@@ -454,7 +555,7 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
                 p.rect_stroke(rect, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
             }
             let y = rect.center().y;
-            let name_w = rect.width() * 0.6;
+            let name_w = (size_x - 80.0 - rect.min.x).max(60.0);
             crate::widgets::text_fit(p, pos2(rect.min.x + 6.0, y), Align2::LEFT_CENTER, &name, Tokens::ui(12.0), name_w - 12.0, t.text);
             let detail = if row.is_sequence() {
                 format!("{} {}", row.files.len(), tr("files"))
@@ -463,8 +564,8 @@ fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Ve
             } else {
                 size_text(row.entry.size)
             };
-            p.text(pos2(rect.min.x + name_w + 90.0, y), Align2::RIGHT_CENTER, detail, Tokens::ui(11.5), t.text_dim);
-            p.text(pos2(rect.min.x + name_w + 110.0, y), Align2::LEFT_CENTER, date_text(row.entry.modified), Tokens::ui(11.5), t.text_dim);
+            p.text(pos2(size_x, y), Align2::RIGHT_CENTER, detail, Tokens::ui(11.5), t.text_dim);
+            p.text(pos2(date_x, y), Align2::LEFT_CENTER, date_text(row.entry.modified), Tokens::ui(11.5), t.text_dim);
             regs.push((format!("importDialog.row.{}", row.entry.name), rect, row.entry.name.clone()));
             if resp.double_clicked() {
                 acts.push(Act::Open(i));
@@ -549,6 +650,50 @@ fn go(app: &mut EffectcraftApp, b: &dyn mb::Browser, path: &str) {
     d.folder = path.to_string();
     d.folder_text = d.folder.clone();
     d.focus_list = true;
+    expand_to(d, b);
+}
+
+/// Open the tree down to the folder shown: it and every folder above it.
+fn expand_to(d: &mut Draft, b: &dyn mb::Browser) {
+    let mut at = Some(d.folder.clone());
+    while let Some(dir) = at {
+        at = b.parent(&dir).filter(|up| *up != dir);
+        d.expanded.insert(dir);
+    }
+}
+
+/// One line of the folder tree.
+struct Node {
+    depth: usize,
+    name: String,
+    path: String,
+    open: bool,
+}
+
+/// The folder tree as drawn: each place, and under every open folder its subfolders (listed once
+/// and kept while the dialog is open).
+fn tree(d: &mut Draft, b: &dyn mb::Browser, places: &[(String, String)]) -> Vec<Node> {
+    fn walk(d: &mut Draft, b: &dyn mb::Browser, name: &str, path: &str, depth: usize, out: &mut Vec<Node>) {
+        let open = d.expanded.contains(path);
+        out.push(Node { depth, name: name.to_string(), path: path.to_string(), open });
+        // Deep enough for any real folder structure; a link loop stops here.
+        if !open || depth > 40 {
+            return;
+        }
+        if !d.subfolders.contains_key(path) {
+            let subs = b.list(path, false).map(|es| es.into_iter().filter(|e| e.is_dir).map(|e| (e.name, e.path)).collect()).unwrap_or_default();
+            d.subfolders.insert(path.to_string(), subs);
+        }
+        let subs = d.subfolders.get(path).cloned().unwrap_or_default();
+        for (n, p) in subs {
+            walk(d, b, &n, &p, depth + 1, out);
+        }
+    }
+    let mut out = vec![];
+    for (name, path) in places {
+        walk(d, b, tr(name), path, 0, &mut out);
+    }
+    out
 }
 
 /// The command's parameters with the sequence options (`sequence` always set, so the import
