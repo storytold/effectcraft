@@ -635,3 +635,5 @@ pub(crate) fn note_viewer_scale(app: &mut EffectcraftApp, scale: f64) {
 mod gpu_test;
 #[cfg(test)]
 mod lifecycle_tests;
+
+// CI probe for #4688: not for merge.
