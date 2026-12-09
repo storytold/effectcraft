@@ -338,6 +338,7 @@ pub fn pages() -> Vec<Page> {
                 s("threeD.showReferenceAxes", "Show 3D Reference Axes", B, true),
                 s("threeD.extendedViewer", "Extended Viewer", B, true),
                 s("threeD.realtimeShadows", "Realtime Shadows in Draft", B, true),
+                s("threeD.gizmoMode", "3D Gizmo", Kind::Choice(&[("Move", "move"), ("Rotate", "rotate"), ("Scale", "scale"), ("All together", "all")]), true),
             ],
         },
         Page {
