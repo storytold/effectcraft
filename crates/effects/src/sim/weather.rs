@@ -1,7 +1,114 @@
-use super::common::{h, hs};
+use super::common::{bd, fd, h, hs, pct};
+use super::light::SimLight;
 use super::sprites::{Acc, Post, Shape, Sprite, SpritePlan, Tint, aa, raster};
-use super::{Buf, EffectCtx, Image, IntoParallelIterator, ParallelIterator, unpremul};
+use super::{Buf, EffectCtx, Image, IntoParallelIterator, IntoParallelRefMutIterator, ParallelIterator, num, p, slider, unpremul, value_noise};
 use crate::util::layer_rect_at;
+
+// ------------------------------------------------------------------ shared weather controls
+
+/// Rainfall's Background Reflection / Snowfall's Background Illumination group (`group` is its
+/// match id): how much of the layer behind a drop or flake, sampled at its centre and the corners
+/// of a Spread Width x Spread Height box around it, shows in it.
+pub(super) fn background_params(group: &str) -> Vec<crate::ParamSpec> {
+    let ids: [&'static str; 3] = if group == "backgroundReflection" {
+        ["backgroundReflection/influence", "backgroundReflection/spreadWidth", "backgroundReflection/spreadHeight"]
+    } else {
+        ["backgroundIllumination/influence", "backgroundIllumination/spreadWidth", "backgroundIllumination/spreadHeight"]
+    };
+    vec![
+        p(ids[0], "Influence %", num(0.0), pct()),
+        p(ids[1], "Spread Width", num(20.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
+        p(ids[2], "Spread Height", num(20.0), slider(0.0, 1000.0, 0.0, 200.0, 1)),
+    ]
+}
+
+/// Extras ג–¸ Ground Level % and Embed Depth % of Rainfall and Snowfall.
+pub(super) fn ground_params() -> Vec<crate::ParamSpec> {
+    vec![p("extras/groundLevel", "Ground Level %", num(100.0), pct()), p("extras/embedDepth", "Embed Depth %", num(0.0), pct())]
+}
+
+/// Where falling drops and flakes stop: Ground Level % down the layer (100 %: nowhere, they fall
+/// past the bottom edge). Embed Depth % lets them sink below it, fading, by up to a quarter of
+/// the layer's height (less for distant ones).
+#[derive(Clone, Copy, Debug)]
+struct Ground {
+    /// Layer pixels.
+    y: f32,
+    /// How far the nearest items sink below the ground (layer pixels).
+    band: f32,
+}
+
+impl Ground {
+    fn from(pr: &crate::Params, lh: f32) -> Option<Ground> {
+        let level = fd(pr, "extras/groundLevel", 100.0).clamp(0.0, 100.0) as f32;
+        if level >= 100.0 {
+            return None;
+        }
+        let embed = fd(pr, "extras/embedDepth", 0.0).clamp(0.0, 100.0) as f32;
+        Some(Ground { y: lh * level / 100.0, band: lh * 0.25 * embed / 100.0 })
+    }
+
+    /// The deepest an item at depth factor `k` (1 = nearest) reaches (layer y).
+    fn floor(&self, k: f32) -> f32 {
+        self.y + self.band * k
+    }
+
+    /// The opacity of an item whose reference point is at layer y `y` (a drop's lowest point, a
+    /// flake's centre; depth factor `k`): 1 above the ground, fading to 0 at [`Ground::floor`].
+    fn alpha(&self, y: f32, k: f32) -> f32 {
+        let d = y - self.y;
+        if d <= 0.0 {
+            return 1.0;
+        }
+        let band = self.band * k;
+        if band <= 0.0 { 0.0 } else { (1.0 - d / band).max(0.0) }
+    }
+}
+
+/// Background Reflection / Illumination: the layer averaged over five samples (the sprite's
+/// centre and the corners of a Spread Width x Spread Height box, buffer pixels, around it), mixed
+/// in by Influence.
+#[derive(Clone, Copy, Debug)]
+struct Background {
+    influence: f32,
+    half: [f32; 2],
+    /// Rain reflects the background (its colour moves towards it); snow is lit by it (its
+    /// colour is multiplied by it).
+    reflect: bool,
+}
+
+impl Background {
+    fn from(pr: &crate::Params, group: &str, scale: f64, reflect: bool) -> Option<Background> {
+        let influence = (fd(pr, &format!("{group}/influence"), 0.0) / 100.0).clamp(0.0, 1.0) as f32;
+        if influence <= 0.0 {
+            return None;
+        }
+        let half = |id: &str| (fd(pr, &format!("{group}/{id}"), 20.0).clamp(0.0, 100_000.0) * scale * 0.5) as f32;
+        Some(Background { influence, half: [half("spreadWidth"), half("spreadHeight")], reflect })
+    }
+
+    /// Recolour `sprites` from the layer `src` (premultiplied) behind them.
+    fn apply(&self, sprites: &mut [Sprite], src: &Image) {
+        let taps = [[0.0, 0.0], [-1.0, -1.0], [1.0, -1.0], [-1.0, 1.0], [1.0, 1.0]];
+        sprites.par_iter_mut().for_each(|sp| {
+            let (cx, cy) = match sp.shape {
+                Shape::Line { dx, dy } => (sp.x + dx * 0.5, sp.y + dy * 0.5),
+                _ => (sp.x, sp.y),
+            };
+            let mut sum = [0.0f32; 3];
+            for t in taps {
+                let q = src.sample_bilinear_clamped((cx + t[0] * self.half[0]) as f64, (cy + t[1] * self.half[1]) as f64);
+                (0..3).for_each(|k| sum[k] += q[k]);
+            }
+            // Premultiplied: clear areas count as black.
+            let bg = sum.map(|v| v / taps.len() as f32);
+            let i = self.influence;
+            for k in 0..3 {
+                sp.c[k] = if self.reflect { sp.c[k] * (1.0 - i) + bg[k] * i } else { sp.c[k] * (1.0 - i + i * bg[k]) };
+            }
+        });
+    }
+}
 
 // CC Rainfall / CC Snowfall
 
@@ -20,6 +127,10 @@ fn wrap(v: f32, lo: f32, span: f32) -> f32 {
 pub(super) fn rainfall(ctx: &EffectCtx, b: Buf) -> Buf {
     let mut plan = rainfall_plan(ctx, &b);
     plan.resolve(&b.img);
+    // Background Reflection reads the layer: the CPU only (`catalog::CPU_ONLY_CONTROLS`).
+    if let Some(bg) = Background::from(ctx.params, "backgroundReflection", b.scale, true) {
+        bg.apply(&mut plan.sprites, &b.img);
+    }
     plan.finish(b)
 }
 
@@ -43,9 +154,10 @@ pub(super) fn rainfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let s = b.scale as f32;
     let t = ctx.time as f32;
     let (ox, oy) = (off[0] as f32 - lw * 0.5, off[1] as f32 - lh * 0.5);
+    let ground = Ground::from(pr, lh);
     let (sprites, tints): (Vec<Sprite>, Vec<Tint>) = (0..n)
         .into_par_iter()
-        .map(|i| {
+        .filter_map(|i| {
             let z = h(i, 1, seed);
             let k = depth_k(z, depth);
             let vy = speed / 4000.0 * lh * 2.2 * k;
@@ -53,14 +165,30 @@ pub(super) fn rainfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             let len = (vy * 0.04 * size.max(0.2)).max(1.0);
             let lenx = w * 0.04 * size.max(0.2);
             let margin = len + lenx.abs() + 4.0;
-            let y = wrap(h(i, 3, seed) * (lh + 2.0 * margin) + vy * t + oy, -margin, lh + 2.0 * margin);
-            let x = wrap(h(i, 4, seed) * (lw + 2.0 * margin) + w * t + ox, -margin, lw + 2.0 * margin);
+            let mut y = wrap(h(i, 3, seed) * (lh + 2.0 * margin) + vy * t + oy, -margin, lh + 2.0 * margin);
+            let mut x = wrap(h(i, 4, seed) * (lw + 2.0 * margin) + w * t + ox, -margin, lw + 2.0 * margin);
+            let (mut lx, mut ly) = (-lenx, -len);
+            let mut c = [color[0], color[1], color[2], opacity * (0.35 + 0.65 * k)];
+            if let Some(g) = ground {
+                // The part of the streak below the ground (past the embed depth) is cut off.
+                let bottom = g.floor(k);
+                if y > bottom {
+                    let cut = if ly < 0.0 { (y - bottom) / -ly } else { 1.0 };
+                    if cut >= 1.0 {
+                        return None;
+                    }
+                    x += lx * cut;
+                    y += ly * cut;
+                    lx *= 1.0 - cut;
+                    ly *= 1.0 - cut;
+                }
+                c[3] *= g.alpha(y, k);
+            }
             let (bx, by) = b.to_px([x as f64, y as f64]);
-            let c = [color[0], color[1], color[2], opacity * (0.35 + 0.65 * k)];
             // Refracting drops show the scene behind them, brightened and offset.
             let tint = if refract { Tint::Refract { x: bx + 2.0 * s as f64, y: by } } else { Tint::Fixed };
             let r = (size * 0.6 * k * s).max(0.25);
-            (Sprite::new(bx as f32, by as f32, r, c, Shape::Line { dx: -lenx * s, dy: -len * s }), tint)
+            Some((Sprite::new(bx as f32, by as f32, r, c, Shape::Line { dx: lx * s, dy: ly * s }), tint))
         })
         .unzip();
     SpritePlan { sprites, tints, acc: Acc::Over, post: weather_post(mode, with_orig) }
@@ -71,7 +199,12 @@ fn weather_post(mode: u32, with_orig: bool) -> Post {
 }
 
 pub(super) fn snowfall(ctx: &EffectCtx, b: Buf) -> Buf {
-    snowfall_plan(ctx, &b).finish(b)
+    let mut plan = snowfall_plan(ctx, &b);
+    // Background Illumination reads the layer: the CPU only (`catalog::CPU_ONLY_CONTROLS`).
+    if let Some(bg) = Background::from(ctx.params, "backgroundIllumination", b.scale, false) {
+        bg.apply(&mut plan.sprites, &b.img);
+    }
+    plan.finish(b)
 }
 
 pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
@@ -89,6 +222,8 @@ pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let wigvar = pr.f("wiggle/wiggleAmountVariation") as f32 / 100.0;
     let wfreq = pr.f("wiggle/wiggleFrequency") as f32;
     let wfvar = pr.f("wiggle/wiggleFrequencyVariation") as f32 / 100.0;
+    let stochastic = bd(pr, "wiggle/stochasticWiggle", false);
+    let flat = (fd(pr, "wiggle/flakeFlatness", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let color = pr.color("color");
     let opacity = pr.f("opacity") as f32 / 100.0;
     let mode = pr.e("transferMode");
@@ -99,9 +234,10 @@ pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let s = b.scale as f32;
     let t = ctx.time as f32;
     let (ox, oy) = (off[0] as f32 - lw * 0.5, off[1] as f32 - lh * 0.5);
+    let ground = Ground::from(pr, lh);
     let sprites: Vec<Sprite> = (0..n)
         .into_par_iter()
-        .map(|i| {
+        .filter_map(|i| {
             let z = h(i, 1, seed);
             let k = depth_k(z, depth);
             let r = (size * 0.5 * k * (1.0 + svar * hs(i, 2, seed))).max(0.05);
@@ -110,11 +246,36 @@ pub(super) fn snowfall_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             let amp = wig * 2.0 * k * (1.0 + wigvar * hs(i, 5, seed));
             let fr = wfreq * (1.0 + wfvar * hs(i, 6, seed));
             let ph = h(i, 9, seed) * std::f32::consts::TAU;
-            let margin = r + amp.abs() + 2.0;
+            // Stochastic Wiggle can sway a flake 1.5 times its amplitude.
+            let margin = r + amp.abs() * (if stochastic { 1.5 } else { 1.0 }) + 2.0;
             let y = wrap(h(i, 10, seed) * (lh + 2.0 * margin) + vy * t + oy, -margin, lh + 2.0 * margin);
-            let x = wrap(h(i, 11, seed) * (lw + 2.0 * margin) + vx * t + ox, -margin, lw + 2.0 * margin) + amp * (fr * t * std::f32::consts::TAU + ph).sin();
+            // Stochastic Wiggle: a smooth random sway instead of a regular swing.
+            let sway = if stochastic {
+                (value_noise(fr * t * 2.0 + ph, i as f32 * 0.618, 0.5, seed) * 2.0 - 1.0) * 1.5
+            } else {
+                (fr * t * std::f32::consts::TAU + ph).sin()
+            };
+            let x = wrap(h(i, 11, seed) * (lw + 2.0 * margin) + vx * t + ox, -margin, lw + 2.0 * margin) + amp * sway;
+            let mut a = opacity * (0.4 + 0.6 * k);
+            if let Some(g) = ground {
+                if y - r > g.floor(k) {
+                    return None;
+                }
+                a *= g.alpha(y, k);
+            }
             let (bx, by) = b.to_px([x as f64, y as f64]);
-            Sprite::new(bx as f32, by as f32, r * s, [color[0], color[1], color[2], opacity * (0.4 + 0.6 * k)], Shape::Soft)
+            let c = [color[0], color[1], color[2], a];
+            if flat <= 0.0 {
+                return Some(Sprite::new(bx as f32, by as f32, r * s, c, Shape::Soft));
+            }
+            // Flake Flatness: a flat flake tumbling as it falls, seen as an ellipse (a capsule)
+            // that narrows to its edge and opens again.
+            let tumble = (ph + t * fr.abs().max(0.2) * std::f32::consts::PI).sin().abs();
+            let thin = (r * (1.0 - 0.9 * flat * tumble)).max(0.05);
+            let tilt = h(i, 12, seed) * std::f32::consts::PI;
+            let (ts, tc) = tilt.sin_cos();
+            let half = (r - thin) * s;
+            Some(Sprite::new(bx as f32 - tc * half, by as f32 - ts * half, thin * s, c, Shape::Line { dx: 2.0 * tc * half, dy: 2.0 * ts * half }))
         })
         .collect();
     SpritePlan { sprites, tints: vec![], acc: Acc::Over, post: weather_post(mode, with_orig) }
@@ -259,6 +420,7 @@ pub(super) fn drizzle(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let diffuse = pr.f("shading/diffuse") as f32 / 100.0;
     let specular = pr.f("shading/specular") as f32 / 100.0;
     let rough = pr.f("shading/roughness").max(0.001) as f32;
+    let metal = (fd(pr, "shading/metal", 0.0) / 100.0).clamp(0.0, 1.0) as f32;
     let lh = ctx.layer_size[1] as f32;
     let s = b.scale as f32;
     let wavelen = (lh * 0.04 * s).max(2.0) / rippling.clamp(0.25, 4.0);
@@ -282,6 +444,9 @@ pub(super) fn drizzle(ctx: &EffectCtx, mut b: Buf) -> Buf {
         let n = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
         [v[0] / n, v[1] / n, v[2] / n]
     };
+    // Light: Using / Light Type / Light Position (the CPU only: `catalog::CPU_ONLY_CONTROLS`).
+    let (light, used) = SimLight::from(ctx, &b, l);
+    let lc = if pr.e("light/using") == 1 { [used[0], used[1], used[2], 1.0] } else { lc };
     b.img.rows_mut().for_each(|(y, row)| {
         for (x, px) in row.iter_mut().enumerate() {
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
@@ -296,6 +461,11 @@ pub(super) fn drizzle(ctx: &EffectCtx, mut b: Buf) -> Buf {
                 let m = (v[0] * v[0] + v[1] * v[1] + 1.0).sqrt();
                 [v[0] / m, v[1] / m, v[2] / m]
             };
+            let Some(l) = light.towards(fx, fy) else {
+                // Unlit: the displaced layer only.
+                *px = p;
+                continue;
+            };
             let nl = (n[0] * l[0] + n[1] * l[1] + n[2] * l[2]).max(0.0);
             let hz = (l[2] + 1.0) * 0.5;
             let hv = {
@@ -306,7 +476,13 @@ pub(super) fn drizzle(ctx: &EffectCtx, mut b: Buf) -> Buf {
             let sp = (n[0] * hv[0] + n[1] * hv[1] + n[2] * hv[2]).max(0.0).powf(1.0 / rough) * specular * li;
             let shade = 1.0 + (ambient + diffuse * nl - diffuse * l[2]) * li;
             let a = p[3];
-            *px = [p[0] * shade + sp * lc[0] * a, p[1] * shade + sp * lc[1] * a, p[2] * shade + sp * lc[2] * a, a];
+            *px = if metal > 0.0 {
+                // Metal: the highlight takes the surface's colour instead of the light's.
+                let hl = |k: usize| sp * (lc[k] * a * (1.0 - metal) + p[k] * metal);
+                [p[0] * shade + hl(0), p[1] * shade + hl(1), p[2] * shade + hl(2), a]
+            } else {
+                [p[0] * shade + sp * lc[0] * a, p[1] * shade + sp * lc[1] * a, p[2] * shade + sp * lc[2] * a, a]
+            };
         }
     });
     b
@@ -328,6 +504,10 @@ pub(super) fn star_burst_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
     let spacing = pr.f("gridSpacing").max(1.0) as f32;
     let size = pr.f("size") as f32 / 100.0;
     let blend = pr.f("blendWithOriginal") as f32 / 100.0;
+    // Shading: flat discs at 0, Ball Grid's lit spheres otherwise (lit from the same side at the
+    // same sign: Ball Grid's Shading is the negative of the sprite's own shade).
+    let shading = (fd(pr, "shading", 0.0) / 100.0).clamp(-1.0, 1.0) as f32;
+    let shape = if shading == 0.0 { Shape::Disc } else { Shape::Ball { shade: -shading } };
     let seed = ctx.seed.wrapping_mul(0x3c6e);
     let (lw, lh) = (ctx.layer_size[0] as f32, ctx.layer_size[1] as f32);
     let s = b.scale as f32;
@@ -351,7 +531,7 @@ pub(super) fn star_burst_plan(ctx: &EffectCtx, b: &Buf) -> SpritePlan {
             let r = spacing * 0.5 * size * persp * s;
             let fade = (z * 8.0).min(1.0) * ((1.0 - z) * 6.0).min(1.0);
             // The layer's colour at the grid point (none where it is clear).
-            (z, Sprite::new(bx as f32, by as f32, r, [0.0, 0.0, 0.0, fade], Shape::Disc), Tint::Source { x: sx, y: sy })
+            (z, Sprite::new(bx as f32, by as f32, r, [0.0, 0.0, 0.0, fade], shape), Tint::Source { x: sx, y: sy })
         })
         .collect();
     list.sort_by(|a, b| a.0.total_cmp(&b.0));

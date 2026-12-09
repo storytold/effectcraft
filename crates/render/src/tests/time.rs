@@ -246,3 +246,24 @@ fn abi2_plugin_layers_key_on_layer_time() {
     let (reader, c2) = plugin_scene(Arc::new(NeighbourReader { m: manifest("org.test.render.time-key.reader") }));
     assert_ne!(key(&reader, c2, 0.25), key(&reader, c2, 0.5), "an ABI 2 plug-in keys on the layer time");
 }
+
+#[test]
+fn timed_layer_source_masks_and_effects_are_distinct() {
+    use effectcraft_effects::EffectHost;
+    let (mut p, cid) = scene(Some(("ec.channel.invert", &[])));
+    let comp = p.comp(cid).unwrap().clone();
+    let sid = p.add_item("Owner", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 0.0, 0.0], width: 200, height: 100, pixel_aspect: 1.0 }));
+    let owner = build::layer(&mut p, &comp, "Owner", LayerSource::Solid { item: sid }, (200, 100), None);
+    p.comp_mut(cid).unwrap().layers.push(owner.clone());
+    let comp = p.comp(cid).unwrap();
+    let other = &comp.layers[0];
+    let ctx = crate::EvalCtx::new(&p, cid, comp, Tick::from_seconds_f64(0.5));
+    let renderer = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts::default());
+    let host = crate::FxHost { r: &renderer, ctx: &ctx, layer: &owner, origin: [0.0; 2], index: 0, original: None };
+    let source = host.layer_source_at(other.id.0, 0.0).unwrap().buf.img.get(100, 50);
+    let masked = host.layer_masks_at(other.id.0, 0.0).unwrap().buf.img.get(100, 50);
+    let effected = host.layer_at(other.id.0, 1.0, true).unwrap().buf.img.get(100, 50);
+    assert_eq!(source, [1.0, 1.0, 1.0, 1.0]);
+    assert_eq!(masked[3], 0.0, "mask is closed at the sampled time");
+    assert!(effected[0] < 0.01 && effected[1] < 0.01 && effected[2] < 0.01 && effected[3] > 0.99, "{effected:?}");
+}

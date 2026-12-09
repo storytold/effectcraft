@@ -7,7 +7,10 @@ use crate::{CATEGORIES, registry};
 /// Effects whose implementation is known to fall short of the reference behaviour:
 /// `(effect id, what is missing)`. Everything else in the registry is implemented in full as far
 /// as the public behaviour documentation describes it.
-pub const PARTIAL: &[(&str, &str)] = &[];
+pub const PARTIAL: &[(&str, &str)] = &[(
+    "ec.sim.ccparticleworld",
+    "Rotation Axis X/Y is approximated by narrowing the square sprite as it turns; Texture Time offers only Current and Birth, and Birth keeps at most 120 distinct frames within 512 MiB (older births show the nearest one)",
+)];
 
 /// Whether Effect Controls shows parameter (or twirl-down group) `param` (spec id path,
 /// `group/param`) of an instance of effect `effect`, given the instance's current values
@@ -113,6 +116,13 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
     ("ec.distort.ccbendit", &["distort"]),
     ("ec.matte.refinesoft", &["reduceChatter", "useMotionBlur", "invert"]),
     ("ec.matte.refinehard", &["reduceChatter", "useMotionBlur", "invert"]),
+    // Simulation: controls that read the layer behind the particles, the composition's lights or
+    // shade per pixel beyond the GPU kernels (#4368).
+    ("ec.sim.ccrainfall", &["backgroundReflection/influence"]),
+    ("ec.sim.ccsnowfall", &["backgroundIllumination/influence"]),
+    ("ec.sim.ccdrizzle", &["light/using", "light/lightType", "shading/metal"]),
+    ("ec.sim.ccmrmercury", &["light/using", "light/lightType", "shading/materialOpacity"]),
+    ("ec.sim.ccparticlesystems2", &["particle/sourceAlphaInheritance", "particle/colorMap"]),
 ];
 
 /// Whether the GPU kernel of effect `id` covers the instance's current settings (see

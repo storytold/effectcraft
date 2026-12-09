@@ -234,6 +234,8 @@ fn engine_resume_equals_from_scratch() {
             seed: 9,
             max: 10_000,
             flat: anim % 2 == 0,
+            floor: None,
+            hold: false,
         };
         let a: SimCache<PState> = SimCache::new(2);
         let b: SimCache<PState> = SimCache::new(2);
@@ -430,6 +432,27 @@ fn particle_world_textured_square_draws_the_texture_layer() {
     // Without a texture layer the squares keep the particle colour.
     let plain = run_fx("ec.sim.ccparticleworld", &vals(None), Image::new(48, 48), 1.0, env).img;
     assert!(plain.data.iter().any(|p| p[3] > 0.05 && p[0] > 0.9 * p[3]));
+}
+
+/// Total colour (green + blue, the texture's) of a render of the textured squares with `extra` set.
+fn textured_colour(extra: &[(&'static str, Value)]) -> (f32, f32) {
+    let host = TexHost(two_tone_tex());
+    let env = EffectEnv { host: Some(&host), ..Default::default() };
+    let mut vals = pw_textured_vals(Some(1));
+    vals.extend(extra.iter().cloned());
+    let out = run_fx("ec.sim.ccparticleworld", &vals, Image::new(48, 48), 1.0, env).img;
+    out.data.iter().fold((0.0, 0.0), |(gb, r), p| (gb + p[1] + p[2], r + p[0]))
+}
+
+/// Volume Shade darkens and a Fog depth cue tints textured squares, not only their alpha.
+#[test]
+fn particle_world_textured_square_takes_volume_shade_and_fog() {
+    let (plain_gb, _) = textured_colour(&[]);
+    let (shaded_gb, _) = textured_colour(&[("particle/volumeShade", num(100.0))]);
+    assert!(plain_gb > 0.0 && shaded_gb < 0.95 * plain_gb, "volume shade darkens: {shaded_gb} vs {plain_gb}");
+    let fog = [("extras/depthCue/type", Value::Enum(2)), ("extras/depthCue/distance", num(0.001)), ("extras/depthCue/fogColor", col(1.0, 0.0, 0.0))];
+    let (fogged_gb, fogged_r) = textured_colour(&fog);
+    assert!(fogged_r > fogged_gb, "fog colour shows on the texture: r {fogged_r}, gb {fogged_gb}");
 }
 
 /// #1465 with #1195's motion trails: with the shutter open the averaged samples still show
@@ -976,4 +999,35 @@ fn a_changed_producer_history_drops_stale_checkpoints() {
     };
     assert!((state(20.0)[0] - 0.2).abs() < 1e-5, "{:?}", state(20.0));
     assert!((state(60.0)[0] - 0.6).abs() < 1e-5, "{:?}", state(60.0));
+}
+
+#[test]
+fn stuck_particles_stay_put_under_sideways_and_upward_forces() {
+    for gravity in [[0.8, 0.5, 0.3], [0.0, -0.5, 0.0]] {
+        let phys = Phys {
+            rate: 0.0,
+            life: 10.0,
+            radius: [0.0; 3],
+            anim: 0,
+            speed: 0.0,
+            gravity,
+            resistance: 0.0,
+            axis: [0.0, -1.0, 0.0],
+            extra: 0.0,
+            extra_angle: 0.0,
+            seed: 1,
+            max: 10,
+            flat: false,
+            floor: Some(engine::Floor { y: 0.2, stick: true, bounce: 0.0, random: 0.0, spread: 0.0 }),
+            hold: false,
+        };
+        let landed = engine::Particle { p: [0.1, 0.2, 0.0], v: [0.0; 3], age: 0.0, life: 10.0, rnd: 0.5, id: 0 };
+        let mut st = PState { parts: vec![landed], carry: 0.0, next_id: 1, hist: 0, producer_hist: 0 };
+        for step in 0..60 {
+            phys.step(&mut st, step, [0.0; 3]);
+        }
+        let q = st.parts.first().unwrap();
+        assert_eq!((q.p, q.v), ([0.1, 0.2, 0.0], [0.0; 3]), "gravity {gravity:?}");
+        assert!(q.age > 0.0);
+    }
 }

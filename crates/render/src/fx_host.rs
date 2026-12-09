@@ -92,6 +92,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(self.ctx, other), false));
+        }
         let buf = (*sub.layer_input(self.ctx, other, 0)?).clone();
         Some(self.pixels(other, buf, false))
     }
@@ -159,6 +162,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
         Some(if masks_and_effects {
             self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), true)
         } else if other.id == self.layer.id {
@@ -169,6 +175,27 @@ impl EffectHost for FxHost<'_, '_, '_> {
         })
     }
 
+    fn layer_source_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
+        let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
+        Some(self.pixels(other, sub.source(&ctx, other)?, true))
+    }
+
+    fn comp_time_at_layer(&self, layer_time: f64) -> Option<f64> {
+        layer_time.is_finite().then(|| self.layer.comp_time(Tick::from_seconds_f64(layer_time)).seconds())
+    }
+
+    fn layer_time_at_comp(&self, comp_time: f64) -> Option<f64> {
+        comp_time.is_finite().then(|| self.layer.layer_time(Tick::from_seconds_f64(comp_time)).seconds())
+    }
+
     fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
         let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
         if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
@@ -176,6 +203,9 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
+        if other.source.is_model() {
+            return Some(self.pixels(other, sub.solo_3d(&ctx, other), false));
+        }
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
         Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }

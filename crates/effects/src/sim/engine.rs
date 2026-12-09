@@ -150,6 +150,25 @@ pub(crate) struct Phys {
     pub max: usize,
     /// 2D systems keep z = 0.
     pub flat: bool,
+    /// Particle Emitter 3D's Physics ▸ Floor when it acts on the particles.
+    pub floor: Option<Floor>,
+    /// Extras ▸ Hold Particle Release: particles are born only while the producer moves.
+    pub hold: bool,
+}
+
+/// A floor the particles meet (Particle Emitter 3D's Physics ▸ Floor): the plane y = `y` (world
+/// units, y down).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Floor {
+    pub y: f32,
+    /// Floor Action Stick: particles stop on the floor (else they bounce).
+    pub stick: bool,
+    /// Bounciness: the share of the speed into the floor a bounce keeps (0..2).
+    pub bounce: f32,
+    /// Random Bounciness: how much of the bounciness each bounce may lose at random (0..1).
+    pub random: f32,
+    /// Bounce Spread: sideways scatter of a bounce, relative to its speed (0..1).
+    pub spread: f32,
 }
 
 pub(crate) const PW_ANIMS: &[&str] =
@@ -224,6 +243,15 @@ impl Phys {
         let damp = (-drag * dt).exp();
         let seed = self.seed;
         st.parts.par_iter_mut().for_each(|q| {
+            // Stick: a particle that landed (on the floor, at rest) stays put until it dies.
+            if let Some(fl) = &self.floor
+                && fl.stick
+                && q.p[1] == fl.y
+                && q.v == [0.0; 3]
+            {
+                q.age += dt;
+                return;
+            }
             let mut a = self.gravity;
             match self.anim {
                 4 => {
@@ -264,6 +292,26 @@ impl Phys {
             for k in 0..3 {
                 q.v[k] = (q.v[k] + a[k] * dt) * damp;
                 q.p[k] += q.v[k] * dt;
+            }
+            if let Some(fl) = &self.floor
+                && q.p[1] > fl.y
+            {
+                if fl.stick {
+                    q.p[1] = fl.y;
+                    q.v = [0.0; 3];
+                } else if q.v[1] > 0.0 {
+                    // Bounce: mirror the overshoot and the speed into the floor, scaled by the
+                    // bounciness (less at random), and scatter sideways.
+                    let salt = seed ^ (step as u32).wrapping_mul(0x2545_f491);
+                    let k = fl.bounce * (1.0 - fl.random * h(q.id, 13, salt));
+                    q.p[1] = fl.y - (q.p[1] - fl.y) * k;
+                    let up = q.v[1] * k;
+                    q.v[1] = -up;
+                    q.v[0] += fl.spread * up * hs(q.id, 14, salt);
+                    if !self.flat {
+                        q.v[2] += fl.spread * up * hs(q.id, 15, salt);
+                    }
+                }
             }
             if self.flat {
                 q.p[2] = 0.0;
@@ -392,14 +440,29 @@ pub(super) struct Stepped<'a> {
 
 impl Stepped<'_> {
     pub(super) fn state(&self, ctx: &EffectCtx, phys: &Phys) -> std::sync::Arc<PState> {
-        let rates = rate_history(ctx, "birthRate", self.k);
+        let mut rates = rate_history(ctx, "birthRate", self.k);
         let producers = self.producer.history(ctx);
+        if phys.hold {
+            hold_release(&mut rates, &producers);
+        }
         let mut skip = self.skip.to_vec();
         skip.push("birthRate");
         skip.extend(self.producer.cache_skips());
         let key = params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, self.salt, &skip);
-        let gpu = if self.gpu { accelerated(ctx, key, phys, Some(&rates), &producers) } else { None };
+        // The host's particle backend has no floor.
+        let gpu = if self.gpu && phys.floor.is_none() { accelerated(ctx, key, phys, Some(&rates), &producers) } else { None };
         gpu.unwrap_or_else(|| simulate_rates(self.cache, key, phys, &rates, &producers))
+    }
+}
+
+/// Hold Particle Release: no births in a step where the producer has not moved since the step
+/// before (nor in the first step).
+pub(super) fn hold_release(rates: &mut [f64], producers: &[[f32; 3]]) {
+    for (i, r) in rates.iter_mut().enumerate() {
+        let moved = i.checked_sub(1).and_then(|j| Some(producers.get(j)? != producers.get(i)?)).unwrap_or(false);
+        if !moved {
+            *r = 0.0;
+        }
     }
 }
 
@@ -407,7 +470,7 @@ impl Stepped<'_> {
 pub(super) const PW: Stepped = Stepped {
     cache: &PW_CACHE,
     salt: 1,
-    skip: &[PW_EFFECT_CAMERA],
+    skip: &[PW_EFFECT_CAMERA, PW_LOOK, "extras/depthCue/", "extras/lightDirection/", "extras/compositeWithOriginal"],
     producer: ProducerPath::Components { x: "producer/producerX", y: "producer/producerY", z: "producer/producerZ" },
     k: PW_RATE,
     gpu: true,
@@ -437,10 +500,12 @@ pub fn particle_state(id: &str, ctx: &EffectCtx) -> Option<Vec<crate::psim::SimP
 }
 
 /// The simulation cache key of a stepped particle effect at a constant Birth Rate (the tests'
-/// reference): every parameter but CC Particle World's Effect Camera, Birth Rate and producer.
+/// reference): CC Particle World's key, every parameter but those [`PW`] leaves out, Birth Rate
+/// and the producer.
 #[cfg(test)]
 pub(super) fn sim_key(ctx: &EffectCtx, salt: u64) -> u64 {
-    let mut skip = vec![PW_EFFECT_CAMERA, "birthRate"];
+    let mut skip = PW.skip.to_vec();
+    skip.push("birthRate");
     skip.extend(PW.producer.cache_skips());
     params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, salt, &skip)
 }
@@ -455,13 +520,41 @@ pub(crate) fn simulate(cache: &SimCache<PState>, key: u64, t: f64, phys: &Phys, 
 pub(crate) const PARTICLE_TYPES: &[&str] =
     &["Line", "Shaded Sphere", "Faded Sphere", "Bubble", "Star", "Motion Polygon", "Tri-Polygon", "Cube", "Textured Square"];
 
-/// Colour/size/opacity of a particle at its age.
-pub(super) fn particle_look(q: &Particle, birth: [f32; 4], death: [f32; 4], bsize: f32, dsize: f32, svar: f32, max_op: f32) -> ([f32; 4], f32) {
-    let u = (q.age / q.life.max(1e-4)).clamp(0.0, 1.0);
-    let size = (bsize + (dsize - bsize) * u) * (1.0 + svar * (q.rnd * 2.0 - 1.0));
-    let fade = (u * 20.0).min(1.0) * ((1.0 - u) * 5.0).min(1.0);
-    let c = [birth[0] + (death[0] - birth[0]) * u, birth[1] + (death[1] - birth[1]) * u, birth[2] + (death[2] - birth[2]) * u, max_op * fade];
-    (c, size.max(0.0))
+/// The Particle group of the CC particle systems: how a particle looks over its life.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Look {
+    pub birth: [f32; 4],
+    pub death: [f32; 4],
+    pub birth_size: f32,
+    pub death_size: f32,
+    pub size_variation: f32,
+    pub max_opacity: f32,
+    /// An Opacity Map option ([`super::look::OPACITY_MAPS`]).
+    pub opacity_map: u32,
+}
+
+impl Look {
+    pub(super) fn from(pr: &crate::Params) -> Look {
+        Look {
+            birth: pr.color("particle/birthColor"),
+            death: pr.color("particle/deathColor"),
+            birth_size: pr.f("particle/birthSize") as f32,
+            death_size: pr.f("particle/deathSize") as f32,
+            size_variation: pr.f("particle/sizeVariation") as f32 / 100.0,
+            max_opacity: pr.f("particle/maxOpacity") as f32 / 100.0,
+            opacity_map: pr.e("particle/opacityMap"),
+        }
+    }
+
+    /// Colour/size/opacity of particle `q` at its age.
+    pub(super) fn at(&self, q: &Particle) -> ([f32; 4], f32) {
+        let Look { birth, death, birth_size: bsize, death_size: dsize, size_variation: svar, max_opacity: max_op, opacity_map } = *self;
+        let u = (q.age / q.life.max(1e-4)).clamp(0.0, 1.0);
+        let size = (bsize + (dsize - bsize) * u) * (1.0 + svar * (q.rnd * 2.0 - 1.0));
+        let fade = super::look::opacity_at(opacity_map, u);
+        let c = [birth[0] + (death[0] - birth[0]) * u, birth[1] + (death[1] - birth[1]) * u, birth[2] + (death[2] - birth[2]) * u, max_op * fade];
+        (c, size.max(0.0))
+    }
 }
 
 pub(super) fn type_sprite(kind: u32, x: f32, y: f32, r: f32, c: [f32; 4], velocity: [f32; 2], rot: f32) -> Sprite {
@@ -487,3 +580,5 @@ pub(super) fn type_sprite(kind: u32, x: f32, y: f32, r: f32, c: [f32; 4], veloci
 
 /// CC Particle World's Extras ▸ Effect Camera parameters (id prefix).
 pub(super) const PW_EFFECT_CAMERA: &str = "extras/effectCamera/";
+/// Particle Emitter 3D's Particle group (id prefix): how particles look, not how they move.
+pub(super) const PW_LOOK: &str = "particle/";
