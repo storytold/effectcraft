@@ -11,6 +11,57 @@ use serde_json::json;
 use crate::EffectcraftApp;
 use crate::frames::FrameKey;
 
+/// A drop's paths, with folders walked recursively into the files an import takes (the same
+/// filter a picked folder gets: no hidden entries, no project files), without duplicates.
+/// Folders that hold none are returned separately so the drop can say why nothing happened
+/// instead of staying silent.
+#[cfg(not(target_arch = "wasm32"))]
+fn expand_dropped(paths: Vec<String>) -> (Vec<String>, Vec<String>) {
+    use effectcraft_engine::media_browser::kind_of;
+    use std::collections::HashSet;
+
+    fn walk(dir: &std::path::Path, files: &mut Vec<String>, seen: &mut HashSet<String>, depth: usize) {
+        // A runaway tree (or a deep one) stops here rather than on the stack.
+        if depth > 32 {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            if entry.file_name().to_string_lossy().starts_with('.') {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(kind) = entry.file_type() else { continue };
+            if kind.is_dir() {
+                walk(&path, files, seen, depth + 1);
+                continue;
+            }
+            let path = path.to_string_lossy().into_owned();
+            if matches!(kind_of(&path), Some(k) if k != "project") && seen.insert(path.clone()) {
+                files.push(path);
+            }
+        }
+    }
+
+    let mut files = Vec::new();
+    let mut empty = Vec::new();
+    let mut seen = HashSet::new();
+    for path in paths {
+        if std::path::Path::new(&path).is_dir() {
+            let before = files.len();
+            walk(std::path::Path::new(&path), &mut files, &mut seen, 0);
+            if files.len() == before {
+                empty.push(path);
+            }
+        } else if seen.insert(path.clone()) {
+            files.push(path);
+        }
+    }
+    (files, empty)
+}
+
 /// Settings read once per tick, before any paint (they must keep working while hidden).
 pub fn tick(app: &mut EffectcraftApp, ctx: &egui::Context, now: f64) {
     memory_watch(app, ctx, now);
@@ -53,13 +104,18 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         }
         (paths, skipped)
     });
+    let had_folder = paths.iter().any(|p| std::path::Path::new(p).is_dir());
+    let (paths, empty_folders) = expand_dropped(paths);
 
-    if paths.is_empty() && skipped == 0 {
+    if paths.is_empty() && skipped == 0 && empty_folders.is_empty() {
         return;
     }
 
     let mut errors = Vec::new();
     let mut import_reported_errors = false;
+    for folder in &empty_folders {
+        errors.push(crate::i18n::tr_args("No importable files in dropped folder {}", &[&folder.as_str()]));
+    }
     if skipped != 0 {
         errors.push(crate::i18n::tr_args("Skipped {} dropped file(s) without a local path. Use File ▸ Import ▸ File…", &[&skipped]));
     }
@@ -161,6 +217,10 @@ pub fn dropped_files(app: &mut EffectcraftApp, ui: &egui::Ui, bounds: Rect) {
         }
         if alt {
             params["sequence"] = json!(false);
+        } else if had_folder {
+            // A folder's numbered stills import as sequences (what the engine did while it
+            // expanded the folder itself); the drop now hands it the files.
+            params["sequence"] = json!(true);
         }
 
         match crate::menus::invoke(app, &ctx, "file.import", params) {
@@ -284,5 +344,66 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
 
     if closed && let Err(e) = app.set_pref("video.enableOutput", Value::Bool(false)) {
         app.ui.status = e;
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::expand_dropped;
+
+    /// A fresh folder for one test (cleared first, so a killed run leaves nothing behind).
+    fn base(name: &str) -> std::io::Result<std::path::PathBuf> {
+        let dir = std::env::temp_dir().join(format!("ec-3354-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(dir)
+    }
+
+    fn name(path: &str) -> String {
+        std::path::Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    #[test]
+    fn a_dropped_folder_is_walked_recursively_and_filtered() -> std::io::Result<()> {
+        let dir = base("walk")?;
+        std::fs::create_dir_all(dir.join("sub/deeper"))?;
+        for p in ["a.png", "sub/b.png", "sub/deeper/c.png"] {
+            std::fs::write(dir.join(p), b"x")?;
+        }
+        for p in ["notes.txt", "project.ecproj", ".hidden.png"] {
+            std::fs::write(dir.join(p), b"x")?;
+        }
+        let (files, empty) = expand_dropped(vec![dir.to_string_lossy().into_owned()]);
+        let names: Vec<String> = files.iter().map(|f| name(f)).collect();
+        assert_eq!(names, ["a.png", "b.png", "c.png"], "{files:?}");
+        assert!(empty.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_folder_with_nothing_importable_is_reported() -> std::io::Result<()> {
+        let dir = base("empty")?;
+        std::fs::write(dir.join("readme.txt"), b"x")?;
+        let path = dir.to_string_lossy().into_owned();
+        let (files, empty) = expand_dropped(vec![path.clone()]);
+        assert!(files.is_empty());
+        assert_eq!(empty, [path]);
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
+    }
+
+    #[test]
+    fn a_file_dropped_beside_its_folder_is_imported_once() -> std::io::Result<()> {
+        let dir = base("dedupe")?;
+        let file = dir.join("a.png");
+        std::fs::write(&file, b"x")?;
+        let folder = dir.to_string_lossy().into_owned();
+        let file = file.to_string_lossy().into_owned();
+        let (files, empty) = expand_dropped(vec![folder, file.clone()]);
+        assert_eq!(files, [file]);
+        assert!(empty.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }
