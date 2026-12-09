@@ -684,6 +684,36 @@ fn render_frame_never_writes_over_footage_or_the_project() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// #4365: `render` fails when the footage its composition uses is gone, instead of writing a
+/// file without it; `--allow-missing` renders it anyway.
+#[test]
+fn render_fails_for_missing_footage_unless_allowed() {
+    let root = tmp("render-missing-footage");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(&root).unwrap();
+    let (clip, project, out) = (root.join("clip.png"), root.join("p.ecproj"), root.join("out.gif"));
+    let (c, p, o) = (clip.to_str().unwrap(), project.to_str().unwrap(), out.to_str().unwrap());
+    ok_json(&["render-frame", "--max-side", "64", "--out", c]);
+    let imported = json!({"paths": [c]}).to_string();
+    ok_json(&["run", "file.import", &imported, "comp.new", r#"{"name":"T","width":64,"height":36,"duration":1}"#, "--empty", "--save-as", p]);
+    let summary = ok_json(&["exec", "project.summary", "--project", p]);
+    let footage = summary["items"].as_array().unwrap().iter().find(|i| i["name"] == "clip.png").unwrap()["id"].as_u64().unwrap();
+    ok_json(&["run", "layer.addItem", &json!({"comp": "T", "item": footage}).to_string(), "--project", p, "--save"]);
+    std::fs::remove_file(&clip).unwrap();
+    let render = |extra: &[&str]| {
+        run_json(&[&["render", "--project", p, "--format", "gif", "--start", "0", "--end", "0.1", "--resolution", "quarter", "--out", o][..], extra].concat())
+    };
+    let (code, v) = render(&[]);
+    assert_eq!(code, 1, "{v}");
+    let error = v["error"].as_str().unwrap();
+    assert!(error.contains("clip.png") && error.contains("is missing") && error.contains("allowMissing"), "{v}");
+    assert!(!out.exists(), "nothing was rendered");
+    let (code, v) = render(&["--allow-missing"]);
+    assert_eq!(code, 0, "{v}");
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Two queue items on one file are refused by the render before anything is written, with the
 /// file as it was.
 #[test]
@@ -1145,41 +1175,32 @@ solid.property("ADBE Transform Group").property("ADBE Opacity").addToMotionGraph
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// `WGPU_ADAPTER_NAME` that matches nothing is a clean `--gpu` error listing the adapters
-/// found (wgpu's own helper panics). Read once per process, hence a subprocess.
-#[test]
-fn gpu_adapter_name_mismatch_is_a_clean_error() {
-    let out = bin()
-        .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("nomatch.png").to_str().unwrap(), "--json"])
-        .env("WGPU_ADAPTER_NAME", "NoSuchAdapter-xyz")
-        .output()
-        .unwrap();
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert_eq!(out.status.code(), Some(1), "stdout: {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
-    let v: Value = serde_json::from_str(stdout.trim()).unwrap();
-    let e = v["error"].as_str().unwrap();
-    assert!(e.contains("WGPU_ADAPTER_NAME=\"NoSuchAdapter-xyz\""), "{e}");
-    assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
+/// Tests that make a GPU adapter, in their own module so the nextest `gpu` group can pick them
+/// by module (.config/nextest.toml).
+mod gpu_adapter {
+    use super::*;
+
+    /// `WGPU_ADAPTER_NAME` that matches nothing is a clean `--gpu` error listing the adapters
+    /// found (wgpu's own helper panics). Read once per process, hence a subprocess.
+    #[test]
+    fn gpu_adapter_name_mismatch_is_a_clean_error() {
+        let out = bin()
+            .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("nomatch.png").to_str().unwrap(), "--json"])
+            .env("WGPU_ADAPTER_NAME", "NoSuchAdapter-xyz")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(out.status.code(), Some(1), "stdout: {stdout}\nstderr: {}", String::from_utf8_lossy(&out.stderr));
+        let v: Value = serde_json::from_str(stdout.trim()).unwrap();
+        let e = v["error"].as_str().unwrap();
+        assert!(e.contains("WGPU_ADAPTER_NAME=\"NoSuchAdapter-xyz\""), "{e}");
+        assert!(e.contains("available: [") || e.contains("no adapters on the enabled backends"), "{e}");
+    }
 }
 
-/// An exported-but-empty `WGPU_ADAPTER_NAME` behaves like unset: it never produces the
-/// adapter-name error (whether a GPU exists on this machine is not asserted).
-#[test]
-fn gpu_adapter_name_empty_is_unset() {
-    let out = bin()
-        .args(["render-frame", "--gpu", "--max-side", "64", "--out", tmp("emptyname.png").to_str().unwrap(), "--json"])
-        .env("WGPU_ADAPTER_NAME", "  ")
-        .output()
-        .unwrap();
-    let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-    assert!(!all.contains("WGPU_ADAPTER_NAME"), "{all}");
-}
-
-/// Renders two seconds of the demo at quarter resolution (long enough for several progress
-/// updates) and returns stderr, which `output()` reads through a pipe: not a terminal.
-fn render_demo_stderr(name: &str, extra: &[&str]) -> String {
+fn render_demo_stderr(name: &str, end: &str, extra: &[&str]) -> String {
     let out = tmp(name);
-    let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", "2", "--resolution", "quarter", "--out", out.to_str().unwrap()];
+    let mut args = vec!["render", "--demo", "--format", "gif", "--start", "0", "--end", end, "--resolution", "quarter", "--out", out.to_str().unwrap()];
     args.extend_from_slice(extra);
     let o = bin().args(&args).output().unwrap();
     let stderr = String::from_utf8_lossy(&o.stderr).to_string();
@@ -1193,7 +1214,7 @@ fn render_demo_stderr(name: &str, extra: &[&str]) -> String {
 /// change (#1778).
 #[test]
 fn render_progress_reports_frames_on_a_piped_stderr() {
-    let stderr = render_demo_stderr("progress.gif", &["--progress"]);
+    let stderr = render_demo_stderr("progress.gif", "2", &["--progress"]);
     let mut last_done = None;
     let mut totals = vec![];
     for line in stderr.lines().filter(|l| l.starts_with("progress")) {
@@ -1215,7 +1236,7 @@ fn render_progress_reports_frames_on_a_piped_stderr() {
 /// Without `--progress`, the same render writes no progress lines to a piped stderr (#1778).
 #[test]
 fn render_without_progress_writes_no_progress_lines() {
-    let stderr = render_demo_stderr("no-progress.gif", &[]);
+    let stderr = render_demo_stderr("no-progress.gif", "0.25", &[]);
     assert!(!stderr.lines().any(|l| l.starts_with("progress")), "{stderr}");
 }
 

@@ -635,4 +635,6 @@ pub(crate) fn note_viewer_scale(app: &mut EffectcraftApp, scale: f64) {
 }
 
 #[cfg(test)]
+mod gpu_test;
+#[cfg(test)]
 mod lifecycle_tests;

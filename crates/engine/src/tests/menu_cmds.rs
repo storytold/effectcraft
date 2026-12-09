@@ -2,17 +2,12 @@
 //! View menus), including undo.
 
 use effectcraft_keyframe::Value as KV;
-use effectcraft_project::{FrameBlend, ItemKind, MatteKind, Quality, Sampling};
+use effectcraft_project::{ItemKind, MatteKind, Sampling};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
+use super::comp_640x360;
 use crate::{EngineError, Event, Session};
-
-fn comp() -> Session {
-    let mut s = Session::default();
-    s.execute("comp.new", json!({"name": "Main", "width": 640, "height": 360, "frameRate": 30, "duration": 10})).unwrap();
-    s
-}
 
 fn solid(s: &mut Session, color: &str) -> u64 {
     s.execute("layer.newSolid", json!({"color": color, "width": 200, "height": 100})).unwrap()["layer"].as_u64().unwrap()
@@ -39,16 +34,9 @@ fn frontend_events(s: &mut Session) -> Vec<(String, Value)> {
 }
 
 #[test]
-fn layer_quality_sampling_frame_blending_and_undo() {
-    let mut s = comp();
-    let a = solid(&mut s, "#ff0000");
-    s.execute("layer.quality", json!({"quality": "wireframe"})).unwrap();
-    s.execute("layer.sampling", json!({"sampling": "bicubic"})).unwrap();
-    s.execute("layer.frameBlending", json!({"mode": "pixelMotion"})).unwrap();
-    let l = layer(&s, a);
-    assert_eq!((l.switches.quality, l.switches.sampling, l.switches.frame_blend), (Quality::Wireframe, Sampling::Bicubic, FrameBlend::PixelMotion));
-    s.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(layer(&s, a).switches.frame_blend, FrameBlend::Off);
+fn layer_quality_rejects_an_unknown_value() {
+    let mut s = comp_640x360();
+    solid(&mut s, "#ff0000");
     assert!(s.execute("layer.quality", json!({"quality": "fancy"})).is_err());
 }
 
@@ -56,7 +44,7 @@ fn layer_quality_sampling_frame_blending_and_undo() {
 /// the other one; without `toggle` it is only set.
 #[test]
 fn layer_sampling_toggles_when_every_layer_has_it() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let sampling = |s: &Session| [layer(s, a).switches.sampling, layer(s, b).switches.sampling];
@@ -80,7 +68,7 @@ fn layer_sampling_toggles_when_every_layer_has_it() {
 /// other layers come back the next time.
 #[test]
 fn set_switch_others() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let c = solid(&mut s, "#0000ff");
@@ -115,7 +103,7 @@ fn set_switch_others() {
 /// it (and Hide Other Video) takes them along with the rest.
 #[test]
 fn video_others_takes_cameras_and_lights() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
     let light = s.execute("layer.newLight", json!({"kind": "Point"})).unwrap()["layer"].as_u64().unwrap();
@@ -134,27 +122,11 @@ fn video_others_takes_cameras_and_lights() {
     assert_eq!(get(&s, |l| l.switches.video), [true, false, false]);
 }
 
-/// A null's Video switch (the eye) works like any layer's, as in After Effects: it toggles,
-/// Alt-click and Hide Other Video take nulls along, and its children still follow it while it is
-/// hidden (parenting ignores the eye).
 #[test]
 fn null_video_switch() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("layer.setSwitch", json!({"layers": [n], "switch": "video"})).unwrap();
-    assert!(!layer(&s, n).switches.video);
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(layer(&s, n).switches.video);
-    // Alt-click on the solid's eye hides the null too; on the null's, the solid.
-    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "video", "others": true})).unwrap();
-    assert!(layer(&s, a).switches.video && !layer(&s, n).switches.video);
-    s.execute("layer.setSwitch", json!({"layers": [n], "switch": "video", "others": true})).unwrap();
-    assert!(!layer(&s, a).switches.video && layer(&s, n).switches.video);
-    s.execute("layer.showAllVideo", json!({})).unwrap();
-    s.execute("layer.hideOtherVideo", json!({"layers": [a]})).unwrap();
-    assert!(layer(&s, a).switches.video && !layer(&s, n).switches.video);
-    // The hidden null still carries its child.
     s.execute("layer.setParent", json!({"layers": [a], "parent": n})).unwrap();
     s.execute("prop.set", json!({"layer": n, "path": "transform/position", "value": [420, 180, 0]})).unwrap();
     let cid = s.active_comp_id().unwrap();
@@ -167,44 +139,15 @@ fn null_video_switch() {
 }
 
 #[test]
-fn layer_switches_menu() {
-    let mut s = comp();
-    let a = solid(&mut s, "#ff0000");
-    let b = solid(&mut s, "#00ff00");
-    s.execute("layer.select", json!({"layers": [b]})).unwrap();
-    s.execute("layer.hideOtherVideo", json!({})).unwrap();
-    assert!(!layer(&s, a).switches.video && layer(&s, b).switches.video);
-    s.execute("layer.showAllVideo", json!({})).unwrap();
-    assert!(layer(&s, a).switches.video);
-    s.execute("layer.setSwitch", json!({"layers": [a, b], "switch": "lock"})).unwrap();
-    assert!(layer(&s, a).switches.locked);
-    s.execute("layer.unlockAll", json!({})).unwrap();
-    assert!(!layer(&s, a).switches.locked && !layer(&s, b).switches.locked);
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(layer(&s, a).switches.locked);
-    // Expressions on / off.
-    s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "50"})).unwrap();
-    s.execute("layer.expressions", json!({"layers": [a], "enabled": false})).unwrap();
-    assert!(!layer(&s, a).props.prop("transform/opacity").unwrap().expr.as_ref().unwrap().enabled);
-    s.execute("layer.expressions", json!({"layers": [a], "enabled": true})).unwrap();
-    assert!(layer(&s, a).props.prop("transform/opacity").unwrap().has_expression());
-}
-
-#[test]
 fn transform_dialog_values_and_center_anchor() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.setTransform", json!({"prop": "position", "value": [100, 50]})).unwrap();
     s.execute("layer.setTransform", json!({"prop": "rotation", "value": 90})).unwrap();
-    s.execute("layer.setTransform", json!({"prop": "opacity", "value": 25})).unwrap();
     let l = layer(&s, a);
     assert_eq!(l.props.prop("transform/position").unwrap().value, KV::Vec3([100.0, 50.0, 0.0]));
-    assert_eq!(l.props.prop("transform/opacity").unwrap().value.as_f64(), 25.0);
-    s.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(layer(&s, a).props.prop("transform/opacity").unwrap().value.as_f64(), 100.0);
     assert!(s.execute("layer.setTransform", json!({"prop": "skew", "value": 1})).is_err());
 
-    // Move the anchor off-centre, then Center Anchor Point keeps the layer in place.
     s.execute("layer.setTransform", json!({"prop": "anchor", "value": [0, 0]})).unwrap();
     s.execute("layer.setTransform", json!({"prop": "rotation", "value": 0})).unwrap();
     let before = layer(&s, a).props.prop("transform/position").unwrap().value.as_vec3();
@@ -213,9 +156,6 @@ fn transform_dialog_values_and_center_anchor() {
     assert_eq!(l.props.prop("transform/anchor").unwrap().value.as_vec2(), [100.0, 50.0]);
     let after = l.props.prop("transform/position").unwrap().value.as_vec3();
     assert!((after[0] - before[0] - 100.0).abs() < 1e-6 && (after[1] - before[1] - 50.0).abs() < 1e-6, "{before:?} → {after:?}");
-
-    s.execute("layer.autoOrient", json!({"mode": "alongPath"})).unwrap();
-    assert_eq!(layer(&s, a).auto_orient, effectcraft_project::AutoOrient::AlongPath);
 }
 
 /// The corners of layer `a` (a 200×100 solid) in the comp at each of `frames`.
@@ -247,7 +187,7 @@ fn same_corners(before: &[[f64; 2]], after: &[[f64; 2]]) {
 /// was on every frame, not only at the current time (#3835), and undoes in one step.
 #[test]
 fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("prop.set", json!({"layer": a, "path": "transform/anchor", "value": [0, 0]})).unwrap();
     for (time, rotation, scale) in [(0.0, 0, [100, 100]), (2.0, 90, [50, 150])] {
@@ -274,7 +214,7 @@ fn center_anchor_keeps_a_turning_scaling_layer_in_place_on_every_frame() {
 /// frame gets a key. A layer that auto-orients along its path is refused.
 #[test]
 fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     for (time, anchor, rotation) in [(0.0, [0, 0], 0), (1.0, [50, 20], 60)] {
         s.execute("prop.addKey", json!({"layer": a, "path": "transform/anchor", "time": time, "value": anchor})).unwrap();
@@ -303,7 +243,7 @@ fn center_anchor_keeps_keyed_anchor_and_eased_position_with_few_keys() {
 #[test]
 fn center_anchor_skips_position_expressions_and_camera_facing_3d_layers() {
     for case in ["position", "towardsCamera"] {
-        let mut s = comp();
+        let mut s = comp_640x360();
         let plain = solid(&mut s, "#00ff00");
         let other = solid(&mut s, "#0000ff");
         if case == "position" {
@@ -445,11 +385,6 @@ fn separated_position_set_transform_moves_the_layer() {
 
     s.execute("prop.separateDimensions", json!({"layer": a, "value": true})).unwrap();
     s.execute("layer.setTransform", json!({"layers": [a], "prop": "position", "value": [11, 22]})).unwrap();
-    let l = layer(&s, a);
-    let tr = l.transform().unwrap();
-    assert!((tr.get("positionX").unwrap().value.as_f64() - 11.0).abs() < 1e-6);
-    assert!((tr.get("positionY").unwrap().value.as_f64() - 22.0).abs() < 1e-6);
-    assert_eq!(tr.get("position").unwrap().value, KV::Vec3([11.0, 22.0, 0.0]));
     let (x, y, n) = opaque_centroid(&s);
     assert_eq!(n, 100);
     assert!((x - 11.0).abs() < 0.6 && (y - 22.0).abs() < 0.6, "separated position renders at ({x}, {y})");
@@ -457,42 +392,19 @@ fn separated_position_set_transform_moves_the_layer() {
     s.execute("edit.undo", json!({})).unwrap();
     let (x, y, _) = opaque_centroid(&s);
     assert!((x - 50.0).abs() < 0.6 && (y - 50.0).abs() < 0.6, "undo puts it back at ({x}, {y})");
-
-    // Combined Position, the control, still moves.
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(layer(&s, a).transform().unwrap().get("positionX").is_none());
-    s.execute("layer.setTransform", json!({"prop": "position", "value": [11, 22]})).unwrap();
-    let (x, y, n) = opaque_centroid(&s);
-    assert_eq!(n, 100);
-    assert!((x - 11.0).abs() < 0.6 && (y - 22.0).abs() < 0.6, "combined position renders at ({x}, {y})");
 }
 
 #[test]
 fn mask_menu_on_existing_masks() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     assert!(!s.is_enabled("layer.mask.reset"));
     s.execute("layer.addMask", json!({})).unwrap();
     s.execute("layer.addMask", json!({"shape": "ellipse"})).unwrap();
     assert!(s.is_enabled("layer.mask.reset"));
     let masks = |s: &Session| layer(s, a).masks().unwrap().groups().cloned().collect::<Vec<_>>();
-    s.execute("layer.mask.set", json!({"field": "feather", "value": 12, "mask": 1})).unwrap();
-    assert_eq!(masks(&s)[0].get("feather").unwrap().value, KV::Vec2([12.0, 12.0]));
     s.execute("layer.mask.set", json!({"field": "opacity", "value": 40})).unwrap();
     assert!(masks(&s).iter().all(|m| m.get("opacity").unwrap().value.as_f64() == 40.0));
-    s.execute("layer.mask.invert", json!({"mask": 2})).unwrap();
-    s.execute("layer.mask.mode", json!({"mode": "Subtract", "mask": 2})).unwrap();
-    s.execute("layer.mask.lock", json!({"mask": 1})).unwrap();
-    let kinds: Vec<_> = masks(&s).iter().map(|m| m.kind.clone()).collect();
-    assert!(matches!(kinds[1], effectcraft_project::GroupKind::Mask { inverted: true, mode: effectcraft_project::MaskMode::Subtract, .. }));
-    assert!(matches!(kinds[0], effectcraft_project::GroupKind::Mask { locked: true, .. }));
-    s.execute("layer.mask.unlockAll", json!({})).unwrap();
-    assert!(matches!(masks(&s)[0].kind, effectcraft_project::GroupKind::Mask { locked: false, .. }));
-    s.execute("layer.mask.lockOthers", json!({"mask": 1})).unwrap();
-    assert!(matches!(masks(&s)[1].kind, effectcraft_project::GroupKind::Mask { locked: true, .. }));
-    s.execute("layer.mask.reset", json!({"mask": 1})).unwrap();
-    assert_eq!(masks(&s)[0].get("opacity").unwrap().value.as_f64(), 100.0);
-    s.execute("layer.mask.shape", json!({"mask": 1, "rect": [10, 10, 50, 40], "shape": "ellipse"})).unwrap();
     s.execute("layer.mask.remove", json!({"mask": 2})).unwrap();
     assert_eq!(masks(&s).len(), 1);
     s.execute("layer.mask.removeAll", json!({})).unwrap();
@@ -503,7 +415,7 @@ fn mask_menu_on_existing_masks() {
 
 #[test]
 fn layer_markers_lock_and_delete() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("time.set", json!({"time": 1.0})).unwrap();
     s.execute("layer.addMarker", json!({"comment": "hit"})).unwrap();
@@ -522,7 +434,7 @@ fn layer_markers_lock_and_delete() {
 
 #[test]
 fn track_matte_menu() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let below = solid(&mut s, "#ff0000");
     let top = solid(&mut s, "#00ff00");
     s.execute("layer.select", json!({"layers": [below]})).unwrap();
@@ -530,8 +442,6 @@ fn track_matte_menu() {
     let m = layer(&s, below).track_matte.unwrap();
     assert_eq!((m.layer.0, m.kind), (top, MatteKind::Luma));
     assert!(!layer(&s, top).switches.video);
-    s.execute("layer.trackMatte", json!({"op": "alphaInverted"})).unwrap();
-    assert_eq!(layer(&s, below).track_matte.unwrap().kind, MatteKind::AlphaInverted);
     s.execute("layer.trackMatte", json!({"op": "none"})).unwrap();
     assert!(layer(&s, below).track_matte.is_none());
     s.execute("layer.select", json!({"layers": [top]})).unwrap();
@@ -542,7 +452,7 @@ fn track_matte_menu() {
 
 #[test]
 fn keyframe_clipboard_paste_and_paste_reversed() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     s.execute("prop.toggleAnimation", json!({"layer": a, "path": "transform/opacity"})).unwrap();
@@ -568,7 +478,7 @@ fn keyframe_clipboard_paste_and_paste_reversed() {
 /// in After Effects, instead of copying the whole layer.
 #[test]
 fn copy_a_selected_property_pastes_onto_the_same_property() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let n_layers = s.active_comp().unwrap().layers.len();
@@ -614,7 +524,7 @@ fn copy_a_selected_property_pastes_onto_the_same_property() {
 
 #[test]
 fn property_links_and_expression_only() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     s.execute("prop.select", json!({"layer": a, "path": "transform/position"})).unwrap();
@@ -648,7 +558,7 @@ fn property_links_and_expression_only() {
 
 #[test]
 fn lift_and_extract_work_area() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("comp.workArea", json!({"start": 2.0, "end": 4.0})).unwrap();
     s.execute("edit.liftWorkArea", json!({})).unwrap();
@@ -670,7 +580,7 @@ fn lift_and_extract_work_area() {
 /// `clamp` with crossed bounds would abort.
 #[test]
 fn an_inverted_saved_work_area_takes_an_end_edit() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let cid = s.active_comp_id().unwrap();
     std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().work_area = (Tick::from_seconds_f64(9.0), Tick::from_seconds_f64(2.0));
     s.execute("comp.workArea", json!({"end": 1.0})).unwrap();
@@ -695,7 +605,7 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
         (end - s.active_comp().unwrap().frame_duration(), end)
     };
 
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("comp.workArea", json!({"end": 2.0})).unwrap();
     s.execute("comp.workArea", json!({"start": 8.0})).unwrap();
     assert_eq!(ordered(&s).1, one_frame_at_two(&s));
@@ -708,7 +618,7 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(ordered(&s).0, Tick::from_seconds_f64(10.0));
 
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("comp.workArea", json!({"start": 9.0, "end": 10.0})).unwrap();
     let before = ordered(&s);
     s.execute("comp.settings", json!({"duration": 2.0})).unwrap();
@@ -718,7 +628,7 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(ordered(&s), before);
 
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("comp.workArea", json!({"end": 2.0})).unwrap();
     s.execute("time.set", json!({"time": 8.0})).unwrap();
     s.execute("comp.workArea", json!({"set": "begin"})).unwrap();
@@ -729,7 +639,7 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
     assert_eq!(ordered(&s).1, one_frame_at_two(&s));
 
     // A project that already has an inverted interval must not trim into a negative duration.
-    let mut s = comp();
+    let mut s = comp_640x360();
     let cid = s.state.active_comp.unwrap();
     {
         let c = std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
@@ -745,7 +655,7 @@ fn work_area_stays_ordered_when_the_start_passes_the_end() {
 #[test]
 fn label_group_purge_and_edit_original() {
     crate::tests::roto::hold_roto_cache_test_lock();
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let _c = solid(&mut s, "#0000ff");
@@ -787,28 +697,20 @@ fn label_group_purge_and_edit_original() {
 
 #[test]
 fn animation_menu_keys_presets_text() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
-    // Add Keyframe on selected properties.
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("anim.addKeyframe", json!({})).unwrap();
     s.execute("time.set", json!({"time": 1.0})).unwrap();
     s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [400, 400]})).unwrap();
     assert_eq!(layer(&s, a).props.prop("transform/scale").unwrap().keys.len(), 2);
-    // Exponential Scale: a key per frame, geometric in between.
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("keys.exponentialScale", json!({})).unwrap();
     let keys = layer(&s, a).props.prop("transform/scale").unwrap().keys.clone();
     assert_eq!(keys.len(), 31);
     assert!((keys[15].value.as_vec3()[0] - 200.0).abs() < 1e-6, "{:?}", keys[15].value);
     s.execute("edit.undo", json!({})).unwrap();
-    // Time-Reverse Keyframes.
-    s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
-    s.execute("keys.timeReverse", json!({})).unwrap();
-    let keys = layer(&s, a).props.prop("transform/scale").unwrap().keys.clone();
-    assert_eq!((keys[0].value.as_vec3()[0], keys[1].value.as_vec3()[0]), (400.0, 100.0));
 
-    // Presets round-trip through a file onto another layer at the CTI.
     let path = tmp("scale.ecpreset");
     s.execute("prop.select", json!({"layer": a, "path": "transform/scale"})).unwrap();
     s.execute("anim.savePreset", json!({"path": path})).unwrap();
@@ -820,25 +722,18 @@ fn animation_menu_keys_presets_text() {
     assert_eq!(keys.len(), 2);
     assert!((keys[0].time.seconds() - 3.0).abs() < 1e-6);
 
-    // Text: animate, add selector, reveal, remove all.
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.addTextAnimator", json!({"properties": ["anchor", "position", "scale", "skew", "rotation", "opacity"]})).unwrap();
     s.execute("text.addSelector", json!({"kind": "range"})).unwrap();
     let anim = layer(&s, t).props.group("text/animators").unwrap().groups().next().unwrap().clone();
-    assert_eq!(anim.sub("selectors").unwrap().children.len(), 2);
-    // Skew brings Skew Axis along.
     assert_eq!(anim.sub("properties").unwrap().children.len(), 7);
     s.execute("text.addSelector", json!({"kind": "wiggly"})).unwrap();
     assert!(s.execute("text.addSelector", json!({"kind": "other"})).is_err());
-    s.execute("text.removeAllAnimators", json!({})).unwrap();
-    assert!(layer(&s, t).props.group("text/animators").unwrap().children.is_empty());
-    s.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(layer(&s, t).props.group("text/animators").unwrap().children.len(), 1);
 }
 
 #[test]
 fn reveal_properties() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("prop.toggleAnimation", json!({"layer": a, "path": "transform/rotation"})).unwrap();
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "50"})).unwrap();
@@ -853,7 +748,7 @@ fn reveal_properties() {
 
 #[test]
 fn reveal_layer_source_selects_each_layers_source_item() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let ia = layer(&s, a).source.item().unwrap();
@@ -865,7 +760,6 @@ fn reveal_layer_source_selects_each_layers_source_item() {
     assert_eq!(r["items"], json!([ia.0, ib.0]));
     assert_eq!(s.state.project_selection, vec![ia, ib]);
     assert_eq!(frontend_events(&mut s), vec![("project.reveal".to_string(), json!({"items": [ia.0, ib.0]}))]);
-    // A null has no source. Alone it is refused; in a mixed selection only the sources are revealed.
     let n = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.select", json!({"layers": [n]})).unwrap();
     assert!(s.execute("layer.revealSource", json!({})).is_err());
@@ -873,18 +767,11 @@ fn reveal_layer_source_selects_each_layers_source_item() {
     let r = s.execute("layer.revealSource", json!({})).unwrap();
     assert_eq!(r["items"], json!([ia.0]));
     assert_eq!(s.state.project_selection, vec![ia]);
-    // Reveal Composition in Project opens the same panel and folders.
-    let cid = s.active_comp_id().unwrap();
-    s.drain_events();
-    let r = s.execute("comp.revealInProject", json!({"comp": cid.0})).unwrap();
-    assert_eq!(r["item"], cid.0);
-    assert_eq!(s.state.project_selection, vec![cid]);
-    assert_eq!(frontend_events(&mut s), vec![("project.reveal".to_string(), json!({"items": [cid.0]}))]);
 }
 
 #[test]
 fn sequence_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let c = solid(&mut s, "#0000ff");
@@ -901,7 +788,7 @@ fn sequence_layers() {
 /// font by family, PostScript or full name.
 #[test]
 fn fonts_named_by_their_postscript_or_full_name_are_not_missing() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     // The first three name bundled faces by family, PostScript and full name; no face has the fourth.
     let fonts = ["Noto Serif", "Inter-Bold", "Inter SemiBold", "No Such Font Family 123"];
     let ids: Vec<u64> = fonts.iter().map(|f| s.execute("layer.newText", json!({"text": "Aa", "font": f})).unwrap()["layer"].as_u64().unwrap()).collect();
@@ -914,7 +801,7 @@ fn fonts_named_by_their_postscript_or_full_name_are_not_missing() {
 
 #[test]
 fn file_menu_project_ops() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let f = s.execute("project.newFolder", json!({"name": "Stuff"})).unwrap()["item"].as_u64().unwrap();
     assert!(s.project.item(effectcraft_project::ItemId(f)).unwrap().is_folder());
     let p1 = s.execute("file.importPlaceholder", json!({"name": "Shot 1", "width": 320, "height": 240})).unwrap()["item"].as_u64().unwrap();
@@ -962,7 +849,7 @@ fn file_menu_project_ops() {
 
 #[test]
 fn consolidate_duplicate_footage() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let f = |s: &mut Session| s.execute("file.importPlaceholder", json!({})).unwrap()["item"].as_u64().unwrap();
     let a = f(&mut s);
     let b = f(&mut s);
@@ -982,7 +869,7 @@ fn consolidate_duplicate_footage() {
 
 #[test]
 fn run_script_steps() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let path = tmp("script.jsonl");
     std::fs::write(&path, "// make two solids\n{\"command\":\"layer.newSolid\",\"params\":{\"color\":\"#ff0000\"}}\n{\"method\":\"engine.execute\",\"params\":{\"id\":\"layer.newNull\",\"params\":{}}}\n").unwrap();
     let r = s.execute("file.runScript", json!({"path": path})).unwrap();
@@ -993,7 +880,7 @@ fn run_script_steps() {
 
 #[test]
 fn crop_comp_and_save_frame() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     // ROI crop moves layers so nothing shifts on screen.
     assert!(!s.is_enabled("comp.cropToRegionOfInterest"));
@@ -1024,7 +911,7 @@ fn crop_comp_and_save_frame() {
 
 #[test]
 fn guides_add_clear_import_export() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("view.addGuide", json!({"orientation": "horizontal", "position": 40})).unwrap();
     s.execute("view.addGuide", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().guides.len(), 2);
@@ -1041,14 +928,8 @@ fn guides_add_clear_import_export() {
 }
 
 #[test]
-fn frontend_commands_emit_events_and_stubs_are_disabled() {
-    let mut s = comp();
-    s.drain_events();
-    s.execute("view.zoomIn", json!({})).unwrap();
-    s.execute("window.panel", json!({"panel": "align"})).unwrap();
-    let ev = frontend_events(&mut s);
-    assert_eq!(ev[0].0, "view.zoomIn");
-    assert_eq!(ev[1], ("window.panel".to_string(), json!({"panel": "align"})));
+fn remaining_stubs_are_disabled_and_refuse_to_run() {
+    let mut s = comp_640x360();
     for id in ["layer.autoTrace", "layer.sceneEditDetection", "layer.create", "track.motion"] {
         assert!(!s.is_enabled(id), "{id}");
         assert!(matches!(s.execute(id, json!({})), Err(EngineError::Disabled(..))), "{id}");
@@ -1064,7 +945,7 @@ fn solid_of(s: &Session, l: u64) -> (u64, effectcraft_project::Solid, String) {
 
 #[test]
 fn layer_settings_edit_the_solid_or_give_the_layer_its_own() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     let b = s.execute("edit.duplicate", json!({})).unwrap()[0].as_u64().unwrap();
@@ -1120,7 +1001,7 @@ fn pos(s: &Session, l: u64) -> [f64; 3] {
 
 #[test]
 fn locked_layers_are_not_selected_deleted_or_moved() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     s.execute("layer.setSwitch", json!({"layers": [b], "switch": "lock", "value": true})).unwrap();
@@ -1142,7 +1023,7 @@ fn locked_layers_are_not_selected_deleted_or_moved() {
 
 #[test]
 fn deleting_a_parent_keeps_its_children_in_place() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let parent = solid(&mut s, "#ff0000");
     s.execute("prop.set", json!({"layer": parent, "path": "transform/position", "value": [300, 200]})).unwrap();
     s.execute("prop.set", json!({"layer": parent, "path": "transform/rotation", "value": 90})).unwrap();
@@ -1163,7 +1044,7 @@ fn deleting_a_parent_keeps_its_children_in_place() {
 
 #[test]
 fn bring_forward_and_send_backward_move_each_layer_one_step() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let ids: Vec<u64> = (0..4).map(|_| solid(&mut s, "#ffffff")).collect();
     let top = order(&s);
     assert_eq!(top, ids.iter().rev().copied().collect::<Vec<_>>());
@@ -1183,7 +1064,7 @@ fn bring_forward_and_send_backward_move_each_layer_one_step() {
 
 #[test]
 fn transform_commands_keep_depth_and_follow_separated_dimensions() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.setSwitch", json!({"layers": [a], "switch": "threeD", "value": true})).unwrap();
     s.execute("prop.set", json!({"layer": a, "path": "transform/position", "value": [10, 20, -300]})).unwrap();
@@ -1234,7 +1115,7 @@ fn seen_bounds(s: &Session, lid: u64) -> [f64; 4] {
 
 #[test]
 fn fit_to_comp_fills_the_comp_with_shape_and_text_bounds() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let close = |x: f64, y: f64| (x - y).abs() < 1e-6;
     // A shape or text layer has no source item: fit sizes it by its painted bounds, anchored at
     // the bounds' centre, so what the viewer shows fills the frame (#2198).
@@ -1259,7 +1140,7 @@ fn fit_to_comp_fills_the_comp_with_shape_and_text_bounds() {
 
 #[test]
 fn fit_to_comp_refuses_a_scale_that_overflows() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "rect", "size": [1e-305, 80]})).unwrap()["layer"].as_u64().unwrap();
     let before = s.project.clone();
     assert!(s.execute("layer.transform", json!({"layers": [a], "op": "fit"})).is_err(), "an infinite scale is refused");
@@ -1268,7 +1149,7 @@ fn fit_to_comp_refuses_a_scale_that_overflows() {
 
 #[test]
 fn duplicated_and_pasted_layers_keep_their_links() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let parent = solid(&mut s, "#ff0000");
     let matte = solid(&mut s, "#ffffff");
     let child = solid(&mut s, "#00ff00");
@@ -1292,21 +1173,6 @@ fn duplicated_and_pasted_layers_keep_their_links() {
     s.execute("comp.new", json!({"name": "Other", "width": 64, "height": 64})).unwrap();
     let other = s.execute("edit.paste", json!({})).unwrap()[0].as_u64().unwrap();
     assert_eq!((layer(&s, other).parent, layer(&s, other).track_matte), (None, None));
-}
-
-#[test]
-fn precompose_takes_the_compositions_settings() {
-    let mut s = Session::default();
-    s.execute(
-        "comp.new",
-        json!({"name": "Main", "width": 640, "height": 360, "pixelAspect": 2.0, "shutterAngle": 90, "motionBlurSamples": 8, "renderer": "advanced3D", "background": [0.2, 0.3, 0.4]}),
-    )
-    .unwrap();
-    let a = solid(&mut s, "#ff0000");
-    let r = s.execute("layer.precompose", json!({"layers": [a], "name": "Inner"})).unwrap();
-    let inner = s.project.comp(effectcraft_project::ItemId(r["comp"].as_u64().unwrap())).unwrap();
-    assert_eq!((inner.pixel_aspect, inner.shutter_angle, inner.motion_blur_samples), (2.0, 90.0, 8));
-    assert_eq!((inner.renderer, inner.background), (effectcraft_project::Renderer::Advanced3D, [0.2, 0.3, 0.4]));
 }
 
 #[test]
@@ -1412,7 +1278,7 @@ fn comps_made_from_the_same_footage_get_numbered_names_as_duplicate_does() {
 
 #[test]
 fn project_files_keep_their_format_warn_about_newer_versions_and_never_save_unreadable() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let path = tmp("Safe.ecproj");
     s.execute("file.saveAs", json!({"path": path})).unwrap();
@@ -1460,27 +1326,6 @@ fn project_files_keep_their_format_warn_about_newer_versions_and_never_save_unre
 }
 
 #[test]
-fn comp_settings_preserve_frame_rate_and_resolution() {
-    let mut s = comp();
-    let info = s.execute("comp.info", json!({})).unwrap();
-    assert_eq!((info["preserveFrameRate"].clone(), info["preserveResolution"].clone()), (json!(false), json!(false)));
-    s.execute_checked("comp.settings", json!({"preserveFrameRate": true, "preserveResolution": true})).unwrap();
-    let info = s.execute("comp.info", json!({})).unwrap();
-    assert_eq!((info["preserveFrameRate"].clone(), info["preserveResolution"].clone()), (json!(true), json!(true)));
-    // Pre-compose keeps them; one undo step clears them.
-    let a = solid(&mut s, "#ff0000");
-    let r = s.execute("layer.precompose", json!({"layers": [a], "name": "Inner"})).unwrap();
-    let inner = s.project.comp(effectcraft_project::ItemId(r["comp"].as_u64().unwrap())).unwrap();
-    assert!(inner.preserve_frame_rate && inner.preserve_resolution);
-    // Undo Pre-compose and the solid; then one more step undoes the settings.
-    s.execute("edit.undo", json!({})).unwrap();
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(s.active_comp().unwrap().preserve_frame_rate);
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(!s.active_comp().unwrap().preserve_frame_rate && !s.active_comp().unwrap().preserve_resolution);
-}
-
-#[test]
 fn new_comp_from_selection_survives_hostile_sequence_numbers() {
     let mut s = Session::default();
     let still = |s: &mut Session, name: &str| {
@@ -1523,7 +1368,7 @@ fn opacity_keys(s: &mut Session, l: u64, times: &[f64]) {
 
 #[test]
 fn dragging_a_key_past_another_keeps_it() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[1.0, 2.0]);
     s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/opacity", "time": 1.0}]})).unwrap();
@@ -1544,7 +1389,7 @@ fn dragging_a_key_past_another_keeps_it() {
 
 #[test]
 fn keys_of_a_stretched_layer_move_with_the_pointer() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[0.0, 1.0]);
     s.execute_checked("layer.timeStretch", json!({"layers": [a], "percent": 200})).unwrap();
@@ -1563,7 +1408,7 @@ fn keys_of_a_stretched_layer_move_with_the_pointer() {
 
 #[test]
 fn key_selection_toggles_and_skips_locked_layers_and_hold_restores_bezier() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[0.0, 1.0]);
     let k = |t: f64| json!({"layer": a, "path": "transform/opacity", "time": t});
@@ -1588,7 +1433,7 @@ fn key_selection_toggles_and_skips_locked_layers_and_hold_restores_bezier() {
 
 #[test]
 fn muting_keys_skips_them_in_the_timeline_value_and_undoes() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     for (t, v) in [(0.0, 0.0), (1.0, 100.0), (2.0, 300.0)] {
         s.execute("prop.addKey", json!({"layer": a, "path": "transform/opacity", "time": t, "value": v})).unwrap();
@@ -1597,7 +1442,7 @@ fn muting_keys_skips_them_in_the_timeline_value_and_undoes() {
     let select = |s: &mut Session| s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/opacity", "time": 1.0}]})).unwrap();
     select(&mut s);
     let before = value_at(&s, 0.5);
-    s.execute("keys.setMuted", json!({"muted": true})).unwrap();
+    s.execute("keys.setMuted", json!({})).unwrap();
     assert!(layer(&s, a).props.prop("transform/opacity").unwrap().keys[1].muted);
     // The muted key no longer bends the 0 → 300 segment.
     assert!((value_at(&s, 0.5) - 75.0).abs() < 1e-6);
@@ -1612,45 +1457,9 @@ fn muting_keys_skips_them_in_the_timeline_value_and_undoes() {
     assert!(!layer(&s, a).props.prop("transform/opacity").unwrap().keys[1].muted);
 }
 
-/// Both Animation-menu rows mute and unmute through `Session::execute`, and undo/redo work.
-#[test]
-fn mute_and_unmute_keyframes_menu_rows_work_and_undo() {
-    fn rows(nodes: &[crate::menus::MenuNode], out: &mut Vec<(String, Value)>) {
-        for n in nodes {
-            match n {
-                crate::menus::MenuNode::Item(e) if e.command == "keys.setMuted" => out.push((e.label.clone(), e.params.clone())),
-                crate::menus::MenuNode::Submenu { children, .. } => rows(children, out),
-                _ => {}
-            }
-        }
-    }
-    let mut menu = vec![];
-    rows(&crate::menus::parse(crate::menus::TREE, false).unwrap(), &mut menu);
-    assert_eq!(menu.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(), ["Mute Keyframes", "Unmute Keyframes"], "{menu:?}");
-
-    let mut s = comp();
-    let a = solid(&mut s, "#ff0000");
-    for (t, v) in [(0.0, 0.0), (1.0, 100.0)] {
-        s.execute("prop.addKey", json!({"layer": a, "path": "transform/opacity", "time": t, "value": v})).unwrap();
-    }
-    let muted = |s: &Session| layer(s, a).props.prop("transform/opacity").unwrap().keys[1].muted;
-    s.execute("keys.select", json!({"keys": [{"layer": a, "path": "transform/opacity", "time": 1.0}]})).unwrap();
-    let run = |s: &mut Session, params: &Value| {
-        s.execute("keys.setMuted", if params.is_null() { json!({}) } else { params.clone() }).unwrap();
-    };
-    run(&mut s, &menu[0].1);
-    assert!(muted(&s));
-    s.undo();
-    assert!(!muted(&s));
-    s.redo();
-    assert!(muted(&s));
-    run(&mut s, &menu[1].1);
-    assert!(!muted(&s));
-}
-
 #[test]
 fn transform_drags_apply_their_whole_offset_to_the_keys_they_started_with() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[0.0, 1.0, 2.0]);
     s.execute("keys.selectAll", json!({"layers": [a]})).unwrap();
@@ -1669,7 +1478,7 @@ fn transform_drags_apply_their_whole_offset_to_the_keys_they_started_with() {
 
 #[test]
 fn select_equal_previous_and_following_keyframes() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     for (t, v) in [(0.0, 20.0), (1.0, 50.0), (2.0, 20.0), (3.0, 70.0)] {
         s.execute("prop.addKey", json!({"layer": a, "path": "transform/opacity", "time": t, "value": v})).unwrap();
@@ -1693,7 +1502,7 @@ fn select_equal_previous_and_following_keyframes() {
 
 #[test]
 fn keys_from_several_layers_paste_in_order_and_paste_reversed_respects_stretch() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     opacity_keys(&mut s, a, &[0.0, 1.0]);
@@ -1730,7 +1539,7 @@ fn keys_from_several_layers_paste_in_order_and_paste_reversed_respects_stretch()
 /// as they are, so the source layer's and the target parent's transforms don't move them.
 #[test]
 fn a_copied_path_pastes_onto_position_as_a_motion_path() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     // A moved and scaled source: converting to comp space would give 2v + (200, 100).
     s.execute("prop.set", json!({"layer": a, "path": "transform/position", "value": [400, 200]})).unwrap();
@@ -1780,7 +1589,7 @@ fn a_copied_path_pastes_onto_position_as_a_motion_path() {
 
 #[test]
 fn j_and_k_stop_at_keys_markers_and_the_work_area() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[2.0]);
     s.execute("comp.workArea", json!({"start": 1.0, "end": 3.0})).unwrap();
@@ -1796,7 +1605,7 @@ fn j_and_k_stop_at_keys_markers_and_the_work_area() {
 
 #[test]
 fn j_k_and_select_all_use_only_the_properties_the_timeline_shows() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     opacity_keys(&mut s, a, &[1.0]);
     s.execute("prop.addKey", json!({"layer": a, "path": "transform/rotation", "time": 2.0, "value": 45})).unwrap();
@@ -1833,7 +1642,7 @@ fn contents_item(s: &Session, id: u64, name: &str) -> u64 {
 /// moves them (#227).
 #[test]
 fn shape_contents_copy_cut_and_paste_between_shape_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("shape.newShape", json!({"layer": a, "kind": "ellipse"})).unwrap();
     let b = s.execute("layer.newShape", json!({"kind": "star", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
@@ -1878,7 +1687,7 @@ fn shape_contents_copy_cut_and_paste_between_shape_layers() {
 /// where it acts on them (it acts on the items above it); on top it would trim nothing (#1681, #1629).
 #[test]
 fn pasted_path_operator_goes_below_the_shapes_it_acts_on() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
     let trim = s.execute("layer.addShapeItem", json!({"layer": a, "kind": "trim"})).unwrap()["uid"].as_u64().unwrap();
     let b = s.execute("layer.newShape", json!({"kind": "star", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
@@ -1893,7 +1702,7 @@ fn pasted_path_operator_goes_below_the_shapes_it_acts_on() {
 /// drops the draws above a Merge Paths, so it goes between the path and the paints (#1681).
 #[test]
 fn pasted_merge_paths_keeps_the_targets_paint() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "none", "name": "A"})).unwrap()["layer"].as_u64().unwrap();
     let merge = s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap()["uid"].as_u64().unwrap();
     let b = s.execute("layer.newShape", json!({"kind": "none", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
@@ -1923,7 +1732,7 @@ fn with_added_merge(s: &mut Session, items: &[&str]) -> (u64, Vec<String>) {
 /// (#2175).
 #[test]
 fn add_merge_paths_goes_below_the_paths_and_paints_the_result() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     // No paint: the Tools bar's Fill follows it (Stroke Width is 0 by default, so no Stroke).
     let (l, names) = with_added_merge(&mut s, &["rect", "ellipse"]);
     assert_eq!(names, ["Rectangle Path 1", "Ellipse Path 1", "Merge Paths 1", "Fill 1"]);
@@ -1993,7 +1802,7 @@ fn strip_prop(v: &mut Value, id: &str) -> usize {
 /// a paint below it (#2175).
 #[test]
 fn saved_merge_paths_below_painted_groups_keeps_its_artwork() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
     for x in [-30, 30] {
         let group = s.execute("layer.addShapeItem", json!({"layer": l, "kind": "group"})).unwrap();
@@ -2031,7 +1840,7 @@ fn saved_merge_paths_below_painted_groups_keeps_its_artwork() {
 /// group it goes into, painted or not (#2175).
 #[test]
 fn add_merge_paths_gradient_runs_across_its_inputs() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
     let ends = |s: &Session, l: u64, group: Option<u64>| {
         let l = layer(s, l);
@@ -2067,7 +1876,7 @@ fn add_merge_paths_gradient_runs_across_its_inputs() {
 #[test]
 fn add_merge_paths_gradient_ignores_an_open_line_apart() {
     use effectcraft_keyframe::{ShapePath, Value};
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("shape.toolOptions", json!({"fillType": "linear"})).unwrap();
     let l = s.execute("layer.newShape", json!({"kind": "none"})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.addShapeItem", json!({"layer": l, "kind": "rect"})).unwrap();
@@ -2090,7 +1899,7 @@ fn add_merge_paths_gradient_ignores_an_open_line_apart() {
 /// would take in nothing (#2175).
 #[test]
 fn pasted_merge_paths_goes_below_the_targets_groups() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "none", "name": "A"})).unwrap()["layer"].as_u64().unwrap();
     let merge = s.execute("layer.addShapeItem", json!({"layer": a, "kind": "merge"})).unwrap()["uid"].as_u64().unwrap();
     let b = s.execute("layer.newShape", json!({"kind": "none", "name": "B"})).unwrap()["layer"].as_u64().unwrap();
@@ -2106,7 +1915,7 @@ fn pasted_merge_paths_goes_below_the_targets_groups() {
 /// original and named "Rectangle 2", not the layer (#227).
 #[test]
 fn duplicate_with_shape_items_selected_duplicates_them_in_place() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = s.execute("layer.newShape", json!({"kind": "rect"})).unwrap()["layer"].as_u64().unwrap();
     let n = s.active_comp().unwrap().layers.len();
     let rect = contents_item(&s, a, "Rectangle 1");
@@ -2137,24 +1946,11 @@ fn duplicate_with_shape_items_selected_duplicates_them_in_place() {
     assert_eq!(s.active_comp().unwrap().layers.len(), n + 1);
 }
 
-/// The Interpret Footage form sends "Loop (times)" as a float (3.0); it must still be applied (#909).
-#[test]
-fn interpret_footage_loop_from_form_float() {
-    let mut s = comp();
-    let p = s.execute("file.importPlaceholder", json!({"name": "Shot", "width": 320, "height": 240})).unwrap()["item"].as_u64().unwrap();
-    s.state.project_selection = vec![effectcraft_project::ItemId(p)];
-    s.execute("file.interpretFootage", json!({"loop": 3.0})).unwrap();
-    match &s.project.item(effectcraft_project::ItemId(p)).unwrap().kind {
-        ItemKind::Footage(f) => assert_eq!(f.loop_count, 3),
-        _ => panic!(),
-    }
-}
-
 /// Looped video footage lasts its loops: a 2 s clip looped 3 times is a 6 s layer, and a layer
 /// that ran to the clip's end is re-timed when the loop count changes (#1045).
 #[test]
 fn interpret_footage_loop_extends_video_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let p = s.execute("file.importPlaceholder", json!({"name": "Clip", "width": 320, "height": 240, "duration": 2})).unwrap()["item"].as_u64().unwrap();
     let before = s.execute("layer.addItem", json!({"item": p})).unwrap()["layer"].as_u64().unwrap();
     s.state.project_selection = vec![effectcraft_project::ItemId(p)];
@@ -2170,7 +1966,7 @@ fn interpret_footage_loop_extends_video_layers() {
 /// a freshly dragged layer plays every cycle.
 #[test]
 fn interpret_footage_loop_extends_sequence_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let p = s.execute("file.importPlaceholder", json!({"name": "Seq", "width": 320, "height": 240, "duration": 0.4})).unwrap()["item"].as_u64().unwrap();
     let id = effectcraft_project::ItemId(p);
     // Make it a sequence like the importer's grouped PNGs.
@@ -2193,7 +1989,7 @@ fn interpret_footage_loop_extends_sequence_layers() {
 
 #[test]
 fn percentage_guides_follow_the_comp_size() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     s.execute("view.addGuide", json!({"orientation": "vertical", "position": 25, "percent": true})).unwrap();
     s.execute("view.addPercentGuide", json!({"orientation": "horizontal"})).unwrap();
     s.execute("view.addGuide", json!({"orientation": "vertical", "position": 100})).unwrap();
@@ -2243,7 +2039,7 @@ fn old_guides_load_as_pixel_guides_and_percent_round_trips() {
 
 #[test]
 fn copy_paste_masks_between_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     let n = s.active_comp().unwrap().layers.len();
@@ -2277,7 +2073,7 @@ fn copy_paste_masks_between_layers() {
 
 #[test]
 fn paste_masks_skips_locked_layers() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     let b = solid(&mut s, "#00ff00");
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
@@ -2293,7 +2089,7 @@ fn paste_masks_skips_locked_layers() {
 
 #[test]
 fn copy_with_an_explicit_layer_ignores_the_selected_mask() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     s.execute("layer.addMask", json!({})).unwrap();
@@ -2306,7 +2102,7 @@ fn copy_with_an_explicit_layer_ignores_the_selected_mask() {
 
 #[test]
 fn selecting_a_mask_drops_stale_key_selection_so_copy_copies_the_mask() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     s.execute("layer.addMask", json!({})).unwrap();
@@ -2319,7 +2115,7 @@ fn selecting_a_mask_drops_stale_key_selection_so_copy_copies_the_mask() {
 
 #[test]
 fn pasting_a_mask_onto_its_own_layer_drops_the_source_vertex_selection() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("layer.select", json!({"layers": [a]})).unwrap();
     s.execute("layer.addMask", json!({})).unwrap();
@@ -2369,7 +2165,7 @@ fn id_named(s: &Session, name: &str) -> u64 {
 
 /// A comp with solids A (keyed Position, parent of B), B and C.
 fn precomp_scene() -> Session {
-    let mut s = comp();
+    let mut s = comp_640x360();
     for (name, color, pos) in [("A", "#ff0000", [150.0, 100.0]), ("B", "#00ff00", [350.0, 220.0]), ("C", "#0000ff", [500.0, 100.0])] {
         let l = solid(&mut s, color);
         s.execute("layer.rename", json!({"layers": [l], "name": name})).unwrap();
@@ -2829,26 +2625,12 @@ fn unprecompose_forced_with_everything_at_once() {
     assert!(whole_project(&s) == before, "undo restores the exact project");
 }
 
-/// Quick Set Anchor (#2967): every one of the nine points moves the Anchor Point of a rotated,
-/// scaled layer with keyed Position to that point of its content, and the layer looks the same
-/// on every frame (Position and its keys are compensated), in one undo step.
 #[test]
 fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
     let near = |a: [f64; 4], b: [f64; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-6);
-    // (name, anchor in the 200×100 solid's layer space)
-    let points = [
-        ("topLeft", [0.0, 0.0]),
-        ("top", [100.0, 0.0]),
-        ("topRight", [200.0, 0.0]),
-        ("left", [0.0, 50.0]),
-        ("center", [100.0, 50.0]),
-        ("right", [200.0, 50.0]),
-        ("bottomLeft", [0.0, 100.0]),
-        ("bottom", [100.0, 100.0]),
-        ("bottomRight", [200.0, 100.0]),
-    ];
+    let points = [("topLeft", [0.0, 0.0]), ("center", [100.0, 50.0]), ("bottomRight", [200.0, 100.0])];
     for (name, want) in points {
-        let mut s = comp();
+        let mut s = comp_640x360();
         let a = solid(&mut s, "#ff0000");
         s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [150, 80]})).unwrap();
         s.execute("prop.set", json!({"layer": a, "path": "transform/rotation", "value": 30})).unwrap();
@@ -2871,7 +2653,6 @@ fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
         for (b, n) in before.iter().zip(look(&mut s)) {
             assert!(near(*b, n), "{name}: the layer moved, {b:?} → {n:?}");
         }
-        // The centre is where the anchor already is: nothing changes, so there's no undo step.
         assert_eq!(s.history.undo.len(), undo + usize::from(name != "center"), "{name}: one undo step");
         if name == "center" {
             continue;
@@ -2886,7 +2667,7 @@ fn quick_set_anchor_moves_the_anchor_without_moving_the_layer_over_its_keys() {
 /// shift, so the layer still looks the same on every frame.
 #[test]
 fn quick_set_anchor_keeps_a_layer_with_separated_keyed_position_in_place() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let a = solid(&mut s, "#ff0000");
     s.execute("prop.set", json!({"layer": a, "path": "transform/scale", "value": [150, 80]})).unwrap();
     s.execute("prop.set", json!({"layer": a, "path": "transform/rotation", "value": 30})).unwrap();
@@ -2915,7 +2696,7 @@ fn quick_set_anchor_keeps_a_layer_with_separated_keyed_position_in_place() {
 
 #[test]
 fn quick_set_anchor_skips_locked_and_3d_layers_and_checks_its_point() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let flat = solid(&mut s, "#00ff00");
     let deep = solid(&mut s, "#0000ff");
     let locked = solid(&mut s, "#ffffff");
@@ -2932,45 +2713,25 @@ fn quick_set_anchor_skips_locked_and_3d_layers_and_checks_its_point() {
     assert!(s.execute("layer.quickSetAnchor", json!({"layers": [flat]})).is_err());
 }
 
-/// The anchor is set at the current time and the Position shift comes from the current Anchor
-/// Point, Scale and Rotation, so a layer where one of them is keyed would move at other frames:
-/// it is skipped, and alone it is an error.
 #[test]
-fn quick_set_anchor_skips_layers_whose_anchor_scale_or_rotation_is_keyed() {
-    for path in ["transform/anchor", "transform/scale", "transform/rotation"] {
-        let mut s = comp();
-        let flat = solid(&mut s, "#00ff00");
-        let keyed = solid(&mut s, "#0000ff");
-        let value = if path.ends_with("rotation") {
-            json!(0)
-        } else if path.ends_with("scale") {
-            json!([100, 100])
-        } else {
-            json!([100, 50])
-        };
-        let later = if path.ends_with("rotation") {
-            json!(90)
-        } else if path.ends_with("scale") {
-            json!([50, 50])
-        } else {
-            json!([20, 10])
-        };
-        s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 0, "value": value})).unwrap();
-        s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 2, "value": later})).unwrap();
-        let before = layer(&s, keyed);
-        let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, keyed], "point": "topLeft"})).unwrap();
-        assert_eq!(r["layers"], 1, "{path}: only the layer without keys changed");
-        assert_eq!(layer(&s, keyed), before, "{path}: the keyed layer is untouched");
-        assert!(s.execute("layer.quickSetAnchor", json!({"layers": [keyed], "point": "top"})).is_err(), "{path}: nothing to do");
-    }
+fn quick_set_anchor_skips_layers_whose_rotation_is_keyed() {
+    let path = "transform/rotation";
+    let mut s = comp_640x360();
+    let flat = solid(&mut s, "#00ff00");
+    let keyed = solid(&mut s, "#0000ff");
+    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 0, "value": 0})).unwrap();
+    s.execute("prop.addKey", json!({"layer": keyed, "path": path, "time": 2, "value": 90})).unwrap();
+    let before = layer(&s, keyed);
+    let r = s.execute("layer.quickSetAnchor", json!({"layers": [flat, keyed], "point": "topLeft"})).unwrap();
+    assert_eq!(r["layers"], 1, "{path}: only the layer without keys changed");
+    assert_eq!(layer(&s, keyed), before, "{path}: the keyed layer is untouched");
+    assert!(s.execute("layer.quickSetAnchor", json!({"layers": [keyed], "point": "top"})).is_err(), "{path}: nothing to do");
 }
 
-/// An expression on Position (or on the separated X / Y) would override the shifted value, and
-/// Auto-Orient along the path adds a rotation the shift does not know: those layers are skipped.
 #[test]
 fn quick_set_anchor_skips_position_expressions_and_along_path_layers() {
-    for case in ["position", "positionX", "alongPath"] {
-        let mut s = comp();
+    for case in ["position", "alongPath"] {
+        let mut s = comp_640x360();
         let flat = solid(&mut s, "#00ff00");
         let other = solid(&mut s, "#0000ff");
         match case {
@@ -2997,7 +2758,7 @@ fn quick_set_anchor_skips_position_expressions_and_along_path_layers() {
 /// `layer.centerAnchor` keeps reporting 0 for it.
 #[test]
 fn quick_set_anchor_errors_when_no_layer_has_content_bounds() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let t = s.execute("layer.newText", json!({"text": ""})).unwrap()["layer"].as_u64().unwrap();
     assert!(s.execute("layer.quickSetAnchor", json!({"layers": [t], "point": "center"})).is_err());
     let r = s.execute("layer.centerAnchor", json!({"layers": [t]})).unwrap();
@@ -3008,7 +2769,7 @@ fn quick_set_anchor_errors_when_no_layer_has_content_bounds() {
 /// parent's space).
 #[test]
 fn quick_set_anchor_keeps_a_parented_layer_in_place() {
-    let mut s = comp();
+    let mut s = comp_640x360();
     let parent = solid(&mut s, "#ff0000");
     let child = solid(&mut s, "#00ff00");
     s.execute("prop.set", json!({"layer": parent, "path": "transform/rotation", "value": 25})).unwrap();

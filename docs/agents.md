@@ -306,7 +306,7 @@ Things that tripped up a long agent-driven session (a multi-scene 3D piece built
 
 ### Cookbook (from end-to-end QA)
 
-The scenarios in `crates/automation/tests/qa/` and `apps/effectcraft-cli/tests/it/qa_template.rs`
+The scenarios in `crates/automation/tests/it/` and `apps/effectcraft-cli/tests/it/qa_template.rs`
 build real projects through these interfaces; they are worked examples of everything below.
 
 * **Name things when you create them**: `layer.newText`, `layer.newShape`, `layer.newSolid`,
@@ -420,7 +420,8 @@ build real projects through these interfaces; they are worked examples of everyt
   radius (`roundness`, layer pixels) is set when it's added and changed later with
   `mask.setRoundness {layer, mask, roundness}` (0 = square corners); it only reshapes a rectangular mask.
 * **Renders**: `renderQueue.add {comp, format: h264|prores|webm|png…, channels: rgba,
-  proresProfile: 4444, output}` then `renderQueue.render {"wait": true}`. Check a render by
+  proresProfile: 4444, output}` then `renderQueue.render {"wait": true}` (an item whose footage is
+  missing or outside the read roots fails unless `allowMissing: true`, see [mcp.md](mcp.md)). Check a render by
   importing it (`file.import`, `file.newCompFromSelection`) and `render_frame {transparent: true}`
   for its alpha (ProRes 4444 and WebM VP9 alpha both read back as straight alpha).
   OpenEXR sequences (`format: exr`) are scan-line files, linear and premultiplied, and take

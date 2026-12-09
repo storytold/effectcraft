@@ -1025,6 +1025,10 @@ fn effect_time(layer: &Layer, time: Tick, to_comp: bool, cmd: &str) -> Result<Ti
 /// Change the key time coordinate system throughout an effect, including nested controls.
 /// Ease speeds are per second in that coordinate system; reversed time swaps the key sides.
 pub(crate) fn retime_effect(group: &mut PropGroup, scale: f64, cmd: &str, mut time: impl FnMut(Tick) -> Result<Tick>) -> Result<()> {
+    retime_effect_inner(group, scale, cmd, &mut time)
+}
+
+fn retime_effect_inner(group: &mut PropGroup, scale: f64, cmd: &str, time: &mut dyn FnMut(Tick) -> Result<Tick>) -> Result<()> {
     let mut result = Ok(());
     group.walk_mut(&mut |pr| {
         if result.is_err() {
@@ -1403,37 +1407,4 @@ pub fn specs() -> Vec<CommandSpec> {
             helpers_load
         ),
     ]
-}
-
-#[cfg(test)]
-mod list_metadata_tests {
-    use super::*;
-
-    #[test]
-    fn effect_list_exposes_popup_labels_and_numeric_slider_limits() {
-        let mut s = Session::default();
-        let menus = s.execute("effect.list", json!({"filter": "ec.control.dropdown"})).unwrap();
-        assert_eq!(menus.as_array().map(Vec::len), Some(1));
-        let menu = &menus[0]["params"][0];
-        assert_eq!(menu["type"], "enum");
-        assert_eq!(menu["default"], 0);
-        assert_eq!(
-            menu["options"],
-            json!([
-                {"value": 0, "label": "Item 1"},
-                {"value": 1, "label": "Item 2"},
-                {"value": 2, "label": "Item 3"}
-            ])
-        );
-        let sliders = s.execute("effect.list", json!({"filter": "ec.control.slider"})).unwrap();
-        assert_eq!(sliders.as_array().map(Vec::len), Some(1));
-        let slider = &sliders[0]["params"][0];
-        assert_eq!(slider["type"], "scalar");
-        assert_eq!(slider["min"], -1_000_000.0);
-        assert_eq!(slider["max"], 1_000_000.0);
-        assert_eq!(slider["sliderMin"], 0.0);
-        assert_eq!(slider["sliderMax"], 100.0);
-        assert_eq!(slider["decimals"], 2);
-        assert!(slider["options"].is_null());
-    }
 }

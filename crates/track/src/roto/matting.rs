@@ -514,23 +514,6 @@ mod tests {
         assert!(distance(&[], 0, 5).is_empty());
     }
 
-    /// `cargo test --release -p effectcraft-track distance_bench -- --ignored --nocapture`
-    /// (set `RAYON_NUM_THREADS` to compare thread counts).
-    #[test]
-    #[ignore]
-    fn distance_bench() {
-        let (w, h) = (1920, 1080);
-        let seed: Vec<bool> = (0..w * h).map(|i| ((i % w) as f64 - 960.0).hypot((i / w) as f64 - 540.0) <= 300.0).collect();
-        let mut times = vec![];
-        for _ in 0..15 {
-            let t = std::time::Instant::now();
-            std::hint::black_box(distance(&seed, w, h));
-            times.push(t.elapsed().as_secs_f64() * 1000.0);
-        }
-        times.sort_by(f64::total_cmp);
-        eprintln!("distance 1080p, {} threads: median {:.2} ms", rayon::current_num_threads(), times[times.len() / 2]);
-    }
-
     #[test]
     fn distance_matches_brute_force() {
         let (w, h) = (23, 17);

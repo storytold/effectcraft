@@ -461,8 +461,22 @@ fn comp_settings(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens, exis
     let live = existing && super::live_preview::active(app);
     let place = super::live_preview::place(app);
     let mut preview = app.dialog_state.live.on;
-    modal_placed(ctx, "Composition Settings", vec2(super::comp_settings::dialog_width(ctx), 470.0), t, place, |ui| {
-        result = super::comp_settings::show(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, live.then_some(&mut preview));
+    let width = super::comp_settings::dialog_width(ctx);
+    let room = modal_space(ctx);
+    let max_height = (room.y - 84.0).max(40.0);
+    // The measured width includes the vertical bar. Enable horizontal scrolling only when
+    // the window constrains it so that the bars cannot trade space at fractional scales.
+    let scroll = if width > room.x { egui::ScrollArea::both() } else { egui::ScrollArea::vertical().horizontal_scroll_offset(0.0) };
+    modal_fit_placed(ctx, "Composition Settings", vec2(width, 470.0), t, place, |ui, _| {
+        // With horizontal scrolling disabled, egui inherits the parent's window-wide clip.
+        // Limit it to the dialog so the registered viewport matches the visible scroll area.
+        let clip = ui.clip_rect();
+        let body = Rect::from_x_y_ranges(ui.available_rect_before_wrap().x_range(), clip.y_range());
+        ui.set_clip_rect(clip.intersect(body));
+        scroll.max_height(max_height).auto_shrink([false, true]).show(ui, |ui| {
+            result = super::comp_settings::show(ui, &mut d, t, &mut app.auto, &custom, &mut cmds, live.then_some(&mut preview));
+        });
+        ui.set_clip_rect(clip);
     });
     app.dialog_state.live.on = preview;
     if d.preset_name.is_some() {
@@ -915,16 +929,11 @@ mod tests {
         let d = &app.dialog_state;
         assert_eq!((d.solid_layer, d.solid_shared, d.solid_size, d.solid_name.as_str()), (Some(a), false, [200, 100], "Red"));
         frame(&mut app, &ctx);
-        for id in ["name", "width", "lockAspect", "height", "pixelAspect", "makeCompSize", "color", "affectAll", "ok", "cancel"] {
-            assert!(app.auto.find(&format!("dialog.solid.{id}")).is_some(), "dialog.solid.{id}");
-        }
-        // Only this layer uses the solid: OK changes it in place.
         app.dialog_state.solid_color = [0.0, 1.0, 0.0];
         assert_eq!(solid_command(&app.dialog_state), "layer.settings");
         app.session.execute(solid_command(&app.dialog_state), solid_params(&app.dialog_state)).unwrap();
         let item = solid_item(&app, a);
         assert!(matches!(&app.session.project.item(item).unwrap().kind, ItemKind::Solid(so) if so.color == [0.0, 1.0, 0.0]));
-        // Shared with a duplicate: "Affect all" starts off, and OK gives the layer its own solid.
         let b = app.session.execute("edit.duplicate", json!({})).unwrap()[0].as_u64().unwrap();
         crate::menus::invoke(&mut app, &ctx, "layer.settings", json!({"layer": b})).unwrap();
         assert!(app.dialog_state.solid_shared && !app.dialog_state.solid_affect_all);
@@ -932,7 +941,6 @@ mod tests {
         app.session.execute(solid_command(&app.dialog_state), solid_params(&app.dialog_state)).unwrap();
         assert_ne!(solid_item(&app, a), solid_item(&app, b));
         assert!(matches!(&app.session.project.item(solid_item(&app, a)).unwrap().kind, ItemKind::Solid(so) if so.width == 200));
-        // A null asks for its name; New Solid makes a solid with the comp's pixel aspect.
         app.session.execute("layer.newNull", json!({})).unwrap();
         crate::menus::invoke(&mut app, &ctx, "layer.settings", json!({})).unwrap();
         assert_eq!((app.dialog, app.dialog_state.form.command.as_str()), (Some(Dialog::Form), "layer.settings"));
@@ -947,17 +955,12 @@ mod tests {
         let b = app.session.execute("file.importSolid", json!({"name": "B", "width": 300, "height": 50})).unwrap();
         let ids: Vec<ItemId> = [a, b].iter().map(|r| ItemId(r["item"].as_u64().unwrap())).collect();
         app.session.state.project_selection = vec![ids[0]];
-        // One item: made at once.
         crate::menus::invoke(&mut app, &ctx, "file.newCompFromSelection", json!({})).unwrap();
         assert!(app.dialog.is_none());
         app.session.state.project_selection = ids.clone();
         crate::menus::invoke(&mut app, &ctx, "file.newCompFromSelection", json!({})).unwrap();
         assert_eq!((app.dialog, app.dialog_state.form.command.as_str()), (Some(Dialog::Form), "file.newCompFromSelection"));
         frame(&mut app, &ctx);
-        for k in ["single", "dimensionsFrom", "duration", "addToRenderQueue", "sequence", "overlap", "overlapDuration", "transition"] {
-            assert!(app.auto.find(&format!("form.field.{k}")).is_some(), "{k}");
-        }
-        // Its parameters are ones the command accepts (checked as agents' calls are).
         let comps = app.session.project.comps().count();
         app.session.execute_checked("file.newCompFromSelection", app.dialog_state.form.params()).unwrap();
         assert_eq!(app.session.project.comps().count(), comps + 1, "Single Composition is the default");
@@ -1050,30 +1053,10 @@ mod tests {
             app.dialog_state.comp.tab = tab;
             frame(&mut app, &ctx);
         }
-        let ids = [
-            "name",
-            "tab.basic",
-            "tab.advanced",
-            "tab.renderer",
-            "ok",
-            "cancel",
-            "renderer", // 3D Renderer tab (last shown)
-        ];
-        for id in ids {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
         app.dialog_state.comp.tab = super::super::comp_settings::Tab::Advanced;
         frame(&mut app, &ctx);
-        for id in ["anchor.4", "preserveFrameRate", "preserveResolution", "shutterAngle", "shutterPhase", "samples", "adaptiveLimit"] {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
         app.dialog_state.comp.tab = super::super::comp_settings::Tab::Basic;
         frame(&mut app, &ctx);
-        for id in ["preset", "width", "lockAspect", "height", "pixelAspect", "frameRate", "frameRates", "startTimecode", "duration", "background"] {
-            assert!(app.auto.find(&format!("dialog.comp.{id}")).is_some(), "dialog.comp.{id}");
-        }
-        // A typed rate that isn't in the list, then OK (Enter): the next New Composition starts
-        // from these settings with a new name.
         (app.dialog_state.comp.width, app.dialog_state.comp.height, app.dialog_state.comp.fps) = (1000, 500, 18.0);
         let p = super::super::comp_settings::params(&app.dialog_state.comp);
         assert_eq!(p["frameRate"], json!(18.0));

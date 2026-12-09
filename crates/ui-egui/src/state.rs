@@ -900,7 +900,7 @@ impl Default for UiState {
             fx_levels_channel: BTreeMap::new(),
             effects_recent: Vec::new(),
             effects_view: EffectsView::default(),
-            snapping: true,
+            snapping: false,
             start_screen: false,
             home_learn: false,
             home_templates: false,

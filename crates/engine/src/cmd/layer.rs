@@ -14,7 +14,7 @@ use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut
 use crate::{EngineError, Result, Session, cmd};
 
 mod contents;
-mod create;
+pub(crate) mod create;
 mod parent;
 mod replace;
 mod select;
@@ -207,7 +207,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Mask",
             ["Layer", "Mask"],
             Some("Cmd+Shift+N"),
-            "{layer?, shape?: rect|ellipse|rounded|polygon|star, rect? [x,y,w,h] (layer space; a polygon or star fits its width), roundness? (a rounded rectangle's corner radius in px; default 20), mode?}",
+            "{layer?, shape?: rect|ellipse|rounded|polygon|star, rect? [x,y,w,h] (layer space; a polygon or star fits its width), fitToLayer? (use the full image or video layer bounds instead of rect), roundness? (a rounded rectangle's corner radius in px; default 20), mode?}",
             has_layers,
             add_mask
         ),
@@ -241,6 +241,3 @@ pub fn specs() -> Vec<CommandSpec> {
         ),
     ]
 }
-
-#[allow(dead_code)]
-fn unused(_: &Comp) {}

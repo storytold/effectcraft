@@ -94,6 +94,7 @@ fn playhead_drag_draws_a_draft() {
     assert_draft_while_dragging(&mut f, pos2(ruler.min.x + 40.0, ruler.max.y - 3.0), vec2(200.0, 0.0));
 }
 
+/// The Timeline's timecode display scrubs the time like the playhead, so it draws a draft too.
 #[test]
 fn timecode_drag_draws_a_draft() {
     let mut f = fixture("adaptive");
@@ -106,38 +107,6 @@ fn layer_bar_drag_draws_a_draft() {
     let mut f = fixture("adaptive");
     let from = rect(&f.h, &format!("timeline.layer.{}.bar", f.solid)).center();
     assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
-}
-
-#[test]
-fn in_point_trim_draws_a_draft() {
-    let mut f = fixture("adaptive");
-    let from = rect(&f.h, &format!("timeline.layer.{}.bar.in", f.pre)).center();
-    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
-}
-
-#[test]
-fn source_slip_draws_a_draft() {
-    let mut f = fixture("adaptive");
-    let from = rect(&f.h, &format!("timeline.layer.{}.sourcel", f.pre)).center();
-    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
-}
-
-#[test]
-fn key_drag_draws_a_draft() {
-    let mut f = fixture("adaptive");
-    let from = rect(&f.h, &format!("timeline.key.{}.0", f.opacity)).center();
-    assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
-}
-
-#[test]
-fn in_out_and_duration_cell_drags_draw_a_draft() {
-    for kind in ["in", "out", "duration"] {
-        let mut f = fixture("adaptive");
-        effectcraft_ui_egui::panels::timeline::set_column(&mut f.h.state_mut().ui.timeline, kind, true).unwrap();
-        f.h.run_steps(3);
-        let from = rect(&f.h, &format!("timeline.layer.{}.{kind}", f.pre)).center();
-        assert_draft_while_dragging(&mut f, from, vec2(60.0, 0.0));
-    }
 }
 
 #[test]

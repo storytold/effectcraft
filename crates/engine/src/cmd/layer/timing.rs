@@ -55,19 +55,28 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
                         let d = st - l.start_time;
                         shift(l, d);
                     }
-                    if let Some(i) = inp {
-                        l.in_point = i.min(l.out_point - fd);
-                    }
-                    if let Some(o) = outp {
-                        l.out_point = o.max(l.in_point + fd);
+                    // Both points of one call are clamped against each other, never against the
+                    // other point's old value, so the call reads back what it set.
+                    if inp.is_some() || outp.is_some() {
+                        l.in_point = inp.unwrap_or(l.in_point);
+                        l.out_point = outp.unwrap_or(l.out_point);
+                        keep_a_frame(l, fd, inp.is_some(), outp.is_some());
                     }
                     // Stops at the comp start/end (a point already past it doesn't jump onto
                     // it), keeping at least one frame of layer.
-                    if let Some(d) = in_delta {
-                        l.in_point = (l.in_point + d).max(Tick::ZERO.min(l.in_point)).min(l.out_point - fd);
-                    }
-                    if let Some(d) = out_delta {
-                        l.out_point = (l.out_point + d).min(comp_dur.max(l.out_point)).max(l.in_point + fd);
+                    if in_delta.is_some() || out_delta.is_some() {
+                        if let Some(d) = in_delta {
+                            l.in_point = (l.in_point + d).max(Tick::ZERO.min(l.in_point));
+                            // With the Out point moving too, the In point may pass the old Out
+                            // point, but not the furthest the Out point can reach.
+                            if out_delta.is_some() {
+                                l.in_point = l.in_point.min(comp_dur.max(l.out_point) - fd);
+                            }
+                        }
+                        if let Some(d) = out_delta {
+                            l.out_point = (l.out_point + d).min(comp_dur.max(l.out_point));
+                        }
+                        keep_a_frame(l, fd, in_delta.is_some(), out_delta.is_some());
                     }
                 }
             }
@@ -75,6 +84,17 @@ pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(())
     })?;
     Ok(Value::Null)
+}
+
+/// Keeps at least one frame between the In and Out point after the given point(s) were moved. When
+/// both moved, the In point stays where it was set and the Out point yields; when only one moved,
+/// it stops one frame short of the other.
+fn keep_a_frame(l: &mut Layer, fd: Tick, in_moved: bool, out_moved: bool) {
+    if out_moved {
+        l.out_point = l.out_point.max(l.in_point + fd);
+    } else if in_moved {
+        l.in_point = l.in_point.min(l.out_point - fd);
+    }
 }
 
 /// Move the layers `frames` frames in time (Alt+Page Up / Page Down, with Shift ten frames).
