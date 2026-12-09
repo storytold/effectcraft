@@ -28,7 +28,7 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
 #[test]
 fn the_timeline_effect_reset_restores_the_named_effect() {
     use egui::accesskit::Role;
-    use egui_kittest::kittest::{NodeT, Queryable};
+    use egui_kittest::kittest::Queryable;
 
     let (mut h, layer, _) = harness();
     let path = "effects/#1/blurriness";
