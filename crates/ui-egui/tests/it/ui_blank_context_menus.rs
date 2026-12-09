@@ -61,8 +61,8 @@ fn blank_viewer_menu_creates_a_3d_primitive() {
     let p = rect(&h, "viewer.comp").center();
     right_click(&mut h, p);
     assert!(h.query_by_label("Reveal Composition in Project").is_some());
-    assert!(h.query_by_label("Preview").is_some());
-    assert!(h.query_by_label("Switch View Layout").is_some());
+    assert!(h.state().auto.find("viewer.context.preview").is_some());
+    assert!(h.state().auto.find("viewer.context.layout").is_some());
     h.get_by_label("New").click();
     h.run_steps(3);
     h.get_by_label("3D Primitive").click();
