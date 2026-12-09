@@ -776,7 +776,7 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
         s = ui.input_mut(|i| apply_key_events(&mut i.events, vertical, s, max, len));
     }
     if max > 0.0 {
-        let (steps, set) = ui.input(|i| accesskit_scroll_requests(i, resp.id));
+        let (steps, set) = ui.input(|i| accesskit_range_requests(i, resp.id));
         s = accessibility_scroll(s, max, steps, set);
     }
     let s = s.clamp(0.0, max.max(0.0));
@@ -815,9 +815,8 @@ fn bar(ui: &mut Ui, auto: &mut Registry, Spec { key, name, vertical }: Spec, tra
     s
 }
 
-/// The assistive technology's requests for the bar `id` this frame: how many more Increment than
-/// Decrement, and the last value it set.
-fn accesskit_scroll_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
+/// The assistive technology's requests for a range widget this frame: net increments and the last explicit value.
+pub(crate) fn accesskit_range_requests(input: &egui::InputState, id: egui::Id) -> (i32, Option<f64>) {
     use egui::accesskit::{Action, ActionData};
     let count = |action| input.accesskit_action_requests(id, action).count() as i32;
     let set = input
@@ -1093,31 +1092,43 @@ pub fn focus_when_opened(ui: &Ui, id: egui::Id, entry: &Response) {
     }
 }
 
-/// Show a popup menu anchored at `pos` with string options; returns the chosen index.
+/// Show a popup menu anchored at `pos` with full-width options; returns the chosen index.
 pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String], current: Option<usize>) -> Option<usize> {
     if !popup_is_open(ui, id) {
         return None;
     }
     let seps = options.iter().filter(|o| *o == "-").count();
     popup_list(ui, id, pos, Rect::NOTHING, options.len().saturating_sub(seps), seps, |ui| {
-        ui.set_min_width(160.0);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let width = options
+            .iter()
+            .filter(|o| o.as_str() != "-")
+            .map(|label| ui.painter().layout_no_wrap(label.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x + padding)
+            .fold(160.0_f32, f32::max);
+        let frame = egui::Frame::popup(ui.style());
+        let room = ui.ctx().content_rect().width() - frame.total_margin().sum().x - ui.spacing().scroll.allocated_width();
+        // Justified rows fill the chosen width. Long labels can wrap inside the viewport.
+        ui.set_width(width.ceil().min(room.max(1.0)));
         let mut chosen = None;
         let mut first = true;
-        for (i, o) in options.iter().enumerate() {
-            if o == "-" {
-                ui.separator();
-            } else {
-                let r = ui.selectable_label(current == Some(i), o);
-                // The keyboard starts on the current entry (the first one, with none current).
-                if current == Some(i) || (current.is_none() && first) {
-                    focus_when_opened(ui, id, &r);
-                }
-                first = false;
-                if r.clicked() {
-                    chosen = Some(i);
+        ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+            for (i, o) in options.iter().enumerate() {
+                if o == "-" {
+                    ui.separator();
+                } else {
+                    let r = ui.add(egui::Button::selectable(current == Some(i), o).wrap());
+                    // The keyboard starts on the current entry (the first one, with none current).
+                    if current == Some(i) || (current.is_none() && first) {
+                        focus_when_opened(ui, id, &r);
+                    }
+                    first = false;
+                    if r.clicked() {
+                        chosen = Some(i);
+                    }
                 }
             }
-        }
+        });
         chosen
     })
 }

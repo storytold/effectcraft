@@ -136,6 +136,71 @@ fn selection_harness() -> Harness<'static, EffectcraftApp> {
 }
 
 #[test]
+fn viewer_click_selects_the_painted_group_inside_a_shape_layer() {
+    let mut h = harness();
+    let (layer, left, right) = {
+        let s = &mut h.state_mut().session;
+        let left = s.execute("shape.newShape", json!({"kind": "rect", "position": [200, 150], "size": [100, 100], "fill": "#ff8800"})).unwrap();
+        let layer = left["layer"].as_u64().unwrap();
+        let right = s
+            .execute(
+                "shape.newShape",
+                json!({
+                    "layer": layer,
+                    "kind": "ellipse",
+                    "position": [260, 150],
+                    "size": [100, 100],
+                    "fill": "#0088ff"
+                }),
+            )
+            .unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (LayerId(layer), left["group"].as_u64().unwrap(), right["group"].as_u64().unwrap())
+    };
+    h.run_steps(3);
+
+    for (point, group) in [([200.0, 150.0], left), ([260.0, 150.0], right), ([230.0, 150.0], right)] {
+        let target = screen(&h, point);
+        click(&mut h, target);
+        assert_eq!(h.state().session.state.selected_layers, [layer]);
+        assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+        assert!(h.state().auto.find(&format!("timeline.group.{group}.name")).is_some());
+    }
+
+    let s = &mut h.state_mut().session;
+    let group = s.active_comp().unwrap().layer(layer).unwrap().props.find_group(right).unwrap();
+    let opacity = group.sub("transform").unwrap().get("opacity").unwrap().uid;
+    s.execute("prop.set", json!({"layer": layer.0, "prop": opacity, "value": 0.0})).unwrap();
+    h.run_steps(40);
+    let overlap = screen(&h, [230.0, 150.0]);
+    click(&mut h, overlap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, left)], "transparent front paint does not intercept the pick");
+}
+
+#[test]
+fn viewer_click_selects_a_group_on_its_projecting_stroke_cap() {
+    let mut h = harness();
+    let (layer, group) = {
+        let s = &mut h.state_mut().session;
+        let path = s.execute("shape.newPath", json!({"vertices": [[200, 120], [300, 220]], "fill": false, "stroke": "#0088ff", "strokeWidth": 40})).unwrap();
+        let layer = LayerId(path["layer"].as_u64().unwrap());
+        let group = path["group"].as_u64().unwrap();
+        let shape_layer = s.active_comp().unwrap().layer(layer).unwrap();
+        let cap = shape_layer.props.find_group(group).unwrap().prop("contents/stroke/cap").unwrap().uid;
+        s.execute("prop.set", json!({"layer": layer.0, "prop": cap, "value": 2})).unwrap();
+        s.execute("shape.newShape", json!({"layer": layer.0, "kind": "rect", "position": [230, 155], "size": [10, 10], "fill": "#ff8800"})).unwrap();
+        s.execute("edit.deselectAll", json!({})).unwrap();
+        (layer, group)
+    };
+    h.run_steps(3);
+
+    // The usual layer bounds reach x=320, but the diagonal projecting cap reaches beyond them.
+    let cap = screen(&h, [324.0, 220.0]);
+    click(&mut h, cap);
+    assert_eq!(h.state().session.state.selected_props, [(layer, group)]);
+}
+
+#[test]
 fn viewer_click_skips_hidden_and_unsoloed_layers() {
     for switch in ["video", "solo"] {
         let mut h = selection_harness();
@@ -441,6 +506,7 @@ fn rulers_make_guides_and_guides_move() {
 #[test]
 fn layer_drag_snaps_to_comp_centre() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.run_steps(2);
@@ -453,6 +519,25 @@ fn layer_drag_snaps_to_comp_centre() {
     };
     let p = pos(&h);
     assert!((p[0] - 320.0).abs() < 0.01 && (p[1] - 180.0).abs() < 0.01, "{p:?}");
+}
+
+#[test]
+fn the_viewer_projects_a_selected_3d_layers_motion_path() {
+    let mut h = harness();
+    let layer = h.state().session.active_comp().unwrap().layers[0].id.0;
+    let s = &mut h.state_mut().session;
+    s.execute("layer.setSwitch", json!({"layers": [layer], "switch": "threeD", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [layer]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 0.0, "value": [220.0, 130.0, 0.0]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": layer, "path": "transform/position", "time": 1.0, "value": [220.0, 130.0, 220.0]})).unwrap();
+    h.run_steps(3);
+
+    let first = rect(&h, &format!("viewer.motionPath.{layer}.0")).center();
+    let last = rect(&h, &format!("viewer.motionPath.{layer}.1")).center();
+    assert!(first.distance(last) > 5.0, "a change in depth projects away from the first key");
+    h.state_mut().session.execute("prefs.set", json!({"key": "composition.motionPath", "value": "none"})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().auto.find(&format!("viewer.motionPath.{layer}.0")).is_none());
 }
 
 /// #253: a dragged layer's feature nearest the pointer snaps to other layers' edges; Cmd/Ctrl
@@ -486,15 +571,14 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
     };
     let snapped = |p: [f64; 3]| (p[0] - 410.0).abs() < 0.01;
     let p = drop(&mut h, Default::default());
-    assert!(snapped(p), "snapping on: {p:?}");
+    assert!(!snapped(p), "fresh viewer: {p:?}");
     let p = drop(&mut h, ctrl);
-    assert!(!snapped(p), "Ctrl turns it off: {p:?}");
-    h.state_mut().session.execute("view.snapping", json!({"value": false})).unwrap();
-    let p = drop(&mut h, Default::default());
-    assert!(!snapped(p), "snapping off: {p:?}");
-    let p = drop(&mut h, ctrl);
-    assert!(snapped(p), "Ctrl turns it on: {p:?}");
+    assert!(snapped(p), "Ctrl temporarily turns it on: {p:?}");
     h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
+    let p = drop(&mut h, Default::default());
+    assert!(snapped(p), "snapping checkbox on: {p:?}");
+    let p = drop(&mut h, ctrl);
+    assert!(!snapped(p), "Ctrl temporarily turns it off: {p:?}");
     let menu = rect(&h, "header.snappingOptions").center();
     click(&mut h, menu);
     let item = h.query_by_label("✓ Snap Edges Extended").expect("the Snapping options menu").rect().center();
@@ -509,6 +593,7 @@ fn layer_drag_snaps_to_other_layers_edges_ctrl_toggles_and_options_apply() {
 #[test]
 fn layer_drag_snaps_to_other_layers_midpoints() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150, centre (500, 100).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -546,6 +631,7 @@ fn layer_drag_snaps_to_other_layers_midpoints() {
 #[test]
 fn shift_drag_snaps_a_layer_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y 50–150: its bottom left corner at (450, 150).
     let target = h.state_mut().session.execute("layer.newSolid", json!({"name": "Target", "color": "#20e040", "width": 100, "height": 100})).unwrap()["layer"]
@@ -994,6 +1080,7 @@ fn shift_drag_keeps_a_mask_vertex_to_one_axis() {
 #[test]
 fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let plate = layer_id(&h, "Plate");
     // The Box (80×80 at the comp centre) has its top left corner at (280, 140); the mask's first
     // vertex starts 3 px below that row.
@@ -1489,6 +1576,7 @@ fn region_of_interest_resizes_by_its_handles() {
 #[test]
 fn pan_behind_snaps_the_anchor_point() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
@@ -1509,6 +1597,7 @@ fn pan_behind_snaps_the_anchor_point() {
 #[test]
 fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // A 100×100 target at x 450–550, y -3–97: its bottom left corner at (450, 97), 3 px above
     // the anchor point's row. The anchor point (100, 100) sits 10 px above the box's centre, so
@@ -1538,6 +1627,7 @@ fn pan_behind_shift_drag_snaps_the_anchor_along_its_axis_only() {
 #[test]
 fn pan_behind_snaps_the_anchor_to_its_own_layer() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     h.state_mut().session.execute("prop.set", json!({"layer": box_id.0, "path": "transform/position", "value": [100, 100, 0]})).unwrap();
     h.state_mut().session.execute("layer.select", json!({"layers": [box_id.0]})).unwrap();
@@ -3045,6 +3135,7 @@ fn handle_drags_scale_every_selected_layer() {
 #[test]
 fn handle_drags_snap_to_the_comp_edges() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id.0;
     let scale = |h: &Harness<'_, EffectcraftApp>, id: u64| {
         let l = h.state().session.active_comp().unwrap().layer(LayerId(id)).unwrap().clone();
@@ -3831,6 +3922,7 @@ fn unselected_null_keeps_its_outline() {
 #[test]
 fn a_handle_drag_only_shows_the_snap_it_took() {
     let mut h = harness();
+    h.state_mut().session.execute("view.snapping", json!({"value": true})).unwrap();
     let box_id = h.state().session.active_comp().unwrap().layers[0].id;
     // The handle's lever from the anchor point: 2 px in x, 70 px in y, with its corner at (320, 100).
     for (path, value) in [("transform/anchor", json!([78, 10, 0])), ("transform/position", json!([318, 30, 0]))] {
