@@ -2048,7 +2048,9 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             }
             _ => {
                 let on_path = ov::segment_at(&paths, &map, pos, 6.0).is_some();
-                if on_path && !mods.shift {
+                if app.ui.tool == Tool::Selection && !mods.shift && !on_path && shapes::pick_shape_group(app, ectx, cpt) {
+                    // Clicks on painted shape contents select their group in the Timeline.
+                } else if on_path && !mods.shift {
                     // A click on a path of a selected layer stays on that layer, even where a
                     // layer in front covers it, so a double-click there free-transforms the path.
                 } else if click_pick(app, ectx, cpt, mods.shift).is_none() {

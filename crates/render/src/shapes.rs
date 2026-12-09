@@ -64,6 +64,8 @@ struct Draw {
     /// from a nested group). A Merge Paths saved before #2175 (Keep Group Paint on) drops only
     /// these paints above it, as the renderer did then (#1174).
     local: bool,
+    /// Top-level Contents group which owns this paint, when collected under a shape group.
+    group: Option<u64>,
 }
 
 fn push_paint(draws: &mut Vec<Draw>, draw: Draw, above: bool) {
@@ -332,6 +334,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
+                    group: None,
                 };
                 push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
@@ -347,6 +350,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
+                    group: None,
                 };
                 push_paint(&mut draws, draw, ctx.e(layer, g, "composite") == 1);
             }
@@ -372,6 +376,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     blend: blend_mode(ctx, layer, g),
                     surfaces: [None; 4],
                     local: true,
+                    group: None,
                 };
                 push_paint(&mut draws, draw, g.match_id == "gstroke" && ctx.e(layer, g, "composite") == 1);
             }
@@ -455,6 +460,7 @@ fn collect_in(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, arena: &mut Ve
                     d.xf = m * d.xf;
                     d.opacity *= op;
                     d.local = false;
+                    d.group = Some(g.uid);
                     draws.push(d);
                 }
                 live.extend(cl);
@@ -684,6 +690,35 @@ fn stroke_reach(style: &StrokeStyle, paths: &[BezPath]) -> f64 {
         style.join == Join::Miter && paths.iter().any(|p| p.segments().nth(1).is_some() || p.elements().iter().any(|e| matches!(e, kurbo::PathEl::ClosePath)));
     let cap = if style.cap == Cap::Square { std::f64::consts::SQRT_2 } else { 1.0 };
     if joins { style.miter.max(cap) } else { cap }
+}
+
+/// Top-level shape group painted at a point in layer coordinates. Sample one pixel using the
+/// same transformed paths, paint order, fill rules and stroke geometry as the renderer.
+pub fn group_at(ctx: &EvalCtx, layer: &Layer, contents: &PropGroup, p: [f64; 2]) -> Option<u64> {
+    if contents.groups().filter(|g| g.enabled && g.match_id == "group").take(2).count() < 2 {
+        return None;
+    }
+    let mut arena = Vec::new();
+    let (draws, _) = collect(ctx, layer, contents, &mut arena);
+    let sample = Mat3::translate(vec2(0.5 - p[0], 0.5 - p[1]));
+    let pixel = PxRect { x0: 0, y0: 0, w: 1, h: 1 };
+    let point = kurbo::Point::new(p[0], p[1]);
+    let draw = draws.iter().filter(|d| d.opacity > 0.0).find(|d| {
+        let paths: Vec<_> = d.slots.iter().map(|&i| arena[i].clone()).filter(|path| !path.elements().is_empty()).collect();
+        if draw_bounds(d, &paths).is_none_or(|b| !b.contains(point)) {
+            return false;
+        }
+        let alpha = match &d.paint {
+            Paint::Fill { color, .. } | Paint::Stroke { color, .. } => color[3],
+            Paint::Gradient { g, radial, start, end, highlight, .. } => {
+                let at = d.xf.inverse().unwrap_or(Mat3::IDENTITY).apply(vec2(p[0], p[1]));
+                let ramp = GradientRamp::new(*radial, *start, *end, *highlight);
+                g.sample(ramp.t(at.x, at.y))[3]
+            }
+        };
+        alpha > 0.0 && draw_coverage(d, &paths, &sample, pixel).data.first().is_some_and(|&coverage| coverage > 0.0)
+    })?;
+    draw.group
 }
 
 /// Local-space visual bounds of a draw, as After Effects' layer bounds (`sourceRectAtTime` with
