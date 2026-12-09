@@ -622,14 +622,11 @@ fn clicks_wait_for_the_probe_and_edits_popups_dialogs_and_comp_switches_end_or_b
 
 /// On the GPU compositor (egui_kittest with wgpu on the headless compositor's adapter, as in
 /// `ui_gpu.rs`; lavapipe on CI-like boxes): hover and click name what the GPU viewer shows, at
-/// each Resolution. Skips without a GPU adapter.
+/// each Resolution. Skips without a GPU adapter, unless `EFFECTCRAFT_REQUIRE_GPU=1`.
 #[test]
 fn picks_on_the_gpu_viewer() {
     let _gpu = crate::gpu_test::lock();
-    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
-        eprintln!("no GPU adapter: skipping");
-        return;
-    };
+    let Some(probe) = crate::gpu_test::require_gpu("picks_on_the_gpu_viewer", effectcraft_gpu::Gpu::try_headless()) else { return };
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);
     drop(probe);
     let mut setup = egui_kittest::wgpu::default_wgpu_setup();

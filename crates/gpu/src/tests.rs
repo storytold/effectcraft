@@ -242,7 +242,7 @@ pub(crate) fn gpu() -> Option<&'static Gpu> {
 
 /// `g`, or `None` (the GPU tests skip) when there is no GPU, unless `EFFECTCRAFT_REQUIRE_GPU=1`
 /// (as in `tests_init`): then a GPU that didn't start fails the test, with why.
-pub(crate) fn require_gpu<G>(tests: &str, g: Result<G, &String>) -> Option<G> {
+pub(crate) fn require_gpu<G, E: std::fmt::Display>(tests: &str, g: Result<G, E>) -> Option<G> {
     match g {
         Ok(g) => Some(g),
         Err(e) if std::env::var("EFFECTCRAFT_REQUIRE_GPU").is_ok_and(|v| v == "1") => {
@@ -1156,9 +1156,11 @@ fn wgsl_float_literals_fit_f32() {
 fn devices_with_webgl2_limits_are_declined() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("WebGL2-limits adapter", made) else { return };
     let desc = wgpu::DeviceDescriptor { required_limits: wgpu::Limits::downlevel_webgl2_defaults(), ..Default::default() };
-    let Ok((device, queue)) = pollster::block_on(adapter.request_device(&desc)) else { return };
+    let made = pollster::block_on(adapter.request_device(&desc));
+    let Some((device, queue)) = require_gpu("WebGL2-limits device", made) else { return };
     let err = crate::context::GpuContext::new(&adapter, device, queue).err().expect("declined");
     // A GL adapter (FreeBSD's llvmpipe) is declined for its backend before its limits are checked.
     assert!(err.contains("max_storage_buffers_per_shader_stage") || err.contains("(Gl)"), "{err}");
@@ -1259,7 +1261,7 @@ fn rejected_texture(g: &Gpu) -> wgpu::Texture {
 #[test]
 fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("invalid texture view", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let err = g.within_memory(|| rejected.create_view(&Default::default())).expect_err("the frame fails");
     assert!(matches!(&err, crate::FrameError::Validation(e) if e.contains("deliberately too wide")), "{err:?}");
@@ -1279,7 +1281,7 @@ fn a_view_of_an_invalid_texture_fails_the_frame_not_the_compositor() {
 #[test]
 fn a_failed_frame_returns_no_texture_to_the_pool() {
     hold_gpu_lock();
-    let Some(g) = Gpu::headless() else { return };
+    let Some(g) = require_gpu("failed frame textures", Gpu::try_headless()) else { return };
     let rejected = rejected_texture(&g);
     let earlier = g.within_memory(|| crate::context::Enc::new(&g.ctx).image(48, 16)).expect("an earlier frame");
     let mut other = crate::context::Enc::new(&g.ctx);
@@ -1305,7 +1307,8 @@ fn a_failed_frame_returns_no_texture_to_the_pool() {
 fn a_failed_buffer_allocation_is_an_error_not_a_panic() {
     hold_gpu_lock();
     let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-    let Ok(adapter) = pollster::block_on(instance.request_adapter(&Default::default())) else { return };
+    let made = pollster::block_on(instance.request_adapter(&Default::default()));
+    let Some(adapter) = require_gpu("failed buffer allocation", made) else { return };
     let required_limits =
         wgpu::Limits { max_buffer_size: 4096, max_storage_buffer_binding_size: 4096, max_uniform_buffer_binding_size: 4096, ..Default::default() };
     let desc = wgpu::DeviceDescriptor { required_limits, ..Default::default() };
@@ -1838,7 +1841,7 @@ fn skipping_the_hdr_step_on_the_gpu_matches_clip() {
 /// see the budget nor add to what the pool keeps.
 fn private_gpu(budget: usize) -> Option<Gpu> {
     gpu()?;
-    let g = Gpu::headless()?;
+    let g = require_gpu("private gpu", Gpu::try_headless())?;
     g.context().set_pool_budget(budget);
     Some(g)
 }

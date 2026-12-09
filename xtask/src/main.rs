@@ -17,8 +17,8 @@
 //! - `ci`: fmt check, clippy -D warnings, tests (`cargo nextest run` when installed) and doctests,
 //!   PDF dependency policy, lock patches, layers, assets, test binaries, wasm. Everything builds in the dev profile.
 //!   On CI (`CI` set) the tests run with `EFFECTCRAFT_REQUIRE_GPU=1`, so a runner without a GPU
-//!   adapter fails the effectcraft-gpu tests instead of passing them as skips; the ui-egui and sam2
-//!   GPU tests do not read it and still skip (`ci_required_env`).
+//!   adapter fails the GPU tests (effectcraft-gpu, ui-egui and sam2) instead of passing them as skips;
+//!   sam2's still skip on an adapter SAM 2 refuses, such as lavapipe (`ci_required_env`, docs/testing.md).
 //! - `ci --affected [--base REV] [--dry-run]`: the same gates for only the crates the change since
 //!   REV (default: the merge-base with `main`) can affect; see `affected.rs` and docs/testing.md. With
 //!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs

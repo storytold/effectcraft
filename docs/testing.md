@@ -55,10 +55,14 @@ test that takes it outside the group; a device test that does not take it gets n
 library suite in one process to reuse its device. On CI (`CI` set) `cargo xtask ci` runs its build
 and test commands with `EFFECTCRAFT_REQUIRE_GPU=1`; a job that sets the variable itself keeps its
 value, and jobs that run nextest directly (FreeBSD, the nightly tests) do not get it. A runner that
-loses its GPU adapter then fails the `effectcraft-gpu` tests instead of passing them as skips, and
-with them the gate. The other GPU tests (ui-egui's `ui_gpu`, `ui_crypto_pick` and
-`ui_env_light_gpu`, and the sam2 GPU tests) do not read the variable and still skip. The OpenGL
-initialization test ignores it on macOS, which has no OpenGL backend.
+loses its GPU adapter then fails the GPU tests instead of passing them as skips, and with them the
+gate: the `effectcraft-gpu` tests; ui-egui's lib `display_gpu` and `frames` GPU tests (through
+`gpu_test::require_gpu`); ui-egui's `it` modules `ui_gpu`, `ui_env_light_gpu`, `ui_web_job_gpu`,
+`ui_web_gpu_storage` and `ui_crypto_pick::picks_on_the_gpu_viewer`; and the sam2 GPU tests (`gpu::tests`
+and the GPU tests in `tests/it/reference.rs`). A sam2 GPU test still skips under the variable when
+SAM 2 refuses the adapter on purpose (a software one such as CI's lavapipe), since SAM 2 runs on the
+CPU there; only a missing adapter or device fails it. The OpenGL initialization test ignores the
+variable on macOS, which has no OpenGL backend.
 
 The `ci-retry` nextest profile reruns a failed test once and writes
 `target/nextest/ci-retry/junit.xml`, where a pass on the rerun shows as flaky. It is for the
