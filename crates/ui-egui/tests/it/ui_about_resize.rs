@@ -58,8 +58,10 @@ fn arrow_keys_keep_resizing_the_focused_grip() {
 
 #[test]
 fn a_short_window_scrolls_the_about_tab_and_keeps_close_in_view() {
-    let window = vec2(1000.0, 330.0);
-    let h = about(window);
-    let close = h.state().auto.find("about.close").expect("the Close button").rect;
-    assert!(close[1] + close[3] <= window.y, "Close is inside the window: {close:?} in {window:?}");
+    for height in [330.0, 240.0] {
+        let window = vec2(1000.0, height);
+        let h = about(window);
+        let close = h.state().auto.find("about.close").expect("the Close button").rect;
+        assert!(close[1] + close[3] <= window.y, "Close is inside the window: {close:?} in {window:?}");
+    }
 }

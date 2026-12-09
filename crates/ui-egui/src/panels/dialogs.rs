@@ -453,7 +453,7 @@ fn about(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             _ => {
                 // Scrolls on a short window, so the links stay reachable and the footer (Close) stays in view.
                 let h = (body_h - 68.0).max(0.0);
-                egui::ScrollArea::vertical().max_height(h).auto_shrink([false, true]).show(ui, |ui| about_main(app, ui, t, &mut cmd));
+                egui::ScrollArea::vertical().max_height(h).min_scrolled_height(0.0).auto_shrink([false, true]).show(ui, |ui| about_main(app, ui, t, &mut cmd));
             }
         }
         ui.add_space(8.0);
