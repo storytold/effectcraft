@@ -650,7 +650,7 @@ fn go(app: &mut EffectcraftApp, b: &dyn mb::Browser, path: &str) {
     d.folder = path.to_string();
     d.folder_text = d.folder.clone();
     d.focus_list = true;
-    expand_to(d, b.as_ref());
+    expand_to(d, b);
 }
 
 /// Open the tree down to the folder shown: it and every folder above it.
