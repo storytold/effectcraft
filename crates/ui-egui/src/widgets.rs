@@ -1100,7 +1100,17 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
     }
     let seps = options.iter().filter(|o| *o == "-").count();
     popup_list(ui, id, pos, Rect::NOTHING, options.len().saturating_sub(seps), seps, |ui| {
-        ui.set_min_width(160.0);
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let padding = 2.0 * ui.spacing().button_padding.x;
+        let width = options
+            .iter()
+            .filter(|o| o.as_str() != "-")
+            .map(|label| ui.painter().layout_no_wrap(label.clone(), font.clone(), egui::Color32::PLACEHOLDER).size().x + padding)
+            .fold(160.0_f32, f32::max);
+        let frame = egui::Frame::popup(ui.style());
+        let room = ui.ctx().content_rect().width() - frame.total_margin().sum().x - ui.spacing().scroll.allocated_width();
+        // Justified rows fill the chosen width. Long labels can wrap inside the viewport.
+        ui.set_width(width.ceil().min(room.max(1.0)));
         let mut chosen = None;
         let mut first = true;
         ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
@@ -1108,7 +1118,7 @@ pub fn popup_menu(ui: &mut Ui, id: egui::Id, pos: egui::Pos2, options: &[String]
                 if o == "-" {
                     ui.separator();
                 } else {
-                    let r = ui.selectable_label(current == Some(i), o);
+                    let r = ui.add(egui::Button::selectable(current == Some(i), o).wrap());
                     // The keyboard starts on the current entry (the first one, with none current).
                     if current == Some(i) || (current.is_none() && first) {
                         focus_when_opened(ui, id, &r);
