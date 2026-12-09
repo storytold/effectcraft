@@ -54,4 +54,9 @@ fn environment_light_lights_the_scene_on_the_gpu() {
     assert_eq!(before.len(), after.len());
     let diff = before.iter().zip(&after).filter(|(a, b)| a != b).count();
     assert!(diff > 500, "a red Environment light at 100 % changed only {diff} GPU pixels");
+    // Stop the frame workers as the app does before it quits (`on_exit`; the harness doesn't run
+    // it). On llvmpipe a frame takes over a second, so paused prefetch or idle caching starts a
+    // background frame in the last steps, and the process exited with it still on the device:
+    // the driver's exit handlers crashed under it (SIGSEGV after "ok").
+    assert!(h.state().frames.shutdown(std::time::Duration::from_secs(60)), "frame renders still running after 60 s");
 }
