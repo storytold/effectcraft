@@ -2087,3 +2087,132 @@ fn stdio_batch_transcript() {
     assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
     assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
 }
+
+/// A session that imports files and renders with an exporter that writes its file at once.
+fn rendering_session() -> Session {
+    let mut session = effectcraft_host::session();
+    session.exporter = Some(std::sync::Arc::new(SlowExporter { steps: 0, gate: None }));
+    session
+}
+
+/// Imports `footage` and shows it in comp `C`.
+fn comp_with_footage(s: &mut McpServer, footage: &std::path::Path) {
+    call_json(s, "execute_command", json!({"command": "comp.new", "params": {"name": "C", "width": 8, "height": 8}}));
+    let imported = call_json(s, "execute_command", json!({"command": "file.import", "params": {"paths": [footage]}}));
+    let item = imported["items"][0].as_u64().or_else(|| imported["item"].as_u64()).unwrap_or_else(|| panic!("{imported}"));
+    call_json(s, "execute_command", json!({"command": "layer.addItem", "params": {"comp": "C", "item": item}}));
+}
+
+/// Queues comp `C` to `out`; returns the queue item's id.
+fn queue_comp(s: &mut McpServer, out: &std::path::Path) -> u64 {
+    call_json(s, "execute_command", json!({"command": "renderQueue.add", "params": {"comp": "C", "output": out}}));
+    call_json(s, "execute_command", json!({"command": "renderQueue.list"}))["items"][0]["id"].as_u64().unwrap()
+}
+
+/// Queue the item again (a refused item is left failed).
+fn requeue(s: &mut McpServer, item: u64) {
+    call_json(s, "execute_command", json!({"command": "renderQueue.setRender", "params": {"item": item, "render": true}}));
+}
+
+/// The text of an error reply.
+fn error_text(s: &mut McpServer, name: &str, args: Value) -> String {
+    let (c, err) = call(s, name, args);
+    assert!(err, "expected an error: {c:?}");
+    c[0]["text"].as_str().unwrap().to_string()
+}
+
+/// #4365: a render that would leave out footage fails instead of writing the file, over
+/// `execute_command`, `command_run` and inside a `batch`; `allowMissing` renders it anyway.
+#[test]
+fn a_render_with_missing_footage_fails_over_mcp_unless_allowed() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-missing-footage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (clip, out) = (dir.join("clip.png"), dir.join("out.mp4"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&clip).unwrap();
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &clip);
+    let item = queue_comp(&mut s, &out);
+    std::fs::remove_file(&clip).unwrap();
+
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+    assert!(e.contains("clip.png") && e.contains("is missing") && e.contains("allowMissing"), "{e}");
+    assert!(!out.exists(), "nothing was written");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "command_run", json!({"id": "renderQueue.render", "params": {"wait": true}}));
+    assert!(e.contains("clip.png"), "{e}");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "batch", json!({"steps": [{"command": "renderQueue.render"}]}));
+    assert!(e.contains("clip.png"), "a render inside a batch: {e}");
+    assert!(!out.exists());
+
+    requeue(&mut s, item);
+    call_json(&mut s, "command_run", json!({"id": "renderQueue.render", "params": {"allowMissing": true}}));
+    assert!(out.exists(), "allowMissing renders without the footage");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4365: footage a project names outside the read roots is not read, so a render that needs it
+/// fails (its file is there, so only the roots keep it out) unless `allowMissing` is given.
+#[test]
+fn a_render_with_footage_outside_the_read_roots_fails_unless_allowed() {
+    use crate::confine::Confinement;
+    let base = std::env::temp_dir().join(format!("ec-mcp-roots-footage-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let (read, write, outside) = (base.join("in"), base.join("out"), base.join("elsewhere"));
+    for d in [&read, &write, &outside] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let secret = outside.join("secret.png");
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&secret).unwrap();
+    // A project in the read root that shows the outside file, made without roots.
+    let project = read.join("p.ecproj");
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &secret);
+    call_json(&mut s, "save_project", json!({"path": project}));
+
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    s.backend().confine(Confinement::new(std::slice::from_ref(&read), std::slice::from_ref(&write)).unwrap());
+    call_json(&mut s, "open_project", json!({"path": project}));
+    let out = write.join("out.mp4");
+    let item = queue_comp(&mut s, &out);
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render"}));
+    assert!(e.contains("outside the automation read roots"), "{e}");
+    assert!(!out.exists(), "nothing was written");
+    requeue(&mut s, item);
+    call_json(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": true}}));
+    assert!(out.exists());
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// #4365: the missing-footage default also holds when a batch step takes its params from an earlier
+/// result (refused: the default cannot be set on what is not known yet) and when `allowMissing`
+/// is `null` (unset, so off); a value that is neither is the engine's to refuse.
+#[test]
+fn the_missing_footage_default_holds_for_reference_params_and_null() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-missing-default-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (clip, out) = (dir.join("clip.png"), dir.join("out.mp4"));
+    image::RgbaImage::from_pixel(8, 8, image::Rgba([255, 0, 0, 255])).save(&clip).unwrap();
+    let mut s = McpServer::new(Backend::headless(rendering_session()));
+    comp_with_footage(&mut s, &clip);
+    let item = queue_comp(&mut s, &out);
+    std::fs::remove_file(&clip).unwrap();
+
+    let steps = json!({"steps": [{"command": "renderQueue.list"}, {"command": "renderQueue.render", "params": "$1"}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("not a reference"), "{e}");
+    assert!(!out.exists(), "nothing was rendered");
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": null}}));
+    assert!(e.contains("clip.png") && e.contains("is missing"), "{e}");
+    requeue(&mut s, item);
+    let steps = json!({"steps": [{"command": "renderQueue.render", "params": {"allowMissing": null}}]});
+    let e = error_text(&mut s, "batch", steps);
+    assert!(e.contains("clip.png"), "{e}");
+    requeue(&mut s, item);
+    let e = error_text(&mut s, "execute_command", json!({"command": "renderQueue.render", "params": {"allowMissing": "false"}}));
+    assert!(e.contains("allowMissing"), "{e}");
+    assert!(!out.exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -192,7 +192,7 @@ impl PluginManifest {
     /// Check the manifest against this API version.
     pub fn validate(&self) -> Result<(), String> {
         // API 2 effects from large third-party suites can declare far more parameters.
-        let max_params: usize = if self.api >= 2 { 1024 } else { 256 };
+        let max_params: usize = if self.api >= 2 { 4096 } else { 256 };
         // Opaque plug-in data can be large (some effects keep look-up tables of a few MB).
         const MAX_TEXT: usize = 64 << 20;
         if !(1..=PLUGIN_API_VERSION).contains(&self.api) {
@@ -305,6 +305,10 @@ pub trait PluginHost {
     fn layer_input(&self, param_id: &str, layer_time: f64) -> Option<PluginImage>;
     /// All flattened parameter values (and texts) at another layer time.
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)>;
+    /// Stored keyframe times of a declared parameter, in ascending layer-time seconds.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Composition frame rate (30 when unknown).
     fn frame_rate(&self) -> f64;
     /// Layer time of the current render, seconds.
@@ -676,6 +680,10 @@ impl PluginHost for RenderHost<'_, '_> {
     fn params_at(&self, layer_time: f64) -> Option<(Vec<f64>, Vec<String>)> {
         let p = self.ctx.env.host?.params_at(layer_time)?;
         Some((flatten_params(self.manifest, &p, self.offset, self.scale), flatten_texts(self.manifest, &p)))
+    }
+
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        self.ctx.env.host.map_or_else(Vec::new, |host| host.param_key_times(id))
     }
 
     fn frame_rate(&self) -> f64 {

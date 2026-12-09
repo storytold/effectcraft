@@ -480,6 +480,90 @@ pub(crate) fn motion_path(
     }
 }
 
+const MAX_3D_MOTION_SAMPLES: usize = 20_000;
+
+/// Frame-spaced samples across the whole path, with a larger stride for long trajectories.
+fn motion_path_sample_times(from: Tick, to: Tick, frame_duration: Tick) -> impl Iterator<Item = Tick> {
+    let frame_ticks = frame_duration.0.max(1);
+    let span = (to - from).0.max(0) as u64;
+    let frames = span.div_ceil(frame_ticks as u64);
+    // The first sample uses one slot. Reserve the rest for steps, including the final key.
+    let stride = frames.div_ceil((MAX_3D_MOTION_SAMPLES - 1) as u64).max(1);
+    let step = Tick(frame_ticks).mul_ratio(stride as i64, 1);
+    std::iter::successors(Some(from), move |&t| (t < to).then(|| (t + step).min(to)))
+}
+
+/// Show the 3D Position trajectory through the current view. Timeline edits retain the full
+/// parent-space XYZ values instead of guessing depth from a drag on the projected path.
+pub(crate) fn motion_path_3d(
+    app: &mut EffectcraftApp,
+    painter: &egui::Painter,
+    map: &ViewerMap,
+    ectx: &EvalCtx,
+    layer: &Layer,
+    color: Color32,
+    camera: &effectcraft_engine::render::three_d::CameraState,
+) {
+    let Some(transform) = layer.transform() else { return };
+    let Some(position) = transform.get("position") else { return };
+    let separate = transform.get("positionX").zip(transform.get("positionY"));
+    let z = separate.and_then(|_| transform.get("positionZ"));
+    let mut keys = match separate {
+        Some((x, y)) => separated_key_times(x, y),
+        None => position.keys.iter().map(|key| key.time).collect(),
+    };
+    if let Some(z) = z {
+        keys.extend(z.keys.iter().map(|key| key.time));
+        keys.sort_unstable();
+        keys.dedup();
+    }
+    if keys.len() < 2 {
+        return;
+    }
+    let Some((from, to)) = app.session.prefs.motion_path_span(&keys, layer.layer_time(ectx.time)) else { return };
+    let parent = effectcraft_engine::render::three_d::camera::parent_world(ectx, layer);
+    let value_at = |t| match separate {
+        Some((x, y)) => [x.value_at(t).as_f64(), y.value_at(t).as_f64(), z.map_or(0.0, |p| p.value_at(t).as_f64())],
+        None => position.value_at(t).as_vec3(),
+    };
+    let point = |v: [f64; 3]| {
+        let q = camera.project(f64::from(ectx.comp.width), f64::from(ectx.comp.height), parent.apply(v.into()))?;
+        let p = map.to_screen([q.x, q.y]);
+        (p.x.is_finite() && p.y.is_finite()).then_some(p)
+    };
+    let faint = color.gamma_multiply(0.8);
+    let mut strip = vec![];
+    for frame in motion_path_sample_times(from, to, ectx.comp.frame_duration()) {
+        match point(value_at(frame)) {
+            Some(p) => {
+                painter.circle_filled(p, 1.2, faint);
+                strip.push(p);
+            }
+            None if strip.len() >= 2 => {
+                painter.add(egui::Shape::line(std::mem::take(&mut strip), Stroke::new(1.0, faint)));
+            }
+            None => strip.clear(),
+        }
+    }
+    if strip.len() >= 2 {
+        painter.add(egui::Shape::line(strip, Stroke::new(1.0, faint)));
+    }
+    for (i, &time) in keys.iter().enumerate() {
+        if time < from || time > to {
+            continue;
+        }
+        let key = position.keys.get(i).filter(|_| separate.is_none());
+        let v = key.map_or_else(|| value_at(time), |key| key.value.as_vec3());
+        if let Some(p) = point(v) {
+            let rect = Rect::from_center_size(p, vec2(7.0, 7.0));
+            let color = if key.is_some_and(|key| key.muted) { color.gamma_multiply(0.35) } else { color };
+            painter.rect_filled(rect, 0.0, Color32::from_black_alpha(140));
+            painter.rect_stroke(rect, 0.0, Stroke::new(1.0, color), StrokeKind::Inside);
+            app.auto.add(&format!("viewer.motionPath.{}.{i}", layer.id.0), rect, crate::i18n::tr("Position keyframe"));
+        }
+    }
+}
+
 /// The `egui::Id` under which the free-transform target (layer and mask or path id) is stored.
 fn ft_id() -> egui::Id {
     egui::Id::unique("viewer-free-transform")
@@ -769,6 +853,20 @@ pub(crate) fn update(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_3d_motion_path_samples_reach_the_last_key_within_the_budget() {
+        let frame = Tick::from_rational(1, 1, 60);
+        let from = Tick::from_seconds_f64(-0.25);
+        let to = from + Tick::from_seconds_f64(600.0);
+        let samples: Vec<_> = motion_path_sample_times(from, to, frame).collect();
+        assert_eq!((samples.first(), samples.last()), (Some(&from), Some(&to)));
+        assert!(samples.len() <= MAX_3D_MOTION_SAMPLES);
+        assert!(samples.windows(2).all(|pair| pair[0] < pair[1]));
+
+        let to = from + frame + frame + Tick(1);
+        assert_eq!(motion_path_sample_times(from, to, frame).collect::<Vec<_>>(), [from, from + frame, from + frame + frame, to]);
+    }
 
     fn scalar_prop(uid: u64, keys: &[(i64, f64)]) -> Property {
         use effectcraft_engine::keyframe::{Keyframe, Value};

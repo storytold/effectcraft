@@ -60,7 +60,7 @@ impl Pipe {
 
     /// The space whose curve encodes working-space pixels (unmanaged: the Working Gamma's, sRGB
     /// at 2.2 and Rec. 709's pure 2.4 power curve at 2.4).
-    fn curve(&self) -> ColorSpace {
+    pub(crate) fn curve(&self) -> ColorSpace {
         self.space.unwrap_or(if self.gamma24 { ColorSpace::Rec709 } else { ColorSpace::Srgb })
     }
 

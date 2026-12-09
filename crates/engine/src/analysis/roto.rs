@@ -195,6 +195,20 @@ fn guard_of(g: &PropGroup) -> String {
     if is_object_matte(g) { om_prompt(g) } else { str_of(g, fx::STROKES) }
 }
 
+/// A span edit changes which frames the effect covers. The regular job guard still compares
+/// that span, but the edit itself only schedules propagation when the strokes or base changed.
+fn segmentation_changed(old: &PropGroup, new: &PropGroup) -> bool {
+    if guard_of(old) == guard_of(new) {
+        return false;
+    }
+    if is_object_matte(new) {
+        return true;
+    }
+    let before = fx::data(&params_static(old));
+    let after = fx::data(&params_static(new));
+    before.base != after.base || before.strokes != after.strokes
+}
+
 pub(crate) fn str_of(g: &PropGroup, m: &str) -> String {
     match g.get(m).map(|p| &p.value) {
         Some(Value::Str(s)) => s.clone(),
@@ -357,7 +371,7 @@ pub(crate) fn sync(before: &Project, after: &mut Project) -> Vec<(ItemId, LayerI
                 if !saved_input_matches(after, *cid, l, g.uid, &saved_key) {
                     set.push((*cid, l.id, g.uid, key));
                     todo.push((*cid, l.id, g.uid));
-                } else if old.is_none_or(|o| guard_of(o) != guard_of(g)) {
+                } else if old.is_none_or(|o| segmentation_changed(o, g)) {
                     todo.push((*cid, l.id, g.uid));
                 }
             }

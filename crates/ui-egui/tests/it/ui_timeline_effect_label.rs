@@ -25,6 +25,26 @@ fn harness() -> (Harness<'static, EffectcraftApp>, u64, u64) {
     (h, layer, fx)
 }
 
+#[test]
+fn the_timeline_effect_reset_restores_the_named_effect() {
+    use egui::accesskit::Role;
+    use egui_kittest::kittest::Queryable;
+
+    let (mut h, layer, _) = harness();
+    let path = "effects/#1/blurriness";
+    let amount =
+        |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layer(LayerId(layer)).unwrap().props.prop(path).unwrap().value.as_f64();
+    let default = amount(&h);
+    h.state_mut().session.prefs.general.language = "en".into();
+    h.state_mut().session.execute("prop.set", json!({"layer": layer, "path": path, "value": default + 21.0})).unwrap();
+    h.run_steps(3);
+    assert_ne!(amount(&h), default);
+
+    h.get_by_role_and_label(Role::Button, "Reset Gaussian Blur").click();
+    h.run_steps(3);
+    assert_eq!(amount(&h), default);
+}
+
 /// The label bar appears on the effect's row once the effect has a label, carries the label's
 /// name for agents, and goes away when the label is cleared.
 #[test]
@@ -74,4 +94,23 @@ fn unavailable_effect_is_marked_in_timeline_and_effect_controls() {
     h.state_mut().show_panel(PanelKind::EffectControls);
     h.run_steps(3);
     assert_warning(&h, &format!("effectControls.effect.{fx}.missing"));
+}
+
+#[test]
+fn the_effect_row_toggle_reports_off_and_can_be_reenabled_from_the_keyboard() {
+    use egui::accesskit::{Role, Toggled};
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    let (mut h, layer, fx) = harness();
+    h.state_mut().session.execute("effect.toggle", json!({"layer": layer, "effect": fx})).unwrap();
+    h.run_steps(3);
+
+    let name = "Effect: Gaussian Blur";
+    let node = h.get_by_role_and_label(Role::CheckBox, name);
+    assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False));
+    node.focus();
+    h.run_steps(3);
+    crate::support::key(&mut h, egui::Key::Enter, egui::Modifiers::NONE);
+    h.run_steps(3);
+    assert_eq!(h.get_by_role_and_label(Role::CheckBox, name).accesskit_node().toggled(), Some(Toggled::True));
 }

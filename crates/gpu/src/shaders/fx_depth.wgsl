@@ -215,7 +215,8 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 o = vec4<f32>(px.x * (1.0 - 0.5 * m) + 0.5 * m * px.w, px.y * (1.0 - 0.5 * m) + 0.5 * m * px.w, px.z * (1.0 - 0.5 * m), px.w);
             }
         }
-        // EXtractoR. u[0] = (op, unmult, clip); u[1] = per-channel source (0..3 own, 4 aux, 5 default);
+        // EXtractoR. u[0] = (op, unmult, clip, auxiliary RGB transfer curve);
+        // u[1] = per-channel source (0..3 own, 4 aux, 5 default); u[2] = source is linear color;
         // f[0] = (black, white).
         case 8u: {
             let s = fxd_unpremul(px);
@@ -245,6 +246,13 @@ fn fxd_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             var c = v.xyz;
             if (P.u[0].y != 0u && al > 1e-6) {
                 c = v.xyz / al;
+            }
+            if (P.u[0].w != 0u) {
+                for (var k = 0; k < 3; k++) {
+                    if (P.u[2][k] != 0u) {
+                        c[k] = curve_encode(P.u[0].w, c[k]);
+                    }
+                }
             }
             o = vec4<f32>(c * al, al);
         }

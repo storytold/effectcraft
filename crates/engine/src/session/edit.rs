@@ -270,7 +270,7 @@ impl Session {
         self.aux_footage = None;
         self.aux_needs = None;
         self.history = History::default();
-        self.state = EditorState { snapping: true, view_layout: 1, ..Default::default() };
+        self.state = EditorState { view_layout: 1, ..Default::default() };
         self.path = path;
         // The stamp is installed by the caller that actually read the file (file.open), from
         // the stamp observed with those bytes. New/demo projects have no file stamp.
@@ -307,11 +307,12 @@ impl Session {
 pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     let mut lost = vec![];
     let to_effect_space = p.schema < effectcraft_project::SCHEMA_EFFECT_SPACE;
-    // Effect bounds per layer: (size, top-left in layer coordinates).
+    // Schema-1 points used the source domain. Keep that historical origin independent of
+    // the current renderer's composition-space policy for effected shapes.
     let mut bounds = std::collections::HashMap::new();
     for (cid, c) in p.comps() {
         for l in &c.layers {
-            bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l));
+            bounds.insert((*cid, l.id), effectcraft_render::source_effect_bounds(p, c, l));
         }
     }
     let mut next = p.next_id;
