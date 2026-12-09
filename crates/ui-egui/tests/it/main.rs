@@ -7,6 +7,7 @@ mod roto_model_guard;
 mod shared_docking_ui;
 mod support;
 mod ui_3d;
+mod ui_about_resize;
 mod ui_accessibility;
 mod ui_accessibility_audit;
 mod ui_agent_audit;
