@@ -352,13 +352,17 @@ fn is_placed_page_path(path: &str) -> bool {
 
 /// The Photoshop layer a footage item shows (#3087): at its own bounds when the item is as big
 /// as they are (Retain Layer Sizes), else on the document. A layer without pixels (an adjustment
-/// layer) keeps the merged image and is reported. So is a layer as big as the document but not at
-/// its corner (the item's size fits both framings; its bounds are used), and an item as big as
-/// neither (the document is used).
+/// layer) keeps the merged image for the standalone footage item. The composition layer's
+/// effects are imported separately. A layer as big as the document but not at its corner uses its
+/// bounds, and an item as big as neither uses the document. These fallbacks are reported.
 fn source_layer(f: &crate::Footage, name: &str, col: &mut Collector) -> Option<SourceLayer> {
     let l = f.psd_layer.as_ref()?;
     let Some(size) = l.size() else {
-        col.lose(LossCategory::UnsupportedItems, format!("footage '{name}': a Photoshop layer without pixels (an adjustment layer), the merged image used"));
+        col.lose_with(LossCategory::UnsupportedItems, || {
+            format!(
+                "footage '{name}': the standalone footage uses the merged Photoshop image because this layer has no pixels. Any unsupported composition effects are reported separately"
+            )
+        });
         return None;
     };
     let layer_size = size == (f.width, f.height);
