@@ -94,9 +94,10 @@ on pull requests). A pull request that changes no library crate runs `--affected
 more), so it runs the same affected tests split over four `test <k>/4` legs. A full gate (pushes to
 main, the nightly run, a manual `workflow_dispatch` run, a merge-train `integration-*` branch
 ([`ci-runbook.md`](ci-runbook.md)), the `full-ci` label, or a pull request that changes one of the
-workspace-wide inputs below) runs every test on six `test <k>/6` legs: shards 1-5 split the nextest tests by name
-hash, shard 6 runs the GPU library suite, the translation report and the doctests. Each leg runs
-`--tests --shard K/N` (below), and `gate (<os>)` passes only when every leg did. ci.yml picks the
+workspace-wide inputs below) builds its tests once and runs them on six `test <k>/6` legs: a
+`build (<os>)` job runs `cargo xtask ci --archive` and then `--after-archive` (the GPU library suite,
+the translation report and the doctests, from the same build), and each leg runs `--tests --shard K/6`
+from the archive (below). `gate (<os>)` passes only when the build job and every leg did. ci.yml picks the
 full gate from `FULL_CI_PATHS` in `xtask/src/affected.rs` plus each workspace member's `Cargo.toml`;
 the test `ci_full_gate_paths_match_full_ci_paths` keeps them equal.
 
@@ -141,6 +142,19 @@ on exactly one leg. It needs nextest: without it a shard fails, even for a chang
 tests, and so does its dry run, with the same error. `cargo xtask ci --affected --tests --shard 2/4
 --dry-run` shows one leg's commands, also when the change runs the full CI.
 
+A full gate's legs build nothing: they run from a nextest archive. `cargo xtask ci --archive` builds
+the whole workspace's lib, bin and integration tests, as a test leg would, into the archive at
+`NEXTEST_ARCHIVE_FILE` (`cargo nextest archive`; gate.yml's `archive-command`, on the `build (<os>)`
+job). A leg with `NEXTEST_ARCHIVE_FILE` set and `--shard K/N` runs `cargo nextest run --archive-file …
+--workspace-remap .` with `--partition hash:K/N` on every leg, the GPU suite's too, and nothing else.
+`cargo xtask ci --after-archive` (also with `--affected`) runs the rest once on the build job, from
+the build the archive came from: the GPU library suite, the translation report and the doctests, then
+red-check. `--archive` takes no `--affected`: the legs filter the archive, so it holds every test.
+The build job adds one hop to the wall time (the legs start after the whole build job, ~3-5 min on
+a full gate), and saves about half of a full gate's runner minutes, since the tests build once instead
+of on six legs. A pull request's four legs, which mostly relink what main cached, keep building their
+own: there the hop would cost more than it saves.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -165,8 +179,9 @@ for a stale cached crate, so a failure that shows only there may be one.
 On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, and the test gate
 appends Cargo's JSON messages for every build that leg runs to that file (xtask and the tests; on
 a leg that runs them, also the GPU and translation binaries' lookups and the doctests), so
-actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
-1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
+actions/cache-trim saves only the units this build used. On a full gate the saving leg is the
+build job, which records the archive's build and, after it, the GPU and translation binaries'
+lookups and the doctests.
 
 ## A bug fix's test fails without the fix
 
@@ -207,7 +222,8 @@ pruned and replaced by the next run.
 In CI, ci.yml sets `RED_CHECK=true` on a pull request labelled `bug` or titled `fix(…)`, `fix:` or
 `fix!:`, unless a maintainer added `red-check-exempt` (a fix whose test cannot fail on the base, such
 as a race forced N/N). `cargo xtask ci --affected` then runs red-check against its own base after the
-tests, with `--share-target`, on the unsharded test leg or on leg 1 of a sharded gate. Only "not
+tests, with `--share-target`, on the unsharded test leg, on leg 1 of a sharded gate, or on the
+build job when the legs run from an archive (they have no build directory). Only "not
 proven" fails the gate; "inconclusive" and a check that could not run pass with a warning
 annotation giving the reason. Adding or removing either label re-runs the gate; a run with the
 `full-ci` label does not run red-check.

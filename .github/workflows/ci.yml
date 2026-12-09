@@ -1,7 +1,7 @@
 name: CI
 
 # Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
-# main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`,
+# main runs `cargo xtask ci`, its tests built once and run on six shards; a pull request runs `cargo xtask ci --affected`,
 # its tests on four shards when it changes a library crate and on one leg otherwise, unless it is
 # labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
 # keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
@@ -83,19 +83,42 @@ jobs:
       # Other runs split the same tests over `test <k>/<N>` legs: six for a full gate (and for AutoCraft's
       # merge-train cars, `integration-*` branches, which run everything: docs/ci-runbook.md), four for a pull
       # request that changes a library crate (~900-1,700 tests and ~250-340 CPU-s a leg; single ui-egui
-      # tests of 50-77 s bound what more legs would gain). Each leg restores the rolling workspace
-      # cache, builds the whole test set (only what the change reaches) and runs its share
-      # (`cargo xtask ci --tests --shard K/N`, docs/testing.md): nextest splits its tests (the affected
-      # packages' on a pull request) by name hash, and when the effectcraft-gpu library suite runs, the
-      # last leg runs it in one process with the translation report and the doctests; otherwise every
-      # leg runs a nextest share and the last also the rest. `gate (<os>)` passes only when every leg
-      # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
-      # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
-      # the GPU tests instead of skipping them.
+      # tests of 50-77 s bound what more legs would gain). `gate (<os>)` passes only when every leg did.
+      # The legs set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails the
+      # GPU tests instead of skipping them.
+      #
+      # A full gate builds its tests once: a `build (<os>)` job archives the whole workspace's tests
+      # (`cargo xtask ci --archive`, a nextest archive), then runs the tests outside nextest from the
+      # same build (`--after-archive`: the effectcraft-gpu library suite in one process, the translation
+      # report, the doctests, and red-check on a bug fix's pull request). Each of the six legs downloads
+      # the archive, builds nothing and runs `hash:K/6` of the nextest tests. The build job saves the
+      # cache on main, with the build units xtask records (CRAFT_CACHE_UNITS). That halves a full gate's
+      # runner minutes (~47 against ~89) and builds the nightly's cold tree once instead of six times,
+      # for a few minutes more wall time: the shards start after the whole build job.
+      #
+      # A pull request's four legs each restore the rolling workspace cache, build the affected test set
+      # (mostly a relink of what main cached) and run their share (`cargo xtask ci --tests --shard K/N`,
+      # docs/testing.md): nextest splits the affected packages' tests by name hash, and when the
+      # effectcraft-gpu library suite runs, the last leg runs it in one process with the translation
+      # report and the doctests; otherwise every leg runs a nextest share and the last also the rest.
+      # There an archive would add its hop to the wall time and save little.
+      #
+      # `archive-command` and `after-archive-command` are set exactly when test-shards is 6: keep the
+      # three conditions the same.
       test-shards: >-
         ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
         || needs.full-gate.outputs.matched != 'false') && 6
         || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
+      archive-command: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false') && 'cargo xtask ci --archive' || '' }}
+      after-archive-command: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false')
+        && ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        && 'export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" && git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --after-archive --base HEAD^1'
+        || 'export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" && cargo xtask ci --after-archive')
+        || '' }}
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
         ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))

@@ -331,7 +331,7 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
     pkgs.iter().filter(|p| plan.affected.contains(&p.name)).fold((false, false), |(lib, docs), p| (lib || p.has_lib, docs || p.has_doctests))
 }
 
-fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) -> Vec<Step> {
+fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>, archive_file: Option<std::path::PathBuf>, part: crate::Part) -> Vec<Step> {
     let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None, shows: Ok(vec![]) }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
@@ -354,8 +354,21 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) 
             has_lib,
             doctests,
             shard,
+            archive_file,
         };
-        v.push(Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows: tests.describe(), check: Some(Box::new(move || tests.run())) });
+        // On the build job of a gate whose shards run from an archive, the tests outside nextest's.
+        let step = if part == crate::Part::AfterArchive {
+            Step {
+                label: format!("tests ({n})"),
+                leg: Leg::Tests,
+                cmd: None,
+                shows: Ok(tests.describe_rest()),
+                check: Some(Box::new(move || tests.after_archive())),
+            }
+        } else {
+            Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows: tests.describe(), check: Some(Box::new(move || tests.run())) }
+        };
+        v.push(step);
     }
     v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))), shows: Ok(vec![]) });
     v.push(Step {
@@ -398,9 +411,10 @@ fn summary(times: &[(String, Duration, bool)]) {
 }
 
 /// Whether this leg runs red-check (`RED_CHECK=true`): an unsharded leg does, and of a sharded gate's
-/// legs (`--shard K/N`) only the first, so only one of them builds the base tree.
-fn red_check_leg(shard: Option<crate::Shard>) -> bool {
-    shard.is_none_or(|s| s.k == 1)
+/// legs (`--shard K/N`) only the first, so only one of them builds the base tree. When the shards run
+/// from a nextest archive they have no build directory, and the build job runs it (`--after-archive`).
+fn red_check_leg(shard: Option<crate::Shard>, archive: bool) -> bool {
+    !archive && shard.is_none_or(|s| s.k == 1)
 }
 
 pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate::Shard>) -> Result<(), String> {
@@ -416,7 +430,9 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     let (sha, why) = base(root, rev)?;
     // A bug fix's pull request (ci.yml): its new tests must fail without the fix.
     let red_check = std::env::var("RED_CHECK").is_ok_and(|v| matches!(v.trim(), "true" | "1")) && part.runs(Leg::Tests);
-    let red_leg = red_check_leg(shard);
+    let archive_file = crate::shard_archive(shard);
+    let archive = archive_file.is_some();
+    let red_leg = red_check_leg(shard, archive);
     if red_check && red_leg {
         crate::red_check::set_gate_base(&sha);
     }
@@ -427,14 +443,25 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     let short_sha = sha.get(..9).unwrap_or(&sha);
     println!("ci --affected: base {short_sha} ({why}), {} changed file(s)", files.len());
     if red_check {
-        println!("  red-check: {}", if red_leg { "after the tests" } else { "on the first test leg, not this one" });
+        println!(
+            "  red-check: {}",
+            if red_leg {
+                "after the tests"
+            } else if archive {
+                "on the build job, not this one"
+            } else {
+                "on the first test leg, not this one"
+            }
+        );
     }
     if let Some(reason) = &plan.full {
         println!("  full CI: {reason}");
         if dry {
             // The full run's test commands, for this leg when sharded.
             if part.runs(Leg::Tests) {
-                for line in crate::tests_plan(shard).describe()? {
+                let full = crate::tests_plan(shard);
+                let lines = if part == crate::Part::AfterArchive { full.describe_rest() } else { full.describe()? };
+                for line in lines {
                     println!("    tests: {line}");
                 }
             }
@@ -450,7 +477,7 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     if !plan.unmapped.is_empty() {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
-    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest(), shard).into_iter().filter(|s| part.runs(s.leg)).collect();
+    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest(), shard, archive_file, part).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
     // Only a part that runs lint steps would have run the assets check.
     let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
@@ -532,10 +559,12 @@ mod tests {
 
     #[test]
     fn red_check_runs_on_an_unsharded_leg_or_the_first_shard_only() {
-        let leg = |k, n| red_check_leg(Some(crate::Shard { k, n }));
-        assert!(red_check_leg(None));
+        let leg = |k, n| red_check_leg(Some(crate::Shard { k, n }), false);
+        assert!(red_check_leg(None, false));
         assert!(leg(1, 1) && leg(1, 4));
         assert!(!leg(2, 4) && !leg(4, 4));
+        // Shards that run from an archive have no build directory: the build job runs it.
+        assert!(!red_check_leg(Some(crate::Shard { k: 1, n: 6 }), true));
     }
 
     #[test]
@@ -812,7 +841,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     fn test_plan(packages: &[&str], dirs: &[&str], nextest: bool, has_lib: bool) -> crate::TestPlan {
-        crate::TestPlan { packages: files(packages), dirs: files(dirs), nextest, has_lib, doctests: true, shard: None }
+        crate::TestPlan { packages: files(packages), dirs: files(dirs), nextest, has_lib, doctests: true, shard: None, archive_file: None }
     }
 
     fn args_of(c: &Command) -> Vec<String> {
@@ -889,6 +918,66 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     #[test]
+    fn archive_shards_run_their_hash_share_from_the_archive_and_the_build_job_runs_the_rest() {
+        let archive = std::path::PathBuf::from("/tmp/gate-archive/nextest-archive.tar.zst");
+        let leg = |packages: &[&str], k, n| {
+            let mut plan = test_plan(packages, &[], true, true);
+            plan.shard = Some(crate::Shard { k, n });
+            plan.archive_file = Some(archive.clone());
+            plan
+        };
+        // Every leg takes hash:K/N of the nextest tests, the GPU suite's leg too, and builds nothing.
+        for k in 1..=6 {
+            let plan = leg(&[], k, 6);
+            let args = args_of(&plan.test_command(false));
+            assert!(args.windows(2).any(|w| w == ["--archive-file", "/tmp/gate-archive/nextest-archive.tar.zst"]), "{args:?}");
+            assert!(args.windows(2).any(|w| w == ["--workspace-remap", "."]), "{args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "--partition" && w[1] == format!("hash:{k}/6")), "{args:?}");
+            assert!(args.windows(2).any(|w| w[0] == "-E" && w[1] == "not package(effectcraft-gpu)"), "{args:?}");
+            for build in ["--workspace", "--lib", "--bins", "--tests", "--cargo-message-format"] {
+                assert!(!args.iter().any(|a| a == build), "{build} in {args:?}");
+            }
+            // a share of the whole workspace's tests is never empty, so an empty one fails
+            assert!(!args.iter().any(|a| a == "--no-tests=pass"), "{args:?}");
+            let shows = plan.describe().unwrap();
+            assert_eq!(shows.len(), 1, "{shows:?}");
+        }
+        // A package selection's share can be empty.
+        let args = args_of(&leg(&["effectcraft-engine"], 2, 4).test_command(false));
+        assert!(args.iter().any(|a| a == "--no-tests=pass") && args.iter().any(|a| a.contains("package(=effectcraft-engine)")), "{args:?}");
+        // The build job archives what the legs would have built, and runs the rest.
+        let build_job = test_plan(&[], &[], true, true);
+        let args = args_of(&build_job.archive_command(&archive, true));
+        assert_eq!(args[..4], ["nextest", "archive", "--archive-file", "/tmp/gate-archive/nextest-archive.tar.zst"]);
+        for build in ["--workspace", "--lib", "--bins", "--tests", "--cargo-message-format"] {
+            assert!(args.iter().any(|a| a == build), "{build} not in {args:?}");
+        }
+        let rest = build_job.describe_rest().join("\n");
+        for part in ["effectcraft-gpu lib", "missing_translations_report", "--doc"] {
+            assert!(rest.contains(part), "{rest}");
+        }
+        // --affected --after-archive: the tests step runs only the rest.
+        let p = ws();
+        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None, None, crate::Part::AfterArchive);
+        let shows = s.iter().find(|s| s.label.starts_with("tests")).unwrap().shows.clone().unwrap().join("\n");
+        assert!(!shows.contains("nextest") && shows.contains("missing_translations_report") && shows.contains("--doc"), "{shows}");
+    }
+
+    #[test]
+    fn archive_parts_are_one_of_the_ci_parts() {
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+        assert_eq!(crate::Part::from_args(&args(&["--archive"])), Ok(crate::Part::Archive));
+        assert_eq!(crate::Part::from_args(&args(&["--after-archive", "--affected"])), Ok(crate::Part::AfterArchive));
+        for both in [["--archive", "--tests"], ["--lint", "--after-archive"], ["--archive", "--after-archive"], ["--lint", "--tests"]] {
+            assert!(crate::Part::from_args(&args(&both)).is_err(), "{both:?}");
+        }
+        // the build job runs the audio backend check and the tests, never the lint checks
+        for part in [crate::Part::Archive, crate::Part::AfterArchive] {
+            assert!(part.runs(Leg::Tests) && part.runs(Leg::Both) && !part.runs(Leg::Lint));
+        }
+    }
+
+    #[test]
     fn a_shard_without_nextest_fails_the_dry_run_with_the_run_error() {
         let mut shard_plan = test_plan(&["effectcraft-engine", "effectcraft-ui-egui"], &[], false, true);
         shard_plan.shard = Some(crate::Shard { k: 1, n: 2 });
@@ -897,7 +986,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         assert_eq!(shard_plan.describe(), Err(run_error.clone()));
         // The --affected dry run shows the tests step's error, not an unsplit cargo test command.
         let p = ws();
-        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, Some(crate::Shard { k: 1, n: 2 }));
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, Some(crate::Shard { k: 1, n: 2 }), None, crate::Part::Tests);
         let tests = s.iter().find(|s| s.label.starts_with("tests")).unwrap();
         assert_eq!(tests.shows, Err(run_error));
     }
@@ -1030,9 +1119,12 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None)), ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]);
+        assert_eq!(
+            labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None, None, crate::Part::All)),
+            ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]
+        );
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
-        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None);
+        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None, None, crate::Part::All);
         assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "test-binaries", "wasm (1)"]);
         let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
@@ -1051,7 +1143,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         assert!(shows.contains("missing_translations_report"), "{shows}");
         assert!(shows.contains("test --workspace --doc --no-fail-fast -- apps/effectcraft/ apps/effectcraft-cli/ crates/ui-egui/"), "{shows}");
         // without nextest: one cargo test step; an asset change adds the assets check
-        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, None);
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, None, None, crate::Part::All);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
         // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
         let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();

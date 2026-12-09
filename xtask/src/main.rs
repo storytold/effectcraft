@@ -24,6 +24,10 @@
 //!   `RED_CHECK=true` (ci.yml sets it on a bug fix's pull request) the first test leg then runs
 //!   `red-check` against REV.
 //! - `ci --tests --shard K/N` (or `--shard=K/N`): one of N test legs' share of the tests (docs/testing.md).
+//!   With `NEXTEST_ARCHIVE_FILE` set, the leg runs its share from that nextest archive instead of building.
+//! - `ci --archive`: build the workspace's tests once into the nextest archive at `NEXTEST_ARCHIVE_FILE`,
+//!   which the shard legs run; `ci --after-archive [--affected …]`: the tests outside nextest (the GPU
+//!   suite, the translation report, the doctests) and red-check, on the build job that wrote the archive.
 //! - `red-check [--base REV] [--dry-run] [--share-target]`: a bug fix's new or changed tests fail on the base tree
 //!   with the fix left out; exits 0 proven or skipped, 1 not proven, 2 inconclusive, 3 on an error
 //!   (`red_check.rs`, docs/testing.md).
@@ -528,7 +532,14 @@ fn tests(shard: Option<Shard>) -> Result<(), String> {
 
 /// The whole workspace's tests, as `ci` runs them.
 fn tests_plan(shard: Option<Shard>) -> TestPlan {
-    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard }
+    TestPlan { packages: vec![], dirs: vec![], nextest: has_nextest(), has_lib: true, doctests: true, shard, archive_file: shard_archive(shard) }
+}
+
+/// The nextest archive a shard leg runs its share from: `NEXTEST_ARCHIVE_FILE`, which gate.yml sets
+/// on the shard legs when the build job archived the tests (and on the build job itself, which is
+/// no shard, so it never runs from it).
+pub fn shard_archive(shard: Option<Shard>) -> Option<std::path::PathBuf> {
+    shard.and_then(|_| std::env::var_os("NEXTEST_ARCHIVE_FILE").filter(|v| !v.is_empty()).map(std::path::PathBuf::from))
 }
 
 pub fn has_nextest() -> bool {
@@ -554,6 +565,9 @@ pub struct TestPlan {
     pub doctests: bool,
     /// The share of the tests this leg runs, when CI splits them over several legs.
     pub shard: Option<Shard>,
+    /// With a shard: the nextest archive the build job wrote (`ci --archive`). The leg builds
+    /// nothing and runs only its nextest share; the build job runs the rest (`ci --after-archive`).
+    pub archive_file: Option<std::path::PathBuf>,
 }
 
 /// `--shard K/N` (or `--shard=K/N`): leg K of N that together run one gate's tests. Nextest splits
@@ -562,7 +576,8 @@ pub struct TestPlan {
 /// legs 1 to N-1 instead, `hash:K/(N-1)`, so leg N runs no nextest tests. Without the GPU suite every
 /// leg runs a nextest share, and leg N also runs the rest. With N=1 the one leg runs everything, as an
 /// unsharded gate does (`hash:1/1` is every nextest test). Every leg works out the same split from the
-/// same plan, so any N gives each test to exactly one leg.
+/// same plan, so any N gives each test to exactly one leg. A leg that runs from a nextest archive
+/// runs only `hash:K/N` of the nextest tests: the build job runs the rest once.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Shard {
     /// 1..=n
@@ -624,14 +639,14 @@ impl TestPlan {
     fn nextest_share(&self) -> Option<Option<String>> {
         match self.shard {
             None => Some(None),
-            Some(s) => s.partition(self.gpu_suite()).map(Some),
+            Some(s) => s.partition(self.gpu_suite() && self.archive_file.is_none()).map(Some),
         }
     }
 
     /// Whether this leg runs the tests outside nextest's: the GPU suite, the translation report and
-    /// the doctests.
+    /// the doctests. An archive's shards never do: the build job runs them (`ci --after-archive`).
     fn runs_rest(&self) -> bool {
-        self.shard.is_none_or(|s| s.k == s.n)
+        self.archive_file.is_none() && self.shard.is_none_or(|s| s.k == s.n)
     }
 
     /// `--workspace`, unless `cargo test` runs a package selection.
@@ -664,6 +679,14 @@ impl TestPlan {
             if !self.packages.is_empty() {
                 c.arg("--no-tests=pass");
             }
+            // The archive holds the built tests: nextest takes no build options with it.
+            if let Some(archive) = &self.archive_file {
+                c.arg("--archive-file").arg(archive).args(["--workspace-remap", ".", "--no-fail-fast", "-E", &self.filter()]);
+                if let Some(Some(p)) = self.nextest_share() {
+                    c.args(["--partition", &p]);
+                }
+                return c;
+            }
         } else {
             c.arg("test");
         }
@@ -680,6 +703,17 @@ impl TestPlan {
             if let Some(Some(p)) = self.nextest_share() {
                 c.args(["--partition", &p]);
             }
+        }
+        c
+    }
+
+    /// `ci --archive`: builds the workspace's lib, bin and integration tests, as `test_command` does,
+    /// into a nextest archive for the shard legs.
+    pub fn archive_command(&self, archive: &std::path::Path, record: bool) -> Command {
+        let mut c = Command::new(env!("CARGO"));
+        c.args(["nextest", "archive", "--archive-file"]).arg(archive).args(self.build_selection()).args(["--lib", "--bins", "--tests"]);
+        if record {
+            c.args(["--cargo-message-format", JSON_MESSAGES]);
         }
         c
     }
@@ -707,9 +741,15 @@ impl TestPlan {
         if self.nextest_share().is_some() {
             v.push(shown(&self.test_command(false)));
         }
-        if !self.runs_rest() {
-            return Ok(v);
+        if self.runs_rest() {
+            v.extend(self.describe_rest());
         }
+        Ok(v)
+    }
+
+    /// The tests outside nextest's that `run_rest` runs, for a dry run.
+    pub fn describe_rest(&self) -> Vec<String> {
+        let mut v = vec![];
         let build = shown(Command::new(env!("CARGO")).arg("test").args(self.build_selection()).args(["--lib", "--bins", "--tests", "--no-run"]));
         if self.gpu_suite() {
             v.push(format!("effectcraft-gpu lib test binary from `{build}`, in one process"));
@@ -720,7 +760,7 @@ impl TestPlan {
         if self.doctests {
             v.push(shown(&self.doctest_command(false)));
         }
-        Ok(v)
+        v
     }
 
     /// A shard needs nextest, which splits the tests; `cargo test` cannot, so every leg would run them all.
@@ -732,42 +772,34 @@ impl TestPlan {
         Ok(())
     }
 
-    fn run(&self) -> Result<(), String> {
-        self.check_shard()?;
-        if !self.nextest {
-            println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
-        }
+    /// The unit record of a leg that saves the cache, with `cargo xtask`'s own units in it: this
+    /// binary was built for the run, and the trim would drop units nobody recorded.
+    fn record() -> Option<std::path::PathBuf> {
         let record = unit_record();
         if let Some(r) = &record {
-            // `cargo xtask` built this binary; record its units too, or the trim drops them.
             let mut c = Command::new(env!("CARGO"));
             c.args(["build", "--quiet", "--package", "xtask", "--bins", "--message-format", JSON_MESSAGES]);
             if let Err(e) = run_recording(&mut c, r) {
                 eprintln!("ci: xtask's build units are not recorded: {e}");
             }
         }
+        record
+    }
+
+    fn run(&self) -> Result<(), String> {
+        self.check_shard()?;
+        if !self.nextest {
+            println!("cargo-nextest not found, running cargo test (install: cargo install cargo-nextest --locked)");
+        }
+        // An archive's shard builds nothing, so it has nothing to record.
+        let record = if self.archive_file.is_some() { None } else { Self::record() };
         let record = record.as_deref();
         let mut runs = vec![];
         if self.nextest_share().is_some() {
             runs.push(run_recorded(&mut self.test_command(record.is_some()), record));
         }
         if self.runs_rest() {
-            let selection = self.build_selection();
-            if self.gpu_suite() {
-                // GPU tests share one device, so reuse the selected build in one libtest process.
-                runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
-            }
-            // The always-passing report is #[ignore]d, so no test run runs it; it runs here, from the
-            // binary already built, with --nocapture so its output shows.
-            if self.includes("effectcraft-ui-egui") {
-                runs.push(
-                    lib_test_binary("effectcraft-ui-egui", &selection, record)
-                        .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
-                );
-            }
-            if self.doctests {
-                runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
-            }
+            runs.extend(self.run_rest(record));
         }
         // Last: its base tree builds in this target directory.
         if let Some(r) = red_check::gate() {
@@ -775,6 +807,53 @@ impl TestPlan {
         }
         let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
         if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+
+    /// `ci --archive`: the build job's test build, into the archive at `NEXTEST_ARCHIVE_FILE`.
+    fn archive(&self) -> Result<(), String> {
+        if !self.nextest {
+            return Err("--archive needs cargo-nextest (install: cargo install cargo-nextest --locked)".into());
+        }
+        let archive = std::env::var_os("NEXTEST_ARCHIVE_FILE")
+            .filter(|v| !v.is_empty())
+            .ok_or("--archive writes the archive NEXTEST_ARCHIVE_FILE names, and it is not set")?;
+        let record = Self::record();
+        run_recorded(&mut self.archive_command(std::path::Path::new(&archive), record.is_some()), record.as_deref())
+    }
+
+    /// `ci --after-archive`: on the build job, after the archive, the tests the shards leave out
+    /// (the GPU suite, the translation report, the doctests) from the same build, then red-check.
+    pub fn after_archive(&self) -> Result<(), String> {
+        // `ci --archive` recorded xtask's units on this job already.
+        let record = unit_record();
+        let mut runs = self.run_rest(record.as_deref());
+        if let Some(r) = red_check::gate() {
+            runs.push(r);
+        }
+        let failed: Vec<String> = runs.into_iter().filter_map(Result::err).collect();
+        if failed.is_empty() { Ok(()) } else { Err(failed.join("; ")) }
+    }
+
+    /// The tests outside nextest's: the GPU suite, the translation report and the doctests.
+    fn run_rest(&self, record: Option<&std::path::Path>) -> Vec<Result<(), String>> {
+        let mut runs = vec![];
+        let selection = self.build_selection();
+        if self.gpu_suite() {
+            // GPU tests share one device, so reuse the selected build in one libtest process.
+            runs.push(lib_test_binary("effectcraft-gpu", &selection, record).and_then(|mut c| run(&mut c)));
+        }
+        // The always-passing report is #[ignore]d, so no test run runs it; it runs here, from the
+        // binary already built, with --nocapture so its output shows.
+        if self.includes("effectcraft-ui-egui") {
+            runs.push(
+                lib_test_binary("effectcraft-ui-egui", &selection, record)
+                    .and_then(|mut c| run(c.args(["missing_translations_report", "--ignored", "--nocapture"]))),
+            );
+        }
+        if self.doctests {
+            runs.push(run_recorded(&mut self.doctest_command(record.is_some()), record));
+        }
+        runs
     }
 }
 
@@ -884,21 +963,26 @@ fn lib_test_binary(package: &str, selection: &[String], record: Option<&std::pat
 
 /// Which gate steps `cargo xtask ci` runs: `--lint` every check except running the tests (CI's
 /// `lint` leg; clippy still checks the test targets), `--tests` the tests (the `gate` leg), neither
-/// of them everything. Both run the audio backend check first.
+/// of them everything. `--archive` and `--after-archive` split the tests' build job when the shard
+/// legs run from a nextest archive: the build into the archive, then the tests outside nextest's.
+/// Each runs the audio backend check first.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Part {
     All,
     Lint,
     Tests,
+    Archive,
+    AfterArchive,
 }
 
 impl Part {
     pub fn from_args(args: &[String]) -> Result<Part, String> {
-        match (args.iter().any(|a| a == "--lint"), args.iter().any(|a| a == "--tests")) {
-            (true, true) => Err("ci: pass --lint or --tests, not both".into()),
-            (true, false) => Ok(Part::Lint),
-            (false, true) => Ok(Part::Tests),
-            (false, false) => Ok(Part::All),
+        let flags = [("--lint", Part::Lint), ("--tests", Part::Tests), ("--archive", Part::Archive), ("--after-archive", Part::AfterArchive)];
+        let given: Vec<Part> = flags.iter().filter(|(flag, _)| args.iter().any(|a| a == flag)).map(|(_, part)| *part).collect();
+        match given[..] {
+            [] => Ok(Part::All),
+            [part] => Ok(part),
+            _ => Err("ci: pass one of --lint, --tests, --archive and --after-archive".into()),
         }
     }
 
@@ -907,7 +991,7 @@ impl Part {
         match self {
             Part::All => true,
             Part::Lint => leg != Leg::Tests,
-            Part::Tests => leg != Leg::Lint,
+            Part::Tests | Part::Archive | Part::AfterArchive => leg != Leg::Lint,
         }
     }
 }
@@ -922,7 +1006,11 @@ pub enum Leg {
 
 /// Every stage runs even when an earlier one fails, so one run reports all the problems.
 fn ci(part: Part, shard: Option<Shard>) -> Result<(), String> {
-    let tests = move || tests(shard);
+    let tests = move || match part {
+        Part::Archive => tests_plan(None).archive(),
+        Part::AfterArchive => tests_plan(None).after_archive(),
+        _ => tests(shard),
+    };
     let stages: [(&str, Leg, &dyn Fn() -> Result<(), String>); 10] = [
         ("audio backend", Leg::Both, &audio_backend),
         ("fmt", Leg::Lint, &|| run(Command::new(env!("CARGO")).args(["fmt", "--check"]))),
@@ -961,6 +1049,10 @@ fn main() -> ExitCode {
             match (Part::from_args(&rest), Shard::from_args(&rest)) {
                 (Err(e), _) | (_, Err(e)) => Err(e),
                 (Ok(part), Ok(Some(_))) if part != Part::Tests => Err("ci: --shard splits the tests, so it needs --tests".into()),
+                // The shards filter the archive's tests, so it holds the whole workspace's, as main's cache does.
+                (Ok(Part::Archive), _) if rest.iter().any(|a| a == "--affected") => {
+                    Err("ci: --archive builds the whole workspace's tests, so it takes no --affected".into())
+                }
                 (Ok(part), Ok(shard)) if rest.iter().any(|a| a == "--affected") => affected::run(&root(), &rest, part, shard),
                 (Ok(part), Ok(shard)) => ci(part, shard),
             }
@@ -977,7 +1069,7 @@ fn main() -> ExitCode {
             let rest: Vec<String> = std::env::args().skip(2).collect();
             version::run(&root(), &rest.iter().map(String::as_str).collect::<Vec<_>>())
         }
-        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
+        _ => Err("usage: cargo xtask <layers|assets|test-binaries|pdf-deps|lock-patches|aep-corpus [--dir DIR]|wasm|web [--dev] [--serve PORT]|ico OUT.ico IN.png…|version [set X.Y.Z]|ci [--lint|--tests [--shard K/N|--shard=K/N]|--archive|--after-archive] [--affected [--base REV] [--dry-run]]|audio-backend|red-check [--base REV] [--dry-run] [--share-target]|bench [--bin CLI] [--quick] [--project F --comp C] [--compare OLD.jsonl] (--help)>".into()),
     };
     match r {
         Ok(()) => ExitCode::SUCCESS,
