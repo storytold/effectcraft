@@ -12,7 +12,9 @@ the way it does in After Effects, and every step is a command an agent can run t
   they also become layers there.
 - **The Media Browser** (Window ▸ Media Browser) browses folders and imports what you pick.
 
-Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`.
+Agents: `file.import {"paths": ["/shots/plate.mov", "/shots/logo.psd"]}`. `mediaBrowser.list
+{"path": "/shots", "collapseSequences": true}` lists a folder with each numbered run as one entry
+(`sequence`: its file count, first and last frame, missing frames and files).
 
 ## Image sequences
 
@@ -21,8 +23,14 @@ VFX plates, 3D renders and hand-drawn animation usually come as numbered stills:
 plays like a movie. Its name shows the range, for example `shot_[0001-0250].png`, and its type in
 the Project panel is *Image Sequence*.
 
-**File ▸ Import ▸ File…:** pick any one numbered file of the run. The *Import Image Sequence*
-dialog shows the run it found (and any missing frames) with these options:
+**File ▸ Import ▸ File…:** the desktop app's import file browser lists the folder with the
+sequence options under the file list. Tick **Collapse sequences** to see each numbered run as one
+entry with its frame range and number of files, for example `shot_[0001-0250].png`; pick one or
+several and each imports as its own sequence. Without it, pick any one numbered file of the run.
+The options below the list show the run it found (and any missing frames). **Import Folder**
+imports the picked folder, or the one shown. **System Dialog…** opens the system's file dialog
+for this import; Settings ▸ Import ▸ Use System File Dialog for Import does so every time, and
+the *Import Image Sequence* dialog then asks after the pick. The options:
 
 | Option | What it does |
 |---|---|

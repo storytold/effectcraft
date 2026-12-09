@@ -170,6 +170,8 @@ pub enum Dialog {
     GradientEditor,
     /// Delete a user template from Home? (`panels::templates`).
     DeleteTemplate,
+    /// File ▸ Import ▸ File… / Multiple Files…: the import file browser (`panels::import_dialog`).
+    ImportFile,
 }
 
 /// A non-blocking file dialog's answer for the command that asked (`menus::dialog_answered`).

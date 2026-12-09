@@ -19,11 +19,13 @@ You can also drop files or folders on the window. Files dropped on the Compositi
 
 ## Import an image sequence
 
-1. Choose **File ▸ Import ▸ File...** and pick any one numbered file of the run.
-2. In the **Import Image Sequence** dialog, check the run it found. It also lists missing frames.
-3. Tick the sequence option, which is named after the file type, for example **PNG Sequence**. When it is off, the files import as separate stills. It is off by default.
+1. Choose **File ▸ Import ▸ File...** and open the folder of the sequence.
+2. Tick **Collapse sequences** at the top. Each numbered run then shows as one entry with its frame range and number of files, for example `shot_[0001-0250].png`. Pick one, or several with Ctrl-click or Shift-click; each imports as its own sequence. Without it, pick any one numbered file of the run.
+3. Under the list, the sequence option is named after the file type, for example **PNG Sequence**. Picking a collapsed sequence ticks it. When it is off, the files import as separate stills. The run it found and its missing frames show next to it.
 4. Set **Frame rate (fps)**. The default comes from **Sequence Footage** on the Import page of the preferences (**Edit ▸ Preferences ▸ Import...**; on macOS: **EffectCraft ▸ Settings... ▸ Import...**), which is 30 fps.
-5. Confirm. The run arrives as one footage item named like `shot_[0001-0250].png`.
+5. Click **Import**. The run arrives as one footage item named like `shot_[0001-0250].png`.
+
+In the file list, the arrow keys move, Shift+arrow extends the selection, Enter opens a folder or imports, and Backspace goes up a folder. **System Dialog...** opens your system's file dialog instead. To use it every time, turn on **Use System File Dialog for Import** on the Import page of the preferences; numbered files then ask about the sequence in an **Import Image Sequence** dialog after you pick them.
 
 **Force alphabetical order** imports every image of that type in the folder in name order, whatever the numbering. Use it for files that are not numbered consistently.
 

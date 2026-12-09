@@ -1,0 +1,643 @@
+//! File ▸ Import ▸ File… and Multiple Files…: EffectCraft's import file browser (#4709, #4710).
+//!
+//! The system's file dialog can't carry options of our own, so numbered stills used to ask about
+//! the image sequence after the pick, in a second dialog. This browser lists the folder and has
+//! the sequence options under its file list, so the pick and the options are one step:
+//!
+//! - the places (Home, the drives, the Media Browser's favourites) on the left, the folder's
+//!   folders and importable files on the right, with their size and date;
+//! - Collapse Sequences (`import.collapseSequences`, remembered): each run of numbered stills is
+//!   one entry named with its frame range, `shot_[0500-0650].exr`, with its number of files;
+//!   several can be picked and each imports as its own sequence;
+//! - the `<format> Sequence` checkbox, Force Alphabetical Order and the frame rate (Settings ▸
+//!   Import ▸ Sequence Footage to start with). Picking a collapsed sequence ticks the checkbox;
+//!   a single numbered still leaves it as it was (off at first: the still imports as itself);
+//! - Import Folder imports the picked folder, or the one shown, with its runs as sequences;
+//!   System Dialog… opens the system's file dialog instead, for this import.
+//!
+//! Import runs the command as a pick in the system dialog does (`menus::import_picked`), with
+//! `sequence`, `alphabetical` and `frameRate` set, so nothing asks again. The desktop app turns
+//! the browser on ([`crate::Hooks::import_browser`]); Settings ▸ Import ▸ Use System File Dialog
+//! for Import turns it off.
+//!
+//! Keyboard: Tab moves between the controls; in the list the arrow keys move (Shift extends the
+//! selection), Ctrl+A (Cmd+A) picks every file, Enter opens a folder or imports, Backspace goes up
+//! a folder; Esc cancels. Automation ids: `importDialog.up`, `importDialog.path`,
+//! `importDialog.collapse`, `importDialog.place.<n>`, `importDialog.row.<name>`,
+//! `importDialog.fileName`, `importDialog.sequence`, `importDialog.alphabetical`,
+//! `importDialog.frameRate`, `importDialog.system`, `importDialog.importFolder`,
+//! `importDialog.import`, `importDialog.cancel`.
+
+use effectcraft_engine::media_browser as mb;
+use egui::{Align2, Key, Rect, Sense, Stroke, pos2, vec2};
+use serde_json::{Value, json};
+
+use crate::i18n::tr;
+use crate::theme::Tokens;
+use crate::{Dialog, EffectcraftApp};
+
+/// A list row's height.
+const ROW_H: f32 = 22.0;
+
+/// The import file browser's state: the command it picks for, the folder, its listing and the
+/// options. The folder and the options are kept for the next import.
+#[derive(Clone, Debug, Default)]
+pub struct Draft {
+    /// `file.import` or `file.importMultiple`, and its parameters.
+    pub command: String,
+    pub params: Value,
+    /// The folder shown, and the path field's text.
+    pub folder: String,
+    pub folder_text: String,
+    /// The listing of `listed` (folder, collapsed), or why it failed.
+    rows: Vec<mb::Row>,
+    listed: Option<(String, bool)>,
+    error: Option<String>,
+    /// The picked rows, by their entry's path (a sequence row's first file).
+    pub selected: Vec<String>,
+    /// Where Shift-selection starts, and the row the keyboard is on.
+    anchor: Option<usize>,
+    cursor: Option<usize>,
+    /// Give this row the keyboard focus (and scroll to it) in the next frame.
+    focus_row: Option<usize>,
+    /// The list's scroll offset.
+    offset: f32,
+    /// The File Name field: what the selection shows there (`shown`), or a name or path typed.
+    pub file_name: String,
+    shown: String,
+    pub sequence: bool,
+    pub alphabetical: bool,
+    pub frame_rate: f64,
+    /// The selection can import as an image sequence.
+    can_sequence: bool,
+    /// The selection's file type (`EXR`), for the checkbox's name, and what its sequences hold.
+    ext: String,
+    note: String,
+    /// The next File ▸ Import uses the system dialog (System Dialog…).
+    system_once: bool,
+    /// Focus the list when the dialog opens.
+    focus_list: bool,
+}
+
+/// Open the browser for `id` (`file.import` or `file.importMultiple`) with `params`, where the host
+/// has one and Settings doesn't ask for the system dialog. Returns whether it opened.
+pub fn open(app: &mut EffectcraftApp, id: &str, params: &Value) -> bool {
+    if std::mem::take(&mut app.dialog_state.import.system_once) || !app.hooks.import_browser || app.session.prefs.import.system_file_dialog {
+        return false;
+    }
+    let Some(b) = app.session.media_browser() else { return false };
+    let fps = app.session.prefs.import.sequence_fps;
+    // The last folder, else the Media Browser's, else the project's, else home.
+    let start = (app.dialog_state.import.folder.clone(), app.session.state.media_browser.folder.clone(), app.session.path.as_deref().and_then(mb::parent));
+    let d = &mut app.dialog_state.import;
+    d.folder = match start {
+        (last, _, _) if !last.is_empty() => last,
+        (_, Some(browsed), _) => browsed,
+        (_, None, Some(project)) => project,
+        _ => b.home(),
+    };
+    d.folder_text = d.folder.clone();
+    d.command = id.to_string();
+    d.params = params.clone();
+    d.listed = None;
+    d.frame_rate = fps;
+    d.focus_list = true;
+    app.dialog = Some(Dialog::ImportFile);
+    true
+}
+
+/// List the folder again when it or Collapse Sequences changed; the selection starts empty.
+fn relist(d: &mut Draft, b: &dyn mb::Browser, services: &dyn effectcraft_engine::Services, collapse: bool) {
+    if d.listed.as_ref().is_some_and(|(f, c)| *f == d.folder && *c == collapse) {
+        return;
+    }
+    d.listed = Some((d.folder.clone(), collapse));
+    match b.list(&d.folder, true) {
+        Ok(entries) => {
+            d.rows = if collapse { mb::collapse(entries) } else { entries.into_iter().map(|e| mb::Row { files: vec![e.path.clone()], entry: e }).collect() };
+            d.error = None;
+        }
+        Err(e) => {
+            d.rows.clear();
+            d.error = Some(e);
+        }
+    }
+    d.selected.clear();
+    d.anchor = None;
+    d.cursor = None;
+    d.offset = 0.0;
+    selection_changed(d, services);
+}
+
+/// The picked files: a sequence row's every file, folders left out.
+fn picked_files(d: &Draft) -> Vec<String> {
+    d.rows.iter().filter(|r| !r.entry.is_dir && d.selected.contains(&r.entry.path)).flat_map(|r| r.files.iter().cloned()).collect()
+}
+
+/// After the selection changed: whether it can import as a sequence (picking a collapsed one ticks
+/// the checkbox), the checkbox's file type, what its sequences hold, and the File Name field.
+fn selection_changed(d: &mut Draft, services: &dyn effectcraft_engine::Services) {
+    use effectcraft_engine::sequence::{missing_report, sequences};
+    let rows: Vec<&mb::Row> = d.rows.iter().filter(|r| d.selected.contains(&r.entry.path)).collect();
+    let files = picked_files(d);
+    let runs = sequences(services, &files, false);
+    d.can_sequence = !runs.is_empty() || !sequences(services, &files, true).is_empty();
+    if rows.iter().any(|r| r.is_sequence()) {
+        d.sequence = true;
+    }
+    d.ext = files.first().and_then(|f| f.rsplit_once('.')).map(|(_, e)| e.to_ascii_uppercase()).unwrap_or_default();
+    d.note = runs
+        .iter()
+        .map(|files| {
+            let name = effectcraft_engine::project::sequence::sequence_name(files).unwrap_or_default();
+            let count = format!("{} {}", files.len(), tr("files"));
+            match missing_report(files) {
+                Some(gaps) => format!("{name}: {count}, {gaps}"),
+                None => format!("{name}: {count}"),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("; ");
+    d.shown = match rows.as_slice() {
+        [] => String::new(),
+        [one] => one.entry.name.clone(),
+        many => many.iter().map(|r| format!("\"{}\"", r.entry.name)).collect::<Vec<_>>().join(" "),
+    };
+    d.file_name = d.shown.clone();
+}
+
+/// What the user asked for in this frame.
+enum Act {
+    Go(String),
+    Up,
+    Open(usize),
+    Import,
+    ImportFolder,
+    System,
+    Cancel,
+    Collapse(bool),
+}
+
+/// `bytes` as people read it.
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut v = bytes as f64;
+    let mut unit = 0;
+    while v >= 1000.0 && unit + 1 < UNITS.len() {
+        v /= 1000.0;
+        unit += 1;
+    }
+    if unit == 0 { format!("{bytes} B") } else { format!("{v:.1} {}", UNITS[unit]) }
+}
+
+/// A date as `2026-12-09 14:03` (UTC).
+fn date_text(secs: Option<u64>) -> String {
+    secs.map(|s| mb::iso_date(s).chars().take(16).collect::<String>().replace('T', " ")).unwrap_or_default()
+}
+
+pub fn show(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
+    let Some(b) = app.session.media_browser() else {
+        app.dialog = None;
+        return;
+    };
+    let services = app.session.services.clone();
+    let collapse = app.session.prefs.import.collapse_sequences;
+    relist(&mut app.dialog_state.import, b.as_ref(), services.as_ref(), collapse);
+    let mut places = b.places();
+    places.extend(
+        app.session.state.media_browser.favorites.iter().map(|f| (std::path::Path::new(f).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| f.clone()), f.clone())),
+    );
+    let title = if app.dialog_state.import.command == "file.importMultiple" { "Import Multiple Files" } else { "Import File" };
+    let mut acts: Vec<Act> = vec![];
+    let mut regs: Vec<(String, Rect, String)> = vec![];
+    let mut selection_moved = false;
+    let d = &mut app.dialog_state.import;
+    super::dialogs::modal_fit(ctx, title, vec2(900.0, 620.0), t, |ui, height| {
+        let (mut body, body_h) = super::dialogs::above_footer(ui, height, |foot| {
+            // Bottom up: the buttons, the sequence options, the file name.
+            foot.horizontal(|ui| {
+                let system = ui.button(tr("System Dialog…"));
+                regs.push(("importDialog.system".into(), system.rect, "System Dialog…".into()));
+                if system.clicked() {
+                    acts.push(Act::System);
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let cancel = ui.button(tr("Cancel"));
+                    regs.push(("importDialog.cancel".into(), cancel.rect, "Cancel".into()));
+                    if cancel.clicked() {
+                        acts.push(Act::Cancel);
+                    }
+                    let can_import = !d.selected.is_empty() || !d.file_name.trim().is_empty();
+                    let import = ui.add_enabled(can_import, egui::Button::new(egui::RichText::new(tr("Import")).color(egui::Color32::WHITE)).fill(t.accent));
+                    regs.push(("importDialog.import".into(), import.rect, "Import".into()));
+                    if import.clicked() {
+                        acts.push(Act::Import);
+                    }
+                    let folder = ui.button(tr("Import Folder"));
+                    regs.push(("importDialog.importFolder".into(), folder.rect, "Import Folder".into()));
+                    if folder.clicked() {
+                        acts.push(Act::ImportFolder);
+                    }
+                });
+            });
+            foot.add_space(6.0);
+            if !d.note.is_empty() && d.sequence {
+                foot.label(egui::RichText::new(&d.note).color(t.text_dim));
+            }
+            foot.horizontal(|ui| {
+                let name = if d.ext.is_empty() { tr("Sequence").to_string() } else { format!("{} {}", d.ext, tr("Sequence")) };
+                let seq = ui.add_enabled(d.can_sequence, egui::Checkbox::new(&mut d.sequence, name.as_str()));
+                regs.push(("importDialog.sequence".into(), seq.rect, name.clone()));
+                let alpha = ui.add_enabled(d.can_sequence && d.sequence, egui::Checkbox::new(&mut d.alphabetical, tr("Force alphabetical order")));
+                regs.push(("importDialog.alphabetical".into(), alpha.rect, "Force alphabetical order".into()));
+                ui.add_space(12.0);
+                ui.label(tr("Frame rate (fps)"));
+                let fps = ui.add_enabled(d.can_sequence && d.sequence, egui::DragValue::new(&mut d.frame_rate).range(1.0..=999.0).speed(0.1).max_decimals(3));
+                regs.push(("importDialog.frameRate".into(), fps.rect, format!("{}", d.frame_rate)));
+            });
+            foot.label(egui::RichText::new(tr("Sequence Options")).font(Tokens::semibold(12.0)).color(t.text));
+            foot.add_space(6.0);
+            foot.horizontal(|ui| {
+                ui.label(tr("File name:"));
+                let field = ui.add(egui::TextEdit::singleline(&mut d.file_name).desired_width(ui.available_width()));
+                regs.push(("importDialog.fileName".into(), field.rect, d.file_name.clone()));
+                if field.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    acts.push(Act::Import);
+                }
+            });
+        });
+        body.vertical(|ui| {
+            // The folder row: up, the path, Collapse Sequences.
+            ui.horizontal(|ui| {
+                let up = ui.add_enabled(b.parent(&d.folder).is_some(), egui::Button::new(tr("↑ Up")));
+                regs.push(("importDialog.up".into(), up.rect, "Up".into()));
+                if up.clicked() {
+                    acts.push(Act::Up);
+                }
+                let mut on = collapse;
+                let check = ui.checkbox(&mut on, tr("Collapse sequences"));
+                regs.push(("importDialog.collapse".into(), check.rect, "Collapse sequences".into()));
+                if on != collapse {
+                    acts.push(Act::Collapse(on));
+                }
+                let path = ui.add(egui::TextEdit::singleline(&mut d.folder_text).desired_width((ui.available_width() - 160.0).max(120.0)));
+                regs.push(("importDialog.path".into(), path.rect, d.folder_text.clone()));
+                if path.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                    acts.push(Act::Go(d.folder_text.trim().to_string()));
+                }
+            });
+            ui.add_space(6.0);
+            let list_h = (body_h - 40.0).max(60.0);
+            ui.horizontal_top(|ui| {
+                // Places.
+                ui.allocate_ui(vec2(150.0, list_h), |ui| {
+                    egui::ScrollArea::vertical().id_salt("import-places").max_height(list_h).auto_shrink([false, false]).show(ui, |ui| {
+                        for (i, (name, path)) in places.iter().enumerate() {
+                            let r = ui.selectable_label(*path == d.folder, name);
+                            regs.push((format!("importDialog.place.{i}"), r.rect, name.clone()));
+                            if r.clicked() {
+                                acts.push(Act::Go(path.clone()));
+                            }
+                        }
+                    });
+                });
+                ui.separator();
+                // The folder's entries.
+                ui.allocate_ui(vec2(ui.available_width(), list_h), |ui| {
+                    if let Some(e) = &d.error {
+                        ui.colored_label(t.danger, e);
+                        return;
+                    }
+                    if d.rows.is_empty() {
+                        ui.label(egui::RichText::new(tr("No importable files in this folder")).color(t.text_faint));
+                        return;
+                    }
+                    selection_moved = rows(ui, d, t, list_h, &mut acts, &mut regs);
+                });
+            });
+        });
+    });
+    for (id, r, l) in regs {
+        app.auto.add(&id, r, &l);
+    }
+    if selection_moved {
+        selection_changed(&mut app.dialog_state.import, services.as_ref());
+    }
+    for act in acts {
+        match act {
+            Act::Go(path) => go(app, b.as_ref(), &path),
+            Act::Up => {
+                if let Some(up) = b.parent(&app.dialog_state.import.folder) {
+                    go(app, b.as_ref(), &up);
+                }
+            }
+            Act::Open(i) => {
+                let row = app.dialog_state.import.rows.get(i).map(|r| (r.entry.is_dir, r.entry.path.clone()));
+                match row {
+                    Some((true, path)) => go(app, b.as_ref(), &path),
+                    Some((false, path)) => {
+                        app.dialog_state.import.selected = vec![path];
+                        selection_changed(&mut app.dialog_state.import, services.as_ref());
+                        import(app, b.as_ref(), services.as_ref());
+                    }
+                    None => {}
+                }
+            }
+            Act::Import => import(app, b.as_ref(), services.as_ref()),
+            Act::ImportFolder => import_folder(app),
+            Act::System => {
+                let d = &mut app.dialog_state.import;
+                let (id, params) = (d.command.clone(), d.params.clone());
+                d.system_once = true;
+                app.dialog = None;
+                if let Err(e) = crate::menus::invoke(app, ctx, &id, params) {
+                    app.ui.status = e;
+                }
+                app.dialog_state.import.system_once = false;
+            }
+            Act::Cancel => app.dialog = None,
+            Act::Collapse(on) => {
+                if let Err(e) = app.session.execute("prefs.set", json!({"key": "import.collapseSequences", "value": on})) {
+                    app.ui.status = e.to_string();
+                }
+            }
+        }
+        if app.dialog != Some(Dialog::ImportFile) {
+            break;
+        }
+    }
+}
+
+/// The list rows (only those in view are built), their clicks and the list's keys. Returns
+/// whether the selection changed.
+fn rows(ui: &mut egui::Ui, d: &mut Draft, t: &Tokens, list_h: f32, acts: &mut Vec<Act>, regs: &mut Vec<(String, Rect, String)>) -> bool {
+    let step = ROW_H + ui.spacing().item_spacing.y;
+    let mut scroll = egui::ScrollArea::vertical().id_salt("import-list").max_height(list_h).auto_shrink([false, false]);
+    if d.focus_list {
+        d.focus_list = false;
+        d.focus_row = Some(d.cursor.unwrap_or(0));
+    }
+    if let Some(i) = d.focus_row {
+        let top = i as f32 * step;
+        if top < d.offset {
+            scroll = scroll.vertical_scroll_offset(top);
+        } else if top + step > d.offset + list_h {
+            scroll = scroll.vertical_scroll_offset(top + step - list_h);
+        }
+    }
+    let mut changed = false;
+    let mut focused: Option<usize> = None;
+    let width = ui.available_width();
+    let out = scroll.show_rows(ui, ROW_H, d.rows.len(), |ui, range| {
+        for i in range {
+            let Some(row) = d.rows.get(i) else { continue };
+            let (rect, _) = ui.allocate_exact_size(vec2(width - 12.0, ROW_H), Sense::hover());
+            let id = ui.id().with(("import-row", &row.entry.path));
+            let resp = ui.interact(rect, id, Sense::click());
+            let selected = d.selected.contains(&row.entry.path);
+            let name = if row.entry.is_dir { format!("▣ {}", row.entry.name) } else { row.entry.name.clone() };
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, selected, &name));
+            if d.focus_row == Some(i) {
+                resp.request_focus();
+                d.focus_row = None;
+            }
+            if resp.has_focus() {
+                focused = Some(i);
+            }
+            let p = ui.painter();
+            if selected {
+                p.rect_filled(rect, 2.0, t.row_selected);
+            } else if resp.hovered() {
+                p.rect_filled(rect, 2.0, t.hover);
+            }
+            if resp.has_focus() {
+                p.rect_stroke(rect, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+            }
+            let y = rect.center().y;
+            let name_w = rect.width() * 0.6;
+            crate::widgets::text_fit(p, pos2(rect.min.x + 6.0, y), Align2::LEFT_CENTER, &name, Tokens::ui(12.0), name_w - 12.0, t.text);
+            let detail = if row.is_sequence() {
+                format!("{} {}", row.files.len(), tr("files"))
+            } else if row.entry.is_dir {
+                String::new()
+            } else {
+                size_text(row.entry.size)
+            };
+            p.text(pos2(rect.min.x + name_w + 90.0, y), Align2::RIGHT_CENTER, detail, Tokens::ui(11.5), t.text_dim);
+            p.text(pos2(rect.min.x + name_w + 110.0, y), Align2::LEFT_CENTER, date_text(row.entry.modified), Tokens::ui(11.5), t.text_dim);
+            regs.push((format!("importDialog.row.{}", row.entry.name), rect, row.entry.name.clone()));
+            if resp.double_clicked() {
+                acts.push(Act::Open(i));
+            } else if resp.clicked() {
+                let (command, shift) = ui.input(|inp| (inp.modifiers.command, inp.modifiers.shift));
+                pick(d, i, command, shift);
+                changed = true;
+            }
+        }
+    });
+    d.offset = out.state.clamped_offset().y;
+    // Keys while a row has the focus.
+    let Some(at) = focused else { return changed };
+    let (down, up, enter, back, all, shift) = ui.ctx().input_mut(|i| {
+        let shift = i.modifiers.shift;
+        let down = i.key_pressed(Key::ArrowDown);
+        let up = i.key_pressed(Key::ArrowUp);
+        let all = i.consume_key(egui::Modifiers::COMMAND, Key::A);
+        let enter = i.consume_key(egui::Modifiers::NONE, Key::Enter);
+        let back = i.consume_key(egui::Modifiers::NONE, Key::Backspace);
+        i.consume_key(egui::Modifiers::NONE, Key::ArrowDown);
+        i.consume_key(egui::Modifiers::NONE, Key::ArrowUp);
+        i.consume_key(egui::Modifiers::SHIFT, Key::ArrowDown);
+        i.consume_key(egui::Modifiers::SHIFT, Key::ArrowUp);
+        (down, up, enter, back, all, shift)
+    });
+    if down || up {
+        let next = if down { (at + 1).min(d.rows.len().saturating_sub(1)) } else { at.saturating_sub(1) };
+        pick(d, next, false, shift);
+        d.focus_row = Some(next);
+        changed = true;
+    }
+    if all {
+        d.selected = d.rows.iter().filter(|r| !r.entry.is_dir).map(|r| r.entry.path.clone()).collect();
+        changed = true;
+    }
+    if enter {
+        acts.push(Act::Open(at));
+    }
+    if back {
+        acts.push(Act::Up);
+    }
+    changed
+}
+
+/// Click (or arrow onto) row `i`: pick it alone; `toggle` adds or removes it; `extend` picks the
+/// rows from the anchor to it.
+fn pick(d: &mut Draft, i: usize, toggle: bool, extend: bool) {
+    let Some(path) = d.rows.get(i).map(|r| r.entry.path.clone()) else { return };
+    if extend && let Some(a) = d.anchor {
+        let (lo, hi) = (a.min(i), a.max(i));
+        d.selected = d.rows.get(lo..=hi).unwrap_or_default().iter().map(|r| r.entry.path.clone()).collect();
+    } else if toggle {
+        if let Some(at) = d.selected.iter().position(|p| *p == path) {
+            d.selected.remove(at);
+        } else {
+            d.selected.push(path);
+        }
+        d.anchor = Some(i);
+    } else {
+        d.selected = vec![path];
+        d.anchor = Some(i);
+    }
+    d.cursor = Some(i);
+}
+
+/// Show folder `path`, if it can be listed (else say why in the status line).
+fn go(app: &mut EffectcraftApp, b: &dyn mb::Browser, path: &str) {
+    if path.is_empty() {
+        return;
+    }
+    if let Err(e) = b.list(path, true) {
+        app.ui.status = e;
+        app.dialog_state.import.folder_text = app.dialog_state.import.folder.clone();
+        return;
+    }
+    let d = &mut app.dialog_state.import;
+    d.folder = path.to_string();
+    d.folder_text = d.folder.clone();
+    d.focus_list = true;
+}
+
+/// The command's parameters with the sequence options (`sequence` always set, so the import
+/// doesn't ask about it again).
+fn import_params(d: &Draft, sequence: bool) -> Value {
+    let mut p = d.params.as_object().cloned().unwrap_or_default();
+    p.insert("sequence".into(), json!(sequence));
+    p.insert("alphabetical".into(), json!(sequence && d.alphabetical));
+    p.insert("frameRate".into(), json!(d.frame_rate.clamp(1.0, 999.0)));
+    Value::Object(p)
+}
+
+/// Import: the picked files (a picked folder opens instead), or the name or path typed in the
+/// File Name field (a folder typed there opens).
+fn import(app: &mut EffectcraftApp, b: &dyn mb::Browser, services: &dyn effectcraft_engine::Services) {
+    let d = &app.dialog_state.import;
+    let typed = d.file_name.trim().to_string();
+    let (paths, can_sequence) = if !typed.is_empty() && typed != d.shown {
+        let path = std::path::Path::new(&typed);
+        let path = if path.is_absolute() { path.to_path_buf() } else { std::path::Path::new(&d.folder).join(path) };
+        let path = path.to_string_lossy().to_string();
+        if services.is_dir(&path) {
+            return go(app, b, &path);
+        }
+        if !std::path::Path::new(&path).is_file() {
+            app.ui.status = format!("{typed}: {}", tr("no such file"));
+            return;
+        }
+        let one = vec![path];
+        let can = !effectcraft_engine::sequence::sequences(services, &one, d.alphabetical).is_empty();
+        (one, can)
+    } else {
+        let folders: Vec<String> = d.rows.iter().filter(|r| r.entry.is_dir && d.selected.contains(&r.entry.path)).map(|r| r.entry.path.clone()).collect();
+        let files = picked_files(d);
+        if files.is_empty() {
+            if let [folder] = folders.as_slice() {
+                let folder = folder.clone();
+                go(app, b, &folder);
+            }
+            return;
+        }
+        (files, d.can_sequence)
+    };
+    let params = import_params(d, can_sequence && d.sequence);
+    let command = d.command.clone();
+    app.dialog = None;
+    crate::menus::import_picked(app, &command, &params, paths);
+}
+
+/// Import Folder: the one picked folder, else the folder shown, with its runs of numbered stills
+/// as sequences.
+fn import_folder(app: &mut EffectcraftApp) {
+    let d = &app.dialog_state.import;
+    let picked: Vec<&mb::Row> = d.rows.iter().filter(|r| r.entry.is_dir && d.selected.contains(&r.entry.path)).collect();
+    let folder = match picked.as_slice() {
+        [one] => one.entry.path.clone(),
+        _ => d.folder.clone(),
+    };
+    let params = import_params(d, true);
+    let command = d.command.clone();
+    app.dialog = None;
+    crate::menus::import_picked(app, &command, &params, vec![folder]);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// File ▸ Import ▸ File… opens the browser where the host has one, not the system dialog;
+    /// with Collapse Sequences a run is one row, and picking it ticks the Sequence option, whose
+    /// parameters keep the Import Image Sequence form from asking again. Settings ▸ Import ▸ Use
+    /// System File Dialog for Import opens the system dialog instead.
+    #[test]
+    fn import_opens_the_browser_with_one_row_per_sequence() {
+        let dir = std::env::temp_dir().join(format!("ec-import-browser-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let files: Vec<String> = (1..=3)
+            .map(|n| {
+                let f = dir.join(format!("plate_{n:04}.png"));
+                std::fs::write(&f, b"").unwrap();
+                f.to_string_lossy().to_string()
+            })
+            .collect();
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let ctx = egui::Context::default();
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = asked.clone();
+        app.hooks.pick_files = Some(Box::new(move |_: &[&str]| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            vec![]
+        }));
+        app.hooks.import_browser = true;
+        app.dialog_state.import.folder = dir.to_string_lossy().to_string();
+        let _ = crate::menus::invoke(&mut app, &ctx, "file.import", json!({}));
+        assert_eq!(app.dialog, Some(Dialog::ImportFile));
+        assert!(!asked.load(std::sync::atomic::Ordering::Relaxed), "the system dialog stays closed");
+
+        let b = app.session.media_browser().unwrap();
+        let services = app.session.services.clone();
+        let d = &mut app.dialog_state.import;
+        relist(d, b.as_ref(), services.as_ref(), true);
+        assert_eq!(d.rows.len(), 1, "{:?}", d.rows);
+        assert!(d.rows[0].is_sequence());
+        d.sequence = false;
+        pick(d, 0, false, false);
+        selection_changed(d, services.as_ref());
+        assert!(d.can_sequence && d.sequence, "picking a collapsed sequence ticks the option");
+        assert_eq!(picked_files(d), files);
+        let params = import_params(d, true);
+        let mut with_paths = params.clone();
+        with_paths["paths"] = json!(files);
+        assert!(!crate::panels::forms::open_import_sequence(&mut app, &with_paths), "no second dialog");
+
+        app.dialog = None;
+        app.session.prefs.import.system_file_dialog = true;
+        let _ = crate::menus::invoke(&mut app, &ctx, "file.import", json!({}));
+        assert!(asked.load(std::sync::atomic::Ordering::Relaxed), "the setting opens the system dialog");
+        assert_ne!(app.dialog, Some(Dialog::ImportFile));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shift extends from the anchor, Ctrl/Cmd toggles, a plain click picks one row.
+    #[test]
+    fn picking_rows_extends_and_toggles() {
+        let entry = |n: &str| mb::Entry { name: n.into(), path: format!("/f/{n}"), is_dir: false, size: 1, modified: None, kind: Some("image") };
+        let mut d = Draft { rows: ["a.png", "b.png", "c.png", "d.png"].iter().map(|n| mb::Row { files: vec![format!("/f/{n}")], entry: entry(n) }).collect(), ..Default::default() };
+        pick(&mut d, 1, false, false);
+        pick(&mut d, 3, false, true);
+        assert_eq!(d.selected, ["/f/b.png", "/f/c.png", "/f/d.png"]);
+        pick(&mut d, 2, true, false);
+        assert_eq!(d.selected, ["/f/b.png", "/f/d.png"]);
+        pick(&mut d, 0, false, false);
+        assert_eq!(d.selected, ["/f/a.png"]);
+    }
+}

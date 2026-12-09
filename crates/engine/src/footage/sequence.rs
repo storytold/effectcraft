@@ -230,6 +230,33 @@ pub fn sequences(services: &dyn Services, paths: &[String], alphabetical: bool) 
         .collect()
 }
 
+/// A folder listing with each run of numbered stills (two files or more) as one entry, at the
+/// place of its first listed file, and every other path as an entry of its own. A run's files are
+/// in frame order. The import file browser's Collapse Sequences view and
+/// `mediaBrowser.list {collapseSequences}`.
+pub fn collapse_runs(paths: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![];
+    let mut run_of: HashMap<RunKey, usize> = HashMap::new();
+    for p in paths {
+        let Some(key) = run_key(p, false) else {
+            out.push(vec![p.clone()]);
+            continue;
+        };
+        if let Some(&i) = run_of.get(&key)
+            && let Some(run) = out.get_mut(i)
+        {
+            run.push(p.clone());
+        } else {
+            run_of.insert(key, out.len());
+            out.push(vec![p.clone()]);
+        }
+    }
+    for files in out.iter_mut().filter(|f| f.len() > 1) {
+        sort_run(files, false);
+    }
+    out
+}
+
 /// Probe what a [`Source`] makes. A sequence is its first file's footage with every file, at
 /// `rate`, showing gaps in its numbering as placeholders, as in After Effects (in Force
 /// Alphabetical Order the files play one after another).
@@ -420,6 +447,24 @@ mod tests {
         let g = group(&t, &picked, SequenceOptions::default());
         assert_eq!(g.len(), 200);
         assert_eq!(t.1.load(std::sync::atomic::Ordering::Relaxed), 1);
+    }
+
+    /// Collapse Sequences: a run is one entry where its first file is listed, in frame order;
+    /// lone numbered stills, other kinds and unnumbered files stay on their own.
+    #[test]
+    fn collapse_runs_lists_each_run_once() {
+        let listed = strs(&["/s/a_0010.png", "/s/a_0002.png", "/s/b_1.png", "/s/c.png", "/s/notes.txt", "/s/a_0001.png", "/s/a_0003.jpg"]);
+        let entries = collapse_runs(&listed);
+        assert_eq!(
+            entries,
+            [
+                strs(&["/s/a_0001.png", "/s/a_0002.png", "/s/a_0010.png"]),
+                strs(&["/s/b_1.png"]),
+                strs(&["/s/c.png"]),
+                strs(&["/s/notes.txt"]),
+                strs(&["/s/a_0003.jpg"]),
+            ]
+        );
     }
 
     /// A picked folder's listing serves the run lookup of its lone files: one listing in all.
