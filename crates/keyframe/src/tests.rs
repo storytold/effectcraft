@@ -821,17 +821,19 @@ fn muted_keys_away_from_the_sample_are_not_filtered_and_change_nothing() {
             }
             assert_eq!(eval(&keys, 5.5).is_none(), muted.len() == 40, "{name}");
         }
-        // Keys sharing a time: the first unmuted one at that time decides, as with the filtered list.
+        // An earlier active key keeps a tied time away from the first-key boundary.
         let mut twins = vec![
             Keyframe::new(s(0.0), Value::Vec3([0.0; 3])),
             Keyframe::new(s(1.0), Value::Vec3([10.0; 3])),
             Keyframe::new(s(1.0), Value::Vec3([20.0; 3])),
             Keyframe::new(s(2.0), Value::Vec3([30.0; 3])),
         ];
+        assert_eq!(filtered_by(|| assert_eq!(bits(eval(&twins, 1.0)), bits(Some(Value::Vec3([20.0; 3]))))), 0, "orientation {orientation}");
         twins[0].muted = true;
         assert_eq!(bits(eval(&twins, 1.0)), bits(Some(Value::Vec3([10.0; 3]))), "orientation {orientation}");
         let mut end =
             vec![Keyframe::new(s(0.0), Value::Vec3([0.0; 3])), Keyframe::new(s(5.0), Value::Vec3([1.0; 3])), Keyframe::new(s(5.0), Value::Vec3([2.0; 3]))];
+        assert_eq!(filtered_by(|| assert_eq!(bits(eval(&end, 5.0)), bits(Some(Value::Vec3([2.0; 3]))))), 0, "orientation {orientation}");
         end[0].muted = true;
         assert_eq!(bits(eval(&end, 5.0)), bits(Some(Value::Vec3([1.0; 3]))), "orientation {orientation}");
         // A muted run elsewhere costs no filtering; the segments it touches still do.

@@ -622,15 +622,16 @@ fn unmuted_around(keys: &[Keyframe], t: Tick) -> bool {
     if t <= first.time {
         return !first.muted;
     }
-    // Keys sharing a time are not expected; with them the first key at `t` among the unmuted ones
-    // can differ from the first in the list, so they take the filtered path.
+    // With non-unique times, skipping earlier muted keys can change whether a twin is treated
+    // as the first active key. When there are no muted keys the original order is already right.
     let twin = |a: usize, b: usize| keys.get(a).zip(keys.get(b)).is_some_and(|(x, y)| x.time == y.time);
+    let all_unmuted = || keys.iter().all(|key| !key.muted);
     if t >= last.time {
-        return !last.muted && !(keys.len() > 1 && twin(keys.len() - 2, keys.len() - 1));
+        return !last.muted && (keys.len() == 1 || !twin(keys.len() - 2, keys.len() - 1) || all_unmuted());
     }
     let i = keys.partition_point(|k| k.time <= t).saturating_sub(1);
     if i > 0 && twin(i - 1, i) {
-        return false;
+        return all_unmuted();
     }
     keys.get(i.saturating_sub(1)..=(i + 2).min(keys.len() - 1)).is_some_and(|w| w.iter().all(|k| !k.muted))
 }
