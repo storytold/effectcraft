@@ -287,4 +287,22 @@ mod tests {
         fetch(repo.path().to_str().unwrap(), &first, into.path()).unwrap();
         assert_eq!(std::fs::read(into.path().join("aep/a.aep")).unwrap(), b"v1", "the pinned commit, not the newer one");
     }
+
+    /// ci.yml checks a restored corpus with sha256sum before it would run this command: the same
+    /// lock, every pinned file, and the same place.
+    #[test]
+    fn ci_checks_a_restored_corpus_where_this_command_installs_it() {
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let setup = ci.split_once("      setup-command: >-\n").expect("ci.yml has a setup-command").1;
+        let setup: String = setup.lines().take_while(|l| l.starts_with("        ")).map(str::trim).collect::<Vec<_>>().join(" ");
+        assert!(setup.contains(&format!("grep -E '^[0-9a-f]{{64}}  {PREFIX}' {LOCK} | sed 's|  {PREFIX}|  |'")), "{setup}");
+        assert!(setup.contains(&format!("(cd {DEFAULT_DIR} 2>/dev/null && sha256sum --check --strict --quiet -)")), "{setup}");
+        assert!(setup.contains("else cargo xtask aep-corpus; fi"), "{setup}");
+        // every file the lock pins is a line that grep selects
+        let text = include_str!("../../crates/aep/tests/fixtures/corpus.lock");
+        let lock = parse_lock(text).unwrap();
+        let selected =
+            text.lines().filter(|l| l.get(..64).is_some_and(|h| is_hex(h, 64)) && l.get(64..).is_some_and(|r| r.starts_with(&format!("  {PREFIX}")))).count();
+        assert_eq!(selected, lock.files.len());
+    }
 }

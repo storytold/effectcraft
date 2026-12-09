@@ -4,7 +4,9 @@ name: CI
 # main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`,
 # its tests on four shards when it changes a library crate and on one leg otherwise, unless it is
 # labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
-# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
+# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry. A sharded
+# run whose change rebuilds most of the workspace, and the nightly cold build, build the tests once
+# for every shard (`deep-build`).
 on:
   push:
     branches: [main]
@@ -63,8 +65,43 @@ jobs:
     with:
       paths: crates/*
 
+  # Whether a sharded run builds its tests once, in a `build (<os>)` job, and runs every shard from
+  # that job's nextest archive. It does when the change rebuilds most of the workspace: a deep crate's
+  # library (one at least DEEP_DEPENDENTS other crates depend on: from render down to geom) or a
+  # workspace-wide build input. Every shard would then recompile for 5.5-8 minutes; built once, the
+  # shards each run in about 3, for about half the runner minutes, at the same wall time. Any other
+  # change rebuilds in 1-2 minutes, which the build job's extra hop (about 1.5 minutes) would not win
+  # back, so each shard builds its own, as before. Pushes to main and the `full-ci` label follow the
+  # same rule; the nightly cold build and manual runs always build once (no diff, so changed-paths
+  # matches). `deep_build_paths` in xtask/src/affected.rs makes this list, and the test
+  # `ci_deep_build_paths_match_the_workspace` keeps it equal; `cargo xtask ci --affected --dry-run`
+  # says which build a change gets. `*` also matches `/`; `@(a|b)` is one of a or b.
+  deep-build:
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","bug","red-check-exempt"]'), github.event.label.name) }}
+    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
+    with:
+      paths: |
+        Cargo.toml
+        Cargo.lock
+        rust-toolchain
+        rust-toolchain.toml
+        .cargo/*
+        crates/color/@(src/*|build.rs|Cargo.toml)
+        crates/effects/@(src/*|build.rs|Cargo.toml)
+        crates/geom/@(src/*|build.rs|Cargo.toml)
+        crates/keyframe/@(src/*|build.rs|Cargo.toml)
+        crates/model/@(src/*|build.rs|Cargo.toml)
+        crates/path/@(src/*|build.rs|Cargo.toml)
+        crates/project/@(src/*|build.rs|Cargo.toml)
+        crates/raster/@(src/*|build.rs|Cargo.toml)
+        crates/render/@(src/*|build.rs|Cargo.toml)
+        crates/segment/@(src/*|build.rs|Cargo.toml)
+        crates/text/@(src/*|build.rs|Cargo.toml)
+        crates/time/@(src/*|build.rs|Cargo.toml)
+        crates/track/@(src/*|build.rs|Cargo.toml)
+
   gate:
-    needs: [full-gate, many-tests]
+    needs: [full-gate, many-tests, deep-build]
     # A failed check still runs the gate, sharded (below); a skipped one (a label the gate does not
     # read) skips it.
     if: ${{ !cancelled() && needs.full-gate.result != 'skipped' }}
@@ -92,13 +129,43 @@ jobs:
       # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
       # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
       # the GPU tests instead of skipping them.
+      #
+      # When `deep-build` matches, the same legs run from one build instead (docs/testing.md, "Build
+      # once"): the `build (<os>)` job restores the cache, builds the same tests once into a nextest
+      # archive of only the tests this run runs (`cargo xtask ci --archive`, with `--affected` on a pull
+      # request) and, after uploading it, runs the translation report, the doctests and red-check from
+      # that build (`--after-archive`); it saves the cache on main. Each leg then downloads the
+      # archive and runs xtask/archive-shard.sh, which compiles nothing: legs 1 to N-1 run
+      # `slice:K/(N-1)` of its nextest tests and leg N the GPU library suite in one process. Every test
+      # runs once, as in the per-leg split.
       test-shards: >-
         ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
         || needs.full-gate.outputs.matched != 'false') && 6
         || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
+      # The three commands below test the same two conditions: a sharded run (test-shards above is
+      # not 0) that `deep-build` matched builds once, and a pull request without `full-ci` that is no
+      # merge-train car runs only the affected tests.
+      archive-command: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false' || needs.many-tests.outputs.matched != 'false')
+        && needs.deep-build.outputs.matched == 'true'
+        && ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --archive --base HEAD^1'
+        || 'cargo xtask ci --archive') || '' }}
+      after-archive-command: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false' || needs.many-tests.outputs.matched != 'false')
+        && needs.deep-build.outputs.matched == 'true'
+        && ((github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        && 'cargo xtask ci --affected --after-archive --base HEAD^1'
+        || 'cargo xtask ci --after-archive') || '' }}
       shard-command: >-
         export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
-        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false' || needs.many-tests.outputs.matched != 'false')
+        && needs.deep-build.outputs.matched == 'true'
+        && 'bash xtask/archive-shard.sh'
+        || (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
         && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1 --shard "$GATE_SHARD/$GATE_SHARDS"'
         || 'cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"' }}
       lint-command: >-
@@ -133,7 +200,15 @@ jobs:
         libgl1-mesa-dev libasound2-dev
       # The After Effects corpus (docs/testing.md), fetched and checked against corpus.lock, then
       # cached under that pin. Required: a test whose project is missing fails instead of skipping.
-      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      # A restored cache is checked against corpus.lock's hashes with sha256sum, so a leg that runs
+      # from an archive compiles no xtask; only a miss fetches it with `cargo xtask aep-corpus`
+      # (which installs `aep/<file>` as corpus/aep/<file>; an xtask test keeps the paths equal).
+      setup-command: >-
+        if grep -E '^[0-9a-f]{64}  aep/' crates/aep/tests/fixtures/corpus.lock | sed 's|  aep/|  |'
+        | (cd corpus/aep 2>/dev/null && sha256sum --check --strict --quiet -);
+        then echo "aep-corpus: corpus/aep matches crates/aep/tests/fixtures/corpus.lock";
+        else cargo xtask aep-corpus; fi
+        && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
       cache-paths: corpus/aep
       cache-key: aep-corpus
       cache-key-files: crates/aep/tests/fixtures/corpus.lock

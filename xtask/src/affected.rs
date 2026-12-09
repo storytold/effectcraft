@@ -12,6 +12,9 @@
 //!    file, `clippy.toml`, `.config/nextest.toml`, the CI workflow) fall back to the full `cargo xtask ci`.
 //!    So does a member's `Cargo.toml`: a feature or dependency edit there can change what Cargo's
 //!    feature unification builds for crates that do not depend on the member, with no `Cargo.lock` change.
+//! 5. Whether CI builds the tests once for every test leg (`deep_build`): a change that rebuilds a
+//!    crate most of the workspace depends on, or the whole workspace, makes every leg recompile for
+//!    minutes, so ci.yml's `build (<os>)` job builds a nextest archive once and the legs run from it.
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -64,6 +67,71 @@ pub fn full_ci_reason(path: &str) -> Option<&'static str> {
             None => path == *pattern,
         })
         .map(|(_, why)| *why)
+}
+
+/// A crate at least this many workspace crates depend on (transitively, through normal and build
+/// dependencies) is deep: a change to its library rebuilds most of the workspace on every test leg.
+/// Measured on pull-request test legs (December 2026): a change to render (12 dependents) or any crate
+/// below it rebuilt for 5.5-8 minutes a leg; one to engine (7), aep or sam2 (8), gpu (4) or ui-egui
+/// (3) for 1-2 minutes, which an archive's extra job would not win back.
+pub const DEEP_DEPENDENTS: usize = 12;
+
+/// Workspace-wide build inputs: a change rebuilds every crate (a new lockfile also restores an older
+/// cache entry), so it builds the tests once too.
+pub const DEEP_BUILD_PATHS: &[&str] = &["Cargo.toml", "Cargo.lock", "rust-toolchain", "rust-toolchain.toml", ".cargo/*"];
+
+/// The files of a crate its library build reads, as a bash glob below the crate's directory (`*` also
+/// matches `/`): sources, build script and manifest. A change to its tests, benches, examples or docs
+/// rebuilds only its own test targets. `deep_build` matches the same files.
+#[cfg(test)]
+const LIBRARY_FILES: &str = "@(src/*|build.rs|Cargo.toml)";
+
+/// The workspace packages that depend on `name`, transitively through normal and build dependencies.
+pub fn dependents(name: &str, pkgs: &[Pkg]) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    let mut stack = vec![name.to_string()];
+    while let Some(n) = stack.pop() {
+        for p in pkgs {
+            if !out.contains(&p.name) && p.deps.iter().any(|(d, dev)| !dev && *d == n) {
+                out.insert(p.name.clone());
+                stack.push(p.name.clone());
+            }
+        }
+    }
+    out
+}
+
+/// The deep crates (`DEEP_DEPENDENTS`), in directory order.
+pub fn deep_crates(pkgs: &[Pkg]) -> Vec<&Pkg> {
+    let mut deep: Vec<&Pkg> = pkgs.iter().filter(|p| !p.dir.is_empty() && dependents(&p.name, pkgs).len() >= DEEP_DEPENDENTS).collect();
+    deep.sort_by(|a, b| a.dir.cmp(&b.dir));
+    deep
+}
+
+/// The globs of ci.yml's `deep-build` job (craft-common-actions' changed-paths), which picks the
+/// archive build: `DEEP_BUILD_PATHS`, then each deep crate's `LIBRARY_FILES`. A test keeps them equal
+/// and prints this list when they differ.
+#[cfg(test)]
+fn deep_build_paths(pkgs: &[Pkg]) -> Vec<String> {
+    DEEP_BUILD_PATHS.iter().map(|p| p.to_string()).chain(deep_crates(pkgs).iter().map(|p| format!("{}/{LIBRARY_FILES}", p.dir))).collect()
+}
+
+/// Why CI builds the tests once for this change, or None when each test leg builds its own: the first
+/// file that rebuilds the whole workspace or a deep crate's library. The same rule as ci.yml's
+/// `deep-build` globs, which also pick the archive for runs no diff describes (the nightly cold build,
+/// manual runs).
+pub fn deep_build(files: &[String], pkgs: &[Pkg]) -> Option<String> {
+    let deep = deep_crates(pkgs);
+    files.iter().find_map(|f| {
+        if DEEP_BUILD_PATHS.iter().any(|p| p.strip_suffix('*').map_or(f == p, |dir| f.starts_with(dir))) {
+            return Some(format!("{f} changed: it rebuilds the workspace"));
+        }
+        deep.iter().find_map(|p| {
+            let rel = f.strip_prefix(p.dir.as_str())?.strip_prefix('/')?;
+            (rel.starts_with("src/") || rel == "build.rs" || rel == "Cargo.toml")
+                .then(|| format!("{f} changed: {} workspace crates depend on {}", dependents(&p.name, pkgs).len(), crate::short(&p.name)))
+        })
+    })
 }
 
 /// A workspace member's manifest: its features and dependencies are unified across the workspace,
@@ -331,7 +399,7 @@ fn test_targets(plan: &Plan, pkgs: &[Pkg]) -> (bool, bool) {
     pkgs.iter().filter(|p| plan.affected.contains(&p.name)).fold((false, false), |(lib, docs), p| (lib || p.has_lib, docs || p.has_doctests))
 }
 
-fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) -> Vec<Step> {
+fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>, part: crate::Part) -> Vec<Step> {
     let mut v = vec![Step { label: "fmt".into(), leg: Leg::Lint, cmd: Some(cargo(&["fmt", "--check"], &[], &[])), check: None, shows: Ok(vec![]) }];
     let aff: Vec<&String> = plan.affected.iter().collect();
     if !aff.is_empty() {
@@ -355,7 +423,13 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) 
             doctests,
             shard,
         };
-        v.push(Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows: tests.describe(), check: Some(Box::new(move || tests.run())) });
+        let shows = tests.describe(part);
+        let check: Box<dyn Fn() -> Result<(), String>> = match part {
+            crate::Part::Archive => Box::new(move || tests.archive()),
+            crate::Part::AfterArchive => Box::new(move || tests.after_archive()),
+            crate::Part::All | crate::Part::Lint | crate::Part::Tests => Box::new(move || tests.run()),
+        };
+        v.push(Step { label: format!("tests ({n})"), leg: Leg::Tests, cmd: None, shows, check: Some(check) });
     }
     v.push(Step { label: "pdf-deps".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(|| crate::pdf_deps::run(&crate::root()))), shows: Ok(vec![]) });
     v.push(Step {
@@ -398,9 +472,10 @@ fn summary(times: &[(String, Duration, bool)]) {
 }
 
 /// Whether this leg runs red-check (`RED_CHECK=true`): an unsharded leg does, and of a sharded gate's
-/// legs (`--shard K/N`) only the first, so only one of them builds the base tree.
-fn red_check_leg(shard: Option<crate::Shard>) -> bool {
-    shard.is_none_or(|s| s.k == 1)
+/// legs (`--shard K/N`) only the first, so only one of them builds the base tree. When the legs run
+/// from an archive, the build job runs it after the archive (`--after-archive`), where the build is.
+fn red_check_leg(part: crate::Part, shard: Option<crate::Shard>) -> bool {
+    part != crate::Part::Archive && shard.is_none_or(|s| s.k == 1)
 }
 
 pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate::Shard>) -> Result<(), String> {
@@ -416,7 +491,7 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     let (sha, why) = base(root, rev)?;
     // A bug fix's pull request (ci.yml): its new tests must fail without the fix.
     let red_check = std::env::var("RED_CHECK").is_ok_and(|v| matches!(v.trim(), "true" | "1")) && part.runs(Leg::Tests);
-    let red_leg = red_check_leg(shard);
+    let red_leg = red_check_leg(part, shard);
     if red_check && red_leg {
         crate::red_check::set_gate_base(&sha);
     }
@@ -427,14 +502,26 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     let short_sha = sha.get(..9).unwrap_or(&sha);
     println!("ci --affected: base {short_sha} ({why}), {} changed file(s)", files.len());
     if red_check {
-        println!("  red-check: {}", if red_leg { "after the tests" } else { "on the first test leg, not this one" });
+        println!(
+            "  red-check: {}",
+            match (red_leg, part) {
+                (true, _) => "after the tests",
+                (false, crate::Part::Archive) => "after the archive (--after-archive), not here",
+                (false, _) => "on the first test leg, not this one",
+            }
+        );
+    }
+    // ci.yml's `deep-build` job makes the same choice from the same rule.
+    match deep_build(&files, &pkgs) {
+        Some(why) => println!("  test build: once, into a nextest archive the test legs run (CI; {why})"),
+        None => println!("  test build: on each test leg (CI)"),
     }
     if let Some(reason) = &plan.full {
         println!("  full CI: {reason}");
         if dry {
             // The full run's test commands, for this leg when sharded.
             if part.runs(Leg::Tests) {
-                for line in crate::tests_plan(shard).describe()? {
+                for line in crate::tests_plan(shard).describe(part)? {
                     println!("    tests: {line}");
                 }
             }
@@ -450,7 +537,11 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
     if !plan.unmapped.is_empty() {
         println!("  read by no crate: {}", first_few(&plan.unmapped));
     }
-    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest(), shard).into_iter().filter(|s| part.runs(s.leg)).collect();
+    if part == crate::Part::Archive && plan.affected.is_empty() {
+        // ci.yml picks the archive only for a change to a deep crate, which affects that crate at least.
+        return Err("ci --affected --archive: the change affects no crate, so there is no test to archive".into());
+    }
+    let steps: Vec<Step> = steps(&plan, &pkgs, crate::has_nextest(), shard, part).into_iter().filter(|s| part.runs(s.leg)).collect();
     let labels: Vec<&str> = steps.iter().map(|s| s.label.as_str()).collect();
     // Only a part that runs lint steps would have run the assets check.
     let assets_note = if !plan.assets && part.runs(Leg::Lint) { " (assets skipped: no asset changes)" } else { "" };
@@ -532,10 +623,13 @@ mod tests {
 
     #[test]
     fn red_check_runs_on_an_unsharded_leg_or_the_first_shard_only() {
-        let leg = |k, n| red_check_leg(Some(crate::Shard { k, n }));
-        assert!(red_check_leg(None));
+        let leg = |k, n| red_check_leg(crate::Part::Tests, Some(crate::Shard { k, n }));
+        assert!(red_check_leg(crate::Part::Tests, None));
         assert!(leg(1, 1) && leg(1, 4));
         assert!(!leg(2, 4) && !leg(4, 4));
+        // An archive's build job runs it after the archive, where the build is, never in the archive part.
+        assert!(red_check_leg(crate::Part::AfterArchive, None));
+        assert!(!red_check_leg(crate::Part::Archive, None));
     }
 
     #[test]
@@ -856,7 +950,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         let leg = |packages: &[&str], k, n| {
             let mut plan = test_plan(packages, &[], true, true);
             plan.shard = Some(crate::Shard { k, n });
-            plan.describe().unwrap().join("\n")
+            plan.describe(crate::Part::Tests).unwrap().join("\n")
         };
         // The whole workspace includes the GPU suite: nextest over legs 1-5, the rest on leg 6.
         for k in 1..=5 {
@@ -894,10 +988,10 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         shard_plan.shard = Some(crate::Shard { k: 1, n: 2 });
         let run_error = shard_plan.run().unwrap_err();
         assert!(run_error.contains("cargo-nextest"), "{run_error}");
-        assert_eq!(shard_plan.describe(), Err(run_error.clone()));
+        assert_eq!(shard_plan.describe(crate::Part::Tests), Err(run_error.clone()));
         // The --affected dry run shows the tests step's error, not an unsplit cargo test command.
         let p = ws();
-        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, Some(crate::Shard { k: 1, n: 2 }));
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, Some(crate::Shard { k: 1, n: 2 }), crate::Part::Tests);
         let tests = s.iter().find(|s| s.label.starts_with("tests")).unwrap();
         assert_eq!(tests.shows, Err(run_error));
     }
@@ -1030,9 +1124,12 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None)), ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]);
+        assert_eq!(
+            labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None, crate::Part::All)),
+            ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]
+        );
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
-        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None);
+        let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None, crate::Part::All);
         assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "test-binaries", "wasm (1)"]);
         let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
@@ -1051,7 +1148,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         assert!(shows.contains("missing_translations_report"), "{shows}");
         assert!(shows.contains("test --workspace --doc --no-fail-fast -- apps/effectcraft/ apps/effectcraft-cli/ crates/ui-egui/"), "{shows}");
         // without nextest: one cargo test step; an asset change adds the assets check
-        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, None);
+        let s = steps(&plan(&files(&["assets/fonts/A.ttf"]), &p), &p, false, None, crate::Part::All);
         assert!(labels(&s).contains(&"tests (7)".to_string()) && labels(&s).contains(&"assets".to_string()));
         // --tests runs the audio backend check and the tests; --lint the audio backend check and the rest
         let part = |part: crate::Part| s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect::<Vec<_>>();
@@ -1061,5 +1158,218 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "test-binaries", "assets", "wasm (5)"]
         );
         assert_eq!(part(crate::Part::All), labels(&s));
+    }
+
+    /// A chain c0 <- c1 <- ... <- c13: c0 has 13 dependents, c1 12, c2 11. `dev` has c0 as a
+    /// dev-dependency only, which rebuilds none of c0's dependents.
+    fn chain() -> Vec<Pkg> {
+        let mut v: Vec<Pkg> = (0..14)
+            .map(|i| Pkg {
+                name: format!("c{i}"),
+                dir: format!("crates/c{i}"),
+                deps: if i == 0 { vec![] } else { vec![(format!("c{}", i - 1), false)] },
+                has_lib: true,
+                has_doctests: true,
+                inputs: vec![],
+            })
+            .collect();
+        v.push(pkg("dev", "crates/dev", &[("c0", true)], &[]));
+        v
+    }
+
+    #[test]
+    fn deep_build_picks_the_archive_for_a_change_most_of_the_workspace_rebuilds() {
+        let p = chain();
+        assert_eq!(DEEP_DEPENDENTS, 12);
+        assert_eq!(dependents("c0", &p).len(), 13);
+        assert!(!dependents("c0", &p).contains("dev"));
+        assert_eq!(deep_crates(&p).iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["c0", "c1"]);
+        let deep = |changed: &[&str]| deep_build(&files(changed), &p);
+        // a deep crate's library, or a workspace-wide build input: build once
+        for f in [
+            "crates/c0/src/lib.rs",
+            "crates/c1/src/a/b.rs",
+            "crates/c1/build.rs",
+            "crates/c0/Cargo.toml",
+            "Cargo.lock",
+            "Cargo.toml",
+            "rust-toolchain",
+            "rust-toolchain.toml",
+            ".cargo/config.toml",
+        ] {
+            assert!(deep(&[f]).is_some(), "{f}");
+        }
+        // anything else: each leg builds what it reaches
+        for f in [
+            "crates/c2/src/lib.rs",
+            "crates/c0/tests/it/main.rs",
+            "crates/c0/benches/b.rs",
+            "crates/c0/examples/e.rs",
+            "crates/c0/README.md",
+            "crates/c10/src/lib.rs",
+            "crates/c1x/src/lib.rs",
+            "crates/dev/src/lib.rs",
+            "xtask/src/main.rs",
+            "clippy.toml",
+            ".config/nextest.toml",
+            ".github/workflows/ci.yml",
+            "docs/testing.md",
+            "apps/effectcraft/src/main.rs",
+        ] {
+            assert_eq!(deep(&[f]), None, "{f}");
+        }
+        assert_eq!(deep(&[]), None);
+        assert_eq!(deep(&["docs/a.md", "crates/c0/src/lib.rs"]).as_deref(), Some("crates/c0/src/lib.rs changed: 13 workspace crates depend on c0"));
+        assert_eq!(deep(&["Cargo.lock"]).as_deref(), Some("Cargo.lock changed: it rebuilds the workspace"));
+        // ci.yml's globs for the same rule
+        let globs = deep_build_paths(&p);
+        assert_eq!(globs[..DEEP_BUILD_PATHS.len()], *DEEP_BUILD_PATHS);
+        assert_eq!(globs[DEEP_BUILD_PATHS.len()..], ["crates/c0/@(src/*|build.rs|Cargo.toml)", "crates/c1/@(src/*|build.rs|Cargo.toml)"]);
+    }
+
+    /// The globs match in bash (craft-common-actions' changed-paths: `[[ $file == $pattern ]]`) as
+    /// `deep_build` decides.
+    #[cfg(unix)]
+    #[test]
+    fn deep_build_globs_match_in_bash_as_the_rule_decides() {
+        let p = chain();
+        let globs = deep_build_paths(&p).join("\n");
+        let paths = [
+            "crates/c0/src/lib.rs",
+            "crates/c1/src/a/b.rs",
+            "crates/c1/build.rs",
+            "crates/c0/Cargo.toml",
+            "Cargo.lock",
+            ".cargo/config.toml",
+            "crates/c2/src/lib.rs",
+            "crates/c0/tests/it/main.rs",
+            "crates/c0/README.md",
+            "crates/c10/src/lib.rs",
+            "crates/c1x/src/lib.rs",
+            "xtask/Cargo.toml",
+            "apps/effectcraft/Cargo.toml",
+        ];
+        let script = r#"while IFS= read -r file; do m=false; while IFS= read -r pattern; do if [[ $file == $pattern ]]; then m=true; fi; done <<< "$GLOBS"; echo "$m"; done"#;
+        let mut child = Command::new("bash")
+            .args(["-c", script])
+            .env("GLOBS", &globs)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .expect("bash");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(paths.join("\n").as_bytes()).and_then(|()| stdin.write_all(b"\n")).expect("write");
+        }
+        let out = child.wait_with_output().expect("bash output");
+        let matched: Vec<bool> = String::from_utf8_lossy(&out.stdout).lines().map(|l| l == "true").collect();
+        let expected: Vec<bool> = paths.iter().map(|f| deep_build(&files(&[f]), &p).is_some()).collect();
+        assert_eq!(matched, expected, "{paths:?}");
+    }
+
+    /// The workspace's packages, as `ci --affected` reads them.
+    fn workspace() -> Vec<Pkg> {
+        packages(&crate::root(), &crate::metadata().expect("cargo metadata"), &[])
+    }
+
+    #[test]
+    fn ci_deep_build_paths_match_the_workspace() {
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let job = ci.split_once("\n  deep-build:\n").expect("ci.yml has a deep-build job").1;
+        let block = job.split_once("      paths: |\n").expect("deep-build has a paths block").1;
+        let listed: Vec<&str> = block.lines().take_while(|l| l.starts_with("        ")).map(str::trim).filter(|l| !l.is_empty()).collect();
+        let expected = deep_build_paths(&workspace());
+        assert_eq!(listed, expected, "ci.yml's deep-build paths must be, in this order:\n{}", expected.join("\n"));
+    }
+
+    /// The last leg of an archive gate runs the GPU suite from the archive (xtask/archive-shard.sh),
+    /// so every change that picks the archive must reach effectcraft-gpu.
+    #[test]
+    fn every_deep_crate_reaches_the_gpu_suite() {
+        let p = workspace();
+        let deep = deep_crates(&p);
+        assert!(deep.len() >= 5, "{:?}", deep.iter().map(|p| &p.name).collect::<Vec<_>>());
+        for d in deep {
+            assert!(dependents(&d.name, &p).contains(crate::GPU_SUITE), "{} is deep but no dependency of {}", d.name, crate::GPU_SUITE);
+        }
+    }
+
+    #[test]
+    fn the_build_job_archives_the_selection_and_runs_the_rest_after_it() {
+        use crate::Part;
+        let archive = Path::new("/tmp/gate/nextest-archive.tar.zst");
+        // The whole workspace's tests, as a test leg builds them; no filter, so the GPU suite too.
+        let args = args_of(&test_plan(&[], &[], true, true).archive_command(archive, true));
+        assert_eq!(args[..4], ["nextest", "archive", "--archive-file", "/tmp/gate/nextest-archive.tar.zst"]);
+        for build in ["--workspace", "--lib", "--bins", "--tests", "--cargo-message-format"] {
+            assert!(args.iter().any(|a| a == build), "{build} not in {args:?}");
+        }
+        assert!(!args.iter().any(|a| a == "-E" || a == "--partition" || a == "--release" || a == "--profile"), "{args:?}");
+        // A pull request's: the same build, and only the affected packages' test binaries, the GPU suite's included.
+        let args = args_of(&test_plan(&["effectcraft-gpu", "effectcraft-ui-egui"], &[], true, true).archive_command(archive, false));
+        assert!(args.iter().any(|a| a == "--workspace"), "{args:?}");
+        assert!(args.windows(2).any(|w| w == ["-E", "package(=effectcraft-gpu) | package(=effectcraft-ui-egui)"]), "{args:?}");
+        assert!(!args.iter().any(|a| a == "--cargo-message-format"), "{args:?}");
+        // After the archive: the translation report and the doctests, never the GPU suite or nextest.
+        let whole = test_plan(&[], &[], true, true);
+        let rest = whole.describe(Part::AfterArchive).unwrap().join("\n");
+        assert!(rest.contains("missing_translations_report") && rest.contains("--doc"), "{rest}");
+        assert!(!rest.contains("effectcraft-gpu lib") && !rest.contains("nextest"), "{rest}");
+        let shows = whole.describe(Part::Archive).unwrap();
+        assert!(shows.len() == 1 && shows[0].contains("nextest archive --archive-file"), "{shows:?}");
+        // nextest writes the archive
+        assert!(test_plan(&[], &[], false, true).describe(Part::Archive).is_err_and(|e| e.contains("cargo-nextest")));
+        // --affected: the tests step follows the part
+        let p = ws();
+        let tests_step = |part: Part| {
+            let s = steps(&plan(&files(&["crates/time/src/lib.rs"]), &p), &p, true, None, part);
+            let labels: Vec<String> = s.iter().filter(|s| part.runs(s.leg)).map(|s| s.label.clone()).collect();
+            assert_eq!(labels, ["audio backend", "tests (7)"], "{part:?}");
+            s.into_iter().find(|s| s.label.starts_with("tests")).and_then(|s| s.shows.ok()).unwrap_or_default().join("\n")
+        };
+        let shows = tests_step(Part::Archive);
+        assert!(shows.contains("nextest archive") && shows.contains("package(=effectcraft-time)") && !shows.contains("--doc"), "{shows}");
+        let shows = tests_step(Part::AfterArchive);
+        assert!(!shows.contains("nextest") && shows.contains("--doc") && shows.contains("missing_translations_report"), "{shows}");
+    }
+
+    #[test]
+    fn archive_parts_are_one_of_the_ci_parts() {
+        use crate::Part;
+        let args = |words: &[&str]| words.iter().map(|w| w.to_string()).collect::<Vec<String>>();
+        assert_eq!(Part::from_args(&args(&["--archive"])), Ok(Part::Archive));
+        assert_eq!(Part::from_args(&args(&["--after-archive", "--affected"])), Ok(Part::AfterArchive));
+        assert_eq!(Part::from_args(&args(&["--tests", "--shard", "1/4"])), Ok(Part::Tests));
+        assert_eq!(Part::from_args(&args(&[])), Ok(Part::All));
+        for both in [["--archive", "--tests"], ["--lint", "--after-archive"], ["--archive", "--after-archive"], ["--lint", "--tests"]] {
+            assert!(Part::from_args(&args(&both)).is_err(), "{both:?}");
+        }
+        // the build job runs the audio backend check and the tests, never the lint checks
+        for part in [Part::Archive, Part::AfterArchive] {
+            assert!(part.runs(Leg::Tests) && part.runs(Leg::Both) && !part.runs(Leg::Lint));
+        }
+    }
+
+    /// The legs of an archive gate run xtask/archive-shard.sh instead of `ci --tests --shard`: the
+    /// same filter and the same split, the GPU suite on the last leg; ci.yml runs it exactly where the
+    /// build job archives.
+    #[test]
+    fn the_archive_shard_script_splits_the_tests_as_xtask_does() {
+        let script = include_str!("../archive-shard.sh");
+        assert!(script.contains(&format!("\ngpu={}\n", crate::GPU_SUITE)), "the script's GPU suite is GPU_SUITE");
+        assert!(script.contains(&format!("\nnot_gpu='{}'\n", crate::NOT_GPU)), "the script's filter is NOT_GPU");
+        assert!(script.contains(r#"-E "$not_gpu" --partition "slice:$k/$((n - 1))""#));
+        assert!(script.contains(r#"-E "package(=$gpu) & kind(lib)""#));
+        // The three gate inputs test the same condition, so a run either archives or builds per leg.
+        let ci = include_str!("../../.github/workflows/ci.yml");
+        let archived = "\n        && needs.deep-build.outputs.matched == 'true'\n";
+        assert_eq!(ci.matches(archived).count(), 3);
+        for input in ["archive-command", "after-archive-command", "shard-command"] {
+            let body = ci.split_once(&format!("\n      {input}: >-\n")).map(|(_, b)| b).unwrap_or_default();
+            let body: String = body.lines().take_while(|l| l.starts_with("        ")).collect::<Vec<_>>().join("\n");
+            assert!(body.contains(archived.trim()), "{input}: {body}");
+        }
+        assert!(ci.contains("&& 'bash xtask/archive-shard.sh'"));
     }
 }

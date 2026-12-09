@@ -141,6 +141,33 @@ on exactly one leg. It needs nextest: without it a shard fails, even for a chang
 tests, and so does its dry run, with the same error. `cargo xtask ci --affected --tests --shard 2/4
 --dry-run` shows one leg's commands, also when the change runs the full CI.
 
+### Build once, run from an archive
+
+Each leg builds the tests from main's cached build, which costs 1-2 minutes when the change reaches
+only crates near the top of the graph. A change to a crate most of the workspace depends on rebuilds
+everything above it, the apps and the CLI included: 5.5-8 minutes, on every leg. Such a sharded run
+builds the tests once instead. `deep_build` in `xtask/src/affected.rs` decides: a change to the library
+(`src/`, `build.rs`, `Cargo.toml`) of a crate at least `DEEP_DEPENDENTS` (12) workspace crates depend
+on (render and the crates below it), or to the root `Cargo.toml`, `Cargo.lock`, the toolchain file or
+`.cargo/`. ci.yml's `deep-build` job matches the same paths (the test
+`ci_deep_build_paths_match_the_workspace` keeps them equal and prints the list when the graph moves a
+crate across the line), and so do pushes to main and the `full-ci` label; the nightly cold build and
+manual runs always build once. `cargo xtask ci --affected --dry-run` prints which build a change gets.
+
+Then the `build (<os>)` job runs `cargo xtask ci --archive` (with `--affected` on a pull request): the
+same workspace test build as a leg's, into a nextest archive (`cargo nextest archive`) of only the test
+binaries the run runs, the GPU suite's included. After uploading it, `cargo xtask ci --after-archive`
+runs the translation report, the doctests and red-check from that build. On main this job saves the
+cache, with the units both parts record. Each `test <k>/<N>` leg downloads the archive and runs
+`xtask/archive-shard.sh`, which compiles nothing (the corpus check in setup is a `sha256sum` of
+corpus.lock's pins): legs 1 to N-1 run `--partition slice:K/(N-1)` of the archive's nextest tests with
+the same `not package(effectcraft-gpu)` filter, and leg N runs the effectcraft-gpu library suite in
+one process from the archive. Every crate whose change picks the archive is one the GPU suite depends
+on (`every_deep_crate_reaches_the_gpu_suite`), so leg N always has it. Each test runs once, as in the
+per-leg split. The extra job costs about 1.5 minutes of wall time on the critical path (the legs' own
+setup and the download), which a 5.5-8 minute build on every leg more than pays for, and the run takes
+about half the runner minutes.
+
 Formatting, PDF dependency policy, lock-patch and layer checks always run. Assets are checked
 when an asset, an `.attribution` sidecar or `ATTRIBUTION.md` changes. The wasm check selects
 affected L0–L4 and web crates. Every step runs even when an earlier step fails; the final result
@@ -166,7 +193,8 @@ On the leg that saves that entry, actions/rust-cache sets `CRAFT_CACHE_UNITS`, a
 appends Cargo's JSON messages for every build that leg runs to that file (xtask and the tests; on
 a leg that runs them, also the GPU and translation binaries' lookups and the doctests), so
 actions/cache-trim saves only the units this build used. On a sharded gate the saving leg is leg
-1, which runs only a nextest share: the units only the doctest build adds are its doctests'.
+1, which runs only a nextest share: the units only the doctest build adds are its doctests'. When the
+legs run from an archive, the build job saves instead: the archive's build, then the doctests.
 
 ## A bug fix's test fails without the fix
 
