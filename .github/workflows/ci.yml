@@ -258,7 +258,8 @@ jobs:
             joblog "$id" > log.txt || { echo "::warning::no log for $name"; continue; }
             tests 'FLAKY \d+/\d+' < log.txt | awk -v leg="$name" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tnextest retry" }' >> flaky.tsv
           done < jobs.tsv
-          find junit -name junit.xml -print0 2>/dev/null | xargs -0 -r python3 -I -c '
+          # No JUnit directory (sharded legs upload none, gate.yml): the log scan above is the record.
+          [ -d junit ] && find junit -name junit.xml -print0 | xargs -0 -r python3 -I -c '
           import sys, xml.etree.ElementTree as ET
           for f in sys.argv[1:]:
               for tc in ET.parse(f).iter("testcase"):
