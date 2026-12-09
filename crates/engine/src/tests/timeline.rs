@@ -752,6 +752,20 @@ fn time_set_round_trips_negative_displayed_timecode() {
     assert_eq!(s.execute("time.set", json!({"timecode": "-0:00:00:02"})).unwrap()["frame"], 10, "relative when the comp starts at 0");
 }
 
+/// Typed drop-frame timecode follows craft-time: overflowing fields carry before the drop-frame
+/// count, so `0;00;90;00` is the label `0;01;30;00` (EffectCraft's own copy counted 90 s of 30
+/// frames, 2700, which shows as `0;01;30;02`).
+#[test]
+fn time_set_carries_overflowing_drop_frame_fields() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "DF", "width": 64, "height": 64, "frameRate": 29.97, "duration": 600})).unwrap();
+    let mut frame = |tc: &str| s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"].as_i64().unwrap();
+    assert_eq!(frame("0;01;30;00"), 2698);
+    assert_eq!(frame("0;00;90;00"), 2698, "90 s carries to 0;01;30;00");
+    assert_eq!(frame("0;00;59;45"), 1813, "45 frames carry to 0;01;00;15");
+    assert_eq!(frame("0:00:90:00"), 2700, "colon fields stay non-drop");
+}
+
 /// Frames display style: typed digits are a frame count, so 00100 is frame 100, not 1 s (#530).
 #[test]
 fn time_set_reads_frames_style_digits_as_a_frame_count() {
