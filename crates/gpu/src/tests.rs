@@ -2319,3 +2319,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;
