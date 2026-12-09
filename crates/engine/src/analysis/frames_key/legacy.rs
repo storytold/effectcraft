@@ -4,6 +4,7 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Footage, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
+use effectcraft_render::color::Pipe;
 
 use super::fnv;
 
@@ -13,6 +14,9 @@ use super::fnv;
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
+            // the frames are other than theirs, so none of their keys is kept.
+            Some(ItemKind::Footage(f)) if Pipe::of(&p.settings).hlg_to_sdr(f).is_some() => return Vec::new(),
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {
@@ -387,6 +391,9 @@ impl std::fmt::Debug for FootageText<'_> {
             invert_alpha,
             linear_light,
             preserve_rgb,
+            // Those releases had no Tone Map HDR to SDR (`signatures` makes no footage
+            // signature while it converts the footage).
+            tone_map_hdr: _,
             cineon,
             data,
             page,

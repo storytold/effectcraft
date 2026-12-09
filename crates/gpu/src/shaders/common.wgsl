@@ -760,6 +760,17 @@ fn hlg_encode(l: f32) -> f32 {
     return HLG_A * log(12.0 * e - HLG_B) + HLG_C;
 }
 
+// The BT.2100 HLG OOTF (craft_color_transform::hlg::Ootf::apply, run by
+// effectcraft_color::Conversion): scene light as curve 4 decodes it (1.0 = the BT.2408 reference
+// white) → display light with HLG 100% at 1.0, Fd = E · Ys^exponent, with Ys = dot(weights, E) its
+// luminance. Light whose luminance isn't above 0 is black. The weights and the exponent are the
+// CPU's, passed in.
+fn hlg_ootf(c: vec3<f32>, weights: vec3<f32>, exponent: f32) -> vec3<f32> {
+    let e = c * HLG_REF;
+    let ys = dot(weights, e);
+    return select(vec3<f32>(0.0), e * pow(max(ys, 0.0), exponent), ys > 0.0);
+}
+
 fn curve_decode(curve: u32, v: f32) -> f32 {
     let a = abs(v);
     var l = a;
