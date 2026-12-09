@@ -733,12 +733,24 @@ fn compact_palette_rect(screen: Rect, pointer: egui::Pos2) -> Rect {
     Rect::from_min_size(pos2((pointer.x - width * 0.5).clamp(room.min.x, max_x), (pointer.y - 36.0).clamp(room.min.y, max_y)), vec2(width, 32.0))
 }
 
+fn palette_result_id(index: usize) -> egui::Id {
+    egui::Id::unique("quick-apply-compact-result").with(index)
+}
+
+pub(crate) fn close_palette(app: &mut EffectcraftApp, ctx: &egui::Context) {
+    app.dialog = None;
+    if let Some(id) = app.dialog_state.palette_return_focus.take() {
+        ctx.memory_mut(|m| m.request_focus(id));
+    }
+}
+
 /// Quick Apply searches every command (engine + UI) and effect.
 fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let mut q = app.dialog_state.palette_query.clone();
     let mut run: Option<(String, serde_json::Value)> = None;
     let pointer = app.dialog_state.palette_pointer;
     let compact = pointer.is_some();
+    let title = crate::i18n::label(app, "app.commandPalette", "Quick Apply...").trim_end_matches(['.', '…']);
     let mut focus_on_open = app.dialog_state.palette_focus_on_open;
     let items: Vec<(String, String, serde_json::Value, String)> = if compact && q.trim().is_empty() {
         Vec::new()
@@ -767,14 +779,21 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     let (down, up, enter, escape) = ctx
         .input(|i| (i.key_pressed(egui::Key::ArrowDown), i.key_pressed(egui::Key::ArrowUp), i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
     let last = matches.len().saturating_sub(1);
-    let old_sel = app.dialog_state.palette_sel.min(last);
-    let sel = if down {
+    let focused = ctx.memory(|m| m.focused());
+    let focused_result = compact.then(|| (0..matches.len()).find(|&i| focused == Some(palette_result_id(i)))).flatten();
+    let old_sel = focused_result.unwrap_or(app.dialog_state.palette_sel.min(last));
+    let sel = if down && compact && focused_result.is_none() {
+        0
+    } else if down {
         (old_sel + 1).min(last)
     } else if up {
         old_sel.saturating_sub(1)
     } else {
         old_sel
     };
+    let return_to_search = up && focused_result == Some(0);
+    let focus_result = compact && (down || up && focused_result.is_some_and(|i| i > 0));
+    let result_key_filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
     let mut content = |ui: &mut egui::Ui| {
         let mut input = |ui: &mut egui::Ui| {
             if compact {
@@ -787,8 +806,8 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
             // In the compact palette, Tab and assistive input can move from search to results.
             // Wait for the first visible pass of its area, then leave that focus alone.
             if compact {
-                if focus_on_open && ui.is_visible() {
-                    r.request_focus();
+                if (focus_on_open || return_to_search) && ui.is_visible() {
+                    ctx.memory_mut(|m| m.request_focus_with_filter(r.id, egui::EventFilter { horizontal_arrows: true, ..result_key_filter }));
                     focus_on_open = false;
                 }
             } else if !ctx.memory(|m| m.has_focus(r.id)) {
@@ -808,7 +827,13 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         ui.add_space(if compact { 4.0 } else { 8.0 });
         let mut rows = |ui: &mut egui::Ui| {
             for (i, (label, id, params, sc)) in matches.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+                let (row_id, r) = ui.allocate_space(vec2(ui.available_width(), 26.0));
+                let resp = ui.interact(r, if compact { palette_result_id(i) } else { row_id }, Sense::click());
+                if focus_result && i == sel && ui.is_visible() {
+                    ctx.memory_mut(|m| m.request_focus_with_filter(resp.id, result_key_filter));
+                } else if compact && resp.has_focus() {
+                    ctx.memory_mut(|m| m.set_focus_lock_filter(resp.id, result_key_filter));
+                }
                 let p = ui.painter();
                 if i == sel || resp.hovered() {
                     p.rect_filled(r, 4.0, if i == sel { t.row_selected } else { t.hover });
@@ -825,7 +850,7 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
                 if compact {
                     crate::widgets::focus_outline(ui, &resp, t);
                     app.auto.add_response(&format!("quickApply.result.{i}"), &resp, label);
-                    if i == sel && sel != old_sel {
+                    if i == sel && (focus_result || sel != old_sel) {
                         ui.scroll_to_rect(r, None);
                     }
                 }
@@ -847,7 +872,14 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
         let screen = ctx.content_rect();
         let bar = compact_palette_rect(screen, pointer);
         let id = egui::Id::unique("quick-apply-compact");
-        let area = egui::Area::new(id).kind(egui::UiKind::Modal).order(egui::Order::Foreground).sense(Sense::hover()).fixed_pos(bar.min).constrain_to(screen);
+        let area = egui::Area::new(id)
+            .kind(egui::UiKind::Modal)
+            .accessible_name(title)
+            .order(egui::Order::Foreground)
+            .sense(Sense::hover())
+            .default_size(bar.size())
+            .fixed_pos(bar.min)
+            .constrain_to(screen);
         egui::Modal::new(id)
             .area(area)
             .backdrop_color(Color32::TRANSPARENT)
@@ -869,10 +901,7 @@ fn palette(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
     app.dialog_state.palette_sel = if q == app.dialog_state.palette_query { sel } else { 0 };
     app.dialog_state.palette_query = q;
     if escape || run.is_some() {
-        app.dialog = None;
-        if let Some(id) = app.dialog_state.palette_return_focus.take() {
-            ctx.memory_mut(|m| m.request_focus(id));
-        }
+        close_palette(app, ctx);
     }
     if let Some((id, params)) = run
         && let Err(e) = crate::menus::invoke(app, ctx, &id, params)
@@ -993,20 +1022,30 @@ mod tests {
         });
         out.textures_delta.clear();
         frame(&mut app, &ctx);
-        let search = app.auto.find("quickApply.search").unwrap();
+        // The automation registry deliberately returns the previous pass first. Use the visible
+        // pass here because the Area's sizing pass may have been positioned elsewhere.
+        let search = app.auto.elements.iter().find(|e| e.id == "quickApply.search").unwrap();
         assert_eq!(app.dialog_state.palette_pointer, Some(pointer));
-        assert!(search.rect[1] < pointer.y && pointer.y - search.rect[1] < 48.0);
-        assert!(ctx.memory(|m| m.has_focus(search.response_id.unwrap())));
+        assert!(search.rect[1] < pointer.y && pointer.y - search.rect[1] < 48.0, "search {:?}, pointer {pointer:?}", search.rect);
+        let search_id = search.response_id.unwrap();
+        assert!(ctx.memory(|m| m.has_focus(search_id)));
 
         app.dialog_state.palette_query = "comp".into();
         frame(&mut app, &ctx);
-        let result = app.auto.find("quickApply.result.0").unwrap().response_id.unwrap();
-        ctx.memory_mut(|m| m.request_focus(result));
+        let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+        frame_with(&mut app, &ctx, vec![key(egui::Key::ArrowDown)]);
+        let result = app.auto.elements.iter().find(|e| e.id == "quickApply.result.0").unwrap().response_id.unwrap();
+        assert!(ctx.memory(|m| m.has_focus(result)), "Arrow Down moves actual focus to a result");
         frame(&mut app, &ctx);
         assert!(ctx.memory(|m| m.has_focus(result)), "drawing the palette must not steal focus from results");
+        frame_with(&mut app, &ctx, vec![key(egui::Key::ArrowUp)]);
+        assert!(ctx.memory(|m| m.has_focus(search_id)), "Arrow Up from the first result returns to search");
 
-        let escape = egui::Event::Key { key: egui::Key::Escape, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        frame_with(&mut app, &ctx, vec![escape]);
+        let mut out = ctx.run_ui(egui::RawInput { events: vec![key(egui::Key::Escape)], ..Default::default() }, |ui| {
+            crate::menus::handle_shortcuts(&mut app, ui.ctx());
+            show(&mut app, ui.ctx());
+        });
+        out.textures_delta.clear();
         assert_eq!(app.dialog, None);
         assert!(ctx.memory(|m| m.has_focus(previous)));
     }

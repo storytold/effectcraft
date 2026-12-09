@@ -336,6 +336,8 @@ fn escape_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
     if app.dialog == Some(crate::Dialog::LayerStyles) {
         crate::panels::layer_styles_dialog::finish(app, false);
+    } else if app.dialog == Some(crate::Dialog::CommandPalette) {
+        crate::panels::dialogs::close_palette(app, ctx);
     } else if app.dialog == Some(crate::Dialog::GradientEditor) {
         // Escape is Cancel: the preview rolls back.
         crate::panels::gradient_editor::finish(app, false, ctx);
@@ -369,6 +371,10 @@ fn cancel_dialog(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
     if app.dialog == Some(crate::Dialog::GradientEditor) {
         crate::panels::gradient_editor::finish(app, false, ctx);
+        return;
+    }
+    if app.dialog == Some(crate::Dialog::CommandPalette) {
+        crate::panels::dialogs::close_palette(app, ctx);
         return;
     }
     // Escape in Settings is Cancel: restore the settings from when it opened.
