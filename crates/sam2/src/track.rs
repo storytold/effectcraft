@@ -301,6 +301,7 @@ mod tests {
             let logits = Tensor::from_slice(&m.logits, (1, 1, 256, 256), &candle_core::Device::Cpu).unwrap();
             let want = candle_nn::ops::sigmoid(&logits.upsample_bilinear2d(h, w, false).unwrap()).unwrap().flatten_all().unwrap().to_vec1::<f32>().unwrap();
             let got = to_frame(&m, (w, h)).unwrap().prob;
+            assert_eq!(got.len(), want.len(), "{w}x{h}");
             assert!(want.iter().zip(&got).all(|(a, b)| a.to_bits() == b.to_bits()), "{w}x{h}");
         }
         assert!(to_frame(&m, (0, 0)).is_err());

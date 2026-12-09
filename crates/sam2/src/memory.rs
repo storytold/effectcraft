@@ -153,27 +153,40 @@ mod tests {
     /// encoding of the 64 x 64 grid laid out as `[4096, 64]`.
     #[test]
     fn memories_share_one_position_table() {
-        let pos = sine_position(32, 64, 64).unwrap().flatten_from(2).unwrap().squeeze(0).unwrap().t().unwrap().contiguous().unwrap();
-        let conv = |shape: &[usize]| Conv {
-            w: Tensor::zeros(shape.to_vec(), DType::F32, &Device::Cpu).unwrap(),
-            b: Tensor::zeros(shape[0], DType::F32, &Device::Cpu).unwrap(),
-            padding: 0,
-            stride: 1,
-            groups: 1,
+        let zeros = |shape: Vec<usize>| Tensor::zeros(shape, DType::F32, &Device::Cpu).unwrap();
+        let mut weights = std::collections::HashMap::new();
+        let mut weight_and_bias = |name: &str, shape: Vec<usize>| {
+            weights.insert(format!("memory_encoder.{name}.bias"), zeros(vec![shape[0]]));
+            weights.insert(format!("memory_encoder.{name}.weight"), zeros(shape));
         };
-        let encoder = MemoryEncoder {
-            down: vec![],
-            final_conv: conv(&[1, 1, 1, 1]),
-            feature_projection: conv(&[1, 1, 1, 1]),
-            fuser: vec![],
-            projection: conv(&[1, 1, 1, 1]),
-            occlusion: Tensor::zeros((1, 64), DType::F32, &Device::Cpu).unwrap(),
-            pos: pos.clone(),
-        };
+        let mut channels = 1;
+        for i in 0..4 {
+            let layer = format!("mask_downsampler.layers.{i}");
+            let next = channels * 4;
+            weight_and_bias(&format!("{layer}.conv"), vec![next, channels, 3, 3]);
+            weight_and_bias(&format!("{layer}.layer_norm"), vec![next]);
+            channels = next;
+        }
+        for i in 0..2 {
+            let layer = format!("memory_fuser.layers.{i}");
+            weight_and_bias(&format!("{layer}.depthwise_conv"), vec![256, 1, 7, 7]);
+            weight_and_bias(&format!("{layer}.layer_norm"), vec![256]);
+            weight_and_bias(&format!("{layer}.pointwise_conv1"), vec![1024, 256]);
+            weight_and_bias(&format!("{layer}.pointwise_conv2"), vec![256, 1024]);
+        }
+        weight_and_bias("mask_downsampler.final_conv", vec![256, 256, 1, 1]);
+        weight_and_bias("feature_projection", vec![256, 256, 1, 1]);
+        weight_and_bias("projection", vec![64, 256, 1, 1]);
+        for i in 0..2 {
+            weights.insert(format!("memory_encoder.memory_fuser.layers.{i}.scale"), zeros(vec![256]));
+        }
+        weights.insert("occlusion_spatial_embedding_parameter".into(), zeros(vec![1, 64]));
+        let encoder = MemoryEncoder::load(&Weights::from_map(weights).unwrap()).unwrap();
         let tokens = Tensor::zeros((4096, 64), DType::F32, &Device::Cpu).unwrap();
         let (a, b) = (encoder.finish(&tokens, true).unwrap(), encoder.finish(&tokens, false).unwrap());
         assert_eq!(a.pos.id(), b.pos.id());
         assert_eq!(a.pos.dims(), &[4096, 64]);
-        assert_eq!(a.pos.flatten_all().unwrap().to_vec1::<f32>().unwrap(), pos.flatten_all().unwrap().to_vec1::<f32>().unwrap());
+        let expected = sine_position(32, 64, 64).unwrap().permute((0, 2, 3, 1)).unwrap().contiguous().unwrap();
+        assert_eq!(a.pos.flatten_all().unwrap().to_vec1::<f32>().unwrap(), expected.flatten_all().unwrap().to_vec1::<f32>().unwrap());
     }
 }

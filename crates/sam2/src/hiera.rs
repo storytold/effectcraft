@@ -371,7 +371,7 @@ impl Hiera {
         Ok(Tensor::from_vec(out, (1, h, w, self.hidden), &candle_core::Device::Cpu)?)
     }
 
-    /// [`Hiera::pos`], built once per grid size for the CPU path; the GPU encoder keeps its own copy.
+    /// [`Hiera::pos`] for the CPU path, reusing the last grid size. The GPU encoder keeps its own table.
     fn pos_cached(&self, h: usize, w: usize) -> Result<Tensor> {
         if let Some((key, t)) = self.pos_cache.lock().unwrap_or_else(PoisonError::into_inner).as_ref()
             && *key == (h, w)
@@ -458,7 +458,7 @@ mod tests {
         assert!(do_pool(&x, 0).is_err());
     }
 
-    /// The CPU path builds the position table once per grid size and reuses it; another size gets its own table.
+    /// The CPU path reuses its last position table until the grid size changes.
     #[test]
     fn the_cpu_path_reuses_the_position_table_for_a_grid_size() {
         let (hidden, bg, window0) = (2usize, 4usize, 2usize);

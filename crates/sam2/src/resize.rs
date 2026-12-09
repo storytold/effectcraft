@@ -80,9 +80,8 @@ fn bilinear_axis(n_in: usize, n_out: usize) -> Vec<(usize, usize, f64)> {
 }
 
 /// `candle`'s `upsample_bilinear2d(.., align_corners = false)` of `planes` row-major `h x w` images to `oh x ow`,
-/// with `after(plane, value)` applied to each output value, over all cores. Every value comes out bit for bit as
-/// `candle` makes it (same `f64` arithmetic), then `after`; it only does the work in one pass instead of one pass
-/// per step on one core.
+/// with `after(plane, value)` applied to each output value. Different sizes use parallel row interpolation
+/// with `candle`'s exact `f64` arithmetic. Matching sizes apply `after` directly in a single loop.
 pub(crate) fn bilinear_resize_map(
     src: &[f32],
     planes: usize,

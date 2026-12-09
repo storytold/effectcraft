@@ -83,8 +83,9 @@ Mean IoU (after the object returns, in brackets) and seconds per tracked frame:
 | reenter | 0.982 (0.975) | 0.981 (0.970) | 0.978 (0.966) | **0.694 (0.110)** |
 | s / tracked frame | 0.69 | 0.70 | 0.79 | 1.17 |
 
-The classic engine scores 0.98 / 0.98 / 0.49 / 0.62 on the same clips. Peak tracker state is 88 MB for every size (the
-weights are not counted). The clips are synthetic and easy, so they cannot tell the sizes apart on accuracy: **no larger
+The classic engine scores 0.98 / 0.98 / 0.49 / 0.62 on the same clips. These runs used the earlier tracker that stored a
+separate position table with each frame. The tracker now shares that table across frames. The clips are synthetic and
+easy, so they cannot tell the sizes apart on accuracy: **no larger
 size tracked better here, and Large lost the object after it left and came back** (IoU 0.11 after the return, where
 Tiny, Small and Base+ found it again). That is the model's behaviour on this clip, not the port:
 Large matches PyTorch stage by stage. Whether a larger size helps on real footage is not measured.
