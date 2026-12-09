@@ -818,3 +818,5 @@ mod tests {
         }
     }
 }
+
+// CI probe for #4688: not for merge.
