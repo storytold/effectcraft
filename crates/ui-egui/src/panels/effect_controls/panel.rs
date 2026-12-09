@@ -104,6 +104,16 @@ fn paint_header_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, bp: &egui::Pai
     }
 }
 
+fn describe_header(response: &egui::Response, header: &EffectHdr<'_>, active: bool) {
+    response.widget_info(|| {
+        let label = if header.missing { crate::i18n::tr_args("{} (effect not installed)", &[&header.shown]) } else { header.shown.to_owned() };
+        egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
+    });
+    if header.missing {
+        response.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
+    }
+}
+
 /// The effect header's name field while renaming: Enter or blur commits, Escape cancels.
 fn rename_field(app: &mut EffectcraftApp, ui: &mut egui::Ui, h: &EffectHdr, mut value: String, actions: &mut Actions) {
     let EffectHdr { g, shown, r, tw, reset, rename_id, layer_id, .. } = *h;
@@ -405,13 +415,7 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
             ctx.data_mut(|d| d.insert_temp(rename_id, shown.clone()));
             ctx.data_mut(|d| d.insert_temp(rename_id.with("start"), true));
         }
-        hresp.widget_info(|| {
-            let label = if missing { crate::i18n::tr_args("{} (effect not installed)", &[&shown]) } else { shown.clone() };
-            egui::WidgetInfo::selected(egui::Role::Button, true, active, label)
-        });
-        if missing {
-            hresp.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
-        }
+        describe_header(&hresp, &hdr_cx, active);
         app.auto.add(&format!("effectControls.effect.{}", g.uid), r, &g.name);
         if hresp.clicked() || hresp.drag_started() || hresp.secondary_clicked() {
             let (shift, command) = ui.input(|i| (i.modifiers.shift, i.modifiers.command));
