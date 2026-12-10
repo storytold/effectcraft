@@ -903,24 +903,16 @@ fn formats(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// Reveal in Explorer / Finder / File Manager for a render item's output (#4213): opens the folder
-/// of the file its last render wrote (the first file of a sequence), else of where it would write,
-/// as Reveal in Finder does for footage.
+/// of the file its last render wrote (the first file of a sequence), as Reveal in Finder does for
+/// footage. Like the queue menu it needs a render: a file already at Output To is not this item's.
 fn reveal_output(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "renderQueue.revealOutput";
     // `execute` skips `enabled()` when an `item` is given, so the run checks the host too.
     desktop_reveal().map_err(|e| bad(C, e))?;
     let i = item_or_last(s, p, C)?;
     let it = s.project.render_queue.get(i).ok_or_else(|| bad(C, "no such render queue item"))?;
-    let rendered = it.last_output.is_some();
-    let path = it.last_output.clone().or_else(|| s.resolve_output(it)).filter(|p| !p.trim().is_empty());
-    let path = path.ok_or_else(|| bad(C, "the item has no Output To; choose where to save it first"))?;
-    let missing = || {
-        if rendered {
-            format!("{path} is no longer there; it was moved or deleted after the render")
-        } else {
-            format!("{path} has not been rendered yet; render the item first")
-        }
-    };
+    let path = it.last_output.clone().ok_or_else(|| bad(C, "the item has not been rendered yet; render it first"))?;
+    let missing = || format!("{path} is no longer there; it was moved or deleted after the render");
     let url = super::layer_menu::reveal_folder_url(s, &path, missing).map_err(|e| bad(C, e))?;
     s.events.push(crate::Event::OpenUrl(url.clone()));
     Ok(json!({"url": url, "path": path}))
