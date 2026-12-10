@@ -279,6 +279,16 @@ impl History {
         self.trim(levels, &before);
     }
 
+    /// Record a step made from `current`, the session's project, which the caller keeps editing in
+    /// place afterwards (an analysis that writes results as they come). The state archived keeps
+    /// the allocation it had, and `current` becomes a copy: two states with ids of their own never
+    /// share a snapshot, because the ids are told apart by the snapshot's address.
+    pub fn record_current(&mut self, label: &str, current: &mut Arc<Project>, levels: usize) {
+        let fresh = Arc::new(Project::clone(current));
+        let before = std::mem::replace(current, fresh);
+        self.record(label, before, levels);
+    }
+
     /// Keep the undone states as a branch growing from `from` (the state a new step starts from).
     pub fn abandon_redo(&mut self, from: &Arc<Project>) {
         if self.redo.is_empty() {

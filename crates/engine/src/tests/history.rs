@@ -349,3 +349,31 @@ fn expect_refuses_when_the_named_state_is_not_current() {
     s.execute("edit.history.goto", json!({"id": b, "expect": here})).unwrap();
     assert_eq!(current_id(&mut s), b);
 }
+
+/// An analysis records its step from the session's project and goes on editing it in place: the
+/// state recorded and the current state are told apart, so undo then redo returns to the id the
+/// listing gave the current state, and a jump to that id works.
+#[test]
+fn a_step_recorded_from_the_current_project_keeps_both_states_apart() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "T", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    s.history.record_current("Analyze Track", &mut s.project, 50);
+    let y = current_id(&mut s);
+    assert!(y != a, "the step made a new current state");
+    let listed = ids(&mut s);
+    assert_eq!(listed.iter().collect::<std::collections::HashSet<_>>().len(), listed.len(), "every state has its own id: {listed:?}");
+    assert!(listed.contains(&a) && listed.contains(&y), "{listed:?}");
+    assert!(s.undo());
+    assert_eq!(current_id(&mut s), a);
+    assert!(s.redo());
+    assert_eq!(current_id(&mut s), y, "redo returns to the id the listing gave the current state");
+    assert!(s.goto_history(&a) && s.goto_history(&y));
+    assert_eq!(current_id(&mut s), y);
+    let mut after = ids(&mut s);
+    after.sort();
+    let mut before = listed;
+    before.sort();
+    assert_eq!(after, before, "no state was lost");
+}
