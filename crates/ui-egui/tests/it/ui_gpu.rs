@@ -1,5 +1,5 @@
 //! The viewer on the GPU compositor (egui_kittest with wgpu): frames composited on the GPU match
-//! the CPU viewer. Skips without a GPU adapter (CI). Set `EC_SNAPSHOT_DIR` to keep PNGs.
+//! the CPU viewer. Skips without a GPU adapter, unless `EFFECTCRAFT_REQUIRE_GPU=1` (CI). Set `EC_SNAPSHOT_DIR` to keep PNGs.
 
 use crate::support::same_adapter;
 use effectcraft_engine::Session;
@@ -36,10 +36,11 @@ pub(crate) fn wait_for_compositor(h: &mut Harness<'_, EffectcraftApp>) {
 }
 
 /// Whether wgpu finds any adapter at all (egui_kittest's wgpu harness needs one; CI runners
-/// without a GPU skip).
-fn any_adapter() -> bool {
+/// without a GPU skip, unless `EFFECTCRAFT_REQUIRE_GPU=1`).
+fn any_adapter(test: &str) -> bool {
     let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor::new_without_display_handle());
-    !pollster::block_on(instance.enumerate_adapters(eframe::wgpu::Backends::all())).is_empty()
+    let found = !pollster::block_on(instance.enumerate_adapters(eframe::wgpu::Backends::all())).is_empty();
+    crate::gpu_test::require_gpu(test, if found { Ok(()) } else { Err("no wgpu adapter") }).is_some()
 }
 
 fn small_session() -> Session {
@@ -55,8 +56,7 @@ fn small_session() -> Session {
 #[test]
 fn the_interface_draws_and_composites_on_the_cpu_while_the_gpu_compositor_is_built() {
     let _device = crate::gpu_test::lock();
-    if !any_adapter() {
-        eprintln!("no wgpu adapter: skipping");
+    if !any_adapter(module_path!()) {
         return;
     }
     let (release, gate) = std::sync::mpsc::channel::<()>();
@@ -117,8 +117,7 @@ fn the_interface_draws_and_composites_on_the_cpu_while_the_gpu_compositor_is_bui
 #[test]
 fn a_compositor_build_that_panics_leaves_the_viewer_on_the_cpu() {
     let _device = crate::gpu_test::lock();
-    if !any_adapter() {
-        eprintln!("no wgpu adapter: skipping");
+    if !any_adapter(module_path!()) {
         return;
     }
     let s = small_session();
@@ -143,10 +142,7 @@ fn a_compositor_build_that_panics_leaves_the_viewer_on_the_cpu() {
 #[test]
 fn viewer_draws_gpu_frames_that_match_the_cpu() {
     let _device = crate::gpu_test::lock();
-    let Some(probe) = effectcraft_gpu::Gpu::headless() else {
-        eprintln!("no GPU adapter: skipping");
-        return;
-    };
+    let Some(probe) = crate::gpu_test::require_gpu("viewer_draws_gpu_frames_that_match_the_cpu", effectcraft_gpu::Gpu::try_headless()) else { return };
     let adapter = effectcraft_engine::render::Accelerator::name(&probe);
     eprintln!("headless compositor adapter: {adapter}");
     // egui-wgpu creates its GL device with WebGL2's limits, which the compositor declines.
@@ -240,8 +236,7 @@ fn a_lost_device_draws_nothing_autosaves_and_closes() {
 #[test]
 fn the_viewer_exposes_32_bpc_frames_on_the_gpu() {
     let _device = crate::gpu_test::lock();
-    if !any_adapter() {
-        eprintln!("no wgpu adapter: skipping");
+    if !any_adapter(module_path!()) {
         return;
     }
     let mut s = Session::default();

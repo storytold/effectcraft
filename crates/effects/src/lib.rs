@@ -34,6 +34,7 @@ pub mod fidelity;
 mod generate;
 mod generate2;
 mod generate3;
+pub mod gpu_ids;
 mod grain_shared;
 mod keying;
 mod keying2;
@@ -89,7 +90,10 @@ pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sampl
 pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
-pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
+pub use distort3::{
+    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
+    smear_setup, warp_inverse_map,
+};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
@@ -106,7 +110,7 @@ pub use stylize2::{strobe_on, strobe_seed};
 pub use blur2::{CAMERA_LENS_MAX_RADIUS, camera_lens_plain, camera_lens_radius, camera_lens_spans, radial_fast_pad};
 pub use generate::{cell_size, four_color_jitter, four_color_softening, gen_mode};
 pub use generate2::pattern_kind as cell_pattern_kind;
-pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, lightning_segments, radio_plan};
+pub use generate2::{BoltSeg, Contour, Ghost, RadioPlan, Wave, flare_ghosts, flare_style, lightning_segments, radio_plan};
 pub use generate3::{
     Coverage, MarksPlan, PaintPlan, Seg, eyedropper_color, marks_plan, paint_bucket_region, paint_plan, plan_reads_pixels, poly_segs, scribble_style,
 };
@@ -139,7 +143,9 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{
+    Proj as VrProjection, converter_projections as vr_converter_projections, cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation,
+};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[
@@ -577,6 +583,10 @@ pub trait EffectHost: Sync {
     fn params_at(&self, _layer_time: f64) -> Option<Params> {
         None
     }
+    /// Stored keyframe times in layer seconds for a parameter of the current effect.
+    fn param_key_times(&self, _id: &str) -> Vec<f64> {
+        Vec::new()
+    }
     /// Parameter `id` (a [`flatten_params`] id such as `birthRate`) of effect `effect_index` in
     /// the layer's stack (the running effect's [`EffectEnv::effect_index`]) at another **layer
     /// time**: stepped particle systems sample their Birth Rate (#1373) and producer position
@@ -612,6 +622,9 @@ pub struct EffectEnv<'a> {
     pub working_space: Option<effectcraft_color::ColorSpace>,
     /// Working-space pixels are linear light (Linearize Working Space).
     pub working_linear: bool,
+    /// Encode linear color written as RGB by effects that read raw auxiliary planes. None for a
+    /// linear working buffer or an effect invoked without a colour pipeline.
+    pub linear_aux_encoding: Option<effectcraft_color::ColorSpace>,
     /// The project works in 32 bpc float (Levels' "Off for 32 bpc Color" clips only below it).
     pub float_depth: bool,
     /// The composition's shutter (angle and phase in degrees, samples per frame) when both the
@@ -780,7 +793,7 @@ pub fn registry() -> &'static [EffectSpec] {
         v.extend(object_matte::specs());
         v.sort_by(|a, b| a.category.cmp(b.category).then(a.name.cmp(b.name)));
         for s in v.iter_mut() {
-            if GPU_EFFECTS.contains(&s.id) {
+            if is_gpu_effect(s.id) {
                 s.gpu = true;
             }
         }
@@ -1200,300 +1213,11 @@ fn nested_group<'a>(g: &'a mut PropGroup, ids: &mut Ids, path: &str) -> Option<&
 }
 
 /// Effects the GPU compositor (`effectcraft-gpu`) implements with the CPU effect's semantics
-/// (GPU Acceleration; the Effects & Presets GPU badge). Expression controls are
-/// pass-throughs and count as GPU effects too.
-pub const GPU_EFFECTS: &[&str] = &[
-    "ec.blur.gaussian",
-    "ec.blur.fastbox",
-    "ec.blur.directional",
-    "ec.stylize.glow",
-    "ec.color.levels",
-    "ec.color.curves",
-    "ec.color.huesaturation",
-    "ec.color.tint",
-    "ec.generate.fill",
-    "ec.generate.gradientramp",
-    "ec.noise.fractal",
-    "ec.perspective.dropshadow",
-    "ec.color.brightnesscontrast",
-    "ec.color.exposure",
-    "ec.channel.invert",
-    "ec.distort.transform",
-    "ec.distort.turbulentdisplace",
-    "ec.distort.displacementmap",
-    "ec.distort.wavewarp",
-    "ec.distort.ripple",
-    "ec.distort.twirl",
-    "ec.distort.bulge",
-    "ec.distort.cclens",
-    "ec.distort.meshwarp",
-    "ec.stylize.mosaic",
-    "ec.stylize.findedges",
-    "ec.stylize.emboss",
-    // Blur, transition and generate family (effectcraft-gpu `fx_generate`).
-    "ec.blur.radial",
-    "ec.blur.cameralens",
-    "ec.blur.ccradialfast",
-    "ec.transition.venetian",
-    "ec.transition.linearwipe",
-    "ec.transition.radialwipe",
-    "ec.transition.gradientwipe",
-    "ec.generate.cellpattern",
-    "ec.generate.checkerboard",
-    "ec.generate.grid",
-    "ec.generate.fourcolor",
-    "ec.noise.noise",
-    "ec.noise.addgrain",
-    // effectcraft-gpu fx_color
-    "ec.color.colorbalance",
-    "ec.color.vibrance",
-    "ec.color.lumetri",
-    "ec.color.blackwhite",
-    "ec.color.tritone",
-    "ec.color.colorama",
-    "ec.color.channelmixer",
-    "ec.color.selectivecolor",
-    "ec.key.linearcolor",
-    "ec.keying.keylight",
-    // effectcraft-gpu fx_key (keying, matte, channel)
-    "ec.key.colorkey",
-    "ec.key.luma",
-    "ec.key.colorrange",
-    "ec.key.extract",
-    "ec.key.differencematte",
-    "ec.key.colordifference",
-    "ec.key.screen",
-    "ec.key.spill",
-    "ec.key.advancedspill",
-    "ec.key.keycleaner",
-    "ec.key.unmult",
-    "ec.matte.simplechoker",
-    "ec.matte.mattechoker",
-    "ec.matte.refinesoft",
-    "ec.matte.refinehard",
-    "ec.channel.setmatte",
-    "ec.channel.setchannels",
-    "ec.channel.shiftchannels",
-    "ec.channel.removecolormatting",
-    "ec.channel.arithmetic",
-    "ec.channel.solidcomposite",
-    "ec.channel.combiner",
-    "ec.channel.blend",
-    "ec.channel.calculations",
-    "ec.channel.compoundarithmetic",
-    // effectcraft-gpu fx_tone (colour correction)
-    "ec.color.levelsic",
-    "ec.color.gammapedestalgain",
-    "ec.color.photofilter",
-    "ec.color.changecolor",
-    "ec.color.changetocolor",
-    "ec.color.leavecolor",
-    "ec.color.broadcast",
-    "ec.color.colorbalancehls",
-    "ec.color.videolimiter",
-    "ec.color.psarbitrarymap",
-    "ec.color.cctoner",
-    "ec.color.cccoloroffset",
-    "ec.color.cckernel",
-    "ec.color.autolevels",
-    "ec.color.autocontrast",
-    "ec.color.autocolor",
-    "ec.color.equalize",
-    "ec.color.shadowhighlight",
-    "ec.color.cccolorneutralizer",
-    "ec.color.colorstabilizer",
-    // effectcraft-gpu fx_stylize (stylize, distort)
-    "ec.stylize.posterize",
-    "ec.stylize.threshold",
-    "ec.stylize.ccthreshold",
-    "ec.stylize.ccthresholdrgb",
-    "ec.stylize.strobe",
-    "ec.stylize.ccvignette",
-    "ec.stylize.scatter",
-    "ec.stylize.brushstrokes",
-    "ec.stylize.roughenedges",
-    "ec.stylize.texturize",
-    "ec.stylize.motiontile",
-    "ec.stylize.cckaleida",
-    "ec.stylize.ccrepetile",
-    "ec.distort.mirror",
-    "ec.distort.offset",
-    "ec.distort.polar",
-    "ec.distort.spherize",
-    "ec.distort.cornerpin",
-    "ec.distort.opticscompensation",
-    "ec.distort.magnify",
-    "ec.distort.ccslant",
-    "ec.distort.ccsmear",
-    "ec.distort.ccsplit",
-    "ec.distort.ccsplit2",
-    "ec.distort.cctiler",
-    "ec.distort.ccgriddler",
-    "ec.distort.liquify",
-    "ec.distort.twirllegacy",
-    "ec.distort.ccripplepulse",
-    "ec.distort.ccpowerpin",
-    "ec.distort.ccflomotion",
-    // effectcraft-gpu fx_noise (noise, blur, time)
-    "ec.noise.turbulent",
-    "ec.noise.median",
-    "ec.noise.medianlegacy",
-    "ec.noise.dustscratches",
-    "ec.noise.removegrain",
-    "ec.noise.noisealpha",
-    "ec.noise.noisehls",
-    "ec.noise.noisehlsauto",
-    "ec.blur.smart",
-    "ec.blur.bilateral",
-    "ec.blur.sharpen",
-    "ec.blur.unsharp",
-    "ec.blur.compound",
-    "ec.blur.channel",
-    "ec.channel.minimax",
-    "ec.time.echo",
-    "ec.time.posterizetime",
-    // effectcraft-gpu fx_warp (warps, cartoon)
-    "ec.distort.warp",
-    "ec.distort.bezierwarp",
-    "ec.distort.ccbendit",
-    "ec.distort.ccpageturn",
-    "ec.distort.smear",
-    "ec.distort.reshape",
-    "ec.stylize.coloremboss",
-    "ec.stylize.cartoon",
-    // effectcraft-gpu fx_extra (shapes, bevels)
-    "ec.generate.circle",
-    "ec.generate.ellipse",
-    "ec.transition.iriswipe",
-    "ec.perspective.bevelalpha",
-    "ec.perspective.beveledges",
-    "ec.obsolete.gaussianlegacy",
-    // GPU effects, part B: 3D Channel.
-    "ec.3d.channelextract",
-    "ec.3d.cryptomatte",
-    "ec.3d.depthmatte",
-    "ec.3d.depthoffield",
-    "ec.3d.extractor",
-    "ec.3d.fog3d",
-    "ec.3d.idmatte",
-    "ec.3d.identifier",
-    // Colour management.
-    "ec.utility.applylut",
-    "ec.color.ociocdl",
-    "ec.color.ociocolorspace",
-    "ec.color.ociodisplay",
-    "ec.color.ociofile",
-    "ec.color.ociolook",
-    "ec.utility.colorprofileconverter",
-    // Immersive Video.
-    "ec.vr.blur",
-    "ec.vr.chromaticaberrations",
-    "ec.vr.colorgradients",
-    "ec.vr.converter",
-    "ec.vr.denoise",
-    "ec.vr.digitalglitch",
-    "ec.vr.fractalnoise",
-    "ec.vr.glow",
-    "ec.vr.planetosphere",
-    "ec.vr.rotatesphere",
-    "ec.vr.sharpen",
-    "ec.vr.spheretoplane",
-    // Simulation render passes.
-    "ec.sim.ccrainfall",
-    "ec.sim.ccsnowfall",
-    "ec.sim.ccstarburst",
-    "ec.sim.ccbubbles",
-    "ec.sim.ccdrizzle",
-    "ec.sim.cchair",
-    "ec.sim.ccmrmercury",
-    "ec.sim.caustics",
-    "ec.sim.waveworld",
-    "ec.sim.foam",
-    "ec.sim.shatter",
-    "ec.sim.carddance",
-    "ec.transition.cardwipe",
-    // effectcraft-gpu fx_particles (particle render passes)
-    "ec.sim.ccparticleworld",
-    "ec.sim.ccparticlesystems2",
-    "ec.sim.particleplayground",
-    "ec.sim.ccballaction",
-    "ec.sim.ccpixelpolly",
-    "ec.sim.ccscatterize",
-    "ec.noise.curlnoise",
-    // effectcraft-gpu fx_light (the CC light family)
-    "ec.generate.cclightrays",
-    "ec.generate.cclightburst",
-    "ec.generate.cclightsweep",
-    "ec.transition.cclightwipe",
-    // effectcraft-gpu fx_transition (transitions, perspective)
-    "ec.transition.blockdissolve",
-    "ec.transition.ccglasswipe",
-    "ec.transition.ccgridwipe",
-    "ec.transition.ccimagewipe",
-    "ec.transition.ccjaws",
-    "ec.transition.cclinesweep",
-    "ec.transition.ccradialscalewipe",
-    "ec.transition.ccscalewipe",
-    "ec.transition.cctwister",
-    "ec.transition.ccwarpomatic",
-    "ec.perspective.radialshadow",
-    "ec.distort.ccbender",
-    "ec.distort.ccblobbylize",
-    "ec.perspective.cccylinder",
-    "ec.perspective.ccsphere",
-    "ec.perspective.ccspotlight",
-    "ec.perspective.ccenvironment",
-    "ec.perspective.3dglasses",
-    // effectcraft-gpu fx_text (glyph coverage rasterised on the CPU)
-    "ec.text.numbers",
-    "ec.text.timecode",
-    // effectcraft-gpu fx_time (frames fetched by the host, combined on the GPU)
-    "ec.time.timedifference",
-    "ec.time.timedisplacement",
-    "ec.time.ccforcemotionblur",
-    "ec.time.ccwidetime",
-    "ec.time.pixelmotionblur",
-    "ec.time.timewarp",
-    // effectcraft-gpu fx_pixel2 (pixel ports, part C)
-    "ec.blur.cccross",
-    "ec.blur.ccradial",
-    "ec.blur.ccvector",
-    "ec.blur.reduceflicker",
-    "ec.channel.cccomposite",
-    "ec.color.colorlink",
-    "ec.utility.cineon",
-    "ec.utility.hdrcompander",
-    "ec.utility.hdrcompression",
-    "ec.utility.growbounds",
-    "ec.utility.ccoverbrights",
-    "ec.stylize.ccblockload",
-    "ec.stylize.ccburnfilm",
-    "ec.stylize.ccglass",
-    "ec.stylize.cchextile",
-    "ec.stylize.ccmrsmoothie",
-    "ec.stylize.ccplastic",
-    "ec.key.innerouter",
-    "ec.key.ccsimplewireremoval",
-    "ec.obsolete.basic3d",
-    // effectcraft-gpu fx_gen2 (generators, part C: CPU plans rasterised on the GPU)
-    "ec.obsolete.lightning",
-    "ec.generate.advancedlightning",
-    "ec.generate.beam",
-    "ec.generate.lensflare",
-    "ec.generate.radiowaves",
-    "ec.generate.vegas",
-    "ec.generate.stroke",
-    "ec.generate.scribble",
-    "ec.generate.writeon",
-    "ec.generate.paintbucket",
-    "ec.generate.eyedropperfill",
-    "ec.generate.ccgluegun",
-    "ec.generate.ccthreads",
-    "ec.generate.audiospectrum",
-    "ec.generate.audiowaveform",
-    "ec.obsolete.basictext",
-    "ec.obsolete.pathtext",
-];
+/// (GPU Acceleration; the Effects & Presets GPU badge), from [`gpu_ids`]. Expression controls
+/// are not listed and return `false` here: their specs set `gpu` themselves (pass-throughs).
+pub fn is_gpu_effect(id: &str) -> bool {
+    gpu_ids::GROUPS.iter().any(|g| g.contains(&id))
+}
 
 /// Effects that can read [`EffectHost::comp_scene`] (the comp camera or the first comp light):
 /// their output changes when the camera, the lights or the layer's own transform move, so the
@@ -1605,6 +1329,40 @@ pub(crate) fn run_fx(id: &str, vals: &[(&str, Value)], img: Image, time: f64, en
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plugin_parameter_limit_depends_on_manifest_api() {
+        use plugin::{PluginManifest, PluginParam, PluginParamKind};
+
+        let mut manifest = PluginManifest {
+            api: 2,
+            id: "org.example.many_parameters".into(),
+            name: "Many Parameters".into(),
+            category: "Test".into(),
+            version: String::new(),
+            author: String::new(),
+            description: String::new(),
+            params: Vec::new(),
+        };
+        let param = |index| PluginParam {
+            id: format!("control_{index}"),
+            name: format!("Control {index}"),
+            group: String::new(),
+            kind: PluginParamKind::Checkbox { default: false },
+        };
+        manifest.params.extend((0..1029).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.extend((1029..4096).map(param));
+        assert!(manifest.validate().is_ok());
+        manifest.params.push(param(4096));
+        assert!(manifest.validate().unwrap_err().contains("at most 4096"));
+
+        manifest.api = 1;
+        manifest.params.truncate(257);
+        assert!(manifest.validate().unwrap_err().contains("at most 256"));
+        manifest.params.pop();
+        assert!(manifest.validate().is_ok());
+    }
 
     /// #1938: Corner Pin's growth spans the pinned quad, and past the side cap or the pixel
     /// budget it is cut by one factor instead of being dropped.

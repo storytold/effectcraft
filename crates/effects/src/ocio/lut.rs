@@ -8,7 +8,7 @@ use crate::file_cache::{self, Registered};
 #[derive(Clone, Debug)]
 pub enum FileXform {
     /// A lattice/1D LUT with an optional per-channel piecewise-linear shaper (cineSpace pre-LUT).
-    Lut { lut: Lut, shaper: Option<[Vec<(f32, f32)>; 3]> },
+    Lut { lut: Arc<Lut>, shaper: Option<Arc<[Vec<(f32, f32)>; 3]>> },
     /// CDL corrections by id (in file order).
     Cdl(Vec<(String, Cdl)>),
     /// A matrix with offset (Sony Imageworks `.spimtx`), as a MatrixTransform's.
@@ -195,21 +195,21 @@ pub fn parse_file(text: &str, ext: &str) -> Option<FileXform> {
         return (!v.is_empty()).then_some(FileXform::Cdl(v));
     }
     if ext == "csp" || text.trim_start().starts_with("CSPLUTV100") {
-        return parse_csp(text).map(|(lut, s)| FileXform::Lut { lut, shaper: Some(s) });
+        return parse_csp(text).map(|(lut, s)| FileXform::Lut { lut: Arc::new(lut), shaper: Some(Arc::new(s)) });
     }
     if ext == "spimtx" {
         return parse_spimtx(text);
     }
     if ext == "spi1d" || text.trim_start().starts_with("Version") {
-        return parse_spi1d(text).map(|lut| FileXform::Lut { lut, shaper: None });
+        return parse_spi1d(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
     }
     if ext == "spi3d" || text.trim_start().starts_with("SPILUT") {
-        return parse_spi3d(text).map(|lut| FileXform::Lut { lut, shaper: None });
+        return parse_spi3d(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
     }
     if ext == "cube" || text.contains("LUT_3D_SIZE") || text.contains("LUT_1D_SIZE") {
-        return parse_cube(text).map(|lut| FileXform::Lut { lut, shaper: None });
+        return parse_cube(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None });
     }
-    parse_3dl(text).map(|lut| FileXform::Lut { lut, shaper: None })
+    parse_3dl(text).map(|lut| FileXform::Lut { lut: Arc::new(lut), shaper: None })
 }
 
 /// [`load_file`]'s cache, by parameter text (bounded like [`crate::load_lut`]'s).

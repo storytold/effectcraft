@@ -22,20 +22,7 @@ use crate::effects::{GBuf, op};
 pub(crate) const KERNELS: &[&str] = &["fxv_convert", "fxv_box_h", "fxv_box_v", "fxv_point", "fxv_gen", "fxv_wrap_pad"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.vr.blur",
-    "ec.vr.chromaticaberrations",
-    "ec.vr.colorgradients",
-    "ec.vr.converter",
-    "ec.vr.denoise",
-    "ec.vr.digitalglitch",
-    "ec.vr.fractalnoise",
-    "ec.vr.glow",
-    "ec.vr.planetosphere",
-    "ec.vr.rotatesphere",
-    "ec.vr.sharpen",
-    "ec.vr.spheretoplane",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::VR;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -137,13 +124,12 @@ fn rotate(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
 
 fn converter(e: &mut Enc, ctx: &EffectCtx, img: &GpuImage) -> Option<GpuImage> {
     let pr = ctx.params;
-    let from = (pr.e("sourceProjection"), pr.f("sourceHorizontalFov"));
-    let to = (pr.e("targetProjection"), pr.f("targetHorizontalFov"));
-    if from.0 == to.0 && (!matches!(from.0, 4 | 5) || from.1 == to.1) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
+    let [from, to] = effectcraft_effects::vr_converter_projections(pr);
+    if from.same_projection(to) && pr.f("tilt") == 0.0 && pr.f("pan") == 0.0 && pr.f("roll") == 0.0 {
         return Some(img.clone());
     }
     let m = rot(ctx, "tilt", "pan", "roll");
-    let (from, to) = ((from.0, from.1 as f32), (to.0, to.1 as f32));
+    let (from, to) = ((from.kind, from.fov as f32), (to.kind, to.fov as f32));
     per_eye(e, img, layout(ctx), |e, img, _| Some(convert(e, img, from, to, &m, img.width, img.height, None)))
 }
 

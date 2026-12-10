@@ -469,7 +469,6 @@ const JAPANESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "このビルドにはモデルのクレジットが含まれていません。"),
     ("No nested compositions", "ネストされたコンポジションはありません"),
     ("No shortcut", "ショートカットなし"),
-    ("No unlocked layer selected", "ロックされていないレイヤーが選択されていません"),
     ("No video", "ビデオなし"),
     ("None", "なし"),
     ("Not applied: tick it in the list to add it.", "未適用：リストでチェックを入れると追加されます。"),
@@ -1336,6 +1335,11 @@ const JAPANESE: &[(&str, &str)] = &[
     ("Waveform", "波形"),
     ("steps", "ステップ"),
     ("GPU Acceleration (no GPU: software)", "GPUアクセラレーション（GPUなし：ソフトウェア）"),
+    ("Vertical scroll bar", "縦スクロールバー"),
+    ("Horizontal scroll bar", "横スクロールバー"),
+    ("Outline scroll bar", "アウトラインのスクロールバー"),
+    ("Time scroll bar", "時間のスクロールバー"),
+    ("Layers scroll bar", "レイヤーのスクロールバー"),
 ];
 
 const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
@@ -1617,7 +1621,6 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "此副本未内置模型致谢。"),
     ("No nested compositions", "没有嵌套合成"),
     ("No shortcut", "无快捷键"),
-    ("No unlocked layer selected", "未选择已解锁的图层"),
     ("No video", "无视频"),
     ("None", "无"),
     ("Not applied: tick it in the list to add it.", "未应用：在列表中勾选即可添加。"),
@@ -2464,6 +2467,11 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Show mesh", "显示网格"),
     ("Record Options...", "记录选项..."),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（无 GPU：软件）"),
+    ("Vertical scroll bar", "垂直滚动条"),
+    ("Horizontal scroll bar", "水平滚动条"),
+    ("Outline scroll bar", "大纲滚动条"),
+    ("Time scroll bar", "时间滚动条"),
+    ("Layers scroll bar", "图层滚动条"),
 ];
 
 /// Swedish (`sv`), written from the English source.
@@ -2746,7 +2754,6 @@ const SWEDISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Inga modellkrediteringar finns inbyggda i den här kopian."),
     ("No nested compositions", "Inga kapslade kompositioner"),
     ("No shortcut", "Inget kortkommando"),
-    ("No unlocked layer selected", "Inget upplåst lager markerat"),
     ("No video", "Ingen video"),
     ("None", "Ingen"),
     ("Not applied: tick it in the list to add it.", "Inte använd: markera den i listan för att lägga till den."),
@@ -3755,6 +3762,11 @@ const SWEDISH: &[(&str, &str)] = &[
     ("Object {} ({})", "Objekt {} ({})"),
     ("Source", "Källa"),
     ("Active Camera ({})", "Aktiv kamera ({})"),
+    ("Vertical scroll bar", "Lodrät rullningslist"),
+    ("Horizontal scroll bar", "Vågrät rullningslist"),
+    ("Outline scroll bar", "Rullningslist för översikt"),
+    ("Time scroll bar", "Rullningslist för tid"),
+    ("Layers scroll bar", "Rullningslist för lager"),
 ];
 
 const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
@@ -4036,7 +4048,6 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "此副本未內置模型致謝。"),
     ("No nested compositions", "沒有嵌套合成"),
     ("No shortcut", "無快速鍵"),
-    ("No unlocked layer selected", "未選取已解鎖的圖層"),
     ("No video", "無視訊"),
     ("None", "無"),
     ("Not applied: tick it in the list to add it.", "未應用：在清單中勾選即可添加。"),
@@ -4831,6 +4842,11 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Software Rendering", "軟體算繪"),
     ("GPU Acceleration ({})", "GPU 加速（{}）"),
     ("GPU Acceleration (no GPU: software)", "GPU 加速（無 GPU：軟體）"),
+    ("Vertical scroll bar", "垂直捲軸"),
+    ("Horizontal scroll bar", "水平捲軸"),
+    ("Outline scroll bar", "大綱捲軸"),
+    ("Time scroll bar", "時間捲軸"),
+    ("Layers scroll bar", "圖層捲軸"),
 ];
 
 /// Ukrainian (uk): original translations of the same interface rows as the Chinese catalogs.
@@ -5128,7 +5144,6 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Ця копія не містить відомостей про моделі."),
     ("No nested compositions", "Немає вкладених композицій"),
     ("No shortcut", "Немає клавіатурного скорочення"),
-    ("No unlocked layer selected", "Не виділено жодного розблокованого шару"),
     ("No video", "Немає відео"),
     ("None", "Немає"),
     ("Not applied: tick it in the list to add it.", "Не застосовано: позначте в списку, щоб додати."),
@@ -5423,6 +5438,11 @@ const UKRAINIAN: &[(&str, &str)] = &[
     ("Per Layer", "На шар"),
     ("Video Scopes", "Відеоскопи"),
     ("GPU Acceleration (no GPU: software)", "Прискорення GPU (без GPU: програмне)"),
+    ("Vertical scroll bar", "Вертикальна смуга прокручування"),
+    ("Horizontal scroll bar", "Горизонтальна смуга прокручування"),
+    ("Outline scroll bar", "Смуга прокручування структури"),
+    ("Time scroll bar", "Смуга прокручування часу"),
+    ("Layers scroll bar", "Смуга прокручування шарів"),
 ];
 
 // Brazilian Portuguese.
@@ -5700,7 +5720,6 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Nenhum crédito de modelos foi incluído nesta cópia."),
     ("No nested compositions", "Nenhuma composição aninhada"),
     ("No shortcut", "Sem atalho"),
-    ("No unlocked layer selected", "Nenhuma camada desbloqueada selecionada"),
     ("No video", "Sem vídeo"),
     ("None", "Nenhum"),
     ("Not applied: tick it in the list to add it.", "Não aplicado: marque-o na lista para adicioná-lo."),
@@ -6200,6 +6219,11 @@ const PORTUGUESE: &[(&str, &str)] = &[
     ("files", "arquivos"),
     ("Video Scopes", "Escopos de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleração de GPU (sem GPU: software)"),
+    ("Vertical scroll bar", "Barra de rolagem vertical"),
+    ("Horizontal scroll bar", "Barra de rolagem horizontal"),
+    ("Outline scroll bar", "Barra de rolagem da estrutura"),
+    ("Time scroll bar", "Barra de rolagem do tempo"),
+    ("Layers scroll bar", "Barra de rolagem das camadas"),
 ];
 
 /// Polish (pl): original translations covering every row in the Chinese panel catalogs.
@@ -6483,7 +6507,6 @@ const POLISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Ta kopia nie zawiera informacji o modelach."),
     ("No nested compositions", "Brak zagnieżdżonych kompozycji"),
     ("No shortcut", "Brak skrótu"),
-    ("No unlocked layer selected", "Nie zaznaczono odblokowanej warstwy"),
     ("No video", "Brak wideo"),
     ("None", "Brak"),
     ("Not applied: tick it in the list to add it.", "Niezastosowany: zaznacz go na liście, aby go dodać."),
@@ -6970,6 +6993,11 @@ const POLISH: &[(&str, &str)] = &[
     ("Layer Styles", "Style warstwy"),
     ("Video Scopes", "Wskaźniki wideo"),
     ("GPU Acceleration (no GPU: software)", "Akceleracja GPU (bez GPU: programowa)"),
+    ("Vertical scroll bar", "Pionowy pasek przewijania"),
+    ("Horizontal scroll bar", "Poziomy pasek przewijania"),
+    ("Outline scroll bar", "Pasek przewijania konspektu"),
+    ("Time scroll bar", "Pasek przewijania czasu"),
+    ("Layers scroll bar", "Pasek przewijania warstw"),
 ];
 
 /// Czech (cs): original translations covering every row in the Chinese panel catalogs.
@@ -7256,7 +7284,6 @@ const CZECH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Tato sestava neobsahuje údaje o použitých modelech."),
     ("No nested compositions", "Žádné vnořené kompozice"),
     ("No shortcut", "Bez zkratky"),
-    ("No unlocked layer selected", "Není vybrána odemknutá vrstva"),
     ("No video", "Žádné video"),
     ("None", "Žádné"),
     ("Not applied: tick it in the list to add it.", "Nepoužito: pro přidání položku zaškrtněte v seznamu."),
@@ -7539,6 +7566,11 @@ const CZECH: &[(&str, &str)] = &[
     ("Per Layer", "Na vrstvu"),
     ("Video Scopes", "Videoskopy"),
     ("GPU Acceleration (no GPU: software)", "Akcelerace GPU (bez GPU: software)"),
+    ("Vertical scroll bar", "Svislý posuvník"),
+    ("Horizontal scroll bar", "Vodorovný posuvník"),
+    ("Outline scroll bar", "Posuvník osnovy"),
+    ("Time scroll bar", "Posuvník času"),
+    ("Layers scroll bar", "Posuvník vrstev"),
 ];
 
 /// Spanish: neutral, tú, sentence case; the same source strings as the Chinese catalogs, in the same
@@ -7836,7 +7868,6 @@ const SPANISH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "No se incluyeron créditos de modelos en esta copia."),
     ("No nested compositions", "No hay composiciones anidadas"),
     ("No shortcut", "Sin método abreviado"),
-    ("No unlocked layer selected", "No hay ninguna capa desbloqueada seleccionada"),
     ("No video", "Sin vídeo"),
     ("None", "Ninguno"),
     ("Not applied: tick it in the list to add it.", "No aplicado: márcalo en la lista para añadirlo."),
@@ -8114,6 +8145,11 @@ const SPANISH: &[(&str, &str)] = &[
     ("Project", "Proyecto"),
     ("Video Scopes", "Monitores de vídeo"),
     ("GPU Acceleration (no GPU: software)", "Aceleración por GPU (sin GPU: software)"),
+    ("Vertical scroll bar", "Barra de desplazamiento vertical"),
+    ("Horizontal scroll bar", "Barra de desplazamiento horizontal"),
+    ("Outline scroll bar", "Barra de desplazamiento del esquema"),
+    ("Time scroll bar", "Barra de desplazamiento del tiempo"),
+    ("Layers scroll bar", "Barra de desplazamiento de las capas"),
 ];
 
 /// Georgian (ka): every row of the Chinese catalogs, in the same order (the tests keep them in step).
@@ -8405,7 +8441,6 @@ const GEORGIAN: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "ამ ასლში მოდელების მონაცემები არ არის ჩაშენებული."),
     ("No nested compositions", "ჩადგმული კომპოზიციები არ არის"),
     ("No shortcut", "მალსახმობის გარეშე"),
-    ("No unlocked layer selected", "განბლოკილი შრე არ არის მონიშნული"),
     ("No video", "ვიდეოს გარეშე"),
     ("None", "არცერთი"),
     ("Not applied: tick it in the list to add it.", "არ არის გამოყენებული: დასამატებლად მონიშნეთ სიაში."),
@@ -9091,6 +9126,11 @@ const GEORGIAN_PANELS: &[(&str, &str)] = &[
     ("Open in Essential Graphics", "ძირითად გრაფიკაში გახსნა"),
     ("Video preview is off (Preview panel): audio only", "ვიდეოს წინასწარი ნახვა გამორთულია (წინასწარი ნახვის პანელი): მხოლოდ აუდიო"),
     ("Solid…", "სოლიდი…"),
+    ("Vertical scroll bar", "ვერტიკალური გადახვევის ზოლი"),
+    ("Horizontal scroll bar", "ჰორიზონტალური გადახვევის ზოლი"),
+    ("Outline scroll bar", "სტრუქტურის გადახვევის ზოლი"),
+    ("Time scroll bar", "დროის გადახვევის ზოლი"),
+    ("Layers scroll bar", "შრეების გადახვევის ზოლი"),
 ];
 
 /// French: vouvoiement, infinitive for commands, sentence case; the same source strings as the other
@@ -9395,7 +9435,6 @@ const FRENCH: &[(&str, &str)] = &[
     ("No model credits were built into this copy.", "Aucun crédit de modèle n’est intégré à cette copie."),
     ("No nested compositions", "Aucune composition imbriquée"),
     ("No shortcut", "Aucun raccourci"),
-    ("No unlocked layer selected", "Aucun calque déverrouillé sélectionné"),
     ("No video", "Aucune vidéo"),
     ("None", "Aucun"),
     ("Not applied: tick it in the list to add it.", "Non appliqué : cochez-le dans la liste pour l’ajouter."),
@@ -10406,6 +10445,11 @@ const FRENCH: &[(&str, &str)] = &[
     ("Label {} name", "Nom de l’étiquette {}"),
     ("Stroke width presets", "Préréglages d’épaisseur du contour"),
     ("Close font search", "Fermer la recherche de polices"),
+    ("Vertical scroll bar", "Barre de défilement verticale"),
+    ("Horizontal scroll bar", "Barre de défilement horizontale"),
+    ("Outline scroll bar", "Barre de défilement du plan"),
+    ("Time scroll bar", "Barre de défilement du temps"),
+    ("Layers scroll bar", "Barre de défilement des calques"),
 ];
 
 #[cfg(test)]
@@ -10440,6 +10484,7 @@ mod tests {
         ("dock.rs", include_str!("../dock.rs")),
         ("dock_ui.rs", include_str!("../dock_ui.rs")),
         ("header.rs", include_str!("../header.rs")),
+        ("i18n.rs", include_str!("../i18n.rs")),
         ("menus/bar.rs", include_str!("../menus/bar.rs")),
         ("menus/commands.rs", include_str!("../menus/commands.rs")),
         ("menus/entries.rs", include_str!("../menus/entries.rs")),

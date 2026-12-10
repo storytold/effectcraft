@@ -28,21 +28,7 @@ use crate::effects::{GBuf, gaussian_blur};
 pub(crate) const KERNELS: &[&str] = &["fxm_raster", "fxm_post", "fxm_mercury", "fxm_drizzle", "fxm_wave", "fxm_caustics"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.sim.ccrainfall",
-    "ec.sim.ccsnowfall",
-    "ec.sim.ccstarburst",
-    "ec.sim.ccbubbles",
-    "ec.sim.ccdrizzle",
-    "ec.sim.cchair",
-    "ec.sim.ccmrmercury",
-    "ec.sim.caustics",
-    "ec.sim.waveworld",
-    "ec.sim.foam",
-    "ec.sim.shatter",
-    "ec.sim.carddance",
-    "ec.transition.cardwipe",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::SIM;
 
 /// Largest item table (floats) the raster kernel takes; bigger plans render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;

@@ -558,3 +558,108 @@ fn protected_regions_keep_speed_under_time_stretch() {
     s.project = std::sync::Arc::new(p);
     assert!(near(st(&s, 1.5), 2.0));
 }
+
+/// A project with one template instance on "Main": (session, Main, the instance's layer id,
+/// the card's control ids, the instance's identity).
+fn with_instance() -> (Session, ItemId, u64, Value, u64) {
+    let (mut s, card, _, ids) = card();
+    // The tests below count undo steps: none may fall off the end.
+    s.prefs.general.undo_levels = 500;
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "frameRate": 30, "duration": 2})).unwrap();
+    let main = s.active_comp_id().unwrap();
+    let r = s.execute("layer.addItem", json!({"item": card.0})).unwrap();
+    let instance = r["instance"].as_u64().expect("layer.addItem answers the identity of a template instance");
+    (s, main, r["layer"].as_u64().unwrap(), ids, instance)
+}
+
+fn overridden(s: &mut Session, params: Value) -> bool {
+    s.execute("essential.instance", params).unwrap()["controls"][1]["overridden"].as_bool().unwrap()
+}
+
+/// A call naming an instance that has gone is refused with `InstanceGone` and changes nothing.
+fn assert_gone(s: &mut Session, instance: u64, ids: &Value) {
+    let revision = s.revision;
+    let e = s.execute("essential.set", json!({"instance": instance, "control": ids["opacity"], "value": 10})).unwrap_err();
+    assert!(matches!(&e, crate::EngineError::InstanceGone(n) if *n == instance.to_string()), "{e:?}");
+    assert_eq!(s.revision, revision, "a refused call changes nothing");
+}
+
+#[test]
+fn an_instance_identity_follows_undo_redo_and_history_jumps() {
+    let (mut s, main, layer, ids, old) = with_instance();
+    let card = s.project.find_by_name("Card").unwrap().id.0;
+    let base = s.history.undo.len();
+    let first = s.history_tree().into_iter().find(|n| n.current).unwrap().id;
+    // The identity is answered by every way to find the instance, and is its own, not the ids'.
+    let info = s.execute("comp.info", json!({"comp": main.0})).unwrap();
+    assert_eq!(info["layers"][0]["instance"], json!(old));
+    assert_eq!(s.execute("essential.instance", json!({"layer": layer})).unwrap()["instance"], json!(old));
+    // It addresses the instance without `comp`, `layer` or a selection; `layer` alone still works.
+    s.execute("essential.set", json!({"instance": old, "control": ids["opacity"], "value": 40})).unwrap();
+    assert!(overridden(&mut s, json!({"instance": old})));
+    s.execute("essential.revert", json!({"comp": main.0, "layer": layer})).unwrap();
+    assert!(!overridden(&mut s, json!({"instance": old})));
+    // Undo past its creation: gone. Redo: it is the same instance again.
+    let top = s.history.undo.len();
+    while s.history.undo.len() >= base {
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+    assert!(s.project.comp(main).unwrap().layer(LayerId(layer)).is_none());
+    assert_gone(&mut s, old, &ids);
+    while s.history.undo.len() < top {
+        s.execute("edit.redo", json!({})).unwrap();
+    }
+    s.execute("essential.set", json!({"instance": old, "control": ids["opacity"], "value": 40})).unwrap();
+    // Undo, then a new instance at the same ids: it is another instance with another identity.
+    while s.history.undo.len() >= base {
+        s.execute("edit.undo", json!({})).unwrap();
+    }
+    let again = s.execute("layer.addItem", json!({"comp": main.0, "item": card})).unwrap();
+    assert_eq!(again["layer"], json!(layer), "the undo handed the layer id out again");
+    let new = again["instance"].as_u64().unwrap();
+    assert_ne!(new, old);
+    assert_gone(&mut s, old, &ids);
+    s.execute("essential.set", json!({"instance": new, "control": ids["opacity"], "value": 40})).unwrap();
+    // A jump to the branch that holds the first instance brings its identity back, and takes the
+    // second one away.
+    assert!(s.goto_history(&first));
+    s.execute("essential.set", json!({"instance": old, "control": ids["opacity"], "value": 40})).unwrap();
+    assert_gone(&mut s, new, &ids);
+    // An identity and a layer that name different layers are a mistake, not a choice.
+    let other = s.execute("layer.addItem", json!({"comp": main.0, "item": card})).unwrap()["layer"].clone();
+    let e = s.execute("essential.set", json!({"comp": main.0, "instance": old, "layer": other, "control": ids["opacity"], "value": 10})).unwrap_err();
+    assert!(e.to_string().contains("different layers"), "{e}");
+}
+
+#[test]
+fn an_instance_identity_is_refused_after_the_project_is_replaced() {
+    let dir = out_dir("essential_instance_identity");
+    let path = dir.join("p.ecproj").to_string_lossy().to_string();
+    for replacing in ["file.newProject", "file.openDemoProject", "file.closeProject", "file.open", "file.revert"] {
+        let (mut s, main, layer, ids, old) = with_instance();
+        s.execute("file.saveAs", json!({"path": path})).unwrap();
+        s.execute(replacing, if replacing == "file.open" { json!({"path": path}) } else { json!({}) }).unwrap();
+        assert_gone(&mut s, old, &ids);
+        if replacing == "file.open" || replacing == "file.revert" {
+            // The reopened project holds an instance at the very ids of the old one: `comp` and
+            // `layer` still reach it, and it has an identity of its own.
+            let now = s.execute("essential.instance", json!({"comp": main.0, "layer": layer})).unwrap()["instance"].as_u64().unwrap();
+            assert_ne!(now, old);
+            s.execute("essential.set", json!({"instance": now, "control": ids["opacity"], "value": 40})).unwrap();
+            assert!(overridden(&mut s, json!({"instance": now})));
+        }
+    }
+}
+
+/// A project value passed to `replace_project` may be a clone of one in use and carry identities;
+/// those are dropped, so a caller that holds one is refused.
+#[test]
+fn an_instance_identity_is_refused_after_replacing_with_a_clone_of_the_project() {
+    let (mut s, main, layer, ids, old) = with_instance();
+    let clone = (*s.project).clone();
+    assert_eq!(clone.instance_ids.get(main, LayerId(layer)), Some(old), "the clone carries the identity");
+    s.replace_project(clone, None);
+    assert_gone(&mut s, old, &ids);
+    let now = s.execute("essential.instance", json!({"comp": main.0, "layer": layer})).unwrap()["instance"].as_u64().unwrap();
+    assert_ne!(now, old);
+}

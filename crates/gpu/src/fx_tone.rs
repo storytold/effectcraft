@@ -19,28 +19,7 @@ use crate::effects::{GBuf, gaussian_blur, op, rgb};
 pub(crate) const KERNELS: &[&str] = &["fxt_point"];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.color.levelsic",
-    "ec.color.gammapedestalgain",
-    "ec.color.photofilter",
-    "ec.color.changecolor",
-    "ec.color.changetocolor",
-    "ec.color.leavecolor",
-    "ec.color.broadcast",
-    "ec.color.colorbalancehls",
-    "ec.color.videolimiter",
-    "ec.color.psarbitrarymap",
-    "ec.color.cctoner",
-    "ec.color.cccoloroffset",
-    "ec.color.cckernel",
-    "ec.color.autolevels",
-    "ec.color.autocontrast",
-    "ec.color.autocolor",
-    "ec.color.equalize",
-    "ec.color.shadowhighlight",
-    "ec.color.cccolorneutralizer",
-    "ec.color.colorstabilizer",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::TONE;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -315,6 +294,7 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
             let stops = match pr.e("tones") {
                 0 => vec![g("shadows"), g("highlights")],
                 2 => vec![g("shadows"), g("darktones"), g("midtones"), g("brights"), g("highlights")],
+                3 => vec![g("midtones"); 2],
                 _ => vec![g("shadows"), g("midtones"), g("highlights")],
             };
             p.u[0] = [9, stops.len() as u32 - 1, 0, 0];

@@ -46,25 +46,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.obsolete.lightning",
-    "ec.generate.advancedlightning",
-    "ec.generate.beam",
-    "ec.generate.lensflare",
-    "ec.generate.radiowaves",
-    "ec.generate.vegas",
-    "ec.generate.stroke",
-    "ec.generate.scribble",
-    "ec.generate.writeon",
-    "ec.generate.paintbucket",
-    "ec.generate.eyedropperfill",
-    "ec.generate.ccgluegun",
-    "ec.generate.ccthreads",
-    "ec.generate.audiospectrum",
-    "ec.generate.audiowaveform",
-    "ec.obsolete.basictext",
-    "ec.obsolete.pathtext",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::GEN2;
 
 /// Largest item table (floats) the raster kernels take; bigger plans render on the CPU.
 const MAX_FLOATS: usize = 1 << 24;
@@ -424,6 +406,7 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let f = b.to_px(pr.v2("flareCenter"));
     let lens = pr.e("lensType");
+    let (rotation, length, flare_color, spike_color) = effectcraft_effects::flare_style(pr);
     let (w, h) = (ctx.layer_size[0] * b.scale, ctx.layer_size[1] * b.scale);
     let c = (b.offset[0] + w * 0.5, b.offset[1] + h * 0.5);
     let diag = (w * w + h * h).sqrt().max(1.0);
@@ -438,7 +421,9 @@ fn lens_flare(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     p.u[0][0] = ghosts.len() as u32;
     p.f[0] = [f.0 as f32, f.1 as f32, c.0 as f32, c.1 as f32];
     p.f[1] = [diag as f32, core_k, rays, halo_r];
-    p.f[2] = [(pr.f("flareBrightness") / 100.0) as f32, (pr.f("blendWithOriginal") / 100.0) as f32, 0.0, 0.0];
+    p.f[2] = [(pr.f("flareBrightness") / 100.0) as f32, (pr.f("blendWithOriginal") / 100.0) as f32, rotation as f32, length as f32];
+    p.f[3] = rgb(flare_color);
+    p.f[4] = rgb(spike_color);
     let buf = e.data(&data);
     run(e, "fg2_flare", &p, b, None, Some(&buf))
 }

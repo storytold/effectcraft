@@ -25,7 +25,7 @@ fn harness() -> (Harness<'static, EffectcraftApp>, [u64; 6]) {
         .with_context_setup(effectcraft_ui_egui::framework::install_headless)
         .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().ui.timeline.show_modes = true;
-    h.state_mut().ui.timeline.columns_w = 900.0;
+    h.state_mut().ui.timeline.outline_width = Some(900.0);
     h.run_steps(3);
     (h, ids)
 }

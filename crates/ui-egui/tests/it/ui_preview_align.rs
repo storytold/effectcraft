@@ -233,6 +233,8 @@ fn playback_prefetches_past_the_cached_frames_ahead() {
     let cid = h.state().session.active_comp_id().unwrap();
     let series = h.state().shown_series(cid);
     let scale = series.scale as f64 / 1000.0;
+    // Off, or a setup slower than its one idle second (coverage) caches frames past 120 too.
+    invoke(&mut h, "playback.cacheWhenIdle", json!({"value": false}));
     // The first 120 frames (5 s) are cached: more than the widest old window (16 workers × 6).
     for f in 0..120 {
         h.state().request_frame(cid, f, scale);
