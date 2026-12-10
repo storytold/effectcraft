@@ -14,7 +14,7 @@ use effectcraft_render::three_d::camera::{self, layer_frame};
 use serde_json::{Value, json};
 
 use super::layer::insert_layer;
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, resolve_layers_skipping};
 use crate::{EngineError, Result, Session, cmd};
 
 fn arr(v: Vec3) -> [f64; 3] {
@@ -366,8 +366,7 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let lights: Vec<LayerId> = match p.get("layers").or_else(|| p.get("layer")) {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| resolve_layer(&comp, v)).collect(),
-        Some(v) => resolve_layer(&comp, v).into_iter().collect(),
+        Some(v) => resolve_layers_skipping(&comp, v)?,
         None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(Layer::is_light)).collect(),
     };
     if lights.is_empty() || lights.iter().any(|id| !comp.layer(*id).is_some_and(Layer::is_light)) {
@@ -422,8 +421,7 @@ fn control_light(s: &mut Session, p: &Value) -> Result<Value> {
 /// Model layers a "from 3D Model" command reads: `layers`/`layer`, else the selected model layers.
 fn model_layers(s: &Session, p: &Value, comp: &Comp, cmd: &str) -> Result<Vec<LayerId>> {
     let ids: Vec<LayerId> = match p.get("layers").or_else(|| p.get("layer")) {
-        Some(Value::Array(a)) => a.iter().filter_map(|v| resolve_layer(comp, v)).collect(),
-        Some(v) => resolve_layer(comp, v).into_iter().collect(),
+        Some(v) => resolve_layers_skipping(comp, v)?,
         None => s.state.selected_layers.iter().copied().filter(|id| comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))).collect(),
     };
     if ids.is_empty() || ids.iter().any(|id| !comp.layer(*id).is_some_and(|l| matches!(l.source, LayerSource::Model { .. }))) {

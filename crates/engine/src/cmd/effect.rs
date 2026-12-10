@@ -320,10 +320,17 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
             let n = n.as_u64().unwrap_or(0);
             fx.groups().find(|g| g.uid == n).or_else(|| usize::try_from(n.saturating_sub(1)).ok().and_then(|i| fx.groups().nth(i)))
         }
-        Some(Value::String(name)) => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        // `"@uid"`: the effect with that uid and no other, never a place or a name.
+        Some(v @ Value::String(name)) => match super::id_ref(v) {
+            Some(uid) => fx.groups().find(|g| g.uid == uid),
+            None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
+        },
         _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),
     }
-    .ok_or_else(|| bad(cmd, "no such effect"))?;
+    .ok_or_else(|| match p.get("effect") {
+        Some(v) => bad(cmd, format!("no such effect {v}")),
+        None => bad(cmd, "no such effect"),
+    })?;
     Ok((cid, lid, g.uid))
 }
 
@@ -962,7 +969,7 @@ pub(crate) fn selected_effects(s: &Session) -> Vec<(LayerId, Uid)> {
     out
 }
 
-/// Effects named by `effect` / `effects` (uids, names or 1-based indexes), else the selection.
+/// Effects named by `effect` / `effects` (uids, `"@uid"`, names or 1-based indexes), else the selection.
 fn effects_p(s: &Session, p: &Value, cmd: &str) -> Result<Vec<(LayerId, Uid)>> {
     if p.get("effect").is_some() {
         let (_, lid, uid) = find_fx(s, p, cmd)?;

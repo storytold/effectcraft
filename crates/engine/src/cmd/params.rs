@@ -112,9 +112,21 @@ fn digits_id(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// Resolve a layer reference: id (number), `#n` / index (1-based), or name. An all-digit string
-/// that names no layer is resolved as the number it spells.
+/// The id of an id-only reference: `"@57"` (`@` and one or more ASCII digits that fit a `u64`) is 57.
+/// Anything else, a bare number, `#n`, a name or `@` with other text after it, is `None`. A layer,
+/// effect, mask or text animator written this way names the one with that id or uid and is never
+/// read as a place or a name, so a stale id is refused instead of landing on another item.
+pub(crate) fn id_ref(v: &Value) -> Option<u64> {
+    v.as_str()?.strip_prefix('@').and_then(digits_id)
+}
+
+/// Resolve a layer reference: `"@n"` (the layer with id `n`, never a place), id (number; else the
+/// 1-based place it spells), `#n` (1-based place from the top), or name. An all-digit string that
+/// names no layer is resolved as the number it spells.
 pub(crate) fn resolve_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
+    if let Some(id) = id_ref(v) {
+        return comp.layer(LayerId(id)).map(|l| l.id);
+    }
     match v {
         Value::Number(n) => {
             let id = n.as_u64()?;
@@ -127,6 +139,21 @@ pub(crate) fn resolve_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
             comp.layers.iter().find(|l| &l.name == s).map(|l| l.id).or_else(|| digits_id(s).and_then(|id| resolve_layer(comp, &Value::from(id))))
         }
         _ => None,
+    }
+}
+
+/// The layers a `layers` array or a single `layer` reference names, for a command that skips
+/// a reference naming no layer. An id-only `"@n"` that names none is refused, so a stale id never
+/// turns into an empty (or shorter) list.
+pub(crate) fn resolve_layers_skipping(comp: &Comp, v: &Value) -> Result<Vec<LayerId>> {
+    let one = |v: &Value| match resolve_layer(comp, v) {
+        Some(l) => Ok(Some(l)),
+        None if id_ref(v).is_some() => Err(EngineError::Other(format!("no layer {v} (an \"@n\" reference must name the id of a layer of the comp)"))),
+        None => Ok(None),
+    };
+    match v {
+        Value::Array(a) => a.iter().filter_map(|v| one(v).transpose()).collect(),
+        v => Ok(one(v)?.into_iter().collect()),
     }
 }
 
@@ -157,7 +184,7 @@ pub(crate) fn layers_or(s: &Session, p: &Value, fallback: &[LayerId]) -> Result<
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     // Explicit references that match no layer are an error (agents otherwise get a silent no-op).
     let resolve =
-        |v: &Value| resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"#n\" or a name from comp.info)")));
+        |v: &Value| resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"@id\", \"#n\" or a name from comp.info)")));
     if let Some(Value::Array(a)) = p.get("layers") {
         return Ok((cid, a.iter().map(resolve).collect::<Result<_>>()?));
     }

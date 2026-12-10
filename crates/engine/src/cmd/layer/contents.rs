@@ -72,10 +72,14 @@ pub(super) fn mask_props(s: &mut Session, p: &Value) -> Result<Value> {
                     masks.children.get_mut(n.saturating_sub(1) as usize).and_then(|c| c.as_group_mut())
                 }
             }
-            Value::String(name) => masks.children.iter_mut().find(|c| c.name() == name).and_then(|c| c.as_group_mut()),
+            Value::String(name) => match crate::cmd::id_ref(&target) {
+                Some(uid) => masks.children.iter_mut().find(|c| c.uid() == uid),
+                None => masks.children.iter_mut().find(|c| c.name() == name),
+            }
+            .and_then(|c| c.as_group_mut()),
             _ => None,
         }
-        .ok_or_else(|| bad("layer.setMask", "no such mask"))?;
+        .ok_or_else(|| bad("layer.setMask", format!("no such mask {target}")))?;
         if let GroupKind::Mask { mode: m, inverted: inv, .. } = &mut g.kind {
             if let Some(mm) = mode {
                 *m = mm;

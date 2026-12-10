@@ -189,7 +189,13 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `agent_folders` | The folders this session's file commands may open from (`read_folder`) and save to (`write_folder`), or `unrestricted: true` for the deprecated `--bridge` started without automation roots. In the open window, the window answers from the agent folders it uses. |
 | `render_preview` | Render a PNG without writing a file (`comp`, `time`, `max_side`, `transparent`), or a contact sheet of several times (`times`, `columns`, `labels`, as `render_frame`). |
 
-Layers are referenced by id (from `get_comp`), `"#n"` (1-based index from the top) or name. Comps are
+Layers are referenced by id (from `get_comp`), `"@id"`, `"#n"` (1-based place from the top) or name.
+A bare number is an id when a layer of the comp has it, and otherwise the 1-based place it spells, so an
+id that was kept after its layer was deleted can land on another layer. For an id held across calls send
+`"@id"` instead: it is that id and nothing else, and the call is refused when no layer has it. The same
+`"@uid"` form names an effect (`effect`, `effects`), a mask (`mask`) or a text animator (`animator`) by
+its uid; their bare numbers are read as a uid first, then as a 1-based place. A layer, effect, mask or
+animator whose name is `@` followed by digits is reached by its id or place, not by that name. Comps are
 referenced by id or name, and default to the active comp. An id may also be sent as a string (`"98"`):
 an all-digit string that matches no name is taken as the id. Property paths come from `get_layer`, for
 example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@57` (by uid). Times
