@@ -1227,9 +1227,7 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     // Checked after the loop, which borrows the queue.
-    if !args.flag("--no-expr-check") {
-        attach_expression_errors(&mut s, &mut results, checks);
-    }
+    attach_expression_errors(&mut s, &mut results, checks, args.flag("--no-expr-check"));
     if !failed.is_empty() {
         return Err(Failure::Error(failed.join("; ")));
     }
@@ -1241,8 +1239,12 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
 
 /// After `render`: run `expr.errors` for each rendered item (result index, comp id, time), warn on
 /// stderr and add `expressionErrors` to that result. A comp queued twice from the same start is
-/// checked and warned about once; each of its results still lists the errors.
-fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, f64)>) {
+/// checked and warned about once; each of its results still lists the errors. `skip`
+/// (`--no-expr-check`) leaves the results as they are.
+fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, f64)>, skip: bool) {
+    if skip {
+        return;
+    }
     let mut checked: std::collections::HashMap<(u64, u64), Vec<String>> = std::collections::HashMap::new();
     for (i, comp, time) in checks {
         let errors = checked
