@@ -340,8 +340,7 @@ impl InstanceIds {
 /// instances. Runs after every edit and when a project is opened, so each instance has one from
 /// the state that made it on.
 pub fn assign_instance_ids(project: &mut Project) {
-    let live: Vec<(ItemId, LayerId)> =
-        project.comps().flat_map(|(cid, c)| c.layers.iter().filter(|l| group(l).is_some()).map(move |l| (*cid, l.id))).collect();
+    let live: Vec<(ItemId, LayerId)> = project.comps().flat_map(|(cid, c)| c.layers.iter().filter(|l| group(l).is_some()).map(move |l| (*cid, l.id))).collect();
     if live.is_empty() && project.instance_ids.0.is_empty() {
         return;
     }

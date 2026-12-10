@@ -20,7 +20,7 @@ impl Session {
         if let Err(why) = (spec.enabled)(self) {
             // Explicit targets (agents, scripts) don't need a UI selection.
             // An `instance` identity names its target; a stale one is refused by the command.
-            let explicit = (id.starts_with("essential.") && params.get("instance").is_some())
+            let explicit = (matches!(id, "essential.set" | "essential.pushToComp" | "essential.revert") && params.get("instance").is_some_and(|i| !i.is_null()))
                 || (["layer", "layers", "prop", "keys"].iter().any(|k| params.get(k).is_some()) && commands::has_comp(self).is_ok())
                 || ["item", "items"].iter().any(|k| params.get(k).is_some())
                 // An explicit composition (the enablement looks at the active one).

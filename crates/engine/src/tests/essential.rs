@@ -589,6 +589,7 @@ fn an_instance_identity_follows_undo_redo_and_history_jumps() {
     let (mut s, main, layer, ids, old) = with_instance();
     let card = s.project.find_by_name("Card").unwrap().id.0;
     let base = s.history.undo.len();
+    let first = s.history_tree().into_iter().find(|n| n.current).unwrap().id;
     // The identity is answered by every way to find the instance, and is its own, not the ids'.
     let info = s.execute("comp.info", json!({"comp": main.0})).unwrap();
     assert_eq!(info["layers"][0]["instance"], json!(old));
@@ -621,8 +622,7 @@ fn an_instance_identity_follows_undo_redo_and_history_jumps() {
     s.execute("essential.set", json!({"instance": new, "control": ids["opacity"], "value": 40})).unwrap();
     // A jump to the branch that holds the first instance brings its identity back, and takes the
     // second one away.
-    let first = s.history_tree().into_iter().find(|n| n.label == "Add Footage to Comp" && !n.current).unwrap();
-    assert!(s.goto_history(&first.id));
+    assert!(s.goto_history(&first));
     s.execute("essential.set", json!({"instance": old, "control": ids["opacity"], "value": 40})).unwrap();
     assert_gone(&mut s, new, &ids);
     // An identity and a layer that name different layers are a mistake, not a choice.

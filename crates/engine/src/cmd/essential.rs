@@ -1089,7 +1089,15 @@ pub fn specs() -> Vec<CommandSpec> {
             import_template
         ),
         cmd!("essential.set", "Set Essential Property", [], None, "{instance? | layer, control: id|name, value | item (media)}", has_instance, set_override),
-        cmd!("essential.pushToComp", "Push Override Values to Source", [], None, "{instance? | layer, control? (default: all overridden)}", has_instance, push_to_comp),
+        cmd!(
+            "essential.pushToComp",
+            "Push Override Values to Source",
+            [],
+            None,
+            "{instance? | layer, control? (default: all overridden)}",
+            has_instance,
+            push_to_comp
+        ),
         cmd!("essential.revert", "Revert", [], None, "{instance? | layer, control? (default: all overridden)}", has_instance, revert),
         cmd!("effect.editDropdown", "Edit Dropdown Menu", [], None, "{layer, path?|prop?, items: [string]}", has_comp, edit_dropdown),
         query!("essential.list", "Essential Graphics controls", "{comp?, supported?: bool}", list),
