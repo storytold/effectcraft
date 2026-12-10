@@ -449,6 +449,17 @@ build real projects through these interfaces; they are worked examples of everyt
 * **Essential Graphics**: controls can be addressed by name (`essential.set {"layer":"#1",
   "control":"Title","value":"John Smith"}`); a command that targets an explicit `comp` runs even
   when the active comp would disable it (`essential.exportTemplate {"comp":"Lower Third", …}`).
+  A template instance also has an identity (`instance`, a number) that the engine never gives to
+  another instance in the process: `essential.importTemplate`, `layer.addItem`, `comp.info` (per
+  layer) and `essential.instance` answer it, and `essential.set`, `essential.pushToComp`,
+  `essential.revert` and `essential.instance` accept it in place of `comp` and `layer`. Composition
+  and layer ids are given out again (after an undo, or in another project), so a script that keeps
+  an instance across edits should keep this number. A call whose `instance` names an instance that
+  is gone (a new, opened, reverted or closed project; an undo or history jump that removed it; its
+  layer deleted) is refused with `instance N no longer exists: ...` and changes nothing; a redo or
+  history jump that brings the same instance back makes the number valid again. Identities are not
+  saved: a project that is opened gives its instances new ones. `instance` together with a `layer`
+  that is another layer is refused.
   The CLI also renders an exported template directly:
   `effectcraft-cli render --template lt.ectemplate --values values.json --out 'title_[#####].png'`.
   `values.json` is an object such as `{"Title":"John Smith","Bar Color":"#00c080","Bar Opacity":50}`;
