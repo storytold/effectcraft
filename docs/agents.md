@@ -928,7 +928,8 @@ error bar (`expr.errors`) and print each failure on stderr as `warning: expressi
 at the rendered time, `render` each comp at its first rendered frame, and a successful `script` every
 comp at its current time. Failures that start later in a render, or inside a nested comp, aren't
 reported yet. If the check can't run (an older app over `--bridge`), the warning says
-`could not check expressions`.
+`could not check expressions`. `--no-expr-check` on any of the three skips the check: no warning, no
+`expressionErrors`, no evaluation (a large project's `script` run evaluates every comp once).
 
 `file.exportLottie` returns `{path, bytes, warnings}`: the warnings list every feature Lottie
 cannot express (most effects, cameras and lights, layer styles, audio, video footage…), so an

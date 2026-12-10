@@ -566,6 +566,41 @@ app.project.items.addComp('Early', 160, 90, 1, 1, 24).layers.addSolid([0, 0, 1],
     assert!(v["rendered"][0].get("expressionErrors").is_none(), "no output frame is before 0.02 s: {v}");
 }
 
+/// `--no-expr-check` skips the expression check of `script`, `render-frame` and `render`: no
+/// warning, no `expressionErrors`, no evaluation, and the same exit code and output otherwise.
+#[test]
+fn no_expr_check_skips_the_expression_check() {
+    let proj = broken_expression_project("no-expr-check.ecproj");
+    let p = proj.to_str().unwrap();
+    let silent = |out: &std::process::Output| {
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{err}");
+        assert!(!err.contains("expression error") && !err.contains("could not check"), "{err}");
+        assert!(!String::from_utf8_lossy(&out.stdout).contains("expressionErrors"), "{}", String::from_utf8_lossy(&out.stdout));
+    };
+
+    let png = tmp("no-expr-check.png");
+    // The same render warns without the flag (the case the flag turns off).
+    let out = bin().args(["render-frame", "--project", p, "--comp", "Broken", "--out", png.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: expression error:"));
+    let out = bin().args(["render-frame", "--project", p, "--comp", "Broken", "--out", png.to_str().unwrap(), "--json", "--no-expr-check"]).output().unwrap();
+    silent(&out);
+    assert_eq!(serde_json::from_slice::<Value>(&out.stdout).unwrap()["width"], 160);
+
+    let gif = tmp("no-expr-check.gif");
+    let out = bin()
+        .args(["render", "--project", p, "--comp", "Broken", "--format", "gif", "--end", "0.1", "--out", gif.to_str().unwrap(), "--json", "--no-expr-check"])
+        .output()
+        .unwrap();
+    silent(&out);
+    assert!(gif.exists());
+
+    let out = bin().args(["script", "--project", p, "--eval", "1 + 1", "--json", "--no-expr-check"]).output().unwrap();
+    silent(&out);
+    let out = bin().args(["script", "--project", p, "--eval", "1 + 1", "--json"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: expression error:"));
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);

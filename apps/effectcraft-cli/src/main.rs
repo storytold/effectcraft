@@ -11,7 +11,7 @@
 //! effectcraft-cli props <comp> <layer> [--flat] [--time S]    a layer's property tree (with paths)
 //! effectcraft-cli get <comp> <layer> <path> [--time S]        read a property
 //! effectcraft-cli set <comp> <layer> <path> <value> [--time S] [--expression E]
-//! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent]
+//! effectcraft-cli render-frame [--comp C] [--time S|--frame N] [--max-side PX|--scale K] [--out F.png] [--transparent] [--no-expr-check]
 //! effectcraft-cli render [--comp C] --out FILE [--format h264|hevc|av1|prores|webm|png|jpeg|tiff|exr|tga|gif|wav|aiff] [--start S] [--end S]
 //!     [--work-area] [--fps N] [--resolution full|half|third|quarter|K] [--quality best|draft] [--channels rgb|rgba]
 //!     [--jpeg-quality N] [--bitrate KBPS] [--prores proxy|lt|standard|hq|4444|4444xq] [--audio auto|on|off]
@@ -20,6 +20,7 @@
 //!     [--exr-compression none|rle|zips|zip|piz|pxr24|b44|b44a|dwaa|dwab] [--exr-depth half|float]
 //!     (a relative --out is relative to the working directory; --queue outputs follow the project's own settings)
 //!     [--allow-missing]  render an item whose footage is missing or unreadable anyway (it fails otherwise, exit 1)
+//!     [--no-expr-check]  skip the check for failing expressions (render-frame, script too)
 //!     [--progress]  report progress on stderr when it is not a terminal, up to four lines a second:
 //!     `progress <frames done> <frames total> <seconds elapsed> <seconds left, or - when unknown>`
 //! effectcraft-cli render --template T.ectemplate [--values V.json] --out FILE
@@ -133,7 +134,8 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            render/render-frame warn on stderr about failing expressions
-                                           (render: at the first rendered frame); the exit code stays 0
+                                           (render: at the first rendered frame); the exit code stays 0;
+                                           --no-expr-check skips that check (also for script)
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -248,6 +250,7 @@ const FLAGS: &[&str] = &[
     "--headless",
     "--keep-going",
     "--progress",
+    "--no-expr-check",
 ];
 
 struct Args {
@@ -622,7 +625,7 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
     let mut b = backend(args, false)?;
     let r = b.exec("script.run", json!({"code": code, "name": name}))?;
     let saved = maybe_save(&mut b, args)?;
-    let check = if r["error"].is_null() { project_expression_errors(&mut b) } else { Ok(vec![]) };
+    let check = if r["error"].is_null() && !args.flag("--no-expr-check") { project_expression_errors(&mut b) } else { Ok(vec![]) };
     let errors = check.clone().unwrap_or_default();
     if json_out {
         let mut o = r.clone();
@@ -918,7 +921,8 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
             // An app without the query (an older bridge) gets a "could not check" warning, not a clean result.
-            let check = expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time})));
+            let check =
+                if args.flag("--no-expr-check") { Ok(vec![]) } else { expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time}))) };
             warn_expression_errors(&check);
             let errors = check.unwrap_or_default();
             if !errors.is_empty() {
@@ -1223,7 +1227,9 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
         }
     }
     // Checked after the loop, which borrows the queue.
-    attach_expression_errors(&mut s, &mut results, checks);
+    if !args.flag("--no-expr-check") {
+        attach_expression_errors(&mut s, &mut results, checks);
+    }
     if !failed.is_empty() {
         return Err(Failure::Error(failed.join("; ")));
     }
