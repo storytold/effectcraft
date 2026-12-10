@@ -13,7 +13,7 @@ Shortcuts on this page use Ctrl. On macOS, use Cmd instead of Ctrl and Option in
 
 1. Select the composition in the Project panel or open it.
 2. Choose **Composition ▸ Add to Render Queue** (Ctrl+M). You can also drag compositions onto the Render Queue panel. Open the panel with **Window ▸ Render Queue** (Ctrl+Alt+0).
-3. The queue lists the item with its **Comp Name**, **Status**, **Started** and **Render Time**. Twirl the item open to see **Render Settings:**, **Output Module:** and **Output To**. Double-click the item, or right-click it and choose **Open Composition**, to open its composition in the Timeline and Viewer.
+3. The queue lists the item with its **Comp Name**, **Status**, **Started** and **Render Time**. Twirl the item open to see **Render Settings:**, **Output Module:** and **Output To**.
 4. Click **Output Module:** and choose a format. The menu entries read **Format: H.264**, **Format: QuickTime (ProRes)** and so on.
 5. Click the file name next to **Output To** to choose where to save. Alt-click it to edit the name template instead.
 6. Check that the **Render** tick box at the left of the item is on. It is on by default, and only ticked items render.
