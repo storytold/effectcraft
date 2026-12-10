@@ -679,9 +679,9 @@ fn footer(p: &egui::Painter, rect: Rect, rq: &RqView, t: &Tokens) {
     );
 }
 
-/// An item row's context menu: Duplicate, Remove and Move Up / Down. Remove and Move take every
+/// An item row's context menu: Open Composition (`comp`), Duplicate, Remove and Move Up / Down. Remove and Move take every
 /// selected item (`picked`) when the row is one of them; `order` is the queue.
-fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: &[u64], order: &[u64]) {
+fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, comp: u64, picked: &[u64], order: &[u64]) {
     let group: Vec<u64> = if picked.len() > 1 && picked.contains(&item_id) { picked.to_vec() } else { vec![item_id] };
     let at = |id: Option<&u64>| id.and_then(|id| order.iter().position(|i| i == id));
     let (Some(first), Some(last)) = (at(group.first()), at(group.last())) else { return };
@@ -689,6 +689,10 @@ fn row_menu(ui: &mut egui::Ui, actions: &mut Vec<Action>, item_id: u64, picked: 
         aim(&mut p, item_id, picked);
         p
     };
+    if ui.button(tr("Open Composition")).clicked() {
+        actions.push(("comp.open", json!({"comp": comp})));
+        ui.close();
+    }
     if ui.button(tr("Duplicate")).clicked() {
         actions.push(("renderQueue.duplicate", json!({"item": item_id})));
         ui.close();
@@ -958,7 +962,14 @@ fn render_time_text(it: &RenderQueueItem, progress: Option<&effectcraft_engine::
     }
 }
 
-fn row_select(app: &mut EffectcraftApp, ui: &egui::Ui, row_resp: &egui::Response, sel: &mut Selection, order: &[u64], id: u64) {
+/// A click on an item row selects it; a double-click opens the item's composition (`comp`), and a
+/// missing one reports why in the status bar.
+fn row_select(app: &mut EffectcraftApp, ui: &egui::Ui, row_resp: &egui::Response, sel: &mut Selection, order: &[u64], (id, comp): (u64, u64)) {
+    if row_resp.double_clicked()
+        && let Err(e) = crate::menus::invoke(app, ui.ctx(), "comp.open", json!({"comp": comp}))
+    {
+        app.ui.status = e;
+    }
     if row_resp.clicked() {
         let m = ui.input(|i| i.modifiers);
         sel.click(order, id, m.shift, m.command);
@@ -1077,13 +1088,13 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         if a11y::take_pending_focus(&ctx, "rq", row_resp.id) {
             row_resp.request_focus();
         }
-        row_select(app, ui, &row_resp, &mut sel, &order, it.id);
+        row_select(app, ui, &row_resp, &mut sel, &order, (it.id, it.comp.0));
         if row_resp.has_focus() {
             lp.rect_stroke(row.shrink(0.5), 0.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
         }
         let comp_item = app.session.project.item(it.comp);
         let name = comp_item.map(|i| i.name.clone()).unwrap_or_else(|| "(missing composition)".into());
-        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, &mut actions, it.id, &picked, &order));
+        crate::widgets::context_menu(&row_resp, |ui| row_menu(ui, &mut actions, it.id, it.comp.0, &picked, &order));
         app.auto.add(&aid("row"), row, &format!("#{n}"));
         let is_open = open.contains(&it.id);
         let tw = Rect::from_center_size(pos2(cx_twirl + 8.0, row.center().y), vec2(14.0, 14.0));
