@@ -6,8 +6,8 @@ use std::sync::Arc;
 use effectcraft_project::Project;
 use serde_json::{Value, json};
 
-use crate::Session;
 use crate::history::{Branch, History};
+use crate::{EngineError, Session};
 
 fn names(s: &Session) -> Vec<String> {
     s.project.comps().next().map(|(_, c)| c.layers.iter().map(|l| l.name.clone()).collect()).unwrap_or_default()
@@ -425,4 +425,51 @@ fn a_step_recorded_from_the_current_project_keeps_both_states_apart() {
     let mut before = listed;
     before.sort();
     assert_eq!(after, before, "no state was lost");
+}
+
+/// An edit folded into the previous step by its `merge` key adds no undo step, but it changes the
+/// project: the current state gets a new id, so an id read after the first edit is stale. An edit
+/// that changes nothing keeps the id.
+#[test]
+fn a_merged_edit_that_changes_the_project_renews_the_current_id() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "G", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 25, "merge": "gesture"})).unwrap();
+    let first = current_id(&mut s);
+    let steps = s.history.undo.len();
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"})).unwrap();
+    let second = current_id(&mut s);
+    assert!(first != second, "the merged edit made a different state: {first} / {second}");
+    assert_eq!(s.history.undo.len(), steps, "a merged edit adds no undo step");
+    refusal(&mut s, "edit.undo", json!({"expect": first}), &first, &second);
+    assert_eq!(s.history.undo.len(), steps);
+    // The same value again changes nothing: same state, same id.
+    s.execute("prop.set", json!({"layer": "A", "path": "transform/opacity", "value": 50, "merge": "gesture"})).unwrap();
+    assert_eq!(current_id(&mut s), second);
+    // The id read after the last edit is the one that works, and it takes back the whole gesture.
+    s.execute("edit.undo", json!({"expect": second})).unwrap();
+    assert_eq!(s.history.undo.len(), steps - 1);
+}
+
+/// A wrong `expect` is refused as bad params, naming both ids, also when the stack is empty and the
+/// command would be disabled; a right or missing one leaves the command disabled as before.
+#[test]
+fn a_wrong_expect_is_refused_even_when_there_is_nothing_to_undo_or_redo() {
+    let mut s = Session::default();
+    let here = current_id(&mut s);
+    for cmd in ["edit.undo", "edit.redo", "edit.history"] {
+        refusal(&mut s, cmd, json!({"expect": "sffff"}), "sffff", &here);
+        for params in [json!({}), json!({"expect": here})] {
+            let err = s.execute(cmd, params).unwrap_err();
+            assert!(matches!(err, EngineError::Disabled(..)), "{cmd}: {err}");
+        }
+    }
+    // Redo with only undo steps present: still nothing to redo, still the bad-params answer.
+    s.execute("comp.new", json!({"name": "G", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let now = current_id(&mut s);
+    assert!(s.history.redo.is_empty() && !s.history.undo.is_empty());
+    refusal(&mut s, "edit.redo", json!({"expect": here}), &here, &now);
+    let err = s.execute("edit.redo", json!({"expect": now})).unwrap_err();
+    assert!(matches!(err, EngineError::Disabled(..)), "{err}");
 }

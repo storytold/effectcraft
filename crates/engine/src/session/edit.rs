@@ -48,7 +48,8 @@ impl Session {
     /// content the project and history are left as they were (only editor-state changes from `f`
     /// are kept) and no revision is bumped; otherwise the previous project is recorded as an
     /// undo step under `label`, unless it merges with the current merge key (then the redo branch
-    /// is dropped). An `Err` from `f` propagates with the session unchanged.
+    /// is dropped and no step is added, but the current state gets a new id). An `Err` from `f`
+    /// propagates with the session unchanged.
     fn edit_inner(&mut self, label: &str, merge: Option<&str>, f: &mut dyn FnMut(&mut Project, &mut EditorState) -> Result<()>) -> Result<()> {
         if self.script_ui.render_host.is_some() {
             return Err(EngineError::Other(crate::scriptui::RENDER_WAIT_MESSAGE.into()));
@@ -91,6 +92,9 @@ impl Session {
             self.history.record(label, before, levels);
         } else {
             self.history.abandon_redo(&before);
+            // The edit folds into the previous step: no new undo step, but the project is a
+            // different state now, so an id read before it must not pass `expect` any more.
+            self.history.renew_current();
         }
         self.history.merge_key = merge.map(str::to_string);
         self.project = Arc::new(p);

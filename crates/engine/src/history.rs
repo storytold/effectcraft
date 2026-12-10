@@ -270,6 +270,13 @@ impl History {
         self.current_id = ids.issue();
     }
 
+    /// The current state changed in place without a step of its own (an edit folded into the
+    /// previous one by its merge key): it is a new state, so it gets an id no caller can hold.
+    pub fn renew_current(&mut self) {
+        let id = self.ids().issue();
+        self.current_id = id;
+    }
+
     /// Record a new step made from `before`: the redo line (if any) is kept as a branch.
     pub fn record(&mut self, label: &str, before: Arc<Project>, levels: usize) {
         self.archive_current(&before);
@@ -356,8 +363,7 @@ impl History {
     /// that is current now is a new state with an id of its own.
     pub fn restart(&mut self) {
         self.clear();
-        let id = self.ids().issue();
-        self.current_id = id;
+        self.renew_current();
     }
 
     /// The history as a tree, given the current state.

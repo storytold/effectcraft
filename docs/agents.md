@@ -472,7 +472,9 @@ build real projects through these interfaces; they are worked examples of everyt
   that one command (one `engine.execute`, also over the GUI bridge), so the guard covers the whole
   call: it either takes every step it can or refuses before the first; there is no partial result
   from a mismatch. Without enough history the steps stop early and the answer's `steps` counts
-  those done. A command that changes
+  those done. A wrong `expect` is refused even when there is nothing to undo or redo. An edit
+  that folds into the previous step (the same `merge` key, as in a drag) adds no undo step but
+  gives the current state a new id, so an id read before it is stale. A command that changes
   nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
   (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the

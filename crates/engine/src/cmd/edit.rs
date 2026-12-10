@@ -52,7 +52,7 @@ fn has_selected_footage(s: &Session) -> std::result::Result<(), String> {
 /// The `expect` check of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto`: when the
 /// params name a state id (as `edit.history.list` writes it), that state must be the current one,
 /// else the command refuses before it changes anything.
-pub(super) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+pub(crate) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
     let Some(expected) = p.get("expect").filter(|v| !v.is_null()) else { return Ok(()) };
     let Some(expected) = expected.as_str() else {
         return Err(super::bad(cmd, "`expect` is a state id as `edit.history.list` writes it, for example \"s1f\""));
