@@ -253,6 +253,8 @@ fn a_new_state_never_gets_an_id_an_earlier_state_had() {
     let mut s = Session::default();
     s.prefs.general.undo_levels = 3;
     let mut seen = std::collections::HashSet::new();
+    // The scheme itself: every state made later has a larger id than any state made before it.
+    let mut newest = 0u64;
     for round in 0..6 {
         s.replace_project(Project::default(), None);
         s.execute("comp.new", json!({"name": format!("R{round}"), "width": 64, "height": 64, "duration": 2})).unwrap();
@@ -260,10 +262,13 @@ fn a_new_state_never_gets_an_id_an_earlier_state_had() {
             solid(&mut s, &format!("s{n}"));
             let listed = ids(&mut s);
             let current = current_id(&mut s);
-            // Every state of the listing is told apart, and only the current one can be an id seen before.
+            // Every state of the listing is told apart.
             assert_eq!(listed.iter().collect::<std::collections::HashSet<_>>().len(), listed.len(), "{listed:?}");
             assert!(listed.iter().all(|id| id.starts_with('s') && id.len() > 1 && id[1..].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))), "{listed:?}");
             assert!(seen.insert(current.clone()), "round {round}, solid {n}: the new state got the id {current} an earlier state had");
+            let number = u64::from_str_radix(&current[1..], 16).unwrap();
+            assert!(number > newest, "round {round}, solid {n}: id {current} is not newer than an earlier state's");
+            newest = number;
             if n == 3 {
                 s.execute("edit.purgeUndo", json!({})).unwrap();
                 assert_eq!(current_id(&mut s), current, "Purge keeps the current state's id");
@@ -306,7 +311,7 @@ fn a_state_keeps_its_id_across_undo_redo_and_jumps() {
 fn refusal(s: &mut Session, cmd: &str, params: Value, expected: &str, current: &str) {
     let before = list(s);
     let err = s.execute(cmd, params).unwrap_err().to_string();
-    assert!(err.contains(expected) && err.contains(current), "{cmd}: {err}");
+    assert!(err.contains(&format!("`{expected}`")) && err.contains(&format!("`{current}`")), "{cmd}: {err}");
     assert_eq!(list(s), before, "{cmd}: a refused call changes nothing");
 }
 

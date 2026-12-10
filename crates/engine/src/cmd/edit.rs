@@ -979,8 +979,24 @@ fn purge(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{expect?: state id (from edit.history.list; refused when it is not the current state)}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{expect?: state id (from edit.history.list; refused when it is not the current state)}", can_redo, redo),
+        cmd!(
+            "edit.undo",
+            "Undo",
+            ["Edit"],
+            Some("Cmd+Z"),
+            "{expect?: state id (from edit.history.list; refused when it is not the current state)}",
+            can_undo,
+            undo
+        ),
+        cmd!(
+            "edit.redo",
+            "Redo",
+            ["Edit"],
+            Some("Cmd+Shift+Z"),
+            "{expect?: state id (from edit.history.list; refused when it is not the current state)}",
+            can_redo,
+            redo
+        ),
         cmd!(
             "edit.cut",
             "Cut",

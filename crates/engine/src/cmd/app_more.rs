@@ -685,7 +685,15 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
 /// logging and the system report, VR environment/cubemap creation and System Information.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}", has_history, history),
+        cmd!(
+            "edit.history",
+            "History",
+            [],
+            None,
+            "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}",
+            has_history,
+            history
+        ),
         cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(

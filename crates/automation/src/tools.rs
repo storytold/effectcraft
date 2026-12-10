@@ -902,14 +902,24 @@ static TOOLS: &[ToolDef] = &[
         name: "undo",
         description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack. With `expect` (a state id from `history`) it undoes only while that state is the current one, so a step another controller made meanwhile is not taken back.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: undo,
     },
     ToolDef {
         name: "redo",
         description: "Redo `steps` undone edits (default 1). With `expect` (a state id from `history`) it redoes only while that state is the current one.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}), &[]),
+        schema: || {
+            schema(
+                json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}),
+                &[],
+            )
+        },
         run: redo,
     },
     ToolDef {

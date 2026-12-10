@@ -2237,19 +2237,19 @@ fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
 
     let (c, err) = call(&mut s, "undo", json!({"expect": a}));
     let text = c[0]["text"].as_str().unwrap();
-    assert!(err && text.contains(&a) && text.contains(&b), "{c:?}");
+    assert!(err && text.contains(&format!("`{a}`")) && text.contains(&format!("`{b}`")), "{c:?}");
     assert_eq!(current(&mut s), b, "a refused undo changes nothing");
     call_json(&mut s, "undo", json!({"expect": b}));
     assert_eq!(current(&mut s), a);
 
     let (c, err) = call(&mut s, "redo", json!({"expect": b}));
-    assert!(err && c[0]["text"].as_str().unwrap().contains(&b), "{c:?}");
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
     assert_eq!(current(&mut s), a);
     call_json(&mut s, "redo", json!({"expect": a}));
     assert_eq!(current(&mut s), b);
 
     let (c, err) = call(&mut s, "history", json!({"goto": a, "expect": a}));
-    assert!(err && c[0]["text"].as_str().unwrap().contains(&b), "{c:?}");
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&format!("`{b}`")), "{c:?}");
     assert_eq!(current(&mut s), b);
     call_json(&mut s, "history", json!({"goto": a, "expect": b}));
     assert_eq!(current(&mut s), a);
