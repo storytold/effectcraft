@@ -1274,8 +1274,12 @@ Layer.prototype = {
   get parent() { var p = this.__info().parent; return p === null ? null : __layer(this.__comp, p); },
   set parent(v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null })); },
   setParentWithJump: function (v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null, compensate: false })); },
-  // CAMERA_OR_POINT_OF_INTEREST is Orient Towards Camera on a 3D layer and Orient Towards Point of Interest on a camera or light.
-  get autoOrient() { return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: "CAMERA_OR_POINT_OF_INTEREST", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[this.__info().autoOrient]]; },
+  // CAMERA_OR_POINT_OF_INTEREST is Orient Towards Camera on a 3D layer and Orient Towards Point of Interest on a camera or light;
+  // a text layer in towards-camera mode reads back as CHARACTERS_TOWARD_CAMERA.
+  get autoOrient() {
+    var i = this.__info();
+    return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: i.kind === "text" ? "CHARACTERS_TOWARD_CAMERA" : "CAMERA_OR_POINT_OF_INTEREST", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[i.autoOrient]];
+  },
   set autoOrient(v) {
     var m = { 4212: "off", 4213: "alongPath", 4214: "towardsPointOfInterest", 4215: "towardsCamera" }[v];
     if (!m) throw __err("Bad AutoOrientType value " + v);

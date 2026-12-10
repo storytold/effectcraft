@@ -1255,7 +1255,8 @@ fn main_source_loop_is_written_to_the_footage() {
 }
 
 /// #4137: CAMERA_OR_POINT_OF_INTEREST on a 3D layer is Orient Towards Camera (it was refused as "towardsPointOfInterest
-/// is not available"); on a camera it stays Orient Towards Point of Interest.
+/// is not available"); on a camera it stays Orient Towards Point of Interest, and a text layer keeps reading
+/// back CHARACTERS_TOWARD_CAMERA.
 #[test]
 fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
     let mut s = session();
@@ -1271,15 +1272,14 @@ fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
         var all = [card, cam].map(function (l) { return [l.__info().autoOrient, l.autoOrient === AutoOrientType.CAMERA_OR_POINT_OF_INTEREST]; });
         card.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
         all.push(card.__info().autoOrient);
+        var txt = comp.layers.addText("Hi");
+        txt.threeDLayer = true;
+        txt.autoOrient = AutoOrientType.CHARACTERS_TOWARD_CAMERA;
+        all.push(txt.autoOrient === AutoOrientType.CHARACTERS_TOWARD_CAMERA);
         all
         "#,
     );
-    assert_eq!(
-        o.result,
-        json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off"]),
-        "{:?}",
-        o.result
-    );
+    assert_eq!(o.result, json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off", true]), "{:?}", o.result);
 }
 
 /// #813: `AVLayer.replaceSource` changes the source item and keeps the layer's name, timing and
