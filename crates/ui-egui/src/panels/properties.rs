@@ -595,7 +595,7 @@ mod tests {
                 show(app, ui, rect);
             })
         };
-        run(app);
+        run(app).textures_delta.clear();
         let mut frame = run(app);
         frame.textures_delta.clear();
         let mut out = Vec::new();

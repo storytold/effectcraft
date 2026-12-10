@@ -1174,3 +1174,29 @@ fn property_names_draw_in_the_interface_language() {
     }
     assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
 }
+
+/// #4421: an Essential Properties row carries the name the user gave the control, so it draws
+/// verbatim in every interface language, even when it equals a built-in property name.
+#[test]
+fn essential_property_names_are_not_translated() {
+    let mut s = effectcraft_engine::Session::default();
+    s.execute("comp.new", json!({"name": "Card", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let card = s.active_comp_id().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("essential.addProperty", json!({"layer": solid, "path": "transform/opacity", "name": "Position"})).unwrap();
+    s.execute("comp.new", json!({"name": "Main", "width": 64, "height": 64, "duration": 2})).unwrap();
+    let inst = s.execute("layer.addItem", json!({"item": card.0})).unwrap()["layer"].as_u64().unwrap();
+    let group = effectcraft_engine::project::essential::group(s.active_comp().unwrap().layer(LayerId(inst)).unwrap()).unwrap().uid;
+    let mut app = EffectcraftApp::new(s);
+    app.ui.timeline.open_layers.insert(inst);
+    app.ui.timeline.open_groups.insert(group);
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0));
+    crate::i18n::set_current("zh-hans");
+    let chinese = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    crate::i18n::set_current("en");
+    assert!(chinese.iter().any(|t| t == "Position"), "the control name was translated in {chinese:?}");
+    assert!(!chinese.iter().any(|t| t == "位置"), "{chinese:?}");
+}
