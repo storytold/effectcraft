@@ -239,14 +239,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
     if frequency.is_nan() || frequency <= 0.0 {
         return Err(bad(c, "frequency must be > 0"));
     }
-    Ok(WiggleOpts {
-        spatial,
-        noise,
-        dims,
-        frequency,
-        magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(),
-        seed: uint_p(p, "seed")?.unwrap_or(0),
-    })
+    Ok(WiggleOpts { spatial, noise, dims, frequency, magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(), seed: uint_p(p, "seed")?.unwrap_or(0) })
 }
 
 /// Shared driver: for every property with ≥ `min` selected keys, replace its keys with

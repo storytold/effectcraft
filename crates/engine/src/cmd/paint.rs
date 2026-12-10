@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_p, whole_u64};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Paint and Brushes panel state (serde: agents read and set it with `paint.options`).
@@ -212,9 +212,9 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
         o.clone_preset = (n as u32).clamp(1, 5);
     }
     match p.get("cloneSource") {
+        None => {}
         Some(Value::Null) => o.clone_source = None,
-        Some(Value::Number(n)) => o.clone_source = n.as_u64(),
-        _ => {}
+        Some(v) => o.clone_source = Some(whole_u64(v).ok_or_else(|| bad(cmd, format!("`cloneSource` is a layer id (a whole number) or null, not {v}")))?),
     }
     if let Some(v) = p.get("clonePoint") {
         o.clone_point = pt(Some(v));
@@ -350,9 +350,9 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
         });
     }
     let clone_source = match p.get("cloneSource") {
-        Some(Value::Number(n)) => n.as_u64(),
         Some(Value::Null) => None,
-        _ => o.clone_source.filter(|id| *id != lid.0),
+        Some(v) => Some(whole_u64(v).ok_or_else(|| bad(cmd, format!("`cloneSource` is a layer id (a whole number) or null, not {v}")))?),
+        None => o.clone_source.filter(|id| *id != lid.0),
     };
     let spec = StrokeSpec {
         kind,

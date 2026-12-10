@@ -57,9 +57,10 @@ pub(crate) fn insert_layer(proj: &mut Project, st: &mut crate::EditorState, cid:
 pub(crate) fn index_p(p: &Value, cmd: &str) -> Result<Option<usize>> {
     match p.get("index") {
         None | Some(Value::Null) => Ok(None),
-        Some(v) => {
-            whole_u64(v).filter(|i| *i >= 1).map(|i| Some(usize::try_from(i - 1).unwrap_or(usize::MAX))).ok_or_else(|| bad(cmd, "index: 1-based stack position"))
-        }
+        Some(v) => whole_u64(v)
+            .filter(|i| *i >= 1)
+            .map(|i| Some(usize::try_from(i - 1).unwrap_or(usize::MAX)))
+            .ok_or_else(|| bad(cmd, "index: 1-based stack position")),
     }
 }
 

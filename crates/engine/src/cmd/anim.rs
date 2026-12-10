@@ -7,7 +7,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, layers_p, merge_p, str_p, time_p, uint_p, int_p};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, str_p, time_p, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {

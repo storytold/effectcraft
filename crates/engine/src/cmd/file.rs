@@ -164,6 +164,10 @@ fn revert(s: &mut Session, _: &Value) -> Result<Value> {
 /// the file being read and how many are left (Window ▸ Progress, `jobs.list`), then adds them in
 /// one undo step, selects them and reports how many arrived ("Imported 3 items").
 fn import_cmd(s: &mut Session, p: &Value) -> Result<Value> {
+    // A position that cannot be read is refused before anything is imported.
+    if b_p(p, "addToComp").unwrap_or(false) {
+        super::layer::index_p(p, "file.import")?;
+    }
     let target = s.active_comp_id();
     let mut pending = prepare_import(s, p)?;
     if b_p(p, "background").unwrap_or(false) && !pending.sources.is_empty() {

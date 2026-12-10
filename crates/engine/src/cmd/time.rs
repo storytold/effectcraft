@@ -4,7 +4,7 @@ use effectcraft_project::{Comp, TimeDisplayStyle};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, f_p, has_comp, str_p, uint_p, int_p};
+use super::{CommandSpec, f_p, has_comp, int_p, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn report(s: &Session) -> Value {

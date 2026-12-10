@@ -5,6 +5,8 @@
 use serde_json::{Value, json};
 
 use crate::cmd::{int_p, uint_p, whole_i64, whole_u64};
+use effectcraft_project::{ItemId, ItemKind};
+
 use crate::{EngineError, Session};
 
 /// A comp with two solids (three undo steps); the first solid's id.
@@ -121,5 +123,29 @@ fn integer_keys_of_many_commands_take_doubles_and_refuse_fractions() {
         }
         let (mut s, layer) = project();
         refused(&mut s, id, params(layer, json!(2.5)), key);
+    }
+}
+
+#[test]
+fn import_into_the_comp_refuses_an_unreadable_index_before_importing() {
+    let (mut s, _) = project();
+    let items = s.project.items.len();
+    let params = json!({"paths": ["missing.png"], "addToComp": true, "index": 2.5});
+    match s.execute("file.import", params) {
+        Err(EngineError::BadParams { cmd, msg }) => assert!(cmd == "file.import" && msg.contains("index"), "{cmd}: {msg}"),
+        other => panic!("should be refused: {other:?}"),
+    }
+    assert_eq!(s.project.items.len(), items, "nothing was imported");
+}
+
+/// The dialogs send floats for sizes (`1280.0`); they used to be ignored.
+#[test]
+fn placeholder_size_written_as_a_double_applies() {
+    let (mut s, _) = project();
+    let r = s.execute_checked("file.importPlaceholder", json!({"name": "P", "width": 1280.0, "height": 720.0})).unwrap();
+    let id = ItemId(r["item"].as_u64().unwrap());
+    match &s.project.item(id).unwrap().kind {
+        ItemKind::Footage(f) => assert_eq!((f.width, f.height), (1280, 720)),
+        other => panic!("{other:?}"),
     }
 }

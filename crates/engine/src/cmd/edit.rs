@@ -6,7 +6,7 @@ use effectcraft_project::{Comp, Expression, ItemId, ItemKind, Layer, LayerId, La
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, has_comp, has_layers, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p, int_p};
+use super::{CommandSpec, always, has_comp, has_layers, int_p, layers_or, layers_p, match_path_of, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, LinkClip, Result, Session, cmd};
 
 fn can_undo(s: &Session) -> std::result::Result<(), String> {

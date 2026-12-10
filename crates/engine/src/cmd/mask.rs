@@ -720,8 +720,7 @@ fn feather_list(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// Add Vertex tool: insert a vertex on segment `segment` at parameter `t` (default 0.5).
 fn insert_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let seg =
-        uint_p(p, "segment")?.ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))? as usize;
+    let seg = uint_p(p, "segment")?.ok_or_else(|| bad("mask.insertVertex", "missing `segment` (index of the segment's first vertex)"))? as usize;
     let t = super::f_p(p, "t").unwrap_or(0.5).clamp(0.0, 1.0);
     let (_, lid) = layer_p(s, p, "mask.insertVertex")?;
     let (uid, i) = edit_path_counted(s, p, "Add Vertex", |sp| {

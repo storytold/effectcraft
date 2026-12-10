@@ -176,7 +176,9 @@ fn get<'a>(a: &'a Value, k: &str) -> Option<&'a Value> {
 /// A whole-number argument: `2` and `2.0` alike. `None` when it is left out (or `null`); a
 /// fraction, a negative or a non-number is refused, naming the key.
 fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
-    get(a, k).map(|v| effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}")))).transpose()
+    get(a, k)
+        .map(|v| effectcraft_engine::cmd::whole_u64(v).ok_or_else(|| Error::BadArgs(format!("`{k}` must be a whole number of 0 or more, not {v}"))))
+        .transpose()
 }
 
 fn need<'a>(a: &'a Value, k: &str) -> Result<&'a Value> {
@@ -485,7 +487,11 @@ fn contact_sheet(b: &mut Backend, a: &Value, times: &Value, f: FrameArgs) -> Res
     let times = sheet_times(a, times)?;
     let columns = match get(a, "columns") {
         None => None,
-        Some(c) => Some(effectcraft_engine::cmd::whole_u64(c).filter(|c| *c >= 1).ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?),
+        Some(c) => Some(
+            effectcraft_engine::cmd::whole_u64(c)
+                .filter(|c| *c >= 1)
+                .ok_or_else(|| Error::BadArgs(format!("`columns` must be a whole number of at least 1, not {c}")))?,
+        ),
     };
     let labels = match get(a, "labels") {
         None => true,
