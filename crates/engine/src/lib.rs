@@ -150,6 +150,8 @@ pub struct Session {
     pub storage_quota: Option<Arc<dyn effectcraft_project::render_queue::StorageQuota>>,
     /// The running (or finished, not yet polled) render.
     pub render_job: Option<render_queue::RenderJob>,
+    /// Latest Render Queue outcome in this open project.
+    pub last_render_item: Option<render_queue::LastRenderItem>,
     /// The running (or finished, not yet polled) track analysis.
     pub track_job: Option<tracking::TrackJob>,
     /// The running (or finished, not yet polled) mask track.
@@ -298,7 +300,28 @@ pub struct Session {
     /// Output guards built so far ([`Session::output_guard`]; a command checks all the files it
     /// writes with one, #3328).
     pub output_guards: std::sync::atomic::AtomicU64,
+    /// Checks each command before it runs while set ([`Session::execute`]): the desktop app sets it
+    /// while it runs an agent's request, so the agent stays inside its agent folders.
+    pub command_gate: Option<CommandGate>,
+    /// Set with the [`Session::command_gate`] while an agent's request or input runs (it stays set
+    /// while the gate is taken for the command itself): a project opened then
+    /// reads its footage through this wrapper (the agent folders), as a headless agent session does
+    /// (#4387). The person's next project reads through [`Session::footage`] as before.
+    pub agent_footage: Option<FootageWrap>,
+    /// The footage source from before an agent's project wrapped it ([`Session::agent_footage`]).
+    pub unconfined_footage: Option<Arc<dyn FootageSource>>,
+    /// Set while `file.revert` reopens the open project from its own file (also the reload after
+    /// it changed on disk): an agent's project keeps the agent's footage limits then.
+    pub reverting: bool,
 }
+
+/// Wraps the session's footage source for a project an agent opened ([`Session::agent_footage`]).
+pub type FootageWrap = Arc<dyn Fn(Arc<dyn FootageSource>) -> Arc<dyn FootageSource> + Send + Sync>;
+
+/// A check run before a command (id, params), with the session to look things up in: `Err` refuses
+/// the command with that reason. While it runs, the session has no gate, so the commands it runs
+/// to look things up aren't checked again.
+pub type CommandGate = Arc<dyn Fn(&mut Session, &str, &Value) -> std::result::Result<(), String> + Send + Sync>;
 
 /// The count behind [`Session::running_for_script`]; only the engine changes it.
 #[derive(Clone, Copy, Debug, Default)]
@@ -360,7 +383,7 @@ impl Default for Session {
             path: None,
             project_stamp: None,
             project_stamp_unverified: false,
-            state: EditorState { snapping: true, view_layout: 1, ..Default::default() },
+            state: EditorState { view_layout: 1, ..Default::default() },
             services: Arc::new(FsServices),
             footage: Arc::new(NoFootage),
             expr: None,
@@ -372,6 +395,7 @@ impl Default for Session {
             exporter: None,
             storage_quota: None,
             render_job: None,
+            last_render_item: None,
             track_job: None,
             mask_job: None,
             warp_job: None,
@@ -431,6 +455,10 @@ impl Default for Session {
             aux_needs: None,
             script_calls: ScriptCalls::default(),
             output_guards: Default::default(),
+            command_gate: None,
+            agent_footage: None,
+            unconfined_footage: None,
+            reverting: false,
         }
     }
 }

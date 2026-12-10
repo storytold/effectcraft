@@ -126,10 +126,8 @@ fn cpu_pixels(f: &FrameImage) -> Vec<egui::Color32> {
 #[test]
 fn gpu_worker_renders_effect_frames_and_the_disk_cache_survives_a_reload() {
     let _device = crate::gpu_test::lock();
-    let (Some(page_gpu), Some(worker_gpu)) = (Gpu::headless(), Gpu::headless_deferred()) else {
-        eprintln!("no GPU adapter: skipped");
-        return;
-    };
+    let made = Gpu::try_headless().and_then(|page| Ok((page, pollster::block_on(Gpu::request_deferred())?)));
+    let Some((page_gpu, worker_gpu)) = crate::gpu_test::require_gpu(module_path!(), made) else { return };
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "Fx", "width": 160, "height": 90, "frameRate": 30, "duration": 1})).unwrap();
     let plain = s.active_comp_id().unwrap();

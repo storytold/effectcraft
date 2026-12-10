@@ -8,12 +8,9 @@ use effectcraft_project::ParamUi;
 use effectcraft_raster::Image;
 use rayon::prelude::*;
 
+use crate::color_fx::spec;
 use crate::util::{Plane, gauss_plane, lerp3, premul, unpremul};
 use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
-
-fn spec(id: &'static str, name: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
-    EffectSpec { id, name, category: "Color Correction", params, render, gpu: false, float: true }
-}
 
 fn pct() -> ParamUi {
     slider(-100.0, 100.0, -100.0, 100.0, 1)
@@ -36,7 +33,6 @@ fn map_ca(img: &mut Image, f: impl Fn([f32; 3], f32) -> ([f32; 3], f32) + Sync) 
     });
 }
 
-// ---------------------------------------------------------------------------------------------
 // Curves
 
 /// A tone curve through control points, interpolated with a monotone cubic (Fritsch–Carlson
@@ -208,9 +204,6 @@ fn curves(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Levels (Individual Controls)
-
 /// Levels (Individual Controls) parameter ids: each channel's controls sit in its own
 /// twirl-down group (RGB, Red, Green, Blue, Alpha).
 const LV_IDS: [[&str; 5]; 5] = [
@@ -283,7 +276,6 @@ fn levels_ic(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Histograms and automatic corrections
 
 const BINS: usize = 1024;
@@ -512,9 +504,6 @@ fn equalize(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
-// Shadow/Highlight
-
 /// Shadow/Highlight's shadow and highlight amounts for `img` (Auto Amounts measures them).
 pub fn shadow_highlight_amounts(ctx: &EffectCtx, img: &Image) -> (f32, f32) {
     let (mut s_amt, mut h_amt) = (ctx.params.f("shadowAmount") as f32 / 100.0, ctx.params.f("highlightAmount") as f32 / 100.0);
@@ -579,7 +568,6 @@ fn shadow_highlight(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Selective Color
 
 const SC_IDS: [[&str; 4]; 9] = [
@@ -658,7 +646,6 @@ fn selective_color(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Color Balance (HLS), Color Link, Broadcast Colors
 
 fn color_balance_hls(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -885,7 +872,6 @@ fn broadcast_colors(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---------------------------------------------------------------------------------------------
 // Multi-Tone Tint, Channel Offset, Convolution Kernel
 
 fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {
@@ -896,6 +882,7 @@ fn cc_toner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let stops: Vec<[f32; 3]> = match ctx.params.e("tones") {
         0 => vec![g("shadows"), g("highlights")],
         2 => vec![g("shadows"), g("darktones"), g("midtones"), g("brights"), g("highlights")],
+        3 => vec![g("midtones"); 2],
         _ => vec![g("shadows"), g("midtones"), g("highlights")],
     };
     let blend = (ctx.params.f("blend") / 100.0).clamp(0.0, 1.0) as f32;
@@ -948,6 +935,7 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let scale = ctx.params.f("scale") as f32;
     let offset = ctx.params.f("offset") as f32;
     let abs = ctx.params.b("absolute");
+    let blend = (ctx.params.f("blendWithOriginal") as f32 / 100.0).clamp(0.0, 1.0);
     let identity = k.iter().enumerate().all(|(i, v)| if i == 4 { *v == 1.0 } else { *v == 0.0 });
     if identity && scale == 1.0 && offset == 0.0 {
         return b;
@@ -973,10 +961,14 @@ fn cc_kernel(ctx: &EffectCtx, mut b: Buf) -> Buf {
                     }
                 }
             }
-            let o = acc.map(|v| {
+            let mut o = acc.map(|v| {
                 let v = v * scale + offset;
                 (if abs { v.abs() } else { v }).max(0.0)
             });
+            if blend > 0.0 {
+                let (orig, _) = unpremul(*px);
+                o = [0, 1, 2].map(|i| if blend >= 1.0 { orig[i] } else { o[i] + (orig[i] - o[i]) * blend });
+            }
             *px = premul(o, a);
         }
     });
@@ -1023,6 +1015,7 @@ pub fn specs() -> Vec<EffectSpec> {
     k_params.push(p("scale", "Scale", num(1.0), slider(-100.0, 100.0, 0.0, 4.0, 3)));
     k_params.push(p("offset", "Offset", num(0.0), slider(-1.0, 1.0, -1.0, 1.0, 3)));
     k_params.push(p("absolute", "Absolute Value", Value::Bool(false), ParamUi::Checkbox));
+    k_params.push(p("blendWithOriginal", "Blend w. Original", num(0.0), slider(0.0, 100.0, 0.0, 100.0, 1)));
     let curve = |id: &'static str, name: &'static str| p(id, name, Value::Str("0,0 1,1".into()), ParamUi::Hidden);
     vec![
         spec(
@@ -1114,7 +1107,7 @@ pub fn specs() -> Vec<EffectSpec> {
             "ec.color.cctoner",
             "Multi-Tone Tint",
             vec![
-                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone"])),
+                p("tones", "Tones", Value::Enum(1), popup(&["Duotone", "Tritone", "Pentone", "Solid"])),
                 p("highlights", "Highlights", col(1.0, 1.0, 1.0), ParamUi::Color),
                 p("brights", "Brights", col(0.86, 0.78, 0.64), ParamUi::Color),
                 p("midtones", "Midtones", col(0.55, 0.43, 0.28), ParamUi::Color),

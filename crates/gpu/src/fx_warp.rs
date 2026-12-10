@@ -13,8 +13,8 @@
 
 use effectcraft_effects::{Buf, EffectCtx, Image};
 
-use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::context::{Enc, Params};
+use crate::effects::{GBuf, f4, gaussian_blur, kernel};
 
 /// Compute entry points in `fx_warp.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -33,16 +33,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.distort.warp",
-    "ec.distort.bezierwarp",
-    "ec.distort.ccbendit",
-    "ec.distort.ccpageturn",
-    "ec.distort.smear",
-    "ec.distort.reshape",
-    "ec.stylize.coloremboss",
-    "ec.stylize.cartoon",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::WARP;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -59,17 +50,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
     }
 }
 
-/// A same-size per-pixel kernel.
-fn run(e: &mut Enc, entry: &str, p: &Params, src: &GpuImage, aux: Option<&GpuImage>, data: Option<&wgpu::Buffer>) -> GpuImage {
-    let out = e.scratch(src.width, src.height);
-    e.pixels(entry, p, src, aux, &out, data);
-    out
-}
-
-fn f4(v: [f64; 4]) -> [f32; 4] {
-    v.map(|x| x as f32)
-}
-
 /// The buffer's geometry without its pixels (the CPU set-up functions read only that).
 fn geometry(b: &GBuf) -> Buf {
     Buf { img: Image::new(0, 0), offset: b.offset, scale: b.scale }
@@ -80,7 +60,7 @@ fn points(v: &mut Vec<f32>, pts: &[[f64; 2]]) {
     v.extend(pts.iter().flat_map(|q| [q[0] as f32, q[1] as f32]));
 }
 
-// ---------------------------------------------------------------- Warp (distort3::warp)
+// Warp (distort3::warp)
 
 fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let k = ctx.params.f("bend") / 100.0;
@@ -103,7 +83,7 @@ fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     if matches!(style, 11 | 14) && (k.abs() > 0.5 || hd != 0.0 || vd != 0.0) {
         let geo = Buf { img: Image::new(0, 0), offset: b.offset, scale: b.scale };
         let map = e.g.upload_image(&effectcraft_effects::warp_inverse_map(ctx, &geo, b.img.width, b.img.height))?;
-        b.img = run(e, "fxw_remap", &Params::default(), &b.img, Some(&map), None);
+        b.img = kernel(e, "fxw_remap", &Params::default(), &b.img, Some(&map), None);
         return Some(b);
     }
     let c = b.to_px([ctx.layer_size[0] * 0.5, ctx.layer_size[1] * 0.5]);
@@ -111,18 +91,18 @@ fn warp(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.u[0] = [0, style.min(14), vertical as u32, 0];
     p.f[0] = f4([c.0, c.1, hx.max(1e-6), hy.max(1e-6)]);
     p.f[1] = f4([k, hd, vd, 0.0]);
-    b.img = run(e, "fxw_warp", &p, &b.img, None, None);
+    b.img = kernel(e, "fxw_warp", &p, &b.img, None, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- Bezier Warp (distort2::bezier_warp)
+// Bezier Warp (distort2::bezier_warp)
 
 fn bezier_warp(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let (n, dest, srcp) = effectcraft_effects::bezier_grid(ctx, b.offset, b.scale);
     crate::fx_distort::grid_warp(e, b, n, n, &dest, &srcp)
 }
 
-// ---------------------------------------------------------------- CC Bend It (distort2::bend_it)
+// CC Bend It (distort2::bend_it)
 
 fn bend_it(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut beta = ctx.params.f("bend").to_radians();
@@ -150,13 +130,17 @@ fn bend_it(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[1] = f4([n.0, n.1, rho, beta]);
     p.f[2] = f4([pe.0, pe.1, l, 0.0]);
     p.f[3] = f4([beta.cos(), beta.sin(), -beta.sin(), beta.cos()]);
-    b.img = run(e, "fxw_bendit", &p, &b.img, None, None);
+    b.img = kernel(e, "fxw_bendit", &p, &b.img, None, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- CC Page Turn (distort2::page_turn)
+// CC Page Turn (distort2::page_turn)
 
 fn page_turn(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
+    // Not on the GPU path: a corner drag (Controls) or a Back Page layer; the CPU effect renders it.
+    if ctx.params.e("controls") != 0 || matches!(ctx.params.get("backPage"), Some(effectcraft_keyframe::Value::Layer(Some(_)))) {
+        return None;
+    }
     let f = b.to_px(ctx.params.v2("foldPosition"));
     let phi = ctx.params.f("foldDirection").to_radians();
     let r = (ctx.params.f("foldRadius") * b.scale).max(0.5);
@@ -171,11 +155,11 @@ fn page_turn(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[0] = f4([f.0, f.1, n.0, n.1]);
     p.f[1] = [r as f32, ldot as f32, bo as f32, 0.0];
     p.f[2] = [paper[0], paper[1], paper[2], 0.0];
-    b.img = run(e, "fxw_pageturn", &p, &b.img, None, None);
+    b.img = kernel(e, "fxw_pageturn", &p, &b.img, None, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- Smear (distort3::smear)
+// Smear (distort3::smear)
 
 fn smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let Some(s) = effectcraft_effects::smear_setup(ctx, &geometry(&b)) else { return Some(b) };
@@ -188,11 +172,11 @@ fn smear(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.f[0] = f4([s.c[0], s.c[1], s.cs, s.sn]);
     p.f[1] = f4([s.scl, s.off[0], s.off[1], s.pct]);
     p.f[2][0] = (1.0 / s.kexp) as f32;
-    b.img = run(e, "fxw_smear", &p, &b.img, None, Some(&buf));
+    b.img = kernel(e, "fxw_smear", &p, &b.img, None, Some(&buf));
     Some(b)
 }
 
-// ---------------------------------------------------------------- Reshape (distort3::reshape)
+// Reshape (distort3::reshape)
 
 fn reshape(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let Some(s) = effectcraft_effects::reshape_setup(ctx, &geometry(&b)) else { return Some(b) };
@@ -208,22 +192,22 @@ fn reshape(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let mut p = Params::default();
     p.u[0] = [0, nb as u32, s.smooth as u32, 0];
     p.f[0] = [(s.kexp * 0.5) as f32, s.pct as f32, 0.0, 0.0];
-    b.img = run(e, "fxw_reshape", &p, &b.img, None, Some(&buf));
+    b.img = kernel(e, "fxw_reshape", &p, &b.img, None, Some(&buf));
     Some(b)
 }
 
-// ---------------------------------------------------------------- Color Emboss (stylize2::color_emboss)
+// Color Emboss (stylize2::color_emboss)
 
 fn color_emboss(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let ang = ctx.params.f("direction").to_radians();
     let relief = ctx.params.f("relief") * b.scale;
     let mut p = Params::default();
     p.f[0] = [(ang.cos() * relief) as f32, (-ang.sin() * relief) as f32, ctx.params.f("contrast") as f32 / 100.0, ctx.params.f("blend") as f32 / 100.0];
-    b.img = run(e, "fxw_coloremboss", &p, &b.img, None, None);
+    b.img = kernel(e, "fxw_coloremboss", &p, &b.img, None, None);
     Some(b)
 }
 
-// ---------------------------------------------------------------- Cartoon (stylize2::cartoon)
+// Cartoon (stylize2::cartoon)
 
 fn cartoon(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
@@ -242,10 +226,10 @@ fn cartoon(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     // Edge-preserving smoothing: guided filter on each premultiplied colour channel, guided by
     // the luma; alpha stays.
     let mut smoothed = if r > 0 {
-        let guide = run(e, "fxw_luma", &none, &b.img, None, None);
+        let guide = kernel(e, "fxw_luma", &none, &b.img, None, None);
         let eps = thr * thr * 0.25 + 1e-5;
         let f = crate::fx_noise::guided_filter(e, &guide, &b.img, r, eps);
-        run(e, "fxw_keep_alpha", &none, &b.img, Some(&f), None)
+        kernel(e, "fxw_keep_alpha", &none, &b.img, Some(&f), None)
     } else {
         b.img.clone()
     };
@@ -255,22 +239,22 @@ fn cartoon(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
         let blur = gaussian_blur(e, &smoothed, s, s, true);
         let mut p = Params::default();
         p.f[0][0] = (-enh) as f32;
-        smoothed = run(e, "fxc_lerp", &p, &smoothed, Some(&blur), None);
+        smoothed = kernel(e, "fxc_lerp", &p, &smoothed, Some(&blur), None);
     } else if enh > 0.0 {
-        let l = run(e, "fxw_luma", &none, &smoothed, None, None);
+        let l = kernel(e, "fxw_luma", &none, &smoothed, None, None);
         let mut p = Params::default();
         p.f[0][0] = (enh * 2.0 * b.scale) as f32;
-        smoothed = run(e, "fxw_shock", &p, &smoothed, Some(&l), None);
+        smoothed = kernel(e, "fxw_shock", &p, &smoothed, Some(&l), None);
     }
     let mut p = Params::default();
     let mut edge_k = eo;
     let rows = if render >= 1 {
-        let luma = run(e, "fxw_luma", &none, &smoothed, None, None);
+        let luma = kernel(e, "fxw_luma", &none, &smoothed, None, None);
         let t1 = et * 0.2;
         let t0 = t1 * (1.0 - es * 0.9);
         let mut ep = Params::default();
         ep.f[0] = [t0, t1.max(t0 + 1e-4), 0.0, 0.0];
-        let mut edges = run(e, "fxw_edges", &ep, &luma, None, None);
+        let mut edges = kernel(e, "fxw_edges", &ep, &luma, None, None);
         if ew > 1.0 {
             edges = crate::fx_color::morph_frac(e, &edges, (ew - 1.0) * 0.5, crate::fx_color::DILATE_X);
         } else {
@@ -283,6 +267,6 @@ fn cartoon(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     p.u[0] = [0, render, rows.as_ref().map_or(0, |r| r.1), rows.is_some() as u32];
     p.f[0] = [steps, smooth, edge_k, black];
     p.f[1][0] = contrast;
-    b.img = run(e, "fxw_cartoon", &p, &b.img, Some(&smoothed), rows.as_ref().map(|r| &r.0));
+    b.img = kernel(e, "fxw_cartoon", &p, &b.img, Some(&smoothed), rows.as_ref().map(|r| &r.0));
     Some(b)
 }
