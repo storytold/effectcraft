@@ -121,6 +121,8 @@ fn mask_uid_form_names_that_mask_and_is_refused_once_it_is_gone() {
     assert!(refusal(&mut s, "layer.mask.remove", json!({"layer": layer, "mask": stale})).contains(&stale));
     assert!(refusal(&mut s, "layer.mask.lockOthers", json!({"layer": layer, "mask": stale})).contains(&stale));
     assert!(refusal(&mut s, "layer.setMask", json!({"layer": layer, "mask": stale, "mode": "Add"})).contains(&stale));
+    assert!(refusal(&mut s, "track.mask", json!({"layer": layer, "mask": stale})).contains(&stale));
+    assert!(refusal(&mut s, "mask.interpolate", json!({"layer": layer, "mask": stale})).contains(&stale));
     assert_eq!(masks(&s), [second]);
 }
 
