@@ -300,6 +300,9 @@ impl Session {
             let existing = layer_ids.get_or_insert_with(|| project.comps().flat_map(|(_, comp)| comp.layers.iter().map(|l| l.id.0)).collect::<HashSet<_>>());
             !existing.contains(&id)
         });
+        // Swatch ids are as local: a copied colour keeps its value and stays linked only to a
+        // swatch the reloaded project still has (#3362).
+        self.state.clear_effect_clipboard_swatch_links(|id| !same_project_reload || project.swatches.get(id).is_none());
         self.state = EditorState {
             view_layout: 1,
             effect_clipboard: std::mem::take(&mut self.state.effect_clipboard),

@@ -726,3 +726,66 @@ fn a_saved_preset_keeps_colours_and_drops_links_to_swatches_of_another_project()
     assert_eq!(swatch, None, "nothing links to the unrelated swatch");
     assert_eq!(value, effectcraft_project::Value::Color(stored(&s, l)), "the colour stays the preset's, not Sand");
 }
+
+/// The uid of the first effect on layer `l` in the active comp.
+fn first_effect(s: &Session, l: u64) -> u64 {
+    s.active_comp().unwrap().layer(LayerId(l)).unwrap().effects().unwrap().groups().next().unwrap().uid
+}
+
+/// The colour property of the Fill effect `fx` on layer `l` in the active comp, and its colour.
+fn fx_fill(s: &Session, l: u64, fx: u64) -> (effectcraft_project::Property, [f32; 4]) {
+    let lay = s.active_comp().unwrap().layer(LayerId(l)).unwrap();
+    let pr = lay.effects().unwrap().groups().find(|g| g.uid == fx).unwrap().get("color").unwrap().clone();
+    let effectcraft_project::Value::Color(c) = pr.value else { panic!("not a colour: {:?}", pr.value) };
+    (pr, rgb(c))
+}
+
+#[test]
+fn copied_effects_dont_carry_swatch_links_into_another_project() {
+    // Another project, where the same id names a different swatch.
+    let (mut t, _, m) = setup();
+    let sand = run(&mut t, "swatch.new", json!({"name": "Sand", "color": "#c0a040"}))["id"].as_u64().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let other = dir.path().join("other.ecproj");
+    run(&mut t, "file.saveAs", json!({"path": other.to_string_lossy()}));
+
+    let (mut s, _, l) = setup();
+    let navy = run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}))["id"].as_u64().unwrap();
+    assert_eq!(navy, sand, "both projects gave their swatch the same id");
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    s.state.selected_props = vec![(LayerId(l), first_effect(&s, l))];
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.open", json!({"path": other.to_string_lossy()}));
+    let fx = run(&mut s, "effect.paste", json!({"layers": [m]}))["effects"][0].as_u64().unwrap();
+    let (pr, colour) = fx_fill(&s, m, fx);
+    assert_eq!(pr.swatch, None, "nothing links to the unrelated swatch");
+    assert!(close(colour, NAVY), "the colour stays the copied one, not Sand: {colour:?}");
+}
+
+#[test]
+fn reverting_keeps_copied_links_to_the_swatches_the_project_still_has() {
+    let (mut s, _, l) = setup();
+    let navy = run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}))["id"].as_u64().unwrap();
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    let dir = tempfile::tempdir().unwrap();
+    run(&mut s, "file.saveAs", json!({"path": dir.path().join("swatches.ecproj").to_string_lossy()}));
+    // A swatch made after the save, linked by a second Fill.
+    let teal = run(&mut s, "swatch.new", json!({"name": "Teal", "color": "#20b0a0"}))["id"].as_u64().unwrap();
+    let second = run(&mut s, "effect.apply", json!({"layers": [l], "effect": "ec.generate.fill"}))["effects"][0].as_u64().unwrap();
+    let prop = fx_fill(&s, l, second).0.uid;
+    run(&mut s, "swatch.link", json!({"layer": l, "prop": prop, "swatch": "Teal"}));
+    s.state.selected_props = vec![(LayerId(l), first_effect(&s, l)), (LayerId(l), second)];
+    run(&mut s, "edit.copy", json!({}));
+
+    run(&mut s, "file.revert", json!({}));
+    let sand = run(&mut s, "swatch.new", json!({"name": "Sand", "color": "#c0a040"}))["id"].as_u64().unwrap();
+    assert_eq!(sand, teal, "the new swatch reused the discarded id");
+    let pasted = run(&mut s, "effect.paste", json!({"layers": [l]}));
+    let (pr, colour) = fx_fill(&s, l, pasted["effects"][0].as_u64().unwrap());
+    assert_eq!(pr.swatch, Some(navy), "Navy is still in the project");
+    assert!(close(colour, NAVY));
+    let (pr, colour) = fx_fill(&s, l, pasted["effects"][1].as_u64().unwrap());
+    assert_eq!(pr.swatch, None, "Teal went with the revert");
+    assert!(close(colour, TEAL), "the colour stays the copied one, not Sand: {colour:?}");
+}
