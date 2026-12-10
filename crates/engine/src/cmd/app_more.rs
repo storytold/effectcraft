@@ -480,9 +480,17 @@ pub fn system_report(s: &Session) -> Value {
     })
 }
 
-/// The address space this process has reserved, in bytes: not memory in use, and often far above
-/// the resident memory with GPU drivers (the commit charge on Windows); `None` where it can't be
-/// read (the browser).
+/// What `process_virtual_memory()` measures, as the report text names it: the address space the
+/// process has reserved (Linux and macOS: the virtual size), or on Windows the commit charge (the
+/// pagefile usage), which is not reserved address space.
+#[cfg(windows)]
+const VIRTUAL_MEMORY_LABEL: &str = "commit charge";
+#[cfg(not(windows))]
+const VIRTUAL_MEMORY_LABEL: &str = "address space reserved";
+
+/// The process's virtual memory in bytes (see `VIRTUAL_MEMORY_LABEL` for what it counts): not
+/// memory in use, and often far above the resident memory with GPU drivers; `None` where it can't
+/// be read (the browser).
 fn process_virtual_memory() -> Option<u64> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -529,7 +537,7 @@ pub fn report_text(r: &Value) -> String {
     if p.is_null() {
         t.push_str("Process memory: unknown\n");
     } else {
-        let virt = if p["virtualBytes"].is_null() { String::new() } else { format!(", {} address space reserved", gb(&p["virtualBytes"])) };
+        let virt = if p["virtualBytes"].is_null() { String::new() } else { format!(", {} {VIRTUAL_MEMORY_LABEL}", gb(&p["virtualBytes"])) };
         t.push_str(&format!(
             "Process memory: {} resident{virt}, {} of the resident memory is not counted by the caches\n",
             gb(&p["residentBytes"]),
