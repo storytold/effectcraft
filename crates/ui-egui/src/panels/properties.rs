@@ -613,6 +613,7 @@ mod tests {
         let mut app = EffectcraftApp::new(s);
         crate::i18n::set_current("zh-hans");
         let chinese = drawn_text(&mut app);
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English in Chinese");
         crate::i18n::set_current("en");
         let english = drawn_text(&mut app);
         for (en, zh) in [("Anchor Point", "锚点"), ("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {

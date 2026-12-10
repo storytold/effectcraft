@@ -1161,6 +1161,7 @@ fn property_names_draw_in_the_interface_language() {
         app.auto.begin_frame();
         show(&mut app, ui, rect);
     });
+    assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English in Chinese");
     crate::i18n::set_current("en");
     let english = drawn_text(|ui| {
         app.auto.begin_frame();
