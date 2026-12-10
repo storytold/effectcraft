@@ -1358,11 +1358,18 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
         let shape_id = shape.id.0;
 
         let mut receiver = solid(&mut p, &comp, [0.0, 0.0, 1.0], 200, 100);
+        receiver.props.prop_mut("transform/position").unwrap().value = Value::Vec3([125.0, 65.0, 0.0]);
         add_effect_200(
             &mut p,
             &mut receiver,
             "ec.channel.setchannels",
-            &[("sourceLayer4", Value::Layer(Some(shape.id.0))), ("sourceLayer4Source", Value::Enum(source))],
+            &[
+                ("sourceLayer1", Value::Layer(Some(shape_id))),
+                ("sourceLayer1Source", Value::Enum(source)),
+                ("setRedTo", Value::Enum(3)),
+                ("sourceLayer4", Value::Layer(Some(shape_id))),
+                ("sourceLayer4Source", Value::Enum(source)),
+            ],
         );
         p.comp_mut(cid).unwrap().layers = vec![receiver, shape, parent].into();
         let comp = p.comp(cid).unwrap();
@@ -1376,7 +1383,7 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
         }
         .unwrap();
         assert_eq!(pixels.size, [f64::from(comp.width), f64::from(comp.height)]);
-        assert_eq!((pixels.buf.img.width, pixels.buf.img.height), (comp.width, comp.height));
+        assert!(pixels.buf.img.width < comp.width && pixels.buf.img.height < comp.height, "mode {source}: the transformed source keeps a sparse buffer");
 
         let cache = crate::LayerCache::default();
         let before = render_cached(&p, cid, Tick::ZERO, Some(&cache));
@@ -1388,6 +1395,7 @@ fn set_channels_samples_a_transformed_shape_in_composition_space() {
         // The 40×30 rectangle is scaled to 60×15, rotated and placed at (75, 42) by its parent.
         for (x, y) in [(75, 42), (75, 67)] {
             assert!(before.get(x, y)[3] > 0.99, "mode {source}: inside at ({x}, {y})");
+            assert!(before.get(x, y)[0] > 0.99, "mode {source}: red and alpha read the same placed source");
         }
         for (x, y) in [(85, 42), (45, 32), (20, 10), (180, 90), (150, 52)] {
             assert!(before.get(x, y)[3] < 0.01, "mode {source}: outside at ({x}, {y})");

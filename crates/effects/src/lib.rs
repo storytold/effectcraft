@@ -659,13 +659,21 @@ impl EffectCtx<'_> {
     /// `masks_and_effects` is the effect's built-in choice, used when the instance has no
     /// source companion parameter (see [`layer_source_id`]).
     pub fn layer_param(&self, id: &str, masks_and_effects: bool) -> Option<LayerPixels> {
+        self.layer_param_selection(id, masks_and_effects).and_then(|selection| self.read_layer_param(selection))
+    }
+
+    fn layer_param_selection(&self, id: &str, masks_and_effects: bool) -> Option<(u64, u32)> {
         let lid = self.params.get(id)?.as_layer()?;
+        let mode = self.params.get(&layer_source_id(id)).map(Value::as_enum).unwrap_or(if masks_and_effects { 2 } else { 0 });
+        Some((lid, mode.min(2)))
+    }
+
+    fn read_layer_param(&self, (lid, mode): (u64, u32)) -> Option<LayerPixels> {
         let host = self.env.host?;
-        match self.params.get(&layer_source_id(id)).map(Value::as_enum) {
-            Some(0) => host.layer(lid, false),
-            Some(1) => host.layer_masks(lid),
-            Some(_) => host.layer(lid, true),
-            None => host.layer(lid, masks_and_effects),
+        match mode {
+            0 => host.layer(lid, false),
+            1 => host.layer_masks(lid),
+            _ => host.layer(lid, true),
         }
     }
     /// Frame rate for frame-based maths (comp rate, else 30).

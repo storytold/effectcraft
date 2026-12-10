@@ -1,12 +1,11 @@
 use super::frames::frame_blend_mode;
-use super::{
-    Arc, Buf, EffectHost, EvalCtx, FrameBlend, GroupKind, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d,
-};
+use super::{Arc, Buf, EffectHost, EvalCtx, FrameBlend, GroupKind, ItemKind, Layer, LayerPixels, LayerSource, Params, Renderer, Tick, three_d};
+use effectcraft_geom::{Mat3, vec2};
 
 /// Layer parameters and audio for effects (see [`effectcraft_effects::EffectHost`]). What it
 /// hands out is in effect space (see [`effect_bounds`]): the other layer's for its pixels, the
-/// running layer's for its own frames and the comp scene. Set Channels uses composition space
-/// when it reads another layer's continuously rasterized text or shape pixels.
+/// running layer's for its own frames and the comp scene. Set Channels aligns continuously
+/// rasterized text or shape pixels with the receiving layer through composition space.
 pub(crate) struct FxHost<'r, 'a, 'c> {
     pub(crate) r: &'r Renderer<'a>,
     pub(crate) ctx: &'c EvalCtx<'a>,
@@ -23,15 +22,27 @@ impl FxHost<'_, '_, '_> {
     /// Another layer's pixels in source, effect or composition space.
     fn pixels(&self, renderer: &Renderer, ctx: &EvalCtx, other: &Layer, mut buf: Buf, layer_space: bool) -> LayerPixels {
         let (size, origin) = if layer_space { ctx.source_effect_bounds(other) } else { ctx.effect_bounds(other) };
-        if (layer_space || !ctx.effects_in_comp(other))
-            && other.id != self.layer.id
+        if other.id != self.layer.id
             && self.layer.effects().and_then(|effects| effects.groups().nth(self.index)).is_some_and(|fx| channels_in_comp_space(&fx.kind, other))
         {
-            if !layer_space {
-                buf.rebase([-origin[0], -origin[1]]);
+            let source_to_comp = if !layer_space && ctx.effects_in_comp(other) {
+                Mat3::IDENTITY
+            } else if layer_space {
+                ctx.layer_to_comp(other).0
+            } else {
+                ctx.layer_to_comp(other).0 * Mat3::translate(vec2(origin[0], origin[1]))
+            };
+            let (size, effect_to_comp) = if self.layer.switches.adjustment {
+                ([f64::from(ctx.comp.width), f64::from(ctx.comp.height)], Mat3::IDENTITY)
+            } else {
+                (ctx.effect_bounds(self.layer).0, ctx.effect_to_comp(self.layer))
+            };
+            if effect_to_comp == source_to_comp {
+                return LayerPixels { buf, size };
             }
-            let placed = renderer.place_effect_source(ctx, other, &buf, std::slice::from_ref(&ctx.time));
-            return LayerPixels { buf: placed, size: [ctx.comp.width as f64, ctx.comp.height as f64] };
+            let source_to_effect = effect_to_comp.inverse().map(|comp_to_effect| comp_to_effect * source_to_comp);
+            let placed = renderer.warp_effect_source(other, &buf, source_to_effect.as_slice(), (size, [0.0; 2]));
+            return LayerPixels { buf: placed, size };
         }
         if layer_space {
             buf.rebase(origin);

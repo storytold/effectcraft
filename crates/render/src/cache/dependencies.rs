@@ -63,6 +63,7 @@ impl Dependencies<'_> {
                                     // The placement of a 3D text or shape source also changes
                                     // with the camera, independently of its world transform.
                                     hash_debug(self.h, &ctx.layer_to_comp(other).0);
+                                    hash_debug(self.h, &ctx.effect_to_comp(layer));
                                 }
                                 self.layer(ctx, other)?;
                             }
