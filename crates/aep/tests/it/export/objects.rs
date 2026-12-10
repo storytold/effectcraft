@@ -252,12 +252,75 @@ fn cameras_are_written_with_position_point_of_interest_and_options() {
         ("cameraOptions/focusDistance", Value::Scalar(800.0)),
         ("cameraOptions/aperture", Value::Scalar(30.0)),
         ("cameraOptions/zoom", Value::Scalar(1500.0)),
+        ("cameraOptions/blurLevel", Value::Scalar(80.0)),
     ] {
         assert_eq!(value(&back[0], path), want, "{path}");
     }
     // One-node (auto-orient off): bit 0x40 clear (251).
     with_layer(&mut p, c, 0, |l| l.auto_orient = effectcraft_project::AutoOrient::Off);
     first_comp_layers(&export_all(&p).bytes, |l| assert!(!l.header().expect("h").is_auto_oriented()));
+}
+
+/// The written project with an `ADBE Iris Shape` record (the popup's 1-based `item`, `tdsb` 1) added
+/// to the Camera Options of every camera, in the layout of the Depth of Field record.
+fn with_iris_shape(bytes: &[u8], item: f64) -> Vec<u8> {
+    use effectcraft_aep::{Body, Chunk};
+    fn name_is(c: &Chunk<'_>, name: &str) -> bool {
+        c.is(b"tdmn") && c.bytes().is_some_and(|b| b.split(|x| *x == 0).next() == Some(name.as_bytes()))
+    }
+    fn add(chunks: &mut [Chunk<'_>], item: f64, added: &mut usize) {
+        for c in chunks {
+            let Body::List { children, .. } = &mut c.body else { continue };
+            let Some(at) = children.iter().position(|k| name_is(k, "ADBE Camera Options Group")) else {
+                add(children, item, added);
+                continue;
+            };
+            let Some(Body::List { children: options, .. }) = children.get_mut(at + 1).map(|g| &mut g.body) else { continue };
+            let dof = options.iter().position(|k| name_is(k, "ADBE Camera Depth of Field")).expect("Depth of Field record");
+            let end = options.iter().position(|k| name_is(k, "ADBE Group End")).expect("Group End");
+            let mut record = options[dof + 1].clone();
+            let mut name = options[dof].clone();
+            if let Body::Data(d) = &mut name.body {
+                let d = d.to_mut();
+                d.fill(0);
+                d[.."ADBE Iris Shape".len()].copy_from_slice(b"ADBE Iris Shape");
+            }
+            if let Body::List { children: parts, .. } = &mut record.body {
+                for part in parts {
+                    match (&part.id, &mut part.body) {
+                        (b"tdsb", Body::Data(d)) => d.to_mut().copy_from_slice(&1u32.to_be_bytes()),
+                        (b"cdat", Body::Data(d)) => d.to_mut()[..8].copy_from_slice(&item.to_be_bytes()),
+                        _ => {}
+                    }
+                }
+            }
+            options.splice(end..end, [name, record]);
+            *added += 1;
+        }
+    }
+    let mut file = parse(bytes).expect("parse");
+    let mut added = 0;
+    add(&mut file.chunks, item, &mut added);
+    assert_eq!(added, 1, "one camera got the record");
+    effectcraft_aep::write(&file).expect("write")
+}
+
+#[test]
+fn a_cameras_stored_iris_shape_is_imported_not_reported() {
+    use effectcraft_aep::import::{ImportOptions, LossCategory, import};
+    use effectcraft_keyframe::Value;
+    let mut p = Project::default();
+    let c = add_comp(&mut p, "C", 1920, 1080, FrameRate::new(25, 1), 2.0, None);
+    add_layer(&mut p, c, "Cam", LayerSource::Camera, (1920, 1080));
+    let bytes = with_iris_shape(&export_all(&p).bytes, 5.0);
+    let mut back = Project::default();
+    let exists = |_: &str| true;
+    let r = import(&mut back, &bytes, &ImportOptions { allow_losses: true, ..ImportOptions::new(&exists) }).expect("import");
+    let lost: Vec<_> = r.report.losses.iter().filter(|l| l.category == LossCategory::TransformProperties).flat_map(|l| l.details.clone()).collect();
+    assert!(lost.is_empty(), "{lost:?}");
+    let cam = &back.comp(r.comps[0]).expect("comp").layers[0];
+    // 5 is the fifth item of After Effects' list (Fast Rectangle, Triangle, Square, Pentagon, Hexagon).
+    assert_eq!(value(cam, "cameraOptions/irisShape"), Value::Enum(4));
 }
 
 #[test]
