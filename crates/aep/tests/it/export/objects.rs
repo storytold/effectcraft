@@ -305,6 +305,7 @@ fn with_iris_shape(bytes: &[u8], item: f64) -> Vec<u8> {
     effectcraft_aep::write(&file).expect("write")
 }
 
+// Proves the assumed layout (the Depth of Field record's, 1-based item) round-trips; it says nothing about real files.
 #[test]
 fn a_cameras_stored_iris_shape_is_imported_not_reported() {
     use effectcraft_aep::import::{ImportOptions, LossCategory, import};
