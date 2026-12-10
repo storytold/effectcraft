@@ -133,6 +133,56 @@ fn alpha_division_and_posterization_match_f32_rounding() {
     }
 }
 
+#[test]
+fn near_max_straight_hdr_agrees_with_cpu_across_effect_families() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        let edge = [f32::MAX, f32::MAX.next_down(), f32::MAX.next_down().next_down()];
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let a = [0.75, 0.3][i % 2];
+            let v = edge[i % edge.len()];
+            *px = [v * a, -v * a, 0.125 * a, a];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.invert", vec![("channel", Value::Enum(3))]),
+        ("ec.channel.shiftchannels", vec![("takeRedFrom", Value::Enum(2))]),
+        ("ec.color.cctoner", vec![("blend", Value::Scalar(25.0))]),
+        // Sample both neighbours at the current pixel so the finite quotient is tested without
+        // asking the emboss arithmetic to subtract unrelated, very large straight colours.
+        ("ec.stylize.coloremboss", vec![("relief", Value::Scalar(0.0))]),
+    ] {
+        for DirectRender { scale, cpu, gpu } in direct_renders_on(id, &settings, false, source) {
+            for (backend, rendered) in [("CPU", &cpu), ("GPU", &gpu)] {
+                assert!(rendered.img.data.iter().flatten().all(|v| v.is_finite()), "{id} at {scale}: {backend} produced a non-finite pixel");
+            }
+            assert_eq!((cpu.offset, cpu.scale), (gpu.offset, gpu.scale), "{id} at {scale}: geometry");
+            let delta = diff(&cpu.img, &gpu.img, tolerance(BitDepth::Bpc32));
+            assert_eq!(delta.over, 0, "{id} at {scale}: worst difference {:?}", delta.worst);
+        }
+    }
+}
+
+/// The ordinary red lane lands exactly on a bin or threshold while the blue lane requires the HDR division path.
+#[test]
+fn mixed_hdr_keeps_ordinary_channel_rounding_in_arithmetic_and_threshold() {
+    let source = |w: u32, h: u32| {
+        let mut img = Image::new(w, h);
+        for (i, px) in img.data.iter_mut().enumerate() {
+            let alpha = [0.75, 0.3][i % 2];
+            *px = [alpha * 0.5, 0.0, alpha * f32::MAX.next_down(), alpha];
+        }
+        img
+    };
+    for (id, settings) in [
+        ("ec.channel.arithmetic", vec![("operator", Value::Enum(0)), ("redValue", Value::Scalar(128.0))]),
+        ("ec.stylize.ccthresholdrgb", vec![("redThreshold", Value::Scalar(127.5))]),
+    ] {
+        effect_direct_on(id, &settings, false, source);
+    }
+}
+
 /// `round_away` is `f32::round`, also from 2^23 up where every value is already an integer
 /// (integer IDs there must not merge: 8388608 and 8388609 both rounded to 8388609).
 #[test]
@@ -1419,7 +1469,7 @@ fn effect_kernels_build_on_first_use() {
 fn glow_constants_match_the_cpu() {
     use effectcraft_effects::{GLOW_GAIN, GLOW_KNEE};
     let kernels = include_str!("shaders/kernels.wgsl");
-    let want = format!("max({GLOW_GAIN:?} * (px.xyz / a - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
+    let want = format!("max({GLOW_GAIN:?} * (unpremul_rgb(px.xyz, a) - vec3<f32>(thr - {GLOW_KNEE:?})), vec3<f32>(0.0))");
     assert!(kernels.contains(&want), "Glow's bright pass in kernels.wgsl is not `{want}`");
 }
 
@@ -2319,3 +2369,6 @@ fn mem_gate_reclaims_over_cap_and_tolerates_timeout() {
         assert!(holder.join().unwrap(), "non-blocking polls must not wait on a contended poll_lock");
     });
 }
+
+mod shape_effect_motion;
+mod shape_effect_off_comp;

@@ -217,23 +217,11 @@ fn selected_shape_layers(app: &EffectcraftApp) -> Vec<u64> {
 
 /// Mirrors the first selected shape layer's paint into the shape tool (as in After Effects).
 fn sync_layer_paint(app: &mut EffectcraftApp, shape_layers: &[u64]) {
-    let layer_paint = shape_layers.first().and_then(|id| app.session.active_comp()?.layer(LayerId(*id))).map(|l| {
-        let lt = l.layer_time(app.session.time());
-        (effectcraft_engine::commands::shape_stroke::first_paint(l, lt), effectcraft_engine::commands::shape_stroke::first_paint_kinds(l, lt))
-    });
-    if let Some(((fill, stroke, width), (fill_kind, stroke_kind))) = layer_paint {
-        let rgb = |c: [f64; 4]| [c[0] as f32, c[1] as f32, c[2] as f32];
-        let tool = &mut app.session.state.shape_tool;
-        tool.fill.kind = fill_kind;
-        tool.stroke.kind = stroke_kind;
-        if let Some(c) = fill {
-            tool.fill.color = rgb(c);
-        }
-        if let Some(c) = stroke {
-            tool.stroke.color = rgb(c);
-        }
-        tool.stroke_width = width.unwrap_or(0.0);
-    }
+    let Some(comp) = app.session.active_comp() else { return };
+    let Some(layer) = shape_layers.first().and_then(|id| comp.layer(LayerId(*id))) else { return };
+    let mut tool = app.session.state.shape_tool.clone();
+    effectcraft_engine::commands::shape_stroke::sync_tool_paint(&mut tool, layer, layer.layer_time(app.session.time()));
+    app.session.state.shape_tool = tool;
 }
 
 /// Options for the active tool (shape creation, fill and stroke, puppet, roto); returns the x after them.

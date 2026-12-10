@@ -1,5 +1,5 @@
 use super::common::{h, hs};
-use super::particle_fx::{MERCURY_CACHE, MERCURY_RATE, PS2_CACHE, PS2_RATE, PW_CACHE, PW_RATE, ps2_phys, pw_phys};
+use super::particle_fx::{MERCURY_CACHE, MERCURY_RATE, PS2_CACHE, PS2_RATE, PW_CACHE, PW_RATE, PW_ROTATION, ps2_phys, pw_phys};
 use super::sprites::{Shape, Sprite};
 use super::{Buf, EffectCtx, Image, IntoParallelRefMutIterator, ParallelIterator, SimCache, params_key_except, value_noise};
 
@@ -112,6 +112,8 @@ pub(crate) struct Particle {
     /// Per-particle random in [0, 1) (size variation, colour jitter…).
     pub rnd: f32,
     pub id: u32,
+    /// Simulation step in which this particle was born.
+    pub birth_step: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -172,7 +174,7 @@ fn rand_dir(i: u32, k: u32, seed: u32, flat: bool) -> [f32; 3] {
 }
 
 impl Phys {
-    fn spawn(&self, id: u32, producer: [f32; 3]) -> Particle {
+    fn spawn(&self, id: u32, birth_step: u32, producer: [f32; 3]) -> Particle {
         let seed = self.seed;
         let mut p = [0.0f32; 3];
         // Uniform in the producer ellipsoid.
@@ -203,7 +205,7 @@ impl Phys {
             v[2] = 0.0;
         }
         let life = self.life * (0.8 + 0.4 * h(id, 10, seed));
-        Particle { p, v, age: 0.0, life, rnd: h(id, 11, seed), id }
+        Particle { p, v, age: 0.0, life, rnd: h(id, 11, seed), id, birth_step }
     }
 
     /// One step at the constant [`Phys::rate`] (the tests' reference).
@@ -284,7 +286,7 @@ impl Phys {
             let id = st.next_id;
             st.next_id = st.next_id.wrapping_add(1);
             // Sub-step birth offset keeps continuous streams smooth.
-            let mut q = self.spawn(id, producer);
+            let mut q = self.spawn(id, step as u32, producer);
             let frac = h(id, 12, seed) * dt;
             for k in 0..3 {
                 q.p[k] += q.v[k] * frac;
@@ -332,7 +334,13 @@ pub(super) fn accelerated(ctx: &EffectCtx, key: u64, phys: &Phys, rates: Option<
     let req = crate::psim::SimRequest { key, steps, births: &births, producers, system: crate::psim::ParticleSystem::Engine(phys.desc()) };
     let parts = backend.simulate(&req)?;
     Some(std::sync::Arc::new(PState {
-        parts: parts.into_iter().map(|q| Particle { p: q.p, v: q.v, age: q.age, life: q.life, rnd: q.rnd, id: q.id }).collect(),
+        parts: parts
+            .into_iter()
+            .map(|q| {
+                let birth_step = *births.get(q.id as usize)?;
+                Some(Particle { p: q.p, v: q.v, age: q.age, life: q.life, rnd: q.rnd, id: q.id, birth_step })
+            })
+            .collect::<Option<_>>()?,
         carry: 0.0,
         next_id: births.len() as u32,
         hist: 0,
@@ -407,7 +415,7 @@ impl Stepped<'_> {
 pub(super) const PW: Stepped = Stepped {
     cache: &PW_CACHE,
     salt: 1,
-    skip: &[PW_EFFECT_CAMERA],
+    skip: &[PW_EFFECT_CAMERA, PW_ROTATION],
     producer: ProducerPath::Components { x: "producer/producerX", y: "producer/producerY", z: "producer/producerZ" },
     k: PW_RATE,
     gpu: true,
@@ -437,10 +445,11 @@ pub fn particle_state(id: &str, ctx: &EffectCtx) -> Option<Vec<crate::psim::SimP
 }
 
 /// The simulation cache key of a stepped particle effect at a constant Birth Rate (the tests'
-/// reference): every parameter but CC Particle World's Effect Camera, Birth Rate and producer.
+/// reference): every parameter but CC Particle World's view, sprite rotation, Birth Rate and producer.
 #[cfg(test)]
 pub(super) fn sim_key(ctx: &EffectCtx, salt: u64) -> u64 {
-    let mut skip = vec![PW_EFFECT_CAMERA, "birthRate"];
+    let mut skip = PW.skip.to_vec();
+    skip.push("birthRate");
     skip.extend(PW.producer.cache_skips());
     params_key_except(ctx, &Buf { img: Image::new(0, 0), offset: [0.0; 2], scale: 1.0 }, salt, &skip)
 }
