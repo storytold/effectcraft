@@ -1214,7 +1214,8 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
                 // Checked at the first rendered frame.
-                let start = s.project.comp(it.comp).map(|c| it.settings.span(c).0.seconds()).unwrap_or(0.0);
+                // The first output frame, which starts on the output frame grid, at or after the span's start.
+                let start = s.project.comp(it.comp).map(|c| it.settings.frame_time(c, 0).seconds()).unwrap_or(0.0);
                 checks.push((results.len() - 1, it.comp.0, start));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),

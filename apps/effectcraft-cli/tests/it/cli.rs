@@ -527,6 +527,45 @@ fn render_reports_expression_errors() {
     assert_eq!(String::from_utf8_lossy(&out.stderr).matches("warning: expression error:").count(), 1);
 }
 
+/// `render` checks the first frame it outputs, which starts on the frame grid: a 24 fps comp
+/// rendered from 0.01 s starts at 1/24 s, not at 0.01 s.
+#[test]
+fn render_checks_its_first_output_frame() {
+    let proj = tmp("render-first-frame.ecproj");
+    let jsx = tmp("render-first-frame.jsx");
+    std::fs::write(
+        &jsx,
+        "app.project.items.addComp('Late', 160, 90, 1, 1, 24).layers.addSolid([1, 0, 0], 'Red', 160, 90, 1).property('Opacity').expression = 'time > 0.02 ? nope : 100';
+app.project.items.addComp('Early', 160, 90, 1, 1, 24).layers.addSolid([0, 0, 1], 'Blue', 160, 90, 1).property('Opacity').expression = 'time < 0.02 ? nope : 100';",
+    )
+    .unwrap();
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let gif = tmp("render-first-frame.gif");
+    let render = |comp: &str| {
+        let args = [
+            "render",
+            "--project",
+            proj.to_str().unwrap(),
+            "--comp",
+            comp,
+            "--format",
+            "gif",
+            "--start",
+            "0.01",
+            "--end",
+            "0.05",
+            "--out",
+            gif.to_str().unwrap(),
+        ];
+        ok_json(&args)
+    };
+    let v = render("Late");
+    assert!(v["rendered"][0]["expressionErrors"][0].as_str().is_some_and(|e| e.contains("nope")), "fails on the first output frame: {v}");
+    let v = render("Early");
+    assert!(v["rendered"][0].get("expressionErrors").is_none(), "no output frame is before 0.02 s: {v}");
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);
