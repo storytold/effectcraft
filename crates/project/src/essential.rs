@@ -290,6 +290,24 @@ pub fn group(layer: &Layer) -> Option<&PropGroup> {
     layer.props.sub(GROUP)
 }
 
+/// Point the overridden media controls of an instance layer that show an item `remap` replaces
+/// at its replacement. Inherited ones are left alone: they follow the source comp, which the
+/// group sync refreshes, and changing them here would mark them overridden.
+pub fn remap_media(layer: &mut Layer, remap: &dyn Fn(ItemId) -> Option<ItemId>) {
+    let over = overridden(layer);
+    let Some(g) = layer.props.sub_mut(GROUP) else { return };
+    g.walk_mut(&mut |p| {
+        if matches!(p.ui, ParamUi::Hidden)
+            && over.contains(&p.uid)
+            && control_of(&p.match_id).is_some()
+            && let Value::Scalar(x) = p.value
+            && let Some(to) = remap(ItemId(x as u64))
+        {
+            p.value = Value::Scalar(to.0 as f64);
+        }
+    });
+}
+
 /// Uids of the overridden master properties of a layer.
 pub fn overridden(layer: &Layer) -> Vec<Uid> {
     match group(layer).map(|g| &g.kind) {
