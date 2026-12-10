@@ -113,6 +113,72 @@ fn mouse_wheel_zooms_by_default_without_stepping_frames() {
     assert_ne!(h.state().ui.viewer.zoom, z0);
 }
 
+/// #4721: a row of open comps wider than the viewer scrolls instead of losing its end. The wheel
+/// over the row moves it without zooming the view, the › arrow brings the last comp into reach so
+/// it can be picked, and a clipped comp taking the keyboard focus is scrolled into view.
+#[test]
+fn an_overflowing_comp_row_scrolls_by_wheel_arrow_and_focus_without_zooming() {
+    use effectcraft_engine::project::ItemId;
+    let mut s = Session::default();
+    let comps: Vec<(u64, String)> = (1..=16)
+        .map(|i| {
+            let name = format!("Lower Third Variant {i:02}");
+            let id = s.execute("comp.new", json!({"name": name, "width": 320, "height": 180, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+            (id, name)
+        })
+        .collect();
+    s.state.open_comps = comps.iter().map(|(c, _)| ItemId(*c)).collect();
+    s.state.active_comp = Some(ItemId(comps[0].0));
+    let mut h = Harness::builder()
+        .with_size(vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
+    h.run_steps(3);
+    // A comp button's rect is the part of it inside the row: empty (no width) while clipped.
+    let chip = |h: &Harness<'_, EffectcraftApp>, i: usize| rect(h, &format!("viewer.nav.{}", comps[i].0));
+    let (first, last) = (0, comps.len() - 1);
+    let (back, fwd) = (rect(&h, "viewer.nav.back"), rect(&h, "viewer.nav.forward"));
+    assert!(chip(&h, last).width() <= 0.0, "the row overflows: the last comp starts clipped");
+    // The wheel over the row moves it and leaves the view's zoom alone.
+    let z0 = h.state().ui.viewer.zoom;
+    let before = chip(&h, first);
+    h.input_mut().events.push(Event::PointerMoved(before.center()));
+    h.step();
+    h.input_mut().events.push(Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -3.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run_steps(20);
+    assert_eq!(h.state().ui.viewer.zoom, z0, "the wheel over the comp row must not zoom the view");
+    assert!(chip(&h, first).max.x < before.max.x, "the wheel moved the row");
+    // The › arrow scrolls until the row's end; the last comp is then in view and can be picked.
+    for _ in 0..comps.len() {
+        let was = chip(&h, last);
+        click(&mut h, fwd.center());
+        if chip(&h, last) == was {
+            break;
+        }
+    }
+    let end = chip(&h, last);
+    assert!(end.width() > 0.0 && end.max.x <= fwd.min.x + 0.5, "the last comp {end:?} is in view before the arrow {fwd:?}");
+    click(&mut h, end.center());
+    assert_eq!(h.state().session.state.active_comp, Some(ItemId(comps[last].0)));
+    // Keyboard focus on a clipped comp scrolls it into view.
+    assert!(chip(&h, first).width() <= 0.0, "at the row's end the first comp is clipped");
+    h.query_all_by_role_and_label(egui::accesskit::Role::Button, &comps[first].1)
+        .find(|n| {
+            let r = n.rect();
+            r.min.x >= back.min.x - 0.5 && r.max.x <= fwd.max.x + 0.5 && fwd.y_range().contains(r.center().y)
+        })
+        .expect("the first comp's button in the viewer's row")
+        .focus();
+    h.run_steps(3);
+    assert!(chip(&h, first).width() > 0.0, "the focused comp was scrolled into view");
+}
+
 /// Comp pixel → screen point.
 fn screen(h: &Harness<'_, EffectcraftApp>, p: [f32; 2]) -> Pos2 {
     let c = rect(h, "viewer.comp");
