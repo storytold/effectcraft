@@ -73,7 +73,7 @@ pub(super) fn mask_props(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             Value::String(name) => match crate::cmd::id_ref(&target) {
-                Some(uid) => masks.children.iter_mut().find(|c| c.uid() == uid),
+                Some(r) => masks.children.iter_mut().find(|c| Some(c.uid()) == r.uid()),
                 None => masks.children.iter_mut().find(|c| c.name() == name),
             }
             .and_then(|c| c.as_group_mut()),

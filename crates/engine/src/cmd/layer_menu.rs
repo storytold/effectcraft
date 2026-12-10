@@ -562,7 +562,7 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
                     masks.children.iter().find(|c| c.uid() == n).or_else(|| masks.children.get(n.saturating_sub(1) as usize))
                 }
                 Value::String(name) => match super::id_ref(m) {
-                    Some(uid) => masks.children.iter().find(|c| c.uid() == uid),
+                    Some(r) => masks.children.iter().find(|c| Some(c.uid()) == r.uid()),
                     None => masks.children.iter().find(|c| c.name() == name),
                 },
                 _ => None,

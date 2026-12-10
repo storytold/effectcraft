@@ -21,9 +21,14 @@ fn is_liquify(g: &PropGroup) -> bool {
     matches!(&g.kind, GroupKind::Effect { effect } if effect == ID)
 }
 
-/// The `effect` param as a uid: a number, or an id-only `"@uid"`.
-fn want_uid(p: &Value) -> Option<Uid> {
-    p.get("effect").and_then(|v| v.as_u64().or_else(|| super::id_ref(v)))
+/// The `effect` param as a uid: a number, or an id-only `"@uid"`. `None` only when `effect` is
+/// omitted (or null), which keeps the default target; any other value that is not a uid, such as an
+/// `"@id"` past `u64`, is refused here, before any edit.
+fn want_uid(p: &Value, cmd: &str) -> Result<Option<Uid>> {
+    match p.get("effect") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_u64().or_else(|| super::id_ref(v)?.uid()).map(Some).ok_or_else(|| no_effect(cmd, p)),
+    }
 }
 
 /// The refusal for an `effect` reference that names no Liquify effect; it quotes the reference.
@@ -80,7 +85,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
-    let want = want_uid(p);
+    let want = want_uid(p, cmd)?;
     let (fx_uid, count) = s.edit("Liquify Stroke", None, |proj, _st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
@@ -137,7 +142,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "liquify.clear";
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let want = want_uid(p);
+    let want = want_uid(p, cmd)?;
     s.edit("Clear Liquify Mesh", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;

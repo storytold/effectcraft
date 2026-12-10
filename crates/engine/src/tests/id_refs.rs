@@ -5,6 +5,9 @@ use serde_json::{Value, json};
 
 use crate::Session;
 
+/// All digits, but past `u64`: still the id form, naming no item.
+const HUGE: &str = "@99999999999999999999999";
+
 fn comp_of(n: usize) -> (Session, Vec<u64>) {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "A", "width": 64, "height": 64, "duration": 4})).unwrap();
@@ -63,7 +66,7 @@ fn id_form_does_not_change_the_other_forms_and_a_name_that_is_not_the_form_stays
         let tree = s.execute("layer.tree", json!({"layer": reference, "depth": 0})).unwrap();
         assert_eq!(tree["id"], want, "{reference}");
     }
-    for bad in ["@", "@-1", "@ 4", "@0", "@99999999999999999999999"] {
+    for bad in ["@", "@-1", "@ 4", "@0", HUGE] {
         assert!(refusal(&mut s, "layer.tree", json!({"layer": bad})).contains(bad), "{bad}");
     }
 }
@@ -144,14 +147,82 @@ fn text_animator_uid_form_names_that_animator_and_is_refused_when_none_has_it() 
     }
 }
 
+fn liquify_mesh(s: &Session, layer: u64, uid: u64) -> String {
+    let l = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap();
+    let g = l.effects().unwrap().groups().find(|g| g.uid == uid).unwrap();
+    let effectcraft_keyframe::Value::Str(mesh) = &g.get("distortionMesh").unwrap().value else { panic!("no mesh") };
+    mesh.clone()
+}
+
+fn effect_count(s: &Session, layer: u64) -> usize {
+    s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().effects().unwrap().groups().count()
+}
+
 #[test]
-fn liquify_clear_refuses_a_stale_effect_id_instead_of_clearing_the_last_liquify_effect() {
+fn liquify_refuses_an_explicit_effect_that_names_no_liquify_effect_and_keeps_the_default_when_omitted() {
     let (mut s, ids) = comp_of(1);
     let layer = ids[0];
-    let uid =
-        s.execute("liquify.stroke", json!({"layer": layer, "tool": "warp", "points": [[-20, 30], [10, 30]], "size": 40, "pressure": 100})).unwrap()["effect"]
-            .as_u64()
-            .unwrap();
-    assert!(refusal(&mut s, "liquify.clear", json!({"layer": layer, "effect": "@1"})).contains("@1"));
+    let stroke = json!({"layer": layer, "tool": "warp", "points": [[-20, 30], [10, 30]], "size": 40, "pressure": 100});
+    // No Liquify effect yet: an explicit reference that fits nothing creates none.
+    for bad in ["@1", HUGE, "Liquify"] {
+        let mut p = stroke.clone();
+        p["effect"] = json!(bad);
+        assert!(refusal(&mut s, "liquify.stroke", p).contains(bad), "{bad}");
+        assert_eq!(effect_count(&s, layer), 0, "{bad}");
+    }
+    let uid = s.execute("liquify.stroke", stroke.clone()).unwrap()["effect"].as_u64().unwrap();
+    let mesh = liquify_mesh(&s, layer, uid);
+    assert!(!mesh.is_empty());
+    // An explicit reference past `u64` (or any other non-uid) is not "no target supplied": nothing is cleared or stroked.
+    for bad in [json!(HUGE), json!("@1"), json!("Liquify"), json!(-1), json!(1.5), json!(true)] {
+        let mut p = stroke.clone();
+        p["effect"] = bad.clone();
+        assert!(s.execute("liquify.stroke", p).is_err(), "{bad}");
+        assert!(s.execute("liquify.clear", json!({"layer": layer, "effect": bad})).is_err(), "{bad}");
+        assert_eq!(effect_count(&s, layer), 1, "{bad}");
+        assert_eq!(liquify_mesh(&s, layer, uid), mesh, "{bad}");
+    }
+    assert!(refusal(&mut s, "liquify.clear", json!({"layer": layer, "effect": HUGE})).contains(HUGE));
+    // Omitted (or null) keeps the default target, the last Liquify effect.
+    let mut p = stroke.clone();
+    p["effect"] = Value::Null;
+    assert_eq!(s.execute("liquify.stroke", p).unwrap()["effect"].as_u64(), Some(uid));
     s.execute("liquify.clear", json!({"layer": layer, "effect": format!("@{uid}")})).unwrap();
+    assert!(liquify_mesh(&s, layer, uid).is_empty());
+    s.execute("liquify.stroke", stroke).unwrap();
+    s.execute("liquify.clear", json!({"layer": layer})).unwrap();
+    assert!(liquify_mesh(&s, layer, uid).is_empty());
+}
+
+#[test]
+fn an_id_past_u64_is_refused_for_layers_effects_masks_and_animators_never_read_as_a_name() {
+    let (mut s, ids) = comp_of(2);
+    let (layer, other) = (ids[0], ids[1]);
+    // Even a layer named exactly like the reference is not reached by it.
+    s.execute("layer.rename", json!({"layer": layer, "name": HUGE})).unwrap();
+    assert!(refusal(&mut s, "layer.tree", json!({"layer": HUGE})).contains(HUGE));
+    assert!(refusal(&mut s, "edit.clear", json!({"layers": [HUGE]})).contains(HUGE));
+    assert_eq!(layer_count(&s), 2);
+    s.execute("layer.select", json!({"layers": [other]})).unwrap();
+    assert!(refusal(&mut s, "layer.select", json!({"layers": [HUGE]})).contains(HUGE));
+    assert!(refusal(&mut s, "layer.select", json!({"layer": HUGE})).contains(HUGE));
+    assert_eq!(s.state.selected_layers.iter().map(|l| l.0).collect::<Vec<_>>(), [other]);
+    // The same reference names no effect, mask or animator, and is refused rather than read as a name or as omitted.
+    s.execute("effect.apply", json!({"layer": layer, "effect": "Gaussian Blur"})).unwrap();
+    assert!(refusal(&mut s, "effect.toggle", json!({"layer": layer, "effect": HUGE})).contains(HUGE));
+    assert!(refusal(&mut s, "effect.remove", json!({"layer": layer, "effects": [HUGE]})).contains(HUGE));
+    assert_eq!(effect_count(&s, layer), 1);
+    s.execute("layer.addMask", json!({"layer": layer})).unwrap();
+    let masks = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().masks().unwrap().groups().count();
+    assert!(refusal(&mut s, "mask.remove", json!({"layer": layer, "mask": HUGE})).contains(HUGE));
+    assert!(refusal(&mut s, "layer.mask.lockOthers", json!({"layer": layer, "mask": HUGE})).contains(HUGE));
+    assert!(refusal(&mut s, "layer.setMask", json!({"layer": layer, "mask": HUGE, "mode": "Add"})).contains(HUGE));
+    assert!(refusal(&mut s, "track.mask", json!({"layer": layer, "mask": HUGE})).contains(HUGE));
+    assert!(refusal(&mut s, "mask.interpolate", json!({"layer": layer, "mask": HUGE})).contains(HUGE));
+    assert_eq!(masks(&s), 1);
+    // A text animator likewise.
+    let text = s.execute("layer.newText", json!({"text": "Hello World", "size": 60})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.addTextAnimator", json!({"layer": text, "property": "position"})).unwrap();
+    let e = refusal(&mut s, "layer.addTextSelector", json!({"layer": text, "animator": HUGE, "kind": "wiggly"}));
+    assert!(e.contains(HUGE), "{e}");
 }

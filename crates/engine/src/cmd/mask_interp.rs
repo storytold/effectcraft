@@ -77,7 +77,7 @@ pub(crate) fn mask_uid(s: &Session, layer: &Layer, p: &Value) -> Option<Uid> {
                 masks.groups().find(|g| g.uid == n).or_else(|| masks.groups().nth((n as usize).checked_sub(1)?)).map(|g| g.uid)
             }
             Value::String(name) => match super::id_ref(k) {
-                Some(uid) => masks.groups().find(|g| g.uid == uid),
+                Some(r) => masks.groups().find(|g| Some(g.uid) == r.uid()),
                 None => masks.groups().find(|g| &g.name == name),
             }
             .map(|g| g.uid),

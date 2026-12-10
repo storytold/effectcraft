@@ -57,10 +57,10 @@ fn animator_uid(s: &Session, l: &Layer, p: &Value, cmd: &str) -> Result<u64> {
     let anims = l.props.group("text/animators").ok_or_else(|| bad(cmd, "not a text layer"))?;
     let list: Vec<&PropGroup> = anims.groups().collect();
     if let Some(v) = p.get("animator") {
-        if let Some(uid) = super::id_ref(v) {
+        if let Some(r) = super::id_ref(v) {
             return list
                 .iter()
-                .find(|g| g.uid == uid)
+                .find(|g| Some(g.uid) == r.uid())
                 .map(|g| g.uid)
                 .ok_or_else(|| bad(cmd, format!("no animator {v}: no animator of the layer has that uid")));
         }

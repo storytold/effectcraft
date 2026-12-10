@@ -322,7 +322,7 @@ fn find_fx(s: &Session, p: &Value, cmd: &str) -> Result<(effectcraft_project::It
         }
         // `"@uid"`: the effect with that uid and no other, never a place or a name.
         Some(v @ Value::String(name)) => match super::id_ref(v) {
-            Some(uid) => fx.groups().find(|g| g.uid == uid),
+            Some(r) => fx.groups().find(|g| Some(g.uid) == r.uid()),
             None => fx.groups().find(|g| &g.name == name || g.match_id == *name),
         },
         _ => s.state.selected_props.iter().find_map(|(l, u)| (*l == lid).then(|| fx.groups().find(|g| g.uid == *u)).flatten()),

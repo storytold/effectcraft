@@ -112,20 +112,44 @@ fn digits_id(s: &str) -> Option<u64> {
     s.parse().ok()
 }
 
-/// The id of an id-only reference: `"@57"` (`@` and one or more ASCII digits that fit a `u64`) is 57.
-/// Anything else, a bare number, `#n`, a name or `@` with other text after it, is `None`. A layer,
-/// effect, mask or text animator written this way names the one with that id or uid and is never
-/// read as a place or a name, so a stale id is refused instead of landing on another item.
-pub(crate) fn id_ref(v: &Value) -> Option<u64> {
-    v.as_str()?.strip_prefix('@').and_then(digits_id)
+/// An id-only reference: `"@57"`, that is `@` and one or more ASCII digits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum IdRef {
+    /// The digits fit a `u64`: the id (or uid) they spell.
+    Id(u64),
+    /// The digits are past `u64`: no item has such an id, so the reference names nothing.
+    TooBig,
+}
+
+impl IdRef {
+    /// The id this reference spells, `None` when it is past `u64` and so names nothing.
+    pub(crate) fn uid(self) -> Option<u64> {
+        match self {
+            IdRef::Id(n) => Some(n),
+            IdRef::TooBig => None,
+        }
+    }
+}
+
+/// The id-only reference `v` is, `None` when it is anything else: a bare number, `#n`, a name or
+/// `@` with other text after it. A layer, effect, mask or text animator written this way names the
+/// one with that id or uid and is never read as a place or a name, so a stale id is refused instead
+/// of landing on another item. All digits past `u64` are still this form (`TooBig`): an explicit id
+/// that names nothing is refused, never read as a name or as an omitted reference.
+pub(crate) fn id_ref(v: &Value) -> Option<IdRef> {
+    let digits = v.as_str()?.strip_prefix('@')?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    Some(digits.parse().map_or(IdRef::TooBig, IdRef::Id))
 }
 
 /// Resolve a layer reference: `"@n"` (the layer with id `n`, never a place), id (number; else the
 /// 1-based place it spells), `#n` (1-based place from the top), or name. An all-digit string that
 /// names no layer is resolved as the number it spells.
 pub(crate) fn resolve_layer(comp: &Comp, v: &Value) -> Option<LayerId> {
-    if let Some(id) = id_ref(v) {
-        return comp.layer(LayerId(id)).map(|l| l.id);
+    if let Some(r) = id_ref(v) {
+        return r.uid().and_then(|id| comp.layer(LayerId(id))).map(|l| l.id);
     }
     match v {
         Value::Number(n) => {

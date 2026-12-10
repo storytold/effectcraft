@@ -195,7 +195,10 @@ id that was kept after its layer was deleted can land on another layer. For an i
 `"@id"` instead: it is that id and nothing else, and the call is refused when no layer has it. The same
 `"@uid"` form names an effect (`effect`, `effects`), a mask (`mask`) or a text animator (`animator`) by
 its uid; their bare numbers are read as a uid first, then as a 1-based place. A layer, effect, mask or
-animator whose name is `@` followed by digits is reached by its id or place, not by that name. Comps are
+animator whose name is `@` followed by digits is reached by its id or place, not by that name. An
+`"@id"` whose digits are past `u64` names nothing and is refused too; for `liquify.stroke` and
+`liquify.clear`, an explicit `effect` that is not a uid or such an id is refused, and the last Liquify
+effect is the default only when `effect` is omitted. Comps are
 referenced by id or name, and default to the active comp. An id may also be sent as a string (`"98"`):
 an all-digit string that matches no name is taken as the id. Property paths come from `get_layer`, for
 example `transform/position`, `transform/opacity`, `effects/#1/blurriness` or `@57` (by uid). Times

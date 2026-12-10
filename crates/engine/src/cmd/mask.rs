@@ -18,8 +18,8 @@ fn pts(v: Option<&Value>) -> Vec<[f64; 2]> {
 
 /// Index of a mask group by uid, `"@uid"` (that uid and nothing else), 1-based index or name.
 fn mask_index(masks: &PropGroup, key: &Value) -> Option<usize> {
-    if let Some(uid) = super::id_ref(key) {
-        return masks.children.iter().position(|c| c.uid() == uid);
+    if let Some(r) = super::id_ref(key) {
+        return masks.children.iter().position(|c| Some(c.uid()) == r.uid());
     }
     match key {
         Value::Number(n) => {
@@ -47,7 +47,7 @@ pub(crate) fn path_group<'a>(props: &'a mut PropGroup, key: &Value) -> Option<&'
     if let Some(i) = props.sub("masks").and_then(|m| mask_index(m, key)) {
         return props.sub_mut("masks")?.children.get_mut(i)?.as_group_mut();
     }
-    let uid = key.as_u64().or_else(|| super::id_ref(key))?;
+    let uid = key.as_u64().or_else(|| super::id_ref(key)?.uid())?;
     props.find_group_mut(uid).filter(|g| is_path_group(g))
 }
 
