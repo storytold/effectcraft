@@ -162,3 +162,27 @@ fn named_keys_of_a_locked_layer_are_left_alone_and_an_empty_list_changes_nothing
     assert_eq!(selections(&f.s), before);
     assert_eq!(f.s.history.undo.len(), steps, "no undo step");
 }
+
+#[test]
+fn naming_a_key_with_roving_keeps_an_unnamed_selected_key_selected_at_its_new_time() {
+    let mut s = Session::default();
+    let comp =
+        s.execute_checked("comp.new", json!({"name": "A", "width": 64, "height": 64, "frameRate": 30, "duration": 5})).unwrap()["comp"].as_u64().unwrap();
+    let layer = s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(0.0, 0), (1.0, 10), (2.0, 20), (2.25, 30), (4.0, 100)] {
+        s.execute_checked("prop.addKey", json!({"layer": layer, "path": PATH, "time": t, "value": v})).unwrap();
+    }
+    s.execute_checked("keys.interpolation", json!({"comp": comp, "roving": true, "keys": [key(layer, 1.0), key(layer, 2.25)]})).unwrap();
+    let before = keys(&s, comp, layer);
+    s.execute_checked("keys.select", json!({"keys": [key(layer, 1.0)]})).unwrap();
+    // The key at 2 s becomes roving: the selected key at 1 s is retimed by it, though it is not named.
+    s.execute_checked("keys.interpolation", json!({"comp": comp, "roving": true, "keys": [key(layer, 2.0)]})).unwrap();
+    let after = keys(&s, comp, layer);
+    assert_ne!(after[1].time, before[1].time, "the selected key was retimed");
+    assert_eq!(after[1].roving, before[1].roving, "the edit did not reach the unnamed key");
+    assert_eq!(after[1].out_interp, before[1].out_interp);
+    assert!(after[2].roving, "the named key became roving");
+    let selected = s.state.selected_keys.clone();
+    assert_eq!(selected.len(), 1);
+    assert_eq!(selected[0].time, after[1].time, "the selection follows the retimed key");
+}

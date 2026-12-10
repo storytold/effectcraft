@@ -1150,6 +1150,9 @@ fn edit_keys_inner(
         for k in &sel {
             groups.entry((k.layer, k.prop)).or_default().push(k.time);
         }
+        // Keys selected in the comp that the call does not name: roving can retime them too, and
+        // the selection follows them. The edit itself never touches them.
+        let others: Vec<KeyRef> = if by_name { comp_key_selection(st, cid).map(|selected| selected.clone()).unwrap_or_default() } else { vec![] };
         for ((lid, uid), times) in groups {
             let Some(layer) = comp.layer_mut(lid) else { continue };
             // A locked layer's keys stay as they are, and stay selected.
@@ -1189,11 +1192,17 @@ fn edit_keys_inner(
                     Err(j) => pr.keys.insert(j, k),
                 }
             }
+            // Selected keys the call does not name keep their place, unless a moved key landed on one.
+            let unnamed: Vec<(Tick, usize)> = others
+                .iter()
+                .filter(|k| k.layer == lid && k.prop == uid && !times.contains(&k.time) && !targets.contains_key(&k.time))
+                .filter_map(|k| key_at(&pr.keys, k.time).map(|i| (k.time, i)))
+                .collect();
             // Resolve exact stored indices before roving changes their times. Deleted or
             // stale references cannot select a neighbouring key.
             let tracked: Vec<(Tick, usize)> = targets.into_iter().filter_map(|(at, old)| key_at(&pr.keys, at).map(|i| (old, i))).collect();
             effectcraft_keyframe::retime_roving(&mut pr.keys, pr.spatial);
-            for (old, i) in tracked {
+            for (old, i) in tracked.into_iter().chain(unnamed) {
                 if let Some(key) = pr.keys.get(i) {
                     remapped.insert(KeyRef { layer: lid, prop: uid, time: old }, KeyRef { layer: lid, prop: uid, time: key.time });
                 }
