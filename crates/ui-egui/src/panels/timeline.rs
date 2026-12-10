@@ -713,6 +713,30 @@ fn ruler_label(fno: i64, fps_i: i64, settings: &effectcraft_engine::project::Pro
     }
 }
 
+/// Frames between ruler labels at `pps` pixels per second: the smallest step from a 1-2-5
+/// ladder that leaves at least 52 points between labels. Past a minute the step keeps doubling,
+/// so a long composition zoomed to fit still gets labels that don't overlap (#1800).
+fn ruler_label_frames(fps_i: i64, fd: f64, pps: f64) -> i64 {
+    let fps_i = fps_i.max(1);
+    let half = (fps_i / 2).max(1);
+    let min_px = 52.0;
+    let px_per_frame = fd * pps;
+    let fits = |f: i64| f as f64 * px_per_frame >= min_px;
+    let ladder = [1, 2, 5, 10, half, fps_i, 2 * fps_i, 5 * fps_i, 10 * fps_i, 30 * fps_i, 60 * fps_i];
+    if let Some(f) = ladder.into_iter().find(|f| fits(*f)) {
+        return f;
+    }
+    // A frame duration or zoom that isn't a positive number would never fit; keep the minute.
+    if !px_per_frame.is_finite() || px_per_frame <= 0.0 {
+        return 60 * fps_i;
+    }
+    let mut f = 60 * fps_i;
+    while !fits(f) && f <= i64::MAX / 2 {
+        f *= 2;
+    }
+    f
+}
+
 /// The `egui::Id` under which [`show`] records this frame's time mapping as `(x0, start, pps)`,
 /// i.e. the [`TMap`] fields it lays the ruler and graph out with.
 fn tl_map_id() -> egui::Id {
@@ -2293,13 +2317,13 @@ fn layer_bar(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCt
 
 /// A group row (effect, mask, shape group, layer style).
 fn group_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
-    let shown = group_background(app, g, rc);
+    let (shown, missing) = group_background(app, g, rc);
     group_switches(app, ui, g, rc);
     let name_right = group_reset_button(app, ui, g, rc, &shown);
-    group_name(app, ui, g, rc, &shown, name_right);
+    group_name(app, ui, g, rc, &shown, missing, name_right);
     group_popups(app, ui, g, rc);
     group_mask_mode(ui, g, rc);
-    group_row_click(app, ui, g, rc, name_right);
+    group_row_click(app, ui, g, rc, &shown, missing, name_right);
 }
 
 /// Expose the existing reset actions without taking over the group's selection or rename target.
@@ -2731,11 +2755,7 @@ fn ruler_ticks(app: &mut EffectcraftApp, g: &Tl) {
     // Ticks + labels.
     // Label spacing in whole frames (AE: `00:15f`-style seconds:frames labels).
     let fps_i = fr.as_f64().round().max(1.0) as i64;
-    let half = (fps_i / 2).max(1);
-    let label_frames = [1, 2, 5, 10, half, fps_i, 2 * fps_i, 5 * fps_i, 10 * fps_i, 30 * fps_i, 60 * fps_i]
-        .into_iter()
-        .find(|f| *f as f64 * fd * pps >= 52.0)
-        .unwrap_or(60 * fps_i);
+    let label_frames = ruler_label_frames(fps_i, fd, pps);
     let secs_per_label = label_frames as f64 * fd;
     let first = (tm.start / secs_per_label).floor() * secs_per_label;
     let mut s = first;
@@ -3747,8 +3767,8 @@ fn layer_bar_markers(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &Rw, rc: &R
     super::markers_ui::layer_markers(app, ui, gclip, &comp, layer, tm, r);
 }
 
-/// The group row's background and effect label bar; returns the name to draw.
-fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> String {
+/// The group row's background and effect label bar; returns its display name and missing status.
+fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> (String, bool) {
     let t = g.tl.t;
     let graph_x0 = g.tl.graph_x0;
     let lp = g.lp.clone();
@@ -3757,14 +3777,14 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> String
     let r = rc.r;
     let left = rc.left;
     let ri = rc.ri;
-    let RowKind::Group { uid, name, .. } = &rc.row.kind else { return String::new() };
+    let RowKind::Group { uid, name, .. } = &rc.row.kind else { return (String::new(), false) };
     let group = layer.props.find_group(*uid);
-    let shown = match group.and_then(|g| match &g.kind {
+    let (shown, missing) = match group.and_then(|g| match &g.kind {
         GroupKind::Effect { effect } => Some(effect.as_str()),
         _ => None,
     }) {
-        Some(effect) => crate::i18n::effects::group(effect, name),
-        None => name.clone(),
+        Some(effect) => (crate::i18n::effects::group(effect, name), effectcraft_engine::effects::find(effect).is_none()),
+        None => (name.clone(), false),
     };
     // Selected groups (an effect, a mask, a shape group…) highlight like selected
     // property rows.
@@ -3791,7 +3811,7 @@ fn group_background(app: &mut EffectcraftApp, g: &Rw, rc: &RowCtx<'_>) -> String
         lp.rect_filled(bar, 0.0, Color32::from_rgb(lr, lg, lb));
         app.auto.add(&format!("timeline.group.{uid}.label"), bar, &app.session.prefs.label_name(lab));
     }
-    shown
+    (shown, missing)
 }
 
 /// The group's twirl, effect switch and style eye.
@@ -3842,7 +3862,7 @@ fn group_switches(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &
 }
 
 /// The group name, or its rename field.
-fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str, name_right: f32) {
+fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str, missing: bool, name_right: f32) {
     let t = g.tl.t;
     let ctx = g.tl.ctx.clone();
     let actions = &mut g.tl.actions;
@@ -3872,7 +3892,13 @@ fn group_name(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowC
             ctx.data_mut(|d| d.insert_temp(group_rename_id(), (layer.id.0, *uid, buf)));
         }
     } else {
-        lp.text(pos2(indent + 10.0, cy), Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
+        let mut at = pos2(indent + 10.0, cy);
+        if missing {
+            let mark = lp.text(at, Align2::LEFT_CENTER, "⚠", Tokens::semibold(12.0), t.warning);
+            app.auto.add(&format!("timeline.group.{uid}.missing"), mark, crate::i18n::tr("Effect not installed"));
+            at.x = mark.max.x + 4.0;
+        }
+        lp.text(at, Align2::LEFT_CENTER, shown, Tokens::ui(12.0), t.text);
     }
 }
 
@@ -3936,7 +3962,7 @@ fn group_mask_mode(ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>) {
 }
 
 /// Group row click and double-click.
-fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, name_right: f32) {
+fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: &RowCtx<'_>, shown: &str, missing: bool, name_right: f32) {
     let cid = g.tl.cid;
     let actions = &mut g.tl.actions;
     let ui_actions = &mut g.ui_actions;
@@ -3953,6 +3979,13 @@ fn group_row_click(app: &mut EffectcraftApp, ui: &mut egui::Ui, g: &mut Rw, rc: 
         ui.ctx().data_mut(|d| d.insert_temp(group_drag_id(), GroupDrag { comp: cid, owner: gr.id, layer: layer.id, uid: *uid }));
     }
     app.auto.add(&format!("timeline.group.{uid}.name"), gr_rect, name);
+    if missing {
+        gr.widget_info(|| {
+            let label = crate::i18n::tr_args("{} (effect not installed)", &[&shown]);
+            egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label)
+        });
+        gr.clone().on_hover_text(crate::i18n::tr("Effect not installed"));
+    }
     shape_path_menu(&mut app.auto, &gr, layer, group, &mut *actions);
     if gr.clicked() && uid & (WAVE_BIT | GEOM_BIT) == 0 {
         // Shift or Cmd/Ctrl adds the group to the selection, or takes a selected one out, as

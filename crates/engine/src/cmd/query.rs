@@ -86,7 +86,14 @@ fn comp_info(s: &mut Session, p: &Value) -> Result<Value> {
         "workArea": [c.work_area.0.seconds(), c.work_area.1.seconds()], "background": c.background,
         "preserveFrameRate": c.preserve_frame_rate, "preserveResolution": c.preserve_resolution,
         "resolution": c.resolution.label(), "resolutionFactor": c.resolution.factor(),
-        "layers": c.layers.iter().enumerate().map(|(i, l)| layer_json(l, i + 1)).collect::<Vec<_>>(),
+        "layers": c.layers.iter().enumerate().map(|(i, l)| {
+            let mut j = layer_json(l, i + 1);
+            // A template instance (precomp with Essential Properties): its identity.
+            if let Some(n) = s.project.instance_ids.get(cid, l.id) {
+                j["instance"] = json!(n);
+            }
+            j
+        }).collect::<Vec<_>>(),
     }))
 }
 

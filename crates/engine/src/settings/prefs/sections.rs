@@ -88,6 +88,7 @@ page!(CompositionPrefs {
     motion_path: String = "keyframes".into(),
     motion_path_seconds: f64 = 15.0,
     motion_path_keyframes: u32 = 15,
+    move_entire_motion_path: bool = false,
     show_rendering_progress: bool = true,
     hardware_accelerate_panels: bool = true,
 });

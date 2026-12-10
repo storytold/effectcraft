@@ -364,6 +364,33 @@ fn shape_toolbar_reads_solid_and_gradient_stroke_widths_at_the_current_time() {
     }
 }
 
+/// The Tools bar's Fill and Stroke follow a selected shape layer's paint, but an empty shape layer
+/// has none to show: they keep the tool's own, so they can be set before the first shape is drawn.
+#[test]
+fn shape_toolbar_keeps_its_paint_for_an_empty_shape_layer_and_follows_a_painted_one() {
+    use crate::commands::shape_stroke::sync_tool_paint;
+    use crate::commands::shape_tool::{PaintKind, ShapeTool};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 400, "height": 300, "duration": 2})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut tool = ShapeTool::default();
+    tool.fill.color = [0.1, 0.2, 0.3];
+    tool.stroke.kind = PaintKind::Solid;
+    tool.stroke_width = 4.0;
+    let before = tool.clone();
+
+    let empty = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let layer = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(empty)).unwrap();
+    sync_tool_paint(&mut tool, layer, s.time());
+    assert_eq!(tool, before, "an empty shape layer leaves the tool's paint alone");
+
+    let painted = s.execute("layer.newShape", json!({"kind": "rect", "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let layer = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(painted)).unwrap();
+    sync_tool_paint(&mut tool, layer, s.time());
+    assert_eq!((tool.fill.kind, tool.stroke.kind, tool.stroke_width), (PaintKind::Solid, PaintKind::None, 0.0));
+    assert!(tool.fill.color[0] > 0.9 && tool.fill.color[1] < 0.1, "the red fill shows: {:?}", tool.fill.color);
+}
+
 /// A later solid stroke supplies color without overwriting the first gradient stroke's width.
 #[test]
 fn shape_toolbar_keeps_the_first_gradient_width_with_a_later_solid_stroke() {
