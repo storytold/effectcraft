@@ -292,23 +292,36 @@ fn frozen_match(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&
         return FrozenMatch::Missing;
     }
     let Some(cache) = frozen_cache(j) else { return FrozenMatch::Missing };
-    if cache.key == frozen_key(params, layer_size, fps, model) {
-        return FrozenMatch::Current(cache);
-    }
-    let input_key = s(params, INPUT_KEY);
-    if known_models().any(|id| cache.key == frozen_key_of(params, layer_size, fps, id, input_key)) {
+    if frozen_key_matches(&cache.key, params, layer_size, fps, model) {
         FrozenMatch::Current(cache)
     } else {
         FrozenMatch::Stale
     }
 }
 
+fn frozen_key_matches(key: &str, params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> bool {
+    key == frozen_key(params, layer_size, fps, model)
+        || known_models().any(|id| key == frozen_key_of(params, layer_size, fps, id, s(params, INPUT_KEY)))
+}
+
+// FrozenCache::to_json writes the hex key first. Read only that field for the panel status.
+fn frozen_key_hint(json: &str) -> Option<&str> {
+    let rest = json.trim_start().strip_prefix("{\"key\":\"")?;
+    let key = rest.get(..16)?;
+    (rest.as_bytes().get(16) == Some(&b'"') && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(key)
+}
+
 /// Whether a saved freeze no longer matches the evaluated inputs and matte settings.
 pub fn frozen_settings_mismatch(params: &Params, layer_size: [f64; 2], fps: f64) -> bool {
-    if !is_frozen(params) {
+    let json = s(params, FROZEN);
+    if json.is_empty() {
         return false;
     }
-    matches!(frozen_match(params, layer_size, fps, roto::installed_model().as_deref()), FrozenMatch::Stale)
+    let model = roto::installed_model();
+    if let Some(key) = frozen_key_hint(json) {
+        return !frozen_key_matches(key, params, layer_size, fps, model.as_deref());
+    }
+    matches!(frozen_match(params, layer_size, fps, model.as_deref()), FrozenMatch::Stale)
 }
 
 /// Frame `f`'s frozen matte on a `w`×`h` grid, when the instance is frozen, the mattes still
@@ -484,6 +497,13 @@ fn compose(buf: &Buf, alpha: Option<&[f32]>, w: usize, h: usize, invert: bool, v
 mod tests {
     use super::*;
     use crate::{EffectEnv, EffectHost, LayerPixels};
+
+    #[test]
+    fn reads_the_frozen_key_from_the_serialized_header() {
+        let cache = FrozenCache { key: "0123456789abcdef".into(), ..Default::default() };
+        assert_eq!(frozen_key_hint(&cache.to_json()), Some(cache.key.as_str()));
+        assert_eq!(frozen_key_hint(r#"{"key":"not a hex key"}"#), None);
+    }
 
     /// A red disk of radius 15 moving 2 px a frame right over a textured blue background
     /// (100×80, 25 fps), plus a still green square in the corner.
