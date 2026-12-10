@@ -49,12 +49,29 @@ fn has_selected_footage(s: &Session) -> std::result::Result<(), String> {
     if original_path(s).is_some() { Ok(()) } else { Err("select a footage item or layer".into()) }
 }
 
-fn undo(s: &mut Session, _: &Value) -> Result<Value> {
+/// The `expect` check of `edit.undo`, `edit.redo`, `edit.history` and `edit.history.goto`: when the
+/// params name a state id (as `edit.history.list` writes it), that state must be the current one,
+/// else the command refuses before it changes anything.
+pub(super) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    let Some(expected) = p.get("expect").filter(|v| !v.is_null()) else { return Ok(()) };
+    let Some(expected) = expected.as_str() else {
+        return Err(super::bad(cmd, "`expect` is a state id as `edit.history.list` writes it, for example \"s1f\""));
+    };
+    let current = s.current_state_id();
+    if expected != current {
+        return Err(super::bad(cmd, format!("expected state `{expected}` but the current state is `{current}`; nothing was changed")));
+    }
+    Ok(())
+}
+
+fn undo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.undo")?;
     let label = s.history.undo.last().map(|u| u.0.clone());
     s.undo();
     Ok(json!({"undone": label}))
 }
-fn redo(s: &mut Session, _: &Value) -> Result<Value> {
+fn redo(s: &mut Session, p: &Value) -> Result<Value> {
+    check_expect(s, p, "edit.redo")?;
     let label = s.history.redo.last().map(|u| u.0.clone());
     s.redo();
     Ok(json!({"redone": label}))
@@ -962,8 +979,8 @@ fn purge(s: &mut Session, _: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{}", can_undo, undo),
-        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{}", can_redo, redo),
+        cmd!("edit.undo", "Undo", ["Edit"], Some("Cmd+Z"), "{expect?: state id (from edit.history.list; refused when it is not the current state)}", can_undo, undo),
+        cmd!("edit.redo", "Redo", ["Edit"], Some("Cmd+Shift+Z"), "{expect?: state id (from edit.history.list; refused when it is not the current state)}", can_redo, redo),
         cmd!(
             "edit.cut",
             "Cut",
@@ -1060,7 +1077,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Go to History State",
             [],
             None,
-            "{index? (from edit.history.list) | id? | steps? (negative = back along the line)}",
+            "{index? (from edit.history.list) | id? | steps? (negative = back along the line), expect?: state id (refused when it is not the current state)}",
             always,
             history_goto
         ),
@@ -1077,9 +1094,11 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 }
 
 /// `edit.history.goto`: jump to a state by `index` (from `edit.history.list`), `id`, or
-/// `steps` along the working line (negative = back, like Undo).
+/// `steps` along the working line (negative = back, like Undo). With `expect`, the jump is made
+/// only while that state is the current one.
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
+    check_expect(s, p, c)?;
     if let Some(n) = p.get("steps").and_then(Value::as_i64) {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };

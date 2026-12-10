@@ -37,6 +37,7 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     let saved_history = s.history.clone();
     let saved = std::mem::take(&mut s.history.undo);
     let before = s.project.clone();
+    let before_id = s.history.current_id;
     let before_state = s.state.clone();
     let event_mark = s.events.len();
     let r = f(s);
@@ -47,6 +48,8 @@ fn grouped_inner(s: &mut Session, label: &str, f: &mut dyn FnMut(&mut Session) -
     match r {
         Ok(()) => {
             if changed {
+                // The state before the group keeps the id it had as the current one.
+                s.history.register(&before, before_id);
                 s.history.undo.push((label.to_string(), before));
                 let levels = s.prefs.general.undo_levels.max(1) as usize;
                 if s.history.undo.len() > levels {
@@ -87,6 +90,8 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
+    // Checked once, against the state before the first step.
+    super::edit::check_expect(s, p, "edit.history")?;
     if let Some(n) = p.get("steps").and_then(Value::as_u64) {
         if n as usize > s.history.undo.len() {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
@@ -680,7 +685,7 @@ fn extract_cubemap(s: &mut Session, p: &Value) -> Result<Value> {
 /// logging and the system report, VR environment/cubemap creation and System Information.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n}", has_history, history),
+        cmd!("edit.history", "History", [], None, "{steps?: n (undo n steps), redo?: n, expect?: state id (refused when it is not the current state)}", has_history, history),
         cmd!("file.importRecent", "Import Recent Footage", [], None, "{index? | path?}", has_recent_footage, import_recent),
         cmd!("file.clearRecentFootage", "Clear Recent Footage", ["File", "Import Recent Footage"], None, "{}", has_recent_footage, clear_recent_footage),
         cmd!(

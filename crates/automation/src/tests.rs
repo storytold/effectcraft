@@ -2216,3 +2216,41 @@ fn the_missing_footage_default_holds_for_reference_params_and_null() {
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The `undo`, `redo` and `history` tools pass `expect` on: a state id that is not the current
+/// one is refused, naming both ids and changing nothing; the current one works as without it.
+#[test]
+fn undo_redo_and_history_tools_refuse_a_wrong_expect() {
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Main"}}));
+    let current = |s: &mut McpServer| -> String {
+        let h = call_json(s, "history", json!({}));
+        h["states"].as_array().unwrap().iter().find(|n| n["current"] == true).unwrap()["id"].as_str().unwrap().to_string()
+    };
+    let solid = |s: &mut McpServer, name: &str| {
+        call_json(s, "execute_command", json!({"command": "layer.newSolid", "params": {"name": name, "color": "#ff0000", "width": 10, "height": 10}}));
+    };
+    solid(&mut s, "A");
+    let a = current(&mut s);
+    solid(&mut s, "B");
+    let b = current(&mut s);
+
+    let (c, err) = call(&mut s, "undo", json!({"expect": a}));
+    let text = c[0]["text"].as_str().unwrap();
+    assert!(err && text.contains(&a) && text.contains(&b), "{c:?}");
+    assert_eq!(current(&mut s), b, "a refused undo changes nothing");
+    call_json(&mut s, "undo", json!({"expect": b}));
+    assert_eq!(current(&mut s), a);
+
+    let (c, err) = call(&mut s, "redo", json!({"expect": b}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&b), "{c:?}");
+    assert_eq!(current(&mut s), a);
+    call_json(&mut s, "redo", json!({"expect": a}));
+    assert_eq!(current(&mut s), b);
+
+    let (c, err) = call(&mut s, "history", json!({"goto": a, "expect": a}));
+    assert!(err && c[0]["text"].as_str().unwrap().contains(&b), "{c:?}");
+    assert_eq!(current(&mut s), b);
+    call_json(&mut s, "history", json!({"goto": a, "expect": b}));
+    assert_eq!(current(&mut s), a);
+}

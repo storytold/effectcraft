@@ -542,8 +542,11 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
     let steps = get(a, "steps").and_then(Value::as_u64).unwrap_or(1).max(1);
     let mut done = 0;
-    for _ in 0..steps {
-        match b.exec(id, json!({})) {
+    for i in 0..steps {
+        // `expect` names the state the call leaves, so it guards the first step only: after that
+        // the current state is another one.
+        let params = if i == 0 { obj(&[("expect", get(a, "expect"))]) } else { json!({}) };
+        match b.exec(id, params) {
             Ok(_) => done += 1,
             Err(e) if done == 0 => return Err(e),
             Err(_) => break,
@@ -577,11 +580,14 @@ fn script_ui_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
 
 fn history_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
     if let Some(g) = get(a, "goto") {
-        let p = match g {
+        let mut p = match g {
             Value::String(id) if id.parse::<u64>().is_err() => json!({"id": id}),
             Value::String(n) => json!({"index": n.parse::<u64>().unwrap_or(0)}),
             v => json!({"index": v}),
         };
+        if let (Some(expect), Some(m)) = (get(a, "expect"), p.as_object_mut()) {
+            m.insert("expect".into(), expect.clone());
+        }
         b.exec("edit.history.goto", p)?;
     }
     json_reply(b.exec("edit.history.list", json!({}))?)
@@ -894,23 +900,31 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "undo",
-        description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack.",
+        description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack. With `expect` (a state id from `history`) it undoes only while that state is the current one, so a step another controller made meanwhile is not taken back.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}), &[]),
         run: undo,
     },
     ToolDef {
         name: "redo",
-        description: "Redo `steps` undone edits (default 1).",
+        description: "Redo `steps` undone edits (default 1). With `expect` (a state id from `history`) it redoes only while that state is the current one.",
         bridge_only: false,
-        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}}), &[]),
+        schema: || schema(json!({"steps": {"type": "integer", "minimum": 1}, "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}}), &[]),
         run: redo,
     },
     ToolDef {
         name: "history",
-        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others.",
+        description: "The branching undo history (History panel): without arguments lists every state {index, id, label, parent, depth (0 = working line, >0 = branch), current, future}; undoing and then editing keeps the undone states as a branch. With `goto` (an index or id from the listing) jumps to that state, on any branch, without losing the others. A state's id is never given to another state of the session. With `expect` (the id of the state you think is current) the jump is made only while that state is the current one.",
         bridge_only: false,
-        schema: || schema(json!({"goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."}}), &[]),
+        schema: || {
+            schema(
+                json!({
+                    "goto": {"type": ["integer", "string"], "description": "State index or id to jump to (edit.history.goto)."},
+                    "expect": {"type": "string", "description": "State id (from history) the call expects to leave; refused, changing nothing, when it is not the current state."}
+                }),
+                &[],
+            )
+        },
         run: history_tool,
     },
     ToolDef {

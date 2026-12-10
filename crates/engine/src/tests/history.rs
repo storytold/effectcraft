@@ -237,3 +237,110 @@ fn evicted_branch_parent_does_not_discard_other_reachable_branches() {
     assert_eq!(history.branch_states(), 1);
     assert_eq!(history.tree(&current).len(), 2);
 }
+
+fn current_id(s: &mut Session) -> String {
+    list(s).iter().find(|n| n["current"] == true).and_then(|n| n["id"].as_str()).unwrap().to_string()
+}
+
+fn ids(s: &mut Session) -> Vec<String> {
+    list(s).iter().map(|n| n["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// A state made after others were dropped (undo levels, Purge, a new project) never gets an id a
+/// state had before: the id used to be the snapshot's address, which the allocator hands out again.
+#[test]
+fn a_new_state_never_gets_an_id_an_earlier_state_had() {
+    let mut s = Session::default();
+    s.prefs.general.undo_levels = 3;
+    let mut seen = std::collections::HashSet::new();
+    for round in 0..6 {
+        s.replace_project(Project::default(), None);
+        s.execute("comp.new", json!({"name": format!("R{round}"), "width": 64, "height": 64, "duration": 2})).unwrap();
+        for n in 0..8 {
+            solid(&mut s, &format!("s{n}"));
+            let listed = ids(&mut s);
+            let current = current_id(&mut s);
+            // Every state of the listing is told apart, and only the current one can be an id seen before.
+            assert_eq!(listed.iter().collect::<std::collections::HashSet<_>>().len(), listed.len(), "{listed:?}");
+            assert!(listed.iter().all(|id| id.starts_with('s') && id.len() > 1 && id[1..].chars().all(|c| matches!(c, '0'..='9' | 'a'..='f'))), "{listed:?}");
+            assert!(seen.insert(current.clone()), "round {round}, solid {n}: the new state got the id {current} an earlier state had");
+            if n == 3 {
+                s.execute("edit.purgeUndo", json!({})).unwrap();
+                assert_eq!(current_id(&mut s), current, "Purge keeps the current state's id");
+            }
+        }
+    }
+}
+
+/// A state keeps its id across undo, redo and jumps, on the working line and between branches.
+#[test]
+fn a_state_keeps_its_id_across_undo_redo_and_jumps() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "K", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    let b = current_id(&mut s);
+    let listed = ids(&mut s);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(current_id(&mut s), a);
+    // A new step from here keeps (B) as a branch.
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+    assert!(c != a && c != b);
+    s.execute("edit.history.goto", json!({"id": b})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+    s.execute("edit.history.goto", json!({"id": c})).unwrap();
+    assert_eq!(current_id(&mut s), c);
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(current_id(&mut s), c);
+    let mut all = ids(&mut s);
+    all.sort();
+    let mut expected = listed;
+    expected.push(c);
+    expected.sort();
+    assert_eq!(all, expected, "the same states with the same ids");
+}
+
+fn refusal(s: &mut Session, cmd: &str, params: Value, expected: &str, current: &str) {
+    let before = list(s);
+    let err = s.execute(cmd, params).unwrap_err().to_string();
+    assert!(err.contains(expected) && err.contains(current), "{cmd}: {err}");
+    assert_eq!(list(s), before, "{cmd}: a refused call changes nothing");
+}
+
+/// `expect` names the state the caller thinks is current: a wrong one refuses, changing nothing,
+/// and the current one behaves as without it.
+#[test]
+fn expect_refuses_when_the_named_state_is_not_current() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "E", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    let b = current_id(&mut s);
+    let names_now = names(&s);
+    refusal(&mut s, "edit.undo", json!({"expect": a}), &a, &b);
+    refusal(&mut s, "edit.history", json!({"steps": 1, "expect": a}), &a, &b);
+    refusal(&mut s, "edit.history.goto", json!({"steps": -1, "expect": a}), &a, &b);
+    refusal(&mut s, "edit.history.goto", json!({"id": a, "expect": a}), &a, &b);
+    assert_eq!(names(&s), names_now);
+
+    s.execute("edit.undo", json!({"expect": b})).unwrap();
+    assert_eq!(current_id(&mut s), a);
+    refusal(&mut s, "edit.redo", json!({"expect": b}), &b, &a);
+    s.execute("edit.redo", json!({"expect": a})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+    // History steps are checked once, against the state before the first step.
+    s.execute("edit.history", json!({"steps": 2, "expect": b})).unwrap();
+    assert_eq!(names(&s), Vec::<String>::new());
+    let start = current_id(&mut s);
+    s.execute("edit.history", json!({"redo": 1, "expect": start})).unwrap();
+    assert_eq!(names(&s), ["A"]);
+    // A jump to the current state, naming it, answers as without `expect`.
+    let here = current_id(&mut s);
+    s.execute("edit.history.goto", json!({"id": here, "expect": here})).unwrap();
+    s.execute("edit.history.goto", json!({"id": b, "expect": here})).unwrap();
+    assert_eq!(current_id(&mut s), b);
+}
