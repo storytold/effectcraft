@@ -60,7 +60,7 @@ fn ime_revision_allocation_stops_at_exhaustion_without_reusing_a_stamp() {
 }
 
 use super::layer::create::text_range_p;
-use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, layer_mut, resolve_layer, str_p, uint_p};
 use crate::{EditorState, EngineError, Result, Session, cmd};
 
 /// An on-canvas text editing session.
@@ -363,7 +363,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
             (g(0), g(1))
         }
         Some(Value::String(x)) if x == "none" => (n, n),
-        _ => match p.get("caret").and_then(Value::as_u64) {
+        _ => match uint_p(p, "caret")? {
             Some(c) => ((c as usize).min(n), (c as usize).min(n)),
             None => (0, n),
         },

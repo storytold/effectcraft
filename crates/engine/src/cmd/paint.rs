@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Paint and Brushes panel state (serde: agents read and set it with `paint.options`).
@@ -201,14 +201,14 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(i) = pick(p.get("durationMode"), &DURATIONS, cmd, "durationMode").or_else(|_| pick(p.get("durationMode"), &durs, cmd, "durationMode"))? {
         o.duration = i;
     }
-    if let Some(n) = p.get("customFrames").and_then(Value::as_u64) {
+    if let Some(n) = uint_p(p, "customFrames")? {
         o.custom_frames = (n as u32).max(1);
     }
     let erase = ["layerSourceAndPaint", "paintOnly", "lastStrokeOnly"];
     if let Some(i) = pick(p.get("eraseMode"), &ERASE_MODES, cmd, "eraseMode").or_else(|_| pick(p.get("eraseMode"), &erase, cmd, "eraseMode"))? {
         o.erase = i;
     }
-    if let Some(n) = p.get("clonePreset").and_then(Value::as_u64) {
+    if let Some(n) = uint_p(p, "clonePreset")? {
         o.clone_preset = (n as u32).clamp(1, 5);
     }
     match p.get("cloneSource") {
@@ -223,7 +223,7 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(v) = p.get("cloneOffset") {
         o.clone_offset = pt(Some(v));
     }
-    if let Some(i) = p.get("preset").and_then(Value::as_u64) {
+    if let Some(i) = uint_p(p, "preset")? {
         set_preset(o, i as usize, cmd)?;
     }
     Ok(())
@@ -322,7 +322,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let fr = comp.frame_rate;
     let fd = fr.frame_duration();
-    let t = fr.snap_nearest(super::time_p(s, p, Some(comp)));
+    let t = fr.snap_nearest(super::time_p(s, p, Some(comp))?);
     let layer = comp.layer(lid).ok_or_else(|| bad(cmd, "no layer"))?;
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;

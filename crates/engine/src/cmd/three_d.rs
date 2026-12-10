@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::layer::{color_p, insert_layer};
 use super::model3d::{report_switch, use_advanced_3d};
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, layer_mut, layer_p, merge_p, str_p, time_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, layer_mut, layer_p, merge_p, str_p, time_p, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn v3_p(p: &Value, k: &str) -> Option<[f64; 3]> {
@@ -133,7 +133,7 @@ fn new_camera(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let name = str_p(p, "name").unwrap_or("Camera 1").to_string();
-    let t = time_p(s, p, Some(&comp));
+    let t = time_p(s, p, Some(&comp))?;
     let id = s.edit("New Camera", None, |proj, st| {
         let mut l = build::layer(proj, &comp, &name, LayerSource::Camera, (comp.width, comp.height), None);
         apply_camera(&mut l, &comp, p, t, "layer.newCamera")?;
@@ -156,7 +156,7 @@ fn target(s: &Session, p: &Value, cmd: &str, want_camera: bool) -> Result<(ItemI
 fn camera_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = target(s, p, "layer.cameraSettings", true)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = time_p(s, p, Some(&comp));
+    let t = time_p(s, p, Some(&comp))?;
     let name = str_p(p, "name").map(str::to_string);
     s.edit("Camera Settings", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
@@ -185,7 +185,7 @@ fn reset_camera_pose(s: &mut Session, p: &Value) -> Result<Value> {
     if layer.switches.locked {
         return Err(bad(CMD, "the layer is locked"));
     }
-    let t = time_p(s, p, Some(comp));
+    let t = time_p(s, p, Some(comp))?;
     let ctx = super::expr_tools::eval_ctx(s, cid, comp, t);
     let inv = camera::parent_world(&ctx, layer).inverse().ok_or_else(|| bad(CMD, "the parent transform cannot be inverted"))?;
     let zoom = camera::layer_camera(&ctx, layer).zoom;
@@ -273,7 +273,7 @@ fn new_light(s: &mut Session, p: &Value) -> Result<Value> {
         None => LightKind::Spot,
     };
     let name = str_p(p, "name").unwrap_or("Light 1").to_string();
-    let t = time_p(s, p, Some(&comp));
+    let t = time_p(s, p, Some(&comp))?;
     // Only the Advanced 3D renderer lights with Environment lights, so adding one switches a
     // Classic 3D comp to it, like After Effects (inside the adding edit: one undo step).
     let env = kind == LightKind::Environment;
@@ -290,7 +290,7 @@ fn new_light(s: &mut Session, p: &Value) -> Result<Value> {
 fn light_settings(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid) = target(s, p, "layer.lightSettings", false)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
-    let t = time_p(s, p, Some(&comp));
+    let t = time_p(s, p, Some(&comp))?;
     let name = str_p(p, "name").map(str::to_string);
     let kind = match p.get("kind").or_else(|| p.get("type")) {
         Some(_) => Some(
@@ -382,7 +382,7 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let v = view_p(p, "view.setPaneView")?;
-    let pane = p.get("pane").and_then(Value::as_u64).filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
+    let pane = uint_p(p, "pane")?.filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
     if pane == 0 {
         switch_view(s, cid, v);
     } else {

@@ -5,14 +5,14 @@ use effectcraft_project::{GroupKind, ItemId, Layer, LayerId, Property, Uid};
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_keys, has_layers, layer_mut, layer_p, layers_p, merge_p, selected_leaf_props, str_p, uint_p};
 use crate::{EngineError, KeyRef, Result, Session, VertexRef, cmd, query};
 
 /// Resolve `{layer, path}` (or `{layer, prop: uid}`) to (comp, layer, prop uid).
 pub(crate) fn prop_ref(s: &Session, p: &Value, cmd: &str) -> Result<(ItemId, LayerId, Uid)> {
     let (cid, lid) = layer_p(s, p, cmd)?;
     let layer = s.project.comp(cid).and_then(|c| c.layer(lid)).ok_or(EngineError::NoComp)?;
-    if let Some(u) = p.get("prop").and_then(Value::as_u64) {
+    if let Some(u) = uint_p(p, "prop")? {
         return layer.props.find(u).map(|pr| (cid, lid, pr.uid)).ok_or_else(|| {
             if layer.props.find_group(u).is_some() {
                 bad(cmd, format!("@{u} is a property group; use layer.tree (MCP: get_layer) to inspect its children, then select a leaf property"))
@@ -906,7 +906,7 @@ fn reset(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
     let (_, lid) = layer_p(s, p, "prop.select")?;
-    let uid = match p.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(p, "prop")? {
         Some(u) => u,
         None => prop_ref(s, p, "prop.select")?.2,
     };
@@ -943,7 +943,7 @@ fn select_prop(s: &mut Session, p: &Value) -> Result<Value> {
 fn deselect_prop(s: &mut Session, params: &Value) -> Result<Value> {
     // Groups (masks, effects) are selected by uid too, so resolve the uid as prop.select does.
     let (_, lid) = layer_p(s, params, "prop.deselect")?;
-    let uid = match params.get("prop").and_then(Value::as_u64) {
+    let uid = match uint_p(params, "prop")? {
         Some(u) => u,
         None => prop_ref(s, params, "prop.deselect")?.2,
     };

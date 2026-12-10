@@ -2,7 +2,7 @@ use effectcraft_project::TrackMatte;
 
 use super::{
     EngineError, ItemKind, Label, Layer, LayerId, LayerSource, Result, Session, Tick, Value, b_p, bad, build, f_p, json, layer_mut, layers_p, merge_p,
-    resolve_layer, str_p, unlocked, with,
+    resolve_layer, str_p, unlocked, with, int_p, uint_p,
 };
 
 pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -113,7 +113,7 @@ pub(super) fn slip(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let fr = comp.frame_rate;
-    let delta = match (p.get("frames").and_then(Value::as_i64), f_p(p, "delta")) {
+    let delta = match (int_p(p, "frames")?, f_p(p, "delta")) {
         (Some(f), _) => fr.tick_of(f),
         (None, Some(d)) => fr.snap_nearest(Tick::from_seconds_f64(d)),
         _ => return Err(bad("layer.slip", "delta (seconds) or frames required")),
@@ -163,7 +163,7 @@ pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.arrange")?;
     let how = str_p(p, "to").unwrap_or("front").to_string();
-    let index = p.get("index").and_then(Value::as_u64).map(|i| i as usize);
+    let index = uint_p(p, "index")?.map(|i| i as usize);
     // `above`: put the layers right above that one (the timeline's drag to reorder).
     let above = match p.get("above") {
         Some(v) => {

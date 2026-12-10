@@ -86,6 +86,49 @@ pub(crate) fn merge_p(p: &Value) -> Option<&str> {
     str_p(p, "merge")
 }
 
+/// A JSON number as a `u64`: an integer, or a double with no fraction (`2.0`; JSON has one number
+/// type, and many encoders write every number as a double). `None` for a fraction, a negative, or
+/// anything that is not a number.
+pub fn whole_u64(v: &Value) -> Option<u64> {
+    v.as_u64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && (0.0..18_446_744_073_709_551_616.0).contains(x)).map(|x| x as u64))
+}
+
+/// [`whole_u64`] for a signed key.
+pub fn whole_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|x| x.fract() == 0.0 && (-9_223_372_036_854_775_808.0..9_223_372_036_854_775_808.0).contains(x)).map(|x| x as i64))
+}
+
+/// Key `k` of `p` as a count, index or id: `Ok(None)` when it is left out (or `null`), the number
+/// for `2` and `2.0`, and invalid parameters for anything else (`2.5`, `-1`, `"2"`, `true`). The
+/// error names the key; [`crate::Session::execute`] adds the command.
+pub(crate) fn uint_p(p: &Value, k: &str) -> Result<Option<u64>> {
+    uint_of(p.get(k), k)
+}
+
+/// [`uint_p`] for a value already looked up under key `k` (a key of a nested object).
+pub(crate) fn uint_of(v: Option<&Value>, k: &str) -> Result<Option<u64>> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => whole_u64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number of 0 or more, not {v}"))),
+    }
+}
+
+/// [`uint_p`] for a key that may be negative (a frame offset, a step count backwards).
+pub(crate) fn int_p(p: &Value, k: &str) -> Result<Option<i64>> {
+    match p.get(k) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => whole_i64(v).map(Some).ok_or_else(|| bad("", format!("`{k}` is a whole number, not {v}"))),
+    }
+}
+
+/// `merge` (which every command takes) is text or left out; a number would read as no `merge`.
+pub(crate) fn check_merge(cmd: &str, p: &Value) -> Result<()> {
+    match p.get("merge") {
+        None | Some(Value::Null | Value::String(_)) => Ok(()),
+        Some(v) => Err(bad(cmd, format!("`merge` is text (a name that joins the steps into one), not {v}"))),
+    }
+}
+
 /// `comp`: item id or name (an all-digit string that names no comp is taken as an id, as MCP
 /// clients often send numbers as strings); default the active comp.
 pub(crate) fn comp_id(s: &Session, p: &Value) -> Result<ItemId> {
@@ -195,14 +238,14 @@ pub(crate) fn visible_p(p: &Value) -> Option<Vec<(LayerId, effectcraft_project::
 }
 
 /// `time` (seconds) or `frame` param, else the CTI.
-pub(crate) fn time_p(s: &Session, p: &Value, comp: Option<&Comp>) -> Tick {
+pub(crate) fn time_p(s: &Session, p: &Value, comp: Option<&Comp>) -> Result<Tick> {
     if let Some(t) = f_p(p, "time") {
-        return Tick::from_seconds_f64(t);
+        return Ok(Tick::from_seconds_f64(t));
     }
-    if let (Some(f), Some(c)) = (p.get("frame").and_then(Value::as_i64), comp) {
-        return c.frame_rate.tick_of(f);
+    if let (Some(f), Some(c)) = (int_p(p, "frame")?, comp) {
+        return Ok(c.frame_rate.tick_of(f));
     }
-    s.time()
+    Ok(s.time())
 }
 
 pub(crate) fn layer_mut(p: &mut effectcraft_project::Project, cid: ItemId, lid: LayerId) -> Result<&mut Layer> {

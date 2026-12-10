@@ -2216,3 +2216,39 @@ fn the_missing_footage_default_holds_for_reference_params_and_null() {
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// `undo` and `redo` declare `steps` as an integer, which JSON Schema satisfies with `2.0`; a
+/// count the tool cannot read is refused, not read as one step (and `get_layer`'s `depth` the same).
+#[test]
+fn whole_number_arguments_written_as_doubles_are_read_as_integers() {
+    let mut s = server();
+    let exec = |s: &mut McpServer, command: &str, params: Value| call_json(s, "execute_command", json!({"command": command, "params": params}));
+    exec(&mut s, "comp.new", json!({"name": "Main"}));
+    let layer = exec(&mut s, "layer.newSolid", json!({"name": "one"}))["layer"].clone();
+    exec(&mut s, "layer.newSolid", json!({"name": "two"}));
+    exec(&mut s, "layer.newSolid", json!({"name": "three"}));
+    let undo_stack = |s: &mut McpServer| call_json(s, "get_project", json!({}))["undo"].as_array().unwrap().len();
+    let before = undo_stack(&mut s);
+
+    let u = call_json(&mut s, "undo", json!({"steps": 2.0}));
+    assert_eq!(u["steps"], 2);
+    assert_eq!(undo_stack(&mut s), before - 2);
+    let r = call_json(&mut s, "redo", json!({"steps": 2.0}));
+    assert_eq!(r["steps"], 2);
+    assert_eq!(undo_stack(&mut s), before);
+
+    for bad in [json!(2.5), json!(-1), json!("2"), json!(true)] {
+        for tool in ["undo", "redo"] {
+            let (content, err) = call(&mut s, tool, json!({"steps": bad}));
+            let text = content[0]["text"].as_str().unwrap();
+            assert!(err && text.contains("`steps`"), "{tool} {bad}: {text}");
+        }
+        assert_eq!(undo_stack(&mut s), before, "a refused call changes nothing");
+    }
+
+    let whole = call_json(&mut s, "get_layer", json!({"layer": layer, "depth": 1}));
+    let double = call_json(&mut s, "get_layer", json!({"layer": layer, "depth": 1.0}));
+    assert_eq!(whole["properties"], double["properties"]);
+    let (content, err) = call(&mut s, "get_layer", json!({"layer": layer, "depth": 1.5}));
+    assert!(err && content[0]["text"].as_str().unwrap().contains("`depth`"), "{content:?}");
+}

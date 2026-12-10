@@ -17,7 +17,7 @@ use effectcraft_text::selectors::splitmix;
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p};
+use super::{CommandSpec, bad, f_p, has_comp, has_keys, layer_mut, layer_p, str_p, uint_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 // ---------------------------------------------------------------- noise
@@ -230,7 +230,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
         x => return Err(bad(c, format!("noise: smooth|jagged, got `{x}`"))),
     };
     let dims = match str_p(p, "dimensions").unwrap_or("independent") {
-        "one" => Dims::One(p.get("dimension").and_then(Value::as_u64).unwrap_or(0) as usize),
+        "one" => Dims::One(uint_p(p, "dimension")?.unwrap_or(0) as usize),
         "same" | "all" => Dims::Same,
         "independent" => Dims::Independent,
         x => return Err(bad(c, format!("dimensions: one|same|independent, got `{x}`"))),
@@ -245,7 +245,7 @@ fn parse_wiggle(p: &Value) -> Result<WiggleOpts> {
         dims,
         frequency,
         magnitude: f_p(p, "magnitude").unwrap_or(1.0).abs(),
-        seed: p.get("seed").and_then(Value::as_u64).unwrap_or(0),
+        seed: uint_p(p, "seed")?.unwrap_or(0),
     })
 }
 

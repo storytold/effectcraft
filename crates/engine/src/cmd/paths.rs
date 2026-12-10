@@ -9,7 +9,7 @@ use effectcraft_render::EvalCtx;
 use serde_json::{Value, json};
 
 use super::layer_menu::target_masks;
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, unlocked};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, has_layers, layer_mut, layer_p, layers_p, merge_p, str_p, unlocked, uint_p};
 use crate::{EngineError, Result, Session, VertexRef, cmd};
 
 mod closed;
@@ -467,7 +467,7 @@ fn has_one_vertex(s: &Session) -> std::result::Result<(), String> {
 }
 
 fn set_first_vertex(s: &mut Session, p: &Value) -> Result<Value> {
-    let v = match (p.get("layer"), p.get("mask"), p.get("index").and_then(Value::as_u64)) {
+    let v = match (p.get("layer"), p.get("mask"), uint_p(p, "index")?) {
         (Some(_), Some(m), Some(i)) => {
             let (_, lid) = layer_p(s, p, "path.setFirstVertex")?;
             let mask = m.as_u64().ok_or_else(|| bad("path.setFirstVertex", "`mask` is the mask uid"))?;

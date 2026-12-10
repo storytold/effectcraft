@@ -8,7 +8,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::prop_ref;
-use super::{CommandSpec, b_p, bad, f_p, has_comp, has_keys, merge_p};
+use super::{CommandSpec, b_p, bad, f_p, has_comp, has_keys, merge_p, uint_p};
 use crate::{EngineError, KeyRef, Result, Session, cmd};
 
 fn v3(v: Option<&Value>) -> Option<[f64; 3]> {
@@ -44,7 +44,7 @@ fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let voff = f_p(p, "valueOffset").unwrap_or(0.0);
     let va = f_p(p, "valueAnchor").unwrap_or(0.0);
     // `dim` (one dimension) or `dims` (several); none = every dimension.
-    let dims: Option<Vec<usize>> = match (p.get("dim").and_then(Value::as_u64), p.get("dims").and_then(Value::as_array)) {
+    let dims: Option<Vec<usize>> = match (uint_p(p, "dim")?, p.get("dims").and_then(Value::as_array)) {
         (Some(d), _) => Some(vec![d as usize]),
         (None, Some(a)) => Some(a.iter().filter_map(Value::as_u64).map(|d| d as usize).collect()),
         _ => None,

@@ -11,7 +11,7 @@ use effectcraft_project::{ItemId, Layer, LayerId, Node, PropGroup, Uid, Value};
 use effectcraft_time::Tick;
 use serde_json::json;
 
-use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, layer_mut, layer_p, resolve_layer, str_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, frontend, has_comp, layer_mut, layer_p, resolve_layer, str_p, uint_p};
 use crate::tracking::{Dims, Direction, Work, point_values};
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -381,7 +381,7 @@ fn vec2_p(p: &V, k: &str) -> Option<[f64; 2]> {
 
 fn set_point(s: &mut Session, p: &V) -> Result<V> {
     let (cid, lid, uid) = current(s, p, "track.setPoint")?;
-    let n = p.get("point").and_then(V::as_u64).unwrap_or(1).max(1) as usize;
+    let n = uint_p(p, "point")?.unwrap_or(1).max(1) as usize;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).map(|t| comp.frame_rate.snap_nearest(t)).unwrap_or_else(|| s.time());

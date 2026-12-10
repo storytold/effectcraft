@@ -1,0 +1,125 @@
+//! A key a command reads as a whole number takes `2` and `2.0` alike (JSON has one number type,
+//! and many encoders write every number as a double); a value it cannot read is refused naming
+//! the command and the key, and nothing changes. `merge` is text.
+
+use serde_json::{Value, json};
+
+use crate::cmd::{int_p, uint_p, whole_i64, whole_u64};
+use crate::{EngineError, Session};
+
+/// A comp with two solids (three undo steps); the first solid's id.
+fn project() -> (Session, u64) {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "A", "width": 64, "height": 64, "duration": 4})).unwrap();
+    let first = s.execute("layer.newSolid", json!({"name": "one"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.newSolid", json!({"name": "two"})).unwrap();
+    (s, first)
+}
+
+fn undo_steps(s: &Session) -> usize {
+    s.history.undo.len()
+}
+
+/// The invalid-parameters message of a refused call, which must name the command and the key.
+fn refused(s: &mut Session, id: &str, params: Value, key: &str) -> String {
+    match s.execute_checked(id, params.clone()) {
+        Err(EngineError::BadParams { cmd, msg }) => {
+            assert_eq!(cmd, id, "{params}");
+            assert!(msg.contains(&format!("`{key}`")), "{id} {params}: {msg}");
+            msg
+        }
+        other => panic!("{id} {params} should be refused: {other:?}"),
+    }
+}
+
+#[test]
+fn readers_take_whole_numbers_and_refuse_the_rest() {
+    let p = json!({"a": 2, "b": 2.0, "c": -0.0, "d": 2.5, "e": -1, "f": "2", "g": true, "h": null, "i": 1e30, "j": -3.0});
+    assert_eq!(uint_p(&p, "a").unwrap(), Some(2));
+    assert_eq!(uint_p(&p, "b").unwrap(), Some(2));
+    assert_eq!(uint_p(&p, "c").unwrap(), Some(0));
+    for k in ["d", "e", "f", "g", "i", "j"] {
+        assert!(uint_p(&p, k).is_err(), "{k}");
+    }
+    assert_eq!(uint_p(&p, "h").unwrap(), None, "null reads as left out");
+    assert_eq!(uint_p(&p, "missing").unwrap(), None);
+    assert_eq!(int_p(&p, "b").unwrap(), Some(2));
+    assert_eq!(int_p(&p, "e").unwrap(), Some(-1));
+    assert_eq!(int_p(&p, "j").unwrap(), Some(-3));
+    for k in ["d", "f", "g", "i"] {
+        assert!(int_p(&p, k).is_err(), "{k}");
+    }
+    assert_eq!(int_p(&p, "h").unwrap(), None);
+    // Integers past 2^53 keep their exact value.
+    assert_eq!(whole_u64(&json!(9_007_199_254_740_993_u64)), Some(9_007_199_254_740_993));
+    assert_eq!(whole_i64(&json!(-9_007_199_254_740_993_i64)), Some(-9_007_199_254_740_993));
+}
+
+#[test]
+fn history_steps_written_as_a_double_undo_that_many_steps() {
+    let (mut s, _) = project();
+    assert_eq!(undo_steps(&s), 3);
+    s.execute_checked("edit.history", json!({"steps": 2.0})).unwrap();
+    assert_eq!(undo_steps(&s), 1, "two steps undone, as with `2`");
+    s.execute_checked("edit.history", json!({"redo": 2.0})).unwrap();
+    assert_eq!(undo_steps(&s), 3);
+    for bad in [json!(2.5), json!(-1), json!("2"), json!(true)] {
+        refused(&mut s, "edit.history", json!({"steps": bad}), "steps");
+        assert_eq!(undo_steps(&s), 3, "a refused call changes nothing");
+    }
+    // Left out, or null: the list, as before.
+    for p in [json!({}), json!({"steps": null})] {
+        let list = s.execute_checked("edit.history", p).unwrap();
+        assert_eq!(list["undo"].as_array().unwrap().len(), 3);
+    }
+}
+
+#[test]
+fn layer_tree_depth_written_as_a_double_limits_the_depth() {
+    let (mut s, layer) = project();
+    let whole = s.execute_checked("layer.tree", json!({"layer": layer, "depth": 1})).unwrap();
+    let double = s.execute_checked("layer.tree", json!({"layer": layer, "depth": 1.0})).unwrap();
+    assert_eq!(whole["properties"], double["properties"]);
+    let all = s.execute_checked("layer.tree", json!({"layer": layer})).unwrap();
+    assert_ne!(whole["properties"], all["properties"], "depth 1 is shallower than the default");
+}
+
+#[test]
+fn merge_must_be_text() {
+    let (mut s, layer) = project();
+    let set = |v: i64, merge: Value| json!({"layer": layer, "path": "transform/opacity", "value": v, "merge": merge});
+    let before = undo_steps(&s);
+    refused(&mut s, "prop.set", set(40, json!(7)), "merge");
+    assert_eq!(undo_steps(&s), before, "a refused call changes nothing");
+    s.execute_checked("prop.set", set(40, json!("drag-a"))).unwrap();
+    s.execute_checked("prop.set", set(30, json!("drag-a"))).unwrap();
+    assert_eq!(undo_steps(&s), before + 1, "text merges the two edits into one step");
+    s.execute_checked("prop.set", set(20, Value::Null)).unwrap();
+    assert_eq!(undo_steps(&s), before + 2, "null reads as no merge");
+}
+
+/// Every command here reads the key as a whole number: `2.0` is not refused for it, `2.5` is.
+#[test]
+fn integer_keys_of_many_commands_take_doubles_and_refuse_fractions() {
+    type Params = fn(u64, Value) -> Value;
+    let table: [(&str, &str, Params); 9] = [
+        ("edit.history", "steps", |_, v| json!({"steps": v})),
+        ("edit.history", "redo", |_, v| json!({"redo": v})),
+        ("layer.tree", "depth", |l, v| json!({"layer": l, "depth": v})),
+        ("layer.newSolid", "width", |_, v| json!({"width": v})),
+        ("layer.arrange", "index", |l, v| json!({"layers": [l], "to": "front", "index": v})),
+        ("comp.settings", "width", |_, v| json!({"width": v})),
+        ("comp.settings", "motionBlurSamples", |_, v| json!({"motionBlurSamples": v})),
+        ("time.step", "frames", |_, v| json!({"frames": v})),
+        // The frame of `time_p`, which reads the same key for many commands.
+        ("comp.addMarker", "frame", |_, v| json!({"frame": v})),
+    ];
+    for (id, key, params) in &table {
+        let (mut s, layer) = project();
+        if let Err(EngineError::BadParams { msg, .. }) = s.execute_checked(id, params(layer, json!(2.0))) {
+            assert!(!msg.contains("whole number"), "{id} `{key}` 2.0 is a whole number: {msg}");
+        }
+        let (mut s, layer) = project();
+        refused(&mut s, id, params(layer, json!(2.5)), key);
+    }
+}

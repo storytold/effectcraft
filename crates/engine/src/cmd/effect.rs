@@ -5,7 +5,7 @@ use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p};
+use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// `effect.plugins.list`: the registered plug-in effects (WebAssembly or Rust).
@@ -335,7 +335,7 @@ fn warning(s: &mut Session, p: &Value) -> Result<Value> {
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
     let g = layer.effects().and_then(|fx| fx.groups().find(|g| g.uid == uid)).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -362,14 +362,14 @@ fn pick_color(s: &mut Session, p: &Value) -> Result<Value> {
     let fx = layer.effects().ok_or_else(|| bad(cmd, "no effects"))?;
     let index = fx.groups().position(|g| g.uid == fx_uid).ok_or_else(|| bad(cmd, "no such effect"))?;
     let g = fx.groups().nth(index).ok_or_else(|| bad(cmd, "no such effect"))?;
-    let prop = match (p.get("prop").and_then(Value::as_u64), str_p(p, "param")) {
+    let prop = match (uint_p(p, "prop")?, str_p(p, "param")) {
         (Some(uid), _) => g.find(uid),
         (None, Some(path)) => g.prop(path),
         _ => return Err(bad(cmd, "missing `param` (e.g. `screenColour`) or `prop` (uid)")),
     }
     .filter(|pr| pr.ui == effectcraft_project::ParamUi::Color)
     .ok_or_else(|| bad(cmd, "not a colour parameter of this effect"))?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -585,7 +585,7 @@ fn probe_key<'a>(s: &'a Session, p: &Value, cmd: &str) -> Result<(ProbeKey, Tick
     let pos = fx.groups().position(|g| g.uid == fx_uid).ok_or_else(|| bad(cmd, "no such effect"))?;
     let g = fx.groups().nth(pos).ok_or_else(|| bad(cmd, "no such effect"))?;
     let prop = g.prop("selection").filter(|_| g.match_id == "ec.3d.cryptomatte").ok_or_else(|| bad(cmd, "not a Cryptomatte effect"))?;
-    let time = super::time_p(s, p, Some(comp));
+    let time = super::time_p(s, p, Some(comp))?;
     let ctx = effectcraft_render::EvalCtx {
         project: &s.project,
         comp_id: cid,
@@ -917,7 +917,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_fx(s, p, "effect.reorder")?;
-    let to = p.get("index").and_then(Value::as_u64).ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))? as usize;
+    let to = uint_p(p, "index")?.ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))? as usize;
     s.edit("Reorder Effect", None, |proj, _| {
         let fx = layer_mut(proj, cid, lid)?.props.sub_mut("effects").ok_or_else(|| bad("effect.reorder", "no effects"))?;
         let Some(i) = fx.children.iter().position(|c| c.uid() == uid) else { return Ok(()) };

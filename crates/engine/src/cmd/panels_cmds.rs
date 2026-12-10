@@ -193,7 +193,7 @@ pub fn scope_opts(p: &Value) -> std::result::Result<(ScopeKind, ScopeOpts), Stri
 fn scopes_analyze(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = super::comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
-    let t = super::time_p(s, p, Some(comp));
+    let t = super::time_p(s, p, Some(comp))?;
     let (kind, o) = scope_opts(p).map_err(|e| bad("scopes.analyze", e))?;
     let img = scope_frame(s, cid, t, 512).ok_or(EngineError::NoComp)?;
     let sc = scopes::compute(&img, kind, &o);
