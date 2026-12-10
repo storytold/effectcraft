@@ -129,6 +129,47 @@ fn targa_sequence_output_module() {
 }
 
 #[test]
+fn mkv_segments_follow_the_configured_bitrate_in_bitrate_mode() {
+    use effectcraft_project::render_queue::{OutputModule, RateControlMode, RenderQueueItem};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Wide", "width": 1920, "height": 1080, "frameRate": 10, "duration": 20})).unwrap();
+    s.prefs.export.segment_movies = true;
+    s.prefs.export.segment_movie_mb = 1;
+    let cid = s.active_comp_id().unwrap();
+    let comp = s.project.comp(cid).unwrap().clone();
+    let mut item = RenderQueueItem::new(1, cid);
+    item.output = OutputModule::for_format(OutputFormat::Mkv);
+    let planned = |item: &RenderQueueItem| {
+        let segs = s.segments(item, "/o/Main.mkv");
+        segs.iter().map(|(i, _)| i.settings.frame_count(&comp)).collect::<Vec<_>>()
+    };
+    // Identical dimensions and frame count; only the target bitrate changes.
+    item.output.bitrate_kbps = 8_000;
+    let low = planned(&item);
+    item.output.bitrate_kbps = 40_000;
+    let high = planned(&item);
+    assert!(high[0] < low[0], "a higher target budgets fewer frames per segment: {low:?} vs {high:?}");
+    assert!(high.len() > low.len(), "a higher target budgets more, smaller segments: {low:?} vs {high:?}");
+    // Constant quality keeps the heuristic budget: the stored bitrate does not move it.
+    item.output.codec.rate_control = RateControlMode::Quality;
+    let cq_high = planned(&item);
+    item.output.bitrate_kbps = 8_000;
+    let cq_low = planned(&item);
+    assert_eq!(cq_high, cq_low, "constant quality ignores bitrate_kbps");
+    // The budget follows the rate control the AV1 encoder is configured with, as in MP4.
+    let bpf = |om: &OutputModule| crate::render_queue::bytes_per_frame(om, 1920, 1080, 10.0);
+    let mut mkv = OutputModule::for_format(OutputFormat::Mkv);
+    mkv.bitrate_kbps = 40_000;
+    let mut mp4 = OutputModule::for_format(OutputFormat::Av1);
+    mp4.bitrate_kbps = 40_000;
+    assert_eq!(bpf(&mkv), bpf(&mp4), "MKV and MP4 AV1 budget the same configured target");
+    mkv.codec.rate_control = RateControlMode::Quality;
+    mp4.codec.rate_control = RateControlMode::Quality;
+    assert_eq!(bpf(&mkv), bpf(&mp4), "constant quality budgets both by the heuristic");
+    assert_eq!(bpf(&mkv), bpf(&OutputModule::for_format(OutputFormat::WebM)), "the heuristic is the existing WebM one");
+}
+
+#[test]
 fn failure_toast_names_the_first_reason() {
     struct Failing;
     impl Exporter for Failing {
