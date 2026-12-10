@@ -177,4 +177,68 @@ fn track_points_show_and_drag_in_the_layer_panel() {
     // The drawn point follows the move.
     let moved = rect(&h, "layerPanel.track.1.feature");
     assert!(moved.center().x > fr.center().x + 30.0 && moved.center().y > fr.center().y + 10.0, "{fr:?} → {moved:?}");
+    // A second drag whose last move arrives in the same frame as the release ends where the
+    // pointer was released, in an undo step of its own.
+    let from = moved.center() + egui::vec2(moved.width() * 0.35, 0.0);
+    let to = from + egui::vec2(-30.0, 24.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(from.lerp(to, 0.5)));
+    h.step();
+    h.event(egui::Event::PointerMoved(to));
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    let p2 = point(&mut h);
+    let dx = p2["center"][0].as_f64().unwrap() - p1["center"][0].as_f64().unwrap();
+    let dy = p2["center"][1].as_f64().unwrap() - p1["center"][1].as_f64().unwrap();
+    assert!((dx + 30.0 / zoom).abs() < 1.0 && (dy - 24.0 / zoom).abs() < 1.0, "released at ({dx}, {dy}) at zoom {zoom}");
+    let undo = h.state().session.history.undo.iter().filter(|(l, _)| l == "Move Track Point").count();
+    assert_eq!(undo, 2, "one undo step per drag");
+}
+
+#[test]
+fn a_layer_panel_track_drag_stops_when_the_current_track_changes() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Track", "width": 1920, "height": 1080, "duration": 2})).unwrap();
+    s.execute("layer.newSolid", json!({"name": "Plate", "width": 1280, "height": 720, "color": "#406080"})).unwrap();
+    s.execute("layer.select", json!({"layers": ["Plate"]})).unwrap();
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("track.motion", json!({})).unwrap();
+    s.execute("track.select", json!({"tracker": "#1"})).unwrap();
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| EffectcraftApp::new(s));
+    h.state_mut().show_panel(PanelKind::Layer);
+    h.run_steps(3);
+    let second = |h: &mut Harness<'_, EffectcraftApp>| {
+        let s = &mut h.state_mut().session;
+        let cur = s.state.current_track;
+        s.execute("track.select", json!({"tracker": "#2"})).unwrap();
+        let p = s.execute("track.status", json!({})).unwrap()["tracker"]["points"][0]["center"].clone();
+        s.state.current_track = cur;
+        p
+    };
+    let before = second(&mut h);
+    let fr = rect(&h, "layerPanel.track.1.feature");
+    let from = fr.center() + egui::vec2(fr.width() * 0.35, 0.0);
+    let to = from + egui::vec2(40.0, 20.0);
+    h.event(egui::Event::PointerMoved(from));
+    h.step();
+    h.event(egui::Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE });
+    h.step();
+    h.event(egui::Event::PointerMoved(from.lerp(to, 0.3)));
+    h.step();
+    // An automation request switches the current track while the button is held.
+    h.state_mut().session.execute("track.select", json!({"tracker": "#2"})).unwrap();
+    h.step();
+    for f in [0.6, 1.0] {
+        h.event(egui::Event::PointerMoved(from.lerp(to, f)));
+        h.step();
+    }
+    h.event(egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE });
+    h.run_steps(3);
+    assert_eq!(second(&mut h), before, "the drag on the first track moved the second one");
 }

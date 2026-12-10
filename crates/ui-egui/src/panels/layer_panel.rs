@@ -554,9 +554,12 @@ pub fn show(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
     }
 }
 
-/// A track point drag in the Layer panel and its undo merge key.
+/// A track point drag in the Layer panel: the layer and tracker it began on, and its undo merge
+/// key.
 #[derive(Clone)]
 struct TrackDrag {
+    layer: LayerId,
+    tracker: effectcraft_engine::project::Uid,
     drag: super::tracker::Drag,
     merge: String,
 }
@@ -592,9 +595,14 @@ fn track_drag(
             d.insert_temp(egui::Id::unique("layer-panel-track-n"), n);
             n
         });
-        ui.data_mut(|d| d.insert_temp(did, TrackDrag { drag, merge: format!("layer-panel-track-{n}") }));
+        ui.data_mut(|d| d.insert_temp(did, TrackDrag { layer: layer.id, tracker, drag, merge: format!("layer-panel-track-{n}") }));
     }
     let Some(td) = ui.data(|d| d.get_temp::<TrackDrag>(did)) else { return };
+    // A drag ends when the layer or the current tracker changes under it.
+    if td.layer != layer.id || td.tracker != tracker {
+        ui.data_mut(|d| d.remove::<TrackDrag>(did));
+        return;
+    }
     if let Some(pos) = resp.interact_pointer_pos()
         && resp.dragged_by(egui::PointerButton::Primary)
     {
