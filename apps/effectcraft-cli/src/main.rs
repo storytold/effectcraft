@@ -570,34 +570,43 @@ fn tool(b: &mut Backend, name: &str, a: Value) -> Result<Value, Failure> {
 
 /// The error bar's lines from an `expr.errors` reply: a render that evaluates a failing
 /// expression still succeeds, so `render`, `render-frame` and `script` name what failed (#3444).
-/// A check that could not run says so instead of passing as clean.
-fn expression_errors(r: Result<Value, impl std::fmt::Display>) -> Vec<String> {
-    match r {
-        Ok(r) => r["text"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect(),
-        Err(e) => {
-            note!("warning: could not check expressions: {e}");
-            vec![]
-        }
-    }
+/// `Err` holds why the check could not run, so it is reported instead of passing as clean; nothing
+/// is printed here, so the caller decides where the warning goes.
+type ExpressionCheck = Result<Vec<String>, String>;
+
+fn expression_errors(r: Result<Value, impl std::fmt::Display>) -> ExpressionCheck {
+    r.map(|r| r["text"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect()).map_err(|e| e.to_string())
 }
 
 /// Every comp's failing expressions at its current time, the check `script` runs once it succeeds
 /// (whether it saved through `--save`/`--save-as`, `app.project.save()`, or not at all). It covers
 /// the whole project the script leaves behind, including expressions that were already broken: one
 /// expression evaluation per comp, no rendering.
-fn project_expression_errors(b: &mut Backend) -> Vec<String> {
+/// The first comp whose check can't run stops it: the rest would fail the same way, and one
+/// "could not check" warning is clearer than one per comp.
+fn project_expression_errors(b: &mut Backend) -> ExpressionCheck {
     let p = match tool(b, "get_project", json!({})) {
         Ok(p) => p,
-        Err(Failure::Usage(e) | Failure::Error(e)) => return expression_errors(Err::<Value, _>(e)),
+        Err(Failure::Usage(e) | Failure::Error(e)) => return Err(e),
     };
     let comps: Vec<u64> = p["items"].as_array().into_iter().flatten().filter(|i| i["type"] == "Composition").filter_map(|i| i["id"].as_u64()).collect();
-    comps.into_iter().flat_map(|id| expression_errors(b.exec("expr.errors", json!({"comp": id})))).collect()
+    let mut errors = vec![];
+    for id in comps {
+        errors.extend(expression_errors(b.exec("expr.errors", json!({"comp": id})))?);
+    }
+    Ok(errors)
 }
 
-/// One stderr line per failing expression; the exit code stays 0 so existing callers keep working.
-fn warn_expression_errors(errors: &[String]) {
-    for e in errors {
-        note!("warning: expression error: {e}");
+/// One stderr line per failing expression, or one line saying the check could not run; the exit
+/// code stays 0 so existing callers keep working.
+fn warn_expression_errors(check: &ExpressionCheck) {
+    match check {
+        Ok(errors) => {
+            for e in errors {
+                note!("warning: expression error: {e}");
+            }
+        }
+        Err(e) => note!("warning: could not check expressions: {e}"),
     }
 }
 
@@ -613,7 +622,8 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
     let mut b = backend(args, false)?;
     let r = b.exec("script.run", json!({"code": code, "name": name}))?;
     let saved = maybe_save(&mut b, args)?;
-    let errors = if r["error"].is_null() { project_expression_errors(&mut b) } else { vec![] };
+    let check = if r["error"].is_null() { project_expression_errors(&mut b) } else { Ok(vec![]) };
+    let errors = check.clone().unwrap_or_default();
     if json_out {
         let mut o = r.clone();
         if let Some(p) = &saved {
@@ -634,8 +644,8 @@ fn script_cmd(args: &Args, json_out: bool) -> Result<(), Failure> {
             note!("saved {p}");
         }
     }
-    // After the script's own output, so a warning doesn't land above it.
-    warn_expression_errors(&errors);
+    // After the script's own output, so a warning (or "could not check") doesn't land above it.
+    warn_expression_errors(&check);
     if let Some(e) = r.get("error").filter(|e| !e.is_null()) {
         let pos = match (e["line"].as_u64(), e["column"].as_u64()) {
             (Some(l), Some(c)) => format!(":{l}:{c}"),
@@ -908,8 +918,9 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
             // An app without the query (an older bridge) gets a "could not check" warning, not a clean result.
-            let errors = expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time})));
-            warn_expression_errors(&errors);
+            let check = expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time})));
+            warn_expression_errors(&check);
+            let errors = check.unwrap_or_default();
             if !errors.is_empty() {
                 info["expressionErrors"] = json!(errors);
             }
@@ -1230,9 +1241,9 @@ fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [
         let errors = checked
             .entry((comp, time.to_bits()))
             .or_insert_with(|| {
-                let errors = expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})));
-                warn_expression_errors(&errors);
-                errors
+                let check = expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})));
+                warn_expression_errors(&check);
+                check.unwrap_or_default()
             })
             .clone();
         if !errors.is_empty()

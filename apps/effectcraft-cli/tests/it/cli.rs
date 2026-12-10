@@ -485,10 +485,12 @@ app.project.items.addComp('Clean', 160, 90, 1, 1, 24);").unwrap();
     let err = String::from_utf8_lossy(&out.stderr);
     assert!(err.contains("comp 'Broken'") && err.contains("comp 'Clean'"), "{err}");
 
-    // A failing script is reported as such, without the check.
-    let out = bin().args(["script", "--empty", "--eval", "nope()"]).output().unwrap();
+    // A failing script is reported as such, without the check: the project still holds failing
+    // expressions, so a check that ran would show up here.
+    let out = bin().args(["script", "--project", saved.to_str().unwrap(), "--eval", "nope()"]).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
-    assert!(!String::from_utf8_lossy(&out.stderr).contains("expression error"));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(!err.contains("expression error") && !err.contains("could not check"), "{err}");
 
     let v = ok_json(&["script", "--empty", "--eval", "app.project.items.addComp('Clean', 160, 90, 1, 1, 24);"]);
     assert!(v.get("expressionErrors").is_none(), "{v}");
