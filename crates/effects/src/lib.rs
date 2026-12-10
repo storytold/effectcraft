@@ -330,8 +330,8 @@ impl Buf {
     /// through a pyramid whose 2x2 blocks follow the buffer's grid, so a buffer that starts at
     /// its content's corner instead of the cover's resamples to different pixels (#1205).
     pub fn align(&mut self, size: [f64; 2]) {
-        if let Some((l, t)) = align_plan(self.offset, self.scale, size, self.img.width, self.img.height) {
-            self.grow_left_top(l, t);
+        if let Some(sides) = align_plan(self.offset, self.scale, size, self.img.width, self.img.height) {
+            self.pad_sides(sides);
         }
     }
     /// Grow by `pad` transparent pixels on every side, within [`pad_within_budget`] and as
@@ -506,12 +506,20 @@ pub fn cover_pad_sides(ctx: &EffectCtx, size: [u32; 2], offset: [f64; 2], scale:
 /// of the resampling pyramid used for downscaled layers.
 pub const GRID_ALIGN: u32 = 64;
 
-/// Left/top growth giving a buffer [`cover_plan`]'s grid phase modulo [`GRID_ALIGN`]; `None`
-/// when there is nothing to add.
-pub fn align_plan(offset: [f64; 2], scale: f64, size: [f64; 2], width: u32, height: u32) -> Option<(u32, u32)> {
-    let (dx, dy, _, _) = cover_plan(offset, scale, size, width, height)?;
+/// Growth (left, top, right, bottom; [`Buf::pad_sides`]) giving a buffer [`cover_plan`]'s grid
+/// phase modulo [`GRID_ALIGN`]; `None` when there is nothing to add. Right and bottom end the
+/// buffer on a [`GRID_ALIGN`] boundary with transparent pixels, cut at the cover's own edge: the
+/// pyramid that minifies a layer repeats a buffer's last column when a block is cut short, which
+/// the cover's transparent margin never lets it do on painted content.
+pub fn align_plan(offset: [f64; 2], scale: f64, size: [f64; 2], width: u32, height: u32) -> Option<[u32; 4]> {
+    let (dx, dy, nw, nh) = cover_plan(offset, scale, size, width, height)?;
     let (l, t) = (dx % GRID_ALIGN, dy % GRID_ALIGN);
-    (l != 0 || t != 0).then_some((l, t))
+    let tail = |lead: u32, len: u32, cover: u32, d: u32| {
+        let to_block = (GRID_ALIGN - (lead + len) % GRID_ALIGN) % GRID_ALIGN;
+        to_block.min(cover.saturating_sub(d.saturating_add(len)))
+    };
+    let (r, b) = (tail(l, width, nw, dx), tail(t, height, nh, dy));
+    (l != 0 || t != 0 || r != 0 || b != 0).then_some([l, t, r, b])
 }
 
 /// Padding for an effect that moves pixels up to `want` past the content (not an adjustment
@@ -1876,8 +1884,28 @@ mod tests {
         let size = [1920.0, 1080.0];
         let (dx, dy, _, _) = cover_plan(offset, scale, size, 80, 40).unwrap();
         assert_eq!((dx, dy), (50, 30));
-        assert_eq!(align_plan(offset, scale, size, 80, 40), Some((50, 30)));
-        assert_eq!(align_plan([-64.0, -128.0], 1.0, size, 80, 40), None);
+        // Right/bottom end on a grid line: 50 + 80 -> 192, 30 + 40 -> 128 (#1913).
+        assert_eq!(align_plan(offset, scale, size, 80, 40), Some([50, 30, 62, 58]));
+        assert_eq!(align_plan([-64.0, -128.0], 1.0, size, 80, 40), Some([0, 0, 48, 24]));
+        // Where the layer ends first, the cover's edge wins.
+        assert_eq!(align_plan([-64.0, -128.0], 1.0, [140.0, 168.0], 80, 40), None);
+    }
+
+    /// A tight buffer ends on a grid line with transparent pixels, so minifying it never repeats
+    /// a painted last column (the cover's transparent margin did the same) (#1913).
+    #[test]
+    fn align_ends_a_tight_buffer_on_a_grid_line_with_transparent_edges() {
+        let mut img = Image::new(20, 12);
+        for y in 2..10 {
+            for x in 2..17 {
+                img.set(x, y, [0.8, 0.2, 0.1, 1.0]);
+            }
+        }
+        let mut b = Buf { img, offset: [-7.0, -3.0], scale: 1.0 };
+        b.align([1920.0, 1080.0]);
+        assert_eq!((b.img.width % GRID_ALIGN, b.img.height % GRID_ALIGN), (0, 0));
+        let (w, h) = (b.img.width as usize, b.img.height as usize);
+        assert!((0..h).all(|y| (17 + 7..w).all(|x| b.img.get(x as i64, y as i64)[3] == 0.0)));
     }
 
     #[test]

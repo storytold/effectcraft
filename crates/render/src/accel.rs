@@ -180,7 +180,7 @@ pub trait FxTarget {
         });
     }
     /// Give the buffer the pixel-grid phase the layer rectangle's cover would
-    /// ([`effectcraft_effects::Buf::align`]): grows left/top by less than 64 pixels.
+    /// ([`effectcraft_effects::Buf::align`]): grows left/top to the cover's phase and right/bottom to a grid line, by less than 64 pixels a side.
     fn align(&mut self, size: [f64; 2]) {
         self.cpu(&mut |mut buf| {
             buf.align(size);
