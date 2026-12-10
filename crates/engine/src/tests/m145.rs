@@ -614,6 +614,51 @@ fn compatibility_report_and_logging() {
     assert!(!crate::logging::is_enabled());
 }
 
+/// #4771: the report splits the memory into what each kind of cache holds, adding up to the
+/// caches' figure in use, and the process's own memory, of which the rest is not counted by the caches;
+/// the cache fields it had keep their meaning.
+#[test]
+fn the_report_splits_memory_into_the_caches_and_the_rest() {
+    use effectcraft_render::memory::{Accountant, Candidate, MemoryHolder};
+    struct Held;
+    impl MemoryHolder for Held {
+        fn name(&self) -> &'static str {
+            "report test holder"
+        }
+        fn bytes(&self) -> usize {
+            1234
+        }
+        fn oldest(&self) -> Option<Candidate> {
+            None
+        }
+        fn drop_oldest(&self) -> usize {
+            0
+        }
+    }
+    let held: std::sync::Arc<dyn MemoryHolder> = std::sync::Arc::new(Held);
+    Accountant::global().register(&held);
+    let mut s = session();
+    let r = s.execute("help.systemReport", json!({"quiet": true})).unwrap();
+    let c = &r["caches"];
+    assert!(c["budget"].is_string() && c["reduced"].is_boolean(), "{r}");
+    let in_use = c["inUseBytes"].as_u64().unwrap();
+    assert_eq!(c["inUse"], format!("{:.1} GB", in_use as f64 / (1u64 << 30) as f64).as_str(), "{r}");
+    let holders = c["holders"].as_array().unwrap();
+    assert_eq!(holders.iter().map(|h| h["bytes"].as_u64().unwrap()).sum::<u64>(), in_use, "{r}");
+    assert!(holders.iter().any(|h| h["holder"] == "report test holder" && h["bytes"] == 1234), "{r}");
+    let text = crate::commands::report_text_for_tests(&r);
+    assert!(text.contains("Cache memory by kind: ") && text.contains("report test holder"), "{text}");
+    match r["process"].as_object() {
+        Some(p) => {
+            let resident = p["residentBytes"].as_u64().unwrap();
+            assert_eq!(p["notInCachesBytes"].as_u64().unwrap(), resident.saturating_sub(in_use), "{r}");
+            assert!(text.contains("Process memory: ") && text.contains("not counted by the caches"), "{text}");
+        }
+        None => assert!(crate::sysinfo::process_memory().is_none() && text.contains("Process memory: unknown"), "{r}"),
+    }
+    drop(held);
+}
+
 // ---------------------------------------------------------------- VR
 
 #[test]
