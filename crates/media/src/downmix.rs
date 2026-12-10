@@ -37,13 +37,12 @@ const CONFIG_7: [Pair; 8] = [FC, FL, FR, SL, SR, SL, SR, LFE];
 /// AAC channel configuration 4 (C L R Cs), which FilmCraft reorders to L R C Cs.
 const CONFIG_4: [Pair; 4] = [FL, FR, FC, CS];
 
-/// `raw` scaled by the reciprocal of its larger row sum when that exceeds 1 (more than two
-/// channels): full-scale input can never exceed full scale.
+/// `raw` scaled by the reciprocal of its larger row sum when that exceeds 1: full-scale input can
+/// never exceed full scale. Plain mono and stereo already sum to 1 and are untouched.
 fn normalised(raw: &[Pair]) -> Vec<Pair> {
     let mut out = raw.to_vec();
     let peak = out.iter().map(|g| g[0]).sum::<f32>().max(out.iter().map(|g| g[1]).sum::<f32>());
-    // Mono is deliberately left at unity on both sides; so is anything already within range.
-    if out.len() > 2 && peak > 1.0 {
+    if peak > 1.0 {
         for g in &mut out {
             g[0] /= peak;
             g[1] /= peak;
@@ -177,8 +176,8 @@ mod tests {
                 let g = decoded_gains(n, &order);
                 assert_eq!(g.len(), n);
                 let (l, r) = (g.iter().map(|p| p[0]).sum::<f32>(), g.iter().map(|p| p[1]).sum::<f32>());
+                assert!(l <= 1.0001 && r <= 1.0001, "{n} channels ({order:?}): {l} {r}");
                 if n > 2 {
-                    assert!(l <= 1.0001 && r <= 1.0001, "{n} channels ({order:?}): {l} {r}");
                     assert!(l > 0.0 && r > 0.0);
                 }
             }
@@ -234,7 +233,9 @@ mod tests {
 
     #[test]
     fn a_decode_of_fewer_channels_takes_the_first_of_the_layout_and_more_go_by_count() {
-        assert_eq!(decoded_gains(2, &order(PCE_FILMCRAFT_61)), [FC, FL]);
+        let two = decoded_gains(2, &order(PCE_FILMCRAFT_61));
+        assert_eq!(two, normalised(&[FC, FL]));
+        assert!(two[0][0] + two[1][0] <= 1.0001, "the left side must not clip: {two:?}");
         assert_eq!(decoded_gains(7, &Order::Speakers(CONFIG_7.into())), normalised(&CONFIG_7[..7]));
         assert_eq!(decoded_gains(9, &Order::Speakers(CONFIG_7.into())), stereo_gains(9));
         assert_eq!(decoded_gains(4, &Order::Aac), normalised(&[FL, FR, FC, CS]));
