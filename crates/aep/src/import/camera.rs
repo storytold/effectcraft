@@ -3,8 +3,7 @@
 //! The transform of a camera or light goes through [`crate::import::props::import_transform`] (the point
 //! of interest is the Anchor Point record, in pixels); this module imports the Camera Options and
 //! Light Options groups. A property is imported from its record (static value or keys, and an
-//! expression); a stored property that is not mapped (the Iris Rotation, Roundness, Aspect Ratio, Diffraction
-//! Fringe and highlight options) is reported.
+//! expression); a stored property that is not mapped, such as Iris Shape, is reported.
 
 use crate::{Layer as AepLayer, PropGroup as AepGroup, PropNode};
 use effectcraft_keyframe::Value;
@@ -20,15 +19,13 @@ use crate::import::time::TimeMap;
 const APERTURE_1920: f64 = 25.309_336_332_958_4;
 
 /// Camera Options: match name, project property id, kind (341, 342). Blur Level is a plain
-/// percentage as the exporter writes it (export read-back o1). Iris Shape is a popup of the nine
-/// shapes After Effects lists (Fast Rectangle ... Decagon), stored 1-based like an effect popup.
-const CAMERA: [(&str, &str, Kind); 6] = [
+/// percentage as the exporter writes it (export read-back o1).
+const CAMERA: [(&str, &str, Kind); 5] = [
     ("ADBE Camera Zoom", "zoom", Kind::Number),
     ("ADBE Camera Depth of Field", "dof", Kind::EffectBool),
     ("ADBE Camera Focus Distance", "focusDistance", Kind::Number),
     ("ADBE Camera Aperture", "aperture", Kind::Number),
     ("ADBE Camera Blur Level", "blurLevel", Kind::Number),
-    ("ADBE Iris Shape", "irisShape", Kind::EffectPopup(9)),
 ];
 
 /// Light Options of a spot or point light (254, 343-345). Every light stores Casts Shadows as a
