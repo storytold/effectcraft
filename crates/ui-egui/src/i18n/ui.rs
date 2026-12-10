@@ -2472,6 +2472,20 @@ const SIMPLIFIED_CHINESE: &[(&str, &str)] = &[
     ("Outline scroll bar", "大纲滚动条"),
     ("Time scroll bar", "时间滚动条"),
     ("Layers scroll bar", "图层滚动条"),
+    // The Window ▸ AI Chat panel (#802).
+    ("AI Chat transcript", "AI 聊天记录"),
+    ("Agent", "智能体"),
+    ("Agent:", "智能体："),
+    ("Ask a local model about your project. Configure a local bridge to reach additional agents.", "向本地模型询问你的项目。配置本地桥接可接入更多智能体。"),
+    ("Message… (⌘/Ctrl+Enter sends)", "消息…（⌘/Ctrl+Enter 发送）"),
+    ("Ollama (direct)", "Ollama（直连）"),
+    ("Refresh", "刷新"),
+    ("Send", "发送"),
+    ("asking", "正在询问"),
+    ("bridge agents", "桥接智能体"),
+    ("bridge unavailable — check your local bridge", "桥接不可用——请检查你的本地桥接"),
+    ("cleared", "已清空"),
+    ("not ready", "未就绪"),
 ];
 
 /// Swedish (`sv`), written from the English source.
@@ -4847,6 +4861,20 @@ const TRADITIONAL_CHINESE: &[(&str, &str)] = &[
     ("Outline scroll bar", "大綱捲軸"),
     ("Time scroll bar", "時間捲軸"),
     ("Layers scroll bar", "圖層捲軸"),
+    // The Window ▸ AI Chat panel (#802).
+    ("AI Chat transcript", "AI 聊天記錄"),
+    ("Agent", "智慧代理"),
+    ("Agent:", "智慧代理："),
+    ("Ask a local model about your project. Configure a local bridge to reach additional agents.", "向本地模型詢問你的專案。設定本地橋接可接入更多智慧代理。"),
+    ("Message… (⌘/Ctrl+Enter sends)", "訊息…（⌘/Ctrl+Enter 傳送）"),
+    ("Ollama (direct)", "Ollama（直連）"),
+    ("Refresh", "重新整理"),
+    ("Send", "傳送"),
+    ("asking", "正在詢問"),
+    ("bridge agents", "橋接智慧代理"),
+    ("bridge unavailable — check your local bridge", "橋接不可用——請檢查你的本地橋接"),
+    ("cleared", "已清空"),
+    ("not ready", "未就緒"),
 ];
 
 /// Ukrainian (uk): original translations of the same interface rows as the Chinese catalogs.
@@ -10496,6 +10524,7 @@ mod tests {
         ("updates_ui.rs", include_str!("../updates_ui.rs")),
         ("widgets.rs", include_str!("../widgets.rs")),
         ("panels/aep_losses.rs", include_str!("../panels/aep_losses.rs")),
+        ("panels/ai_chat.rs", include_str!("../panels/ai_chat.rs")),
         ("panels/anim_tools.rs", include_str!("../panels/anim_tools.rs")),
         ("panels/camera_tracker_ui.rs", include_str!("../panels/camera_tracker_ui.rs")),
         ("panels/comp_settings.rs", include_str!("../panels/comp_settings.rs")),
@@ -10925,6 +10954,21 @@ mod tests {
                 if let Some(arg) = args_of(&source[at + ".text(".len()..]).get(2) {
                     check(at, arg, "Painter::text");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn the_ai_chat_panel_keys_have_rows_in_the_canonical_catalogs() {
+        // The panel's tr() calls are literals among drawing code a row count can miss; every one
+        // must have a Chinese row (secondary catalogs may lag, as for the rows above).
+        let source = CONVERTED.iter().find(|(path, _)| *path == "panels/ai_chat.rs").expect("the AI Chat panel is converted").1;
+        let keys = tr_literals(source);
+        assert!(keys.len() >= 10, "the scan found no AI Chat strings: {keys:?}");
+        for key in &keys {
+            for (name, table) in [("Simplified", SIMPLIFIED_CHINESE), ("Traditional", TRADITIONAL_CHINESE)] {
+                let value = table.iter().find(|(k, _)| k == key).map(|(_, v)| *v);
+                assert!(value.is_some_and(|v| !v.is_empty()), "{key} has an empty {name} row");
             }
         }
     }

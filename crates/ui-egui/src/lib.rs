@@ -498,6 +498,8 @@ pub struct EffectcraftApp {
     /// Pointer position in comp pixels (Info panel).
     pub(crate) pointer_comp: Option<[f32; 2]>,
     pub(crate) dialog_state: panels::dialogs::DialogState,
+    /// AI Chat: a pending model reply or agent fetch from a worker thread (`panels::ai_chat`).
+    pub(crate) ai_chat: panels::ai_chat::Runtime,
     pub integrated_titlebar: bool,
     /// Audio preview while playing (audio clock drives playback).
     pub audio: Option<audio::AudioPlayback>,
