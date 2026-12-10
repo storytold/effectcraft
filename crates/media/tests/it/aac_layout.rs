@@ -68,8 +68,8 @@ fn cases() -> Vec<Case> {
         Case { name: "config4", content: &[C, L, R, Cs], asc: None },
         Case { name: "config5", content: &[C, L, R, Ls, Rs], asc: None },
         Case { name: "config6", content: &[C, L, R, Ls, Rs, Lfe], asc: None },
-        // configuration 7 as ffmpeg writes 7.1: the second and third pairs are surrounds
-        Case { name: "config7", content: &[C, L, R, Ls, Rs, Ls, Rs, Lfe], asc: None },
+        // configuration 7 as ffmpeg writes 7.1: the second pair is the outside front L R, the third the surrounds
+        Case { name: "config7", content: &[C, L, R, L, R, Ls, Rs, Lfe], asc: None },
         Case { name: "config11", content: &[C, L, R, Ls, Rs, Cs, Lfe], asc: lc(11) },
         Case { name: "config12", content: &[C, L, R, Ls, Rs, Ls, Rs, Lfe], asc: lc(12) },
         // the encoder's own 6.1: a PCE listing the centre first
