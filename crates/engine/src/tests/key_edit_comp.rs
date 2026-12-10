@@ -25,7 +25,9 @@ struct Fixture {
 
 fn fixture(lock_a_layer: bool) -> Fixture {
     let mut s = Session::default();
-    let comp = |s: &mut Session, name: &str| s.execute_checked("comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap()["comp"].as_u64().unwrap();
+    let comp = |s: &mut Session, name: &str| {
+        s.execute_checked("comp.new", json!({"name": name, "width": 64, "height": 64, "frameRate": 30, "duration": 4})).unwrap()["comp"].as_u64().unwrap()
+    };
     let solid = |s: &mut Session| s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
     let a = comp(&mut s, "A");
     let a_layer = solid(&mut s);
@@ -72,7 +74,15 @@ fn keys_select_refuses_a_comp_that_is_not_active_and_selects_in_the_active_one()
     let refused = f.s.execute_checked("keys.select", json!({"comp": f.a, "keys": [key(f.a_layer, 0.0)]})).unwrap_err().to_string();
     assert!(refused.contains("`comp`"), "{refused}");
     assert_eq!(selections(&f.s), before);
-    assert_eq!(f.s.execute_checked("keys.delete", json!({"comp": f.a})).unwrap(), json!(0));
+    // Without `keys` the selection is the active comp's, so a `comp` naming another is refused too.
+    for (command, params) in [
+        ("keys.delete", json!({"comp": f.a})),
+        ("keys.velocity", json!({"comp": f.a, "outSpeed": 0})),
+        ("keys.interpolation", json!({"comp": f.a, "interpolation": "hold"})),
+    ] {
+        let refused = f.s.execute_checked(command, params).unwrap_err().to_string();
+        assert!(refused.contains("`comp`"), "{command}: {refused}");
+    }
     assert_eq!((keys(&f.s, f.a, f.a_layer), keys(&f.s, f.b, f.b_layer)), (a_keys, b_keys));
     // The active comp, named or not, selects as before.
     f.s.execute_checked("keys.select", json!({"comp": f.b, "keys": [key(f.b_layer, 0.0)]})).unwrap();
@@ -126,7 +136,8 @@ fn keys_velocity_and_interpolation_change_only_the_named_keys_of_the_named_comp(
     // A key list that matches nothing refuses the call and changes nothing, however much of it is valid.
     let a_now = keys(&f.s, f.a, f.a_layer);
     let nothing = [key(99_999_999, 0.0), json!({"layer": f.a_layer, "path": "transform/nope", "time": 0}), json!({"layer": f.a_layer, "time": 0})];
-    for (command, params) in [("keys.delete", json!({})), ("keys.velocity", json!({"outSpeed": 7})), ("keys.interpolation", json!({"interpolation": "linear"}))] {
+    for (command, params) in [("keys.delete", json!({})), ("keys.velocity", json!({"outSpeed": 7})), ("keys.interpolation", json!({"interpolation": "linear"}))]
+    {
         for bad in &nothing {
             let mut params = params.clone();
             params["comp"] = json!(f.a);

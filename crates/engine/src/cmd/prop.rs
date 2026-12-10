@@ -993,12 +993,7 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
         .ok_or_else(|| bad(cmd, format!("{k}: no such property on layer {lv}")))?;
         let t = key_time(ly, comp.frame_rate, k, "time", base, cmd, false)?.ok_or_else(|| bad(cmd, format!("{k}: missing `time`")))?;
         // Snap to the stored key time.
-        let kt = pr
-            .keys
-            .iter()
-            .map(|k| k.time)
-            .min_by_key(|kt| (kt.0 - t.0).abs())
-            .ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?;
+        let kt = pr.keys.iter().map(|k| k.time).min_by_key(|kt| (kt.0 - t.0).abs()).ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?;
         named.push(KeyRef { layer: l, prop: pr.uid, time: kt });
     }
     Ok(named)
@@ -1006,10 +1001,16 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
 
 /// The keys an edit names with `keys` (read as `keys.select` reads them) and the composition they
 /// are in: `comp`, the active one when left out. `None` when the call names no keys and acts on
-/// the selection.
+/// the selection, which is the active comp's, so a `comp` naming another one is refused then.
 fn named_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec<KeyRef>)>> {
     let keys = match p.get("keys") {
-        None | Some(Value::Null) => return Ok(None),
+        None | Some(Value::Null) => {
+            // The selection is the active comp's: a `comp` naming another one is not acted on.
+            if p.get("comp").is_some_and(|c| !c.is_null()) && Some(comp_id(s, p)?) != s.active_comp_id() {
+                return Err(bad(cmd, "`comp` is not the active composition: name the keys with `keys`, or open it first"));
+            }
+            return Ok(None);
+        }
         Some(Value::Array(keys)) => keys,
         Some(other) => return Err(bad(cmd, format!("`keys` must be a list of {{layer, prop | path, time}}, not {other}"))),
     };
@@ -1029,7 +1030,10 @@ fn select_keys(s: &mut Session, p: &Value) -> Result<Value> {
     // The selection belongs to the active comp, so a `comp` naming another one would have the
     // caller's layers read in the wrong comp.
     if Some(comp_id(s, p)?) != s.active_comp_id() {
-        return Err(bad("keys.select", "`comp` is not the active composition: open it first, or name the keys on `keys.delete`, `keys.velocity` or `keys.interpolation` with `comp`"));
+        return Err(bad(
+            "keys.select",
+            "`comp` is not the active composition: open it first, or name the keys on `keys.delete`, `keys.velocity` or `keys.interpolation` with `comp`",
+        ));
     }
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
     let mut sel = match p.get("keys") {
@@ -1115,7 +1119,14 @@ pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: im
 
 /// [`edit_keys`] for a command that takes `keys` and `comp`: with `keys` it acts on those keys of
 /// that comp, and no selection or active comp is involved; without, on the selection.
-fn edit_keys_of(s: &mut Session, p: &Value, cmd: &str, label: &str, merge: Option<&str>, f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
+fn edit_keys_of(
+    s: &mut Session,
+    p: &Value,
+    cmd: &str,
+    label: &str,
+    merge: Option<&str>,
+    f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool,
+) -> Result<Value> {
     let named = named_target(s, p, cmd)?;
     edit_keys_inner(s, label, merge, named, &f)
 }
