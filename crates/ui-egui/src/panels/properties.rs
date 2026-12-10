@@ -266,11 +266,11 @@ fn transform_row(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter,
             actions.push(("prop.toggleAnimation".into(), json!({"layer": lid, "prop": uid, "selected": true})));
         }
     }
-    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, &pr.name, Tokens::ui(12.0), t.text);
+    p.text(pos2(r.min.x + 42.0, cy), Align2::LEFT_CENTER, tr(&pr.name), Tokens::ui(12.0), t.text);
     let vx = r.min.x + (r.width() * 0.5).max(130.0);
     let label = Rect::from_min_max(pos2(r.min.x + 42.0, r.min.y), pos2(vx - 20.0, r.max.y));
     let resp = ui.interact(label, egui::Id::unique(("props-label", uid)), Sense::click());
-    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, &pr.name);
+    crate::a11y::role_name(&resp, egui::accesskit::Role::Button, tr(&pr.name));
     app.auto.add(&format!("{base}.label"), label, &pr.name);
     // A double click, or the keyboard's activation (a primary single click is not one).
     if resp.double_clicked() || (resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary)) {
@@ -572,4 +572,54 @@ fn more_button(app: &mut EffectcraftApp, ui: &mut egui::Ui, p: &egui::Painter, x
         app.show_panel(panel);
     }
     y + 28.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn drawn_text(app: &mut EffectcraftApp) -> Vec<String> {
+        fn collect(shape: &egui::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+                egui::Shape::Vec(v) => v.iter().for_each(|s| collect(s, out)),
+                _ => {}
+            }
+        }
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 800.0));
+        let run = |app: &mut EffectcraftApp| {
+            ctx.run_ui(Default::default(), |ui| {
+                app.auto.begin_frame();
+                show(app, ui, rect);
+            })
+        };
+        run(app);
+        let mut frame = run(app);
+        frame.textures_delta.clear();
+        let mut out = Vec::new();
+        frame.shapes.iter().for_each(|c| collect(&c.shape, &mut out));
+        out
+    }
+
+    /// #4421: the property names of the Layer Transform section draw in the interface language,
+    /// while the automation labels keep the stored English name.
+    #[test]
+    fn property_names_draw_in_the_interface_language() {
+        let mut s = effectcraft_engine::Session::default();
+        s.execute("comp.new", json!({"name": "C", "width": 64, "height": 64, "duration": 2})).unwrap();
+        s.execute("layer.newSolid", json!({"color": "#fff"})).unwrap();
+        let mut app = EffectcraftApp::new(s);
+        crate::i18n::set_current("zh-hans");
+        let chinese = drawn_text(&mut app);
+        crate::i18n::set_current("en");
+        let english = drawn_text(&mut app);
+        for (en, zh) in [("Anchor Point", "锚点"), ("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {
+            assert!(chinese.iter().any(|t| t == zh), "{zh} missing from {chinese:?}");
+            assert!(!chinese.iter().any(|t| t == en), "{en} still English in {chinese:?}");
+            assert!(english.iter().any(|t| t == en), "{en} missing from {english:?}");
+        }
+        assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
+    }
 }

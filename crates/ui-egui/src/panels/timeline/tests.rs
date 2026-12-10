@@ -1145,3 +1145,31 @@ fn shape_header_drop_keeps_resolved_same_parent_index_and_suppresses_noop() {
         assert_eq!(moved.props.find_group(nested).unwrap().children.iter().map(Node::uid).collect::<Vec<_>>(), vec![path_uid, stroke_uid, moving]);
     }
 }
+
+/// #4421: the property rows draw their names in the interface language; the automation labels
+/// keep the stored English name.
+#[test]
+fn property_names_draw_in_the_interface_language() {
+    let mut app = app();
+    let ctx = egui::Context::default();
+    for command in ["timeline.reveal.position", "timeline.revealAdd.scale", "timeline.revealAdd.rotation", "timeline.revealAdd.opacity"] {
+        crate::menus::invoke(&mut app, &ctx, command, json!({})).unwrap();
+    }
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(1200.0, 600.0));
+    crate::i18n::set_current("zh-hans");
+    let chinese = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    crate::i18n::set_current("en");
+    let english = drawn_text(|ui| {
+        app.auto.begin_frame();
+        show(&mut app, ui, rect);
+    });
+    for (en, zh) in [("Position", "位置"), ("Scale", "缩放"), ("Rotation", "旋转"), ("Opacity", "不透明度")] {
+        assert!(chinese.iter().any(|t| t == zh), "{zh} missing from {chinese:?}");
+        assert!(!chinese.iter().any(|t| t == en), "{en} still English in {chinese:?}");
+        assert!(english.iter().any(|t| t == en), "{en} missing from {english:?}");
+    }
+    assert!(app.auto.elements.iter().any(|e| e.label == "Opacity"), "the automation label stays English");
+}
