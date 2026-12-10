@@ -133,7 +133,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            render/render-frame warn on stderr about failing expressions
-                                           (render: at the first rendered frame); the exit code stays 0
+                                           (render: on any rendered frame, in any comp it renders); the exit code stays 0
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -1213,10 +1213,10 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
                     note!("timing: {}", t.summary());
                 }
                 results.push(json!({"comp": name, "output": it.last_output, "seconds": it.render_time, "timing": it.last_timing, "timingSummary": it.last_timing.as_ref().map(|t| t.summary())}));
-                // Checked at the first rendered frame.
-                // The first output frame, which starts on the output frame grid, at or after the span's start.
+                // Checked at the first output frame (on the frame grid, at or after the span's start), besides
+                // what the render itself hit.
                 let start = s.project.comp(it.comp).map(|c| it.settings.frame_time(c, 0).seconds()).unwrap_or(0.0);
-                checks.push((results.len() - 1, it.comp.0, start));
+                checks.push((results.len() - 1, it.id, it.comp.0, start));
             }
             RenderStatus::Failed(e) => failed.push(format!("{name}: {e}")),
             other => failed.push(format!("{name}: {}", other.label())),
@@ -1233,20 +1233,38 @@ fn render(args: &Args, json_out: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-/// After `render`: run `expr.errors` for each rendered item (result index, comp id, time), warn on
-/// stderr and add `expressionErrors` to that result. A comp queued twice from the same start is
-/// checked and warned about once; each of its results still lists the errors.
-fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, f64)>) {
-    let mut checked: std::collections::HashMap<(u64, u64), Vec<String>> = std::collections::HashMap::new();
-    for (i, comp, time) in checks {
-        let errors = checked
-            .entry((comp, time.to_bits()))
-            .or_insert_with(|| {
-                let check = expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})));
-                warn_expression_errors(&check);
-                check.unwrap_or_default()
-            })
-            .clone();
+/// After `render`: warn on stderr about each failing expression and add `expressionErrors` to the
+/// result of the item that hit it. Two sources: the failures the render itself hit on any frame, in
+/// any comp it rendered (the session records them as it renders), and `expr.errors` at the item's
+/// first frame, which also names the syntax errors that disabled an expression (a render never
+/// evaluates those). Each item lists every failure once, and a failure is warned about once even
+/// when several items hit it. `checks` holds each rendered item's (result index, queue item id,
+/// comp id, first frame time).
+fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [Value], checks: Vec<(usize, u64, u64, f64)>) {
+    let mut warned = std::collections::HashSet::new();
+    let mut checked: std::collections::HashMap<(u64, u64), ExpressionCheck> = std::collections::HashMap::new();
+    for (i, item, comp, time) in checks {
+        let start =
+            checked.entry((comp, time.to_bits())).or_insert_with(|| expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})))).clone();
+        let mut errors = start.clone().unwrap_or_default();
+        for (_, found) in s.render_expression_errors().iter().filter(|(id, _)| *id == item) {
+            for e in found {
+                let text = e.describe(&s.project.item(ItemId(e.comp)).map(|c| c.name.clone()).unwrap_or_default());
+                if !errors.contains(&text) {
+                    errors.push(text);
+                }
+            }
+        }
+        if let Err(e) = &start
+            && warned.insert(format!("could not check expressions: {e}"))
+        {
+            warn_expression_errors(&start);
+        }
+        for e in &errors {
+            if warned.insert(e.clone()) {
+                note!("warning: expression error: {e}");
+            }
+        }
         if !errors.is_empty()
             && let Some(r) = results.get_mut(i)
         {

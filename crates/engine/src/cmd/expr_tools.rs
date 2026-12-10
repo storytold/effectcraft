@@ -3,10 +3,11 @@
 //! Language Reference.
 
 use effectcraft_project::{Comp, Expression, ItemId, Layer, Property};
-use effectcraft_render::EvalCtx;
+use effectcraft_render::{EvalCtx, ExprHost};
 use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::sync::{Mutex, PoisonError};
 
 use super::{CommandSpec, comp_id, f_p};
 use crate::{EngineError, Result, Session, query};
@@ -106,6 +107,64 @@ fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, dis
         name: l.props.name_path_of(p.uid).unwrap_or_else(|| p.name.clone()),
         message,
         disabled,
+    }
+}
+
+/// An expression host that notes the evaluation failures of the host it wraps, once per property:
+/// a render hands it to the renderer so the failures of every frame and of every comp it renders
+/// are known when it ends (#3459, #3496). A failing expression still falls back to the property's
+/// value; the wrapper changes no result.
+pub(crate) struct ExprRecorder<'a> {
+    inner: &'a dyn ExprHost,
+    found: Mutex<Vec<ExprError>>,
+}
+
+/// The most distinct failing properties one recorder keeps.
+const RECORDED_MAX: usize = 1000;
+
+impl<'a> ExprRecorder<'a> {
+    pub(crate) fn new(inner: &'a dyn ExprHost) -> Self {
+        ExprRecorder { inner, found: Mutex::default() }
+    }
+
+    /// The failures seen so far, in the order they first happened.
+    pub(crate) fn take(&self) -> Vec<ExprError> {
+        std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
+    fn note<T>(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, result: std::result::Result<T, String>) -> std::result::Result<T, String> {
+        if let Err(message) = &result {
+            let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
+            if found.len() < RECORDED_MAX && !found.iter().any(|e| e.comp == ctx.comp_id.0 && e.layer == layer.id.0 && e.prop == prop.uid) {
+                let index = ctx.comp.layers.iter().position(|l| l.id == layer.id).unwrap_or(0);
+                found.push(error_of(ctx.comp_id, index, layer, prop, message.clone(), false));
+            }
+        }
+        result
+    }
+}
+
+impl ExprHost for ExprRecorder<'_> {
+    fn eval(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        prop: &Property,
+        value: &effectcraft_keyframe::Value,
+    ) -> std::result::Result<effectcraft_keyframe::Value, String> {
+        self.note(ctx, layer, prop, self.inner.eval(ctx, layer, prop, value))
+    }
+
+    fn eval_text_selector(
+        &self,
+        ctx: &EvalCtx,
+        layer: &Layer,
+        prop: &Property,
+        index: usize,
+        total: usize,
+        selector: [f64; 3],
+    ) -> std::result::Result<[f64; 3], String> {
+        self.note(ctx, layer, prop, self.inner.eval_text_selector(ctx, layer, prop, index, total, selector))
     }
 }
 

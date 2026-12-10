@@ -566,6 +566,42 @@ app.project.items.addComp('Early', 160, 90, 1, 1, 24).layers.addSolid([0, 0, 1],
     assert!(v["rendered"][0].get("expressionErrors").is_none(), "no output frame is before 0.02 s: {v}");
 }
 
+/// `render` names a failing expression that starts failing later in the span, once, whichever
+/// frame first hits it; one in a comp nested in the rendered one is named the same way (#3459).
+#[test]
+fn render_reports_expression_errors_found_while_rendering() {
+    let jsx = tmp("render-late-expr-errors.jsx");
+    std::fs::write(
+        &jsx,
+        "var inner = app.project.items.addComp('Inner', 160, 90, 1, 2, 24);
+inner.layers.addSolid([0, 1, 0], 'Green', 160, 90, 1).property('Position').expression = 'time < 1 ? [80, 45] : [80, nope2]';
+var a = app.project.items.addComp('A', 160, 90, 1, 2, 24);
+a.layers.addSolid([1, 0, 0], 'Red', 160, 90, 1).property('Position').expression = 'time < 1 ? [80, 45] : [80, nope]';
+a.layers.add(inner);",
+    )
+    .unwrap();
+    let proj = tmp("render-late-expr-errors.ecproj");
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    // The script's own check runs at time 0, where nothing fails.
+    assert!(!String::from_utf8_lossy(&out.stderr).contains("expression error"));
+
+    let gif = tmp("render-late-expr-errors.gif");
+    let out = bin()
+        .args(["render", "--project", proj.to_str().unwrap(), "--comp", "A", "--format", "gif", "--out", gif.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors = v["rendered"][0]["expressionErrors"].as_array().unwrap_or_else(|| panic!("no expressionErrors: {v}"));
+    assert_eq!(errors.len(), 2, "once each, not once per frame: {v}");
+    let text = errors.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("\n");
+    assert!(text.contains("nope") && text.contains("comp 'A'"), "{text}");
+    assert!(text.contains("nope2") && text.contains("comp 'Inner'"), "{text}");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(err.matches("warning: expression error:").count(), 2, "{err}");
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);
