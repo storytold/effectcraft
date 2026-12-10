@@ -610,6 +610,30 @@ outer.layers.add(inner);",
     assert_eq!(all["count"], 1, "{all}");
 }
 
+/// A comp shown at the same time by several layers is checked once: 20 comps that each nest the
+/// next one twice are 20 scans, not a million (one per path).
+#[test]
+fn nested_check_scans_a_comp_once_per_time() {
+    let jsx = tmp("nested-chain.jsx");
+    std::fs::write(
+        &jsx,
+        "var next = app.project.items.addComp('C0', 160, 90, 1, 1, 24);
+next.layers.addSolid([1, 0, 0], 'Red', 160, 90, 1).property('Opacity').expression = 'nope';
+for (var i = 1; i < 20; i++) {
+  var c = app.project.items.addComp('C' + i, 160, 90, 1, 1, 24);
+  c.layers.add(next);
+  c.layers.add(next);
+  next = c;
+}",
+    )
+    .unwrap();
+    let proj = tmp("nested-chain.ecproj");
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let all = ok_json(&["exec", "expr.errors", r#"{"comp":"C19","time":0,"nested":true}"#, "--project", proj.to_str().unwrap()]);
+    assert_eq!(all["count"], 1, "{all}");
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);

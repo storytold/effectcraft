@@ -111,14 +111,26 @@ fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, dis
 
 /// [`errors`] plus the comps nested in `cid`: each precomp layer's comp at the time it is shown
 /// (`EvalCtx::nested_time`), and the comps nested in those. A failing expression of a comp used
-/// twice is listed once. `Err` is never returned; cancelling isn't supported.
+/// twice is listed once. A comp shown at the same time by several layers, however deep, is scanned
+/// once: a chain of comps that each nest the next twice is scanned once per comp, not once per
+/// path. `Err` is never returned; cancelling isn't supported.
 pub fn errors_nested(s: &Session, cid: ItemId, t: Tick) -> Vec<ExprError> {
     let mut out = vec![];
-    collect_nested(s, cid, t, &mut vec![], &mut out);
+    collect_nested(s, cid, t, &mut vec![], &mut std::collections::HashSet::new(), &mut out);
     out
 }
 
-fn collect_nested(s: &Session, cid: ItemId, t: Tick, path: &mut Vec<ItemId>, out: &mut Vec<ExprError>) {
+fn collect_nested(
+    s: &Session,
+    cid: ItemId,
+    t: Tick,
+    path: &mut Vec<ItemId>,
+    scanned: &mut std::collections::HashSet<(ItemId, Tick)>,
+    out: &mut Vec<ExprError>,
+) {
+    if !scanned.insert((cid, t)) {
+        return;
+    }
     let Some(comp) = s.project.comp(cid) else { return };
     let ctx = eval_ctx(s, cid, comp, t);
     for e in errors_in(&ctx, s.expr_check, || true).unwrap_or_default() {
@@ -131,7 +143,7 @@ fn collect_nested(s: &Session, cid: ItemId, t: Tick, path: &mut Vec<ItemId>, out
         if let LayerSource::Comp { item } = l.source
             && !path.contains(&item)
         {
-            collect_nested(s, item, ctx.nested_time(l), path, out);
+            collect_nested(s, item, ctx.nested_time(l), path, scanned, out);
         }
     }
     path.pop();
