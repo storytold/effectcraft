@@ -155,12 +155,17 @@ fn an_overflowing_comp_row_scrolls_by_wheel_arrow_and_focus_without_zooming() {
     assert_eq!(h.state().ui.viewer.zoom, z0, "the wheel over the comp row must not zoom the view");
     assert!(chip(&h, first).max.x < before.max.x, "the wheel moved the row");
     // The › arrow scrolls until the row's end; the last comp is then in view and can be picked.
-    for _ in 0..comps.len() {
-        let was = chip(&h, last);
-        click(&mut h, fwd.center());
-        if chip(&h, last) == was {
+    // The automation registry answers with the frame before the last one, and a click's scroll is
+    // drawn one frame after its release, so every click gets two more frames before the row is
+    // read again. A clipped comp ends at the arrow's edge; at the row's end the arrow is disabled
+    // and a further click changes nothing.
+    for _ in 0..comps.len() * 2 {
+        let r = chip(&h, last);
+        if r.width() > 0.0 && r.max.x < fwd.min.x - 0.5 {
             break;
         }
+        click(&mut h, fwd.center());
+        h.run_steps(2);
     }
     let end = chip(&h, last);
     assert!(end.width() > 0.0 && end.max.x <= fwd.min.x + 0.5, "the last comp {end:?} is in view before the arrow {fwd:?}");
