@@ -4,7 +4,7 @@
 use effectcraft_project::{Guide, Resolution};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, bad, comp_id, f_p, has_comp, str_p, uint_p};
+use super::{CommandSpec, always, bad, comp_id, f_p, has_comp, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 fn has_guides(s: &Session) -> std::result::Result<(), String> {
@@ -46,7 +46,7 @@ fn convert_guides(s: &mut Session, p: &Value) -> Result<Value> {
         "pixels" | "px" => false,
         o => return Err(bad("view.convertGuides", format!("`to` must be percent or pixels, not `{o}`"))),
     };
-    let only = uint_p(p, "index")?.map(|i| i as usize);
+    let only = uint_fit::<usize>(p, "index")?;
     let n = s.project.comp(cid).ok_or(EngineError::NoComp)?.guides.len();
     if only.is_some_and(|i| i >= n) {
         return Err(bad("view.convertGuides", format!("no guide {} (the comp has {n})", only.unwrap_or(0))));

@@ -5,7 +5,7 @@ use effectcraft_project::{GroupKind, Layer, LayerId, PropGroup, Uid};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p, uint_p};
+use super::{CommandSpec, b_p, bad, f_p, has_layers, layer_mut, layers_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// `effect.plugins.list`: the registered plug-in effects (WebAssembly or Rust).
@@ -917,7 +917,7 @@ fn set_label(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn reorder(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, lid, uid) = find_fx(s, p, "effect.reorder")?;
-    let to = uint_p(p, "index")?.ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))? as usize;
+    let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad("effect.reorder", "missing `index` (1-based)"))?;
     s.edit("Reorder Effect", None, |proj, _| {
         let fx = layer_mut(proj, cid, lid)?.props.sub_mut("effects").ok_or_else(|| bad("effect.reorder", "no effects"))?;
         let Some(i) = fx.children.iter().position(|c| c.uid() == uid) else { return Ok(()) };

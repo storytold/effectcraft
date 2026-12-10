@@ -226,7 +226,12 @@ fn sc_conflicts(s: &mut Session, _: &Value) -> Result<Value> {
 fn open_recent(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(path), _) => path.to_string(),
-        (None, Some(i)) => s.prefs.recent_projects.get(i as usize).cloned().ok_or_else(|| bad("file.openRecent", format!("no recent project #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_projects
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("file.openRecent", format!("no recent project #{i}")))?,
         _ => s.prefs.recent_projects.first().cloned().ok_or_else(|| bad("file.openRecent", "no recent projects"))?,
     };
     match super::file::open(s, &json!({"path": path})) {

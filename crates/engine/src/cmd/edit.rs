@@ -1091,7 +1091,10 @@ fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
         let nodes = s.history_tree();
         let id = match (p.get("id").and_then(Value::as_str), uint_p(p, "index")?) {
             (Some(id), _) => id.to_string(),
-            (None, Some(i)) => nodes.get(i as usize).map(|n| n.id.clone()).ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
+            (None, Some(i)) => nodes
+                .get(usize::try_from(i).unwrap_or(usize::MAX))
+                .map(|n| n.id.clone())
+                .ok_or_else(|| super::bad(c, format!("no state {i} (0..{})", nodes.len())))?,
             _ => return Err(super::bad(c, "give `index`, `id` or `steps`")),
         };
         if !s.goto_history(&id) {

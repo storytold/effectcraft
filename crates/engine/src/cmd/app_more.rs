@@ -120,7 +120,12 @@ fn has_history(s: &Session) -> std::result::Result<(), String> {
 fn import_recent(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_footage.get(i as usize).cloned().ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_footage
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("file.importRecent", format!("no recent footage #{i}")))?,
         _ => s.prefs.recent_footage.first().cloned().ok_or_else(|| bad("file.importRecent", "no recent footage"))?,
     };
     super::file::import(s, &json!({"paths": [path]}))
@@ -140,7 +145,12 @@ fn clear_recent_footage(s: &mut Session, _: &Value) -> Result<Value> {
 fn apply_recent_preset(s: &mut Session, p: &Value) -> Result<Value> {
     let path = match (str_p(p, "path"), uint_p(p, "index")?) {
         (Some(x), _) => x.to_string(),
-        (None, Some(i)) => s.prefs.recent_presets.get(i as usize).cloned().ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
+        (None, Some(i)) => s
+            .prefs
+            .recent_presets
+            .get(usize::try_from(i).unwrap_or(usize::MAX))
+            .cloned()
+            .ok_or_else(|| bad("anim.applyRecentPreset", format!("no recent preset #{i}")))?,
         _ => s.prefs.recent_presets.first().cloned().ok_or_else(|| bad("anim.applyRecentPreset", "no recent animation presets"))?,
     };
     let mut q = json!({"path": path});

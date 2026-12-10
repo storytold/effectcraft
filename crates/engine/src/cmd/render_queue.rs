@@ -16,7 +16,7 @@ use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, Templ
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, has_comp, str_p, uint_of, uint_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, fit, has_comp, str_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn can_add(s: &Session) -> std::result::Result<(), String> {
@@ -48,7 +48,7 @@ fn item_index(s: &Session, p: &Value, cmd: &str) -> Result<usize> {
         return q.iter().position(|i| i.id == id).ok_or_else(|| bad(cmd, format!("no render queue item {id}")));
     }
     if let Some(n) = uint_p(p, "index")? {
-        return (n as usize).checked_sub(1).filter(|i| *i < q.len()).ok_or_else(|| bad(cmd, format!("no render queue item #{n}")));
+        return n.checked_sub(1).and_then(|i| usize::try_from(i).ok()).filter(|i| *i < q.len()).ok_or_else(|| bad(cmd, format!("no render queue item #{n}")));
     }
     if q.len() == 1 {
         return Ok(0);
@@ -334,10 +334,10 @@ fn apply_resize(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<()> {
                 om.resize.lock_aspect = l;
             }
             if let Some(w) = uint_of(r.get("width"), "width")? {
-                om.resize.width = (w as u32).clamp(1, 30_000);
+                om.resize.width = fit::<u32>(w, "width")?.clamp(1, 30_000);
             }
             if let Some(h) = uint_of(r.get("height"), "height")? {
-                om.resize.height = (h as u32).clamp(1, 30_000);
+                om.resize.height = fit::<u32>(h, "height")?.clamp(1, 30_000);
             }
             if let Some(q) = r.get("quality").and_then(Value::as_str) {
                 om.resize.quality = match q.to_ascii_lowercase().as_str() {
@@ -413,8 +413,8 @@ fn apply_output(om: &mut OutputModule, templates: &RenderTemplates, roi: Option<
             _ => return Err(bad(cmd, "audio: auto|on|off")),
         };
     }
-    if let Some(r) = uint_p(p, "sampleRate")? {
-        om.audio_sample_rate = (r as u32).clamp(8_000, 192_000);
+    if let Some(r) = uint_fit::<u32>(p, "sampleRate")? {
+        om.audio_sample_rate = r.clamp(8_000, 192_000);
     }
     match p.get("audioChannels") {
         Some(Value::Number(n)) => om.audio_channels = if n.as_u64() == Some(1) { 1 } else { 2 },
@@ -525,7 +525,7 @@ fn apply_codec_options(om: &mut OutputModule, p: &Value, cmd: &str) -> Result<bo
 
 /// `module` (1-based; 1 = the first output module).
 fn module_p(s: &Session, i: usize, p: &Value, cmd: &str) -> Result<usize> {
-    let n = uint_p(p, "module")?.unwrap_or(1) as usize;
+    let n = uint_fit::<usize>(p, "module")?.unwrap_or(1);
     let have = s.project.render_queue[i].extra_outputs.len() + 1;
     if n == 0 || n > have {
         return Err(bad(cmd, format!("module must be 1..={have}")));

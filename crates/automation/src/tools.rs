@@ -181,6 +181,12 @@ fn uint_arg(a: &Value, k: &str) -> Result<Option<u64>> {
         .transpose()
 }
 
+/// [`uint_arg`] for a size stored in 32 bits: a number above `u32::MAX` is refused, not wrapped to
+/// a different size (`4294967296` would read as `0`, which `render_frame` takes as full size).
+fn u32_arg(a: &Value, k: &str) -> Result<Option<u32>> {
+    uint_arg(a, k)?.map(|n| u32::try_from(n).map_err(|_| Error::BadArgs(format!("`{k}` must be a whole number from 0 to {}, not {n}", u32::MAX)))).transpose()
+}
+
 fn need<'a>(a: &'a Value, k: &str) -> Result<&'a Value> {
     get(a, k).ok_or_else(|| Error::BadArgs(format!("missing `{k}`")))
 }
@@ -429,7 +435,7 @@ fn add_keyframe(b: &mut Backend, a: &Value) -> Result<Reply> {
 }
 
 fn render_frame(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = uint_arg(a, "max_side")?.map(|m| m as u32);
+    let max_side = u32_arg(a, "max_side")?;
     let transparent = get(a, "transparent").and_then(Value::as_bool).unwrap_or(false);
     let path = get(a, "path").and_then(Value::as_str);
     let comp = get(a, "comp");
@@ -611,7 +617,7 @@ fn batch_tool(b: &mut Backend, a: &Value) -> Result<Reply> {
 // bridge-only tools
 
 fn screenshot(b: &mut Backend, a: &Value) -> Result<Reply> {
-    let max_side = uint_arg(a, "max_side")?.unwrap_or(1600) as u32;
+    let max_side = u32_arg(a, "max_side")?.unwrap_or(1600);
     let keep = get(a, "path").and_then(Value::as_str).map(str::to_string);
     if let (Some(c), Some(p)) = (b.confinement(), &keep) {
         c.check(p, crate::confine::Access::Write)?;

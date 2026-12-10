@@ -364,7 +364,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(Value::String(x)) if x == "none" => (n, n),
         _ => match uint_p(p, "caret")? {
-            Some(c) => ((c as usize).min(n), (c as usize).min(n)),
+            Some(c) => {
+                let c = c.min(n as u64) as usize;
+                (c, c)
+            }
             None => (0, n),
         },
     };

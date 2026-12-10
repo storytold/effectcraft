@@ -12,7 +12,7 @@ use effectcraft_time::Tick;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_p, whole_u64};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, layer_mut, layer_p, str_p, uint_fit, whole_u64};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Paint and Brushes panel state (serde: agents read and set it with `paint.options`).
@@ -201,15 +201,15 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(i) = pick(p.get("durationMode"), &DURATIONS, cmd, "durationMode").or_else(|_| pick(p.get("durationMode"), &durs, cmd, "durationMode"))? {
         o.duration = i;
     }
-    if let Some(n) = uint_p(p, "customFrames")? {
-        o.custom_frames = (n as u32).max(1);
+    if let Some(n) = uint_fit::<u32>(p, "customFrames")? {
+        o.custom_frames = n.max(1);
     }
     let erase = ["layerSourceAndPaint", "paintOnly", "lastStrokeOnly"];
     if let Some(i) = pick(p.get("eraseMode"), &ERASE_MODES, cmd, "eraseMode").or_else(|_| pick(p.get("eraseMode"), &erase, cmd, "eraseMode"))? {
         o.erase = i;
     }
-    if let Some(n) = uint_p(p, "clonePreset")? {
-        o.clone_preset = (n as u32).clamp(1, 5);
+    if let Some(n) = uint_fit::<u32>(p, "clonePreset")? {
+        o.clone_preset = n.clamp(1, 5);
     }
     match p.get("cloneSource") {
         None => {}
@@ -223,8 +223,8 @@ fn apply_options(o: &mut PaintOptions, p: &Value, cmd: &str) -> Result<()> {
     if let Some(v) = p.get("cloneOffset") {
         o.clone_offset = pt(Some(v));
     }
-    if let Some(i) = uint_p(p, "preset")? {
-        set_preset(o, i as usize, cmd)?;
+    if let Some(i) = uint_fit::<usize>(p, "preset")? {
+        set_preset(o, i, cmd)?;
     }
     Ok(())
 }

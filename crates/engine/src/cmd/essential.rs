@@ -18,7 +18,7 @@ use effectcraft_project::{GroupKind, ItemId, ItemKind, LayerId, LayerSource, Par
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, comp_id, has_comp, layer_p, selected_leaf_props, str_p, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, has_comp, layer_p, selected_leaf_props, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 /// Format id written into template manifests.
@@ -98,7 +98,7 @@ fn add_property(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "select a property in the timeline (or give `layer` and `path`)"));
     }
     let group = uint_p(p, "group")?;
-    let index = uint_p(p, "index")?.map(|i| i as usize);
+    let index = uint_fit::<usize>(p, "index")?;
     let rename = str_p(p, "name").map(str::to_string);
     // `as`: show the property as another control (Source Text as `font`, Scale as `scale`).
     let as_type = match str_p(p, "as") {
@@ -168,7 +168,7 @@ fn add_mirror(s: &mut Session, p: &Value) -> Result<Value> {
     let (of, master_name) = (master.id, master.name.clone());
     let name = str_p(p, "name").map(str::to_string).unwrap_or(master_name);
     let group = uint_p(p, "group")?;
-    let index = uint_p(p, "index")?.map(|i| i as usize);
+    let index = uint_fit::<usize>(p, "index")?;
     let id = s.edit("Add Mirror to Essential Graphics", None, |proj, _| {
         let id = proj.alloc();
         insert(eg_of(proj, cid)?, EgControl { id, name, kind: EgKind::Mirror { of }, as_type: None }, group, index, C)?;
@@ -306,7 +306,7 @@ fn add_media(s: &mut Session, p: &Value) -> Result<Value> {
 fn add_group(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = eg_comp(s, p)?;
     let name = str_p(p, "name").unwrap_or("Group").to_string();
-    let index = uint_p(p, "index")?.map(|i| i as usize);
+    let index = uint_fit::<usize>(p, "index")?;
     let id = s.edit("Add Essential Graphics Group", None, |proj, st| {
         st.essential_primary.get_or_insert(cid);
         let id = proj.alloc();
@@ -374,7 +374,7 @@ fn move_control(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = eg_comp(s, p)?;
     let id = control_p(s, cid, p, C)?;
     let group = uint_p(p, "group")?;
-    let index = uint_p(p, "index")?.map(|i| i as usize);
+    let index = uint_fit::<usize>(p, "index")?;
     if group == Some(id) {
         return Err(bad(C, "a group can't contain itself"));
     }

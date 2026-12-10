@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::layer::{color_p, insert_layer};
 use super::model3d::{report_switch, use_advanced_3d};
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, layer_mut, layer_p, merge_p, str_p, time_p, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, layer_mut, layer_p, merge_p, str_p, time_p, uint_fit};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn v3_p(p: &Value, k: &str) -> Option<[f64; 3]> {
@@ -382,7 +382,7 @@ fn set_3d_view(s: &mut Session, p: &Value) -> Result<Value> {
 fn set_pane_view(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let v = view_p(p, "view.setPaneView")?;
-    let pane = uint_p(p, "pane")?.filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))? as usize;
+    let pane = uint_fit::<usize>(p, "pane")?.filter(|n| *n <= 3).ok_or_else(|| bad("view.setPaneView", "pane: 0 (main view) to 3"))?;
     if pane == 0 {
         switch_view(s, cid, v);
     } else {

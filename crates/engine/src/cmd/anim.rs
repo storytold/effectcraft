@@ -7,7 +7,7 @@ use effectcraft_time::Tick;
 use serde_json::{Value, json};
 
 use super::prop::{KeyTimeBase, key_time, key_timing, prop_ref};
-use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, str_p, time_p, uint_p};
+use super::{CommandSpec, bad, comp_id, f_p, has_comp, has_keys, int_p, layers_p, merge_p, str_p, time_p, uint_fit, uint_p};
 use crate::{EngineError, KeyClip, KeyRef, Result, Session, cmd, query};
 
 fn has_key_clip(s: &Session) -> std::result::Result<(), String> {
@@ -381,7 +381,7 @@ fn set_ease(s: &mut Session, p: &Value) -> Result<Value> {
         Some("out") => true,
         _ => return Err(bad("keys.setEase", "`side` must be in or out")),
     };
-    let dim = uint_p(p, "dim")?.map(|d| d as usize);
+    let dim = uint_fit::<usize>(p, "dim")?;
     let speed = f_p(p, "speed");
     let influence = f_p(p, "influence").map(|v| (v / 100.0).clamp(0.001, 1.0));
     s.edit("Keyframe Velocity", merge_p(p), |proj, _| {

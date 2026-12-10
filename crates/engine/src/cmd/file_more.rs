@@ -9,7 +9,7 @@ use effectcraft_project::{AlphaMode, CineonSettings, CineonUnits, Comp, Footage,
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_p};
+use super::{CommandSpec, always, b_p, bad, f_p, has_comp, has_project_selection, str_p, uint_fit, uint_p};
 use crate::sequence::SequenceOptions;
 use crate::{EngineError, Result, Session, cmd, query};
 
@@ -211,7 +211,7 @@ fn new_comp_from_selection(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("file.newCompFromSelection", "select footage in the Project panel"));
     }
     let single = b_p(p, "single").unwrap_or(false) && items.len() > 1;
-    let from = uint_p(p, "dimensionsFrom")?.unwrap_or(0) as usize;
+    let from = uint_fit::<usize>(p, "dimensionsFrom")?.unwrap_or(0);
     if single && from >= items.len() {
         return Err(bad("file.newCompFromSelection", format!("`dimensionsFrom` must be below {}", items.len())));
     }

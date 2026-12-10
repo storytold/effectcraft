@@ -167,3 +167,25 @@ fn placeholder_size_written_as_a_double_applies() {
         other => panic!("{other:?}"),
     }
 }
+
+/// A key a command stores in 32 bits takes up to `u32::MAX`, in either spelling; one more is
+/// refused naming the key, not wrapped to a different number (`2^32` would have read as `0`, and
+/// `2^32 + 3` as `3`).
+#[test]
+fn a_number_too_large_for_the_stored_type_is_refused_not_wrapped() {
+    let (mut s, _) = project();
+    let max = u64::from(u32::MAX);
+    for spelling in [json!(max), json!(max as f64)] {
+        let r = s.execute_checked("paint.options", json!({"customFrames": spelling})).unwrap();
+        assert_eq!(r["customFrames"], max, "{spelling}");
+    }
+    let before = s.execute_checked("paint.options", json!({})).unwrap();
+    for key in ["customFrames", "clonePreset"] {
+        for spelling in [json!(max + 1), json!((max + 1) as f64), json!(max + 4), json!((max + 4) as f64)] {
+            let mut params = json!({});
+            params[key] = spelling;
+            refused(&mut s, "paint.options", params, key);
+        }
+    }
+    assert_eq!(s.execute_checked("paint.options", json!({})).unwrap(), before, "a refused call changes nothing");
+}

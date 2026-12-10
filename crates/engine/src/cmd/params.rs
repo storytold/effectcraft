@@ -121,6 +121,18 @@ pub(crate) fn int_p(p: &Value, k: &str) -> Result<Option<i64>> {
     }
 }
 
+/// A whole number read from key `k` that does not fit the type the command stores it in: refused,
+/// not wrapped to a different number (`4294967296` as a `u32` would read as `0`).
+pub(crate) fn fit<T: TryFrom<u64>>(n: u64, k: &str) -> Result<T> {
+    T::try_from(n).map_err(|_| bad("", format!("`{k}` is too large: {n}")))
+}
+
+/// [`uint_p`] stored as `T` (`u32`, `usize`): `Ok(None)` when it is left out, invalid parameters for
+/// a value `T` cannot hold ([`fit`]).
+pub(crate) fn uint_fit<T: TryFrom<u64>>(p: &Value, k: &str) -> Result<Option<T>> {
+    uint_p(p, k)?.map(|n| fit(n, k)).transpose()
+}
+
 /// `merge` (which every command takes) is text or left out; a number would read as no `merge`.
 pub(crate) fn check_merge(cmd: &str, p: &Value) -> Result<()> {
     match p.get("merge") {

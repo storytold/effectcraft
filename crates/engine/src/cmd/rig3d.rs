@@ -14,7 +14,7 @@ use effectcraft_render::three_d::camera::{self, layer_frame};
 use serde_json::{Value, json};
 
 use super::layer::insert_layer;
-use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, uint_p};
+use super::{CommandSpec, b_p, bad, comp_id, f_p, has_comp, resolve_layer, uint_fit};
 use crate::{EngineError, Result, Session, cmd};
 
 fn arr(v: Vec3) -> [f64; 3] {
@@ -206,7 +206,7 @@ fn stereo_rig(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "camera.stereoRig";
     let cid = comp_id(s, p)?;
     let sp = stereo_p(p, cmd)?;
-    let view3d = uint_p(p, "view3d")?.unwrap_or(5) as u32;
+    let view3d = uint_fit::<u32>(p, "view3d")?.unwrap_or(5);
     let src = s.project.comp(cid).ok_or(EngineError::NoComp)?.clone();
     let src_name = s.project.item(cid).map(|i| i.name.clone()).unwrap_or_default();
     let t = s.time_of(cid);

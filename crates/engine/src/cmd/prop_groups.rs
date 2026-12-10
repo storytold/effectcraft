@@ -5,7 +5,7 @@
 use effectcraft_project::{ItemId, LayerId, LayerSource, Node, PropGroup, Uid};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p, uint_p};
+use super::{CommandSpec, b_p, bad, has_layers, layer_mut, layer_p, layers_p, str_p, uint_fit, uint_p};
 use crate::{EngineError, Result, Session, cmd};
 
 /// Groups that can be renamed, removed, duplicated and reordered: instances in indexed lists.
@@ -332,7 +332,7 @@ fn shape_contents(root: &PropGroup, uid: Uid, depth: usize) -> Option<&PropGroup
 fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "prop.moveGroup";
     let (cid, lid, uid) = group_ref(s, p, c, true)?;
-    let to = uint_p(p, "index")?.ok_or_else(|| bad(c, "missing `index` (1-based)"))? as usize;
+    let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (1-based)"))?;
     let destination = p.get("parent").map(|v| v.as_u64().ok_or_else(|| bad(c, "`parent` must be a Contents group uid"))).transpose()?;
     s.edit("Reorder", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;

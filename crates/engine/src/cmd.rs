@@ -166,8 +166,8 @@ pub use enabled::always;
 pub(crate) use enabled::{has_comp, has_keys, has_layers, has_project_selection};
 pub use file_more::interpretation_targets;
 pub(crate) use params::{
-    b_p, bad, check_merge, comp_id, f_p, frontend, int_p, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path, resolve_layer,
-    selectable, selected_leaf_props, str_p, time_p, uint_of, uint_p, unlocked, visible_p,
+    b_p, bad, check_merge, comp_id, f_p, fit, frontend, int_p, layer_mut, layer_p, layers_or, layers_p, merge_p, popup_options, resolve_effect_path,
+    resolve_layer, selectable, selected_leaf_props, str_p, time_p, uint_fit, uint_of, uint_p, unlocked, visible_p,
 };
 pub use params::{match_path_of, whole_i64, whole_u64};
 pub use schema::{accepted_params, check_params, params_schema};

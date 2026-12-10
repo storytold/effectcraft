@@ -2252,3 +2252,58 @@ fn whole_number_arguments_written_as_doubles_are_read_as_integers() {
     let (content, err) = call(&mut s, "get_layer", json!({"layer": layer, "depth": 1.5}));
     assert!(err && content[0]["text"].as_str().unwrap().contains("`depth`"), "{content:?}");
 }
+
+/// `max_side` is a size in 32 bits. One beyond `u32::MAX` is refused, in either spelling, before
+/// anything renders or is written; it used to wrap (`2^32` to `0`, which is full size, and
+/// `2^32 + 960` to `960`). `u32::MAX` and an explicit `0` (full size) keep working.
+#[test]
+fn render_frame_refuses_a_max_side_beyond_u32_before_rendering() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-max-side-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut s = server();
+    call_json(&mut s, "execute_command", json!({"command": "comp.new", "params": {"name": "Wide", "width": 1200, "height": 8}}));
+    let width = |s: &mut McpServer, args: Value| {
+        let (c, err) = call(s, "render_frame", args.clone());
+        assert!(!err, "{args}: {c:?}");
+        png_size(&base64::decode(c[0]["data"].as_str().unwrap()).unwrap()).unwrap().0
+    };
+    let max = u64::from(u32::MAX);
+    assert_eq!(width(&mut s, json!({})), 960, "the default limit");
+    for max_side in [json!(0), json!(0.0), json!(max), json!(max as f64)] {
+        assert_eq!(width(&mut s, json!({"max_side": max_side})), 1200, "{max_side} is no limit");
+    }
+    for max_side in [json!(max + 1), json!((max + 1) as f64), json!(max + 961), json!((max + 961) as f64)] {
+        let out = dir.join("frame.png");
+        let text = error_text(&mut s, "render_frame", json!({"max_side": max_side, "path": out, "inline": false}));
+        assert!(text.contains("`max_side`") && text.contains("4294967295"), "{max_side}: {text}");
+        assert!(!out.exists(), "{max_side}: nothing was written");
+        let text = error_text(&mut s, "render_frame", json!({"max_side": max_side, "times": [0, 1]}));
+        assert!(text.contains("`max_side`"), "{max_side}: {text}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `screenshot` reads `max_side` the same way: beyond `u32::MAX` is refused before the app is
+/// asked to capture anything, `u32::MAX` and `0` still work.
+#[test]
+fn screenshot_refuses_a_max_side_beyond_u32_before_capturing() {
+    let dir = std::env::temp_dir().join(format!("ec-mcp-shot-max-side-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let port = fake_app();
+    let mut s = McpServer::new(Backend::bridge(&port.to_string(), crate::SignIn::None).unwrap());
+    let max = u64::from(u32::MAX);
+    for max_side in [json!(0), json!(0.0), json!(max), json!(max as f64)] {
+        let (c, err) = call(&mut s, "screenshot", json!({"max_side": max_side}));
+        assert!(!err, "{max_side}: {c:?}");
+        assert_eq!(png_size(&base64::decode(c[0]["data"].as_str().unwrap()).unwrap()), Some((8, 8)), "{max_side}");
+    }
+    for max_side in [json!(max + 1), json!((max + 1) as f64), json!(max + 5), json!((max + 5) as f64)] {
+        let out = dir.join("shot.png");
+        let text = error_text(&mut s, "screenshot", json!({"max_side": max_side, "path": out}));
+        assert!(text.contains("`max_side`") && text.contains("4294967295"), "{max_side}: {text}");
+        assert!(!out.exists(), "{max_side}: nothing was captured");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
