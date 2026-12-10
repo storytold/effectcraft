@@ -17,6 +17,7 @@ mod footage;
 pub mod history;
 mod home;
 mod interchange;
+pub mod malloc_arenas;
 pub mod menus;
 mod output_guard;
 pub mod preview;

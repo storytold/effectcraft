@@ -327,9 +327,13 @@ fn utf8_args(raw: impl IntoIterator<Item = std::ffi::OsString>) -> Result<Vec<St
 }
 
 fn main() {
+    // Linux with glibc: start again with two malloc arenas before any thread exists, so `render`
+    // reuses frame buffers freed on its worker threads instead of holding them (see the module).
+    effectcraft_engine::malloc_arenas::limit_and_restart();
     // Warnings and errors to standard error (`RUST_LOG` overrides), so a GPU that declines
     // frames or runs out of memory says so instead of silently rendering on the CPU.
     effectcraft_engine::logging::install_with("warn");
+    effectcraft_engine::malloc_arenas::log_limit();
     let raw = match utf8_args(std::env::args_os().skip(1)) {
         Ok(raw) => raw,
         Err(e) => fail_usage(&e),

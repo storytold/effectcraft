@@ -380,6 +380,9 @@ fn start_helpers_if_opted_in(session: &mut effectcraft_engine::Session) {
 /// Builds the session, loads settings, plugins, the requested project/media and the optional control server, then
 /// reports startup failure through `startup_failed`. Returns the event loop's result.
 fn main() -> eframe::Result {
+    // Linux with glibc: start again with two malloc arenas before any thread exists, so frame
+    // buffers freed on many threads are reused instead of held (see the module).
+    effectcraft_engine::malloc_arenas::limit_and_restart();
     // This program's own crash-reporter helper re-runs it with no profile tokens, so its mode is
     // answered before the launch-profile bootstrap so it never initializes a Nightly profile root.
     let raw: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
@@ -438,6 +441,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
             Err(e) => log::warn!("no log file: {e}"),
         }
     }
+    effectcraft_engine::malloc_arenas::log_limit();
     let logs = effectcraft_engine::logging::log_dir(effectcraft_host::config_dir().as_deref());
     // `--control`: the port first, then the launch's token, kept for its clients until the app
     // ends (#2122). A launch that can't have the port runs without the channel, as before, and
