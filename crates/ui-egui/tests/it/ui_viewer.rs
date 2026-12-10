@@ -170,8 +170,9 @@ fn an_overflowing_comp_row_scrolls_by_wheel_arrow_and_focus_without_zooming() {
     assert!(chip(&h, first).width() <= 0.0, "at the row's end the first comp is clipped");
     h.query_all_by_role_and_label(egui::accesskit::Role::Button, &comps[first].1)
         .find(|n| {
+            // An overlap test: a clipped button reports a flipped rect, so its min and max are not reliable.
             let r = n.rect();
-            r.min.x >= back.min.x - 0.5 && r.max.x <= fwd.max.x + 0.5 && fwd.y_range().contains(r.center().y)
+            r.max.x >= back.min.x - 0.5 && r.min.x <= fwd.max.x + 0.5 && fwd.y_range().contains(r.center().y)
         })
         .expect("the first comp's button in the viewer's row")
         .focus();
