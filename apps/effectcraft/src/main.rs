@@ -38,6 +38,7 @@ mod profile_root;
 // dialogs without blocking the frame.
 #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
 mod file_dialogs;
+mod intel_window;
 mod window;
 
 use effectcraft_ui_egui::EffectcraftApp;
@@ -483,6 +484,10 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
     }
     let on_gl = launch.backends == Some(eframe::wgpu::Backends::GL);
     let notice = launch.notice.take();
+    let mut window_wgpu = wgpu_options(launch.backends);
+    // Automatic on Windows with Intel integrated graphics: DirectX 12, not the Vulkan driver whose
+    // window flickers (#4770).
+    intel_window::apply(&mut window_wgpu, launch.backends, launch.source);
     let options = eframe::NativeOptions {
         viewport: effectcraft_ui_egui::channel::builder()
             .with_title(effectcraft_ui_egui::channel::name_for(effectcraft_ui_egui::channel::identity()))
@@ -495,7 +500,7 @@ fn run_desktop(reporter: &crash_report::Shutdown, arguments: &[std::ffi::OsStrin
         // `builder()` carries the channel's app id: Wayland matches the stable window to
         // `ai.storyteller.effectcraft.desktop`; a Nightly window has its own id and channel.
         event_loop_builder: agent_event_loop(control_port.is_some()),
-        wgpu_options: wgpu_options(launch.backends),
+        wgpu_options: window_wgpu,
         ..Default::default()
     };
     // Start-up milestones go to stderr and the session log, so a window that never appears
