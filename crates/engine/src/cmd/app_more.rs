@@ -88,18 +88,22 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(n) = uint_p(p, "steps")? {
-        if n as usize > s.history.undo.len() {
+        if n > s.history.undo.len() as u64 {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
         }
         for _ in 0..n {
-            s.undo();
+            if !s.undo() {
+                break;
+            }
         }
     } else if let Some(n) = uint_p(p, "redo")? {
-        if n as usize > s.history.redo.len() {
+        if n > s.history.redo.len() as u64 {
             return Err(bad("edit.history", format!("only {} redo steps", s.history.redo.len())));
         }
         for _ in 0..n {
-            s.redo();
+            if !s.redo() {
+                break;
+            }
         }
     }
     let undo: Vec<&str> = s.history.undo.iter().rev().map(|(l, _)| l.as_str()).collect();

@@ -76,6 +76,24 @@ fn history_steps_written_as_a_double_undo_that_many_steps() {
     }
 }
 
+/// A count far past the history (and past `usize` on 32-bit targets) is refused at once instead of
+/// being narrowed or looped over; nothing changes.
+#[test]
+fn history_count_far_past_the_history_is_refused_without_looping() {
+    let (mut s, _) = project();
+    s.execute_checked("edit.history", json!({"steps": 1})).unwrap();
+    let (undo, redo) = (s.history.undo.len(), s.history.redo.len());
+    for key in ["steps", "redo"] {
+        for huge in [json!(18446744069414584320.0_f64), json!(4294967296_u64), json!(u64::MAX)] {
+            match s.execute_checked("edit.history", json!({ key: huge })) {
+                Err(EngineError::BadParams { cmd, .. }) => assert_eq!(cmd, "edit.history"),
+                other => panic!("{key} {huge} should be refused: {other:?}"),
+            }
+            assert_eq!((s.history.undo.len(), s.history.redo.len()), (undo, redo), "{key}: a refused call changes nothing");
+        }
+    }
+}
+
 #[test]
 fn layer_tree_depth_written_as_a_double_limits_the_depth() {
     let (mut s, layer) = project();
