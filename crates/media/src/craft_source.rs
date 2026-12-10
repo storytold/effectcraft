@@ -2581,7 +2581,10 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
         Some(sar) => sar,
         None => default_par,
     };
-    let mut color = resolve_color(tags, container_color);
+    // Untagged Y'CbCr decodes as BT.601 at SD sizes and BT.709 above, like After Effects and
+    // ffmpeg, whose default RGB → Y'CbCr conversion writes no tags (#4752).
+    let untagged = ColorInfo { matrix: craft_frame::default_matrix(width, height), ..ColorInfo::REC709 };
+    let mut color = resolve_color(tags, Some(container_color.unwrap_or(untagged)));
     let bit_depth = vf.bit_depth();
     let (planes, alpha) = vf.into_planes();
 
@@ -4113,6 +4116,20 @@ mod tests {
         let time = Tick::from_units(40, 1_000);
         let later = source.video_frame(FrameRequest { time, scale: 1.0 }).expect("read intact second picture");
         assert_eq!(later.pts, time);
+    }
+
+    #[test]
+    fn untagged_sd_footage_decodes_with_the_bt601_matrix() {
+        use craft_video::prores::{ChromaFormat, Encoder, EncoderConfig, Frame, Profile};
+
+        // H.273 code 2 (unspecified) everywhere, as ffmpeg writes by default.
+        let mut config = EncoderConfig::new(Profile::P4444, 16, 16);
+        config.color = craft_video::prores::ColorInfo { primaries: 2, transfer: 2, matrix: 2 };
+        let picture = Frame::new(16, 16, ChromaFormat::Yuv444, 10, false).expect("allocate picture");
+        let packet = Encoder::with_config(config).encode(&picture).expect("encode ProRes");
+        let source = open_bytes("untagged.mkv", prores_matroska(&[&packet])).expect("recognized Matroska").expect("shared Matroska");
+        let frame = source.video_frame(FrameRequest { time: Tick::ZERO, scale: 1.0 }).expect("decode ProRes");
+        assert_eq!(frame.color.matrix, Matrix::Bt601);
     }
 
     #[test]
