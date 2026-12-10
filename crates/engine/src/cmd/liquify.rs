@@ -67,7 +67,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let lt = layer.layer_time(t);
     let size = effectcraft_render::effect_bounds(&s.project, comp, layer).0;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = p.get("effect").and_then(|v| v.as_u64().or_else(|| super::id_ref(v)));
     let (fx_uid, count) = s.edit("Liquify Stroke", None, |proj, _st| {
         let mut next = proj.next_id;
         let l = layer_mut(proj, cid, lid)?;
@@ -124,7 +124,7 @@ fn stroke(s: &mut Session, p: &Value) -> Result<Value> {
 fn clear(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "liquify.clear";
     let (cid, lid) = layer_p(s, p, cmd)?;
-    let want = p.get("effect").and_then(Value::as_u64);
+    let want = p.get("effect").and_then(|v| v.as_u64().or_else(|| super::id_ref(v)));
     s.edit("Clear Liquify Mesh", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let fx = l.props.sub_mut("effects").ok_or_else(|| bad(cmd, "no effects"))?;
@@ -146,10 +146,10 @@ pub fn specs() -> Vec<CommandSpec> {
             "Liquify Stroke",
             [],
             None,
-            "{layer?, effect?: uid, tool?: warp|turbulence|twirlClockwise|twirlCounterclockwise|pucker|bloat|shiftPixels|reflection|clone|reconstruction|freeze|thaw, points: [[x,y],…] (effect space), size?, pressure? (1-100), jitter? (1-100), cloneOffset?: [dx,dy], time? (s) | frame?}",
+            "{layer?, effect?: uid|@uid, tool?: warp|turbulence|twirlClockwise|twirlCounterclockwise|pucker|bloat|shiftPixels|reflection|clone|reconstruction|freeze|thaw, points: [[x,y],…] (effect space), size?, pressure? (1-100), jitter? (1-100), cloneOffset?: [dx,dy], time? (s) | frame?}",
             has_comp,
             stroke
         ),
-        cmd!("liquify.clear", "Clear Liquify Mesh", [], None, "{layer?, effect?: uid}", has_comp, clear),
+        cmd!("liquify.clear", "Clear Liquify Mesh", [], None, "{layer?, effect?: uid|@uid}", has_comp, clear),
     ]
 }

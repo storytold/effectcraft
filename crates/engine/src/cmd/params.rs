@@ -183,8 +183,9 @@ pub(crate) fn layers_or(s: &Session, p: &Value, fallback: &[LayerId]) -> Result<
     let cid = comp_id(s, p)?;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     // Explicit references that match no layer are an error (agents otherwise get a silent no-op).
-    let resolve =
-        |v: &Value| resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"@id\", \"#n\" or a name from comp.info)")));
+    let resolve = |v: &Value| {
+        resolve_layer(comp, v).ok_or_else(|| EngineError::Other(format!("no layer {v} (use a layer id, \"@id\", \"#n\" or a name from comp.info)")))
+    };
     if let Some(Value::Array(a)) = p.get("layers") {
         return Ok((cid, a.iter().map(resolve).collect::<Result<_>>()?));
     }

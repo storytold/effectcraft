@@ -571,6 +571,10 @@ pub(crate) fn target_masks(s: &Session, p: &Value) -> Result<(ItemId, Vec<(Layer
                 out.push((*lid, g.uid()));
             }
         }
+        // A stale `"@uid"` is refused rather than answered with no masks.
+        if out.is_empty() && super::id_ref(m).is_some() {
+            return Err(bad("mask", format!("no mask {m} on the given layers")));
+        }
         return Ok((cid, out));
     }
     for (lid, uid) in &s.state.selected_props {

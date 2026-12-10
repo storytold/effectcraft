@@ -58,7 +58,11 @@ fn animator_uid(s: &Session, l: &Layer, p: &Value, cmd: &str) -> Result<u64> {
     let list: Vec<&PropGroup> = anims.groups().collect();
     if let Some(v) = p.get("animator") {
         if let Some(uid) = super::id_ref(v) {
-            return list.iter().find(|g| g.uid == uid).map(|g| g.uid).ok_or_else(|| bad(cmd, format!("no animator {v}: no animator of the layer has that uid")));
+            return list
+                .iter()
+                .find(|g| g.uid == uid)
+                .map(|g| g.uid)
+                .ok_or_else(|| bad(cmd, format!("no animator {v}: no animator of the layer has that uid")));
         }
         let n = v.as_u64().ok_or_else(|| bad(cmd, "`animator` must be a uid, \"@uid\" or 1-based index"))?;
         if let Some(g) = list.iter().find(|g| g.uid == n) {

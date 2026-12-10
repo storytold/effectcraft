@@ -120,7 +120,7 @@ fn sync_keys(pr: &mut effectcraft_project::Property, lt: effectcraft_time::Tick,
 /// [`edit_path`] whose edit may change the vertex count (`f` says how).
 fn edit_path_counted<T>(s: &mut Session, p: &Value, label: &str, f: impl FnOnce(&mut ShapePath) -> Result<(T, Option<CountOp>)>) -> Result<(Uid, T)> {
     let (cid, lid) = layer_p(s, p, label)?;
-    let key = p.get("mask").cloned().ok_or_else(|| bad(label, "missing `mask` (uid, index or name)"))?;
+    let key = p.get("mask").cloned().ok_or_else(|| bad(label, "missing `mask` (uid, @uid, index or name)"))?;
     let t = s.time();
     let preserve = s.prefs.general.preserve_constant_vertex_count;
     s.edit(label, merge_p(p), |proj, _| {
@@ -240,7 +240,7 @@ fn set_roundness(s: &mut Session, p: &Value) -> Result<Value> {
     let radius = p.get("roundness").and_then(Value::as_f64).filter(|r| r.is_finite() && *r >= 0.0);
     let radius = radius.ok_or_else(|| bad(c, "need `roundness`: a corner radius in pixels, 0 or more"))?;
     let (cid, lid) = layer_p(s, p, c)?;
-    let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, index or name)"))?;
+    let key = p.get("mask").cloned().ok_or_else(|| bad(c, "missing `mask` (uid, @uid, index or name)"))?;
     let t = s.time();
     s.edit(c, merge_p(p), |proj, _| {
         let l = layer_mut(proj, cid, lid)?;

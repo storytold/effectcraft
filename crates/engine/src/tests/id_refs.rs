@@ -56,7 +56,9 @@ fn id_form_does_not_change_the_other_forms_and_a_name_that_is_not_the_form_stays
     let (mut s, ids) = comp_of(2);
     s.execute("layer.rename", json!({"layer": ids[0], "name": "@x"})).unwrap();
     s.execute("layer.rename", json!({"layer": ids[1], "name": "@4x"})).unwrap();
-    for (reference, want) in [(json!("@x"), ids[0]), (json!("@4x"), ids[1]), (json!(ids[0]), ids[0]), (json!(format!("{}", ids[1])), ids[1]), (json!("#2"), ids[1])] {
+    for (reference, want) in
+        [(json!("@x"), ids[0]), (json!("@4x"), ids[1]), (json!(ids[0]), ids[0]), (json!(format!("{}", ids[1])), ids[1]), (json!("#2"), ids[1])]
+    {
         let tree = s.execute("layer.tree", json!({"layer": reference, "depth": 0})).unwrap();
         assert_eq!(tree["id"], want, "{reference}");
     }
@@ -83,7 +85,9 @@ fn effect_uid_form_names_that_effect_and_is_refused_once_it_is_gone() {
         .iter()
         .map(|name| s.execute("effect.apply", json!({"layer": layer, "effect": name})).unwrap()["effects"][0].as_u64().unwrap())
         .collect();
-    let effects = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().effects().unwrap().groups().map(|g| g.uid).collect::<Vec<_>>();
+    let effects = |s: &Session| {
+        s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().effects().unwrap().groups().map(|g| g.uid).collect::<Vec<_>>()
+    };
     assert_eq!(effects(&s), uids);
     // No effect has uid 1, so `@1` names nothing although an effect stands first.
     assert!(refusal(&mut s, "effect.toggle", json!({"layer": layer, "effect": "@1"})).contains("@1"));
@@ -102,7 +106,8 @@ fn mask_uid_form_names_that_mask_and_is_refused_once_it_is_gone() {
     let layer = ids[0];
     let first = s.execute("layer.addMask", json!({"layer": layer})).unwrap()["mask"].as_u64().unwrap();
     let second = s.execute("layer.addMask", json!({"layer": layer})).unwrap()["mask"].as_u64().unwrap();
-    let masks = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().masks().unwrap().groups().map(|g| g.uid).collect::<Vec<_>>();
+    let masks =
+        |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().masks().unwrap().groups().map(|g| g.uid).collect::<Vec<_>>();
     assert_eq!(masks(&s), [first, second]);
     // No mask has uid 1, so `@1` names nothing although a mask stands first.
     assert!(refusal(&mut s, "mask.remove", json!({"layer": layer, "mask": "@1"})).contains("@1"));
@@ -112,6 +117,8 @@ fn mask_uid_form_names_that_mask_and_is_refused_once_it_is_gone() {
     assert_eq!(masks(&s), [second]);
     let stale = format!("@{first}");
     assert!(refusal(&mut s, "mask.remove", json!({"layer": layer, "mask": stale})).contains(&stale));
+    assert!(refusal(&mut s, "layer.mask.remove", json!({"layer": layer, "mask": stale})).contains(&stale));
+    assert!(refusal(&mut s, "layer.mask.lockOthers", json!({"layer": layer, "mask": stale})).contains(&stale));
     assert!(refusal(&mut s, "layer.setMask", json!({"layer": layer, "mask": stale, "mode": "Add"})).contains(&stale));
     assert_eq!(masks(&s), [second]);
 }
@@ -132,4 +139,16 @@ fn text_animator_uid_form_names_that_animator_and_is_refused_when_none_has_it() 
         let e = refusal(&mut s, "layer.addTextSelector", json!({"layer": layer, "animator": stale, "kind": "wiggly"}));
         assert!(e.contains(stale), "{e}");
     }
+}
+
+#[test]
+fn liquify_clear_refuses_a_stale_effect_id_instead_of_clearing_the_last_liquify_effect() {
+    let (mut s, ids) = comp_of(1);
+    let layer = ids[0];
+    let uid =
+        s.execute("liquify.stroke", json!({"layer": layer, "tool": "warp", "points": [[-20, 30], [10, 30]], "size": 40, "pressure": 100})).unwrap()["effect"]
+            .as_u64()
+            .unwrap();
+    assert!(refusal(&mut s, "liquify.clear", json!({"layer": layer, "effect": "@1"})).contains("@1"));
+    s.execute("liquify.clear", json!({"layer": layer, "effect": format!("@{uid}")})).unwrap();
 }
