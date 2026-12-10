@@ -302,7 +302,8 @@ fn frozen_key_matches(key: &str, params: &Params, layer_size: [f64; 2], fps: f64
 // FrozenCache::to_json writes the hex key first. Read only that field for the panel status.
 fn frozen_key_hint(json: &str) -> Option<&str> {
     let json = json.trim();
-    if !json.ends_with('}') {
+    // The last field is the frame map. A nonempty map ends with a frame object, the map and the cache.
+    if !json.ends_with(r#""frames":{}}"#) && !json.ends_with(r#""}}}"#) {
         return None;
     }
     let rest = json.strip_prefix("{\"key\":\"")?;
@@ -583,15 +584,20 @@ mod tests {
     fn a_truncated_freeze_needs_replacing_and_render_reports_it() {
         let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0]))]);
         let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
-        let cache = FrozenCache { key, size: [100, 80], ..Default::default() };
-        let mut truncated = cache.to_json();
-        truncated.pop();
-        p.values.insert(FROZEN.into(), Value::Str(truncated));
-        assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+        let mut cache = FrozenCache { key, size: [100, 80], ..Default::default() };
+        for with_frame in [false, true] {
+            if with_frame {
+                cache.frames.insert(0, roto::freeze_frame(&[1.0; 100 * 80], &[]));
+            }
+            let mut truncated = cache.to_json();
+            truncated.pop();
+            p.values.insert(FROZEN.into(), Value::Str(truncated));
+            assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
 
-        let host = Seq::default();
-        run_with_host(&p, 0, &host);
-        assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+            let host = Seq::default();
+            run_with_host(&p, 0, &host);
+            assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
+        }
     }
 
     /// Pixels whose alpha disagrees with the disk centred at `cx` (1 px of slack at the edge).
