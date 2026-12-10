@@ -504,7 +504,9 @@ fn poster_frame(s: &Session, cid: ItemId, t: Tick, max_side: u32) -> Result<(u32
     if !empty(&first) {
         return Ok(first);
     }
-    let last = (comp.duration - comp.frame_rate.tick_of(1)).max(Tick::ZERO);
+    // The last frame that starts before the end, also when the duration is off the frame grid (a
+    // frame-rate change keeps it), as the comp's own current time is held to.
+    let last = comp.frame_rate.snap(comp.duration - Tick(1)).max(Tick::ZERO);
     for k in [0.5, 0.25, 0.75, 1.0] {
         let at = Tick::from_seconds_f64(comp.duration.seconds() * k).min(last);
         if at != t
@@ -1097,6 +1099,24 @@ mod tests {
         s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0, "value": 100.0})).unwrap();
         s.set_time(Tick::ZERO);
         let r = s.execute("templates.saveAs", json!({"name": "Fade"})).unwrap();
+        let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
+        let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
+        assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
+    }
+
+    /// After a frame-rate change the duration can be off the frame grid: a 0.1 s comp at 25 fps
+    /// has frames at 0, 0.04 and 0.08 s. Content that starts at 0.078 s shows only on the last
+    /// one, which the thumbnail still finds.
+    #[test]
+    fn thumbnail_finds_the_last_frame_of_a_duration_off_the_frame_grid() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        let cid = comp(&mut s, "Late", 320, 180, 0.1, "#000000").unwrap();
+        let id = solid(&mut s, "White", "#ffffff").unwrap();
+        let c = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        c.frame_rate = effectcraft_time::FrameRate::new(25, 1);
+        c.layer_mut(id).unwrap().in_point = Tick::from_seconds_f64(0.078);
+        s.set_time(Tick::ZERO);
+        let r = s.execute("templates.saveAs", json!({"name": "Late"})).unwrap();
         let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
         let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
         assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
