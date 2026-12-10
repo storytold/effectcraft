@@ -14,7 +14,9 @@ use super::{CameraTracks, Track2D};
 /// Analysis options.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct AnalyzeOpts {
-    /// Detailed Analysis: twice the resolution and more features.
+    /// Detailed Analysis: more features, at the same analysis resolution. A finer resolution
+    /// averages less grain and compression noise away, so the tracks it gave were shorter and
+    /// noisier and the solved camera jittered (#3760).
     pub detailed: bool,
 }
 
@@ -56,7 +58,7 @@ impl TrackAnalyzer {
         if let Some(b) = self.budget {
             return b;
         }
-        if self.opts.detailed { (1280, 900) } else { (720, 500) }
+        if self.opts.detailed { (720, 900) } else { (720, 500) }
     }
 
     /// Analyse the next frame.

@@ -282,3 +282,71 @@ fn lens_distortion_is_recovered_in_the_bundle_adjustment() {
     let proj = lens.project(k, sp.pos, false).expect("in front");
     assert!((proj[0] - obs[0]).hypot(proj[1] - obs[1]) < 2.0, "{proj:?} vs {obs:?}");
 }
+
+/// Smooth value noise on the plane (blobs a few pixels to a few dozen pixels across).
+fn blob_texture(x: f64, y: f64) -> f64 {
+    fn h(i: i64, j: i64, s: u64) -> f64 {
+        let mut v = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (j as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F) ^ s;
+        v ^= v >> 31;
+        v = v.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        v ^= v >> 29;
+        (v % 10_000) as f64 / 10_000.0
+    }
+    let mut acc = 0.0;
+    for (sc, w, s) in [(24.0, 0.5, 1u64), (9.0, 0.3, 2), (4.0, 0.2, 3)] {
+        let (u, v) = (x / sc, y / sc);
+        let (i, j) = (u.floor(), v.floor());
+        let (fu, fv) = (u - i, v - j);
+        let (su, sv) = (fu * fu * (3.0 - 2.0 * fu), fv * fv * (3.0 - 2.0 * fv));
+        let (i, j) = (i as i64, j as i64);
+        let a = h(i, j, s) * (1.0 - su) + h(i + 1, j, s) * su;
+        let b = h(i, j + 1, s) * (1.0 - su) + h(i + 1, j + 1, s) * su;
+        acc += w * (a * (1.0 - sv) + b * sv);
+    }
+    acc
+}
+
+/// Follow a grainy picture sliding by a known sub-pixel amount per frame and return the mean
+/// track length (frames) and the RMS error of the tracked positions (layer pixels).
+fn follow_grainy_slide(detailed: bool) -> (f64, f64) {
+    let (w, h, n) = (960u32, 540u32, 24usize);
+    let shift = |k: usize| [1.3 * k as f64, 0.55 * k as f64];
+    let mut an = TrackAnalyzer::new([w as f64, h as f64], AnalyzeOpts { detailed });
+    let mut rng = Rng(7);
+    for k in 0..n {
+        let s = shift(k);
+        let mut img = effectcraft_raster::Image::new(w, h);
+        for y in 0..h {
+            for x in 0..w {
+                // Film grain, σ ≈ 0.04 of the full range, new every frame.
+                let g: f64 = (0..4).map(|_| (rng.next_u64() % 10_000) as f64 / 10_000.0 - 0.5).sum::<f64>() * 0.07;
+                let v = (blob_texture(x as f64 + 0.5 + s[0], y as f64 + 0.5 + s[1]) + g) as f32;
+                img.data[(y * w + x) as usize] = [v, v, v, 1.0];
+            }
+        }
+        an.push(&crate::Frame { img: &img, offset: [0.0, 0.0] });
+    }
+    let tr = an.finish(0.0, 1.0 / 30.0);
+    let (mut frames, mut err, mut obs) = (0usize, 0.0, 0usize);
+    for t in &tr.tracks {
+        frames += t.pts.len();
+        let p0 = t.pts[0];
+        let s0 = shift(t.start as usize);
+        for (i, p) in t.pts.iter().enumerate() {
+            let s = shift(t.start as usize + i);
+            // The picture slides by -shift: a scene point moves the opposite way on screen.
+            let want = [p0[0] as f64 - (s[0] - s0[0]), p0[1] as f64 - (s[1] - s0[1])];
+            err += (p[0] as f64 - want[0]).powi(2) + (p[1] as f64 - want[1]).powi(2);
+            obs += 1;
+        }
+    }
+    (frames as f64 / tr.tracks.len().max(1) as f64, (err / obs.max(1) as f64).sqrt())
+}
+
+#[test]
+fn detailed_analysis_follows_grainy_footage_at_least_as_well() {
+    let (len_n, err_n) = follow_grainy_slide(false);
+    let (len_d, err_d) = follow_grainy_slide(true);
+    assert!(len_d >= 0.8 * len_n, "Detailed tracks last {len_d:.1} frames on average, against {len_n:.1} without");
+    assert!(err_d <= 1.25 * err_n, "Detailed tracks are off by {err_d:.3} px RMS, against {err_n:.3} px without");
+}
