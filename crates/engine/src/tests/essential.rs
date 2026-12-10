@@ -650,3 +650,16 @@ fn an_instance_identity_is_refused_after_the_project_is_replaced() {
         }
     }
 }
+
+/// A project value passed to `replace_project` may be a clone of one in use and carry identities;
+/// those are dropped, so a caller that holds one is refused.
+#[test]
+fn an_instance_identity_is_refused_after_replacing_with_a_clone_of_the_project() {
+    let (mut s, main, layer, ids, old) = with_instance();
+    let clone = (*s.project).clone();
+    assert_eq!(clone.instance_ids.get(main, LayerId(layer)), Some(old), "the clone carries the identity");
+    s.replace_project(clone, None);
+    assert_gone(&mut s, old, &ids);
+    let now = s.execute("essential.instance", json!({"comp": main.0, "layer": layer})).unwrap()["instance"].as_u64().unwrap();
+    assert_ne!(now, old);
+}

@@ -248,6 +248,9 @@ impl Session {
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
         // The instances of the new project have identities of their own: no caller holds one yet.
+        // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
+        // none outlives the replacement.
+        p.instance_ids = Default::default();
         effectcraft_project::essential::assign_instance_ids(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
