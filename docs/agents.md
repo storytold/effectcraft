@@ -925,9 +925,9 @@ property's value. `render-frame`, `render` and `script` run the same check as th
 error bar (`expr.errors`) and print each failure on stderr as `warning: expression error: <text>`
 (the text names the property, layer and comp); with `--json` the list is also in `expressionErrors`
 (`render`: per entry of `rendered`). The exit code stays 0. `render-frame` checks the rendered comp
-at the rendered time, `render` each comp at its first rendered frame, and a successful `script` every
-comp at its current time. Failures that start later in a render, or inside a nested comp, aren't
-reported yet. If the check can't run (an older app over `--bridge`), the warning says
+at the rendered time, `render` each comp at its first rendered frame (both also check the comps
+nested in it, at the time they are shown; `expr.errors` does with `"nested": true`), and a successful
+`script` every comp at its current time. Failures that start later in a render aren't reported yet. If the check can't run (an older app over `--bridge`), the warning says
 `could not check expressions`.
 
 `file.exportLottie` returns `{path, bytes, warnings}`: the warnings list every feature Lottie

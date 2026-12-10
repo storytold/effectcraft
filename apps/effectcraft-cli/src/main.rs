@@ -133,7 +133,7 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            --progress: progress lines on stderr when it is not a terminal
                                            (progress <frames done> <total> <seconds elapsed> <seconds left|->)
                                            render/render-frame warn on stderr about failing expressions
-                                           (render: at the first rendered frame); the exit code stays 0
+                                           (render: at the first rendered frame), also in the comps nested in it; the exit code stays 0
   render/render-frame --template T.ectemplate [--values V.json]   render one template instance
   bench [--comp C] [--time S] [--scale K] [--n N] [--play N] [--gpu [--adv3d]]   per-layer/effect render timings;
                                            --play N renders N consecutive frames with/without the layer cache;
@@ -918,7 +918,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             let ms = t0.elapsed().as_secs_f64() * 1000.0;
             let mut info = json!({"path": out, "comp": f.comp, "time": f.time, "width": f.width, "height": f.height, "ms": (ms * 10.0).round() / 10.0});
             // An app without the query (an older bridge) gets a "could not check" warning, not a clean result.
-            let check = expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time})));
+            let check = expression_errors(b.exec("expr.errors", json!({"comp": f.comp, "time": f.time, "nested": true})));
             warn_expression_errors(&check);
             let errors = check.unwrap_or_default();
             if !errors.is_empty() {
@@ -1242,7 +1242,7 @@ fn attach_expression_errors(s: &mut effectcraft_engine::Session, results: &mut [
         let errors = checked
             .entry((comp, time.to_bits()))
             .or_insert_with(|| {
-                let check = expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time})));
+                let check = expression_errors(s.execute("expr.errors", json!({"comp": comp, "time": time, "nested": true})));
                 warn_expression_errors(&check);
                 check.unwrap_or_default()
             })

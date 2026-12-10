@@ -566,6 +566,50 @@ app.project.items.addComp('Early', 160, 90, 1, 1, 24).layers.addSolid([0, 0, 1],
     assert!(v["rendered"][0].get("expressionErrors").is_none(), "no output frame is before 0.02 s: {v}");
 }
 
+/// `render-frame` and `render` also name a failing expression in a comp nested in the one they
+/// render, at the time that comp is shown (#3496). `expr.errors` leaves nested comps out unless
+/// asked with `nested`.
+#[test]
+fn render_reports_expression_errors_in_nested_comps() {
+    let jsx = tmp("render-nested-expr-errors.jsx");
+    std::fs::write(
+        &jsx,
+        "var inner = app.project.items.addComp('Inner', 160, 90, 1, 2, 24);
+inner.layers.addSolid([1, 0, 0], 'Red', 160, 90, 1).property('Position').expression = '[80, nope + 1]';
+var outer = app.project.items.addComp('Outer', 160, 90, 1, 2, 24);
+outer.layers.add(inner);",
+    )
+    .unwrap();
+    let proj = tmp("render-nested-expr-errors.ecproj");
+    let out = bin().args(["script", jsx.to_str().unwrap(), "--save-as", proj.to_str().unwrap()]).output().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let p = proj.to_str().unwrap();
+
+    let png = tmp("render-nested-expr-errors.png");
+    let out = bin().args(["render-frame", "--project", p, "--comp", "Outer", "--time", "0.5", "--out", png.to_str().unwrap(), "--json"]).output().unwrap();
+    assert!(out.status.success(), "a failing expression doesn't fail the render");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    let errors = v["expressionErrors"].as_array().unwrap_or_else(|| panic!("no expressionErrors: {v}"));
+    assert_eq!(errors.len(), 1, "{v}");
+    assert!(errors[0].as_str().unwrap().contains("nope") && errors[0].as_str().unwrap().contains("comp 'Inner'"), "{v}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("warning: expression error:"), "{}", String::from_utf8_lossy(&out.stderr));
+
+    let gif = tmp("render-nested-expr-errors.gif");
+    let out = bin()
+        .args(["render", "--project", p, "--comp", "Outer", "--format", "gif", "--end", "0.1", "--out", gif.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["rendered"][0]["expressionErrors"][0].as_str().is_some_and(|e| e.contains("comp 'Inner'")), "{v}");
+
+    // The query itself: the comp alone is clean, `nested` looks inside what it contains.
+    let own = ok_json(&["exec", "expr.errors", r#"{"comp":"Outer","time":0.5}"#, "--project", p]);
+    assert_eq!(own["count"], 0, "{own}");
+    let all = ok_json(&["exec", "expr.errors", r#"{"comp":"Outer","time":0.5,"nested":true}"#, "--project", p]);
+    assert_eq!(all["count"], 1, "{all}");
+}
+
 #[test]
 fn errors_are_json() {
     let (code, v) = run_json(&["exec", "no.such.command", "--empty"]);

@@ -2,14 +2,14 @@
 //! Language menu (the ⓕ button next to an expression), written from the public Expression
 //! Language Reference.
 
-use effectcraft_project::{Comp, Expression, ItemId, Layer, Property};
+use effectcraft_project::{Comp, Expression, ItemId, Layer, LayerSource, Property};
 use effectcraft_render::EvalCtx;
 use effectcraft_time::Tick;
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::{CommandSpec, comp_id, f_p};
-use crate::{EngineError, Result, Session, query};
+use super::{CommandSpec, b_p, comp_id, f_p};
+use crate::{Result, Session, query};
 
 /// One failing expression.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -109,12 +109,39 @@ fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, dis
     }
 }
 
+/// [`errors`] plus the comps nested in `cid`: each precomp layer's comp at the time it is shown
+/// (`EvalCtx::nested_time`), and the comps nested in those. A failing expression of a comp used
+/// twice is listed once. `Err` is never returned; cancelling isn't supported.
+pub fn errors_nested(s: &Session, cid: ItemId, t: Tick) -> Vec<ExprError> {
+    let mut out = vec![];
+    collect_nested(s, cid, t, &mut vec![], &mut out);
+    out
+}
+
+fn collect_nested(s: &Session, cid: ItemId, t: Tick, path: &mut Vec<ItemId>, out: &mut Vec<ExprError>) {
+    let Some(comp) = s.project.comp(cid) else { return };
+    let ctx = eval_ctx(s, cid, comp, t);
+    for e in errors_in(&ctx, s.expr_check, || true).unwrap_or_default() {
+        if !out.iter().any(|o| o.comp == e.comp && o.layer == e.layer && o.prop == e.prop) {
+            out.push(e);
+        }
+    }
+    path.push(cid);
+    for l in comp.layers.iter().filter(|l| l.is_active_at(t)) {
+        if let LayerSource::Comp { item } = l.source
+            && !path.contains(&item)
+        {
+            collect_nested(s, item, ctx.nested_time(l), path, out);
+        }
+    }
+    path.pop();
+}
+
 fn errors_cmd(s: &mut Session, p: &Value) -> Result<Value> {
     let cid = comp_id(s, p)?;
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or_else(|| s.time_of(cid));
-    let name = s.project.item(cid).map(|i| i.name.clone()).ok_or(EngineError::NoComp)?;
-    let list = errors(s, cid, t);
-    let text: Vec<String> = list.iter().map(|e| e.describe(&name)).collect();
+    let list = if b_p(p, "nested").unwrap_or(false) { errors_nested(s, cid, t) } else { errors(s, cid, t) };
+    let text: Vec<String> = list.iter().map(|e| e.describe(&s.project.item(ItemId(e.comp)).map(|i| i.name.clone()).unwrap_or_default())).collect();
     Ok(json!({"comp": cid.0, "time": t.seconds(), "count": list.len(), "errors": list, "text": text}))
 }
 
@@ -397,7 +424,7 @@ fn menu_cmd(_s: &mut Session, _p: &Value) -> Result<Value> {
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        query!("expr.errors", "Expression errors (the error bar)", "{comp?, time? (s)}", errors_cmd),
+        query!("expr.errors", "Expression errors (the error bar)", "{comp?, time? (s), nested? (also the comps nested in it)}", errors_cmd),
         query!("expr.languageMenu", "Expression Language menu", "{}", menu_cmd),
     ]
 }
