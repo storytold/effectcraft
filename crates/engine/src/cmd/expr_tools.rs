@@ -116,11 +116,17 @@ fn error_of(cid: ItemId, i: usize, l: &Layer, p: &Property, message: String, dis
 /// value; the wrapper changes no result.
 pub(crate) struct ExprRecorder<'a> {
     inner: &'a dyn ExprHost,
-    found: Mutex<Vec<ExprError>>,
+    found: Mutex<Recorded>,
 }
 
-/// The most distinct failing properties one recorder keeps.
-const RECORDED_MAX: usize = 1000;
+/// The failures an [`ExprRecorder`] noted, in the order they first happened, and the (comp, layer,
+/// property) of each, which keep a property to one entry. Every distinct failure is kept: there are
+/// no more of them than properties in the project.
+#[derive(Default)]
+struct Recorded {
+    list: Vec<ExprError>,
+    seen: std::collections::HashSet<(u64, u64, u64)>,
+}
 
 impl<'a> ExprRecorder<'a> {
     pub(crate) fn new(inner: &'a dyn ExprHost) -> Self {
@@ -129,15 +135,15 @@ impl<'a> ExprRecorder<'a> {
 
     /// The failures seen so far, in the order they first happened.
     pub(crate) fn take(&self) -> Vec<ExprError> {
-        std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner))
+        std::mem::take(&mut *self.found.lock().unwrap_or_else(PoisonError::into_inner)).list
     }
 
     fn note<T>(&self, ctx: &EvalCtx, layer: &Layer, prop: &Property, result: std::result::Result<T, String>) -> std::result::Result<T, String> {
         if let Err(message) = &result {
             let mut found = self.found.lock().unwrap_or_else(PoisonError::into_inner);
-            if found.len() < RECORDED_MAX && !found.iter().any(|e| e.comp == ctx.comp_id.0 && e.layer == layer.id.0 && e.prop == prop.uid) {
+            if found.seen.insert((ctx.comp_id.0, layer.id.0, prop.uid)) {
                 let index = ctx.comp.layers.iter().position(|l| l.id == layer.id).unwrap_or(0);
-                found.push(error_of(ctx.comp_id, index, layer, prop, message.clone(), false));
+                found.list.push(error_of(ctx.comp_id, index, layer, prop, message.clone(), false));
             }
         }
         result
