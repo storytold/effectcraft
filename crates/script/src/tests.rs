@@ -1760,6 +1760,31 @@ fn a_per_key_method_in_another_comp_changes_only_its_key_and_keeps_both_selectio
     assert_eq!(&v[12..], &[json!(false), json!(true)], "C's key selection kept, the target key not added: {v:?}");
 }
 
+/// A stored key is edited by its place, not through a time that must convert to comp time: on a
+/// layer stretched to 9900 % the key at 100 000 s has no comp time in range, and it is still
+/// eased, re-interpolated and removed by the per-key methods.
+#[test]
+fn per_key_methods_edit_a_stored_key_whose_comp_time_is_out_of_range() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var c = app.project.items.addComp("R", 100, 100, 1, 5, 25);
+        var l = c.layers.addNull();
+        var p = l.transform.opacity;
+        p.setValuesAtTimes([0, 1, 100000], [0, 50, 100]);
+        l.stretch = 9900;
+        var hold = KeyframeInterpolationType.HOLD;
+        p.setInterpolationTypeAtKey(3, hold, hold);
+        var out = [p.numKeys, p.keyInInterpolationType(3) == hold, p.keyOutInterpolationType(3) == hold, p.keyOutInterpolationType(1) == hold];
+        p.removeKey(3);
+        out.push(p.numKeys);
+        out;
+        "#,
+    );
+    assert_eq!(o.result, json!([3, true, true, false, 2]));
+}
+
 /// #808: sourcePointToComp and compPointToSource follow the layer's transform.
 #[test]
 fn source_point_conversions_follow_the_layer_transform() {

@@ -186,3 +186,32 @@ fn naming_a_key_with_roving_keeps_an_unnamed_selected_key_selected_at_its_new_ti
     assert_eq!(selected.len(), 1);
     assert_eq!(selected[0].time, after[1].time, "the selection follows the retimed key");
 }
+
+#[test]
+fn a_stored_key_is_named_by_index_even_where_its_comp_time_is_out_of_range() {
+    let mut s = Session::default();
+    let comp =
+        s.execute_checked("comp.new", json!({"name": "A", "width": 64, "height": 64, "frameRate": 30, "duration": 5})).unwrap()["comp"].as_u64().unwrap();
+    let layer = s.execute_checked("layer.newSolid", json!({"name": "Box", "color": "#fff"})).unwrap()["layer"].as_u64().unwrap();
+    for (t, v) in [(0.0, 0), (1.0, 50), (100_000.0, 100)] {
+        s.execute_checked("prop.addKey", json!({"layer": layer, "path": PATH, "time": t, "value": v})).unwrap();
+    }
+    // The stored key at 100 000 s now sits beyond the supported comp time range.
+    s.execute_checked("layer.timeStretch", json!({"layers": [layer], "percent": 9900})).unwrap();
+    let before = keys(&s, comp, layer);
+    assert_eq!(before.len(), 3);
+    let by_time = s.execute_checked("keys.delete", json!({"comp": comp, "keys": [key(layer, 100_000.0)]})).unwrap_err().to_string();
+    assert!(by_time.contains("converts outside"), "a time is still checked as comp time: {by_time}");
+    let at = |i: u64| json!([{"layer": layer, "path": PATH, "index": i}]);
+    s.execute_checked("keys.interpolation", json!({"comp": comp, "interpolation": "hold", "keys": at(2)})).unwrap();
+    let held = keys(&s, comp, layer);
+    assert_eq!((held[2].in_interp, held[2].out_interp), (Interp::Hold, Interp::Hold));
+    assert_ne!(held[0].out_interp, Interp::Hold, "only the key by index changed");
+    // An index that is not a stored key, or given together with a time, refuses and changes nothing.
+    for bad in [json!({"layer": layer, "path": PATH, "index": 3}), json!({"layer": layer, "path": PATH, "index": 0, "time": 0})] {
+        assert!(s.execute_checked("keys.delete", json!({"comp": comp, "keys": [bad]})).is_err());
+        assert_eq!(keys(&s, comp, layer), held);
+    }
+    assert_eq!(s.execute_checked("keys.delete", json!({"comp": comp, "keys": at(2)})).unwrap(), json!(1));
+    assert_eq!(keys(&s, comp, layer), held[..2].to_vec());
+}

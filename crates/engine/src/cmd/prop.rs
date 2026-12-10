@@ -975,9 +975,10 @@ fn path_points(l: &Layer, uid: Uid, lt: Tick) -> Option<(Uid, usize)> {
 
 // ---------------------------------------------------------------- keyframes
 
-/// The keys of a `keys` list (`{layer, prop: uid | path, time}` each), read in `comp`. A layer is
-/// a layer of that comp only, and anything that matches nothing is an error rather than a silently
-/// smaller list. Each time snaps to the stored key nearest to it.
+/// The keys of a `keys` list (`{layer, prop: uid | path, time | index}` each), read in `comp`. A layer
+/// is a layer of that comp only, and anything that matches nothing is an error rather than a silently
+/// smaller list. Each time snaps to the stored key nearest to it; an `index` (0-based) is the stored
+/// key itself, for callers that hold the key and not a time (the script bridge).
 fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBase, cmd: &str) -> Result<Vec<KeyRef>> {
     let mut named = vec![];
     for k in keys {
@@ -991,9 +992,22 @@ fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBas
             _ => return Err(bad(cmd, format!("{k}: give `prop` (uid) or `path`"))),
         }
         .ok_or_else(|| bad(cmd, format!("{k}: no such property on layer {lv}")))?;
-        let t = key_time(ly, comp.frame_rate, k, "time", base, cmd, false)?.ok_or_else(|| bad(cmd, format!("{k}: missing `time`")))?;
-        // Snap to the stored key time.
-        let kt = pr.keys.iter().map(|k| k.time).min_by_key(|kt| (kt.0 - t.0).abs()).ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?;
+        let kt = match k.get("index") {
+            // A stored key by its place in the property: no time is read, so no conversion between
+            // layer and comp time can refuse a key that exists.
+            Some(index) => {
+                if k.get("time").is_some() {
+                    return Err(bad(cmd, format!("{k}: give `time` or `index`, not both")));
+                }
+                let i = index.as_u64().and_then(|i| usize::try_from(i).ok()).ok_or_else(|| bad(cmd, format!("{k}: `index` must be a 0-based key number")))?;
+                pr.keys.get(i).map(|key| key.time).ok_or_else(|| bad(cmd, format!("{k}: `{}` has no key {i}", pr.name)))?
+            }
+            None => {
+                let t = key_time(ly, comp.frame_rate, k, "time", base, cmd, false)?.ok_or_else(|| bad(cmd, format!("{k}: missing `time`")))?;
+                // Snap to the stored key time.
+                pr.keys.iter().map(|k| k.time).min_by_key(|kt| (kt.0 - t.0).abs()).ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?
+            }
+        };
         named.push(KeyRef { layer: l, prop: pr.uid, time: kt });
     }
     Ok(named)
@@ -1730,7 +1744,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Keyframes",
             [],
             None,
-            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does), comp? (only the active composition)}",
+            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default) | index (0-based stored key, instead of time)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does), comp? (only the active composition)}",
             has_comp,
             select_keys
         ),
@@ -1740,7 +1754,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Keyframes",
             [],
             None,
-            "{keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
+            "{keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             delete_keys
         ),
@@ -1757,7 +1771,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Interpolation...",
             ["Animation"],
             Some("Cmd+Alt+K"),
-            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?, keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
+            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?, keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             interpolation
         ),
@@ -1766,7 +1780,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Velocity...",
             ["Animation"],
             Some("Cmd+Shift+K"),
-            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?, keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
+            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?, keys?: [{layer, prop: uid | path (or `path`), time | index (0-based stored key, instead of time)}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             velocity
         ),

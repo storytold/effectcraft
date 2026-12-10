@@ -382,6 +382,8 @@ build real projects through these interfaces; they are worked examples of everyt
   `keys.select`'s form, and the composition they are in: `keys.delete {"comp":"Intro","keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`
   acts on those keys of that composition (the active one when `comp` is left out) and leaves the
   active composition and every key selection as they were, except that a deleted key is no longer selected. A key
+  entry gives `time` (snapped to the nearest stored key, read in `timeBase`) or `index` (the 0-based place of the stored key in its
+  property, with no time conversion; both is refused). A key
   that matches nothing refuses the whole call. `keys.select` only selects in the active composition and refuses a
   `comp` that names another.
 * **Gradients**: `set_property {"path":"contents/gfill/colors","value":["#0080ff","#ffff00"]}` or
