@@ -1,7 +1,8 @@
 // ---------------------------------------------------------------- colour management (fx_lut.rs)
 //
-// A colour program in `data`: opcodes with their arguments, ending in 0, then LUT tables
-// (layout in fx_lut.rs::push_lut). Every step mirrors effects::ocio / effects::utility.
+// A colour program in `data`: opcodes with their arguments, ending in 0. LUT and shaper
+// offsets address a separate buffer so tables can stay resident across dispatches.
+@group(1) @binding(0) var<storage, read> lut_tables: array<f32>;
 
 fn fxl_d3(i: u32) -> vec3<f32> {
     return vec3<f32>(data[i], data[i + 1u], data[i + 2u]);
@@ -9,20 +10,24 @@ fn fxl_d3(i: u32) -> vec3<f32> {
 
 // ---- LUTs (utility::Lut)
 
+fn fxl_table3(i: u32) -> vec3<f32> {
+    return vec3<f32>(lut_tables[i], lut_tables[i + 1u], lut_tables[i + 2u]);
+}
+
 fn fxl_lut_norm(o: u32, c: vec3<f32>) -> vec3<f32> {
-    let dmin = fxl_d3(o + 2u);
-    let dmax = fxl_d3(o + 5u);
+    let dmin = fxl_table3(o + 2u);
+    let dmax = fxl_table3(o + 5u);
     return clamp((c - dmin) / max(dmax - dmin, vec3<f32>(1e-9)), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn fxl_lut_3d(base: u32, n: u32, r: u32, g: u32, b: u32) -> vec3<f32> {
-    return fxl_d3(base + (r + g * n + b * n * n) * 3u);
+    return fxl_table3(base + (r + g * n + b * n * n) * 3u);
 }
 
 // Lut::apply_interp: 0 nearest, 1 trilinear, otherwise tetrahedral (1D tables linear unless 0).
 fn fxl_lut_apply(o: u32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
-    let n1 = u32(data[o]);
-    let n3 = u32(data[o + 1u]);
+    let n1 = u32(lut_tables[o]);
+    let n3 = u32(lut_tables[o + 1u]);
     let b1 = o + 8u;
     let b3 = b1 + n1 * 3u;
     var c = c0;
@@ -31,12 +36,12 @@ fn fxl_lut_apply(o: u32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
         for (var i = 0u; i < 3u; i++) {
             let x = t[i] * f32(n1 - 1u);
             if (interp == 0u) {
-                c[i] = data[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
+                c[i] = lut_tables[b1 + min(u32(round_away(x)), n1 - 1u) * 3u + i];
             } else {
                 let i0 = min(u32(floor(x)), n1 - 2u);
                 let f = x - f32(i0);
-                let a = data[b1 + i0 * 3u + i];
-                let b = data[b1 + (i0 + 1u) * 3u + i];
+                let a = lut_tables[b1 + i0 * 3u + i];
+                let b = lut_tables[b1 + (i0 + 1u) * 3u + i];
                 c[i] = a + (b - a) * f;
             }
         }
@@ -142,7 +147,7 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
     for (var step = 0u; step < fxl_search_steps(); step++) {
         if (lo < hi) {
             let mid = lo + (hi - lo) / 2u;
-            if (data[at + mid * 2u + kx] < x) {
+            if (lut_tables[at + mid * 2u + kx] < x) {
                 lo = mid + 1u;
             } else {
                 hi = mid;
@@ -150,10 +155,10 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
         }
     }
     let i = clamp(lo, 1u, n - 1u);
-    let ax = data[at + (i - 1u) * 2u + kx];
-    let ay = data[at + (i - 1u) * 2u + ky];
-    let bx = data[at + i * 2u + kx];
-    let by = data[at + i * 2u + ky];
+    let ax = lut_tables[at + (i - 1u) * 2u + kx];
+    let ay = lut_tables[at + (i - 1u) * 2u + ky];
+    let bx = lut_tables[at + i * 2u + kx];
+    let by = lut_tables[at + i * 2u + ky];
     let t = clamp((x - ax) / max(bx - ax, 1e-12), 0.0, 1.0);
     return ay + (by - ay) * t;
 }
@@ -162,9 +167,9 @@ fn fxl_shape(at: u32, n: u32, x: f32, flip: bool) -> f32 {
 fn fxl_shaper_at(s: u32, k: u32) -> vec2<u32> {
     var at = s + 3u;
     for (var j = 0u; j < k; j++) {
-        at += u32(data[s + j]) * 2u;
+        at += u32(lut_tables[s + j]) * 2u;
     }
-    return vec2<u32>(at, u32(data[s + k]));
+    return vec2<u32>(at, u32(lut_tables[s + k]));
 }
 
 // Evaluate independent shaper channels without dynamically writing vector lanes.
@@ -192,9 +197,9 @@ fn fxl_file_fwd(o: u32, sh: i32, c0: vec3<f32>, interp: u32) -> vec3<f32> {
 
 // The inverse of a 1D table channel (ocio::FileXform::apply: points (table, domain)).
 fn fxl_inv_1d(o: u32, i: u32, y: f32) -> f32 {
-    let n = u32(data[o]);
-    let dmin = data[o + 2u + i];
-    let dmax = data[o + 5u + i];
+    let n = u32(lut_tables[o]);
+    let dmin = lut_tables[o + 2u + i];
+    let dmax = lut_tables[o + 5u + i];
     let b1 = o + 8u;
     // partition_point over the table's values.
     var lo = 0u;
@@ -205,7 +210,7 @@ fn fxl_inv_1d(o: u32, i: u32, y: f32) -> f32 {
     for (var step = 0u; step < fxl_search_steps(); step++) {
         if (lo < hi) {
             let mid = lo + (hi - lo) / 2u;
-            if (data[b1 + mid * 3u + i] < y) {
+            if (lut_tables[b1 + mid * 3u + i] < y) {
                 lo = mid + 1u;
             } else {
                 hi = mid;
@@ -213,8 +218,8 @@ fn fxl_inv_1d(o: u32, i: u32, y: f32) -> f32 {
         }
     }
     let k = clamp(lo, 1u, n - 1u);
-    let ax = data[b1 + (k - 1u) * 3u + i];
-    let bx = data[b1 + k * 3u + i];
+    let ax = lut_tables[b1 + (k - 1u) * 3u + i];
+    let bx = lut_tables[b1 + k * 3u + i];
     let ay = dmin + (dmax - dmin) * f32(k - 1u) / f32(n - 1u);
     let by = dmin + (dmax - dmin) * f32(k) / f32(n - 1u);
     let t = clamp((y - ax) / max(bx - ax, 1e-12), 0.0, 1.0);
@@ -225,8 +230,8 @@ fn fxl_file(o: u32, sh: i32, c: vec3<f32>, interp: u32, inverse: bool) -> vec3<f
     if (!inverse) {
         return fxl_file_fwd(o, sh, c, interp);
     }
-    let n1 = u32(data[o]);
-    let n3 = u32(data[o + 1u]);
+    let n1 = u32(lut_tables[o]);
+    let n3 = u32(lut_tables[o + 1u]);
     if (n3 == 0u) {
         var x = c;
         if (n1 > 1u) {

@@ -176,3 +176,33 @@ fn text_effects() {
         ],
     );
 }
+
+/// #4368: Paint Beads' Wobble, Light and Shading controls are drawn on the CPU only: away from
+/// their defaults the GPU hands the effect to the CPU; at the defaults it keeps it.
+#[test]
+fn paint_beads_new_controls_render_on_the_cpu() {
+    let Some(g) = crate::tests::gpu() else { return };
+    let spec = effectcraft_effects::find("ec.generate.ccgluegun").unwrap();
+    let size = [70.0, 44.0];
+    let gpu_runs = |vals: &[(&str, Value)]| {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (k, v) in vals {
+            assert!(params.values.contains_key(*k), "no {k}");
+            params.values.insert(k.to_string(), v.clone());
+        }
+        let ctx = effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 11, adjustment: false, env: Default::default() };
+        let buf = effectcraft_effects::Buf { img: crate::tests::pattern(7, 70, 44), offset: [0.0, 0.0], scale: 1.0 };
+        effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx }], &buf, None).is_some()
+    };
+    assert!(gpu_runs(&[]));
+    for vals in [
+        vec![("light/lightIntensity", n(0.0))],
+        vec![("wobbleWidth", n(8.0))],
+        vec![("light/lightType", e(1))],
+        vec![("light/lightPosition", Value::Vec2([5.0, 5.0]))],
+        vec![("shading/metal", n(100.0))],
+    ] {
+        assert!(!gpu_runs(&vals), "{vals:?} stays on the CPU");
+    }
+}

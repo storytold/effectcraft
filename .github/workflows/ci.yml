@@ -1,27 +1,308 @@
 name: CI
 
-# Quality gates for every push to main and every pull request (`cargo xtask ci`), through the
-# suite's shared gate workflow in craft-common-actions.
+# Quality gates through the suite's shared gate workflow in craft-common-actions: every push to
+# main runs `cargo xtask ci`, its tests on six shards; a pull request runs `cargo xtask ci --affected`,
+# its tests on four shards when it changes a library crate and on one leg otherwise, unless it is
+# labelled `full-ci` or changes a workspace-wide input, which runs the sharded full gate. Every night the gate runs a cold build: the safety net for the workspace crates it
+# keeps between runs (`cache-workspace-crates`), and a fresh start for that cache entry.
 on:
   push:
     branches: [main]
+  schedule:
+    - cron: "23 4 * * *"
+  # `ready_for_review` re-runs a draft's gate when it is marked ready. `labeled` / `unlabeled` so
+  # adding or removing a label the gate reads starts a run that sees the change: `full-ci` (the full
+  # gate), `test-budget` (accepts a test-budget rise), `bug` and `red-check-exempt` (red-check,
+  # below). Any other label (a bot's) runs nothing and, through the concurrency group below, never
+  # cancels the real gate. A title edited to `fix:` takes effect on the next push.
   pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, labeled, unlabeled]
   workflow_dispatch:
 
 permissions:
   contents: read
 
-# A newer push to a PR branch cancels its older run; every push to main runs to the end.
+# A newer push to a PR branch cancels its older run; every push to main runs to the end. A change
+# of another label gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  group: ci-${{ github.event_name == 'pull_request' && (!contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name)) && github.ref || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # Whether this run is a full gate. Pushes to main, the nightly run and manual runs always are; a
+  # pull request is when it carries `full-ci` or changes a workspace-wide input: the paths for which
+  # `cargo xtask ci --affected` falls back to the full CI (`FULL_CI_PATHS` in xtask/src/affected.rs),
+  # and every workspace member's manifest, whose feature and dependency edits unify across the
+  # workspace. xtask's test `ci_full_gate_paths_match_full_ci_paths` keeps this list the same.
+  full-gate:
+    # A change of a label the gate does not read skips the run (the gate follows this job).
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
+    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
+    with:
+      label: full-ci
+      paths: |
+        Cargo.toml
+        Cargo.lock
+        rust-toolchain
+        rust-toolchain.toml
+        clippy.toml
+        .config/nextest.toml
+        .github/workflows/ci.yml
+        .cargo/*
+        xtask/*
+        crates/*/Cargo.toml
+        apps/*/Cargo.toml
+
+  # Whether a pull request's affected tests are many. A change to any library crate reaches the
+  # engine and ui-egui through their dependents: `cargo xtask ci --affected` selects 8-29 crates
+  # with 3,500-6,800 tests (~1,000-1,350 CPU-s, 4-6 min on one 4-vCPU leg). A change only to
+  # `apps/` selects that one app (15-180 tests), and docs select none.
+  many-tests:
+    if: ${{ !contains(fromJSON('["labeled","unlabeled"]'), github.event.action) || contains(fromJSON('["full-ci","test-budget","bug","red-check-exempt"]'), github.event.label.name) }}
+    uses: storytold/craft-common-actions/.github/workflows/changed-paths.yml@main
+    with:
+      paths: crates/*
+
   gate:
+    needs: [full-gate, many-tests]
+    # A failed check still runs the gate, sharded (below); a skipped one (a label the gate does not
+    # read) skips it.
+    if: ${{ !cancelled() && needs.full-gate.result != 'skipped' }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
+      # The `lint (<os>)` leg runs the checks that build no tests (`cargo xtask ci --lint`: fmt, clippy,
+      # pdf-deps, lock-patches, layers, assets, wasm); on pull requests only for the crates the change can
+      # affect (docs/testing.md, "Affected-only CI"); merge-train cars (`integration-*`) run the full lint.
+      #
+      # A pull request that changes no library crate runs the tests of the crates its change can affect
+      # on one `gate` leg (`command`), against the base parent of the PR's merge commit.
+      command: >-
+        git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1
+      #
+      # Other runs split the same tests over `test <k>/<N>` legs: six for a full gate (and for AutoCraft's
+      # merge-train cars, `integration-*` branches, which run everything: docs/ci-runbook.md), four for a pull
+      # request that changes a library crate (~900-1,700 tests and ~250-340 CPU-s a leg; single ui-egui
+      # tests of 50-77 s bound what more legs would gain). Each leg restores the rolling workspace
+      # cache, builds the whole test set (only what the change reaches) and runs its share
+      # (`cargo xtask ci --tests --shard K/N`, docs/testing.md): nextest splits its tests (the affected
+      # packages' on a pull request) by name hash, and when the effectcraft-gpu library suite runs, the
+      # last leg runs it in one process with the translation report and the doctests; otherwise every
+      # leg runs a nextest share and the last also the rest. `gate (<os>)` passes only when every leg
+      # did. Shard 1 saves the cache on main, with the build units xtask records (CRAFT_CACHE_UNITS).
+      # The shards set EFFECTCRAFT_REQUIRE_GPU=1 (unless the job sets it), so a lost GPU adapter fails
+      # the GPU tests instead of skipping them.
+      test-shards: >-
+        ${{ (github.event_name != 'pull_request' || startsWith(github.head_ref, 'integration-')
+        || needs.full-gate.outputs.matched != 'false') && 6
+        || needs.many-tests.outputs.matched != 'false' && 4 || 0 }}
+      shard-command: >-
+        export EFFECTCRAFT_REQUIRE_GPU="${EFFECTCRAFT_REQUIRE_GPU:-1}" &&
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --tests --base HEAD^1 --shard "$GATE_SHARD/$GATE_SHARDS"'
+        || 'cargo xtask ci --tests --shard "$GATE_SHARD/$GATE_SHARDS"' }}
+      lint-command: >-
+        ${{ (github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'full-ci') && !startsWith(github.head_ref, 'integration-'))
+        && 'git fetch --no-tags --quiet --depth=2 origin "$GITHUB_SHA" && cargo xtask ci --affected --lint --base HEAD^1'
+        || 'cargo xtask ci --lint' }}
+      # `dev-strip` sets CARGO_PROFILE_TEST_DEBUG=0 and CARGO_PROFILE_TEST_STRIP=symbols, so the
+      # test binaries carry no debug info and no symbols, as vectorcraft's and photocraft's do.
+      # `dev-debug: "0"` sets CARGO_PROFILE_DEV_DEBUG=0, so the workspace crates built in the dev
+      # profile lose Cargo.toml's `line-tables-only` too. The build directory drops from 14 to 6.6 GB
+      # and the rolling cache entry below is about 2.25 GB. A failing test still names its file and line;
+      # backtrace frames lose their names. Local builds keep Cargo.toml's line tables.
+      dev-strip: true
+      dev-debug: "0"
+      # The dependency cache also keeps the compiled workspace crates and their library and binary
+      # test executables, so a pull request rebuilds only the crates its changes reach. Each main
+      # run saves a rolling entry of its own, every run restores the newest one, and
+      # cache-prune.yml deletes the one it replaced. The nightly run restores nothing and builds
+      # everything from source.
+      cache-workspace-crates: true
+      # Caps the build units that entry keeps at 4.5 GB on disk before compression (default 15):
+      # over it, the saving leg drops recorded test executables, largest first, and keeps every
+      # library and build script, so the entry shrinks from about 2.25 GB to about 1.6 GB of the
+      # repository's 10 GB Actions cache. A pull request relinks the dropped test binaries (about
+      # 20-45 s with rust-lld). It takes effect once xtask records the build units (#4515); until then
+      # actions/cache-trim logs `no unit record` and trims nothing.
+      cache-max-size: "4.5"
+      cold-build: ${{ github.event_name == 'schedule' }}
       packages: >-
         pkg-config libxkbcommon-dev libwayland-dev libx11-dev libxcb1-dev libxcursor-dev
         libxrandr-dev libxi-dev libfontconfig1-dev libfreetype-dev mesa-vulkan-drivers
         libgl1-mesa-dev libasound2-dev
+      # The After Effects corpus (docs/testing.md), fetched and checked against corpus.lock, then
+      # cached under that pin. Required: a test whose project is missing fails instead of skipping.
+      setup-command: cargo xtask aep-corpus && echo "EFFECTCRAFT_AEP_FIXTURES=$PWD/corpus/aep" >> "$GITHUB_ENV"
+      cache-paths: corpus/aep
+      cache-key: aep-corpus
+      cache-key-files: crates/aep/tests/fixtures/corpus.lock
+      # Pull requests and train cars retry a failing test once (nextest profile `ci-retry`, which also
+      # writes JUnit); the `flaky-report` job below records every test that passed only on its retry.
+      # Main, the nightly run and manual runs keep the default profile: no retries.
+      env: |
+        EFFECTCRAFT_AEP_FIXTURES_REQUIRED=1
+        ${{ github.event_name == 'pull_request' && 'NEXTEST_PROFILE=ci-retry' || '' }}
+      # A maintainer's `test-budget` label accepts a rise of the test budget (docs/testing.md, "Test
+      # budget"); the check runs on Linux legs only.
+      #
+      # A bug fix's new or changed tests must fail without it (AGENTS.md rule 29). On a pull request
+      # labelled `bug` or titled `fix(…)`/`fix:`/`fix!:`, `cargo xtask ci --affected` runs
+      # `cargo xtask red-check` against the same base after the tests, on the unsharded leg or test
+      # leg 1 (docs/testing.md, "A bug fix's test fails without the fix"). Only "not proven" (every
+      # new test passes without the fix, or there is none) fails the gate; "inconclusive" (the tests
+      # need the fix to build, or some did not run) and a check that could not run pass with a
+      # warning for a reviewer. The number of new tests it proves goes to the budget, which accepts
+      # a count rise of exactly that many. A maintainer adds `red-check-exempt` to a fix whose test
+      # cannot fail on the base (a race forced N/N, a fix proven another way). A run with the
+      # `full-ci` label does not run it.
+      linux-env: |
+        TEST_BUDGET_ACCEPT=${{ contains(github.event.pull_request.labels.*.name, 'test-budget') }}
+        RED_CHECK=${{ (contains(github.event.pull_request.labels.*.name, 'bug') || startsWith(github.event.pull_request.title, 'fix(') || startsWith(github.event.pull_request.title, 'fix:') || startsWith(github.event.pull_request.title, 'fix!:')) && !contains(github.event.pull_request.labels.*.name, 'red-check-exempt') }}
+      # The unsharded test leg's JUnit, uploaded only when the leg passes (gate.yml); the fallback file
+      # keeps a leg whose change selects no tests from failing on an empty upload. One name per attempt,
+      # so a re-run does not collide with the first attempt's artifact.
+      artifact-name: ${{ github.event_name == 'pull_request' && format('nextest-junit-{0}', github.run_attempt) || '' }}
+      artifact-path: |
+        target/nextest/ci-retry/junit.xml
+        .config/nextest.toml
+
+  # The one check to read: green only when every leg of the gate passed or skipped on purpose (a
+  # Markdown-only change skips the test legs inside gate.yml, and the call still reports success); a
+  # failed or cancelled leg in a gate that ran reads red. No ruleset requires it (docs/ci-runbook.md).
+  # It does not run when the run was cancelled or the whole gate call was cancelled or skipped: on main,
+  # gate.yml's `main CI turn` cancels a run that a newer push supersedes, and a red check there would
+  # make the run conclude `failure` (failure-issue.yml then opens an issue) instead of `cancelled`; a
+  # gate skipped by a job-level `if` (such as a label guard) has nothing to report.
+  required:
+    name: ci / required
+    needs: [gate]
+    if: ${{ !cancelled() && needs.gate.result != 'cancelled' && needs.gate.result != 'skipped' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: The gate passed
+        env:
+          GATE: ${{ needs.gate.result }}
+        run: |
+          echo "gate: $GATE"
+          if [ "$GATE" != success ]; then
+            echo "::error::the gate's result is '$GATE', not 'success'"
+            exit 1
+          fi
+
+  # Records the tests that passed only on a retry: nextest's one retry on pull requests and cars
+  # (`FLAKY` in the gate logs and `flakyFailure` in the JUnit), and, on a re-run attempt (AutoCraft or a
+  # person re-running failed jobs), the tests of a gate leg that failed before and passes now. Each
+  # test gets one open `flaky: <binary> <test>` issue (label `ci-failure`) with a comment per retry-pass.
+  # It never fails: AutoCraft reads every failed check on a car, and a report must not eject one.
+  flaky-report:
+    needs: [gate]
+    # Not when the gate was skipped (a label the gate does not read): there is nothing to record.
+    if: ${{ !cancelled() && needs.gate.result != 'skipped' && (github.event_name == 'pull_request' || github.run_attempt != '1') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ github.run_id }}
+      ATTEMPT: ${{ github.run_attempt }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}/attempts/${{ github.run_attempt }}
+      WHERE: ${{ github.event_name == 'pull_request' && format('#{0} ({1})', github.event.pull_request.number, github.head_ref) || github.ref_name }}
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@1d88384fd173af6ecb012dfd0264a306b711241a # v2.22.4
+        with:
+          egress-policy: audit
+      - name: Download the JUnit
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: nextest-junit-${{ github.run_attempt }}-*
+          path: junit
+
+      - name: Find the tests that passed on a retry
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          api="repos/$GH_REPO/actions"
+          # The `<binary>\t<test>` of nextest's status lines `<STATUS> [ 1.2s] (3/9) <binary> <test>` whose
+          # status matches $1, read from a job log without its timestamps and colours.
+          tests() {
+            perl -ne 'BEGIN { $re = shift } s/^\d{4}-\d\d-\d\dT[\d:.]+Z //; s/\e\[[\d;]*m//g;
+              print "$+{bin}\t$+{test}\n" if /^ *(?:$re) \[ *[\d.]+s\] (?:\([^)]*\) )?(?<bin>\S+) (?<test>\S+)/' "$1" | sort -u
+          }
+          # A job's log. Through curl: `gh api` refuses output with terminal escape sequences (nextest's colours).
+          joblog() { curl -fsSL -H "Authorization: Bearer $GH_TOKEN" "$GITHUB_API_URL/$api/jobs/$1/logs"; }
+          # Records, tab-separated: binary, test, leg, how.
+          : > flaky.tsv
+          gh api "$api/runs/$RUN_ID/attempts/$ATTEMPT/jobs" --paginate --jq '.jobs[] | select(.name | startswith("gate / ")) | select(.conclusion == "success" or .conclusion == "failure") | [.id, .name, .conclusion] | @tsv' > jobs.tsv
+          while IFS=$'\t' read -r id name _; do
+            joblog "$id" > log.txt || { echo "::warning::no log for $name"; continue; }
+            tests 'FLAKY \d+/\d+' < log.txt | awk -v leg="$name" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tnextest retry" }' >> flaky.tsv
+          done < jobs.tsv
+          find junit -name junit.xml -print0 2>/dev/null | xargs -0 -r python3 -I -c '
+          import sys, xml.etree.ElementTree as ET
+          for f in sys.argv[1:]:
+              for tc in ET.parse(f).iter("testcase"):
+                  if tc.find("flakyFailure") is not None:
+                      print("\t".join([tc.get("classname", ""), tc.get("name", ""), "JUnit", "nextest retry"]))
+          ' >> flaky.tsv
+          # A re-run attempt: gate legs that failed in the previous attempt and passed in this one.
+          if [ "$ATTEMPT" -gt 1 ]; then
+            gh api "$api/runs/$RUN_ID/attempts/$((ATTEMPT - 1))/jobs" --paginate --jq '.jobs[] | select(.name | startswith("gate / ")) | select(.conclusion == "failure") | [.id, .name] | @tsv' > failed.tsv
+            while IFS=$'\t' read -r id name; do
+              awk -F'\t' -v n="$name" '$2 == n && $3 == "success" { found = 1 } END { exit !found }' jobs.tsv || continue
+              joblog "$id" > log.txt || { echo "::warning::no log for $name (attempt $((ATTEMPT - 1)))"; continue; }
+              # Failed there, minus the tests nextest's own retry passed.
+              tests 'FLAKY \d+/\d+' < log.txt > passed.tsv
+              tests '(?:TRY \d+ )?(?:FAIL|TIMEOUT|SIG[A-Z]+|ABORT)' < log.txt | grep -vxF -f passed.tsv > failed-tests.tsv || true
+              if [ -s failed-tests.tsv ]; then
+                awk -v leg="$name" -v a="$ATTEMPT" -F'\t' '{ print $1 "\t" $2 "\t" leg "\tjob re-run (attempt " a ")" }' failed-tests.tsv >> flaky.tsv
+              else
+                printf -- '-\t%s\t%s\tjob re-run (attempt %s), no test named in the log\n' "$name" "$name" "$ATTEMPT" >> flaky.tsv
+              fi
+            done < failed.tsv
+          fi
+          sort -u -t$'\t' -k1,2 flaky.tsv -o flaky.tsv
+          {
+            echo "### Tests that passed on a retry"
+            if [ -s flaky.tsv ]; then
+              echo "| Binary | Test | Leg | How |"
+              echo "|---|---|---|---|"
+              awk -F'\t' -v t='`' '{ printf "| %s%s%s | %s%s%s | %s | %s |\n", t, $1, t, t, $2, t, $3, $4 }' flaky.tsv
+            else
+              echo "None."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat flaky.tsv
+
+      # Fork pull requests get a read-only token, so they only write the summary.
+      - name: Open or update a flaky issue per test
+        if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+        continue-on-error: true
+        run: |
+          set -uo pipefail
+          [ -s flaky.tsv ] || exit 0
+          gh issue list --state open --label ci-failure --limit 500 --json number,title > open.json || echo '[]' > open.json
+          # At most 20 issues a run, so a broken runner cannot flood the tracker.
+          grep -v '^-' flaky.tsv | head -n 20 | while IFS=$'\t' read -r bin test leg how; do
+            title="flaky: $bin $test"
+            number=$(jq -r --arg t "$title" 'map(select(.title == $t))[0].number // empty' open.json)
+            body=$(printf "Passed on a retry (%s) in %s, leg \`%s\`: %s" "$how" "$WHERE" "$leg" "$RUN_URL")
+            if [ -n "$number" ]; then
+              gh issue comment "$number" --body "$body" || echo "::warning::could not comment on #$number"
+            else
+              intro=$(printf "\`%s\` in \`%s\` failed and then passed on a retry. The flaky-report job in ci.yml adds a comment here each time it happens again; close this issue once the race is fixed (docs/ci-runbook.md)." "$test" "$bin")
+              gh issue create --title "$title" --label ci-failure --body "$(printf '%s\n\n%s' "$intro" "$body")" \
+                || echo "::warning::could not open an issue for $bin $test"
+            fi
+          done

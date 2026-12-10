@@ -293,10 +293,10 @@ fn selection_seen_id() -> egui::Id {
     egui::Id::unique("proj-sel-seen")
 }
 
-/// The focused widget is one of the panel's rows, or nothing has keyboard focus: the panel's keys
+/// The focused widget is one of the panel's rows, or no widget has the keyboard: the panel's keys
 /// apply. Any other focused widget (a text field, a button reached with Tab) keeps them.
 fn keys_reach_rows(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    match ctx.memory(|m| m.focused()) {
+    match crate::framework::focused_widget(ctx) {
         None => app.ui.focused == crate::dock::PanelKind::Project,
         Some(f) => ctx.data(|d| d.get_temp::<ItemId>(focused_row_id())).is_some_and(|row| row_id(row) == f),
     }
@@ -330,7 +330,7 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
     {
         return None;
     }
-    let row_focused = ctx.memory(|m| m.focused()).is_some();
+    let row_focused = crate::framework::widget_has_keyboard(ctx);
     let mut moved = None;
     for (key, m) in keys {
         let (plain, shift) = (!m.any(), m.shift_only());
@@ -1657,6 +1657,7 @@ mod tests {
         let long = p.add_item("A rather long composition name for the list", Label::Aqua, Some(folder), ItemKind::Folder);
         let app = EffectcraftApp::new(s);
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut fit = (0.0, 0.0);
         ctx.run_ui(Default::default(), |ui| {
             let painter = ui.painter();
@@ -1725,51 +1726,6 @@ mod tests {
             sort_items(&mut rows, "size", desc);
             assert_eq!(rows.iter().map(|item| item.id).collect::<Vec<_>>(), [id]);
         }
-    }
-
-    #[test]
-    #[ignore = "filesystem benchmark; run with --ignored --nocapture"]
-    fn size_sort_benchmark() {
-        let files = SizeFiles::new();
-        let mut project = Project::default();
-        for i in 0..1000 {
-            files.add(&mut project, &format!("Clip {i:04}"), Some((i * 137) % 1000 + 1));
-        }
-        let original = project.children(None);
-        for item in &original {
-            assert!(file_size(item).is_some());
-        }
-        let mut before_times = Vec::new();
-        let mut after_times = Vec::new();
-        let mut before_reads = 0;
-        let mut after_reads = 0;
-        for _ in 0..5 {
-            let mut before = original.clone();
-            before_reads = 0;
-            let start = std::time::Instant::now();
-            before.sort_by(|a, b| {
-                before_reads += 2;
-                file_size(a).cmp(&file_size(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            before_times.push(start.elapsed());
-            let mut after = original.clone();
-            after_reads = 0;
-            let start = std::time::Instant::now();
-            sort_by_size(&mut after, false, |item| {
-                after_reads += 1;
-                file_size(item)
-            });
-            after_times.push(start.elapsed());
-            assert_eq!(before.iter().map(|item| item.id).collect::<Vec<_>>(), after.iter().map(|item| item.id).collect::<Vec<_>>());
-            assert_eq!(after_reads, 1000);
-            assert!(before_reads > after_reads);
-        }
-        before_times.sort();
-        after_times.sort();
-        println!(
-            "1,000 footage files; warmed metadata; five paired sorts\nmetadata reads/sort: {before_reads} -> {after_reads}\nmedian sort time: {:?} -> {:?}",
-            before_times[2], after_times[2]
-        );
     }
 
     #[test]

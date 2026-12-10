@@ -10,9 +10,15 @@ default-run = "effectcraft"
 workspace = true
 
 [dependencies]
+craft-nightly = { workspace = true }
 effectcraft-engine = { workspace = true }
 effectcraft-host = { workspace = true }
 effectcraft-ui-egui = { workspace = true }
+# The agent settings file and the folder checks agent requests run under (`confine`).
+effectcraft-automation = { workspace = true }
+craft-control = { workspace = true, features = ["agents"] }
+# The `--control` channel's handshake (#2122), the agents channel's.
+craft-automation = { workspace = true }
 egui = { workspace = true }
 # `links`: links (Help menu, Discord, Settings) open in the system browser.
 eframe = { workspace = true, features = ["default_fonts", "wgpu", "accesskit", "clipboard", "links", "wayland", "x11"] }
@@ -26,6 +32,8 @@ pollster = { workspace = true }
 cpal = { workspace = true }
 log = { workspace = true }
 chrono = { workspace = true }
+# The launch-profile refusal and the nightly Windows identity (src/process_identity.rs).
+thiserror = { workspace = true }
 # MIT; safe process handles and target-only memory observation for the crash helper.
 sysinfo = { version = "=0.37.2", default-features = false, features = ["system"] }
 
@@ -60,3 +68,5 @@ fmv-macos-events = "=0.1.0"
 
 [target.'cfg(windows)'.dependencies]
 craft-update = { workspace = true }
+# SetCurrentProcessExplicitAppUserModelID: the Nightly window's own taskbar identity.
+winsafe = { version = "=0.0.29", default-features = false, features = ["user", "shell"] }

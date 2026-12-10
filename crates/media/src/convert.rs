@@ -38,6 +38,21 @@ impl AlphaOp {
     pub(crate) fn float_curve(self) -> FloatCurve {
         self.float
     }
+    /// A source sample, with float RGB encoded the same way as a floating-point image.
+    pub(crate) fn rgba(self, rgb: [f32; 3], alpha: f32, floating: bool, coverage: f32) -> Px {
+        let rgb = if floating && self.mode == AlphaMode::Premultiplied {
+            let inv = if alpha > 0.0 { 1.0 / alpha } else { 0.0 };
+            rgb.map(|v| self.float(v * inv) * alpha)
+        } else if floating {
+            rgb.map(|v| self.float(v))
+        } else {
+            rgb
+        };
+        let pixel = self.apply(rgb, alpha);
+        // Interpret the source against its original alpha and matte before applying the
+        // mask. Ignore Alpha deliberately ignores both source and mask coverage.
+        if self.mode == AlphaMode::Ignore { pixel } else { pixel.map(|v| v * coverage) }
+    }
     /// A linear float value as the compositor takes it.
     #[inline(always)]
     fn float(self, v: f32) -> f32 {
@@ -57,7 +72,13 @@ impl AlphaOp {
                 // premultiplied against a matte colour m: c = s·a + m·(1−a) → s·a = c − m·(1−a)
                 let k = 1.0 - a;
                 let m = self.matte;
-                [(c[0] - m[0] * k).max(0.0), (c[1] - m[1] * k).max(0.0), (c[2] - m[2] * k).max(0.0), a]
+                let unmatte = |value: f32, matte: f32| {
+                    let value = value - matte * k;
+                    // `max` may retain negative zero depending on the platform. Keep
+                    // clamped premultiplied samples bit-identical, including transparent RGB.
+                    if value > 0.0 { value } else { 0.0 }
+                };
+                [unmatte(c[0], m[0]), unmatte(c[1], m[1]), unmatte(c[2], m[2]), a]
             }
         }
     }
@@ -656,48 +677,5 @@ mod tests {
         }
         let wide = frame(PixelData::RgbaF32(Arc::new(vec![0.5; w * h * 4])));
         assert!(frame_to_rgba8(&wide, AlphaOp::new(AlphaMode::Straight, [0.0; 3])).is_none());
-    }
-
-    /// `cargo test -p effectcraft-media --lib bench -- --ignored --nocapture`
-    #[test]
-    #[ignore]
-    fn bench_convert_1080p() {
-        let (w, h) = (1920usize, 1080usize);
-        let f = VideoFrame {
-            width: w as u32,
-            height: h as u32,
-            data: PixelData::Yuv8 {
-                planes: [Arc::new((0..w * h).map(|i| (i % 251) as u8).collect()), Arc::new(vec![100; w * h / 4]), Arc::new(vec![150; w * h / 4])],
-                chroma: Chroma::C420,
-                alpha: None,
-            },
-            color: ColorInfo::REC709,
-            par: (1, 1),
-            pts: Tick::ZERO,
-        };
-        let op = AlphaOp::new(AlphaMode::Straight, [0.0; 3]);
-        for _ in 0..3 {
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(Image::new(1920, 1080));
-            }
-            eprintln!("alloc {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image(&f, op));
-            }
-            eprintln!("convert {:?}", t.elapsed() / 20);
-            let mut keep = Vec::new();
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                keep.push(frame_to_image(&f, op));
-            }
-            eprintln!("convert into fresh memory {:?}", t.elapsed() / 20);
-            let t = std::time::Instant::now();
-            for _ in 0..20 {
-                std::hint::black_box(frame_to_image_scaled(&f, 640, 360));
-            }
-            eprintln!("convert at a third {:?}", t.elapsed() / 20);
-        }
     }
 }
