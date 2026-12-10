@@ -1784,7 +1784,7 @@ FootageSource.prototype = {
   // Interpret Footage ▸ Loop: how many times the footage plays in a row.
   set loop(v) {
     v = __num(v, "loop");
-    if (v < 1) throw __err("loop must be 1 or more");
+    if (!Number.isFinite(v) || v < 1) throw __err("loop must be 1 or more");
     __call("file.interpretFootage", { items: [this.__item.__id], loop: v });
   },
   get hasAlpha() { return false; },
