@@ -177,7 +177,7 @@ See [MCP conventions](mcp.md) for core tools, resources, strict arguments, and r
 | `add_effect {layer, effect, values?, comp?}` | Apply an effect and set its parameters in one call and one undo step (a failing value leaves nothing applied); returns the instance path (`effects/#n`) and its parameter paths. |
 | `render_frame {comp?, time? \| times?, columns?, labels?, max_side?, path?, inline?, transparent?}` | Returns a PNG image of a frame; `transparent: true` keeps the alpha (as an RGB + Alpha render writes it) instead of compositing over the comp background. `times` (1 to 64 comp seconds, not with `time`) returns one contact-sheet PNG instead, the frames tiled row by row in the order given: `columns` sets the grid width (default near-square), `max_side` applies to each cell (default 320; a sheet is at most 7680 pixels on a side), `labels` (default true) draws each cell's time. The metadata gives `comp`, `times`, `columns`, `rows`, `cellWidth`, `cellHeight`, `width` and `height`. `path` writes the sheet in a headless session; bridged, a sheet comes back inline only. |
 | `open_project {path \| demo \| new}` / `save_project {path?}` | Open and save files. |
-| `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
+| `undo {steps?, expect?}` / `redo {steps?, expect?}` | History. `steps` (default 1) are taken as one engine command (`edit.undo` / `edit.redo` with `steps`), so no edit by the window or another controller can fall between two of them; the answer is `{steps, undoStack}`, `steps` being how many were done (fewer than asked when the history runs out). `expect` is a state id from `history`: the call refuses, changing nothing, when that state is not the current one (see History below). |
 | `history {goto?, expect?}` | The branching undo history (History panel): every state with its index, id, label, branch depth and whether it's current; `goto` (an index or id) jumps to any state, on any branch, without losing the others; `expect` (a state id) makes the jump refuse, changing nothing, unless that state is the current one. |
 | `script_ui {action?, window?, widget?, value?, result?}` | Drive ScriptUI windows that scripts opened: `list` (default) the open windows, `get` a window's control tree, `click` a button / checkbox / radio button, `set` text, a slider or a list item, `close` a window (`result`: what a dialog's `show()` returns, default 2 = Cancel). |
 | `batch {steps: [{command, params}], label?, atomic?}` | Several commands in one call and one undo step (`engine.batch`); `"$N.key"` in a param is step N's result (`"$1.layer"`). A failing step rolls the batch back and names the step. |
@@ -467,8 +467,12 @@ build real projects through these interfaces; they are worked examples of everyt
   another controller may act on the same session, name the state you expect to leave:
   `undo {"expect": id}`, `redo {"expect": id}` and `history {"goto": …, "expect": id}` (engine
   commands `edit.undo`, `edit.redo`, `edit.history`, `edit.history.goto`) refuse with a bad-params
-  error naming both ids, changing nothing, when `id` is not the current state; `steps` checks it
-  once, against the state before the first step. A command that changes
+  error naming both ids, changing nothing, when `id` is not the current state. `steps` checks it
+  once, against the state before the first step, and `undo` / `redo` run all their steps inside
+  that one command (one `engine.execute`, also over the GUI bridge), so the guard covers the whole
+  call: it either takes every step it can or refuses before the first; there is no partial result
+  from a mismatch. Without enough history the steps stop early and the answer's `steps` counts
+  those done. A command that changes
   nothing (a value set to what it already is) records no undo step. `get_state` reports `dirty`
   (unsaved changes); it follows undo, so undoing back to the saved state clears it.
 * **Unsaved changes**: commands run through MCP / `engine.execute` never ask to save. In the

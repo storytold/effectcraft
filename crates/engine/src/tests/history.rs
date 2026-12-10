@@ -350,6 +350,55 @@ fn expect_refuses_when_the_named_state_is_not_current() {
     assert_eq!(current_id(&mut s), b);
 }
 
+/// `steps` takes several edits back (or puts them back) in one command, so no other controller's
+/// edit can come between two of them. `expect` is checked once, against the state before the
+/// first step: a wrong id refuses the whole call, and an edit made since the id was read moves the
+/// current state away from it. When the history runs out the answer counts the steps taken.
+#[test]
+fn guarded_multi_step_undo_and_redo_run_as_one_command() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "M", "width": 64, "height": 64, "duration": 2})).unwrap();
+    solid(&mut s, "A");
+    let a = current_id(&mut s);
+    solid(&mut s, "B");
+    solid(&mut s, "C");
+    let c = current_id(&mut s);
+
+    // A wrong id refuses all steps, not only the first.
+    refusal(&mut s, "edit.undo", json!({"steps": 2, "expect": a}), &a, &c);
+    assert_eq!(names(&s), ["C", "B", "A"]);
+    // The right one takes both back, and the call says how many.
+    let r = s.execute_checked("edit.undo", json!({"steps": 2, "expect": c})).unwrap();
+    assert_eq!((r["steps"].as_u64(), r["undone"].as_str()), (Some(2), Some("New Solid")), "{r}");
+    assert_eq!(names(&s), ["A"]);
+    assert_eq!(current_id(&mut s), a);
+    // The id read before is stale now, for redo as well.
+    refusal(&mut s, "edit.redo", json!({"steps": 2, "expect": c}), &c, &a);
+
+    // Another controller edits after this one read `a`: its guarded call is refused and the other
+    // edit stays.
+    solid(&mut s, "D");
+    let d = current_id(&mut s);
+    refusal(&mut s, "edit.undo", json!({"steps": 2, "expect": a}), &a, &d);
+    assert_eq!(names(&s), ["D", "A"]);
+
+    // Asking for more steps than there are takes what is there and counts it.
+    let available = s.history.undo.len() as u64;
+    let r = s.execute("edit.undo", json!({"steps": 100, "expect": d})).unwrap();
+    assert_eq!(r["steps"].as_u64(), Some(available), "{r}");
+    assert!(s.history.undo.is_empty());
+    let r = s.execute("edit.redo", json!({"steps": 100})).unwrap();
+    assert_eq!(r["steps"].as_u64(), Some(available), "{r}");
+    assert_eq!(current_id(&mut s), d);
+    assert_eq!(names(&s), ["D", "A"]);
+    // Nothing to redo any more: the command is disabled, as before `steps` existed.
+    assert!(s.execute("edit.redo", json!({"steps": 1})).is_err());
+    // `steps` is a whole number of at least 1.
+    assert!(s.execute("edit.undo", json!({"steps": 0})).is_err());
+    assert!(s.execute("edit.undo", json!({"steps": "2"})).is_err());
+    assert_eq!(current_id(&mut s), d);
+}
+
 /// An analysis records its step from the session's project and goes on editing it in place: the
 /// state recorded and the current state are told apart, so undo then redo returns to the id the
 /// listing gave the current state, and a jump to that id works.

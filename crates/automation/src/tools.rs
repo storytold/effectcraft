@@ -541,19 +541,12 @@ fn save_project(b: &mut Backend, a: &Value) -> Result<Reply> {
 
 fn history(b: &mut Backend, a: &Value, id: &str) -> Result<Reply> {
     let steps = get(a, "steps").and_then(Value::as_u64).unwrap_or(1).max(1);
-    let mut done = 0;
-    for i in 0..steps {
-        // `expect` names the state the call leaves, so it guards the first step only: after that
-        // the current state is another one.
-        let params = if i == 0 { obj(&[("expect", get(a, "expect"))]) } else { json!({}) };
-        match b.exec(id, params) {
-            Ok(_) => done += 1,
-            Err(e) if done == 0 => return Err(e),
-            Err(_) => break,
-        }
-    }
+    // One request, so the engine takes all the steps as one command: an edit by the window or by
+    // another controller cannot come between two of them, and `expect` guards the whole call. The
+    // steps stop early when the history runs out; the engine's answer counts them.
+    let done = b.exec(id, obj(&[("steps", Some(&json!(steps))), ("expect", get(a, "expect"))]))?;
     let s = b.exec("project.summary", json!({}))?;
-    json_reply(json!({"steps": done, "undoStack": s["undo"]}))
+    json_reply(json!({"steps": done["steps"], "undoStack": s["undo"]}))
 }
 
 fn undo(b: &mut Backend, a: &Value) -> Result<Reply> {
@@ -900,7 +893,7 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "undo",
-        description: "Undo the last `steps` edits (default 1). Returns the remaining undo stack. With `expect` (a state id from `history`) it undoes only while that state is the current one, so a step another controller made meanwhile is not taken back.",
+        description: "Undo the last `steps` edits (default 1) in one engine command. Returns {steps (how many were undone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one, so an edit another controller made meanwhile is not taken back; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
         schema: || {
             schema(
@@ -912,7 +905,7 @@ static TOOLS: &[ToolDef] = &[
     },
     ToolDef {
         name: "redo",
-        description: "Redo `steps` undone edits (default 1). With `expect` (a state id from `history`) it redoes only while that state is the current one.",
+        description: "Redo `steps` undone edits (default 1) in one engine command. Returns {steps (how many were redone: fewer than asked when the history ran out), undoStack}. With `expect` (a state id from `history`) the call is refused, changing nothing, when that state is not the current one; it is checked once, before the first step, and no edit can come between the steps.",
         bridge_only: false,
         schema: || {
             schema(

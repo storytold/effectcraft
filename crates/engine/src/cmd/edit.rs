@@ -64,17 +64,38 @@ pub(super) fn check_expect(s: &Session, p: &Value, cmd: &str) -> Result<()> {
     Ok(())
 }
 
+/// The `steps` of `edit.undo` and `edit.redo`: a whole number of at least 1, default 1.
+fn steps_param(p: &Value, cmd: &str) -> Result<u64> {
+    match p.get("steps").filter(|v| !v.is_null()) {
+        None => Ok(1),
+        Some(v) => v.as_u64().filter(|n| *n >= 1).ok_or_else(|| super::bad(cmd, "`steps` is a whole number of at least 1")),
+    }
+}
+
+/// `edit.undo`: takes back `steps` edits (default 1) as one command, so no other controller's edit
+/// can come between two of them. `expect` is checked once, before the first; a wrong one refuses
+/// the whole call. The steps stop early when the history runs out: `steps` in the answer is how
+/// many were taken back, `undone` the label of the first.
 fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     check_expect(s, p, "edit.undo")?;
+    let steps = steps_param(p, "edit.undo")?;
     let label = s.history.undo.last().map(|u| u.0.clone());
-    s.undo();
-    Ok(json!({"undone": label}))
+    let mut done = 0u64;
+    while done < steps && s.undo() {
+        done += 1;
+    }
+    Ok(json!({"undone": label.filter(|_| done > 0), "steps": done}))
 }
+/// `edit.redo`: [`undo`]'s counterpart, `redone` the label of the first step put back.
 fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     check_expect(s, p, "edit.redo")?;
+    let steps = steps_param(p, "edit.redo")?;
     let label = s.history.redo.last().map(|u| u.0.clone());
-    s.redo();
-    Ok(json!({"redone": label}))
+    let mut done = 0u64;
+    while done < steps && s.redo() {
+        done += 1;
+    }
+    Ok(json!({"redone": label.filter(|_| done > 0), "steps": done}))
 }
 
 fn select_all(s: &mut Session, _: &Value) -> Result<Value> {
@@ -984,7 +1005,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Undo",
             ["Edit"],
             Some("Cmd+Z"),
-            "{expect?: state id (from edit.history.list; refused when it is not the current state)}",
+            "{steps?: how many (default 1; stops early when the history runs out, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
             can_undo,
             undo
         ),
@@ -993,7 +1014,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Redo",
             ["Edit"],
             Some("Cmd+Shift+Z"),
-            "{expect?: state id (from edit.history.list; refused when it is not the current state)}",
+            "{steps?: how many (default 1; stops early when nothing is left to redo, the answer counts them), expect?: state id (from edit.history.list; refused, changing nothing, when it is not the current state)}",
             can_redo,
             redo
         ),
