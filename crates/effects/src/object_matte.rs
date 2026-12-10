@@ -291,22 +291,21 @@ fn frozen_match(params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&
     if j.is_empty() {
         return FrozenMatch::Missing;
     }
-    let Some(cache) = frozen_cache(j) else { return FrozenMatch::Missing };
-    if frozen_key_matches(&cache.key, params, layer_size, fps, model) {
-        FrozenMatch::Current(cache)
-    } else {
-        FrozenMatch::Stale
-    }
+    let Some(cache) = frozen_cache(j) else { return FrozenMatch::Stale };
+    if frozen_key_matches(&cache.key, params, layer_size, fps, model) { FrozenMatch::Current(cache) } else { FrozenMatch::Stale }
 }
 
 fn frozen_key_matches(key: &str, params: &Params, layer_size: [f64; 2], fps: f64, model: Option<&dyn MaskModel>) -> bool {
-    key == frozen_key(params, layer_size, fps, model)
-        || known_models().any(|id| key == frozen_key_of(params, layer_size, fps, id, s(params, INPUT_KEY)))
+    key == frozen_key(params, layer_size, fps, model) || known_models().any(|id| key == frozen_key_of(params, layer_size, fps, id, s(params, INPUT_KEY)))
 }
 
 // FrozenCache::to_json writes the hex key first. Read only that field for the panel status.
 fn frozen_key_hint(json: &str) -> Option<&str> {
-    let rest = json.trim_start().strip_prefix("{\"key\":\"")?;
+    let json = json.trim();
+    if !json.ends_with('}') {
+        return None;
+    }
+    let rest = json.strip_prefix("{\"key\":\"")?;
     let key = rest.get(..16)?;
     (rest.as_bytes().get(16) == Some(&b'"') && key.bytes().all(|byte| byte.is_ascii_hexdigit())).then_some(key)
 }
@@ -448,7 +447,16 @@ fn render(ctx: &EffectCtx, buf: Buf) -> Buf {
     let model = roto::installed_model();
     // Frozen mattes are used as they are (no segmentation).
     let frozen = match frozen_match(ctx.params, layer_size, fps, model.as_deref()) {
-        FrozenMatch::Current(cache) => decode_frozen(&cache, layer_size, f, w, h),
+        FrozenMatch::Current(cache) => {
+            let alpha = decode_frozen(&cache, layer_size, f, w, h);
+            if alpha.is_none()
+                && cache.frames.contains_key(&f)
+                && let Some(host) = host
+            {
+                host.note_object_matte_mismatch();
+            }
+            alpha
+        }
         FrozenMatch::Missing => None,
         FrozenMatch::Stale => {
             if let Some(host) = host {
@@ -526,7 +534,10 @@ mod tests {
         frame_at((t * 25.0 + 1e-6).floor() as i64)
     }
 
-    struct Seq;
+    #[derive(Default)]
+    struct Seq {
+        mismatch: std::sync::atomic::AtomicBool,
+    }
     impl EffectHost for Seq {
         fn layer(&self, _: u64, _: bool) -> Option<LayerPixels> {
             None
@@ -536,6 +547,9 @@ mod tests {
         }
         fn self_at(&self, t: f64, _: usize) -> Option<Buf> {
             Some(Buf { img: frame_of_time(t), offset: [0.0; 2], scale: 1.0 })
+        }
+        fn note_object_matte_mismatch(&self) {
+            self.mismatch.store(true, std::sync::atomic::Ordering::Relaxed);
         }
     }
 
@@ -549,7 +563,10 @@ mod tests {
     }
 
     fn run(p: &Params, fi: i64) -> Image {
-        let host = Seq;
+        run_with_host(p, fi, &Seq::default())
+    }
+
+    fn run_with_host(p: &Params, fi: i64, host: &Seq) -> Image {
         let t = fi as f64 / 25.0 + 0.001;
         let ctx = EffectCtx {
             params: p,
@@ -557,9 +574,24 @@ mod tests {
             layer_size: [100.0, 80.0],
             seed: 1,
             adjustment: false,
-            env: EffectEnv { host: Some(&host), frame_rate: 25.0, ..Default::default() },
+            env: EffectEnv { host: Some(host), frame_rate: 25.0, ..Default::default() },
         };
         crate::apply(&specs()[0], &ctx, Buf { img: frame_of_time(t), offset: [0.0; 2], scale: 1.0 }).img
+    }
+
+    #[test]
+    fn a_truncated_freeze_needs_replacing_and_render_reports_it() {
+        let mut p = params(&[("objectPoint", Value::Vec2([40.0, 40.0]))]);
+        let key = frozen_key(&p, [100.0, 80.0], 25.0, None);
+        let cache = FrozenCache { key, size: [100, 80], ..Default::default() };
+        let mut truncated = cache.to_json();
+        truncated.pop();
+        p.values.insert(FROZEN.into(), Value::Str(truncated));
+        assert!(frozen_settings_mismatch(&p, [100.0, 80.0], 25.0));
+
+        let host = Seq::default();
+        run_with_host(&p, 0, &host);
+        assert!(host.mismatch.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     /// Pixels whose alpha disagrees with the disk centred at `cx` (1 px of slack at the edge).
