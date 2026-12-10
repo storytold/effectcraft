@@ -261,6 +261,34 @@ pub fn live(cfg: LiveConfig) -> Result<Backend> {
     Ok(live)
 }
 
+/// `effectcraft-cli mcp --connect PORT`: the open window that takes agents on `port`, with its
+/// settings in `dir`, signed in with its token. Every call runs inside the window's agent folders,
+/// which the window keeps agents to as it does plain `mcp`'s calls; with the command's `roots`,
+/// calls must pass those as well. `Err` says why when no window takes agents on `port` (an app
+/// started with `effectcraft --control PORT` keeps agents inside no folders) or when the app
+/// answering there keeps them inside none.
+pub fn connect_window(dir: &Path, port: u16, roots: Option<Confinement>) -> Result<Backend> {
+    let no_folders = format!(
+        "an app started with `{APP_EXE} --control {port}` keeps agents inside no folders, so --connect takes the port {APP_NAME} serves agents on (Settings › AI Agents › Control Port) while agents may use it"
+    );
+    let window = match shared::find_window(dir, APP_NAME).map_err(Error::App)? {
+        Some(w) if w.port == port => w,
+        Some(w) => return Err(Error::App(format!("the {APP_NAME} window takes agents on port {}, not {port}; {no_folders}", w.port))),
+        None => return Err(Error::App(format!("no {APP_NAME} window takes agents now; {no_folders}"))),
+    };
+    let mut client = BridgeClient::agents(window.port, window.token);
+    // The window says which folders it keeps this channel to; one kept to none isn't served.
+    let answer = client.call(FOLDERS_METHOD, json!({}))?;
+    if answer.get("unrestricted").and_then(Value::as_bool) == Some(true) {
+        return Err(Error::App(format!("the {APP_NAME} app on port {port} keeps agents inside no folders; {no_folders}")));
+    }
+    let mut window = Backend::window(client);
+    if let Some(roots) = roots {
+        window.confine(roots);
+    }
+    Ok(window)
+}
+
 /// The error a live call reports when no window and no session can serve it.
 pub(crate) fn route_error(e: String) -> Error {
     Error::App(e)

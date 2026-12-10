@@ -340,7 +340,7 @@ from?, newName?}`, `shortcuts.export {preset?, path?}`, `shortcuts.import {path?
 - File ▸ Open Recent lists recent projects (stored in the settings), File ▸ Revert reloads the
   saved project, File ▸ Increment and Save saves `Intro.ecproj` as `Intro 2.ecproj`.
 
-Headless MCP clients can opt in with `effectcraft-cli mcp --autosave`. Unlike the desktop's
+Headless MCP clients can opt in with `effectcraft-cli mcp --autosave` (with both automation roots). Unlike the desktop's
 interval, this writes changed dirty projects before sending each tool reply, with separate
 version slots per server under `EffectCraft Auto-Save/MCP/` (or the custom folder's `MCP/`).
 It reads settings without sharing the desktop's writable settings store or `session.lock`.

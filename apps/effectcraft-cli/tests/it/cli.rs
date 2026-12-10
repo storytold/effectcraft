@@ -37,6 +37,15 @@ fn canonical(path: &std::path::Path) -> std::io::Result<PathBuf> {
     Ok(plain.map(PathBuf::from).unwrap_or(path))
 }
 
+/// `--automation-read-root DIR --automation-write-root DIR` for a folder of its own, which `mcp`
+/// needs to start.
+fn mcp_roots(name: &str) -> [String; 4] {
+    let dir = tmp(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = dir.to_string_lossy().into_owned();
+    ["--automation-read-root".into(), dir.clone(), "--automation-write-root".into(), dir]
+}
+
 fn tmp(name: &str) -> PathBuf {
     let d = std::env::temp_dir().join(format!("ec-cli-test-{}", std::process::id()));
     std::fs::create_dir_all(&d).unwrap();
@@ -529,7 +538,8 @@ fn a_closed_stdout_is_not_a_crash() {
     }
     assert!(std::fs::read_to_string(&proj).unwrap().contains("Piped"), "the sequence ran to the end and saved");
     // The MCP server ends quietly when its client closes stdout.
-    let mut child = bin().arg("mcp").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let mut child =
+        bin().arg("mcp").args(mcp_roots("closed-stdout-roots")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
     drop(child.stdout.take());
     {
         let mut stdin = child.stdin.take().unwrap();
@@ -541,7 +551,8 @@ fn a_closed_stdout_is_not_a_crash() {
 
 #[test]
 fn mcp_over_stdio() {
-    let mut child = bin().args(["mcp", "--demo"]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
+    let mut child =
+        bin().args(["mcp", "--demo"]).args(mcp_roots("mcp-stdio-roots")).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().unwrap();
     let msgs = [
         json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "test", "version": "0"}}}),
         json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
@@ -759,6 +770,8 @@ impl McpChild {
         // only into a write root.
         command
             .arg("mcp")
+            .arg("--automation-read-root")
+            .arg(config)
             .arg("--automation-write-root")
             .arg(config)
             .env("EFFECTCRAFT_CONFIG_DIR", config)
@@ -873,6 +886,7 @@ fn mcp_autosave_preserves_work_when_stdout_is_closed() {
     let config = mcp_config("mcp-broken-pipe");
     let mut child = bin()
         .args(["mcp", "--autosave"])
+        .args(mcp_roots("mcp-broken-pipe-roots"))
         .env("EFFECTCRAFT_CONFIG_DIR", &config)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -908,7 +922,7 @@ fn mcp_autosave_is_opt_in_and_rejects_invalid_combinations() {
     }
     let blocked = config.join("file-not-directory");
     std::fs::write(&blocked, "file").unwrap();
-    let out = bin().args(["mcp", "--autosave"]).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();
+    let out = bin().args(["mcp", "--autosave"]).args(mcp_roots("mcp-opt-in-roots")).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();
     assert_eq!(out.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&out.stderr).contains("MCP auto-save"));
     assert!(!String::from_utf8_lossy(&out.stderr).contains("panicked"));
@@ -1332,8 +1346,9 @@ fn replay_accepts_a_utf8_bom() {
 
 /// One `tools/call` to `mcp` with `args`, the launcher's switch on and naming EffectCraft, in a
 /// settings folder with no window whose agent folder is `<root>/agents` (so the system's
-/// Documents folder isn't touched): the tool's result.
-fn live_mcp_call(args: &[&str], tool: &str) -> (Value, String) {
+/// Documents folder isn't touched), with that folder as both automation roots when `roots`: the
+/// tool's result, stderr and the exit code.
+fn live_mcp_call(args: &[&str], tool: &str, roots: bool) -> (Value, String, Option<i32>) {
     let root = tmp(&format!("live-{}", args.join("-").replace(['-', ' '], "")));
     let (config, launcher, agents) = (root.join("config"), root.join("mcp"), root.join("agents"));
     for dir in [&config, &launcher, &agents] {
@@ -1343,9 +1358,12 @@ fn live_mcp_call(args: &[&str], tool: &str) -> (Value, String) {
     let cli = std::path::absolute(crate::binary()).unwrap();
     let apps = json!({"version": 1, "apps": [{"id": "effectcraft", "name": "EffectCraft", "command": cli, "args": ["mcp"]}]});
     std::fs::write(launcher.join("apps.json"), apps.to_string()).unwrap();
+    let roots: Vec<&std::ffi::OsStr> =
+        if roots { vec!["--automation-read-root".as_ref(), agents.as_os_str(), "--automation-write-root".as_ref(), agents.as_os_str()] } else { vec![] };
     let mut child = bin()
         .arg("mcp")
         .args(args)
+        .args(roots)
         .env("CRAFT_FLAGS", "AI-MCP")
         .env("CRAFT_MCP_DIR", &launcher)
         .env("EFFECTCRAFT_CONFIG_DIR", &config)
@@ -1355,30 +1373,47 @@ fn live_mcp_call(args: &[&str], tool: &str) -> (Value, String) {
         .spawn()
         .unwrap();
     {
+        // A refused start may have exited already: its stdin is then closed.
         let mut stdin = child.stdin.take().unwrap();
-        writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}})).unwrap();
+        let _ = writeln!(stdin, "{}", json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": {}}}));
     }
     let out = child.wait_with_output().unwrap();
     let _ = std::fs::remove_dir_all(&root);
     let reply: Value = serde_json::from_str(String::from_utf8(out.stdout).unwrap().lines().next().unwrap_or("null")).unwrap();
-    (reply["result"].clone(), String::from_utf8_lossy(&out.stderr).into_owned())
+    (reply["result"].clone(), String::from_utf8_lossy(&out.stderr).into_owned(), out.status.code())
 }
 
 #[test]
 fn plain_mcp_follows_the_closed_app_choice_while_the_launcher_lets_agents_in() {
-    let (result, err) = live_mcp_call(&["--when-closed", "error"], "doc_inspect");
+    let (result, err, _) = live_mcp_call(&["--when-closed", "error"], "doc_inspect", true);
     assert_eq!(result["isError"], true, "{result} {err}");
     assert!(result["content"][0]["text"].as_str().is_some_and(|t| t.contains("EffectCraft isn't running")), "{result}");
-    // Headless: the agent folders from the settings confine the session.
-    let (result, err) = live_mcp_call(&["--when-closed", "headless"], "agent_folders");
+    // Headless: the roots confine the session.
+    let (result, err, _) = live_mcp_call(&["--when-closed", "headless"], "agent_folders", true);
     assert_eq!(result["isError"], false, "{result} {err}");
     let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("agents")), "{folders}");
-    // --headless never looks for the window or the agent folders: without roots it reaches no file.
-    let (result, err) = live_mcp_call(&["--headless"], "agent_folders");
-    let folders: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap_or("null")).unwrap();
-    assert!(folders.is_object() && folders["unrestricted"] != true, "{result} {err}");
-    assert!(folders["read_folder"].is_null() && folders["write_folder"].is_null(), "{folders}");
+}
+
+/// AGENTS.md rule 18: `mcp` without both automation roots refuses to start, even while agents may
+/// use the window and its agent folders are set; only `--connect` goes without them.
+#[test]
+fn mcp_refuses_to_start_without_both_roots_whatever_the_agent_settings() {
+    let cases: [&[&str]; 3] = [&[], &["--headless"], &["--when-closed", "headless"]];
+    for args in cases {
+        let (result, err, code) = live_mcp_call(args, "agent_folders", false);
+        assert_eq!(code, Some(2), "{args:?} started without roots: {result} {err}");
+        assert!(err.contains("mcp needs folders to keep to"), "{args:?}: {err}");
+    }
+    // One root is not enough either.
+    let [read, dir, ..] = mcp_roots("mcp-one-root");
+    let out = bin().args(["mcp", read.as_str(), dir.as_str()]).stdin(Stdio::null()).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("mcp needs folders to keep to"), "{}", String::from_utf8_lossy(&out.stderr));
+    // `--connect` needs no roots, but a window that takes agents on that port: here there is none.
+    let out = bin().args(["mcp", "--connect", "9"]).stdin(Stdio::null()).output().unwrap();
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(err.contains("no EffectCraft window takes agents"), "{err}");
 }
 
 #[test]
@@ -1393,7 +1428,7 @@ fn mcp_options_for_the_window_are_checked_and_the_old_flag_still_works() {
         assert!(String::from_utf8_lossy(&out.stderr).contains(want), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
     }
     // `mcp --bridge` stays for one release and says what replaces it.
-    let out = bin().args(["mcp", "--bridge", "9"]).stdin(Stdio::null()).output().unwrap();
+    let out = bin().args(["mcp", "--bridge", "9"]).args(mcp_roots("mcp-bridge-roots")).stdin(Stdio::null()).output().unwrap();
     assert_eq!(out.status.code(), Some(0));
     assert!(String::from_utf8_lossy(&out.stderr).contains("deprecated"), "{}", String::from_utf8_lossy(&out.stderr));
 }
@@ -1402,8 +1437,8 @@ fn mcp_options_for_the_window_are_checked_and_the_old_flag_still_works() {
 /// confined before it opens anything.
 #[test]
 fn mcp_opens_the_start_project_only_inside_its_roots() {
-    let (inside, outside) = (tmp("mcp-start-inside"), tmp("mcp-start-outside"));
-    for dir in [&inside, &outside] {
+    let (inside, outside, out) = (tmp("mcp-start-inside"), tmp("mcp-start-outside"), tmp("mcp-start-out"));
+    for dir in [&inside, &outside, &out] {
         std::fs::create_dir_all(dir).unwrap();
     }
     let project = outside.join("start.ecproj");
@@ -1411,6 +1446,7 @@ fn mcp_opens_the_start_project_only_inside_its_roots() {
     let start = |root: &std::path::Path| {
         let mut child = bin()
             .args(["mcp", "--headless", "--project", project.to_str().unwrap(), "--automation-read-root", root.to_str().unwrap()])
+            .args(["--automation-write-root", out.to_str().unwrap()])
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())

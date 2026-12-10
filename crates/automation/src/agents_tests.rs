@@ -13,7 +13,7 @@ use craft_automation::security::{AuthStep, ServerHandshake, generate_token};
 use craft_control::agents::{Connection, TOKEN_FILE, WhenAppClosed, write_connection};
 use serde_json::{Value, json};
 
-use crate::agents::{LiveConfig, live, read_agents, read_consent, write_settings};
+use crate::agents::{LiveConfig, connect_window, live, read_agents, read_consent, write_settings};
 use crate::{Backend, McpServer, Session};
 
 fn temp(tag: &str) -> PathBuf {
@@ -26,13 +26,18 @@ fn temp(tag: &str) -> PathBuf {
 
 /// A window holding `token` on a loopback port: the methods it ran after authentication.
 fn fake_window(token: String) -> (u16, Arc<Mutex<Vec<String>>>) {
+    fake_window_with(token, None)
+}
+
+/// [`fake_window`], answering `agent.folders` with `folders` when given.
+fn fake_window_with(token: String, folders: Option<Value>) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
     let seen = Arc::new(Mutex::new(vec![]));
     let log = seen.clone();
     std::thread::spawn(move || {
         for stream in listener.incoming().flatten() {
-            let (token, log) = (token.clone(), log.clone());
+            let (token, log, folders) = (token.clone(), log.clone(), folders.clone());
             std::thread::spawn(move || {
                 let mut out = stream.try_clone().unwrap();
                 let mut handshake = ServerHandshake::new();
@@ -51,7 +56,11 @@ fn fake_window(token: String) -> (u16, Arc<Mutex<Vec<String>>>) {
                     let req: Value = serde_json::from_str(&line).unwrap();
                     let method = req["method"].as_str().unwrap_or_default().to_string();
                     log.lock().unwrap().push(method.clone());
-                    writeln!(out, "{}", json!({"id": req["id"], "ok": true, "result": {"from": "window", "method": method}})).unwrap();
+                    let result = match &folders {
+                        Some(answer) if method == crate::agents::FOLDERS_METHOD => answer.clone(),
+                        _ => json!({"from": "window", "method": method}),
+                    };
+                    writeln!(out, "{}", json!({"id": req["id"], "ok": true, "result": result})).unwrap();
                 }
             });
         }
@@ -336,4 +345,39 @@ fn only_a_saved_true_turns_on_the_apps_own_consent() {
     let (consent, saved) = read_agents(&dir);
     assert!(consent && read_consent(&dir), "a saved true reads as off");
     assert_eq!(saved, settings, "saving the consent changed the other settings");
+}
+
+/// `mcp --connect PORT` runs in the window that takes agents on that port, inside the folders the
+/// window keeps agents to, and refuses a port no window takes agents on and an app that keeps
+/// agents inside no folders (`effectcraft --control PORT`).
+#[test]
+fn connect_runs_in_the_windows_agent_folders_or_refuses() {
+    let dir = temp("connect");
+    let agents = temp("connect-agents");
+    let token = generate_token().unwrap();
+    let kept = json!({"read_folder": agents, "write_folder": agents});
+    let (port, seen) = fake_window_with(token.clone(), Some(kept.clone()));
+    // No window yet.
+    let e = connect_window(&dir, port, None).err().expect("served with no window taking agents").to_string();
+    assert!(e.contains("no EffectCraft window takes agents"), "{e}");
+    publish(&dir, port, &token);
+    let mut b = connect_window(&dir, port, None).unwrap();
+    assert_eq!(b.exec("project.summary", json!({})).unwrap()["from"], "window");
+    assert_eq!(b.agent_folders().unwrap(), kept, "the window's agent folders bind the session");
+    assert_eq!(seen.lock().unwrap().first().map(String::as_str), Some(crate::agents::FOLDERS_METHOD), "asked for the folders before serving");
+    // The command's roots bind it too: a file outside them is refused here, before the window.
+    let roots = crate::confine::Confinement::new(std::slice::from_ref(&agents), std::slice::from_ref(&agents)).unwrap();
+    let mut b = connect_window(&dir, port, Some(roots)).unwrap();
+    let outside = dir.join("outside.ecproj");
+    let e = b.exec("file.saveAs", json!({"path": outside.to_string_lossy()})).unwrap_err().to_string();
+    assert!(e.contains("outside the automation roots"), "{e}");
+    // Another port than the window's.
+    let e = connect_window(&dir, port.wrapping_add(1), None).err().expect("used a port the window doesn't take agents on").to_string();
+    assert!(e.contains(&format!("takes agents on port {port}, not")), "{e}");
+    // An app that keeps agents inside no folders.
+    let open = temp("connect-open");
+    let (open_port, _) = fake_window_with(token.clone(), Some(json!({"read_folder": null, "write_folder": null, "unrestricted": true})));
+    publish(&open, open_port, &token);
+    let e = connect_window(&open, open_port, None).err().expect("served an app that keeps agents inside no folders").to_string();
+    assert!(e.contains("keeps agents inside no folders"), "{e}");
 }

@@ -191,11 +191,13 @@ but not UI-only commands or bridge-only `ui_*` tools.
 
 - **MCP server:** your MCP client starts `effectcraft-cli` (by its absolute path, after
   `cargo install --path apps/effectcraft-cli --locked`) and speaks the Model Context Protocol with
-  it over stdio ([docs/mcp.md](docs/mcp.md#setup)). With the arguments `mcp` it works in the open
-  EffectCraft window once you turn on Settings › AI Agents › Let AI agents use this window (with
-  the suite's `AI-MCP` flag, the ArtCraft Launcher's Settings › AI agents switch instead); with
+  it over stdio ([docs/mcp.md](docs/mcp.md#setup)). With the arguments `mcp --connect PORT` it works
+  in the open EffectCraft window, inside its agent folders, once you turn on Settings › AI Agents ›
+  Let AI agents use this window (with the suite's `AI-MCP` flag, the ArtCraft Launcher's Settings ›
+  AI agents switch instead), PORT being the Control Port on that page; with
   `mcp --headless --automation-read-root DIR --automation-write-root DIR` it works in a session
-  without a window that reads and writes files only inside those folders. Tools cover commands, the
+  without a window that reads and writes files only inside those folders. Every `mcp` but
+  `--connect` refuses to start without both roots. Tools cover commands, the
   project and property tree, keyframes and rendered frames. This repository ships a ready
   [`.mcp.json`](.mcp.json).
 - **OpenCode skill:** OpenCode finds the skill in this checkout. To install it for other projects, run

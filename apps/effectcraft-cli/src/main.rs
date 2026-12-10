@@ -33,7 +33,9 @@
 //!     (classical engine, MobileSAM and SAM 2.1 (any installed size) when installed; IoU, flicker, re-appearance, seconds per frame)
 //! effectcraft-cli script FILE.jsx [F.ecproj] | --eval CODE    run an After Effects-style script
 //! effectcraft-cli replay SCRIPT.jsonl [--keep-going]        replay a repro script (docs/agents.md)
-//! effectcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--autosave]   MCP server on stdio
+//! effectcraft-cli mcp [--headless] [--when-closed launch|headless|error] [--autosave]
+//!     --automation-read-root DIR --automation-write-root DIR   MCP server on stdio (refuses to start without both roots)
+//! effectcraft-cli mcp --connect PORT   MCP server on stdio in the window that takes agents on PORT, inside its agent folders
 //!
 //! Project:  --project F.ecproj (or a positional *.ecproj) | --demo | --empty   (default: demo; mcp: empty)
 //! Saving:   --save (back to --project) | --save-as F.ecproj
@@ -149,18 +151,24 @@ const USAGE: &str = "usage: effectcraft-cli <info|commands|exec|run|props|get|se
                                            per-step ok/error and the first failure; exits 1 when a step
                                            fails, an expectation is not met or a command panics
   mcp [--headless] [--when-closed launch|headless|error]
-                                           MCP server (JSON-RPC over stdio): the open EffectCraft window while
+      --automation-read-root DIR --automation-write-root DIR
+                                           MCP server (JSON-RPC over stdio); refuses to start without both
+                                           roots. It uses the open EffectCraft window while
                                            Settings > AI Agents > Let AI agents use this window (with the AI-MCP flag,
                                            the ArtCraft Launcher's Settings > AI agents switch) lets agents use it, else
                                            a session without a window; when EffectCraft is closed, the choice in
-                                           Settings > AI Agents (or --when-closed); --headless never uses the window
+                                           Settings > AI Agents (or --when-closed); --headless never uses the window.
+                                           The roots are the agent's file access: reads under a read or
+                                           write root, writes under a write root (repeatable; one write
+                                           root unless --headless), in the window as well; scripts are refused
       [--autosave]                         headless only: preserves unsaved headless work
-      [--automation-read-root DIR] [--automation-write-root DIR]
-                                           the agent's file access: reads under a read or write root,
-                                           writes under a write root (repeatable; one write root unless
-                                           --headless); without a root, that direction is denied in a
-                                           session without a window; scripts are refused
       [--bridge PORT]                      deprecated: drives `effectcraft --control PORT`
+  mcp --connect PORT [--automation-read-root DIR] [--automation-write-root DIR]
+                                           MCP server in the window that takes agents on PORT (Settings >
+                                           AI Agents > Control Port), inside the agent folders it keeps
+                                           agents to; needs no roots, and given roots bind it too. Refuses
+                                           to start when no window there keeps agents to folders
+                                           (an app started with `effectcraft --control PORT` keeps them to none)
 options: --project F.ecproj | --demo | --empty   --save | --save-as F   --bridge PORT   --json   --gpu
 <comp>: id or name, '-' = active comp; <layer>: id, '#n' or name; <value>: JSON or bare string";
 
@@ -220,6 +228,7 @@ const VALUED: &[&str] = &[
     "--automation-read-root",
     "--automation-write-root",
     "--when-closed",
+    "--connect",
 ];
 
 /// Options without a value. Any other `--option` is a usage error.
@@ -873,7 +882,7 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
             }
         }
         "mcp" => {
-            if args.flag("--autosave") && args.opt("--bridge").is_some() {
+            if args.flag("--autosave") && (args.opt("--bridge").is_some() || args.opt("--connect").is_some()) {
                 return usage_err("--autosave is for headless MCP; the bridged app owns its auto-saves");
             }
             let server = McpServer::new(mcp_backend(args)?);
@@ -895,16 +904,42 @@ fn run(cmd: &str, args: &Args, json_out: bool) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Where `mcp` runs its tools. Plain `mcp`: the open window while the person lets agents use
-/// EffectCraft (Let AI agents use this window in Settings › AI Agents; with the suite's `AI-MCP` flag, the
-/// ArtCraft Launcher's switch), otherwise a session without a window, looked up before every call
-/// (`effectcraft_automation::agents`). `--headless`, `--autosave` and the project options (`--project`,
-/// `--demo`, `--empty`) always run headless; `--bridge PORT` (deprecated) drives one
-/// `effectcraft --control PORT`.
+/// Where `mcp` runs its tools. `mcp` refuses to start without both `--automation-read-root` and
+/// `--automation-write-root` (AGENTS.md rule 18), whatever the window's agent settings are. With
+/// them, plain `mcp` works in the open window while the person lets agents use EffectCraft (Let AI
+/// agents use this window in Settings › AI Agents; with the suite's `AI-MCP` flag, the ArtCraft
+/// Launcher's switch), otherwise in a session without a window, looked up before every call
+/// (`effectcraft_automation::agents`). `--headless`, `--autosave` and the project options
+/// (`--project`, `--demo`, `--empty`) always run headless; `--bridge PORT` (deprecated) drives one
+/// `effectcraft --control PORT`. `--connect PORT` needs no roots of its own: it works in the window
+/// that takes agents on that port, inside the agent folders the window keeps them to, and refuses
+/// to start when no window there keeps agents to folders (`agents::connect_window`).
 fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
     use effectcraft_automation::agents::{self, LiveConfig};
     let roots = |r: Vec<&str>| r.into_iter().map(std::path::PathBuf::from).collect::<Vec<_>>();
     let (read, write) = (roots(args.opts("--automation-read-root")), roots(args.opts("--automation-write-root")));
+    if let Some(port) = args.opt("--connect") {
+        if args.opt("--bridge").is_some()
+            || args.flag("--headless")
+            || args.flag("--autosave")
+            || args.opt("--when-closed").is_some()
+            || args.project.is_some()
+            || args.flag("--demo")
+            || args.flag("--empty")
+        {
+            return usage_err(
+                "--connect works in the window that takes agents on that port: it takes neither --bridge, --headless, --autosave, --when-closed nor a project option",
+            );
+        }
+        let Ok(port) = port.parse::<u16>() else {
+            return usage_err(&format!("--connect takes the port EffectCraft serves agents on (Settings > AI Agents > Control Port), not `{port}`"));
+        };
+        let config_dir = effectcraft_host::config_dir().ok_or_else(|| {
+            Failure::Error("EffectCraft has no settings folder, so the window that takes agents on that port can't be found: set EFFECTCRAFT_CONFIG_DIR".into())
+        })?;
+        let own = (!read.is_empty() || !write.is_empty()).then(|| effectcraft_automation::confine::Confinement::new(&read, &write)).transpose()?;
+        return Ok(agents::connect_window(&config_dir, port, own)?);
+    }
     let when_closed = match args.opt("--when-closed") {
         Some(v) => Some(
             craft_control::agents::WhenAppClosed::parse(v)
@@ -923,6 +958,13 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
     } else if headless && when_closed.is_some() {
         return usage_err("--when-closed is for a session that may use the open window: --headless, --autosave and the project options always run without it");
     }
+    // Rule 18: every other `mcp` keeps to the folders it is given, whatever the window's agent
+    // settings are.
+    if read.is_empty() || write.is_empty() {
+        return usage_err(
+            "mcp needs folders to keep to: give both --automation-read-root DIR and --automation-write-root DIR, or --connect PORT for the open window that takes agents on that port",
+        );
+    }
     let config_dir = effectcraft_host::config_dir();
     if config_dir.is_none() && when_closed.is_some_and(|w| w != craft_control::agents::WhenAppClosed::Headless) {
         return Err(Failure::Error(
@@ -939,11 +981,8 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
     let (true, Some(config_dir)) = (args.opt("--bridge").is_none() && !headless, config_dir) else {
         if args.opt("--bridge").is_some() {
             let mut b = backend(args, false)?;
-            // The deprecated bridge keeps its old rule (the app it drives decides), confined only
-            // when roots are given.
-            if !read.is_empty() || !write.is_empty() {
-                b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
-            }
+            // The app it drives keeps agents inside no folders: the roots are its only bound.
+            b.confine(effectcraft_automation::confine::Confinement::new(&read, &write)?);
             return Ok(b);
         }
         // A headless session reaches only the automation roots, as in every Craft app's `mcp`: a
