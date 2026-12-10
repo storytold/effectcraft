@@ -227,7 +227,7 @@ fn reference_frame(src: &Path, n: usize) -> Image {
 /// [`reference_frame`] of a movie whose Y'CbCr is in `matrix` (`bt601` for Motion JPEG).
 fn reference_frame_in(src: &Path, n: usize, matrix: &str) -> Image {
     let stem = src.file_stem().expect("stem").to_string_lossy().to_string();
-    let name = format!("ref_{stem}_{n}.png");
+    let name = format!("ref_{stem}_{n}_{matrix}.png");
     let vf = format!("select='eq(n\\,{n})',scale=in_color_matrix={matrix}:in_range=auto:out_range=pc:flags=bilinear+accurate_rnd+full_chroma_int,format=rgba");
     let p = ffmpeg_fixture(&name, &["-i", src.to_str().expect("utf8"), "-vf", &vf, "-fps_mode", "passthrough", "-frames:v", "1"]).expect("ffmpeg");
     load_png(&p)
@@ -1634,7 +1634,8 @@ fn rotated_mp4_matches_reference_orientation() {
     let pool = MediaPool::new();
     let img = pool.frame_at(&f, Tick::ZERO).expect("rotated frame");
     assert_eq!((img.width, img.height), (180, 320));
-    assert!(psnr(&img, &reference_frame(&p, 0)) > 35.0, "rotated frame pixels match ffmpeg auto-rotated reference");
+    // Untagged and SD-sized, so both ffmpeg's encoder and the import use BT.601 (#4752).
+    assert!(psnr(&img, &reference_frame_in(&p, 0, "bt601")) > 35.0, "rotated frame pixels match ffmpeg auto-rotated reference");
 }
 
 #[test]
