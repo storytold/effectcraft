@@ -46,6 +46,7 @@ pub mod num_math;
 pub mod panels;
 mod pointer_wrap;
 pub mod prefs_live;
+mod property_display;
 pub mod state;
 pub mod theme;
 pub mod updates_ui;
@@ -353,6 +354,8 @@ pub struct EffectcraftApp {
     pub auto: automation::Registry,
     pub frames: Frames,
     pub playback: Playback,
+    /// Identifies one preview for UI snapshots; clock corrections do not start a new one.
+    preview_ui_generation: u64,
     pub dialog: Option<Dialog>,
     pub hooks: Hooks,
     pub fps: f32,

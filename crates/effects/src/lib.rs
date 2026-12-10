@@ -90,7 +90,10 @@ pub use color2::{Curve, auto_correct_settings, color_link_mode, color_link_sampl
 pub use color3::{OffsetCurve, parse_map, tint_offset};
 pub use distort::{transform_grow, transform_matrix_px, transform_shutter};
 pub use distort2::{MAGNIFY_MODES, bezier_grid, mesh_grid, parse_mesh, turbulent_amount_px};
-pub use distort3::{RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, reshape_setup, smear_setup, warp_inverse_map};
+pub use distort3::{
+    POWER_PIN_SHEET_EPSILON, RESHAPE_POINTS, ReshapeSetup, SmearSetup, cc_smear_pad, power_pin_domain, power_pin_pad, power_pin_partial_padding, reshape_setup,
+    smear_setup, warp_inverse_map,
+};
 pub use distort4::liquify_mesh;
 use effectcraft_keyframe::Value;
 use effectcraft_project::build::Ids;
@@ -140,7 +143,9 @@ pub use sim2::{
     wave_world_plan,
 };
 pub use utility::{Lut, cineon_gamma, cineon_gamma_scale, load_lut, lut_file, lut_files, lut_params};
-pub use vr::{cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation};
+pub use vr::{
+    Proj as VrProjection, converter_projections as vr_converter_projections, cpu_only as vr_cpu_only, equi_dir as vr_equi_dir, rotation as vr_rotation,
+};
 
 /// Effect categories in Effects & Presets order.
 pub const CATEGORIES: &[&str] = &[

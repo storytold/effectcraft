@@ -27,7 +27,7 @@ use crate::import::report::{Collector, ImportReport, LossCategory};
 use crate::import::shapes::import_shapes;
 use crate::import::styles::import_layer_styles;
 use crate::import::text::{import_source_text_expression, report_text_extras, text_doc};
-use crate::import::text_anim::import_animators;
+use crate::import::text_anim::import_animation;
 use crate::import::time::{TimeMap, frame_rate};
 
 /// What a layer's source id refers to.
@@ -664,8 +664,7 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
             import_shapes(&layer, &what, &tm, &mut Ids(&mut project.next_id), contents, &mut cx.col);
         }
         if is_text {
-            import_source_text(&mut l, &layer, &what, cx);
-            import_text_animators(&mut l, &layer, &what, &tm, &mut Ids(&mut project.next_id), &mut cx.col);
+            import_text_layer(&mut l, &layer, &what, &tm, &mut Ids(&mut project.next_id), cx);
         }
         if let Some(masks) = l.props.sub_mut("masks") {
             // On a text or shape layer, which has no source, the mask box is stored in layer
@@ -719,9 +718,8 @@ fn build_layers(project: &mut Project, cx: &mut Ctx<'_>, defs: &EffectDefinition
     }
 }
 
-/// The Source Text of a text layer from its text document and its expression, and the reports
-/// of what is not imported.
-fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &mut Ctx<'_>) {
+/// Imports a text layer's source text, expression, and animation, and reports what was lost.
+fn import_text_layer(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, cx: &mut Ctx<'_>) {
     match layer.text_document() {
         Some(doc) => {
             let value = text_doc(&doc, what, cx.options.has_font, &mut cx.col);
@@ -734,18 +732,10 @@ fn import_source_text(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, cx: &
     }
     import_source_text_expression(layer, l.props.prop_mut("text/sourceText"), what, &mut cx.col);
     report_text_extras(layer, what, &mut cx.col);
-}
-
-/// The text animators of a text layer into its `text/animators` group.
-fn import_text_animators(l: &mut Layer, layer: &AepLayer<'_, '_>, what: &str, tm: &TimeMap, ids: &mut Ids<'_>, col: &mut Collector) {
-    let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties")) else { return };
-    let Some(PropNode::Group(animators)) = text.get("ADBE Text Animators") else { return };
-    if animators.entries().is_empty() {
-        return;
-    }
-    match l.props.group_mut("text/animators") {
-        Some(target) => import_animators(&animators, what, tm, ids, target, col),
-        None => col.lose_with(LossCategory::TextLayers, || format!("{what}: the text layer has no animator group, its text animators are not imported")),
+    if let Some(PropNode::Group(text)) = layer.properties().and_then(|p| p.get("ADBE Text Properties"))
+        && let Some(target) = l.props.group_mut("text")
+    {
+        import_animation(&text, what, tm, ids, target, &mut cx.col);
     }
 }
 
