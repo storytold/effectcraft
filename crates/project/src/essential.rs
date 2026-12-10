@@ -298,6 +298,60 @@ pub fn overridden(layer: &Layer) -> Vec<Uid> {
     }
 }
 
+/// The identities of the template instances (precomp layers with Essential Properties) of one
+/// project state.
+///
+/// An instance is named by its composition and layer id, and those ids are given out again after
+/// an undo or when another project is opened. An identity is a number that [`InstanceIds::mint`]
+/// never answers twice in a process, so a caller that holds one can tell its instance has gone.
+/// The table lives in the project value, so undo, redo and history jumps bring back exactly the
+/// identities of the state they restore, and a project read from a file starts with none (it is
+/// given new ones when it is opened, [`assign_instance_ids`]). It is not part of the project's
+/// content: equality ignores it.
+#[derive(Clone, Debug, Default)]
+pub struct InstanceIds(Vec<(ItemId, LayerId, u64)>);
+
+impl PartialEq for InstanceIds {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl InstanceIds {
+    /// A number no instance has had in this process.
+    fn mint() -> u64 {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// The identity of the instance at `layer` of `comp`.
+    pub fn get(&self, comp: ItemId, layer: LayerId) -> Option<u64> {
+        self.0.iter().find(|(c, l, _)| *c == comp && *l == layer).map(|(_, _, id)| *id)
+    }
+
+    /// The composition and layer the identity names in this state, `None` when it names no
+    /// instance of it.
+    pub fn find(&self, id: u64) -> Option<(ItemId, LayerId)> {
+        self.0.iter().find(|(_, _, i)| *i == id).map(|(c, l, _)| (*c, *l))
+    }
+}
+
+/// Give every instance of `project` an identity and drop those of layers that are no longer
+/// instances. Runs after every edit and when a project is opened, so each instance has one from
+/// the state that made it on.
+pub fn assign_instance_ids(project: &mut Project) {
+    let live: Vec<(ItemId, LayerId)> = project.comps().flat_map(|(cid, c)| c.layers.iter().filter(|l| group(l).is_some()).map(move |l| (*cid, l.id))).collect();
+    if live.is_empty() && project.instance_ids.0.is_empty() {
+        return;
+    }
+    project.instance_ids.0.retain(|(c, l, _)| live.contains(&(*c, *l)));
+    for (c, l) in live {
+        if project.instance_ids.get(c, l).is_none() {
+            project.instance_ids.0.push((c, l, InstanceIds::mint()));
+        }
+    }
+}
+
 /// The source property a control exposes, in `project` (a mirror's: its master's main
 /// property).
 pub fn source_prop<'a>(project: &'a Project, comp: ItemId, c: &EgControl) -> Option<(&'a Layer, &'a Property)> {

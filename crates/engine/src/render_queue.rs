@@ -262,6 +262,9 @@ impl JobShared {
                     };
                     item.insert("status".into(), json!(status));
                     item.insert("statusLabel".into(), json!(status.label()));
+                    if matches!(status, RenderStatus::Done) {
+                        item.insert("render".into(), json!(false));
+                    }
                     item.insert("render_time".into(), json!(seconds));
                     if let Some(output) = output {
                         item.insert("last_output".into(), json!(output));
@@ -874,6 +877,10 @@ impl Session {
                         self.last_render_item = u.outcome();
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
+                            // A rendered item is done: untick Render so the next Render does not take it again.
+                            if matches!(status, RenderStatus::Done) {
+                                i.render = false;
+                            }
                             i.render_time = Some(*seconds);
                             if output.is_some() {
                                 i.last_output = output.clone();

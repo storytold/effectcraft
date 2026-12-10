@@ -61,6 +61,8 @@ impl Session {
         effectcraft_project::styles::sync_global_light(&before, &mut p);
         // Essential Properties of precomp layers follow their comps' Essential Graphics.
         effectcraft_project::essential::sync_project(&before, &mut p);
+        // Every template instance has an identity, so a caller can tell when its instance is gone.
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Warp Stabilizer analyses made from other frames are cleared (and queued again).
         for w in warp::invalidate(&before, &mut p) {
             if !self.warp_pending.contains(&w) {
@@ -245,6 +247,11 @@ impl Session {
         self.script_ui.project_epoch = self.script_ui.project_epoch.wrapping_add(1);
         p.fix_next_id();
         let lost = upgrade_effects(&mut p);
+        // The instances of the new project have identities of their own: no caller holds one yet.
+        // An in-memory snapshot (a clone of a project in use) may carry identities; drop them so
+        // none outlives the replacement.
+        p.instance_ids = Default::default();
+        effectcraft_project::essential::assign_instance_ids(&mut p);
         // Let go of what the closed project's footage and proxies decoded (frames, decoders,
         // models), and of what the new project's files decoded under an earlier project: the
         // media layer keys them by path, and the files may have changed since (#1070).
