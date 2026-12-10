@@ -54,10 +54,11 @@ fn id_form_in_a_list_is_read_per_element_and_a_stale_one_refuses_the_call() {
 #[test]
 fn id_form_does_not_change_the_other_forms_and_a_name_that_is_not_the_form_stays_a_name() {
     let (mut s, ids) = comp_of(2);
+    // New layers go on top, so `#2` is the layer made first.
     s.execute("layer.rename", json!({"layer": ids[0], "name": "@x"})).unwrap();
     s.execute("layer.rename", json!({"layer": ids[1], "name": "@4x"})).unwrap();
     for (reference, want) in
-        [(json!("@x"), ids[0]), (json!("@4x"), ids[1]), (json!(ids[0]), ids[0]), (json!(format!("{}", ids[1])), ids[1]), (json!("#2"), ids[1])]
+        [(json!("@x"), ids[0]), (json!("@4x"), ids[1]), (json!(ids[0]), ids[0]), (json!(format!("{}", ids[1])), ids[1]), (json!("#2"), ids[0])]
     {
         let tree = s.execute("layer.tree", json!({"layer": reference, "depth": 0})).unwrap();
         assert_eq!(tree["id"], want, "{reference}");
