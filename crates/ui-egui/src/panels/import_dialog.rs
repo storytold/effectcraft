@@ -12,8 +12,9 @@
 //!   several can be picked and each imports as its own sequence;
 //! - the `<format> Sequence` checkbox, Force Alphabetical Order and the frame rate (Settings ▸
 //!   Import ▸ Sequence Footage to start with). Picking a collapsed sequence ticks the checkbox
-//!   for that pick only; any other pick keeps a tick or untick made by hand, else leaves it off
-//!   (a numbered still imports as itself);
+//!   for that pick only, and discards a hand untick (the tick is automatic for that pick); any
+//!   other pick keeps a tick or untick made by hand, else leaves it off (a numbered still
+//!   imports as itself);
 //! - Import Folder imports the picked folder, or the one shown, with its runs as sequences;
 //!   System Dialog… opens the system's file dialog instead, for this import.
 //!
@@ -42,7 +43,8 @@ use crate::{Dialog, EffectcraftApp};
 const ROW_H: f32 = 22.0;
 
 /// The import file browser's state: the command it picks for, the folder, its listing and the
-/// options. The folder and the options are kept for the next import.
+/// options. The folder and the options are kept for the next import, except the Sequence tick: it
+/// starts from the selection each time.
 #[derive(Clone, Debug, Default)]
 pub struct Draft {
     /// `file.import` or `file.importMultiple`, and its parameters.

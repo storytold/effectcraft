@@ -21,7 +21,7 @@ You can also drop files or folders on the window. Files dropped on the Compositi
 
 1. Choose **File ▸ Import ▸ File...** and open the folder of the sequence.
 2. Tick **Collapse sequences** under the list (it stays as you leave it). Each numbered run then shows as one entry with its frame range and number of files, for example `shot_[0001-0250].png`. Select one or add more with Ctrl-click (Cmd-click on macOS) or Shift-click. Each imports as its own sequence. With **Collapse sequences** off, pick any one numbered file of the run.
-3. Tick the sequence option under the list, for example **PNG Sequence**. Picking a collapsed run ticks it automatically. When it is off, the files import as separate stills. The run it found and its missing frames show next to it.
+3. Tick the sequence option under the list, for example **PNG Sequence**. Picking a collapsed run ticks it automatically, even if you had unticked it by hand; the tick belongs to that pick, so with **Collapse sequences** off, tick it yourself after picking a frame. When it is off, the files import as separate stills. The run it found and its missing frames show next to it.
 4. Set **Frame rate (fps)**. The default comes from **Sequence Footage** on the Import page of the preferences (**Edit ▸ Preferences ▸ Import...**; on macOS: **EffectCraft ▸ Settings... ▸ Import...**), which is 30 fps.
 5. Click **Import**. The run arrives as one footage item named like `shot_[0001-0250].png`.
 
