@@ -52,7 +52,9 @@
       const url = typeof fileOrUrl === "string";
       const n = name || (url ? fileOrUrl.split("/").pop() : fileOrUrl.name) || unnamed;
       if (!n) throw new TypeError("a Blob has no name: pass one as the second argument");
-      return [n, new Uint8Array(await (url ? await fetch(fileOrUrl) : fileOrUrl).arrayBuffer())];
+      const body = url ? await fetch(fileOrUrl) : fileOrUrl;
+      if (url && !body.ok) throw new Error(`${fileOrUrl}: HTTP ${body.status}`);
+      return [n, new Uint8Array(await body.arrayBuffer())];
     };
     // The agent / test API: the desktop control channel as promises (docs/web.md).
     window.effectcraft = {
