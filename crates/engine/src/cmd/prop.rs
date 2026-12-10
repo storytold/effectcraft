@@ -975,35 +975,67 @@ fn path_points(l: &Layer, uid: Uid, lt: Tick) -> Option<(Uid, usize)> {
 
 // ---------------------------------------------------------------- keyframes
 
+/// The keys of a `keys` list (`{layer, prop: uid | path, time}` each), read in `comp`. A layer is
+/// a layer of that comp only, and anything that matches nothing is an error rather than a silently
+/// smaller list. Each time snaps to the stored key nearest to it.
+fn named_keys(comp: &effectcraft_project::Comp, keys: &[Value], base: KeyTimeBase, cmd: &str) -> Result<Vec<KeyRef>> {
+    let mut named = vec![];
+    for k in keys {
+        let lv = k.get("layer").ok_or_else(|| bad(cmd, format!("{k}: missing `layer`")))?;
+        let l = super::resolve_layer(comp, lv).ok_or_else(|| bad(cmd, format!("no layer {lv}")))?;
+        let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
+        let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
+            (Some(Value::Number(n)), _) => n.as_u64().and_then(|u| ly.props.find(u)),
+            (Some(Value::String(path)), _) => ly.props.prop(path),
+            (None, Some(path)) => ly.props.prop(path),
+            _ => return Err(bad(cmd, format!("{k}: give `prop` (uid) or `path`"))),
+        }
+        .ok_or_else(|| bad(cmd, format!("{k}: no such property on layer {lv}")))?;
+        let t = key_time(ly, comp.frame_rate, k, "time", base, cmd, false)?.ok_or_else(|| bad(cmd, format!("{k}: missing `time`")))?;
+        // Snap to the stored key time.
+        let kt = pr
+            .keys
+            .iter()
+            .map(|k| k.time)
+            .min_by_key(|kt| (kt.0 - t.0).abs())
+            .ok_or_else(|| bad(cmd, format!("`{}` has no keyframes", pr.name)))?;
+        named.push(KeyRef { layer: l, prop: pr.uid, time: kt });
+    }
+    Ok(named)
+}
+
+/// The keys an edit names with `keys` (read as `keys.select` reads them) and the composition they
+/// are in: `comp`, the active one when left out. `None` when the call names no keys and acts on
+/// the selection.
+fn named_target(s: &Session, p: &Value, cmd: &str) -> Result<Option<(ItemId, Vec<KeyRef>)>> {
+    let keys = match p.get("keys") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(keys)) => keys,
+        Some(other) => return Err(bad(cmd, format!("`keys` must be a list of {{layer, prop | path, time}}, not {other}"))),
+    };
+    let cid = comp_id(s, p)?;
+    let base = KeyTimeBase::from_params(p, cmd)?;
+    let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
+    Ok(Some((cid, named_keys(comp, keys, base, cmd)?)))
+}
+
+/// The key selection of comp `cid`: the live one of the active comp, or the one kept for another.
+fn comp_key_selection(st: &mut crate::EditorState, cid: ItemId) -> Option<&mut Vec<KeyRef>> {
+    if st.active_comp == Some(cid) { Some(&mut st.selected_keys) } else { st.comp_selections.get_mut(&cid).map(|sel| &mut sel.keys) }
+}
+
 fn select_keys(s: &mut Session, p: &Value) -> Result<Value> {
     let base = KeyTimeBase::from_params(p, "keys.select")?;
-    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
-    let mut sel = vec![];
-    if let Some(Value::Array(keys)) = p.get("keys") {
-        for k in keys {
-            // `{layer, prop: uid | path, time}` (or `path`); anything that matches nothing is an
-            // error rather than a silently empty selection.
-            let lv = k.get("layer").ok_or_else(|| bad("keys.select", format!("{k}: missing `layer`")))?;
-            let l = super::resolve_layer(comp, lv).ok_or_else(|| bad("keys.select", format!("no layer {lv}")))?;
-            let ly = comp.layer(l).ok_or(EngineError::NoComp)?;
-            let pr = match (k.get("prop"), k.get("path").and_then(Value::as_str)) {
-                (Some(Value::Number(n)), _) => n.as_u64().and_then(|u| ly.props.find(u)),
-                (Some(Value::String(path)), _) => ly.props.prop(path),
-                (None, Some(path)) => ly.props.prop(path),
-                _ => return Err(bad("keys.select", format!("{k}: give `prop` (uid) or `path`"))),
-            }
-            .ok_or_else(|| bad("keys.select", format!("{k}: no such property on layer {lv}")))?;
-            let t = key_time(ly, comp.frame_rate, k, "time", base, "keys.select", false)?.ok_or_else(|| bad("keys.select", format!("{k}: missing `time`")))?;
-            // Snap to the stored key time.
-            let kt = pr
-                .keys
-                .iter()
-                .map(|k| k.time)
-                .min_by_key(|kt| (kt.0 - t.0).abs())
-                .ok_or_else(|| bad("keys.select", format!("`{}` has no keyframes", pr.name)))?;
-            sel.push(KeyRef { layer: l, prop: pr.uid, time: kt });
-        }
+    // The selection belongs to the active comp, so a `comp` naming another one would have the
+    // caller's layers read in the wrong comp.
+    if Some(comp_id(s, p)?) != s.active_comp_id() {
+        return Err(bad("keys.select", "`comp` is not the active composition: open it first, or name the keys on `keys.delete`, `keys.velocity` or `keys.interpolation` with `comp`"));
     }
+    let comp = s.active_comp().ok_or(EngineError::NoComp)?;
+    let mut sel = match p.get("keys") {
+        Some(Value::Array(keys)) => named_keys(comp, keys, base, "keys.select")?,
+        _ => vec![],
+    };
     // Keys of locked layers can't be selected (so nothing edits them).
     sel.retain(|k| comp.layer(k.layer).is_some_and(|l| !l.switches.locked));
     if b_p(p, "toggle").unwrap_or(false) {
@@ -1078,12 +1110,28 @@ pub(crate) fn key_layer_editable(comp: &effectcraft_project::Comp, layer: LayerI
 
 /// Apply `f` to every selected key; keeps the selection pointing at moved keys.
 pub(crate) fn edit_keys(s: &mut Session, label: &str, merge: Option<&str>, f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
-    edit_keys_inner(s, label, merge, &f)
+    edit_keys_inner(s, label, merge, None, &f)
 }
 
-fn edit_keys_inner(s: &mut Session, label: &str, merge: Option<&str>, f: &dyn Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let sel = s.state.selected_keys.clone();
+/// [`edit_keys`] for a command that takes `keys` and `comp`: with `keys` it acts on those keys of
+/// that comp, and no selection or active comp is involved; without, on the selection.
+fn edit_keys_of(s: &mut Session, p: &Value, cmd: &str, label: &str, merge: Option<&str>, f: impl Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool) -> Result<Value> {
+    let named = named_target(s, p, cmd)?;
+    edit_keys_inner(s, label, merge, named, &f)
+}
+
+fn edit_keys_inner(
+    s: &mut Session,
+    label: &str,
+    merge: Option<&str>,
+    named: Option<(ItemId, Vec<KeyRef>)>,
+    f: &dyn Fn(&mut Vec<Keyframe>, usize, &mut Tick) -> bool,
+) -> Result<Value> {
+    let by_name = named.is_some();
+    let (cid, sel) = match named {
+        Some(named) => named,
+        None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
+    };
     s.edit(label, merge, |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut remapped: std::collections::HashMap<KeyRef, KeyRef> = Default::default();
@@ -1141,7 +1189,18 @@ fn edit_keys_inner(s: &mut Session, label: &str, merge: Option<&str>, f: &dyn Fn
             }
         }
         let mut seen = std::collections::HashSet::new();
-        st.selected_keys = sel.iter().filter_map(|k| remapped.get(k).copied()).filter(|k| seen.insert(*k)).collect();
+        let kept: Vec<KeyRef> = sel.iter().filter_map(|k| remapped.get(k).copied()).filter(|k| seen.insert(*k)).collect();
+        if by_name {
+            // The selection is not this call's: a selected key it moved is followed (or is gone,
+            // where another key took its place), nothing else changes.
+            if let Some(selected) = comp_key_selection(st, cid) {
+                let exists = |k: &KeyRef| comp.layer(k.layer).and_then(|l| l.props.find(k.prop)).is_some_and(|pr| key_at(&pr.keys, k.time).is_some());
+                let mut seen = std::collections::HashSet::new();
+                *selected = selected.iter().map(|k| remapped.get(k).copied().unwrap_or(*k)).filter(|k| exists(k) && seen.insert(*k)).collect();
+            }
+            return Ok(json!(kept.len()));
+        }
+        st.selected_keys = kept;
         Ok(json!(st.selected_keys.len()))
     })
 }
@@ -1245,13 +1304,18 @@ fn move_keys(s: &mut Session, p: &Value) -> Result<Value> {
     shift_keys(s, "Move Keyframes", merge_p(p), d)
 }
 
-fn delete_keys(s: &mut Session, _: &Value) -> Result<Value> {
-    let cid = s.active_comp_id().ok_or(EngineError::NoComp)?;
-    let sel = s.state.selected_keys.clone();
-    let time = s.time();
+fn delete_keys(s: &mut Session, p: &Value) -> Result<Value> {
+    let named = named_target(s, p, "keys.delete")?;
+    let by_name = named.is_some();
+    let (cid, sel) = match named {
+        Some(named) => named,
+        None => (s.active_comp_id().ok_or(EngineError::NoComp)?, s.state.selected_keys.clone()),
+    };
+    let time = s.time_of(cid);
     s.edit("Delete Keyframes", None, |proj, st| {
         let comp = proj.comp_mut(cid).ok_or(EngineError::NoComp)?;
         let mut removed = 0usize;
+        let mut gone = std::collections::HashSet::new();
         let mut changed = std::collections::BTreeSet::new();
         for k in &sel {
             // A layer locked after its keys were selected keeps them (the selection stays too).
@@ -1266,12 +1330,23 @@ fn delete_keys(s: &mut Session, _: &Value) -> Result<Value> {
                 }
                 pr.keys.remove(i);
                 removed += 1;
+                gone.insert(*k);
                 if pr.match_id == "type" {
                     changed.insert((k.layer, k.prop));
                 }
             }
         }
-        st.selected_keys.retain(|k| comp.layer(k.layer).is_some_and(|l| l.switches.locked));
+        if by_name {
+            // The selection of the comp stays as it was, minus the keys that are gone.
+            if let Some(selected) = comp_key_selection(st, cid) {
+                selected.retain(|k| !gone.contains(k));
+            }
+            if st.active_comp != Some(cid) && st.comp_selections.get(&cid).is_some_and(|sel| sel.is_empty()) {
+                st.comp_selections.remove(&cid);
+            }
+        } else {
+            st.selected_keys.retain(|k| comp.layer(k.layer).is_some_and(|l| l.switches.locked));
+        }
         for (layer, prop) in changed {
             sync_polystar_property(proj, st, cid, layer, prop, time)?;
         }
@@ -1319,7 +1394,7 @@ fn interpolation(s: &mut Session, p: &Value) -> Result<Value> {
     let out = if matches!(temporal.as_deref(), Some("autobezier" | "auto" | "continuousbezier" | "continuous")) { out.or(Some(Interp::Bezier)) } else { out };
     let spatial = str_p(p, "spatial").map(|v| v.to_ascii_lowercase());
     let roving = b_p(p, "roving");
-    edit_keys(s, "Keyframe Interpolation", None, move |keys, i, _| {
+    edit_keys_of(s, p, "keys.interpolation", "Keyframe Interpolation", None, move |keys, i, _| {
         if let Some(sp) = spatial.as_deref() {
             // (Bezier keeps the current handles, with handles where the path left straight.)
             let (tin, tout) = effectcraft_keyframe::spatial_handles(keys, i);
@@ -1445,7 +1520,7 @@ fn velocity(s: &mut Session, p: &Value) -> Result<Value> {
             in_inf = out_inf.clone();
         }
     }
-    edit_keys(s, "Keyframe Velocity", merge_p(p), move |keys, i, _| {
+    edit_keys_of(s, p, "keys.velocity", "Keyframe Velocity", merge_p(p), move |keys, i, _| {
         let n = keys[i].value.dims().max(1);
         // Current presentation of each side, so unspecified parts keep their values.
         let cur = |keys: &[Keyframe], out: bool| -> Vec<Ease> {
@@ -1635,12 +1710,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Keyframes",
             [],
             None,
-            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does)}",
+            "{keys: [{layer, prop: uid | path (or `path`), time (layer s by default)}], timeBase?: layer|comp, add?, toggle?: bool (Shift+click: in or out of the selection), selectProperties?: bool (their properties and layers too, as a Timeline click does), comp? (only the active composition)}",
             has_comp,
             select_keys
         ),
         cmd!("keys.move", "Move Keyframes", [], None, "{delta (s), merge?}", has_keys, move_keys),
-        cmd!("keys.delete", "Delete Keyframes", [], None, "{}", has_keys, delete_keys),
+        cmd!(
+            "keys.delete",
+            "Delete Keyframes",
+            [],
+            None,
+            "{keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
+            has_keys,
+            delete_keys
+        ),
         cmd!("keys.easyEase", "Easy Ease", ["Animation", "Keyframe Assistant"], Some("F9"), "{which?: both|in|out}", has_keys, ease),
         cmd!("keys.easyEaseIn", "Easy Ease In", ["Animation", "Keyframe Assistant"], Some("Shift+F9"), "{}", has_keys, |s, _| ease(s, &json!({"which": "in"}))),
         cmd!("keys.easyEaseOut", "Easy Ease Out", ["Animation", "Keyframe Assistant"], Some("Cmd+Shift+F9"), "{}", has_keys, |s, _| ease(
@@ -1654,7 +1737,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Interpolation...",
             ["Animation"],
             Some("Cmd+Alt+K"),
-            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?}",
+            "{interpolation?: linear|bezier|continuousBezier|autoBezier|hold, in?|out?: linear|bezier|hold, autoBezier?, continuous?, spatial?: linear|bezier|continuousBezier|autoBezier, roving?, keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             interpolation
         ),
@@ -1663,7 +1746,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Keyframe Velocity...",
             ["Animation"],
             Some("Cmd+Shift+K"),
-            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?}",
+            "{inSpeed?, inInfluence? %, outSpeed?, outInfluence? % (numbers or per-dimension arrays), continuous?, keys?: [{layer, prop: uid | path (or `path`), time}] (these keys of `comp` (default the active one) instead of the selection; the selection and the active composition stay as they are), timeBase?: layer|comp, comp?}",
             has_keys,
             velocity
         ),

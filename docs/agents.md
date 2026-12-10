@@ -378,6 +378,12 @@ build real projects through these interfaces; they are worked examples of everyt
   only on those properties (the Timeline passes its revealed ones, as J / K and Ctrl+Alt+A do).
 * **Easing with Keyframe Velocity**: select keys by path, `keys.select {"keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`,
   then `keys.velocity {"outSpeed":0,"outInfluence":33.33}`.
+  `keys.delete`, `keys.velocity` and `keys.interpolation` also take the keys themselves, in
+  `keys.select`'s form, and the composition they are in: `keys.delete {"comp":"Intro","keys":[{"layer":"Ring","path":"contents/trim/end","time":0}]}`
+  acts on those keys of that composition (the active one when `comp` is left out) and leaves the
+  active composition and every key selection as they were, except that a deleted key is no longer selected. A key
+  that matches nothing refuses the whole call. `keys.select` only selects in the active composition and refuses a
+  `comp` that names another.
 * **Gradients**: `set_property {"path":"contents/gfill/colors","value":["#0080ff","#ffff00"]}` or
   `{"colors":[[0,"#0080ff"],[1,[1,1,0]]],"opacities":[[0,1],[1,0.5]]}`.
 * **Projects**: `file.import` takes `.ecproj` / `.ecprojx` and After Effects projects (`.aep`, `.aepx`)
