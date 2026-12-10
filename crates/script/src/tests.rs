@@ -1228,6 +1228,62 @@ fn footage_proxies_sequences_and_conform_rate() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #4137: `mainSource.loop = n` is Interpret Footage ▸ Loop; it was ignored, so the footage kept playing once.
+#[test]
+fn main_source_loop_is_written_to_the_footage() {
+    use effectcraft_engine::project::ItemKind;
+    let dir = std::env::temp_dir().join(format!("ec-script-loop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("shot_0001.png"), b"").unwrap();
+    let pick = serde_json::to_string(&dir.join("shot_0001.png").to_string_lossy().replace('\\', "/")).unwrap();
+    let mut s = session();
+    s.importer = Some(Arc::new(Stills));
+    let o = ok(
+        &mut s,
+        &format!(
+            "var item = app.project.importFile(new ImportOptions(new File({pick}))); var before = item.mainSource.loop;\
+             item.mainSource.loop = 10; var after = item.mainSource.loop;\
+             var bad = 'none'; try {{ item.mainSource.loop = 0; }} catch (e) {{ bad = String(e); }}\
+             var inf = 'none'; try {{ item.mainSource.loop = Infinity; }} catch (e) {{ inf = String(e); }}\
+             [before, after, item.mainSource.loop, bad, inf]"
+        ),
+    );
+    assert_eq!(o.result.as_array().map(|a| a[..3].to_vec()), Some(vec![json!(1), json!(10), json!(10)]), "{:?}", o.result);
+    assert!(o.result[3].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "{:?}", o.result);
+    assert!(o.result[4].as_str().is_some_and(|m| m.contains("loop must be 1 or more")), "Infinity is rejected: {:?}", o.result);
+    let loops: Vec<u32> = s.project.items.values().filter_map(|i| if let ItemKind::Footage(f) = &i.kind { Some(f.loop_count) } else { None }).collect();
+    assert_eq!(loops, [10], "the project's footage holds the loop count");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #4137: CAMERA_OR_POINT_OF_INTEREST on a 3D layer is Orient Towards Camera (it was refused as "towardsPointOfInterest
+/// is not available"); on a camera it stays Orient Towards Point of Interest, and a text layer keeps reading
+/// back CHARACTERS_TOWARD_CAMERA.
+#[test]
+fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var comp = app.project.items.addComp("Orient", 640, 360, 1, 2, 25);
+        var cam = comp.layers.addCamera("Cam", [320, 180]);
+        var card = comp.layers.addSolid([1, 0, 0], "Card", 640, 360, 1);
+        card.threeDLayer = true;
+        card.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        cam.autoOrient = AutoOrientType.CAMERA_OR_POINT_OF_INTEREST;
+        var all = [card, cam].map(function (l) { return [l.__info().autoOrient, l.autoOrient === AutoOrientType.CAMERA_OR_POINT_OF_INTEREST]; });
+        card.autoOrient = AutoOrientType.NO_AUTO_ORIENT;
+        all.push(card.__info().autoOrient);
+        var txt = comp.layers.addText("Hi");
+        txt.threeDLayer = true;
+        txt.autoOrient = AutoOrientType.CHARACTERS_TOWARD_CAMERA;
+        all.push(txt.autoOrient === AutoOrientType.CHARACTERS_TOWARD_CAMERA);
+        all
+        "#,
+    );
+    assert_eq!(o.result, json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off", true]), "{:?}", o.result);
+}
+
 /// #813: `AVLayer.replaceSource` changes the source item and keeps the layer's name, timing and
 /// properties; a folder is not a source.
 #[test]
