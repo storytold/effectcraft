@@ -57,6 +57,7 @@ mod ui_info_tracker_a11y;
 mod ui_inline_edit;
 mod ui_keyframes;
 mod ui_large_project;
+mod ui_layer_menu_fit_width_height;
 mod ui_layer_panel_zoom;
 mod ui_layer_source_picker;
 mod ui_light_settings;
