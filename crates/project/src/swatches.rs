@@ -343,15 +343,18 @@ pub struct Synced {
     comps: Vec<(ItemId, std::sync::Arc<crate::Comp>)>,
 }
 
-/// [`sync`] for an edit, which does nothing when neither `before` nor `p` has swatches: links to
-/// swatches that aren't there are dropped when a file is read ([`repair`]) and an import relinks
-/// them, so none are left to fix. Gives what [`Synced::resync`] needs, or `None` when the edited
-/// project has no swatch to link to (the first pass has then unlinked everything).
+/// [`sync`] for an edit. Gives what [`Synced::resync`] needs, or `None` when the edited project
+/// has no swatch to link to (the first pass has then unlinked everything).
+///
+/// When neither `before` nor `p` has swatches, only the comps the edit changed are looked at: a
+/// link there can only have come in pasted (a layer or effect copied before its palette was
+/// deleted), and it is dropped, keeping the colour. Solids can't gain a link without a swatch.
 ///
 /// Call it before the Essential Properties follow their comps, whose copies of a linked colour
 /// (the control's targets) the second pass has to check, so `resync` after them.
 pub fn sync_edit(before: &Project, p: &mut Project) -> Option<Synced> {
     if before.swatches.is_empty() && p.swatches.is_empty() {
+        sync_properties(before, p, false, &HashMap::new());
         return None;
     }
     let table_changed = p.swatches != before.swatches || p.settings.working_space != before.settings.working_space;
