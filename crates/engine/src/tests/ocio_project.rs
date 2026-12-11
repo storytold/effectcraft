@@ -306,6 +306,9 @@ fn a_refused_stored_path_sent_back_unchanged_does_not_block_other_settings() {
         let mut o = Session::default();
         let r = o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
         assert_eq!((o.project.settings.ocio_config.as_deref(), &r["ocio"]["loaded"]), (Some(url), &json!(false)));
+        // The reason it was refused, not a relative path's (the project was opened from a file).
+        let error = r["ocio"]["error"].as_str().unwrap_or_default();
+        assert!(!error.is_empty() && !error.contains("no folder"), "{url:?}: {error}");
         o.execute("file.projectSettings", json!({"ocioConfig": url, "bitDepth": 16})).unwrap();
         assert_eq!(o.project.settings.bit_depth, effectcraft_project::BitDepth::Bpc16, "{url:?}");
         assert!(o.execute("file.projectSettings", json!({"ocioConfig": "/a.ocio\n/b.ocio"})).is_err(), "a changed value is still checked");
@@ -400,5 +403,64 @@ fn a_relative_studio_default_is_never_stored_even_with_the_variable_set() {
     assert!(s.project.settings.ocio_config.is_none(), "{r}");
     assert_eq!(s.project.settings.color_engine, ColorEngine::Ocio, "the variable's config still applies");
     assert!(r["ocioNotice"].as_str().is_some_and(|n| n.contains("relative")), "{r}");
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// An `OCIO` variable set to blanks is unset everywhere: the project's config can still be
+/// changed, as the status reports the project's own source.
+#[test]
+fn a_blank_ocio_environment_variable_does_not_lock_the_project_config() {
+    let d = tmp("blank-env");
+    let (a, b) = (write_config(&d, "a.ocio", ColorSpace::AcesCg), write_config(&d, "b.ocio", ColorSpace::AcesCg));
+    let mut s = Session { ocio_env: Some("   ".into()), ..Default::default() };
+    s.execute("comp.new", json!({"width": 8, "height": 8, "duration": 1})).unwrap();
+    let r = s.execute("file.projectSettings", json!({"ocioConfig": a})).unwrap();
+    assert_eq!(r["ocio"]["source"], "project", "{r}");
+    s.execute("file.projectSettings", json!({"ocioConfig": b})).unwrap();
+    assert_eq!(s.project.settings.ocio_config.as_deref(), Some(b.as_str()));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// [`Rooted`], counting reads of `.ocio` files.
+struct Counted(Rooted, std::sync::Arc<std::sync::atomic::AtomicUsize>);
+impl crate::Services for Counted {
+    fn read_file(&self, path: &str) -> std::io::Result<Vec<u8>> {
+        if path.ends_with(".ocio") {
+            self.1.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
+        self.0.read_file(path)
+    }
+    fn write_file(&self, path: &str, data: &[u8]) -> std::io::Result<()> {
+        self.0.write_file(path, data)
+    }
+    fn stamp(&self, path: &str) -> Option<(u64, u128)> {
+        self.0.stamp(path)
+    }
+    fn read_restricted(&self) -> bool {
+        true
+    }
+    fn may_read(&self, path: &str) -> bool {
+        self.0.may_read(path)
+    }
+}
+
+/// Opening a project in a confined session reads its config once for both the notice and the
+/// status it reports, not once for each.
+#[test]
+fn opening_a_project_reads_its_config_once() {
+    use std::sync::atomic::Ordering;
+    let d = tmp("read-once");
+    // Its working space differs from the project's, so the open also has a notice to give.
+    let cfg = write_config(&d, "studio.ocio", ColorSpace::AcesCg);
+    let mut s = session();
+    s.execute("file.projectSettings", json!({"ocioConfig": cfg})).unwrap();
+    let path = d.join("p.ecproj");
+    s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    std::fs::write(&cfg, config_text(ColorSpace::Aces2065, true)).unwrap();
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut o = Session { services: std::sync::Arc::new(Counted(Rooted(d.clone()), reads.clone())), ..Default::default() };
+    let r = o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    assert_eq!((&r["ocio"]["loaded"], r["ocioNotice"].is_string()), (&json!(true), true), "{r}");
+    assert_eq!(reads.load(Ordering::Relaxed), 1, "{r}");
     let _ = std::fs::remove_dir_all(d);
 }

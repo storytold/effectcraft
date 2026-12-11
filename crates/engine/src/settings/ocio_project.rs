@@ -61,7 +61,7 @@ pub struct Active {
 }
 
 /// A non-empty, trimmed path.
-fn some_path(p: Option<&str>) -> Option<&str> {
+pub(crate) fn some_path(p: Option<&str>) -> Option<&str> {
     p.map(str::trim).filter(|p| !p.is_empty())
 }
 
@@ -181,14 +181,21 @@ pub struct Notice {
     pub once: bool,
 }
 
-/// Why the config at `p` isn't read: a relative path (resolved against the project's folder when
-/// it is chosen or opened, [`resolve_stored`], so one left over has no folder), or one the
-/// session can't read.
+/// Why the config at `p` isn't read: one the session can't read, which also says why a path was
+/// refused when the project opened (a URL, another system's path), else a relative path
+/// (resolved against the project's folder when it is chosen or opened, [`resolve_stored`], so
+/// one left over has no folder).
 fn gate(p: &str, readable: Readable) -> Result<Option<String>, String> {
+    let checked = readable(p)?;
     if !std::path::Path::new(p).is_absolute() {
-        return Err(format!("{p}: a relative path, and the project has no folder to take it from"));
+        return Err(relative_reason(p));
     }
-    readable(p)
+    Ok(checked)
+}
+
+/// Why a relative config path isn't read.
+fn relative_reason(p: &str) -> String {
+    format!("{p}: a relative path, and the project has no folder to take it from")
 }
 
 /// The config at `p`: from the text a confined session checked, else read (and cached) by
@@ -220,14 +227,36 @@ pub fn resolve(path: Option<&str>, readable: Readable) -> Resolved {
     }
 }
 
+/// The active config of project settings, read once: what [`notice`] and [`status`] report on.
+pub struct Loaded {
+    active: Active,
+    /// The config, or why it can't be read (`None`: the built-in config).
+    config: Option<Result<std::sync::Arc<Config>, String>>,
+}
+
+/// Read the active config of `st` ([`gate`], then [`load_checked`]).
+pub fn load_active(ctx: Ctx, st: &ProjectSettings) -> Loaded {
+    let active = active(ctx.env, st, ctx.studio);
+    let config = active.path.as_deref().map(|p| gate(p, ctx.readable).and_then(|checked| load_checked(p, checked)));
+    Loaded { active, config }
+}
+
 /// A notice for a project whose active config can't be used as saved (a missing file, a config
 /// that no longer gives its working space), for the open toast.
 pub fn notice(ctx: Ctx, st: &ProjectSettings) -> Option<Notice> {
     if st.color_engine != ColorEngine::Ocio {
         return None;
     }
-    let a = active(ctx.env, st, ctx.studio);
-    let path = a.path.as_deref()?;
+    notice_of(st, &load_active(ctx, st))
+}
+
+/// [`notice`] from the config `loaded` for `st`.
+pub fn notice_of(st: &ProjectSettings, loaded: &Loaded) -> Option<Notice> {
+    if st.color_engine != ColorEngine::Ocio {
+        return None;
+    }
+    let a = &loaded.active;
+    a.path.as_deref()?;
     let env = a.source == Source::Env;
     let (from, from_cap) = if env {
         ("the OCIO environment variable's config", "The OCIO environment variable's config")
@@ -235,7 +264,15 @@ pub fn notice(ctx: Ctx, st: &ProjectSettings) -> Option<Notice> {
         ("the project's OCIO config", "The project's OCIO config")
     };
     let n = |text: String, once: bool| Some(Notice { text, once });
-    match resolve(Some(path), ctx.readable) {
+    let resolved = match &loaded.config {
+        None => Resolved::BuiltIn,
+        Some(Err(e)) => Resolved::Unreadable(e.clone()),
+        Some(Ok(cfg)) => match resolve_working_space(cfg) {
+            Ok((_, ws)) => Resolved::Space(ws),
+            Err(e) => Resolved::Refused(e),
+        },
+    };
+    match resolved {
         Resolved::Unreadable(e) => n(format!("Can't read {from} ({e}); using the built-in ACES config instead."), env),
         Resolved::Refused(e) => n(format!("{from_cap} can't set the working space ({e}); the project keeps its working space."), env),
         Resolved::Space(ws) if st.working_space != Some(ws) => n(
@@ -255,7 +292,12 @@ pub fn notice(ctx: Ctx, st: &ProjectSettings) -> Option<Notice> {
 /// could be read, the working space it gives, and its displays, views, looks and colour spaces,
 /// which are listed for information only (not applied yet).
 pub fn status(ctx: Ctx, st: &ProjectSettings) -> Value {
-    let a = active(ctx.env, st, ctx.studio);
+    status_of(ctx, st, &load_active(ctx, st))
+}
+
+/// [`status`] from the config `loaded` for `st`.
+pub fn status_of(ctx: Ctx, st: &ProjectSettings, loaded: &Loaded) -> Value {
+    let a = &loaded.active;
     let mut out = json!({
         "source": a.source.id(),
         "path": a.path,
@@ -267,28 +309,23 @@ pub fn status(ctx: Ctx, st: &ProjectSettings) -> Value {
         "inUse": st.color_engine == ColorEngine::Ocio,
         "supportedWorkingSpaces": ocio_working_spaces().map(ColorSpace::id).collect::<Vec<_>>(),
     });
-    let Some(path) = a.path.as_deref() else {
-        out["loaded"] = json!(true);
-        out["name"] = json!("built-in ACES config");
-        return out;
-    };
-    let fail = |mut out: Value, e: String| {
-        out["loaded"] = json!(false);
-        out["error"] = json!(e);
-        out["fallback"] = json!("builtIn");
-        out
-    };
-    let checked = match gate(path, ctx.readable) {
-        Ok(t) => t,
-        Err(e) => return fail(out, e),
-    };
-    let cfg = match load_checked(path, checked) {
-        Ok(c) => c,
-        Err(e) => return fail(out, e),
+    let cfg = match &loaded.config {
+        None => {
+            out["loaded"] = json!(true);
+            out["name"] = json!("built-in ACES config");
+            return out;
+        }
+        Some(Err(e)) => {
+            out["loaded"] = json!(false);
+            out["error"] = json!(e);
+            out["fallback"] = json!("builtIn");
+            return out;
+        }
+        Some(Ok(c)) => c,
     };
     out["loaded"] = json!(true);
     out["name"] = json!(cfg.name);
-    match resolve_working_space(&cfg) {
+    match resolve_working_space(cfg) {
         Ok((name, ws)) => {
             out["sceneLinear"] = json!(name);
             out["workingSpace"] = json!(ws.id());
@@ -389,6 +426,10 @@ impl crate::Session {
             if let Some((_, why)) = refused.as_ref().filter(|(r, _)| r == p) {
                 return Err(why.clone());
             }
+            // Not looked up: a relative path would be found from the working directory.
+            if !std::path::Path::new(p).is_absolute() {
+                return Err(relative_reason(p));
+            }
             if services.stamp(p).is_none() {
                 return Err(format!("{p}: not found, or outside the folders this session may read"));
             }
@@ -438,6 +479,16 @@ impl crate::Session {
         let readable = self.ocio_readable();
         let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
         notice(ctx, &self.project.settings)
+    }
+
+    /// [`Session::ocio_notice`] and [`Session::ocio_status`] from one read of the config, for a
+    /// command that reports both (opening a project).
+    pub fn ocio_notice_and_status(&self) -> (Option<Notice>, Value) {
+        let readable = self.ocio_readable();
+        let ctx = Ctx { env: self.ocio_env.as_deref(), studio: Some(&self.prefs.project.default_ocio_config), readable: &readable };
+        let st = &self.project.settings;
+        let loaded = load_active(ctx, st);
+        (notice_of(st, &loaded), status_of(ctx, st, &loaded))
     }
 
     /// [`seed_new_project`] for the untitled project a session starts with, once the settings

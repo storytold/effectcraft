@@ -25,11 +25,11 @@ fn new_project(s: &mut Session, _: &Value) -> Result<Value> {
         s.ocio_refused = ocio_refused;
         s.stored_paths.add(&s.project, Some(&tpl));
         s.update_sentinel();
-        let notice = s.ocio_notice();
+        let (notice, ocio) = s.ocio_notice_and_status();
         if let Some(n) = &notice {
             s.ocio_notify(n);
         }
-        return Ok(json!({"template": tpl, "ocio": s.ocio_status(), "ocioNotice": notice.map(|n| n.text)}));
+        return Ok(json!({"template": tpl, "ocio": ocio, "ocioNotice": notice.map(|n| n.text)}));
     }
     let mut proj = Project::default();
     let notice = s.seed_new_project_color(&mut proj.settings);
@@ -111,7 +111,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
         ));
     }
     // The OCIO config is read, never changed: a missing one falls back to the built-in config.
-    let ocio_notice = s.ocio_notice();
+    let (ocio_notice, ocio) = s.ocio_notice_and_status();
     if let Some(n) = &ocio_notice {
         s.ocio_notify(n);
     }
@@ -121,7 +121,7 @@ pub(crate) fn open(s: &mut Session, p: &Value) -> Result<Value> {
     if s.check_footage_on_open {
         crate::footage_check::start(s, None, false)?;
     }
-    Ok(json!({"path": path, "savedBy": saved_by, "repaired": repaired, "ocio": s.ocio_status(), "ocioNotice": ocio_notice}))
+    Ok(json!({"path": path, "savedBy": saved_by, "repaired": repaired, "ocio": ocio, "ocioNotice": ocio_notice}))
 }
 
 /// The project file's text for `path`: `.ecproj` JSON, or XML for `.ecprojx` / `.xml` (a
@@ -818,7 +818,8 @@ fn ocio_config_setting(
             _ => return Err(bad(cmd, "ocioConfig: a path to an .ocio file, or null to use the built-in config")),
         };
         if new != proj.settings.ocio_config {
-            if let Some(e) = env {
+            // A blank value is unset, as everywhere the active config is chosen.
+            if let Some(e) = ocio_project::some_path(env) {
                 return Err(bad(cmd, format!("the OCIO environment variable is set ({e}) and overrides the project's OCIO config; unset it to choose one")));
             }
             // Choosing a config chooses the OCIO engine (the HDR default as for colorEngine).
