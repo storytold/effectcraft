@@ -1679,7 +1679,9 @@ impl Inner {
             let mut next = Self::locate(footage, next_t, float);
             next.key.size = loc.key.size;
             next.key.q8 = loc.key.q8;
-            if next.key != loc.key && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
+            // A sized 8-bit frame kept as float is a hit for `frame_px` too (#4782).
+            let float_hit = next.key.q8 && next.key.size != (0, 0) && c.lru.map.contains_key(&Key { q8: false, ..next.key.clone() });
+            if next.key != loc.key && !float_hit && !c.lru.map.contains_key(&next.key) && !c.inflight.contains_key(&next.key) {
                 self.prefetch(footage, next_t, size, float, loc.key.q8, c.forgets);
             }
         }

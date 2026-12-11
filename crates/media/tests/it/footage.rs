@@ -374,6 +374,29 @@ fn unscaled_frames_played_at_reduced_size_are_kept_once() {
     // (plus at most the frame read ahead after the last one)
     let frames = pool.stats().frames;
     assert!(frames <= n as usize + 1, "{frames} entries for {n} frames");
+    // Played again, warm: every frame is cached as float at that size, which the 8-bit request
+    // takes as a hit, so nothing is read ahead.
+    settle(&pool);
+    let before = pool.stats().prefetched;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "warm frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("warm frame");
+    }
+    let after = pool.stats().prefetched;
+    assert_eq!(after, before, "read-ahead started for frames already cached as float");
+}
+
+/// Waits (a bounded while) until no read-ahead is decoding: the cache counters stop changing.
+fn settle(pool: &MediaPool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut still) = (pool.stats(), 0);
+    while still < 10 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = pool.stats();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
 }
 
 /// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
