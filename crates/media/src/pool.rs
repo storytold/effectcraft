@@ -1988,7 +1988,7 @@ impl FootageSource for MediaPool {
     fn reads_rows(&self, footage: &Footage, t: Tick) -> bool {
         !footage.missing && self.inner.reads_rows(footage, t)
     }
-    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, float: FloatCurve) -> Option<Arc<Frame8>> {
+    fn frame8(&self, _item: ItemId, footage: &Footage, t: Tick, _size: Option<(u32, u32)>, float: FloatCurve) -> Option<Arc<Frame8>> {
         self.frame8_of(footage, t, float)
     }
 

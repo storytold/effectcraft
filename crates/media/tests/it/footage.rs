@@ -12,7 +12,7 @@ use std::time::Instant;
 use effectcraft_media::{MediaPool, probe, probe_bytes};
 use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use effectcraft_raster::Image;
-use effectcraft_render::FootageSource;
+use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 fn fixtures() -> PathBuf {
@@ -315,6 +315,44 @@ fn h264_frames_at_reduced_sizes() {
         assert!(db > 45.0, "frame {n} at {w}×{h}: {db:.2} dB");
         assert!(Arc::ptr_eq(&sized, &pool.frame_at_size(ItemId(1), &f, t, w, h).expect("frame")), "cached");
     }
+}
+
+/// #4782: an 8-bit 4:2:0 movie's frames at Half, Third and Quarter are kept as 8-bit levels at
+/// that size: the levels of the float frame at that size, to the bit. Asking for them doesn't
+/// stop its full-size frames coming as 8-bit levels.
+#[test]
+fn h264_frames_at_reduced_sizes_as_8_bit_levels() {
+    let Some(p) = h264_mp4() else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, (w, h)) in [(0i64, (960, 540)), (1, (640, 360)), (2, (480, 270))] {
+        let t = t_of(f.frame_rate, n);
+        let q8 = pool.frame8(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb);
+        let float = pool.frame_with(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb).expect("frame");
+        let want: Vec<u8> = float.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+        let got = q8.as_ref().map(|q| (q.width, q.height));
+        assert_eq!(got, Some((w, h)), "frame {n}: 8-bit levels at {w}×{h}");
+        assert!(q8.is_some_and(|q| q.rgba == want), "frame {n} at {w}×{h}: not the float frame's levels");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 3), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced ones");
+}
+
+/// #4782: a frame the pool can't convert at a reduced size (4:4:4 here) isn't 8-bit levels at
+/// that size, nor at full size for it: the renderer takes the float frame. The movie's
+/// full-size frames are still 8-bit levels.
+#[test]
+fn unscaled_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, size) in [(0i64, (320, 180)), (1, (160, 90))] {
+        let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, n), Some(size), FloatCurve::Srgb);
+        assert_eq!(q8.map(|q| (q.width, q.height)), None, "frame {n} at {size:?}");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced requests");
 }
 
 #[test]
