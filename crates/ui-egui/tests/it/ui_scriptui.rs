@@ -625,7 +625,10 @@ fn tab_to_a_control_below_a_tall_panels_dock_scrolls_to_it() {
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
     s.execute("window.scriptPanel", json!({"name": "Tall Panel.jsx"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(380.0, 600.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(380.0, 600.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Tall Panel.jsx").expect("the panel's window").id;
     h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
@@ -689,7 +692,10 @@ fn tab_to_an_item_far_down_a_tall_list_box_scrolls_the_dock_to_it() {
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
     s.execute("window.scriptPanel", json!({"name": "Two Lists.jsx"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(380.0, 600.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(380.0, 600.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Two Lists.jsx").expect("the panel's window").id;
     h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
@@ -736,7 +742,10 @@ fn a_focused_item_of_a_scrolled_tall_list_moves_into_the_dock_once() {
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
     s.execute("window.scriptPanel", json!({"name": "Long List.jsx"})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(380.0, 600.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(380.0, 600.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Long List.jsx").expect("the panel's window").id;
     h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
