@@ -2,7 +2,7 @@ use effectcraft_project::TrackMatte;
 
 use super::{
     EngineError, ItemKind, Label, Layer, LayerId, LayerSource, Result, Session, Tick, Value, b_p, bad, build, f_p, int_p, json, layer_mut, layers_p, merge_p,
-    resolve_layer, str_p, uint_fit, unlocked, with,
+    resolve_layer, str_p, unlocked, with,
 };
 
 pub(super) fn timing(s: &mut Session, p: &Value) -> Result<Value> {
@@ -163,7 +163,7 @@ pub(super) fn arrange(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
     let ids = unlocked(s, cid, ids, "layer.arrange")?;
     let how = str_p(p, "to").unwrap_or("front").to_string();
-    let index = uint_fit::<usize>(p, "index")?;
+    let index = crate::cmd::uint_fit::<usize>(p, "index")?;
     // `above`: put the layers right above that one (the timeline's drag to reorder).
     let above = match p.get("above") {
         Some(v) => {
