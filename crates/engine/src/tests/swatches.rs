@@ -764,6 +764,22 @@ fn copied_effects_dont_carry_swatch_links_into_another_project() {
 }
 
 #[test]
+fn a_copied_effect_pasted_after_its_palette_is_deleted_is_not_linked() {
+    let (mut s, _, l) = setup();
+    run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}));
+    run(&mut s, "swatch.link", json!({"layer": l, "path": FILL, "swatch": "Navy"}));
+    s.state.selected_props = vec![(LayerId(l), first_effect(&s, l))];
+    run(&mut s, "edit.copy", json!({}));
+    // The last palette goes, so the project has no swatches when the copy is pasted.
+    run(&mut s, "swatch.deletePalette", json!({"palette": "Palette"}));
+    assert!(s.project.swatches.is_empty());
+    let fx = run(&mut s, "effect.paste", json!({"layers": [l]}))["effects"][0].as_u64().unwrap();
+    let (pr, colour) = fx_fill(&s, l, fx);
+    assert_eq!(pr.swatch, None, "no link to a swatch that is gone");
+    assert!(close(colour, NAVY), "the colour stays the copied one: {colour:?}");
+}
+
+#[test]
 fn reverting_keeps_copied_links_to_the_swatches_the_project_still_has() {
     let (mut s, _, l) = setup();
     let navy = run(&mut s, "swatch.new", json!({"name": "Navy", "color": "#203060"}))["id"].as_u64().unwrap();
