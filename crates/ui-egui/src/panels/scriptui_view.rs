@@ -763,9 +763,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
         return;
     };
     // Docked panels fill their frame (ScriptUI lays them out at the panel's size).
-    let fill = panel_fill(rect.size(), [w.root.bounds[2], w.root.bounds[3]], ui.spacing().scroll.allocated_width());
-    w.root.fixed_bounds = Some([0.0, 0.0, fill[0], fill[1]]);
-    layout(&mut w);
+    fit_panel(&mut w, rect.size(), ui.spacing().scroll.allocated_width());
     // A modal script dialog blocks the panels too.
     let modal = modal_window_open(app);
     let mut acts = vec![];
@@ -826,6 +824,29 @@ fn panel_fill(dock: egui::Vec2, window: [f64; 2], bar: f32) -> [f64; 2] {
         f64::from(dock.x).max(window[0])
     };
     [width, f64::from(dock.y).max(window[1])]
+}
+
+/// Lay out a docked panel's window `w` to fill `dock` ([`panel_fill`]), with a vertical scroll
+/// bar `bar` wide. onResize tells the script its dock's whole width, so a control it places with
+/// explicit bounds can reach past a window narrowed for that bar: then the window keeps the
+/// dock's width (or the control's) and scrolls both ways, so that strip stays reachable.
+fn fit_panel(w: &mut ScriptWindow, dock: egui::Vec2, bar: f32) {
+    let fill = panel_fill(dock, [w.root.bounds[2], w.root.bounds[3]], bar);
+    w.root.fixed_bounds = Some([0.0, 0.0, fill[0], fill[1]]);
+    layout(w);
+    let right = controls_right(&w.root);
+    if fill[0] < f64::from(dock.x) && right > w.root.bounds[2] + 0.5 {
+        w.root.fixed_bounds = Some([0.0, 0.0, f64::from(dock.x).max(right), fill[1]]);
+        layout(w);
+    }
+}
+
+/// The right edge of the furthest-reaching control shown in `w` (window coordinates): the
+/// visible ones, and of a tabbed panel the active tab's.
+fn controls_right(w: &Widget) -> f64 {
+    let shown: Box<dyn Iterator<Item = &Widget>> =
+        if w.kind == WidgetKind::TabbedPanel { Box::new(w.children.get(w.active_tab).into_iter()) } else { Box::new(w.children.iter()) };
+    shown.filter(|c| c.visible).map(|c| (c.bounds[0] + c.bounds[2]).max(controls_right(c))).fold(0.0, f64::max)
 }
 
 /// Whether a docked panel's scroll bars may show: never while its window fits the dock.
@@ -937,6 +958,37 @@ mod tests {
         assert_eq!(wide[0], f64::from(DOCK.x) + 50.0);
         // A window that fits fills the whole dock, as before.
         assert_eq!(panel_fill(DOCK, [100.0, 100.0], bar), [f64::from(DOCK.x), f64::from(DOCK.y)]);
+    }
+
+    /// A tall panel whose script placed a control with explicit bounds out to the dock's right
+    /// edge (the width onResize reports) keeps a window that wide, so horizontal scrolling still
+    /// reaches the strip the vertical bar covers. A tall panel of flexible controls is narrowed
+    /// to the room the bar leaves, frame after frame.
+    #[test]
+    fn a_tall_panel_keeps_an_explicitly_placed_control_reachable() {
+        let bar = egui::style::ScrollStyle::solid().allocated_width();
+        let dock_w = f64::from(DOCK.x);
+        let button = |id: u32| Widget { id, kind: WidgetKind::Button, visible: true, preferred_size: Some([80.0, 30.0]), ..Default::default() };
+        let tall = |edge: bool| {
+            let mut children: Vec<Widget> = (1..=30).map(button).collect();
+            if edge {
+                children.push(Widget { fixed_bounds: Some([dock_w - 80.0, 10.0, dock_w, 40.0]), ..button(99) });
+            }
+            // As a script's onResize sizes it: the dock's width, taller than the dock.
+            let root =
+                Widget { visible: true, align_children: vec!["fill".into(), "top".into()], bounds: [0.0, 0.0, dock_w, 1200.0], children, ..Default::default() };
+            ScriptWindow { visible: true, root, ..Default::default() }
+        };
+        let right = |w: &ScriptWindow| w.root.children.iter().map(|c| c.bounds[0] + c.bounds[2]).fold(0.0, f64::max);
+        let (mut edge, mut flex) = (tall(true), tall(false));
+        for frame in 0..3 {
+            fit_panel(&mut edge, DOCK, bar);
+            fit_panel(&mut flex, DOCK, bar);
+            assert!(edge.root.bounds[3] > f64::from(DOCK.y), "frame {frame}: the panel is taller than its dock");
+            assert!(right(&edge) >= dock_w - 0.5, "frame {frame}: the control stays at the dock's edge");
+            assert!(edge.root.bounds[2] >= right(&edge), "frame {frame}: the window reaches the control: {:?}", edge.root.bounds);
+            assert!(flex.root.bounds[2] < dock_w && right(&flex) <= flex.root.bounds[2], "frame {frame}: narrowed: {:?}", flex.root.bounds);
+        }
     }
 
     #[test]
