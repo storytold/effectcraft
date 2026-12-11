@@ -355,6 +355,27 @@ fn unscaled_frames_at_reduced_sizes_are_not_8_bit_levels() {
     assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced requests");
 }
 
+/// #4782: playing a movie whose frames aren't 8-bit levels at Half, asking each frame as levels
+/// and then as float (what the renderer does), keeps one entry per frame: a frame read ahead and
+/// waited for isn't kept again under its 8-bit key.
+#[test]
+fn unscaled_frames_played_at_reduced_size_are_kept_once() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = Some((320, 180));
+    let n = 20;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("frame");
+    }
+    // (plus at most the frame read ahead after the last one)
+    let frames = pool.stats().frames;
+    assert!(frames <= n as usize + 1, "{frames} entries for {n} frames");
+}
+
 /// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
 /// movie's are, but they are not 8-bit levels at that size (nor at full size): its float frames
 /// keep the extra bits.

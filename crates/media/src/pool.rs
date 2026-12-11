@@ -1537,6 +1537,10 @@ impl Inner {
                 // another size is not in the frame cache)
                 Waited::Got((Ok(whole), files)) => {
                     reads::note_all(&files);
+                    // (not 8-bit levels: the decoding request kept it under the float key)
+                    if loc.key.q8 && matches!(whole, Pixels::F32(_)) {
+                        return Ok(whole);
+                    }
                     return Ok(self.keep(&loc.key, shape(whole), files, generation));
                 }
                 // The other request was called off (#329), not this one: ask again (and decode
