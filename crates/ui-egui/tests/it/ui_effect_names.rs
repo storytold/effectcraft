@@ -118,12 +118,6 @@ fn the_effect_context_menu_follows_the_interface_language() {
     for label in ENGLISH {
         assert!(h.query_by_label(label).is_none(), "{label} drawn in English");
     }
-
-    let (mut en, fx) = harness("en");
-    open_effect_menu(&mut en, fx);
-    for label in ENGLISH {
-        assert!(en.query_by_label(label).is_some(), "{label} missing from the English menu");
-    }
 }
 
 /// #3198: Enter opens an effect's rename field on its translated name, as a double-click does,

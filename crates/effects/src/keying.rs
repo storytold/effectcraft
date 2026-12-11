@@ -10,14 +10,10 @@ use rayon::prelude::*;
 
 use crate::color_fx::luma_601;
 use crate::util::{Plane, gauss_plane, morph_frac, premul, unpremul};
-use crate::{Buf, EffectCtx, EffectSpec, col, num, p, popup, slider};
+use crate::{Buf, EffectCtx, EffectSpec, col, num, p, pct, popup, slider};
 
-fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
+pub(crate) fn spec(id: &'static str, name: &'static str, category: &'static str, params: Vec<crate::ParamSpec>, render: crate::RenderFn) -> EffectSpec {
     EffectSpec { id, name, category, params, render, gpu: false, float: true }
-}
-
-fn pct() -> ParamUi {
-    slider(0.0, 100.0, 0.0, 100.0, 1)
 }
 
 fn view_popup() -> ParamUi {
@@ -63,7 +59,7 @@ fn matte_of(img: &Image, f: impl Fn([f32; 3], f32) -> f32 + Sync) -> Plane {
 }
 
 /// Index of the largest component and the other two.
-fn primary(c: [f32; 4]) -> (usize, usize, usize) {
+pub fn primary(c: [f32; 4]) -> (usize, usize, usize) {
     if c[1] >= c[0] && c[1] >= c[2] {
         (1, 0, 2)
     } else if c[2] >= c[0] && c[2] >= c[1] {
@@ -73,7 +69,7 @@ fn primary(c: [f32; 4]) -> (usize, usize, usize) {
     }
 }
 
-// ---- Linear Color Key ----
+// Linear Color Key
 
 fn hue_dist(a: [f32; 3], b: [f32; 3]) -> f32 {
     let (ha, sa, _) = rgb_to_hsl(a[0], a[1], a[2]);
@@ -120,7 +116,7 @@ fn linear_color_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Color Key (obsolete) ----
+// Color Key (obsolete)
 
 fn color_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let k = ctx.params.color("keyColor");
@@ -133,8 +129,6 @@ fn color_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     apply_matte(&mut b.img, &m, 0);
     b
 }
-
-// ---- Luma Key ----
 
 /// Luma Key as After Effects 2026 keys a grey ramp (cases 812-814, 719): Key Out Brighter and
 /// Darker cut hard at Threshold and ignore Tolerance; Key Out Similar removes, and Dissimilar
@@ -158,8 +152,6 @@ fn luma_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     apply_matte(&mut b.img, &m, 0);
     b
 }
-
-// ---- Color Difference Key ----
 
 /// Color Difference Key's View options.
 pub const COLOR_DIFF_VIEWS: [&str; 9] = [
@@ -244,7 +236,7 @@ fn color_difference_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Color Range ----
+// Color Range
 
 fn to_lab(c: [f32; 3]) -> [f32; 3] {
     let l = c.map(|v| srgb_to_linear(v.clamp(0.0, 1.0)));
@@ -296,8 +288,6 @@ fn color_range(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Extract ----
-
 fn extract(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let ch = ctx.params.e("channel");
     let bp = ctx.params.f("blackPoint") as f32;
@@ -326,7 +316,7 @@ fn extract(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Screen Key (Keylight-style) ----
+// Screen Key (Keylight-style)
 
 /// Secondary-channel estimate: `balance` weights the larger of the two secondaries.
 #[inline]
@@ -406,7 +396,7 @@ fn screen_key(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Spill suppression ----
+// Spill suppression
 
 /// Faster: limit the key's primary channel to the larger of the other two. Better: remove the
 /// part of each pixel's chroma that points along the key colour's chroma (works for any key
@@ -508,7 +498,7 @@ fn advanced_spill(ctx: &EffectCtx, mut b: Buf) -> Buf {
     b
 }
 
-// ---- Key Cleaner (approximation) ----
+// Key Cleaner (approximation)
 
 fn key_cleaner(ctx: &EffectCtx, mut b: Buf) -> Buf {
     let r = (ctx.params.f("additionalEdgeRadius") * b.scale).max(0.0);

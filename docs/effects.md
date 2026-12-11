@@ -3,7 +3,7 @@
 <!-- Generated from the effect registry (crates/effects/src/catalog.rs); do not edit by hand.
      Regenerate: UPDATE_DOCS=1 cargo test -p effectcraft-effects --lib effects_doc_is_current -->
 
-EffectCraft ships 308 effects with 3213 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
+EffectCraft ships 308 effects with 3223 parameters in total, grouped into the same categories as the Effects & Presets panel. Every effect is our own implementation, written from public behaviour descriptions and standard image-processing literature. Parameter names, order, popup options, units, defaults and ranges follow the reference application so that projects, expressions and muscle memory carry over.
 
 - **GPU**: 280 effects also run on the GPU compositor with identical results.
 - **32**: 308 effects process 32-bit float (HDR, overbright) pixels without clamping.
@@ -203,7 +203,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Fractal | `ec.generate.fractal` | 21 |  | 32 | Implemented |
 | Gradient Ramp | `ec.generate.gradientramp` | 7 | GPU | 32 | Implemented |
 | Grid | `ec.generate.grid` | 12 | GPU | 32 | Implemented |
-| Lens Flare | `ec.generate.lensflare` | 4 | GPU | 32 | Implemented |
+| Lens Flare | `ec.generate.lensflare` | 8 | GPU | 32 | Implemented |
 | Light Rays | `ec.generate.cclightrays` | 10 | GPU | 32 | Implemented |
 | Light Sweep | `ec.generate.cclightsweep` | 9 | GPU | 32 | Implemented |
 | Paint Beads | `ec.generate.ccgluegun` | 22 | GPU | 32 | Implemented |
@@ -223,7 +223,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | VR Blur | `ec.vr.blur` | 4 | GPU | 32 | Implemented |
 | VR Chromatic Aberrations | `ec.vr.chromaticaberrations` | 10 | GPU | 32 | Implemented |
 | VR Color Gradients | `ec.vr.colorgradients` | 31 | GPU | 32 | Implemented |
-| VR Converter | `ec.vr.converter` | 10 | GPU | 32 | Implemented |
+| VR Converter | `ec.vr.converter` | 12 | GPU | 32 | Implemented |
 | VR De-Noise | `ec.vr.denoise` | 6 | GPU | 32 | Implemented |
 | VR Digital Glitch | `ec.vr.digitalglitch` | 42 | GPU | 32 | Implemented |
 | VR Fractal Noise | `ec.vr.fractalnoise` | 21 | GPU | 32 | Implemented |
@@ -326,7 +326,7 @@ Effects are addressed by id (`ec.<category>.<name>`) or display name in commands
 | Foam | `ec.sim.foam` | 36 | GPU | 32 | Implemented |
 | Liquid Particles | `ec.sim.ccmrmercury` | 23 | GPU | 32 | Implemented |
 | Particle Emitter 2D | `ec.sim.ccparticlesystems2` | 21 | GPU | 32 | Implemented |
-| Particle Emitter 3D | `ec.sim.ccparticleworld` | 36 | GPU | 32 | Implemented |
+| Particle Emitter 3D | `ec.sim.ccparticleworld` | 40 | GPU | 32 | Implemented |
 | Particle Playground | `ec.sim.particleplayground` | 92 | GPU | 32 | Implemented |
 | Pixel Scatter | `ec.sim.ccscatterize` | 4 | GPU | 32 | Implemented |
 | Pixel Shatter | `ec.sim.ccpixelpolly` | 10 | GPU | 32 | Implemented |

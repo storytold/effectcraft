@@ -395,7 +395,6 @@ pub fn brushes(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect) {
         set(app, json!({"spacing": nv}));
     }
     y += 30.0;
-    // Brush Dynamics.
     p.text(pos2(x0, y + 8.0), Align2::LEFT_CENTER, tr("Brush Dynamics"), Tokens::semibold(11.5), t.text);
     y += 22.0;
     let opts = vec!["Off".to_string(), "Pen Pressure".to_string()];

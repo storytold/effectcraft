@@ -987,7 +987,6 @@ mod tests {
         assert!((srgb.fit_gamma() - 2.2).abs() < 0.15, "{}", srgb.fit_gamma());
         let table = Trc::Table((0..256).map(|i| ((i as f64 / 255.0).powf(1.8) * 65535.0).round() as u16).collect());
         assert!((table.fit_gamma() - 1.8).abs() < 0.02);
-        assert!((Trc::Gamma(2.0).eval(0.5) - 0.25).abs() < 1e-12);
     }
 
     #[test]

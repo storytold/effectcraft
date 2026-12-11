@@ -43,7 +43,21 @@
   <a href="https://getartcraft.com/apps">All Crafting Apps</a>
 </p>
 
-<br>
+## Project status and recent highlights
+
+EffectCraft is in **alpha**. The native and browser builds support composition, animation and
+export workflows. Compatibility and rendering fidelity are still being refined. See
+[Where it stands](#where-it-stands) for the current limits.
+
+[EffectCraft v0.26.0](https://github.com/storytold/effectcraft/releases/tag/v0.26.0) brings:
+
+- Smoother playback of long-GOP footage by reusing the video decoder between frames.
+- More reliable shutdown and export cleanup when previews are rendering.
+- Better preservation of property links and frozen Object Mattes when projects are duplicated
+  or imported.
+
+See [Releases](https://github.com/storytold/effectcraft/releases) for downloads and full release
+notes, and the [roadmap](ROADMAP.md) for work in development.
 
 <p align="center">
   <img src="docs/images/effectcraft-hero.png" alt="EffectCraft's main window: the animated demo composition in the Composition panel, the Project panel, a Timeline with text, shape and solid layers, and the Properties panel showing the selected text layer's transform, font and paragraph settings" width="100%">
@@ -179,6 +193,9 @@ but not UI-only commands or bridge-only `ui_*` tools.
   the open window while the ArtCraft Launcher's Settings › AI agents switch lets agents use
   EffectCraft, runs headless while it doesn't, and follows the closed-app choice while EffectCraft is closed ([docs/agents.md](docs/agents.md#agents-in-the-open-window)). Tools cover commands, the project and property
   tree, keyframes and rendered frames. This repository ships a ready [`.mcp.json`](.mcp.json).
+- **OpenCode skill:** OpenCode finds the skill in this checkout. To install it for other projects, run
+  `mkdir -p ~/.config/opencode/skills && cp -R .opencode/skills/effectcraft ~/.config/opencode/skills/`.
+  [Configure the EffectCraft MCP server](.opencode/skills/effectcraft/references/workflow.md#connection) separately.
 - **Command line:** one-shot calls with JSON output, for example
   `effectcraft-cli set Main '#1' transform/position '[100,360]' --time 0 main.ecproj --save`
   or `effectcraft-cli render --comp Main --out main.mp4`, or
