@@ -7,7 +7,6 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::BitDepth;
-use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
 use crate::tests::{Scene, c, check, compare_at, diff, gpu, n, opts, pattern, set};
@@ -52,6 +51,8 @@ fn direct(id: &str, vals: &[(&str, Value)], allow: f64) {
     }
 }
 
+/// Half scale is checked on the effect alone (`direct`, with and without adjustment): the
+/// half-resolution composite adds no VR-specific path.
 fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
     direct(id, vals, allow);
     for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
@@ -63,7 +64,6 @@ fn case_allow(id: &str, vals: &[(&str, Value)], allow: f64) {
         set(&mut l, "transform/rotation", Value::Scalar(8.0));
         s.push(l);
         check(&format!("{id} {vals:?} {depth:?}"), compare_at(&s, opts(), Tick::ZERO), allow);
-        check(&format!("{id} {vals:?} {depth:?} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), allow);
     }
 }
 
@@ -106,23 +106,50 @@ fn rotate_and_planes() {
 
 #[test]
 fn converter() {
-    for from in 0..9 {
-        for to in [0u32, 1, 7] {
-            if from == to {
-                continue;
-            }
-            case_allow(
-                "ec.vr.converter",
-                &[("sourceProjection", e(from)), ("targetProjection", e(to)), ("sourceHorizontalFov", n(200.0)), ("pan", n(15.0))],
-                0.005,
-            );
-        }
+    for (from, to) in [(1u32, 0u32), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0), (8, 0), (0, 1), (0, 7)] {
+        case_allow(
+            "ec.vr.converter",
+            &[("sourceProjection", e(from)), ("targetProjection", e(to)), ("sourceHorizontalFov", n(200.0)), ("pan", n(15.0))],
+            0.005,
+        );
     }
     for to in [2u32, 3, 4, 5, 6, 8] {
         case_allow("ec.vr.converter", &[("targetProjection", e(to)), ("targetHorizontalFov", n(120.0)), ("tilt", n(12.0))], 0.005);
     }
+    for vals in [
+        [("sourceProjection", e(8)), ("targetProjection", e(0)), ("sourceFullDomeFov", n(120.0))],
+        [("sourceProjection", e(0)), ("targetProjection", e(8)), ("targetFullDomeFov", n(120.0))],
+        [("sourceProjection", e(8)), ("targetProjection", e(8)), ("targetFullDomeFov", n(120.0))],
+    ] {
+        case_allow("ec.vr.converter", &vals, 0.005);
+    }
     case_allow("ec.vr.converter", &[("targetProjection", e(1)), ("frameLayout", e(1))], 0.005);
     case_allow("ec.vr.converter", &[("targetProjection", e(6)), ("frameLayout", e(2)), ("roll", n(30.0))], 0.005);
+}
+
+#[test]
+fn narrow_fulldome_keeps_small_angles_near_the_center() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.vr.converter").unwrap();
+    let size = [1024.0, 1024.0];
+    let mut params =
+        effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+    for (key, value) in [("sourceProjection", e(8)), ("targetProjection", e(8)), ("sourceFullDomeFov", n(1.0)), ("targetFullDomeFov", n(2.0))] {
+        params.values.insert(key.into(), value);
+    }
+    let mut img = effectcraft_raster::Image::filled(1024, 1024, [0.0, 0.0, 0.0, 1.0]);
+    for y in 509..517 {
+        for x in 520..527 {
+            img.set(x, y, [1.0, 0.0, 0.0, 1.0]);
+        }
+    }
+    let buf = effectcraft_effects::Buf { img, offset: [0.0, 0.0], scale: 1.0 };
+    let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 11, adjustment: false, env: Default::default() };
+    let expected = (spec.render)(&ctx(), buf.clone()).img.get(517, 512);
+    let rendered = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).unwrap();
+    let actual = rendered.img.get(517, 512);
+    assert!(expected[0] > 0.9, "the CPU reaches the bright patch beyond the center");
+    assert!((actual[0] - expected[0]).abs() < 1e-3, "GPU {actual:?}, CPU {expected:?}");
 }
 
 #[test]

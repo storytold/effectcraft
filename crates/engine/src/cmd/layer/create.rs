@@ -181,7 +181,7 @@ pub(super) fn apply_text_params(cmd: &str, p: &Value, d: &mut TextDoc, r: Option
     Ok(())
 }
 
-pub(super) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
+pub(crate) fn text_range_p(p: &Value) -> Option<std::ops::Range<usize>> {
     let a = p.get("range")?.as_array()?;
     let g = |i: usize| a.get(i).and_then(Value::as_u64).map(|x| x as usize);
     let (x, y) = (g(0)?, g(1).or(g(0))?);
@@ -418,5 +418,10 @@ pub(super) fn add_item(s: &mut Session, p: &Value) -> Result<Value> {
         set_anchor(&mut l, anchor);
         insert_layer_at(proj, st, cid, l, index)
     })?;
-    Ok(json!({"layer": id.0}))
+    // A precomp of a template (Essential Properties) is an instance: answer its identity.
+    let mut out = json!({"layer": id.0});
+    if let Some(n) = s.project.instance_ids.get(cid, id) {
+        out["instance"] = json!(n);
+    }
+    Ok(out)
 }

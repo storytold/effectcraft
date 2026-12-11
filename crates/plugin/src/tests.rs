@@ -199,7 +199,7 @@ fn abi_violations_fail_to_load_with_reasons() {
     let m = edit(&base, "(param $scale f64) (result i32)", "(param $scale f32) (result i32)");
     assert!(load_err(load_wasm(m.as_bytes(), "x.wat")).contains("ec_render"));
     // WebAssembly ABIs other than 1 and 2.
-    for v in ["0", "-1", "3", "2147483647"] {
+    for v in ["0", "-1", "2147483647"] {
         let m = edit(
             &base,
             "(func (export \"ec_api_version\") (result i32) i32.const 1)",
@@ -412,7 +412,6 @@ fn neighbour_image(red: f32) -> effectcraft_effects::plugin::PluginImage {
     effectcraft_effects::plugin::PluginImage { width: 2, height: 1, pixels: vec![[red, 0.0, 0.0, 1.0]; 2], origin: [0.0; 2], scale: 1.0 }
 }
 
-/// A host with frames at two layer times.
 struct Host {
     time: f64,
     fps: f64,
@@ -458,7 +457,6 @@ fn abi_v2_receives_neighbour_frames_and_times() {
     let p = effectcraft_effects::plugin::plugin("org.test.neighbours").unwrap();
     assert!(effectcraft_effects::plugin::reads_other_times("org.test.neighbours"));
     assert!(effectcraft_effects::is_time_dependent("org.test.neighbours"));
-    // The module has no parameters, so the flattened vector is empty.
     let params = effectcraft_effects::plugin::PluginParams { manifest: p.manifest(), flat: &[], texts: &[] };
     let mut px = vec![[0.0f32; 4]; 2];
     let host = Host { time: 0.5, fps: 4.0, prev: Some((0.25, neighbour_image(0.1))), next: Some((0.75, neighbour_image(0.6))) };

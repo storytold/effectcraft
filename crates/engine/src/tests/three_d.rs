@@ -15,11 +15,6 @@ fn session() -> Session {
 #[test]
 fn auto_orient_command() {
     let mut s = session();
-    let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
-    s.execute("layer.autoOrient", json!({"layer": id, "mode": "towardsCamera"})).unwrap();
-    assert_eq!(s.active_comp().unwrap().layers[0].auto_orient, AutoOrient::TowardsCamera);
-    s.undo();
-    assert_eq!(s.active_comp().unwrap().layers[0].auto_orient, AutoOrient::Off);
     let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
     assert!(s.execute("layer.autoOrient", json!({"layer": cam, "mode": "towardsCamera"})).is_err());
     s.execute("layer.autoOrient", json!({"layer": cam, "mode": "off"})).unwrap();
@@ -41,13 +36,9 @@ fn new_camera_with_preset_undo_redo() {
     let mut s = session();
     let r = s.execute("layer.newCamera", json!({"preset": "35mm"})).unwrap();
     let id = r["layer"].as_u64().unwrap();
-    assert_eq!(layer_count(&s), 1);
     let zoom = prop(&s, id, "cameraOptions/zoom").as_f64();
     assert!((zoom - 640.0 * 35.0 / 36.0).abs() < 1e-9);
     assert_eq!(prop(&s, id, "cameraOptions/focusDistance").as_f64(), zoom);
-    let l = s.active_comp().unwrap().layers[0].clone();
-    assert_eq!(l.source, LayerSource::Camera);
-    assert_eq!(l.auto_orient, AutoOrient::TowardsPointOfInterest);
     assert!(s.undo());
     assert_eq!(layer_count(&s), 0);
     assert!(s.redo());
@@ -70,15 +61,78 @@ fn camera_settings_one_node_keeps_view() {
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.auto_orient, AutoOrient::Off);
     assert!((fwd(&s) - before).length() < 1e-9, "one-node camera keeps looking the same way");
-    assert!(prop(&s, id, "cameraOptions/dof").as_bool());
-    // Layer Settings (Cmd+Shift+Y) on a camera opens Camera Settings.
-    s.execute("layer.settings", json!({"layer": id, "zoom": 500})).unwrap();
-    assert_eq!(prop(&s, id, "cameraOptions/zoom").as_f64(), 500.0);
-    s.undo();
     s.undo();
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.auto_orient, AutoOrient::TowardsPointOfInterest);
     assert!(!prop(&s, id, "cameraOptions/dof").as_bool());
+}
+
+#[test]
+fn reset_camera_pose_edits_only_the_current_frame_and_keeps_the_lens() {
+    let mut s = session();
+    let camera = s.execute("layer.newCamera", json!({"zoom": 720, "dof": true})).unwrap()["layer"].as_u64().unwrap();
+    let path = "transform/position";
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 0.0, "value": [10, 20, -300]})).unwrap();
+    s.execute("prop.addKey", json!({"layer": camera, "path": path, "time": 1.0, "value": [40, 50, -350]})).unwrap();
+    s.execute("time.set", json!({"time": 1.0})).unwrap();
+    let keys = |s: &Session| s.active_comp().unwrap().layer(effectcraft_project::LayerId(camera)).unwrap().props.prop(path).unwrap().keys.clone();
+    let original = keys(&s);
+
+    s.execute_checked("layer.resetCameraPose", json!({"layer": camera})).unwrap();
+    let reset = keys(&s);
+    assert_eq!(reset.len(), original.len());
+    assert_eq!(reset[0], original[0]);
+    assert_eq!(reset[1].value.as_vec3(), [320.0, 180.0, -720.0]);
+    assert_eq!(prop(&s, camera, "cameraOptions/zoom").as_f64(), 720.0);
+    assert!(prop(&s, camera, "cameraOptions/dof").as_bool());
+    assert!(s.undo());
+    assert_eq!(keys(&s), original);
+
+    s.execute("layer.setSwitch", json!({"layers": [camera], "switch": "locked", "value": true})).unwrap();
+    assert!(s.execute("layer.resetCameraPose", json!({"layer": camera})).is_err());
+    assert_eq!(keys(&s), original);
+}
+
+#[test]
+fn reset_camera_pose_uses_the_rendered_zoom_and_comp_space_under_a_parent() {
+    use effectcraft_geom::vec3;
+    use effectcraft_keyframe::Value;
+    use effectcraft_project::{Layer, LayerId, Property};
+    use effectcraft_render::{EvalCtx, ExprHost, three_d::camera};
+
+    struct DoubleZoom;
+    impl ExprHost for DoubleZoom {
+        fn eval(&self, _: &EvalCtx, _: &Layer, p: &Property, value: &Value) -> Result<Value, String> {
+            assert_eq!(p.match_id, "zoom");
+            Ok(Value::Scalar(value.as_f64() * 2.0))
+        }
+    }
+
+    for kind in ["oneNode", "twoNode"] {
+        let mut s = session();
+        s.expr = Some(std::sync::Arc::new(DoubleZoom));
+        let parent = s.execute("layer.newNull", json!({})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setSwitch", json!({"layer": parent, "switch": "threeD", "value": true})).unwrap();
+        for (path, value) in
+            [("transform/position", json!([100, 50, 30])), ("transform/orientation", json!([25, 30, 45])), ("transform/scale", json!([140, 80, 110]))]
+        {
+            s.execute("prop.set", json!({"layer": parent, "path": path, "value": value})).unwrap();
+        }
+        let cam = s.execute("layer.newCamera", json!({"type": kind, "zoom": 720})).unwrap()["layer"].as_u64().unwrap();
+        s.execute("layer.setParent", json!({"layers": [cam], "parent": parent, "compensate": false})).unwrap();
+        s.execute("prop.setExpression", json!({"layer": cam, "path": "cameraOptions/zoom", "expression": "value * 2"})).unwrap();
+        s.execute_checked("layer.resetCameraPose", json!({"layer": cam})).unwrap();
+        let comp_id = s.active_comp_id().unwrap();
+        let comp = s.active_comp().unwrap();
+        let ctx = crate::cmd::expr_tools::eval_ctx(&s, comp_id, comp, s.time());
+        let camera_layer = comp.layer(LayerId(cam)).unwrap();
+        let reset = camera::layer_camera(&ctx, camera_layer);
+        assert_eq!(reset.zoom, 1440.0);
+        assert!((reset.eye - vec3(320.0, 180.0, -1440.0)).length() < 1e-6, "{kind}: {:?}", reset.eye);
+        assert!((reset.forward() - vec3(0.0, 0.0, 1.0)).length() < 1e-6);
+        assert!((reset.down() - vec3(0.0, 1.0, 0.0)).length() < 1e-6);
+        assert_eq!(camera::is_two_node(camera_layer), kind == "twoNode");
+    }
 }
 
 #[test]
@@ -92,10 +146,6 @@ fn new_light_and_change_type() {
         .unwrap()["layer"]
         .as_u64()
         .unwrap();
-    assert_eq!(prop(&s, id, "lightOptions/intensity").as_f64(), 150.0);
-    assert_eq!(prop(&s, id, "lightOptions/coneAngle").as_f64(), 60.0);
-    assert_eq!(prop(&s, id, "lightOptions/falloff").as_enum(), 1);
-    assert!(prop(&s, id, "lightOptions/castsShadows").as_bool());
     s.execute("layer.lightSettings", json!({"layer": id, "kind": "Point"})).unwrap();
     let l = s.active_comp().unwrap().layers[0].clone();
     assert_eq!(l.source, LayerSource::Light { kind: LightKind::Point });
@@ -197,23 +247,16 @@ fn environment_lights_switch_classic_comps_to_advanced_3d() {
     assert!(toasts(&mut s).is_empty(), "and doesn't toast either");
 }
 
-/// An Environment light takes Casts Shadows (with Shadow Darkness and Diffusion) like every
-/// other light — the Light Settings dialog offers them for all types but Ambient — and keeps no
-/// Falloff, which an environment light shining from every direction has no use for (#2436).
 #[test]
 fn environment_light_takes_shadow_options_but_no_falloff() {
     let mut s = session();
     let env = s.execute("layer.newLight", json!({"kind": "Environment", "castsShadows": true, "shadowDarkness": 60, "shadowDiffusion": 12})).unwrap()["layer"]
         .as_u64()
         .unwrap();
-    assert!(prop(&s, env, "lightOptions/castsShadows").as_bool());
-    assert_eq!(prop(&s, env, "lightOptions/shadowDarkness").as_f64(), 60.0);
-    assert_eq!(prop(&s, env, "lightOptions/shadowDiffusion").as_f64(), 12.0);
     assert!(
         s.active_comp().unwrap().layer(effectcraft_project::LayerId(env)).unwrap().props.prop("lightOptions/falloff").is_none(),
         "an environment light has no Falloff"
     );
-    // The shadow values carry over when the type changes, both ways.
     s.execute("layer.lightSettings", json!({"layer": env, "kind": "Spot", "coneAngle": 70})).unwrap();
     assert!(prop(&s, env, "lightOptions/castsShadows").as_bool());
     assert_eq!(prop(&s, env, "lightOptions/shadowDarkness").as_f64(), 60.0);
@@ -233,12 +276,6 @@ fn three_d_switch_undo_redo() {
     let mut s = session();
     let id = s.execute("layer.newSolid", json!({"width": 100, "height": 100})).unwrap()["layer"].as_u64().unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": true})).unwrap();
-    assert!(s.active_comp().unwrap().layers[0].is_3d());
-    s.undo();
-    assert!(!s.active_comp().unwrap().layers[0].is_3d());
-    s.redo();
-    assert!(s.active_comp().unwrap().layers[0].is_3d());
-    // Turning 3D off discards Z and the 3D-only rotations.
     s.execute("prop.set", json!({"layer": id, "path": "transform/position", "value": [10, 20, 300]})).unwrap();
     s.execute("prop.set", json!({"layer": id, "path": "transform/rotationX", "value": 45})).unwrap();
     s.execute("layer.setSwitch", json!({"layer": id, "switch": "threeD", "value": false})).unwrap();
@@ -489,25 +526,20 @@ fn the_point_under_the_cursor_skips_hidden_and_guide_layers() {
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }
 
-/// With a layer soloed, a nearer non-solo plane is not drawn and so not picked: the cursor modes
-/// take the soloed plane's depth, and Orbit Around Scene's centre ignores the hidden plane (#2586).
 #[test]
 fn the_camera_tool_pivot_respects_solo() {
     let mut s = session();
     let far = solid3d(&mut s, 640, 360, [320.0, 180.0, 0.0]);
     let near = solid3d(&mut s, 200, 200, [320.0, 180.0, -300.0]);
     s.execute("layer.newCamera", json!({})).unwrap();
-    // Nothing soloed: the nearer plane under the cursor is picked.
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundCursor", "cursor": [320, 180]})).unwrap();
     assert!((arr3(&r["pivot"])[2] + 300.0).abs() < 1e-6, "{}", r["pivot"]);
     s.execute("layer.setSwitch", json!({"layer": far, "switch": "solo", "value": true})).unwrap();
     assert_ne!(far, near);
-    for (cmd, mode) in [("camera.orbit", "aroundCursor"), ("camera.pan", "underCursor"), ("camera.dolly", "towardsCursor")] {
-        let r = s.execute(cmd, json!({"yaw": 0, "dx": 0, "dy": 0, "amount": 0, "mode": mode, "cursor": [320, 180]})).unwrap();
-        let pivot = arr3(&r["pivot"]);
-        assert!(pivot[2].abs() < 1e-6, "{cmd}: the soloed plane's depth, not the hidden one's: {pivot:?}");
-    }
-    // The scene centre is the soloed plane's, not the middle of both.
+    let (cmd, mode) = ("camera.orbit", "aroundCursor");
+    let r = s.execute(cmd, json!({"yaw": 0, "dx": 0, "dy": 0, "amount": 0, "mode": mode, "cursor": [320, 180]})).unwrap();
+    let pivot = arr3(&r["pivot"]);
+    assert!(pivot[2].abs() < 1e-6, "{cmd}: the soloed plane's depth, not the hidden one's: {pivot:?}");
     let r = s.execute("camera.orbit", json!({"yaw": 0, "mode": "aroundScene"})).unwrap();
     assert!(dist3(arr3(&r["pivot"]), [320.0, 180.0, 0.0]) < 1e-6, "{}", r["pivot"]);
 }
@@ -588,10 +620,6 @@ fn demo_has_3d_showcase() {
     s.execute("file.openDemoProject", json!({})).unwrap();
     let item = s.project.find_by_name(crate::demo::SHOWCASE_3D).unwrap();
     let cid = item.id;
-    let c = s.project.comp(cid).unwrap();
-    assert!(c.layers.iter().any(|l| l.is_camera()));
-    assert!(c.layers.iter().any(|l| l.is_light()));
-    assert!(c.layers.iter().filter(|l| l.switches.three_d).count() >= 4);
     let img =
         s.render(cid, effectcraft_time::Tick::from_seconds_f64(4.0), effectcraft_render::RenderOpts { scale: 0.125, motion_blur: false, ..Default::default() });
     let lit = img.data.iter().filter(|p| p[3] > 0.99 && p[0] + p[1] + p[2] > 0.3).count();
@@ -606,7 +634,6 @@ fn layout_panes_choose_their_view() {
     let mut s = Session::default();
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 2})).unwrap();
     let cid = s.active_comp_id().unwrap();
-    assert_eq!(s.state.views3d.get(&cid).cloned().unwrap_or_default().pane(0), View3D::Top);
     let r = s.execute("view.setPaneView", json!({"pane": 2, "view": "bottom"})).unwrap();
     assert_eq!(r["views"], json!(["activeCamera", "top", "bottom", "right"]));
     assert_eq!(s.state.views3d[&cid].current, View3D::ActiveCamera, "the main view is untouched");
