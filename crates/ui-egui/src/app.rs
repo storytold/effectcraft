@@ -11,6 +11,8 @@ const CONTROL_BUDGET: std::time::Duration = std::time::Duration::from_millis(100
 mod clipboard;
 mod files;
 mod frame;
+mod full_screen;
+pub(crate) mod full_screen_window;
 mod gpu;
 mod input;
 mod playback;
@@ -48,6 +50,8 @@ impl EffectcraftApp {
             tokens: Tokens::for_kind(Default::default()),
             auto: Default::default(),
             frames: Frames::default(),
+            full_screen: None,
+            full_screen_window: Default::default(),
             playback: Playback::default(),
             preview_ui_generation: 0,
             dialog: None,

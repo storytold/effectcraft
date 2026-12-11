@@ -181,6 +181,30 @@ pub(crate) struct DialogAnswer {
     pub paths: Result<Vec<String>, String>,
 }
 
+/// The Full Screen mode: what to put back when it ends.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullScreen {
+    /// The viewer's zoom and pan to go back to: `None` is Fit.
+    pub saved_zoom: Option<f32>,
+    pub saved_pan: [f32; 2],
+    /// The size of the viewer's panel those were set in, once Full Screen shows.
+    pub panel: Option<egui::Vec2>,
+    /// The view Full Screen last blew up to: a view that differs from it was changed in Full
+    /// Screen, and goes back to the panel scaled down by as much.
+    pub shown: Option<FullScreenView>,
+    pub saved_focus: PanelKind,
+    /// A preview's Full Screen option started it, so that preview's end ends it.
+    pub from_preview: bool,
+}
+
+/// A viewer zoom and pan Full Screen set, and how many times the panel's size its area is.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FullScreenView {
+    pub zoom: Option<f32>,
+    pub pan: [f32; 2],
+    pub scale: f32,
+}
+
 #[derive(Default)]
 pub struct Playback {
     pub playing: bool,
@@ -205,8 +229,6 @@ pub struct Playback {
     /// Include Overlays / Include Layer Controls.
     pub overlays: bool,
     pub layer_controls: bool,
-    /// Full Screen: the maximized panel to restore when the preview stops.
-    pub restore_max: Option<Option<PanelKind>>,
     /// Audio-only previews: the frame under the audible sample (the current time stays put).
     pub audio_frame: Option<i64>,
     /// The preview's sound waits for frames: a preview whose start gave up on frames that weren't
@@ -349,6 +371,13 @@ impl ErrorToast {
 pub struct EffectcraftApp {
     pub session: Session,
     pub ui: UiState,
+    /// View ▸ Enter Full Screen or a preview with Full Screen on: only the video shows. Not saved
+    /// with the workspace or preferences.
+    pub full_screen: Option<FullScreen>,
+    /// The OS window on its way to full screen and back for [`Self::full_screen`], which `frame`
+    /// reconciles with the mode (the mode also changes where there is no `egui::Context`, as in
+    /// `stop`).
+    full_screen_window: app::full_screen_window::FullScreenWindow,
     workspace_store: workspace_state::WorkspaceStore,
     pub tokens: Tokens,
     pub auto: automation::Registry,
