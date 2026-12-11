@@ -409,9 +409,7 @@ fn refuse_settings_write(s: &Session, p: &std::path::Path, path: &str) -> Result
         return Ok(());
     }
     if p.starts_with(&root) {
-        return Err(format!(
-            "Unable to write {path}: scripts can't write into EffectCraft's settings folder, where a file would run or load without asking"
-        ));
+        return Err(format!("Unable to write {path}: scripts can't write into EffectCraft's settings folder, where a file would run or load without asking"));
     }
     Ok(())
 }
