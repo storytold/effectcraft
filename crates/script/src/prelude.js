@@ -1274,10 +1274,16 @@ Layer.prototype = {
   get parent() { var p = this.__info().parent; return p === null ? null : __layer(this.__comp, p); },
   set parent(v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null })); },
   setParentWithJump: function (v) { __call("layer.setParent", this.__p({ parent: v ? v.__id : null, compensate: false })); },
-  get autoOrient() { return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: "CHARACTERS_TOWARD_CAMERA", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[this.__info().autoOrient]]; },
+  // CAMERA_OR_POINT_OF_INTEREST is Orient Towards Camera on a 3D layer and Orient Towards Point of Interest on a camera or light;
+  // a text layer in towards-camera mode reads back as CHARACTERS_TOWARD_CAMERA.
+  get autoOrient() {
+    var i = this.__info();
+    return AutoOrientType[{ Off: "NO_AUTO_ORIENT", AlongPath: "ALONG_PATH", TowardsCamera: i.kind === "text" ? "CHARACTERS_TOWARD_CAMERA" : "CAMERA_OR_POINT_OF_INTEREST", TowardsPointOfInterest: "CAMERA_OR_POINT_OF_INTEREST" }[i.autoOrient]];
+  },
   set autoOrient(v) {
     var m = { 4212: "off", 4213: "alongPath", 4214: "towardsPointOfInterest", 4215: "towardsCamera" }[v];
     if (!m) throw __err("Bad AutoOrientType value " + v);
+    if (m === "towardsPointOfInterest") { var k = this.__info().kind; if (k !== "camera" && k !== "light") m = "towardsCamera"; }
     __call("layer.autoOrient", this.__p({ mode: m }));
   },
   get marker() { return new MarkerProperty(this.__comp, this); },
@@ -1775,6 +1781,12 @@ FootageSource.prototype = {
   get file() { var i = this.__info(); return i.kind !== "solid" && i.file ? new File(i.file) : null; },
   get missingFootagePath() { var i = this.__info(); return i.footageMissing ? i.file : ""; },
   get loop() { return this.__info().loop; },
+  // Interpret Footage ▸ Loop: how many times the footage plays in a row.
+  set loop(v) {
+    v = __num(v, "loop");
+    if (!Number.isFinite(v) || v < 1) throw __err("loop must be 1 or more");
+    __call("file.interpretFootage", { items: [this.__item.__id], loop: v });
+  },
   get hasAlpha() { return false; },
   get nativeFrameRate() { return this.__info().nativeFrameRate || 0; },
   get displayFrameRate() { return this.__info().frameRate; },
