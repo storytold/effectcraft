@@ -32,7 +32,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | Binary scripts `.jsxbin` | R (run) | none | — | No public specification: out of scope | — |
 | Motion graphics JSON `.mgjson` | R (data) | none | none | Media Browser lists it; import accepts only `.json` / `.csv` / `.tsv` data | — |
 | Captions `.aecap`, graphics `.aegraphic` | R/W | none | none | — | — |
-| Native `.ecproj` | — | yes | yes | Versioned JSON; schema migrations tested; absolute footage paths, no relinking (gap 18) | engine project tests |
+| Native `.ecproj` | — | yes | yes | Versioned JSON with schema migrations; moved footage can be recovered on open or [relinked explicitly](footage.md#replacing-and-reloading) | engine project tests |
 
 ## Footage: stills
 
@@ -43,7 +43,7 @@ trips and renders, checked by tests, not against After Effects), **partial** (na
 | TIFF | R/W | yes | yes (sequence) | good |
 | OpenEXR (multi-layer, Cryptomatte) | R/W | yes | yes (scan-line sequence, half or 32-bit float, every compression but HTJ2K) | good; written files carry a `chromaticities` attribute for the output space's primaries and white; HTJ2K compression fails (#482); a multi-layer frame decodes once for its picture and EXtractoR / Cryptomatte from the first frame on, except Media Replacement items, which are learned at their first frame, and files whose picture the `image` crate still decodes (#474); footage alone keeps only its picture's channels, though a single-part file still decompresses every channel's pixels; decoded channels are held as f32 |
 | Photoshop PSD / PSB | R (footage, composition) / W (layers, sequence) | yes (layers, groups, masks, styles, smart objects) | Save Frame As ▸ Photoshop Layers; no Photoshop sequence output | good, from Adobe's published spec |
-| Illustrator `.ai`, PDF, EPS | R | yes (vector, Continuously Rasterize, Create Shapes; Composition and Composition - Retain Layer Sizes, #1536) | — | partial: no JPX / JBIG2 images, no Illustrator procset EPS |
+| Illustrator `.ai`, PDF, EPS | R | yes (vector, Continuously Rasterize, Create Shapes; Composition and Composition - Retain Layer Sizes, #1536) | — | partial: no JPX / JBIG2 images, no Illustrator procset EPS; `.epsf` and `.epsi` files read as EPS; the Media Browser's Media only view and folder imports include all five extensions, each file imported on its own (never as a sequence) |
 | SVG | R | yes | — | good; SVG markup on the clipboard pastes as a shape layer (26.3, #738); Illustrator's own clipboard data (PDF/AI) doesn't |
 | GIF | R/W | yes | yes (animated) | good |
 | BMP | R | yes | — | good |
@@ -116,10 +116,18 @@ project file. It checks every output module and segment before dispatching the i
 item is marked Failed with its reason; other valid queued items can still render. Render logs
 are checked too. No render parameter overrides this protection.
 
-Checks compare normalized paths and native file identities, so an existing symbolic link,
-hard link, junction or Windows short name cannot disguise a source as another output file.
-Source identities are indexed once per check and matching identities are verified. The index
-does not keep file handles open for the lifetime of a long sequence.
+Checks compare paths by name once resolved: made absolute, `.` and `..` resolved, either
+separator, a Windows verbatim prefix (`\\?\`) as the plain path, and without case on Windows and
+macOS. No source file is opened, so a check costs the same for a sequence of thousands of frames
+on a network share. When an output's path matches no source but a source has the same file name,
+the output's folder and that source's folder are resolved on disk (each folder once per check) and
+compared again, so a folder reached through a symbolic link or junction, on either side, does not
+get around the check. On Windows a mapped network drive and its UNC path (`P:\` and
+`\\server\share\`) are one place, and so are a `subst` drive and its folder. A drive letter's root
+is looked up only when the output and the sources are not all on one letter, or not all UNC
+paths, and what it resolves to is kept for a minute. A file-level symbolic link or hard link to a
+source under another name is not recognised, nor another Unicode normalization of its name on
+macOS. The check runs before the render starts; a link changed after it is not seen.
 
 Default output names move aside when they would replace a protected file. This also applies to
 Create Proxy: recreating a proxy chooses a new default name and attaches the new proxy, leaving
@@ -144,7 +152,7 @@ check and a write still require exporter-side revalidation.
 
 **≈ 130–230 h**: `.aep` / `.aepx` 80–160 h (import and export of the common scope are in `crates/aep`; the rest is in [aep-import.md](aep-import.md)), wiring TGA / DPX /
 HDR / MXF / AVI / DNx import and DPX output 10–20 h, FBX animation and skinning, USD and Substance 20–40 h,
-relinking 6–12 h, `.mogrt`-compatible templates 15–30 h (partly parallel with the rest).
+`.mogrt`-compatible templates 15–30 h (partly parallel with the rest).
 
 ## Revision history
 

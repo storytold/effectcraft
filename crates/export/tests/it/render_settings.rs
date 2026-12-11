@@ -386,6 +386,37 @@ fn wav_and_aiff_channels_and_formats() {
     assert_eq!(u16::from_be_bytes([d[26], d[27]]), 24, "sample size");
 }
 
+/// Every byte before the samples, for each container, format and channel count (an odd number of
+/// frames, so mono 24-bit also gets the pad byte).
+#[test]
+fn wav_and_aiff_headers_are_byte_exact() {
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let s = custom(0.0, 0.5);
+    #[rustfmt::skip]
+    let cases = [
+        (false, AudioFormat::S16, 1, 22094, "524946464656000057415645666d742010000000010001002256000044ac0000020010006461746122560000"),
+        (false, AudioFormat::S16, 2, 44144, "5249464668ac000057415645666d742010000000010002002256000088580100040010006461746144ac0000"),
+        (false, AudioFormat::S24, 1, 33120, "524946465881000057415645666d742010000000010001002256000066020100030018006461746133810000"),
+        (false, AudioFormat::S24, 2, 66194, "524946468a02010057415645666d7420100000000100020022560000cc040200060018006461746166020100"),
+        (false, AudioFormat::F32, 1, 44144, "5249464668ac000057415645666d742010000000030001002256000088580100040020006461746144ac0000"),
+        (false, AudioFormat::F32, 2, 88244, "52494646ac58010057415645666d742010000000030002002256000010b10200080020006461746188580100"),
+        (true, AudioFormat::S16, 1, 22104, "464f524d0000565041494646434f4d4d00000012000100002b110010400dac4400000000000053534e440000562a0000000000000000"),
+        (true, AudioFormat::S16, 2, 44154, "464f524d0000ac7241494646434f4d4d00000012000200002b110010400dac4400000000000053534e440000ac4c0000000000000000"),
+        (true, AudioFormat::S24, 1, 33130, "464f524d0000816241494646434f4d4d00000012000100002b110018400dac4400000000000053534e440000813b0000000000000000"),
+        (true, AudioFormat::S24, 2, 66204, "464f524d0001029441494646434f4d4d00000012000200002b110018400dac4400000000000053534e440001026e0000000000000000"),
+        (true, AudioFormat::F32, 1, 44192, "464f524d0000ac98414946434656455200000004a2805140434f4d4d0000002c000100002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e440000ac4c0000000000000000"),
+        (true, AudioFormat::F32, 2, 88292, "464f524d000158dc414946434656455200000004a2805140434f4d4d0000002c000200002b110020400dac44000000000000666c33321533322d62697420666c6f6174696e6720706f696e7453534e44000158900000000000000000"),
+    ];
+    for (aiff, format, channels, len, header) in cases {
+        let mut om = OutputModule::for_format(if aiff { OutputFormat::Aiff } else { OutputFormat::Wav });
+        (om.audio_format, om.audio_channels, om.audio_sample_rate) = (format, channels, 22_050);
+        let files = run(&p, cid, &s, &om, if aiff { "/w/h.aif" } else { "/w/h.wav" });
+        let d = files.lock().unwrap()[0].1.clone();
+        let hex: String = d[..header.len() / 2].iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!((hex.as_str(), d.len()), (header, len), "aiff {aiff}, {format:?}, {channels} ch");
+    }
+}
+
 #[test]
 fn cancelled_export_removes_only_files_it_opened() {
     use effectcraft_export::ExportError;
@@ -442,6 +473,69 @@ fn cancelled_export_removes_only_files_it_opened() {
         }
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// #4142: an export that fails or panics part way leaves none of the files it opened, as a
+/// cancelled one already did, and keeps the files it did not open.
+#[test]
+fn failed_or_panicked_export_removes_only_files_it_opened() {
+    use effectcraft_export::ExportError;
+    let (p, cid) = project(FrameRate::new(25, 1), |_, _| {});
+    let settings = RenderSettings::default();
+    let decoys = ["clip.aep", "clip_99999.png", "clip.txt", "clip000.mp4"];
+    let listing = |dir: &std::path::Path| -> Vec<String> {
+        let mut names: Vec<_> = std::fs::read_dir(dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        names
+    };
+    // (`blocked` is a folder where a frame wants to go: writing that frame fails)
+    let blocked = "clip_00020.png";
+    for (format, panics) in [(OutputFormat::PngSequence, false), (OutputFormat::PngSequence, true), (OutputFormat::H264, true)] {
+        let guard = tempfile::tempdir().unwrap();
+        let dir = guard.path();
+        for name in decoys {
+            std::fs::write(dir.join(name), b"keep").unwrap();
+        }
+        std::fs::create_dir(dir.join(blocked)).unwrap();
+        let mut expected = listing(dir);
+        let om = OutputModule::for_format(format);
+        let (path, first) = if format.is_sequence() { ("clip_[#####].png", "clip_00000.png") } else { ("clip.mp4", "clip.mp4") };
+        let path = dir.join(path);
+        let first = dir.join(first);
+        let job = Job {
+            project: &p,
+            footage: &NoFootage,
+            expr: None,
+            accel: None,
+            comp: cid,
+            settings: &settings,
+            output: &om,
+            path: path.to_str().unwrap(),
+            sink: None,
+            nested_switches: true,
+            options: JobOptions::default(),
+        };
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            export(&job, &mut |_| {
+                // Stop the export by a panic once its output is on disk.
+                assert!(!(panics && first.exists()), "a stage panics part way");
+                true
+            })
+        }));
+        if panics {
+            assert!(outcome.is_err(), "{format:?}: the panic reaches the caller");
+        } else {
+            let result = outcome.expect("a failure is an error, not a panic");
+            assert!(matches!(result, Err(ExportError::Io(_))), "{format:?}: the export's own error, {result:?}");
+            // The failure's render log stays next to the output: it is a report, not a render.
+            expected.push("clip_RenderLog.txt".into());
+            expected.sort();
+        }
+        assert_eq!(listing(dir), expected, "{format:?} (panics: {panics}): partial files remain");
+        for name in decoys {
+            assert_eq!(std::fs::read(dir.join(name)).unwrap(), b"keep", "{name}");
+        }
+    }
 }
 
 /// Skip Existing keeps a frame that is already in the overflow folder the frame is placed in
@@ -640,11 +734,11 @@ fn a_gpu_job_that_measures_no_faster_on_the_cpu_stays_on_the_gpu() {
     // A slow CPU (a large comp of eight rotating, translucent full-frame layers, composited
     // anew every frame) against a GPU that only fills the frame: every frame is the GPU's.
     let (mut p, cid) = project(FrameRate::new(25, 1), |p, comp| {
-        comp.width = 1920;
-        comp.height = 1080;
-        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 1920, height: 1080, pixel_aspect: 1.0 }));
+        comp.width = 960;
+        comp.height = 540;
+        let big = p.add_item("Big", Label::Red, None, ItemKind::Solid(Solid { color: [0.2, 0.4, 0.6], width: 960, height: 540, pixel_aspect: 1.0 }));
         for k in 0..8 {
-            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (1920, 1080), None);
+            let mut l = build::layer(p, comp, "Big", LayerSource::Solid { item: big }, (960, 540), None);
             l.props.prop_mut("transform/rotation").unwrap().keys =
                 vec![Keyframe::new(Tick::ZERO, Value::Scalar(k as f64)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(90.0 + k as f64))];
             l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);

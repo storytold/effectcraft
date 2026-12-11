@@ -242,6 +242,120 @@ fn powz(x: f32, y: f32) -> f32 {
     return pow(x, y);
 }
 
+// Levels (color_fx::level and level_alpha in effectcraft-effects). These helpers are the exception
+// to the operation-for-operation rule above. Where `f32` would overflow, the CPU evaluates the
+// formula in `f64` and clamps to ±f32::MAX; WGSL has no `f64` and leaves an overflowing operation
+// indeterminate, so these rescale with frexp/ldexp. A curve near 2^128, or a normalised input
+// beyond f32 at a gamma other than 1, goes through log2/exp2 (about 1e-5 relative). They also
+// differ on a NaN pixel: see `levels_level`.
+const LEVELS_DIRECT_LOG2: f32 = 127.9997;
+const LEVELS_OVERFLOW_LOG2: f32 = 129.0;
+
+fn levels_gamma(t: f32, g: f32) -> f32 {
+    if (t >= 0.0) {
+        return powz(t, 1.0 / g);
+    }
+    return -powz(-t, 1.0 / g);
+}
+
+fn levels_product(x: f32, y: f32) -> LevelsValue {
+    if (!(abs(x) >= LEVELS_DIRECT_OPERAND) && !(abs(y) >= LEVELS_DIRECT_OPERAND)) {
+        return LevelsValue(x * y, false);
+    }
+    if (levels_is_inf(x) || levels_is_inf(y)) {
+        let s = sign(x) * sign(y);
+        return LevelsValue(s * F32_MAX, s != 0.0);
+    }
+    let a = frexp(x);
+    let b = frexp(y);
+    if (a.exp + b.exp <= 126) {
+        return LevelsValue(x * y, false);
+    }
+    return levels_scaled(a.fract * b.fract, a.exp + b.exp);
+}
+
+fn levels_input(v: f32, ib: f32, iw: f32, clip_b: bool, clip_w: bool) -> LevelsValue {
+    var n = levels_quotient(v - ib, max(iw - ib, 1e-6));
+    // Written so a NaN clips too, as the CPU's f32::max / f32::min do.
+    if (clip_b && !(n.value >= 0.0)) {
+        n = LevelsValue(0.0, false);
+    }
+    if (clip_w && !(n.value <= 1.0)) {
+        n = LevelsValue(1.0, false);
+    }
+    return n;
+}
+
+fn levels_from_log2(direction: f32, out_log2: f32, ob: f32) -> f32 {
+    if (out_log2 >= LEVELS_OVERFLOW_LOG2) {
+        return direction * F32_MAX;
+    }
+    let quarter = exp2(out_log2 - 2.0);
+    if (quarter > F32_MAX * 0.25) {
+        return direction * F32_MAX;
+    }
+    return ob + direction * (quarter * 4.0);
+}
+
+fn levels_output(curve: f32, ob: f32, span: f32) -> f32 {
+    let p = levels_product(span, curve);
+    if (p.beyond_f32) {
+        return p.value;
+    }
+    return ob + p.value;
+}
+
+fn levels_level(v: f32, ib: f32, iw: f32, g: f32, ob: f32, ow: f32, clip_b: bool, clip_w: bool) -> f32 {
+    // An empty output range gives Output Black even for a NaN pixel, where the CPU keeps the NaN
+    // with clipping off: WGSL doesn't guarantee NaN propagation, and a finite result is safer.
+    if (ow == ob) {
+        return ob;
+    }
+    let span = ow - ob;
+    let n = levels_input(v, ib, iw, clip_b, clip_w);
+    if (n.beyond_f32) {
+        if (levels_is_inf(v - ib)) {
+            return sign(n.value) * sign(span) * F32_MAX;
+        }
+        if (g == 1.0) {
+            // Linear: (v − ib) × span first, which a quotient beyond f32 (input range below 1)
+            // can only enlarge, so an overflow of the product is an overflow of the output.
+            let p = levels_product(v - ib, span);
+            if (p.beyond_f32) {
+                return p.value;
+            }
+            let q = levels_quotient(p.value, max(iw - ib, 1e-6));
+            if (q.beyond_f32) {
+                return q.value;
+            }
+            return ob + q.value;
+        }
+        let t_log2 = log2(abs(v - ib)) - log2(max(iw - ib, 1e-6));
+        return levels_from_log2(sign(n.value) * sign(span), t_log2 / g + log2(abs(span)), ob);
+    }
+    let t = n.value;
+    if (g == 1.0) {
+        return levels_output(t, ob, span);
+    }
+    if (abs(t) > 1.0) {
+        let curve_log2 = log2(abs(t)) / g;
+        if (curve_log2 >= LEVELS_DIRECT_LOG2) {
+            return levels_from_log2(sign(t) * sign(span), curve_log2 + log2(abs(span)), ob);
+        }
+    }
+    return levels_output(levels_gamma(t, g), ob, span);
+}
+
+fn levels_alpha(v: f32, ib: f32, iw: f32, g: f32, ob: f32, ow: f32, clip_b: bool, clip_w: bool) -> f32 {
+    if (ow != ob) {
+        let n = levels_input(v, ib, iw, clip_b, clip_w);
+        if (n.beyond_f32 || (abs(n.value) > 1.0 && log2(abs(n.value)) / g >= 128.0)) {
+            return select(0.0, 1.0, sign(n.value) * sign(ow - ob) > 0.0);
+        }
+    }
+    return clamp(levels_level(v, ib, iw, g, ob, ow, clip_b, clip_w), 0.0, 1.0);
+}
+
 // Rust's f32::round (half away from zero; WGSL's round() is half to even). Decided by comparing
 // `x` with `t ± 0.5` (exact for integer `t`) rather than subtracting: drivers may fuse a product
 // that feeds `x - t` into one fma (AMD does), skipping the product's rounding, so `5/6 · 3`,
@@ -457,6 +571,9 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
             if (sa <= 0.0 || noise >= sa) {
                 return dst;
             }
+            if (sa < 0x1p-126f || unpremul_needs_scaling(src.xyz, sa)) {
+                return vec4<f32>(unpremul_rgb(src.xyz, sa), 1.0);
+            }
             let inv = 1.0 / sa;
             return vec4<f32>(src.xyz * inv, 1.0);
         }
@@ -474,8 +591,8 @@ fn blend_pixel(mode: u32, dst: vec4<f32>, src: vec4<f32>, noise: f32) -> vec4<f3
     if (da <= 0.0) {
         return src;
     }
-    var cs = src.xyz / sa;
-    var cb = dst.xyz / da;
+    var cs = unpremul_rgb(src.xyz, sa);
+    var cb = unpremul_rgb(dst.xyz, da);
     if (!supports_hdr(mode)) {
         cs = clamp(cs, vec3<f32>(0.0), vec3<f32>(1.0));
         cb = clamp(cb, vec3<f32>(0.0), vec3<f32>(1.0));

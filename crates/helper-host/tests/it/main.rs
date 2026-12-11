@@ -3,6 +3,8 @@
 //! `--effectcraft-helper` it is the helper, otherwise it runs the checks, starting itself as
 //! the helper. (`harness = false`: libtest would reject the helper argument.)
 
+mod video;
+
 use std::io::Write;
 use std::sync::Arc;
 use std::time::Duration;
@@ -79,6 +81,9 @@ impl EffectPlugin for Fake {
             }
             Kind::Pad => frame.pixels.iter_mut().for_each(|p| *p = [3.0, 0.0, 0.0, 1.0]),
             Kind::Echo => {
+                if host.param_key_times("amount") != [-0.125, 0.375, 0.9] || !host.param_key_times("unknown").is_empty() {
+                    return Err("incorrect parameter keyframe times".into());
+                }
                 let prev = host.input_at(host.time() - 1.0 / host.frame_rate()).ok_or("no input at the previous frame")?;
                 if prev.pixels.len() != frame.pixels.len() {
                     return Err("previous frame has another size".into());
@@ -156,6 +161,10 @@ impl PluginHost for TestHost {
         }
         Some((vec![0.25], vec![]))
     }
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        if id == "amount" { vec![-0.125, 0.375, 0.9] } else { Vec::new() }
+    }
+
     fn frame_rate(&self) -> f64 {
         10.0
     }
@@ -225,7 +234,7 @@ fn run_checks() -> bool {
     // Callbacks: the input at another time and parameters at another time.
     let mut px = vec![[0.0; 4]; 4];
     let r = render("org.test.helper.echo", &mut px, 2, 2, 1.0, false);
-    all &= check("input_at / params_at round-trip", r.is_ok() && (px[1][0] - 0.9).abs() < 1e-6 && px[0][3] == 0.25, (&r, &px));
+    all &= check("input_at / params_at and parameter keyframe times round-trip", r.is_ok() && (px[1][0] - 0.9).abs() < 1e-6 && px[0][3] == 0.25, (&r, &px));
 
     // Nested: answering input_at renders another effect of the same helper.
     let mut px = vec![[0.0; 4]; 4];
@@ -294,6 +303,8 @@ fn run_checks() -> bool {
         &starts,
     );
 
+    all &= video::run_checks(&exe);
+
     effectcraft_helper_host::stop_all();
     let _ = std::fs::remove_dir_all(&state);
     all
@@ -305,6 +316,13 @@ const TEST_NAME: &str = "helper_protocol";
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == HELPER_ARG) {
+        if video::is_fake() {
+            if let Err(e) = video::serve_fake() {
+                eprintln!("fake video helper: {e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         if let Err(e) = serve(&mut FakeProvider) {
             eprintln!("fake helper: {e}");
             std::process::exit(1);

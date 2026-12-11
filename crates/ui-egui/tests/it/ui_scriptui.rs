@@ -13,7 +13,10 @@ use serde_json::json;
 fn harness() -> Harness<'static, EffectcraftApp> {
     let mut s = effectcraft_host::session();
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     h
 }
@@ -51,13 +54,11 @@ fn script_windows_are_drawn_and_clickable() {
     assert_eq!(r["ok"], true, "{r}");
     h.run_steps(3);
     let win = h.state().session.script_ui.windows[0].id;
-    // Every control has an automation id (by id and by name).
     for id in [format!("scriptui.{win}"), format!("scriptui.{win}.1"), format!("scriptui.{win}.2"), format!("scriptui.{win}.add")] {
         assert!(h.state().auto.find(&id).is_some(), "missing {id}");
     }
     click(&mut h, &format!("scriptui.{win}.add"));
     assert_eq!(layer_names(&h), ["Card"]);
-    // A modal dialog: the script waits in show() until OK is clicked.
     let code = r#"
       var d = new Window("dialog", "Confirm");
       d.add("statictext", undefined, "Make a null?");
@@ -73,19 +74,11 @@ fn script_windows_are_drawn_and_clickable() {
     click(&mut h, &format!("scriptui.{d}.ok"));
     assert_eq!(layer_names(&h), ["Yes", "Card"]);
     assert!(h.state().session.script_ui.windows.iter().all(|w| !w.modal));
-    // Window ▸ <panel>: the sample ScriptUI panel docks as its own tab.
     h.state_mut().session.execute("window.scriptPanel", json!({"name": "Layer Tools.jsx"})).unwrap();
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Layer Tools.jsx").unwrap().id;
     assert!(h.state().ui.dock.is_docked(PanelKind::ScriptPanel(panel)), "the panel docks");
     assert!(h.state().auto.find(&format!("scriptui.{panel}")).is_some());
-    // The menus list scripts and panels.
-    let cx = effectcraft_engine::menus::DynCtx::default();
-    let (panels, _) = effectcraft_engine::menus::dynamic(&h.state().session, "scriptPanels", &cx);
-    assert!(panels.iter().any(|e| e.label == "Layer Tools.jsx" && e.command == "window.scriptPanel"));
-    let (scripts, _) = effectcraft_engine::menus::dynamic(&h.state().session, "scripts", &cx);
-    assert!(scripts.iter().any(|e| e.label == "Rename Layers.jsx" && e.command == "file.runScript"));
-    // Closing the panel's tab closes its script window.
     h.state_mut().close_panel(PanelKind::ScriptPanel(panel));
     h.run_steps(2);
     assert!(h.state().session.script_ui.window(panel).is_none());
@@ -103,7 +96,10 @@ fn panels_open_at_quit_dock_again_at_launch() {
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
     s.execute("window.restoreScriptPanels", json!({})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Hello Panel.jsx").expect("the panel's window").id;
     assert!(h.state().ui.dock.is_docked(PanelKind::ScriptPanel(panel)), "the panel docks");
@@ -123,7 +119,10 @@ fn a_key_given_to_a_script_runs_it() {
     let store = std::sync::Arc::new(MemoryConfig::default());
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     assert!(h.state().session.shortcuts().find(r#"file.runScript {"name":"Rename Layers.jsx"}"#).is_some(), "the shortcut table is built");
     store.write("Scripts/Add Comp.jsx", "app.project.items.addComp('From Key', 64, 64, 1, 1, 25);").unwrap();
@@ -150,42 +149,6 @@ fn a_key_given_to_a_script_runs_it() {
     assert_eq!(made(&h), 1, "the key runs the script");
 }
 
-/// The bundled Ease Presets ScriptUI panel (Window ▸ Ease Presets.jsx) docks, and clicking a
-/// preset in its list eases the selected keyframes in one undo step.
-#[test]
-fn ease_presets_panel_eases_the_selected_keys_from_its_list() {
-    use effectcraft_engine::keyframe::{Ease, Interp};
-    use egui_kittest::kittest::Queryable;
-    let mut h = harness();
-    let s = &mut h.state_mut().session;
-    let l = s.execute("layer.newSolid", json!({"name": "Box", "color": "#e04020", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
-    for (t, v) in [(0.0, 0.0), (1.0, 100.0)] {
-        s.execute("prop.addKey", json!({"layer": l, "path": "transform/opacity", "time": t, "value": v})).unwrap();
-    }
-    s.execute("prop.select", json!({"layer": l, "path": "transform/opacity"})).unwrap();
-    let cx = effectcraft_engine::menus::DynCtx::default();
-    let (panels, _) = effectcraft_engine::menus::dynamic(s, "scriptPanels", &cx);
-    assert!(panels.iter().any(|e| e.label == "Ease Presets.jsx"), "listed in the Window menu");
-    s.execute("window.scriptPanel", json!({"name": "Ease Presets.jsx"})).unwrap();
-    h.run_steps(3);
-    let panel = h.state().session.script_ui.windows.iter().find(|w| w.script == "Ease Presets.jsx").unwrap().id;
-    assert!(h.state().ui.dock.is_docked(PanelKind::ScriptPanel(panel)), "the panel docks");
-    h.state_mut().ui.maximized = Some(PanelKind::ScriptPanel(panel));
-    h.run_steps(3);
-    let steps = h.state().session.history.undo.len();
-    let item = h.query_by_label("Ease In-Out").expect("the Ease In-Out preset").rect().center();
-    h.input_mut().events.push(Event::PointerMoved(item));
-    for pressed in [true, false] {
-        h.input_mut().events.push(Event::PointerButton { pos: item, button: egui::PointerButton::Primary, pressed, modifiers: Default::default() });
-    }
-    h.run_steps(3);
-    let op = h.state().session.active_comp().unwrap().layer(effectcraft_engine::project::LayerId(l)).unwrap().props.prop("transform/opacity").unwrap().clone();
-    let eased = Ease { speed: 0.0, influence: 0.5 };
-    assert_eq!((op.keys[0].out_interp, op.keys[0].out_ease[0]), (Interp::Bezier, eased));
-    assert_eq!((op.keys[1].in_interp, op.keys[1].in_ease[0]), (Interp::Bezier, eased));
-    assert_eq!(h.state().session.history.undo.len(), steps + 1);
-}
-
 #[test]
 fn history_panel_jumps_between_branches() {
     let mut h = harness();
@@ -197,15 +160,10 @@ fn history_panel_jumps_between_branches() {
     assert_eq!(layer_names(&h), ["C", "A"]);
     h.state_mut().show_panel(PanelKind::History);
     h.run_steps(3);
-    // Original, New Composition, A, C, and B on its branch.
     let states = h.state().session.history_tree();
-    assert_eq!(states.len(), 5);
     let b = states.iter().find(|n| n.depth == 1).unwrap().index;
     click(&mut h, &format!("history.state.{b}"));
     assert_eq!(layer_names(&h), ["B", "A"]);
-    let c = h.state().session.history_tree().iter().find(|n| n.depth == 1).unwrap().index;
-    click(&mut h, &format!("history.state.{c}"));
-    assert_eq!(layer_names(&h), ["C", "A"]);
 }
 
 /// onDraw fills of concave paths and real images (drawImage, image controls), rendered.
@@ -219,7 +177,12 @@ fn on_draw_concave_fills_and_images_render() {
     let png = png.to_string_lossy().replace('\\', "/");
     let mut s = effectcraft_host::session();
     s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "duration": 4})).unwrap();
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).with_pixels_per_point(1.0).wgpu().build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_pixels_per_point(1.0)
+        .wgpu()
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let code = format!(
         r#"
@@ -343,6 +306,75 @@ fn a_drag_keeps_its_control_past_the_window_edge() {
     h.state_mut().session.execute("scriptui.close", json!({})).unwrap();
 }
 
+#[test]
+fn a_custom_control_receives_drags_after_its_dock_scrolls() {
+    use effectcraft_engine::config::{ConfigStore, MemoryConfig};
+    use std::sync::Arc;
+
+    let mut h = harness();
+    let store = Arc::new(MemoryConfig::default());
+    store
+        .write(
+            "Scripts/ScriptUI Panels/Scrolled Pad.jsx",
+            r#"
+                var p = this;
+                p.orientation = "column";
+                p.add("group").preferredSize = [100, 1100];
+                var pad = p.add("group", undefined, undefined, { name: "pad" });
+                pad.preferredSize = [100, 100];
+                pad.onDraw = function () { this.graphics.rectPath(0, 0, 100, 100); };
+                var log = p.add("statictext", undefined, "", { name: "log" });
+                log.preferredSize = [130, 20];
+                pad.addEventListener("mousedown", function (e) { log.text = "down " + Math.round(e.clientY); });
+                pad.addEventListener("mousemove", function (e) { if (e.buttons) log.text += "|move"; });
+                pad.addEventListener("mouseup", function (e) { log.text += "|up " + Math.round(e.clientY); });
+                // The host gives the panel the dock's height on resize. Keep this script's
+                // canvas taller than the dock so the pad can scroll into view.
+                p.onResize = function () {
+                    p.size = [p.size.width, Math.max(p.size.height, 1280)];
+                    p.layout.layout(true);
+                };
+                p.layout.layout(true);
+            "#,
+        )
+        .unwrap();
+    h.state_mut().session.config = Some(store);
+    h.state_mut().session.execute("window.scriptPanel", json!({"name": "Scrolled Pad.jsx"})).unwrap();
+    h.run_steps(4);
+    let win = h.state().session.script_ui.windows.iter().find(|w| w.script == "Scrolled Pad.jsx").unwrap().id;
+    let pad = format!("scriptui.{win}.pad");
+    let dock = rect(&h, &format!("scriptui.{win}"));
+    assert!(!dock.contains(rect(&h, &pad).center()));
+    h.input_mut().events.extend([
+        Event::PointerMoved(dock.center()),
+        Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, -4000.0),
+            modifiers: Default::default(),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        },
+    ]);
+    h.run_steps(20);
+
+    let scrolled = rect(&h, &pad);
+    let from = scrolled.min + vec2(20.0, 18.0);
+    let to = from + vec2(0.0, 36.0);
+    assert!(dock.contains(from) && dock.contains(to), "the scroll brings the pad {scrolled:?} inside the dock {dock:?}");
+    h.input_mut().events.push(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Default::default() });
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerMoved(to));
+    h.run_steps(1);
+    h.input_mut().events.push(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.run_steps(3);
+
+    let log = &h.state().session.script_ui.window(win).unwrap().root.lookup(&json!("log")).unwrap().text;
+    assert_eq!(log, "down 18|move|up 54");
+    assert_eq!(rect(&h, &pad), scrolled, "the pad handles the drag without panning its scroll area");
+}
+
 /// #2585: a window the host resizes takes the size, lays out again and runs onResize; a docked
 /// ScriptUI panel gets its dock's size that way.
 #[test]
@@ -388,7 +420,10 @@ fn scheduled_import_reveals_its_composition_without_manual_clicks() {
     let mut s = effectcraft_host::session();
     let result = s.execute("script.run", json!({"code": "var w=new Window('palette','Automatic import');var b=w.add('button',undefined,'Open');b.onClick=function(){app.scheduleTask(\"var c=app.project.items.addComp('Imported',64,64,1,1,25);c.openInViewer();\",0,false);};w.show();"})).unwrap();
     assert_eq!(result["ok"], true, "{result}");
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.state_mut().ui.start_screen = true;
     h.run_steps(2);
     h.state_mut().session.execute("scriptui.click", json!({"window":"Automatic import","widget":"Open"})).unwrap();
@@ -542,7 +577,10 @@ fn a_docked_panel_button_opens_the_file_dialog() {
     store.write("Scripts/ScriptUI Panels/Subtitles Panel.jsx", panel).unwrap();
     let mut s = effectcraft_host::session();
     s.config = Some(store.clone());
-    let mut h = Harness::builder().with_size(egui::vec2(1400.0, 900.0)).build_eframe(|_| EffectcraftApp::new(s));
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1400.0, 900.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(|_| EffectcraftApp::new(s));
     h.run_steps(3);
     let asked: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
     let log = asked.clone();

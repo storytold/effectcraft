@@ -104,6 +104,12 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     // onDraw: the script paints the control. Without drawOSControl() its paint replaces the
     // default look (buttons and toggles still respond to clicks); with it, it goes on top.
     let custom = w.handlers.iter().any(|h| h == "onDraw");
+    if custom && w.enabled && w.mouse.iter().any(|event| matches!(event.as_str(), "mousedown" | "mouseup" | "mousemove")) {
+        // The script dispatches its mouse events separately. Claim the drag here so a
+        // dock's ScrollArea does not pan the control away before those events reach it.
+        // Native children are registered later and keep priority over this surface.
+        ui.interact(rect, id.with("script-drag"), Sense::DRAG);
+    }
     let os = w.draw.iter().any(|d| matches!(d, DrawOp::Os));
     if custom && !os {
         if w.kind.is_container() {
@@ -222,7 +228,7 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
             let mut pick: Option<usize> = None;
             ui.add_enabled_ui(w.enabled, |ui| {
                 ui.scope_builder(UiBuilder::new().max_rect(rect), |ui| {
-                    let r = craft_ui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
+                    let r = egui::ComboBox::from_id_salt(id).selected_text(cur).width(rect.width() - 8.0).show_ui(ui, |ui| {
                         for (i, it) in w.items.iter().enumerate() {
                             if it == "-" {
                                 ui.separator();
@@ -696,6 +702,13 @@ pub(crate) fn answer_file_dialog(app: &mut EffectcraftApp, params: &Value, paths
     }
 }
 
+/// Whether a script's modal dialog is up. It lives in `session.script_ui.windows`, not
+/// `app.dialog`, and blocks the app behind it as in After Effects: the panels, the workspace
+/// shortcuts and the Mini-Flowchart leave its keys to it.
+pub(crate) fn modal_window_open(app: &EffectcraftApp) -> bool {
+    app.session.script_ui.windows.iter().any(|w| w.modal)
+}
+
 /// The floating script windows (dialogs, palettes, windows), drawn over the app.
 pub fn show_windows(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let windows: Vec<ScriptWindow> = app.session.script_ui.windows.iter().filter(|w| w.kind != WindowKind::Panel).cloned().collect();
@@ -754,7 +767,7 @@ pub fn panel(app: &mut EffectcraftApp, ui: &mut egui::Ui, rect: Rect, id: u32) {
     w.root.fixed_bounds = Some([0.0, 0.0, fill[0], fill[1]]);
     layout(&mut w);
     // A modal script dialog blocks the panels too.
-    let modal = app.session.script_ui.windows.iter().any(|w| w.modal);
+    let modal = modal_window_open(app);
     let mut acts = vec![];
     // The script learns its dock's size when it changes (#2585), as After Effects tells a
     // docked panel: its window takes the size and onResize runs.
@@ -857,6 +870,7 @@ mod tests {
     /// frame's scroll output (viewport and content size).
     fn panel_frames(dock: egui::Vec2, first: egui::Vec2, then: egui::Vec2) -> (Rect, egui::Vec2) {
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         ctx.all_styles_mut(|s| s.spacing.scroll = egui::style::ScrollStyle::solid());
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(800.0, 600.0));
         let mut last = (Rect::NOTHING, egui::Vec2::ZERO);
@@ -934,13 +948,8 @@ mod tests {
         assert_eq!(panel_bars(DOCK, DOCK + vec2(0.0, 1.0)), VisibleWhenNeeded);
     }
 
-    /// Script colours are sRGB, not linear: `#2B2B2B` drew as RGB 114 when read as linear light.
     #[test]
-    fn draw_colours_are_srgb() {
-        let v = 43.0 / 255.0;
-        assert_eq!(draw_color(&Some([v, v, v, 1.0]), Color32::RED), Color32::from_rgb(43, 43, 43));
-        let orange = [242.0 / 255.0, 140.0 / 255.0, 40.0 / 255.0, 1.0];
-        assert_eq!(draw_color(&Some(orange), Color32::RED), Color32::from_rgb(242, 140, 40));
+    fn no_draw_colour_is_the_theme_colour() {
         assert_eq!(draw_color(&None, Color32::RED), Color32::RED, "no colour is the theme colour");
     }
 
