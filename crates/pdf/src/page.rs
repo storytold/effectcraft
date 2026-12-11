@@ -1332,7 +1332,7 @@ mod weight_tests {
         let gradient = |n: usize| {
             Paint::Gradient(Gradient {
                 kind: GradientKind::Linear { x1: 0.0, y1: 0.0, x2: 1.0, y2: 0.0 },
-                stops: vec![(0.0, [0.0; 4]); n],
+                stops: std::sync::Arc::from(vec![(0.0, [0.0; 4]); n]),
                 bbox_units: true,
                 transform: Affine::IDENTITY,
                 spread: Spread::Pad,
