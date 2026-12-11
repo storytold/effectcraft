@@ -157,7 +157,11 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         }
         "app.settings" => {
             let page = p.get("page").and_then(Value::as_str).unwrap_or("general");
-            crate::panels::settings::open(app, effectcraft_engine::prefs::page_id(page).unwrap_or("general"));
+            let agents = [crate::panels::settings::AGENTS_PAGE, "AI Agents"].iter().any(|p| p.eq_ignore_ascii_case(page));
+            crate::panels::settings::open(
+                app,
+                if agents { crate::panels::settings::AGENTS_PAGE } else { effectcraft_engine::prefs::page_id(page).unwrap_or("general") },
+            );
             Value::Null
         }
         "app.gpuInfo" => {
@@ -192,6 +196,12 @@ pub fn frontend(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, p: Valu
         "app.commandPalette" => {
             app.dialog_state.palette_query = p.get("query").and_then(Value::as_str).unwrap_or_default().to_string();
             app.dialog_state.palette_sel = 0;
+            app.dialog_state.palette_focus_on_open = true;
+            if app.dialog != Some(crate::Dialog::CommandPalette) {
+                app.dialog_state.palette_return_focus = ctx.memory(|m| m.focused());
+            }
+            app.dialog_state.palette_pointer =
+                app.session.prefs.appearance.quick_apply_at_pointer.then(|| ctx.pointer_hover_pos().unwrap_or_else(|| ctx.content_rect().center()));
             app.dialog = Some(crate::Dialog::CommandPalette);
             Value::Null
         }
@@ -692,7 +702,7 @@ pub(super) fn file_dialog(app: &mut EffectcraftApp, id: &str, params: &Value) ->
     // Importable files besides movies.
     const MEDIA: &[&str] = &[
         "png", "jpg", "jpeg", "gif", "webp", "tif", "tiff", "bmp", "exr", "dpx", "cin", "wav", "aif", "aiff", "mp3", "flac", "ogg", "opus", "svg", "pdf", "ai",
-        "eps", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
+        "eps", "epsf", "epsi", "psd", "psb", "pcraft", "tga", "hdr", "gltf", "glb", "obj", "stl", "fbx", "json", "csv", "tsv",
     ];
     // VectorCraft documents, read through the PDF they carry.
     let media = [MEDIA, &["vectorcraft"]].concat();

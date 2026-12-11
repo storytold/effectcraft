@@ -155,6 +155,9 @@ pub(crate) enum Refused {
     /// The system refused the memory the planes need just now (the reason): not remembered,
     /// but not asked again at once either, nor read as a whole file another way (#3749).
     NoMemory(String),
+    /// Planes the store let go that a caller still holds keep the request over the limit (the
+    /// reason): not remembered; asked again once they are gone (#3750 review).
+    Held(String),
     /// The request was called off.
     Cancelled,
     /// The file changed since it was indexed: index it again and ask again.
@@ -447,6 +450,14 @@ pub(crate) static SENT: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
 /// it goes on (tests: holding that request while the decode thread asks again).
 #[cfg(test)]
 pub(crate) static HANDED: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+/// Run when [`picture`] was refused while planes let go are still held, before it waits to ask
+/// again (tests: letting them go then).
+#[cfg(test)]
+pub(crate) static HELD: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
+/// Run on the requesting thread before a request asks the store again (tests: holding one
+/// request's next round until another request is done with its planes).
+#[cfg(test)]
+pub(crate) static RETRYING: Mutex<Vec<(String, Hook)>> = Mutex::new(Vec::new());
 
 #[cfg(test)]
 fn run_hook(hooks: &Mutex<Vec<(String, Hook)>>, path: &str) {
@@ -545,6 +556,8 @@ impl PlaneStore {
                 Step::Again { retry: true } if retries >= RETRIES => break,
                 Step::Again { retry } => retries += u32::from(retry),
             }
+            #[cfg(test)]
+            run_hook(&RETRYING, path);
         }
         copy(path, source, index, want, self.live(path))
     }
@@ -736,7 +749,7 @@ impl PlaneStore {
         let clock = effectcraft_render::memory::tick();
         let Some(e) = st.entries.iter_mut().find(|e| e.path == path && e.flight.as_ref().is_some_and(|f| Arc::ptr_eq(f, flight))) else {
             let outcome = match outcome {
-                Err(e @ (Refused::Cancelled | Refused::Stopped | Refused::NoMemory(_))) => Err(e),
+                Err(e @ (Refused::Cancelled | Refused::Stopped | Refused::NoMemory(_) | Refused::Held(_))) => Err(e),
                 _ => Err(Refused::Forgotten),
             };
             return (outcome, 0);
@@ -775,7 +788,7 @@ impl PlaneStore {
             }
             // (memory refused just now: another request may get it; the planes held go first,
             // then the request is read on its own, below)
-            Err(Refused::Cancelled | Refused::Forgotten | Refused::Stopped | Refused::NoMemory(_) | Refused::LetGo) => {}
+            Err(Refused::Cancelled | Refused::Forgotten | Refused::Stopped | Refused::NoMemory(_) | Refused::Held(_) | Refused::LetGo) => {}
         }
         if matches!(outcome, Err(Refused::LetGo)) {
             Self::let_go(&mut st, path, flight);
@@ -992,7 +1005,7 @@ fn decode_claimed(path: &str, source: &ExrSource, flight: &Arc<Flight>, index: &
         }
         // (memory the system refused just now is not asked for again at once, see `NoMemory`;
         // planes held to let go first are let go by the store, not read beside in a copy)
-        Err(e @ (Refused::NoMemory(_) | Refused::LetGo)) => Err(e),
+        Err(e @ (Refused::NoMemory(_) | Refused::Held(_) | Refused::LetGo)) => Err(e),
         _ => copy(path, source, index, want, live),
     }
 }
@@ -1175,7 +1188,7 @@ fn decode(path: &str, source: &ExrSource, flight: &Arc<Flight>, base: Option<Arc
         let live = flight.live;
         let still_held = || {
             log::debug!("media: {path}: {live} OpenEXR channels let go are still in use");
-            Refused::NoMemory(format!("its {w}×{h} OpenEXR channels don't fit the memory one file may use beside {live} of its channels still in use"))
+            Refused::Held(format!("its {w}×{h} OpenEXR channels don't fit the memory one file may use beside {live} of its channels still in use"))
         };
         let held = base.as_ref().map_or(0, |b| b.ids.len());
         if base.is_some() && fits(held.saturating_add(missing.len()).saturating_add(live)).is_err() {
@@ -1415,13 +1428,22 @@ pub(crate) enum Picture {
     Legacy,
 }
 
+/// How long [`picture`] waits before each time it asks again for planes refused only while
+/// planes let go are still held ([`Refused::Held`]): they are freed by whoever holds them, with
+/// no signal to wait on. A deliberate exception to "a decode thread doesn't wait": the waits are
+/// fixed and few, so they can't deadlock, cost at most 210 ms a frame, and stop when the request
+/// is called off.
+const HELD_WAITS: [std::time::Duration; 3] =
+    [std::time::Duration::from_millis(10), std::time::Duration::from_millis(40), std::time::Duration::from_millis(160)];
+
 /// The picture of the OpenEXR at `path` made of its planes: its main picture
 /// ([`crate::exr_index::MainPicture`]), or black for a file without one (named layers only).
 /// With `extra` (an effect reads the footage's channels) those channels are read in the same
 /// pass and kept for the effects.
 pub(crate) fn picture(path: &str, source: &ExrSource, op: AlphaOp, extra: Option<&AuxNeed>) -> Picture {
     let mut extra = extra;
-    for _ in 0..3 {
+    let mut waits = HELD_WAITS.iter().take(if cfg!(target_arch = "wasm32") { 0 } else { HELD_WAITS.len() });
+    for _ in 0..3 + HELD_WAITS.len() {
         // (before the file is opened: see `Flight::since`)
         let since = drop_generation();
         let (index, opened) = match exr_index::get_opened(path, source) {
@@ -1449,10 +1471,25 @@ pub(crate) fn picture(path: &str, source: &ExrSource, op: AlphaOp, extra: Option
             Err(Refused::Changed) => continue,
             // The channels with it are too many: the picture alone (the effects ask for theirs).
             // (also when the system has no memory for them just now, #3749)
-            Err(Refused::TooLarge(_) | Refused::NoMemory(_)) if extra.is_some() => {
+            Err(Refused::TooLarge(_) | Refused::NoMemory(_) | Refused::Held(_)) if extra.is_some() => {
                 extra = None;
                 continue;
             }
+            Err(Refused::Held(why)) => match waits.next() {
+                Some(wait) => {
+                    #[cfg(test)]
+                    run_hook(&HELD, path);
+                    if filmcraft_media::cancel::cancelled() {
+                        return Picture::Cancelled;
+                    }
+                    std::thread::sleep(*wait);
+                    if filmcraft_media::cancel::cancelled() {
+                        return Picture::Cancelled;
+                    }
+                    continue;
+                }
+                None => return Picture::Done(Err(why)),
+            },
             // (never the whole file's decode: the memory isn't there for it either)
             Err(Refused::TooLarge(why) | Refused::NoMemory(why)) => return Picture::Done(Err(why)),
             // (`LetGo` is asked again inside the store; never here)

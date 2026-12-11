@@ -65,16 +65,12 @@ fn point_track_to_null() {
     let first = write_plate(&qa, "plate", false);
     let (_, plate) = plate_comp(&mut qa, &first, "Track");
     let follow = qa.exec("layer.newNull", json!({"name": "Follow"}))["layer"].clone();
-    // Track the plate; the Motion Target is the null.
     qa.exec("track.new", json!({"layer": plate.clone(), "kind": "transform", "target": follow.clone()}));
     let (cx, cy) = square_center(0);
     qa.exec("track.setPoint", json!({"layer": plate.clone(), "point": 1, "center": [cx, cy], "featureSize": [24, 24], "searchSize": [48, 48], "time": 0}));
     qa.exec("time.set", json!({"time": 0}));
     qa.exec("track.analyze", json!({"layer": plate.clone(), "direction": "forward", "wait": true}));
-    let st = qa.exec("track.status", json!({"layer": plate.clone()}));
-    assert!(st.to_string().contains("featureCenter") || st.is_object(), "{st}");
     qa.exec("track.apply", json!({"layer": plate.clone(), "dimensions": "xy"}));
-    // The null now follows the square, frame by frame, to within a pixel.
     for f in [0u32, 5, 11] {
         let t = f as f64 / 12.0;
         let p = qa.tool("get_property", json!({"layer": follow.clone(), "path": "transform/position", "time": t}));

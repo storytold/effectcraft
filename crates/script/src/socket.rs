@@ -548,7 +548,11 @@ mod tests {
                 let id = open(&listener.local_addr().unwrap().to_string());
                 (id, listener.accept().unwrap().0)
             };
-            socket2::SockRef::from(&super::imp::test_stream(id)).set_send_buffer_size(4096).unwrap();
+            // A send buffer a quarter of the data makes the write wait for the reader several times.
+            // It must still hold a few full loopback segments (16 KiB on FreeBSD and macOS): with
+            // less, one short segment is in flight at a time and each waits for the reader's delayed
+            // ACK (40 ms on FreeBSD), so 256 KiB took 2.6-5 s against the 5 s write timeout.
+            socket2::SockRef::from(&super::imp::test_stream(id)).set_send_buffer_size(64 * 1024).unwrap();
             peer.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             let reader = std::thread::spawn(move || {
                 let mut data = vec![0; 256 * 1024];

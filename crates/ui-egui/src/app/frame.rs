@@ -8,7 +8,7 @@ impl EffectcraftApp {
         self.ui_pass_seq
     }
 
-    // ---------------------------------------------------------------- control channel
+    // control channel
 
     pub(crate) fn raise_for_control(&mut self, ctx: &egui::Context) {
         ctx.request_repaint();
@@ -24,10 +24,29 @@ impl EffectcraftApp {
     /// in their order, ahead of the retries and new requests (#3328: a backlog of slow requests
     /// kept the window from painting until all had run).
     fn drain_control(&mut self, ctx: &egui::Context, now: f64) {
-        let Some(rx) = self.control_rx.take() else { return };
+        #[cfg(not(target_arch = "wasm32"))]
+        let agents = match self.agents.as_mut() {
+            Some(agents) => {
+                agents.sync(&craft_ui::runtime::windows::WindowHost::of(ctx));
+                true
+            }
+            None => false,
+        };
+        #[cfg(not(target_arch = "wasm32"))]
+        self.drop_revoked_agent_input();
+        #[cfg(target_arch = "wasm32")]
+        let agents = false;
+        let rx = self.control_rx.take();
+        if rx.is_none() && !agents {
+            return;
+        }
         let mut reqs: Vec<(ControlRequest, Option<f64>)> = std::mem::take(&mut self.control_backlog);
         reqs.extend(std::mem::take(&mut self.deferred).into_iter().map(|(req, deadline)| (req, Some(deadline))));
-        while let Ok(req) = rx.try_recv() {
+        while let Some(req) = rx.as_ref().and_then(|rx| rx.try_recv().ok()) {
+            reqs.push((req, None));
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        while let Some(req) = self.agents.as_mut().and_then(crate::agents::Agents::next_request) {
             reqs.push((req, None));
         }
         let started = web_time::Instant::now();
@@ -36,15 +55,55 @@ impl EffectcraftApp {
             if req.is_abandoned() {
                 continue;
             }
-            if ran > 0 && started.elapsed() >= self.control_budget {
+            // An agent's request queued before the switch turned off (or the agent folders changed)
+            // doesn't run.
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(scope) = &req.agent
+                && self.agents.as_ref().is_some_and(|a| !a.still_allows(scope))
+            {
+                let _ = req.reply.send(json!({"ok": false, "error": "agents may no longer use EffectCraft: the request was not run"}));
+                continue;
+            }
+            // Input another agent scope queued runs first, under its own gate: a request with other
+            // limits waits until a UI pass has applied it.
+            // So does an agent's request while the person's queued input waits: the agent's input
+            // goes after it, and only the agent's input runs under its gate.
+            let persons_input_waits = self.synthetic.len() > self.agent_pending || (self.synthetic_in_flight && !self.agent_in_flight);
+            let other_scope_waits = match (&req.agent, &self.agent_input) {
+                (Some(scope), Some(pending)) => !std::sync::Arc::ptr_eq(&scope.gate, &pending.gate) || persons_input_waits,
+                (Some(_), None) => persons_input_waits,
+                (None, _) => false,
+            };
+            if other_scope_waits || (ran > 0 && started.elapsed() >= self.control_budget) {
                 self.control_backlog.push((req, deadline));
+                if other_scope_waits {
+                    ctx.request_repaint();
+                }
                 continue;
             }
             ran += 1;
             // (a request's three seconds of retries count from when it first ran)
             let deadline = deadline.unwrap_or(now + 3.0);
             let reply = req.reply.clone();
-            match control::handle(self, ctx, &req, now) {
+            // An agent's request runs behind its gate; input it queues keeps the gate until a UI
+            // pass has applied it (`agent_input`).
+            let queued = self.synthetic.len();
+            let gate = req.agent.as_ref().map(|scope| scope.gate.clone());
+            let footage = req.agent.as_ref().map(|scope| scope.footage.clone());
+            // The person's own channel (`--control`) isn't confined, even while an agent's input waits.
+            let outer = (std::mem::replace(&mut self.session.command_gate, gate.clone()), std::mem::replace(&mut self.session.agent_footage, footage.clone()));
+            let outcome = control::handle(self, ctx, &req, now);
+            (self.session.command_gate, self.session.agent_footage) = outer;
+            if let Some(scope) = req.agent.clone()
+                && self.synthetic.len() > queued
+            {
+                self.session.command_gate = gate;
+                self.session.agent_footage = footage;
+                self.agent_input = Some(scope);
+                // No person's input was waiting (`persons_input_waits`): the whole queue is the agent's.
+                self.agent_pending = self.synthetic.len();
+            }
+            match outcome {
                 control::Outcome::Done(v) => {
                     let _ = reply.send(v);
                 }
@@ -57,7 +116,11 @@ impl EffectcraftApp {
                     }
                 }
                 control::Outcome::AfterInput => {
-                    self.input_waiters.push(reply);
+                    if req.agent.is_some() {
+                        self.agent_waiters.push(reply);
+                    } else {
+                        self.input_waiters.push(reply);
+                    }
                     // The reply waits for a real UI pass: a hidden window must run one.
                     self.want_paint = true;
                 }
@@ -86,7 +149,7 @@ impl EffectcraftApp {
         if !self.control_backlog.is_empty() {
             ctx.request_repaint();
         }
-        self.control_rx = Some(rx);
+        self.control_rx = rx;
         self.finish_job_waiters(ctx);
     }
 
@@ -147,7 +210,7 @@ impl EffectcraftApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(50));
     }
 
-    // ---------------------------------------------------------------- frame
+    // frame
 
     /// Apply the engine events drained this tick: open a comp, show a toast, open a URL, run a frontend command,
     /// purge frame caches or copy an image; command and clipboard failures go to `app.ui.status`.
@@ -160,6 +223,7 @@ impl EffectcraftApp {
                 }
                 effectcraft_engine::Event::Toast { message, error } => {
                     if error {
+                        let message = crate::i18n::catalog_unavailable_message(self, &message).unwrap_or(message);
                         self.push_error_toast(crate::ErrorToast::new([message.as_str()], None));
                     } else {
                         self.toast = Some((message, self.now));
@@ -176,6 +240,7 @@ impl EffectcraftApp {
                 effectcraft_engine::Event::PurgeCaches => {
                     self.frames.clear();
                     crate::panels::project::forget_thumbnails(ctx);
+                    crate::property_display::forget(ctx);
                     // (frames made after it get keys of their own: see `Self::purge_stamp`)
                     self.purges = self.purges.wrapping_add(1);
                 }
@@ -295,7 +360,8 @@ impl EffectcraftApp {
         }
         if let Some(rx) = self.command_inbox.take() {
             while let Ok(id) = rx.try_recv() {
-                if let Err(e) = menus::invoke(self, ctx, &id, json!({})) {
+                // The person's native menu: not confined by an agent whose input waits.
+                if let Err(e) = self.as_person(|app| menus::invoke(app, ctx, &id, json!({}))) {
                     self.ui.status = e;
                 }
             }
@@ -467,6 +533,19 @@ impl EffectcraftApp {
         }
         // A batch is acknowledged once a UI pass applied it, even if layout was later discarded.
         self.mark_synthetic_applied();
+        // The agent's input has all been applied: what runs next is the person's again.
+        if self.agent_pending == 0 && self.agent_input.take().is_some() {
+            self.session.command_gate = None;
+            self.session.agent_footage = None;
+        }
+        if !ctx.will_discard() && self.agent_pending == 0 {
+            for w in self.agent_waiters.drain(..) {
+                let _ = w.send(json!({"ok": true, "result": null}));
+            }
+        } else if !self.agent_waiters.is_empty() {
+            self.want_paint = true;
+            ctx.request_repaint();
+        }
         // `AfterInput` replies wait for the final (non-discarded) pass that applied the last
         // synthetic event: a hidden request is answered only after its forced pass, and a pass
         // egui throws away cannot produce an early success reply.
@@ -721,7 +800,7 @@ impl EffectcraftApp {
             let last: f64 = ctx.data(|d| d.get_temp(key)).unwrap_or(0.0);
             if now - last >= 10.0 {
                 ctx.data_mut(|d| d.insert_temp(key, now));
-                match self.session.execute("file.watchFolder.poll", serde_json::json!({})) {
+                match self.session.without_gate(|s| s.execute("file.watchFolder.poll", serde_json::json!({}))) {
                     Ok(r) => {
                         if let Some(n) = r["rendered"].as_array().map(Vec::len).filter(|n| *n > 0) {
                             self.ui.status = format!("Watch Folder: rendered {n} project(s)");
@@ -833,7 +912,9 @@ impl EffectcraftApp {
             self.ui.status = "Project changed on disk. To keep your changes, use File ▸ Save As ▸ Save a Copy... Then File ▸ Revert loads the disk version; Revert discards unsaved changes.".into();
             return;
         }
-        match self.session.execute("file.revert", serde_json::json!({})) {
+        // The app's own reload, not an agent's request: its gate doesn't apply, and only the agent's
+        // own project keeps the agent's footage limits (`Session::reverting`).
+        match self.session.without_gate(|s| s.execute("file.revert", serde_json::json!({}))) {
             Ok(_) => {
                 self.ui.status = format!("Reloaded {path} changed on disk");
                 watcher.acknowledge(self.session.project_stamp);
@@ -1189,52 +1270,6 @@ mod tests {
         app.session.render_job = Some(effectcraft_engine::render_queue::RenderJob::detached(std::sync::Arc::default()));
         app.tick_project_reload(&egui::Context::default());
         assert_change_held(&app, revision);
-    }
-
-    /// Per-frame cost the reload feature adds to the UI tick (#4168 frame-p95 budget). A/B in one
-    /// binary: "before" runs only `tick_autosave` (what main runs; with no pending change the
-    /// guarded tick is the same call), "after" adds `tick_project_reload`. Run with
-    /// `cargo test -p effectcraft-ui-egui --lib frame_tick_cost -- --ignored --nocapture`.
-    #[test]
-    #[ignore = "measurement"]
-    fn frame_tick_cost_of_project_reload() {
-        fn pct(v: &mut [f64], q: f64) -> f64 {
-            v.sort_by(f64::total_cmp);
-            v[((v.len() as f64 * q).ceil() as usize).saturating_sub(1)]
-        }
-        fn report(label: &str, v: &mut [f64]) {
-            let (p50, p95, p99, max) = (pct(v, 0.5), pct(v, 0.95), pct(v, 0.99), pct(v, 1.0));
-            println!("BENCH {label}: p50 {p50:.2} µs | p95 {p95:.2} µs | p99 {p99:.2} µs | max {max:.1} µs");
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Bench.ecproj").to_string_lossy().into_owned();
-        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
-        app.session.execute("comp.new", json!({"name": "Main"})).unwrap();
-        app.session.execute("file.saveAs", json!({"path": path})).unwrap();
-        app.session.execute("prefs.set", json!({"values": {"autoSave.enabled": true, "autoSave.intervalMinutes": 60}})).unwrap();
-        app.focused = true;
-        let ctx = egui::Context::default();
-        let n = 100_000;
-        let time = |app: &mut EffectcraftApp, reload: bool| -> Vec<f64> {
-            (0..n)
-                .map(|_| {
-                    let t = std::time::Instant::now();
-                    if reload {
-                        app.tick_project_reload(&ctx);
-                    }
-                    app.tick_autosave(&ctx);
-                    t.elapsed().as_secs_f64() * 1e6
-                })
-                .collect()
-        };
-        app.tick_project_reload(&ctx); // start the watcher outside the timed loop
-        report("before (autosave tick only), idle", &mut time(&mut app, false));
-        report("after (reload + autosave tick), idle", &mut time(&mut app, true));
-        // Held change: dirty session, pending external edit at a cached disk stamp.
-        app.session.execute("layer.newNull", json!({"name": "local"})).unwrap();
-        app.project_reload_pending = Some((path.clone(), (1, 1), Some((1, 1))));
-        report("after, change held while dirty", &mut time(&mut app, true));
-        assert!(app.project_reload_pending.is_some());
     }
 
     #[test]

@@ -2,8 +2,8 @@
 //! only in named layers (as Blender and Nuke write them) imports, `layer.channels` lists its
 //! layers and channels, and EXtractoR shows the chosen ones.
 
-use effectcraft_engine::Session;
 use effectcraft_engine::time::Tick;
+use effectcraft_engine::{Session, color::linear_to_srgb};
 use serde_json::{Value, json};
 
 /// An 8×4 EXR with layers `diffuse` (orange), `spec` (blue) and `depth` (Z = 0.25), and no
@@ -56,7 +56,12 @@ fn extractor_shows_the_chosen_layer_and_channels_of_a_layered_exr() {
         s.execute("prop.set", json!({"layer": layer, "path": format!("effects/#1/{param}"), "value": v})).unwrap();
     }
     assert!(near(px(&s), [0.0, 0.0, 1.0]), "{:?}", px(&s));
-    // Depth in all three: grey at its value.
+    // A color midtone goes from linear light to the project's sRGB display.
+    for (param, v) in ["red", "green", "blue"].iter().zip(["diffuse.R", "diffuse.G", "diffuse.B"]) {
+        s.execute("prop.set", json!({"layer": layer, "path": format!("effects/#1/{param}"), "value": v})).unwrap();
+    }
+    assert!(near(px(&s), [1.0, linear_to_srgb(0.5), 0.0]), "{:?}", px(&s));
+    // Depth in all three: grey at its numeric value.
     for param in ["red", "green", "blue"] {
         s.execute("prop.set", json!({"layer": layer, "path": format!("effects/#1/{param}"), "value": "depth.Z"})).unwrap();
     }
