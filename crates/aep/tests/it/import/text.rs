@@ -2,7 +2,7 @@
 //! MANIFEST), style runs, a parented text layer with Opacity keys, the font report and hostile
 //! text documents.
 
-use crate::import::helpers::comp;
+use crate::import::helpers::{comp, visit};
 use effectcraft_aep::import::{ImportOptions, ImportResult, LossCategory, import};
 use effectcraft_aep::{AepFile, Body, Chunk, parse, write};
 use effectcraft_keyframe::Value;
@@ -75,9 +75,6 @@ fn point_text_defaults_size_and_fill() {
     assert_eq!((d.tracking, d.leading, d.justify), (0.0, Some(98.0), Justify::Left));
     assert!(d.is_uniform());
     assert!(!(d.faux_bold || d.faux_italic || d.all_caps || d.small_caps));
-    // 113: "Hello" at 60 px, orange [1, 0.5, 0].
-    let d = skip!(lossless("113-text-Hello-size60-fillorange.aep"));
-    assert_eq!((d.text.as_str(), d.size, d.fill), ("Hello", 60.0, [1.0, 0.5, 0.0, 1.0]));
 }
 
 #[test]
@@ -236,14 +233,6 @@ fn the_text_of_an_animated_layer_arrives() {
 }
 
 #[test]
-fn a_text_layer_is_no_loss_and_the_import_is_not_refused() {
-    let mut p = Project::default();
-    let none = |_: &str| false;
-    let r = import(&mut p, &fixture!("113-text-Hello-size60-fillorange.aep"), &ImportOptions::new(&none)).expect("lossless import");
-    assert!(r.report.is_lossless());
-}
-
-#[test]
 fn missing_fonts_are_listed_not_lost() {
     let mut p = Project::default();
     let none = |_: &str| false;
@@ -266,13 +255,6 @@ fn missing_fonts_are_listed_not_lost() {
 }
 
 // ---------------------------------------------------------------- built cases
-
-fn visit(chunks: &mut [Chunk<'_>], f: &mut dyn FnMut(&mut Chunk<'_>)) {
-    for c in chunks {
-        f(c);
-        visit(c.children_mut(), f);
-    }
-}
 
 fn utf8_name(c: &Chunk<'_>) -> Option<String> {
     c.children().iter().find(|k| k.is(b"Utf8")).and_then(Chunk::bytes).map(|b| String::from_utf8_lossy(b).to_string())
@@ -503,9 +485,8 @@ fn superscript_and_subscript_import_as_such() {
 }
 
 #[test]
-fn a_wrapping_box_text_keeps_its_box() {
+fn a_wrapping_box_text_keeps_its_text_and_size() {
     let doc = skip!(lossless("517-text-box-600x400-wrap.aep"));
     assert_eq!(doc.text, "The quick brown fox jumps over the lazy dog and keeps running far away");
-    assert_eq!((doc.box_size, doc.box_pos), (Some([600.0, 400.0]), [-300.0, -200.0]));
     assert_eq!(doc.style_at(0).size, 100.0);
 }

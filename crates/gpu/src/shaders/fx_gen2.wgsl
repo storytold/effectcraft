@@ -11,7 +11,7 @@ fn fg2_inside(p: vec2<i32>) -> bool {
 // util::unpremul (colour 0 below alpha 1e-6).
 fn fg2_unpremul(p: vec4<f32>) -> vec3<f32> {
     if (p.w > 1e-6) {
-        return p.xyz / p.w;
+        return unpremul_rgb(p.xyz, p.w);
     }
     return vec3<f32>(0.0);
 }
@@ -522,7 +522,8 @@ fn fg2_beam(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 // ---------------------------------------------------------------- Lens Flare (generate2::lens_flare)
 // data: ghosts (t, r, colour rgb, k, ring); u[0] = ghosts; f[0] = (fx, fy, cx, cy);
-// f[1] = (diagonal, core k, rays, halo r); f[2] = (brightness, blend).
+// f[1] = (diagonal, core k, rays, halo r); f[2] = (brightness, blend, spike rotation, spike falloff);
+// f[3], f[4] = flare and spike RGB multipliers.
 
 @compute @workgroup_size(16, 16)
 fn fg2_flare(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -540,12 +541,13 @@ fn fg2_flare(@builtin(global_invocation_id) gid: vec3<u32>) {
     let th = atan2(dy, dx);
     let ck = r / P.f[1].y;
     let core = 1.5 * exp(-(ck * ck)) + 0.25 * exp(-r / 0.12);
-    let streak = powz(abs(cos(P.f[1].z * 0.5 * th)), 40.0) * exp(-r / 0.3) * 0.35;
+    var streak = 0.0;
+    if (P.f[2].w > 0.0) {
+        streak = powz(abs(cos(P.f[1].z * 0.5 * (th - P.f[2].z))), 40.0) * exp(-r / P.f[2].w) * 0.35;
+    }
     let hk = (r - P.f[1].w) / 0.012;
     let halo = exp(-(hk * hk)) * 0.12;
-    let base = core + streak;
-    var l = vec3<f32>(base, base * 0.95, base * 0.85);
-    l += vec3<f32>(halo * 0.6, halo * 0.8, halo);
+    var l = vec3<f32>(halo * 0.6, halo * 0.8, halo);
     for (var i = 0u; i < P.u[0].x; i++) {
         let at = i * 7u;
         let gt = data[at];
@@ -564,7 +566,8 @@ fn fg2_flare(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
         l += vec3<f32>(data[at + 2u], data[at + 3u], data[at + 4u]) * data[at + 5u] * v;
     }
-    l = l * P.f[2].x;
+    let center = (core * P.f[3].xyz + streak * P.f[4].xyz) * vec3<f32>(1.0, 0.95, 0.85);
+    l = (center + l * P.f[3].xyz) * P.f[2].x;
     let la = min(max(max(l.x, l.y), l.z), 1.0);
     let k = clamp(la, 0.0, 1.0);
     let o = vec4<f32>(px.xyz + l, clamp(px.w + k * (1.0 - px.w), 0.0, 1.0));

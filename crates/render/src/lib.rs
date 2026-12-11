@@ -36,7 +36,7 @@ use effectcraft_project::{Comp, Footage, FootageKind, FrameBlend, GroupKind, Ite
 pub use effectcraft_raster::Image;
 use effectcraft_raster::{WarpOpts, composite_warp_changed};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
-pub use eval::{EvalCtx, ExprHost, effect_bounds, source_size};
+pub use eval::{EvalCtx, ExprHost, effect_bounds, source_effect_bounds, source_size};
 use rayon::prelude::*;
 
 mod accel;
@@ -65,6 +65,10 @@ pub(crate) use opts::Collapse3d;
 pub use opts::{LayerTiming, RenderOpts};
 use opts::{MAX_THROUGH, Through};
 pub use pipeline::{Collapsed, FootagePicture, MediaOverride, PropertyOverride};
+
+/// The deepest nested comp whose precomp layers still collapse their transformations: a layer
+/// with Collapse Transformations in a comp nested deeper than this is rendered flattened.
+pub const MAX_COLLAPSE_DEPTH: usize = 12;
 
 pub struct Renderer<'a> {
     pub project: &'a Project,
@@ -107,6 +111,8 @@ pub struct Renderer<'a> {
     through_lost: bool,
     /// Layer-space consumers must not use the viewport raster optimization.
     pub(crate) whole_raster: bool,
+    /// Original masked source of one correlated child/outer shutter sample. Only this layer may use it.
+    paired_effect_source: Option<(ItemId, u64, Tick, &'a Buf)>,
 }
 
 #[cfg(test)]

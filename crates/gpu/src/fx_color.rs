@@ -9,10 +9,10 @@
 //! Screen Softness, and Colorama with Interpolate Palette off run on the CPU.
 
 use effectcraft_color::{luminance, rgb_to_hsl};
-use effectcraft_effects::EffectCtx;
+use effectcraft_effects::{EffectCtx, tint_offset};
 
 use crate::context::{Enc, GpuImage, Params};
-use crate::effects::{GBuf, gaussian_blur};
+use crate::effects::{GBuf, gaussian_blur, rgb};
 
 /// Compute entry points in `fx_color.wgsl`.
 pub(crate) const KERNELS: &[&str] = &[
@@ -31,18 +31,7 @@ pub(crate) const KERNELS: &[&str] = &[
 ];
 
 /// Effect ids implemented here.
-pub(crate) const IDS: &[&str] = &[
-    "ec.color.colorbalance",
-    "ec.color.vibrance",
-    "ec.color.lumetri",
-    "ec.color.blackwhite",
-    "ec.color.tritone",
-    "ec.color.colorama",
-    "ec.color.channelmixer",
-    "ec.color.selectivecolor",
-    "ec.key.linearcolor",
-    "ec.keying.keylight",
-];
+pub(crate) const IDS: &[&str] = effectcraft_effects::gpu_ids::COLOR;
 
 /// Run effect `id` (one of [`IDS`]); `None` = this parameter combination runs on the CPU.
 pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
@@ -51,10 +40,6 @@ pub(crate) fn apply(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<G
         "ec.keying.keylight" => key_light(e, ctx, b),
         _ => point(e, id, ctx, b),
     }
-}
-
-fn rgb(c: [f32; 4]) -> [f32; 4] {
-    [c[0], c[1], c[2], 0.0]
 }
 
 /// Same selective colour ids as `color2::SC_IDS`.
@@ -147,12 +132,6 @@ fn point(e: &mut Enc, id: &str, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: out, ..b })
 }
 
-/// color3::tint_offset.
-fn tint_offset(c: [f32; 4]) -> [f32; 3] {
-    let l = (c[0] + c[1] + c[2]) / 3.0;
-    [c[0] - l, c[1] - l, c[2] - l]
-}
-
 fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     let pr = ctx.params;
     let f = |k: &str| (pr.f(k) / 100.0) as f32;
@@ -196,20 +175,22 @@ fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
         (lw / lh.max(1e-6)) as f32,
     ]);
     debug_assert_eq!(d.len(), 50);
-    // Input LUT and Look (data[50..53]: look, input LUT offset, look LUT offset; tables after).
+    // Input LUT and Look: offsets address the separate immutable table buffer.
     let look = pr.e("creative/look");
     let input_lut = if pr.e("basicCorrection/inputLut") == 1 { effectcraft_effects::load_lut(pr.s("basicCorrection/inputLutFile")) } else { None };
     let look_lut = if look == 1 { effectcraft_effects::load_lut(pr.s("creative/lookFile")) } else { None };
+    let mut tables = crate::fx_lut::Tables::default();
     d.extend([look as f32, -1.0, -1.0]);
     if let Some(l) = &input_lut {
-        d[51] = crate::fx_lut::push_lut(&mut d, l);
+        d[51] = tables.push(l, None).0;
     }
     if let Some(l) = &look_lut {
-        d[52] = crate::fx_lut::push_lut(&mut d, l);
+        d[52] = tables.push(l, None).0;
     }
     let buf = e.data(&d);
     let out = e.scratch(b.img.width, b.img.height);
-    e.pixels("fxc_lumetri", &Params::default(), &b.img, None, &out, Some(&buf));
+    let tables = tables.buffer(e);
+    e.color_pixels("fxc_lumetri", &Params::default(), &b.img, &out, &buf, tables.as_ref());
     let sharpen = f("creative/adjustments/sharpen");
     if sharpen == 0.0 {
         return Some(GBuf { img: out, ..b });
@@ -224,7 +205,7 @@ fn lumetri(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     Some(GBuf { img: sharp, ..b })
 }
 
-// ---------------------------------------------------------------- planes
+// planes
 
 /// util::morph_plane with the same radius on both axes; `modes` = per-channel operation
 /// (0 erode, 1 dilate, 2 keep).
@@ -266,25 +247,7 @@ pub(crate) fn morph_frac(e: &mut Enc, img: &GpuImage, radius: f64, modes: [u32; 
 pub(crate) const ERODE_X: [u32; 4] = [0, 2, 2, 2];
 pub(crate) const DILATE_X: [u32; 4] = [1, 2, 2, 2];
 
-// ---------------------------------------------------------------- Key Light
-
-/// keylight::primary.
-fn primary(s: [f32; 3]) -> [u32; 3] {
-    let pi: usize = if s[1] >= s[0] && s[1] >= s[2] {
-        1
-    } else if s[2] >= s[0] {
-        2
-    } else {
-        0
-    };
-    let (a, b) = match pi {
-        0 => (1, 2),
-        1 => (0, 2),
-        _ => (0, 1),
-    };
-    let ix = if s[a] >= s[b] { [pi, a, b] } else { [pi, b, a] };
-    ix.map(|i| i as u32)
-}
+// Key Light
 
 fn neutralise(c: [f32; 3], bias: [f32; 3]) -> [f32; 3] {
     let l = luminance(bias[0], bias[1], bias[2]).max(1e-4);
@@ -304,8 +267,8 @@ fn key_light(e: &mut Enc, ctx: &EffectCtx, b: GBuf) -> Option<GBuf> {
     }
     let sc = pr.color("screenColour");
     let screen = [sc[0], sc[1], sc[2]];
-    let ix = primary(screen);
-    let (pi, o1, o2) = (ix[0] as usize, ix[1] as usize, ix[2] as usize);
+    let (pi, o1, o2) = effectcraft_effects::keylight::primary(screen);
+    let ix = [pi as u32, o1 as u32, o2 as u32];
     let gain = pr.f("screenGain") as f32 / 100.0;
     let bal = pr.f("screenBalance") as f32 / 100.0;
     let dbias = pr.color("despillBias");

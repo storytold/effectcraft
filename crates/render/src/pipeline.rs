@@ -1,3 +1,8 @@
+#[cfg(test)]
+std::thread_local! {
+    pub(crate) static MASKED_SOURCE_BUILDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 use super::accel::{Accelerator, Backend, CpuFx, FxStep, FxTarget};
 use super::footage::{FootageSource, is_vector_footage};
 use super::frames::{blend_frames, cineon_frame, content_bounds, field_frame, frame_blend_mode, frame_position, frame_size, interpret_pixels, roi_inside};
@@ -9,7 +14,7 @@ use super::{
     ItemId, ItemKind, Layer, LayerCache, LayerSource, Params, Project, Quality, Region, Renderer, Tick, cache, color, masks, shapes, styles, text, three_d,
     vec2,
 };
-use effectcraft_keyframe::Value;
+use effectcraft_keyframe::{Keyframe, Value};
 use effectcraft_project::LayerId;
 
 /// Coordinate space and stack range shared by CPU and accelerated effect evaluation.
@@ -44,6 +49,8 @@ pub struct PropertyOverride {
     pub(crate) layer: LayerId,
     pub(crate) prop: u64,
     pub(crate) value: Value,
+    /// The override's keyframes, in the target layer's time.
+    pub(crate) keys: Vec<Keyframe>,
     /// A Font control changes only the font of the target text, not its text.
     pub(crate) font: bool,
 }
@@ -122,28 +129,29 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
     if over.is_empty() {
         return Some((vec![], vec![]));
     }
-    let g = essential::group(layer)?;
-    let eg = ctx.project.comp(item)?.essential.as_ref()?;
+    essential::group(layer)?;
+    let nc = ctx.project.comp(item)?;
+    let eg = nc.essential.as_ref()?;
     let mut property = vec![];
     let mut fonts: Vec<PropertyOverride> = vec![];
     let mut media = vec![];
-    g.walk("", &mut |_, p| {
-        if !over.contains(&p.uid) {
-            return;
-        }
-        let Some(control) = essential::control_of(&p.match_id) else { return };
-        let Some(ctl) = eg.resolve(control) else { return };
-        let value = ctx.value(layer, p);
+    for over in essential_overrides(ctx, layer) {
+        let Some(ctl) = eg.resolve(over.control) else { continue };
         match &ctl.kind {
             EgKind::Property { .. } => {
                 let font = ctl.as_type == Some(ControlType::Font);
-                for (layer, prop) in ctl.kind.targets() {
-                    let o = PropertyOverride { layer, prop, value: value.clone(), font };
+                for (target_layer, prop) in ctl.kind.targets() {
+                    let keys = if font {
+                        vec![]
+                    } else {
+                        nc.layer(target_layer).map(|target| essential::keys_in_layer_time(&over.keys, target.start_time, target.stretch)).unwrap_or_default()
+                    };
+                    let o = PropertyOverride { layer: target_layer, prop, value: over.value.clone(), keys, font };
                     if font { fonts.push(o) } else { property.push(o) }
                 }
             }
             EgKind::Media { layer: target } => {
-                let Value::Scalar(id) = value else { return };
+                let Value::Scalar(id) = over.value else { continue };
                 let item = ItemId(id.max(0.0) as u64);
                 if matches!(ctx.project.item(item).map(|i| &i.kind), Some(ItemKind::Footage(_))) {
                     media.push(MediaOverride { layer: *target, item });
@@ -151,12 +159,17 @@ fn collapsed_instance(ctx: &EvalCtx, layer: &Layer, item: ItemId) -> Option<(Vec
             }
             _ => {}
         }
-    });
+    }
     // A Font control merges into the text its instance shows, after a whole-value (Text) override
     // of the same property, as `essential::with_overrides` does: keep one entry per property.
     for f in fonts {
         match property.iter_mut().rev().find(|o| o.layer == f.layer && o.prop == f.prop) {
-            Some(o) => effectcraft_project::essential::merge_font(&mut o.value, &f.value),
+            Some(o) => {
+                effectcraft_project::essential::merge_font(&mut o.value, &f.value);
+                for key in &mut o.keys {
+                    effectcraft_project::essential::merge_font(&mut key.value, &f.value);
+                }
+            }
             None => property.push(f),
         }
     }
@@ -186,6 +199,7 @@ impl<'a> Renderer<'a> {
             through: [None; MAX_THROUGH],
             through_lost: false,
             whole_raster: false,
+            paired_effect_source: None,
         }
     }
 
@@ -323,6 +337,7 @@ impl<'a> Renderer<'a> {
             through_lost: false,
             // Effects and nested renders need whole layer-space pixels.
             whole_raster: true,
+            paired_effect_source: None,
             ..*self
         }
     }
@@ -357,7 +372,7 @@ impl<'a> Renderer<'a> {
     /// Properties overrides travel with it and are applied as the nested layers are evaluated,
     /// so the nested comp is not rasterised at its frame.
     pub fn collapsed(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Collapsed> {
-        if !layer.switches.collapse || layer.switches.adjustment || self.depth > 12 {
+        if !layer.switches.collapse || layer.switches.adjustment || self.depth > super::MAX_COLLAPSE_DEPTH {
             return None;
         }
         let LayerSource::Comp { item } = &layer.source else { return None };
@@ -607,7 +622,22 @@ impl<'a> Renderer<'a> {
     /// Render a composition at comp time `t` (transparent background, comp size × scale).
     /// Top-level frames go to the GPU when [`Self::active_accel`] is set and handles them.
     pub fn comp_frame(&self, comp_id: ItemId, t: Tick) -> Image {
-        self.comp_frame_with(comp_id, t, false, |a| Ok::<_, std::convert::Infallible>(a.comp_frame(self, comp_id, t))).unwrap_or_else(|never| match never {})
+        self.comp_frame_noting_gpu_loss(comp_id, t).0
+    }
+
+    /// [`Self::comp_frame`], and whether the CPU rendered it because the accelerator declined it
+    /// while no longer [available](Accelerator::available). Decided when the accelerator answers:
+    /// a frame it rendered never counts, whatever another frame does to the device afterwards.
+    pub fn comp_frame_noting_gpu_loss(&self, comp_id: ItemId, t: Tick) -> (Image, bool) {
+        let lost = std::cell::Cell::new(false);
+        let img = self
+            .comp_frame_with(comp_id, t, false, |a| {
+                let img = a.comp_frame(self, comp_id, t);
+                lost.set(img.is_none() && !a.available());
+                Ok::<_, std::convert::Infallible>(img)
+            })
+            .unwrap_or_else(|never| match never {});
+        (img, lost.get())
     }
 
     /// Render a frame, validating the accelerated attempt before starting any CPU fallback.
@@ -821,18 +851,27 @@ impl<'a> Renderer<'a> {
         // get the cover: they move content past the painted bounds without growing the buffer.
         let video = || {
             fx.groups().filter(|g| g.enabled).filter_map(|g| match &g.kind {
-                GroupKind::Effect { effect } => effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id)),
+                GroupKind::Effect { effect } => {
+                    effectcraft_effects::find(effect).filter(|s| !effectcraft_effects::audio_fx::is_audio_effect(s.id)).map(|s| (s, g))
+                }
                 _ => None,
             })
         };
         if !adjustment && video().next().is_some() {
-            if video().all(|s| s.skips_cover()) {
+            if video().all(|(s, g)| s.skips_cover_for(|| self.effect_params(ctx, layer, g))) {
                 target.align(layer_size);
             } else {
                 target.cover(layer_size);
             }
         }
         let mut mask_shapes = masks::shapes(ctx, layer);
+        if ctx.effects_in_comp(layer) {
+            let matrix = ctx.layer_to_comp(layer).0;
+            for point in mask_shapes.iter_mut().flat_map(|mask| mask.points.iter_mut()) {
+                let at = matrix.apply(vec2(point[0], point[1]));
+                *point = [at.x, at.y];
+            }
+        }
         if origin != [0.0; 2] {
             for q in mask_shapes.iter_mut().flat_map(|m| m.points.iter_mut()) {
                 *q = [q[0] - origin[0], q[1] - origin[1]];
@@ -858,6 +897,7 @@ impl<'a> Renderer<'a> {
             effect_index: 0,
             working_space: self.pipe.space,
             working_linear: self.pipe.linear,
+            linear_aux_encoding: (!self.pipe.linear).then(|| self.pipe.curve()),
             float_depth: self.pipe.levels.is_none(),
             shutter: self.mb_on(ctx, layer).then_some((ctx.comp.shutter_angle, ctx.comp.shutter_phase, ctx.comp.motion_blur_samples)),
             layer_span: crate::eval::layer_span(self.project, layer),
@@ -1416,7 +1456,9 @@ impl<'a> Renderer<'a> {
     }
 
     /// Source → masks, clamped/quantised to the project depth.
-    fn masked_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+    pub(crate) fn masked_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        #[cfg(test)]
+        MASKED_SOURCE_BUILDS.with(|count| count.set(count.get() + 1));
         let (mut buf, quantized) = match self.content_times(ctx, layer) {
             Some(times) => (self.blurred_source(ctx, layer, &times)?, false),
             None => (self.source_with(ctx, layer, true)?, Self::prequantized_footage(layer)),
@@ -1428,6 +1470,87 @@ impl<'a> Renderer<'a> {
             self.pipe.quantize(&mut buf.img);
         }
         Some(buf)
+    }
+
+    /// Only the sampled layer at this exact time may reuse the original masked source. Effects reading
+    /// another layer or a historical input still render that input through its ordinary source path.
+    pub(crate) fn paired_effect_source_for(&self, ctx: &EvalCtx, layer: &Layer) -> Option<&Buf> {
+        self.paired_effect_source.filter(|(comp, id, time, _)| *comp == ctx.comp_id && *id == layer.id.0 && *time == ctx.time).map(|(_, _, _, source)| source)
+    }
+
+    /// Shape masks stay in layer space. Their result is placed in comp coordinates before
+    /// effects. The effect stack grows the painted rectangle to its logical
+    /// comp-sized bounds when an effect needs that coverage.
+    fn effect_source(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Buf> {
+        if !ctx.effects_in_comp(layer) {
+            return self.masked_source(ctx, layer);
+        }
+        // Keep the existing content and mask motion-blur policy in layer space. Reuse that
+        // source for the placement samples, so masks are rasterised once with their own mode.
+        let source = match self.paired_effect_source_for(ctx, layer) {
+            Some(source) => std::borrow::Cow::Borrowed(source),
+            None => std::borrow::Cow::Owned(self.masked_source(ctx, layer)?),
+        };
+        let times = self.effect_source_times_with(ctx, layer, Some(source.as_ref()));
+        let times = times.as_deref().unwrap_or(std::slice::from_ref(&ctx.time));
+        let x0 = -source.offset[0] / source.scale;
+        let y0 = -source.offset[1] / source.scale;
+        let x1 = (source.img.width as f64 - source.offset[0]) / source.scale;
+        let y1 = (source.img.height as f64 - source.offset[1]) / source.scale;
+        let corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)];
+        let bounds = times
+            .iter()
+            .filter_map(|time| {
+                let at = ctx.at(*time);
+                let matrix = at.layer_to_comp(layer).0;
+                let points = corners.map(|(x, y)| matrix.apply(vec2(x, y)));
+                let bounds = kurbo::Rect::new(
+                    points.iter().map(|p| p.x).fold(f64::INFINITY, f64::min),
+                    points.iter().map(|p| p.y).fold(f64::INFINITY, f64::min),
+                    points.iter().map(|p| p.x).fold(f64::NEG_INFINITY, f64::max),
+                    points.iter().map(|p| p.y).fold(f64::NEG_INFINITY, f64::max),
+                );
+                bounds.is_finite().then_some(bounds)
+            })
+            .reduce(|a, b| a.union(b))
+            .unwrap_or(kurbo::Rect::ZERO);
+        let empty = || Buf { img: Image::new(1, 1), offset: [0.0; 2], scale: self.opts.scale };
+        if bounds.width() <= 0.0 || bounds.height() <= 0.0 {
+            return Some(empty());
+        }
+        // Off-comp paint can cast a shadow or be moved into view by an effect. Retain it,
+        // but budget for the logical domain too: a later cover must not allocate the large
+        // gap between a distant sparse source and the composition at full resolution.
+        let (size, origin) = ctx.effect_bounds(layer);
+        let extent = bounds.union(kurbo::Rect::new(origin[0], origin[1], origin[0] + size[0], origin[1] + size[1]));
+        // Reserve raster-window padding and bound each conversion before casting to u32.
+        let fit = self.opts.scale.min(16_380.0 / extent.width()).min(16_380.0 / extent.height());
+        if !fit.is_finite() || fit <= 0.0 {
+            return Some(empty());
+        }
+        let (factor, _, _) = solid_size((extent.width() * fit).ceil() as u32, (extent.height() * fit).ceil() as u32, 1.0);
+        let scale = fit * factor;
+        // Use the comp pixel grid even when the transformed content starts between pixels.
+        let bounds = kurbo::Rect::new(
+            (bounds.x0 * scale).floor() / scale,
+            (bounds.y0 * scale).floor() / scale,
+            (bounds.x1 * scale).ceil() / scale,
+            (bounds.y1 * scale).ceil() / scale,
+        );
+        let Some((width, height, offset)) = text::raster_window(bounds, scale, None) else { return Some(empty()) };
+        let mut img = Image::new(width, height);
+        let weight = 1.0 / times.len() as f32;
+        for time in times {
+            let at = ctx.at(*time);
+            let m = effectcraft_geom::Mat3::translate(vec2(offset[0], offset[1]))
+                * effectcraft_geom::Mat3::scale(vec2(scale, scale))
+                * at.layer_to_comp(layer).0
+                * effectcraft_geom::Mat3::scale(vec2(1.0 / source.scale, 1.0 / source.scale))
+                * effectcraft_geom::Mat3::translate(vec2(-source.offset[0], -source.offset[1]));
+            effectcraft_raster::accumulate_warp(&mut img, &source.img, &m, self.sampling(layer), weight);
+        }
+        self.pipe.quantize(&mut img);
+        Some(Buf { img, offset, scale })
     }
 
     /// Fully processed layer buffer (source → masks → effects → layer styles, flattened).
@@ -1477,8 +1600,9 @@ impl<'a> Renderer<'a> {
         Renderer { whole_raster: true, ..*self }.source(ctx, layer)
     }
 
-    /// Layer-space pixels after masks and effects, including content outside the viewport.
-    /// Expression sampleImage reads this rather than the frame-oriented clipped buffer.
+    /// Pixels after masks and effects, including content outside the viewport. Effected 2D
+    /// shapes are in comp space (`EvalCtx::effects_in_comp`), other layers in layer space.
+    /// Expression sampleImage maps its layer-space queries into the returned pixel space.
     pub fn layer_content(&self, ctx: &EvalCtx, layer: &Layer) -> Option<Arc<Buf>> {
         Renderer { whole_raster: true, ..*self }.content_buf(ctx, layer)
     }
@@ -1533,11 +1657,24 @@ impl<'a> Renderer<'a> {
         let (buf, files) = self.recorded(key, |r| {
             // (what expressions read while it is made, at shutter times too, goes to its files)
             let ctx = &r.with_reads(ctx);
-            let buf = r.masked_source(ctx, layer)?;
+            let buf = r.effect_source(ctx, layer)?;
             Some(r.apply_effects_timed(ctx, layer, buf, false, usize::MAX, timing.map(|t| &mut t.effects)))
         });
         let (buf, files) = self.keep(key, Arc::new(buf?), &files);
         Some((buf, key, files))
+    }
+
+    /// Whether [`Self::layer_input`] of `layer` (through its first `effects` effects) is kept in the
+    /// layer cache, so asking again for an unchanged input is a lookup. `false` for inputs it
+    /// renders every time: precomps (a whole nested composition), adjustment layers, layers whose
+    /// effects read other times, and any input when the renderer has no cache.
+    ///
+    /// Callers that render an uncacheable input off the UI thread (the Puppet overlay, the Layer
+    /// panel) decide by this, so it asks [`Self::whole_layer_input_key`] — the key
+    /// [`Self::layer_input`] itself goes on to use — rather than deriving the answer a second
+    /// time alongside it.
+    pub fn layer_input_cacheable(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> bool {
+        Renderer { whole_raster: true, ..*self }.whole_layer_input_key(ctx, layer, effects).is_some()
     }
 
     /// A layer's input at the context time: source → masks → its first `effects` effects
@@ -1549,17 +1686,27 @@ impl<'a> Renderer<'a> {
         Renderer { whole_raster: true, ..*self }.whole_layer_input(ctx, layer, effects)
     }
 
-    fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
+    /// The layer cache key [`Self::whole_layer_input`] keeps its buffer under, `None` when the
+    /// input is not kept and so renders every time. The one place that question is answered:
+    /// [`Self::layer_input_cacheable`] asks it instead of deriving the key a second time, which
+    /// had already fallen behind this one (the part-read footage filter of #3271 and the content
+    /// key were added here only — today neither changes the answer, since `whole_raster` turns
+    /// the footage filter off and the content key keeps every key `input_key` gives).
+    fn whole_layer_input_key(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<u64> {
         let key = self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects));
         // (a footage layer read in part is never kept under a whole layer's key, #3271)
         let key = key.filter(|_| !self.reads_footage_rows(ctx, layer));
-        let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
+        self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
+    }
+
+    fn whole_layer_input(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<Arc<Buf>> {
+        let key = self.whole_layer_input_key(ctx, layer, effects);
         if let Some((b, _)) = self.cached(key) {
             return Some(b);
         }
         let (buf, files) = self.recorded(key, |r| {
             let ctx = &r.with_reads(ctx);
-            let mut buf = r.masked_source(ctx, layer)?;
+            let mut buf = r.effect_source(ctx, layer)?;
             let origin = ctx.effect_bounds(layer).1;
             buf.rebase(origin);
             if effects > 0 {

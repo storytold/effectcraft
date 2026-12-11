@@ -23,20 +23,93 @@ someone closes that box.
 - **Reply:** `{"id": 1, "ok": true, "result": ...}` or `{"id": 1, "ok": false, "error": "message"}`.
 - Requests run on the UI thread between frames. Input methods (`ui.click`, `ui.key` and similar)
   reply after the synthetic input has been processed. Methods that need an element that isn't drawn
-  yet are retried for a few frames. A request times out after 60 s.
+  yet are retried for a few frames. A request times out after 60 s; one that hasn't begun by then
+  is not run. Requests run until a tenth of a second has passed in one frame, and the rest wait
+  for the next frames in their order, so the window keeps drawing.
+- Commands edit the running session's in-memory project, so changes become visible without a
+  restart. A `.ecproj` written by another process is picked up by the app's project watcher under
+  the same session; see [agents.md](agents.md).
 - **Only requests are read:** every line must be a JSON object with a string `method` (blank lines are
   skipped). Anything else (text that isn't JSON, a JSON array or number, an object without `method`,
   invalid UTF-8, a line longer than 4 MiB) gets one error reply ending in "closing the connection", and
   the server closes the connection, so nothing sent after it runs. An HTTP request (for example a web
   page's cross-origin `fetch` to `127.0.0.1:<port>`) therefore can't smuggle a command in its body: its
   request line is rejected first. At most 16 connections are served at once; further ones get an error
-  line and are closed. The port has no authentication, so only enable it while you use it.
+  line and are closed.
 
-Quick test:
+## Authentication
+
+Loopback alone doesn't keep other local programs out: other users of the machine, containers and
+WSL sharing its network, and sandboxed apps can all reach `127.0.0.1`. The channel can run scripts,
+so every connection must prove it holds the launch's token before anything it sends runs.
+
+- **The token.** Each launch with a control port makes a random 256-bit token (64 hexadecimal
+  characters) and keeps it in `control/<port>.token` in the settings folder: `%APPDATA%\EffectCraft`
+  on Windows, `~/Library/Application Support/EffectCraft` on macOS and `~/.config/effectcraft` on
+  Linux. `EFFECTCRAFT_CONFIG_DIR` or portable mode moves the settings folder, and
+  `EFFECTCRAFT_CONTROL_DIR` moves just the `control` folder.
+  - The file is readable only by you. On macOS and Linux the folder is `0700` and the file `0600`.
+    On Windows the file's inherited permissions are replaced by one entry for you before the token
+    goes in.
+  - It replaces an earlier launch's file, and it is removed when the app ends.
+  - `<port>.pid` beside it names the process that wrote it.
+  - The token is never printed. These are the token files FigCraft's control channel uses
+    (`craft_control::auth`).
+- **Setting the token.** `EFFECTCRAFT_CONTROL_TOKEN` sets the token for both the app and its
+  clients, for test harnesses and for sandboxes whose settings folder the client can't see. It must
+  be 64 hexadecimal characters. The app still writes the file when it can.
+- **When there's no file.** If the app can't write the file and the variable isn't set, no client
+  could connect, so the launch stops with an error (status 1).
+
+Signing in is the handshake of the agents channel below, so a connection's first requests are one of:
+
+- `auth.challenge {"clientNonce": <64 hex>}`, answered with `{serverNonce, serverProof}`. The client
+  checks the proof before it sends `auth {"proof": ...}`. Both proofs are HMACs of the token, so the
+  token never crosses the wire, and a program that took a stale port learns nothing from it.
+  `effectcraft-cli` signs in this way.
+- `auth {"token": <64 hex>}`, the token itself, which is simplest for a script.
+
+The server answers sign-in like this:
+
+- A good sign-in gets `{"id": ..., "ok": true, "result": {"authenticated": true}}`.
+- Anything else first, or a wrong token or proof, gets `{"ok": false, "error": "authentication
+  required"}`, and the connection closes, so nothing sent with it runs.
+- A connection that hasn't signed in within 10 seconds of connecting is closed, however slowly it
+  sends. After signing in there is no time limit, as before.
+- Signing in again on a connection that has signed in gets `already authenticated` and changes
+  nothing.
+
+`effectcraft-cli --bridge PORT` (with `exec`, `info`, `script`, `mcp`…) reads `control/PORT.token`
+itself, again on every connection, so it keeps working across app restarts. When the file is
+missing it says to start the app with `--control PORT` as the same user. When a leftover file holds
+an old token, it names the file and whether the app that wrote it has exited.
+
+Quick test (macOS / Linux, default settings folder):
 
 ```sh
-printf '{"id":1,"method":"engine.execute","params":{"command":"comp.new","params":{"name":"A"}}}\n' | nc 127.0.0.1 9877
+TOKEN=$(cat ~/.config/effectcraft/control/9877.token)   # macOS: ~/Library/Application\ Support/EffectCraft/control/
+printf '{"id":"a","method":"auth","params":{"token":"%s"}}\n{"id":1,"method":"engine.execute","params":{"command":"comp.new","params":{"name":"A"}}}\n' "$TOKEN" | nc 127.0.0.1 9877
 ```
+
+## Agents channel
+
+While the ArtCraft Launcher's switch names EffectCraft, the window serves a second channel for
+agents ([agents.md](agents.md#agents-in-the-open-window)), on a port of its own or the Control Port
+of Settings › AI Agents. It speaks the same methods with these differences:
+
+- **Authentication.** Each connection signs in first with the challenge handshake of the Craft apps'
+  shared control server (`craft_automation::server`): `auth.challenge {clientNonce}` is answered with
+  `{serverNonce, serverProof}`, and the client checks the proof before it sends
+  `auth {proof}`. Both proofs are HMACs of the token in `agent-control.token`, named by
+  `agent-connection.json` in the settings folder. Nothing else is answered before then.
+- **Limits.** The shared server's: requests up to 1 MiB, at most 16 connections, 10 s to sign in.
+- **Agent folders.** Each request runs inside the agent folders: engine and menu commands are
+  checked before they run, and so are the commands the input it queues runs until that input has
+  been applied. `ui.screenshot` and `render.frame` write a file only inside the write folder, and
+  without `path` they come back inline (`png`, base64). `agent.folders` names the folders.
+  `agents.settings` with changes is refused.
+
+`ui.screenshot {base64: true}` without a `path` returns the PNG inline on this channel too.
 
 ## Engine
 
@@ -156,8 +229,7 @@ frames and can be assigned through `shortcuts.set`.
 | `ui.screenshot` | `{path?, panel?, id?}` | `{path, width, height}`: a PNG of the window, or cropped to one panel or element. The panel or element rectangle is resolved when the capture is issued (after the UI settles), so it follows a panel that moved; a panel or id that is not on screen is retried and then reported, never replaced by a whole-window shot. |
 
 Element ids are stable, for example `tools.Selection`, `panel.Timeline`, `panel.tab.EffectControls`,
-`panel.tab.Timeline.<comp>` (one Timeline tab per open comp; `panel.tab.Timeline` is the shown
-one), `panel.tab.Viewer(<n>)` and `viewers.<n>` (View ▸ New Viewer's other Composition viewers;
+`panel.tab.Viewer(<n>)` and `viewers.<n>` (View ▸ New Viewer's other Composition viewers;
 `viewers.0` is the Composition panel while another viewer is active), `header.workspace.Animation`, `project.item.<id>` (a double-click opens the item, Enter
 renames it), `viewer.comp`, `viewer.handle.<layer>.<i>`,
 `timeline.layer.<id>.bar`, `timeline.layer.<id>.nestedMarker.<i>` (a precomp's comp markers), `timeline.layer.<id>.twirl`, `timeline.layer.<id>.row` (click selects,
@@ -181,7 +253,8 @@ effect is selected in Effect Controls, no eyedropper armed; label: the Selection
 Viewer state that agents drive headless too: `view.snapping`, `view.snappingOptions
 {edgesExtended?, collapsedFeatures?, toggle?}` (the Tools bar's Snapping options,
 `header.snappingOptions`: After Effects' Snap Edges Extended and Snap to Features in Collapsed
-Compositions and Text Layers), `view.channel {channel, colorized?}`,
+Compositions and Text Layers). Layer snapping starts off. Hold Ctrl (Command on macOS) to snap
+while dragging, or turn on the Snapping checkbox to snap without a modifier. `view.channel {channel, colorized?}`,
 `view.exposure {stops | delta}`, `view.resetExposure`, `view.takeSnapshot`, `view.showSnapshot`,
 `view.fastPreviewMode {mode}` (one mode each, for shortcuts:
 `view.fastPreviews.off|adaptive|draft|fastDraft|wireframe`, and for the channels
@@ -196,6 +269,16 @@ step; `ui.set {viewer: {res}}` sets the active comp's, and `ui.inspect` reports 
 `mask.insertVertex`, `mask.convertVertex`, `mask.deleteVertices`, `path.freeTransform` (masks and
 shape paths by uid), `keys.setSpatialTangents` (motion-path handles) and `keys.transform` (Graph
 Editor transform box, timeline Alt-drag scaling).
+
+Camera tools: the Tools bar's Orbit, Pan and Dolly slots hold After Effects' variants
+(`tools.Orbit|OrbitScene|OrbitTarget`, `tools.PanCamera|PanTarget`,
+`tools.Dolly|DollyToCursor|DollyTarget`; flyout rows `tools.select.<tool>`). `tool.orbit`,
+`tool.panCamera` and `tool.dolly` (1, 2, 3) select the variant the slot last showed, `tool.camera`
+(C) cycles the three slots, and `tool.<tool>` (e.g. `tool.OrbitScene`) selects one directly. A drag
+runs `camera.orbit` / `camera.pan` / `camera.dolly` with the tool's `mode` and the press point as
+`cursor`; the result's `pivot` is the world point used, sent back as `point` for the rest of the drag
+(null when the tool works about the camera's point of interest: the POI variants, and `camera.dolly`
+without `mode`).
 
 The MCP server's bridge mode (`effectcraft-cli mcp --bridge 9877`) is a thin client of this protocol;
 see [agents.md](agents.md).
@@ -231,12 +314,14 @@ takes a name, or as `{"Viewer":42}` and `{"ScriptPanel":77}` for viewers and Scr
   floating window holding Info. `Open` and `OpenAt` are refused: panels open through the panel
   commands (`window.panel`, `ui.panel.show`), which run the viewer and ScriptUI lifecycles.
   Closing runs them too. Pointer gestures dispatch through this command.
-- craft-ui's commands: `window.panel.move`, `.float`, `.dock`, `.activate`, `.close`,
-  `.closeGroup`, `.closeOthers`, `.minimize`, `.iconic`, `.window` and `.layout`, with the params
-  of craft-ui's `DockCommand` (`docs/ui-docking.md` in craft-libs). `window.panel.<Panel>`
+- The panel commands `window.panel.move {panel, anchor, zone?, before?, group?}`,
+  `.float {panel, x?, y?, width?, height?, group?, column?}`,
+  `.dock {panel, anchor?, zone?, before?, group?, column?, side?}`, `.activate`, `.close`,
+  `.closeGroup`, `.closeOthers`, `.minimize {minimized?}`, `.iconic {iconic?}`,
+  `.window {native?}` (as `window.panelWindow`) and `.layout {action}`. `window.panel.<Panel>`
   (`window.panel.Align`) opens and shows that panel. `window.panel.activate` on a closed panel
   reopens it where it was.
-- `ui.dock {operation, panel, …}` or `ui.dock {action}`: craft-ui's `ui.dock` operations
+- `ui.dock {operation, panel, …}` or `ui.dock {action}`: the operations
   (`open`, `close`, `activate`, `float {rect}`, `moveFloating {rect}`,
   `move {target, zone?, before?}`, `setStackOpen {open}`, `resizeStack {height}`,
   `resizeSplit {path, size}`; `rect` is `[x, y, width, height]`). It returns
@@ -260,13 +345,13 @@ windows stay in the main window. Keys pressed in a floating window that none of 
 run the main window's shortcuts, and files dropped on one import as on the main window. While a
 modal dialog is open, floating windows take no input.
 
-The automation ids of the docking chrome are `panel.tab.<Panel>`, `panel.drag.<Panel>` (a
-group's drag bar), `panel.tabs.more.<Panel>`, `panel.menu.<Panel>` (≡), `panel.header.<Panel>`
-(a stacked panel's open and close button), `panel.tab.<Panel>.lock` (viewer lock),
-`panel.tab.Timeline.<comp>` and `panel.tab.Timeline.close` (the Timeline's comp tabs),
-`panel.float.<n>.move`, `.close`, `.resize` and `.resize.<Edge>` for floating window `n`,
-`dock.gutter.<path>` for dividers (`a`/`b` per split level; a stack's gap below entry `i` adds
-`s<i>`) and `dock.corner.<outer>.<inner>` where two dividers meet.
+The automation ids of the docking chrome are `panel.tab.<Panel>`, `panel.tab.Timeline.<comp>`
+(the Timeline's comp tabs), `panel.drag.<Panel>` (a group's drag bar), `panel.menu.<Panel>` (≡),
+`panel.tab.<Panel>.lock` (viewer lock), `panel.float.<n>.move`, `.resize` and `.resize.<Edge>`
+for floating window `n`, `dock.gutter.<path>` for split dividers (`a`/`b` per split level),
+`dock.gutter.group.<Panel>` below a dock column's group and `dock.column.<Panel>` at a dock
+column's inner edge. The other parts (a tab's close button, "Close <tab>", and the tab
+overflow button, "More tabs") are found by their accessible names.
 
 Saved workspaces (`workspaces.json`, version 2) hold craft-ui `Workspace`s: the layout, the
 closed panels with where each goes back, the lock, and each floating window's desktop place. A

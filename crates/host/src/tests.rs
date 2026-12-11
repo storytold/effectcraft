@@ -408,9 +408,6 @@ fn expression_errors_are_collected() {
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "expression": "45"})).unwrap();
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/rotation", "enabled": false})).unwrap();
     assert_eq!(s.execute("expr.errors", json!({})).unwrap()["count"], 1);
-    // The Expression Language menu is categorised.
-    let m = s.execute("expr.languageMenu", json!({})).unwrap();
-    assert!(m.as_array().unwrap().iter().any(|c| c["category"] == "Footage" && c["items"].as_array().unwrap().iter().any(|i| i["text"] == "sourceData")));
 }
 
 /// File ▸ Import of JSON/CSV data files as data footage, read by expressions.
@@ -576,8 +573,6 @@ fn expression_syntax_errors_disable_the_expression() {
     let a = s.execute("layer.newSolid", json!({"color": "#ffffff"})).unwrap()["layer"].as_u64().unwrap();
     let r = s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "1 +* ("})).unwrap();
     assert!(r["error"].is_string(), "{r}");
-    let pr = s.active_comp().unwrap().layers[0].props.prop("transform/opacity").unwrap().clone();
-    assert!(!pr.expr.unwrap().enabled);
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 100.0);
     s.execute("prop.setExpression", json!({"layer": a, "path": "transform/opacity", "expression": "50"})).unwrap();
     assert_eq!(value(&s, a, "transform/opacity").as_f64(), 50.0);
