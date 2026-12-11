@@ -2258,3 +2258,28 @@ fn json_string_length_matches_the_serialized_one() {
         assert_eq!(crate::host::json_string_len(s), serde_json::to_string(s).unwrap().len(), "{s:?}");
     }
 }
+
+/// A pending host request caught and repeated inside one pass is resolved once and reused on
+/// later passes.
+#[test]
+fn caught_repeated_host_requests_are_deduplicated() {
+    let f = fx();
+    let text = "for (var i = 0; i < 5; i++) { try { thisComp.layer('B').transform.opacity.valueAtTime(0); } catch (e) {} } thisComp.layer('B').transform.opacity.valueAtTime(0)";
+    assert_close!(f.num(text, 0.0), 100.0);
+}
+
+/// Reading a script's result can run getters; detaching checks the time budget between values
+/// so a slow getter on a returned array stops with the timeout error.
+#[test]
+fn detach_stops_when_a_result_getter_exceeds_the_time_budget() {
+    let f = fx();
+    // Warm the thread's runtime before tightening the time budget.
+    assert_close!(f.num("time * 2", 1.0), 2.0);
+    crate::runtime::TIME_LIMIT.with(|t| t.set(std::time::Duration::from_millis(100)));
+    let text = "var inner = [0, 1]; Object.defineProperty(inner, '0', { get: function () { function spin() { for (var i = 0; i < 10000; i++) {} } var t = Date.now(); while (Date.now() - t < 200) spin(); return 0; } }); [inner]";
+    let r = f.ev(f.a, ROT, text, 0.0);
+    crate::runtime::TIME_LIMIT.with(|t| t.set(crate::MAX_TIME));
+    let e = r.unwrap_err();
+    assert!(e.contains("too long"), "{e}");
+    assert_close!(f.num("time * 2", 1.0), 2.0);
+}
