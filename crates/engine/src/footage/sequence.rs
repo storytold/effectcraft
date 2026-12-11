@@ -234,10 +234,16 @@ pub fn sequences(services: &dyn Services, paths: &[String], alphabetical: bool) 
 /// `rate`, showing gaps in its numbering as placeholders, as in After Effects (in Force
 /// Alphabetical Order the files play one after another).
 pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<Footage, String> {
-    let Source::Sequence { files, alphabetical } = src else { return importer.probe(src.path()) };
-    let mut f = importer.probe(src.path())?;
+    probe_noting(importer, src, rate).map(|(f, _)| f)
+}
+
+/// [`probe`], and what the import left out of the (first) file, for the user
+/// ([`Importer::probe_noting`]).
+pub fn probe_noting(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<(Footage, Option<String>), String> {
+    let Source::Sequence { files, alphabetical } = src else { return importer.probe_noting(src.path()) };
+    let (mut f, note) = importer.probe_noting(src.path())?;
     if f.kind != FootageKind::Still {
-        return Ok(f);
+        return Ok((f, note));
     }
     f.kind = FootageKind::Sequence;
     f.sequence = files.clone();
@@ -246,7 +252,7 @@ pub fn probe(importer: &dyn Importer, src: &Source, rate: FrameRate) -> Result<F
     f.native_rate = None;
     f.sync_sequence_duration();
     importer.add_frames(files.get(1..).unwrap_or_default());
-    Ok(f)
+    Ok((f, note))
 }
 
 /// Probe one path the way it imports by default: a numbered still with numbered siblings
