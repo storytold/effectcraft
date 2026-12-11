@@ -1,0 +1,132 @@
+name: Dispatch release-ref nightly
+
+# Transport only, never authorization. No checkout, payload parsing or release environment.
+on:
+  workflow_run:
+    workflows: [EffectCraft unsigned nightly]
+    types: [completed]
+    branches: [main]
+
+permissions: {}
+
+jobs:
+  dispatch:
+    if: >-
+      github.repository == 'storytold/effectcraft' &&
+      github.event_name == 'workflow_run'
+    runs-on: ubuntu-latest
+    # Most of the time is the wait for the producer commit's SonarCloud analysis (up to 280 minutes).
+    timeout-minutes: 300
+    permissions:
+      actions: write
+      checks: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          # Allows only api.github.com:443, for the SonarCloud check polling and the workflow dispatch call
+          # (no step uses github.com),
+          # and the Ubuntu runner image's own traffic (*.amazontrust.com:80, esm.ubuntu.com:443, motd.ubuntu.com:443).
+          egress-policy: block
+          allowed-endpoints: >
+            *.amazontrust.com:80
+            esm.ubuntu.com:443
+            motd.ubuntu.com:443
+            api.github.com:443
+      - name: Dispatch only the exact completed producer run and attempt
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json
+          import os
+          import re
+          import time
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          def require(value, message):
+              if not value:
+                  raise RuntimeError(message)
+
+          # These filters reduce noise; the protected signer-branch validator repeats admission
+          # against authenticated API metadata and required attestation/quality evidence.
+          require(os.environ.get('GITHUB_REPOSITORY') == 'storytold/effectcraft', 'wrong repository')
+          require(os.environ.get('GITHUB_EVENT_NAME') == 'workflow_run', 'wrong event')
+          with open(os.environ['GITHUB_EVENT_PATH'], encoding='utf-8') as stream:
+              event = json.load(stream)
+          require(event.get('action') == 'completed', 'producer is not complete')
+          require(event.get('repository', {}).get('full_name') == 'storytold/effectcraft', 'wrong event repository')
+          producer = event.get('workflow_run', {})
+          require(producer.get('head_repository', {}).get('full_name') == 'storytold/effectcraft', 'foreign producer')
+          require(producer.get('path') == '.github/workflows/nightly.yml', 'wrong producer path')
+          require(producer.get('head_branch') == 'main', 'wrong producer branch')
+          require(producer.get('status') == 'completed' and producer.get('conclusion') == 'success', 'producer did not succeed')
+          # First scheduled attempt only; reviewed manual/re-run authority belongs to release policy.
+          require(producer.get('event') == 'schedule', 'not an automatic scheduled producer')
+          run_id, attempt = producer.get('id'), producer.get('run_attempt')
+          require(type(run_id) is int and run_id > 0, 'invalid producer run id')
+          require(type(attempt) is int and attempt == 1, 'invalid automatic producer attempt')
+          source = producer.get('head_sha')
+          require(isinstance(source, str) and re.fullmatch(r'[0-9a-f]{40}', source), 'invalid producer commit')
+          headers = {
+              'Authorization': 'Bearer ' + os.environ['GH_TOKEN'],
+              'Accept': 'application/vnd.github+json',
+              'X-GitHub-Api-Version': '2022-11-28',
+              'User-Agent': 'effectcraft-nightly-dispatch'
+          }
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  raise RuntimeError('dispatch redirects are forbidden')
+          opener = urllib.request.build_opener(NoRedirect())
+
+          def read(path):
+              request = urllib.request.Request('https://api.github.com/repos/storytold/effectcraft' + path, headers=headers)
+              with opener.open(request, timeout=20) as response:
+                  require(response.status == 200, 'read was not accepted')
+                  return json.load(response)
+
+          # Stage 2 admits the producer only on its commit's own SonarCloud analysis, which
+          # sonarcloud.yml starts when the commit is pushed to main. Wait for the check that analysis
+          # posts; a SonarCloud run that ended without one (failed, or cancelled because a newer push to
+          # main superseded it while it waited) gets 20 minutes before the wait gives up, unless it is re-run.
+          # Only main's analysis counts (the signer policy's exact details_url): a sonar-labelled pull
+          # request whose head is this commit posts the same app and name for its own analysis.
+          main_analysis = 'https://sonarcloud.io/dashboard?id=storytold_effectcraft&branch=main'
+          checks_path = '/commits/' + source + '/check-runs?' + urllib.parse.urlencode(
+              {'app_id': 12526, 'check_name': 'SonarCloud Code Analysis', 'filter': 'latest'})
+          runs_path = '/actions/workflows/sonarcloud.yml/runs?' + urllib.parse.urlencode(
+              {'event': 'push', 'head_sha': source, 'per_page': 1})
+          deadline = time.monotonic() + 280 * 60
+          ended = None
+          while True:
+              try:
+                  checks = read(checks_path).get('check_runs', [])
+                  if any(c.get('head_sha') == source and c.get('details_url') == main_analysis and
+                         c.get('status') == 'completed' for c in checks):
+                      break
+                  runs = read(runs_path).get('workflow_runs', [])
+                  if not (runs and runs[0].get('status') == 'completed'):
+                      ended = None
+                  elif ended is None:
+                      ended = time.monotonic()
+                      print('SonarCloud run', runs[0].get('id'), 'ended:', runs[0].get('conclusion'))
+              except (urllib.error.URLError, OSError, ValueError) as error:
+                  print('Read failed, polling again:', error)
+              require(ended is None or time.monotonic() < ended + 20 * 60,
+                      'the SonarCloud run for the producer commit ended without an analysis check')
+              require(time.monotonic() < deadline, 'no SonarCloud analysis of the producer commit in time')
+              time.sleep(60)
+          print('SonarCloud analysis check of', source, 'is complete.')
+
+          body = json.dumps({'ref': 'refs/heads/nightly-signer', 'inputs': {
+              'producer_run_id': str(run_id), 'producer_run_attempt': str(attempt)
+          }}).encode('utf-8')
+          request = urllib.request.Request(
+              'https://api.github.com/repos/storytold/effectcraft/actions/workflows/nightly-sign.yml/dispatches',
+              data=body, method='POST', headers=dict(headers, **{'Content-Type': 'application/json'}))
+          # One bounded request, no retry: duplicate transport is not publication authority.
+          with opener.open(request, timeout=20) as response:
+              require(response.status == 204, 'dispatch was not accepted')
+          print('Dispatched producer run/attempt to the release-ref validator; not a signing result.')

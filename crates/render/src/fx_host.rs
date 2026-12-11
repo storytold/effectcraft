@@ -20,7 +20,7 @@ impl FxHost<'_, '_, '_> {
     /// Another layer's pixels for a layer parameter, in its effect space; `layer_space`: `buf`
     /// is still in layer space (its source or its content).
     fn pixels(&self, other: &Layer, mut buf: Buf, layer_space: bool) -> LayerPixels {
-        let (size, origin) = self.ctx.effect_bounds(other);
+        let (size, origin) = if layer_space { self.ctx.source_effect_bounds(other) } else { self.ctx.effect_bounds(other) };
         if layer_space {
             buf.rebase(origin);
         }
@@ -33,10 +33,10 @@ impl FxHost<'_, '_, '_> {
 /// brought back into the layer's own pixel grid through the inverse of how the layer itself
 /// composites.
 pub(crate) fn comp_scene(ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_effects::CompScene> {
-    let world = ctx.world_matrix(layer);
+    let world = if ctx.effects_in_comp(layer) { effectcraft_geom::Mat4::IDENTITY } else { ctx.world_matrix(layer) };
     let (cam, _, _) = ctx.camera();
     let p = (cam * world).0;
-    let back = ctx.layer_to_comp(layer).0.inverse()?.0;
+    let back = if ctx.effects_in_comp(layer) { effectcraft_geom::Mat3::IDENTITY } else { ctx.layer_to_comp(layer).0.inverse()? }.0;
     let rows = [p[0], p[1], p[3]];
     let camera: [[f64; 4]; 3] = std::array::from_fn(|i| std::array::from_fn(|j| (0..3).map(|k| back[i][k] * rows[k][j]).sum()));
     let inv = world.inverse();
@@ -83,7 +83,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
         }
         // The cached layer buffer is shared; effects get their own copy.
         let buf = if masks_and_effects { (*sub.content_buf(self.ctx, other)?).clone() } else { sub.source(self.ctx, other)? };
-        Some(self.pixels(other, buf, true))
+        Some(self.pixels(other, buf, !masks_and_effects || !self.ctx.effects_in_comp(other)))
     }
 
     fn layer_masks(&self, id: u64) -> Option<LayerPixels> {
@@ -129,6 +129,21 @@ impl EffectHost for FxHost<'_, '_, '_> {
         Some(effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(self.layer, pr)))
     }
 
+    fn param_key_times(&self, id: &str) -> Vec<f64> {
+        let Some(p) = effect_param(self.layer, self.index, id) else { return Vec::new() };
+        let keys = self
+            .ctx
+            .property_overrides
+            .iter()
+            .rev()
+            .find(|o| o.layer == self.layer.id && o.prop == p.uid)
+            .filter(|o| !o.font)
+            .map_or(p.keys.as_slice(), |o| o.keys.as_slice());
+        let mut times: Vec<_> = keys.iter().map(|key| key.time.seconds()).collect();
+        times.sort_unstable_by(f64::total_cmp);
+        times
+    }
+
     fn param_at(&self, effect_index: usize, id: &str, layer_time: f64) -> Option<effectcraft_keyframe::Value> {
         // Only the one property: a simulation samples it at every step. Its keyframes are read
         // at the requested layer time exactly (mapping it to comp time and back rounds under a
@@ -139,7 +154,13 @@ impl EffectHost for FxHost<'_, '_, '_> {
     }
 
     fn param_is_static(&self, effect_index: usize, id: &str) -> bool {
-        effect_param(self.layer, effect_index, id).is_some_and(|p| p.keys.is_empty() && !p.has_expression())
+        let Some(p) = effect_param(self.layer, effect_index, id) else { return false };
+        let Some(o) = self.ctx.property_overrides.iter().rev().find(|o| o.layer == self.layer.id && o.prop == p.uid) else {
+            return p.keys.is_empty() && !p.has_expression();
+        };
+        // A whole-value override replaces the target property's keys. A Font override leaves them
+        // in place, so those keys still make the value vary over time.
+        o.keys.is_empty() && !p.has_expression() && (!o.font || p.keys.is_empty())
     }
 
     fn comp_scene(&self) -> Option<effectcraft_effects::CompScene> {
@@ -154,13 +175,24 @@ impl EffectHost for FxHost<'_, '_, '_> {
         let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
         let sub = self.r.nested();
         Some(if masks_and_effects {
-            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), true)
+            self.pixels(other, (*sub.content_buf(&ctx, other)?).clone(), !ctx.effects_in_comp(other))
         } else if other.id == self.layer.id {
             self.pixels(other, sub.source(&ctx, other)?, true)
         } else {
             // Preserve other-layer reads: time effects historically see source + masks.
             self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false)
         })
+    }
+
+    fn layer_masks_at(&self, id: u64, comp_time: f64) -> Option<LayerPixels> {
+        let other = self.ctx.layer(effectcraft_project::LayerId(id))?;
+        if !comp_time.is_finite() || self.r.depth > MAX_FX_DEPTH {
+            return None;
+        }
+        let ctx = self.ctx.at(Tick::from_seconds_f64(comp_time));
+        let sub = self.r.nested();
+        // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
+        Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }
 }
 
@@ -210,12 +242,78 @@ pub fn essential_overrides(ctx: &EvalCtx, layer: &Layer) -> Vec<effectcraft_proj
         if over.contains(&p.uid)
             && let Some(control) = essential::control_of(&p.match_id)
         {
-            // An expression on the instance property replaces its keys, and so does an override
-            // from a collapsed parent (only its value reaches here, the keys are the stale own ones).
-            let from_parent = ctx.property_overrides.iter().any(|o| o.layer == layer.id && o.prop == p.uid);
-            let keys = if same_time && !from_parent && !p.has_expression() { p.keys.clone() } else { vec![] };
+            // An expression on the instance property replaces its keys. A whole-value override
+            // from a collapsed parent replaces the instance's own keys with the parent's; a Font
+            // override leaves them in place, so the font merges into their history.
+            let parent = ctx.property_overrides.iter().rev().find(|o| o.layer == layer.id && o.prop == p.uid);
+            let keys = if !same_time || p.has_expression() {
+                vec![]
+            } else if let Some(parent) = parent {
+                if parent.font {
+                    let mut keys = p.keys.clone();
+                    for key in &mut keys {
+                        effectcraft_project::essential::merge_font(&mut key.value, &parent.value);
+                    }
+                    keys
+                } else {
+                    parent.keys.clone()
+                }
+            } else {
+                p.keys.clone()
+            };
             out.push(essential::Override { control, value: ctx.value(layer, p), keys });
         }
     });
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Comp, NoFootage, RenderOpts, Renderer};
+    use effectcraft_color::Label;
+    use effectcraft_project::build::{self, Ids};
+    use effectcraft_project::essential::{self, EgControl, EgKind, EgLink, EssentialGraphics};
+    use effectcraft_project::{GroupKind, Keyframe, Project, Value};
+    use effectcraft_time::FrameRate;
+
+    #[test]
+    fn helper_key_times_are_ascending_on_a_reversed_link_target() {
+        let second = Tick::from_seconds_f64(1.0);
+        let mut project = Project::default();
+        let mut comp = Comp::new(16, 16, FrameRate::FPS_30, second + second);
+        let mut source = build::layer(&mut project, &comp, "Source", LayerSource::Null, (16, 16), None);
+        let mut reversed = build::layer(&mut project, &comp, "Reversed", LayerSource::Null, (16, 16), None);
+        reversed.start_time = second;
+        reversed.stretch = -100.0;
+        let opacity = source.props.prop_mut("transform/opacity").unwrap();
+        opacity.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(10.0)), Keyframe::new(Tick::from_seconds_f64(0.75), Value::Scalar(20.0))];
+
+        let mut ids = Ids(&mut project.next_id);
+        let amount = ids.prop("amount", "Amount", Value::Scalar(0.0));
+        let target = EgLink { layer: reversed.id, prop: amount.uid };
+        let mut effect = ids.group("helper", "Helper").with(amount);
+        effect.kind = GroupKind::Effect { effect: "org.test.helper".into() };
+        reversed.props.sub_mut("effects").unwrap().children.push(effect.into());
+        comp.essential = Some(EssentialGraphics {
+            name: "Template".into(),
+            controls: vec![EgControl {
+                id: 1,
+                name: "Amount".into(),
+                kind: EgKind::Property { layer: source.id, prop: opacity.uid, links: vec![target] },
+                as_type: None,
+            }],
+        });
+        comp.layers.extend([source, reversed]);
+        let cid = project.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.into()));
+        essential::sync_project(&project.clone(), &mut project);
+
+        let comp = project.comp(cid).unwrap();
+        let layer = comp.layer(target.layer).unwrap();
+        let ctx = EvalCtx::new(&project, cid, comp, Tick::ZERO);
+        let renderer = Renderer::new(&project, &NoFootage, RenderOpts::default());
+        let host = FxHost { r: &renderer, ctx: &ctx, layer, origin: [0.0; 2], index: 0, original: None };
+        assert_eq!(host.param_key_times("amount"), [0.25, 1.0]);
+        assert!(host.param_key_times("missing").is_empty());
+    }
 }

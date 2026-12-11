@@ -10,7 +10,9 @@
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use effectcraft_project::render_queue::{OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderStatus, TemplateVars, expand_template};
+use effectcraft_project::render_queue::{
+    OutputFormat, OutputModule, PostRenderAction, RenderQueueItem, RenderStatus, RenderTiming, TemplateVars, expand_template,
+};
 use effectcraft_project::{ItemId, ItemKind, LayerSource, Project};
 use effectcraft_render::{ExprHost, FootageSource};
 use serde::{Deserialize, Serialize};
@@ -99,6 +101,9 @@ pub struct ExportResult {
     /// Files that went to storage overflow folders.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub overflow: Vec<String>,
+    /// Where the time went and what ran the job (the render log's summary line).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timing: Option<RenderTiming>,
 }
 
 /// Encodes render queue items (implemented by the export layer).
@@ -152,8 +157,19 @@ pub struct JobState {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "camelCase")]
 pub enum ItemUpdate {
-    Started { id: u64, unix: u64 },
-    Finished { id: u64, status: RenderStatus, seconds: f64, output: Option<String> },
+    Started {
+        id: u64,
+        unix: u64,
+    },
+    Finished {
+        id: u64,
+        status: RenderStatus,
+        seconds: f64,
+        output: Option<String>,
+        /// Where the time went (done items only).
+        #[serde(default)]
+        timing: Option<RenderTiming>,
+    },
 }
 
 #[derive(Default)]
@@ -205,8 +221,14 @@ impl JobShared {
                     item.insert("statusLabel".into(), json!(RenderStatus::Rendering.label()));
                     item.insert("started".into(), json!(unix));
                     item.insert("render_time".into(), Value::Null);
+                    item.remove("last_timing");
                 }
-                ItemUpdate::Finished { status, seconds, output, .. } => {
+                ItemUpdate::Finished { status, seconds, output, timing, .. } => {
+                    // Each finish reports its own run: an item stopped before it started has no timing
+                    match timing {
+                        Some(timing) => item.insert("last_timing".into(), json!(timing)),
+                        None => item.remove("last_timing"),
+                    };
                     item.insert("status".into(), json!(status));
                     item.insert("statusLabel".into(), json!(status.label()));
                     item.insert("render_time".into(), json!(seconds));
@@ -232,6 +254,12 @@ pub struct RenderJob {
 }
 
 impl RenderJob {
+    /// A job record with no local thread or worker, sharing `shared`: lets a host (or a test
+    /// built without an exporter) hold an active job without rendering.
+    pub fn detached(shared: Arc<JobShared>) -> Self {
+        Self { shared, thread: None, remote: None }
+    }
+
     pub fn is_finished(&self) -> bool {
         lock(&self.shared.state).finished
     }
@@ -335,7 +363,7 @@ pub fn bytes_per_frame(om: &OutputModule, w: u32, h: u32, fps: f64) -> f64 {
     }
 }
 
-fn unix_now() -> u64 {
+pub(crate) fn unix_now() -> u64 {
     web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
 }
 
@@ -375,7 +403,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
     for (k, modules) in w.items.iter().enumerate() {
         let Some((item, _)) = modules.first() else { continue };
         if shared.cancel.load(Ordering::Relaxed) {
-            lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None });
+            lock(&shared.updates).push(ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds: 0.0, output: None, timing: None });
             continue;
         }
         let t1 = web_time::Instant::now();
@@ -426,6 +454,8 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     !shared.cancel.load(Ordering::Relaxed)
                 })
                 .await;
+            // (the item's timing and output are those of the first output module's export; the
+            // others, and the later segments of a split output, are not part of it)
             match rr {
                 Ok(res) if mi == 0 => r = Ok(res),
                 Ok(_) => {}
@@ -437,11 +467,11 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         }
         let seconds = t1.elapsed().as_secs_f64();
         let up = match r {
-            Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path) },
-            Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None },
+            Ok(res) => ItemUpdate::Finished { id: item.id, status: RenderStatus::Done, seconds, output: Some(res.path), timing: res.timing },
+            Err(e) if e == CANCELLED => ItemUpdate::Finished { id: item.id, status: RenderStatus::UserStopped, seconds, output: None, timing: None },
             Err(e) => {
                 log::warn!("render queue: item {} failed: {e}", item.id);
-                ItemUpdate::Finished { id: item.id, status: RenderStatus::Failed(e), seconds, output: None }
+                ItemUpdate::Finished { id: item.id, status: RenderStatus::Failed(e), seconds, output: None, timing: None }
             }
         };
         lock(&shared.updates).push(up);
@@ -603,6 +633,13 @@ impl Session {
     /// the project file. Other existing outputs keep the exporter's usual replacement policy.
     /// `wait`: block until done, otherwise render in the background and poll regularly.
     pub fn start_render(&mut self, wait: bool) -> Result<Vec<u64>, String> {
+        self.start_render_with(wait, true)
+    }
+
+    /// [`Session::start_render`]; without `allow_missing`, an item whose composition uses footage
+    /// that cannot be read (a file that is not there, or one outside the automation read roots)
+    /// is refused too, as it would render without that footage (#4365).
+    pub fn start_render_with(&mut self, wait: bool, allow_missing: bool) -> Result<Vec<u64>, String> {
         let offload = self.offload.clone().filter(|_| !wait);
         let wait = wait || (cfg!(target_arch = "wasm32") && offload.is_none());
         if self.is_rendering() {
@@ -612,7 +649,9 @@ impl Session {
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
         let (mut items, mut problems) = self.queued_outputs(&formats);
-        let refused = self.check_outputs(&items);
+        let replacing = self.check_outputs(&items);
+        let unreadable = if allow_missing { Vec::new() } else { self.unreadable_footage(&items, &replacing) };
+        let refused: Vec<crate::output_guard::Refused> = replacing.iter().chain(&unreadable).cloned().collect();
         // Two outputs of this job on one file: the render would replace its own output, so it is
         // refused before anything is written (the items refused above take no part).
         if let Some(refusal) = crate::output_guard::duplicate_refusal(&self.duplicate_outputs(&items, &refused)?) {
@@ -641,7 +680,8 @@ impl Session {
             return Err(match refused.as_slice() {
                 [] => "nothing is queued: add a composition (Composition ▸ Add to Render Queue) and tick Render".into(),
                 [only] => only.reason.clone(),
-                [first, ..] => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] if unreadable.is_empty() => format!("{} items would replace files the project reads; first: {}", refused.len(), first.reason),
+                [first, ..] => format!("{} items were not rendered; first: {}", refused.len(), first.reason),
             });
         }
         let ids: Vec<u64> = items.iter().filter_map(|m| m.first().map(|(i, _)| i.id)).collect();
@@ -691,7 +731,13 @@ impl Session {
                         let mut updates = lock(&sh.updates);
                         for id in pending.into_iter().skip(completed) {
                             if !updates.iter().any(|u| matches!(u, ItemUpdate::Finished { id: done, .. } if *done == id)) {
-                                updates.push(ItemUpdate::Finished { id, status: RenderStatus::Failed(error.to_string()), seconds: 0.0, output: None });
+                                updates.push(ItemUpdate::Finished {
+                                    id,
+                                    status: RenderStatus::Failed(error.to_string()),
+                                    seconds: 0.0,
+                                    output: None,
+                                    timing: None,
+                                });
                             }
                         }
                         lock(&sh.state).finished = true;
@@ -723,7 +769,13 @@ impl Session {
                         let done = finished.contains(id)
                             || self.project.render_queue.iter().any(|i| i.id == *id && matches!(i.status, RenderStatus::Done | RenderStatus::Failed(_)));
                         if !done {
-                            lock(&j.shared.updates).push(ItemUpdate::Finished { id: *id, status: RenderStatus::UserStopped, seconds: 0.0, output: None });
+                            lock(&j.shared.updates).push(ItemUpdate::Finished {
+                                id: *id,
+                                status: RenderStatus::UserStopped,
+                                seconds: 0.0,
+                                output: None,
+                                timing: None,
+                            });
                         }
                     }
                     lock(&j.shared.state).finished = true;
@@ -755,15 +807,17 @@ impl Session {
                             i.status = RenderStatus::Rendering;
                             i.started = Some(*unix);
                             i.render_time = None;
+                            i.last_timing = None;
                         }
                     }
-                    ItemUpdate::Finished { id, status, seconds, output } => {
+                    ItemUpdate::Finished { id, status, seconds, output, timing } => {
                         if let Some(i) = p.render_queue.iter_mut().find(|i| i.id == *id) {
                             i.status = status.clone();
                             i.render_time = Some(*seconds);
                             if output.is_some() {
                                 i.last_output = output.clone();
                             }
+                            i.last_timing = timing.clone();
                             if let (RenderStatus::Done, Some(o)) = (status, output)
                                 && !i.post_render.is_none()
                             {

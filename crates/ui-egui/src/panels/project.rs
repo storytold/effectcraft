@@ -186,6 +186,12 @@ const THUMB_KEY_EVERY: f64 = 0.25;
 /// again. Rendered on a background thread (inline on wasm32): until the new one lands the
 /// previous thumbnail stays up, so selecting a big comp or editing it never stalls the panel.
 fn thumbnail(app: &EffectcraftApp, ctx: &egui::Context, it: &Item) -> Option<egui::TextureHandle> {
+    if app.playback.playing && app.playback.plan.is_none_or(|p| p.video) && matches!(&it.kind, ItemKind::Comp(_)) {
+        // Viewer preview has priority, including the inline wasm renderer. Dropping the
+        // time-dependent key lets stopping catch up even inside the key-throttle interval.
+        ctx.data_mut(|d| d.remove::<ThumbKey>(egui::Id::unique(("proj-thumb-key", it.id.0))));
+        return cached_thumbnail(ctx, it.id);
+    }
     let key = egui::Id::unique(("proj-thumb", it.id.0));
     let pkey = egui::Id::unique(("proj-thumb-pending", it.id.0));
     let t = app.session.state.times.get(&it.id).copied().unwrap_or_default();
@@ -293,10 +299,10 @@ fn selection_seen_id() -> egui::Id {
     egui::Id::unique("proj-sel-seen")
 }
 
-/// The focused widget is one of the panel's rows, or nothing has keyboard focus: the panel's keys
+/// The focused widget is one of the panel's rows, or no widget has the keyboard: the panel's keys
 /// apply. Any other focused widget (a text field, a button reached with Tab) keeps them.
 fn keys_reach_rows(app: &EffectcraftApp, ctx: &egui::Context) -> bool {
-    match ctx.memory(|m| m.focused()) {
+    match crate::framework::focused_widget(ctx) {
         None => app.ui.focused == crate::dock::PanelKind::Project,
         Some(f) => ctx.data(|d| d.get_temp::<ItemId>(focused_row_id())).is_some_and(|row| row_id(row) == f),
     }
@@ -330,7 +336,7 @@ fn keyboard_nav(app: &mut EffectcraftApp, ctx: &egui::Context) -> Option<ItemId>
     {
         return None;
     }
-    let row_focused = ctx.memory(|m| m.focused()).is_some();
+    let row_focused = crate::framework::widget_has_keyboard(ctx);
     let mut moved = None;
     for (key, m) in keys {
         let (plain, shift) = (!m.any(), m.shift_only());
@@ -1592,6 +1598,34 @@ mod tests {
         assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pkey)).is_none(), "a closed project's render is awaited");
     }
 
+    #[test]
+    fn preview_ui_does_not_queue_comp_thumbnails_and_catches_up_on_stop() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        let comp = ItemId(app.session.execute("comp.new", json!({"name":"Preview", "width":8, "height":6, "duration":4})).unwrap()["comp"].as_u64().unwrap());
+        let ctx = egui::Context::default();
+        let it = app.session.project.item(comp).unwrap().clone();
+        let key = egui::Id::unique(("proj-thumb-key", comp.0));
+        let pending = egui::Id::unique(("proj-thumb-pending", comp.0));
+        let texture = ctx.load_texture("preview-thumb", egui::ColorImage::from_rgba_unmultiplied([1, 1], &[255; 4]), egui::TextureOptions::LINEAR);
+        let now = ctx.input(|i| i.time);
+        ctx.data_mut(|d| {
+            d.insert_temp(egui::Id::unique(("proj-thumb", comp.0)), Thumb(1, texture.clone()));
+            d.insert_temp::<ThumbKey>(key, (app.session.revision, 0, app.session.prefs_revision, 0, 2, now));
+        });
+        app.playback.playing = true;
+        for secs in [0.0, 0.5, 1.0, 1.5] {
+            app.session.set_time(effectcraft_engine::time::Tick::from_seconds_f64(secs));
+            assert_eq!(thumbnail(&app, &ctx, &it).unwrap().id(), texture.id(), "the cached image stays visible");
+            assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pending)).is_none(), "no thumbnail job during preview");
+            assert!(ctx.data(|d| d.get_temp::<ThumbKey>(key)).is_none(), "no thumbnail content-key work during preview");
+        }
+        app.playback.playing = false;
+        thumbnail(&app, &ctx, &it);
+        assert!(ctx.data(|d| d.get_temp::<PendingThumb>(pending)).is_some(), "stopping starts the current thumbnail");
+        assert_eq!(ctx.data(|d| d.get_temp::<ThumbKey>(key)).unwrap().3, app.session.time().0);
+        app.session.execute("file.closeProject", json!({})).unwrap();
+    }
+
     /// #3301 review: while edits come fast the thumbnail's key is held back (it is of an
     /// earlier state); no render of the state now is started under it, so it can never be kept
     /// as the earlier state's picture. The thumbnail shown stays.
@@ -1657,6 +1691,7 @@ mod tests {
         let long = p.add_item("A rather long composition name for the list", Label::Aqua, Some(folder), ItemKind::Folder);
         let app = EffectcraftApp::new(s);
         let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
         let mut fit = (0.0, 0.0);
         ctx.run_ui(Default::default(), |ui| {
             let painter = ui.painter();
@@ -1725,51 +1760,6 @@ mod tests {
             sort_items(&mut rows, "size", desc);
             assert_eq!(rows.iter().map(|item| item.id).collect::<Vec<_>>(), [id]);
         }
-    }
-
-    #[test]
-    #[ignore = "filesystem benchmark; run with --ignored --nocapture"]
-    fn size_sort_benchmark() {
-        let files = SizeFiles::new();
-        let mut project = Project::default();
-        for i in 0..1000 {
-            files.add(&mut project, &format!("Clip {i:04}"), Some((i * 137) % 1000 + 1));
-        }
-        let original = project.children(None);
-        for item in &original {
-            assert!(file_size(item).is_some());
-        }
-        let mut before_times = Vec::new();
-        let mut after_times = Vec::new();
-        let mut before_reads = 0;
-        let mut after_reads = 0;
-        for _ in 0..5 {
-            let mut before = original.clone();
-            before_reads = 0;
-            let start = std::time::Instant::now();
-            before.sort_by(|a, b| {
-                before_reads += 2;
-                file_size(a).cmp(&file_size(b)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-            });
-            before_times.push(start.elapsed());
-            let mut after = original.clone();
-            after_reads = 0;
-            let start = std::time::Instant::now();
-            sort_by_size(&mut after, false, |item| {
-                after_reads += 1;
-                file_size(item)
-            });
-            after_times.push(start.elapsed());
-            assert_eq!(before.iter().map(|item| item.id).collect::<Vec<_>>(), after.iter().map(|item| item.id).collect::<Vec<_>>());
-            assert_eq!(after_reads, 1000);
-            assert!(before_reads > after_reads);
-        }
-        before_times.sort();
-        after_times.sort();
-        println!(
-            "1,000 footage files; warmed metadata; five paired sorts\nmetadata reads/sort: {before_reads} -> {after_reads}\nmedian sort time: {:?} -> {:?}",
-            before_times[2], after_times[2]
-        );
     }
 
     #[test]

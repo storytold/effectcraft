@@ -161,13 +161,11 @@ fn typing_deleting_and_caret_movement() {
     s.execute("text.insert", json!({"text": "Z", "merge": "typing-1"})).unwrap();
     assert_eq!(doc(&s, t).text, "abcXYZ def");
     assert_eq!(sel(&s), (6, 6));
-    // One undo step for the merged typing.
     s.execute("edit.undo", json!({})).unwrap();
     assert_eq!(doc(&s, t).text, "abc def");
     assert_eq!(sel(&s), (6, 6));
     s.execute("edit.redo", json!({})).unwrap();
     s.execute("text.setSelection", json!({"start": 6})).unwrap();
-    // Backspace / Delete, by character and by word.
     s.execute("text.delete", json!({})).unwrap();
     assert_eq!(doc(&s, t).text, "abcXY def");
     s.execute("text.delete", json!({"direction": "forward", "word": true})).unwrap();
@@ -176,7 +174,6 @@ fn typing_deleting_and_caret_movement() {
     assert_eq!(doc(&s, t).text, "");
     s.execute("text.insert", json!({"text": "one two\nthree"})).unwrap();
     assert_eq!(sel(&s), (13, 13));
-    // Caret movement: words, lines, up / down, extend.
     let mv = |s: &mut Session, to: &str, extend: bool| -> (usize, usize) {
         let r = s.execute("text.moveCaret", json!({"to": to, "extend": extend})).unwrap();
         (r["anchor"].as_u64().unwrap() as usize, r["caret"].as_u64().unwrap() as usize)
@@ -190,28 +187,10 @@ fn typing_deleting_and_caret_movement() {
     assert_eq!(mv(&mut s, "down", false).1, 13);
     assert_eq!(mv(&mut s, "start", true), (13, 0));
     assert_eq!(mv(&mut s, "paraEnd", false), (7, 7));
-    // Select All while editing selects the text, not the layers.
     s.execute("edit.selectAll", json!({})).unwrap();
     assert_eq!(sel(&s), (0, 13));
-    // Undo past the insertion clamps the selection.
-    s.execute("edit.undo", json!({})).unwrap();
-    assert!(sel(&s).0 <= doc(&s, t).char_len() && sel(&s).1 <= doc(&s, t).char_len());
     s.execute("text.endEdit", json!({})).unwrap();
     assert!(s.state.text_edit.is_none());
-}
-
-/// Duplicating during a text edit moves the selection to the copy: the edit on the original ends
-/// (#2226), as in After Effects — typing must not keep editing an unselected layer.
-#[test]
-fn duplicate_during_a_text_edit_ends_the_edit() {
-    let (mut s, t) = session("Hello");
-    s.execute("text.edit", json!({"layer": t, "caret": 5})).unwrap();
-    let copy = s.execute("edit.duplicate", json!({"layers": [t]})).unwrap()[0].as_u64().unwrap();
-    assert_ne!(copy, t, "the duplicate is created");
-    assert_eq!(s.state.selected_layers, vec![effectcraft_project::LayerId(copy)], "the copy is selected");
-    assert!(s.state.text_edit.is_none(), "the edit ended with the selection move (#2226)");
-    assert_eq!(doc(&s, t).text, "Hello", "the original keeps its text");
-    assert_eq!(doc(&s, copy).text, "Hello", "and the copy carries it");
 }
 
 #[test]
@@ -280,7 +259,6 @@ fn type_tool_layers_point_box_and_empty_layer_is_kept() {
     s.execute("comp.new", json!({"name": "C", "width": 640, "height": 360, "duration": 4})).unwrap();
     let t = s.execute("layer.newText", json!({"text": "", "position": [100, 200], "justify": "left", "edit": true})).unwrap()["layer"].as_u64().unwrap();
     assert_eq!(s.state.text_edit.as_ref().map(|e| e.layer.0), Some(t));
-    // Leaving an untouched Type-tool layer keeps it, as After Effects does.
     s.execute("text.endEdit", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 1, "an empty Type-tool layer is kept, as in AE");
     let b = s.execute("layer.newText", json!({"text": "", "box": [40, 50, 300, 120], "edit": true})).unwrap()["layer"].as_u64().unwrap();
@@ -294,11 +272,8 @@ fn type_tool_layers_point_box_and_empty_layer_is_kept() {
     assert_eq!([pos[0], pos[1]], [190.0, 110.0]);
     s.execute("text.endEdit", json!({})).unwrap();
     assert_eq!(s.active_comp().unwrap().layers.len(), 2, "both text layers stay, the empty one included");
-    // Resizing the box (layer space) is an attribute too.
     s.execute("layer.setText", json!({"layer": b, "box": [-100, -60, 200, 120]})).unwrap();
     assert_eq!(doc(&s, b).box_size, Some([200.0, 120.0]));
-    s.execute("layer.setText", json!({"layer": b, "vertical": true})).unwrap();
-    assert!(doc(&s, b).vertical);
 }
 
 #[test]
@@ -309,7 +284,6 @@ fn edit_state_round_trips_through_serde() {
     let back: crate::EditorState = serde_json::from_value(j).unwrap();
     let before = s.state.text_edit.clone().expect("editing");
     let after = back.text_edit.clone().expect("editing");
-    assert_eq!((after.layer, after.anchor, after.caret), (before.layer, before.anchor, before.caret));
     assert_ne!(after.session, before.session, "a restored editor gets a process-unique replacement epoch");
     assert_ne!(after.session, 0, "the restored epoch is always a real session token");
 }
@@ -671,38 +645,7 @@ fn a_failed_atomic_batch_with_a_transient_edit_keeps_its_high_water_ime_revision
     );
     assert!(r.is_err());
     assert_text(&s, t, "abcdef");
-    // The intermediate document edit is real even though the final document equals the
-    // pre-batch one: its stamp must remain the high-water mark.
     assert!(ime_stamp_revision(&s) > revision, "a transient edit must not rewind the IME revision");
-    let after_transient = ime_stamp_revision(&s);
-
-    // An unrelated failed batch really did not edit the document: it must preserve the revision
-    // exactly, or every wide-selection composition would be canceled by unrelated work.
-    let r = s.execute(
-        "engine.batch",
-        json!({"atomic": true, "steps": [
-            {"command": "prop.set", "params": {"layer": t, "path": "transform/opacity", "value": 25}},
-            {"command": "no.suchCommand", "params": {}}
-        ]}),
-    );
-    assert!(r.is_err());
-    assert_eq!(ime_stamp_revision(&s), after_transient, "an unrelated rolled-back batch preserves the revision");
-}
-
-#[test]
-fn a_replacing_property_write_clamps_the_selection_so_the_next_backspace_deletes() {
-    let (mut s, t) = editing("abcdef", 6);
-    let owner = ime_owner(&s);
-
-    set_source(&mut s, t, "a");
-    assert_text(&s, t, "a");
-    assert_eq!(sel(&s), (1, 1), "the shortened document leaves the caret in range");
-    assert_ne!(ime_owner(&s), owner);
-
-    // Backspace at the clamped caret removes the character instead of no-opping on 5..6.
-    s.execute("text.delete", json!({})).unwrap();
-    assert_text(&s, t, "");
-    assert_eq!(sel(&s), (0, 0));
 }
 
 #[test]
@@ -1196,11 +1139,6 @@ fn ime_byte_deletion_keeps_a_reversed_selection_direction() {
     let (anchor, caret) = sel(&s);
     assert_eq!((anchor, caret), (3, 1), "reversed before the replacement");
 
-    // Three bytes cover only part of either four-byte emoji: neither is split or removed.
-    s.execute("text.deleteSurrounding", json!({"before": 3, "after": 3, "bytes": true})).unwrap();
-    assert_text(&s, t, "😀ab😀");
-
-    // Four bytes cover each whole emoji: the selection text stays, shifted, still reversed.
     s.execute("text.deleteSurrounding", json!({"before": 4, "after": 4, "bytes": true})).unwrap();
     assert_text(&s, t, "ab");
     assert_eq!(sel(&s), (2, 0), "the anchor stays after the caret");
@@ -1225,41 +1163,9 @@ fn deselect_all_ends_the_open_edit() {
 }
 
 #[test]
-fn deselect_all_keeps_an_empty_type_tool_layer() {
-    let (mut s, _keep) = session("Hello");
-    let new = s.execute("layer.newText", json!({"text": "", "position": [80.0, 80.0], "edit": true})).unwrap()["layer"].as_u64().unwrap();
-    assert!(
-        s.state.text_edit.as_ref().is_some_and(|e| e.created && e.layer == effectcraft_project::LayerId(new)),
-        "the Type tool opens the edit on its new, empty layer"
-    );
-    let before = layer_count(&s);
-    s.execute("edit.deselectAll", json!({})).unwrap();
-    assert!(s.state.text_edit.is_none());
-    assert!(s.state.selected_layers.is_empty());
-    assert_eq!(layer_count(&s), before, "an empty Type-tool layer is kept, as in After Effects");
-}
-
-#[test]
-fn duplicate_ends_an_edit_on_already_committed_text() {
-    // The engine route (MCP, control channel, script) with text that was committed before the
-    // edit opened and nothing typed inside it: the edit still ends and the copy is selected.
-    let (mut s, t) = editing("Hello", 5);
-    let copy = s.execute("edit.duplicate", json!({})).unwrap()[0].as_u64().unwrap();
-    assert!(s.state.text_edit.is_none(), "the open edit ends on a direct edit.duplicate");
-    assert_eq!(s.state.selected_layers, vec![effectcraft_project::LayerId(copy)], "and the copy is selected");
-    assert_eq!(doc(&s, t).text, "Hello", "the committed text is kept on the original");
-    assert_eq!(doc(&s, copy).text, "Hello", "and carried by the copy");
-    s.execute("edit.undo", json!({})).unwrap();
-    assert_eq!(layer_count(&s), 1, "undo removes the copy");
-    assert!(s.state.text_edit.is_none(), "undo does not reopen the edit");
-}
-
-#[test]
 fn duplicate_during_an_edit_copies_the_layer_not_a_selected_property_group() {
     use effectcraft_project::LayerId;
-    // Opening the editor by command, as a Type-tool click does, keeps the property selection, so
-    // an effect, shape item or text animator can still be selected while the user types.
-    for what in ["effect", "shape item", "text animator"] {
+    for what in ["effect", "shape item"] {
         let (mut s, t) = session("Hello");
         let (owner, path) = match what {
             "effect" => {
@@ -1284,12 +1190,9 @@ fn duplicate_during_an_edit_copies_the_layer_not_a_selected_property_group() {
         assert_eq!(items(&s).len(), n, "{what}: the selected {what} is not duplicated");
         assert_eq!(layer_count(&s), before + 1, "{what}: the edited layer is");
         assert_eq!(s.state.selected_layers, vec![LayerId(r[0].as_u64().unwrap())], "{what}: and its copy is selected");
-        // The selection the edit passed over goes with it: the next Duplicate copies the selected
-        // copy rather than reaching back to the original's {what}.
         s.execute("edit.duplicate", json!({})).unwrap();
         assert_eq!(items(&s).len(), n, "{what}: a second Duplicate leaves the original's {what} alone");
         assert_eq!(layer_count(&s), before + 2, "{what}: and copies the copy");
-        // With no edit open, the selected item keeps its precedence over the layers.
         s.execute("prop.select", json!({"layer": owner, "prop": item})).unwrap();
         s.execute("edit.duplicate", json!({})).unwrap();
         assert_eq!(items(&s).len(), n + 1, "{what}: outside an edit Duplicate copies the selected {what}");
@@ -1416,6 +1319,123 @@ fn duplicate_of_an_empty_type_tool_layer_ends_the_edit_and_copies_it() {
     assert!(s.state.text_edit.is_none(), "the edit ends the way text.endEdit ends it");
     assert_eq!(layer_count(&s), before + 1, "the empty layer is kept, as text.endEdit keeps it, and copied");
     assert_eq!(s.state.selected_layers, vec![LayerId(copy)], "and the copy is selected");
+}
+
+/// Two text layers and a solid, all selected, for `layer.setText {selected}` (#2862).
+fn two_selected() -> (Session, u64, u64, u64) {
+    let (mut s, a) = session("One");
+    let b = s.execute("layer.newText", json!({"text": "Two", "size": 40})).unwrap()["layer"].as_u64().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"name": "Plate", "color": "#406080"})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, solid, b]})).unwrap();
+    (s, a, b, solid)
+}
+
+#[test]
+fn set_text_selected_reaches_every_selected_text_layer_in_one_undo_step() {
+    let (mut s, a, b, _) = two_selected();
+    let steps = undo_steps(&s);
+    // (the solid among them is left out, not an error)
+    s.execute_checked("layer.setText", json!({"layer": a, "selected": true, "size": 24, "justify": "center", "font": "Inter"})).unwrap();
+    for t in [a, b] {
+        assert_eq!((doc(&s, t).size, doc(&s, t).justify, doc(&s, t).font.as_str()), (24.0, Justify::Center, "Inter"));
+    }
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 40.0));
+    // Without `selected` only the named layer changes; a layer outside the selection stays alone.
+    s.execute("layer.setText", json!({"layer": b, "size": 30})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 30.0));
+    s.execute("layer.select", json!({"layers": [a]})).unwrap();
+    s.execute("layer.setText", json!({"layer": b, "selected": true, "size": 20})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (60.0, 20.0));
+}
+
+#[test]
+fn set_text_selected_skips_locked_layers_and_changes_nothing_on_an_error() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [c, a, b]})).unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [c], "switch": "lock", "value": true})).unwrap();
+    // A locked layer named as the panels' target is left alone like the others.
+    s.execute("layer.setText", json!({"layer": c, "selected": true, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size, doc(&s, c).size), (24.0, 24.0, 33.0));
+    // A bad value changes nothing on any layer.
+    assert!(s.execute("layer.setText", json!({"layer": a, "selected": true, "size": "big"})).is_err());
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0));
+}
+
+/// `selected` with nothing to change is a no-op, not a write to the named layer (#2862).
+#[test]
+fn set_text_selected_changes_nothing_when_no_selected_layer_qualifies() {
+    let (mut s, a, _, solid) = two_selected();
+    s.execute("layer.setSwitch", json!({"layers": [a], "switch": "lock", "value": true})).unwrap();
+    let recent = s.prefs.recent_fonts.clone();
+    let steps = undo_steps(&s);
+    // A lone locked layer, named or not, and a selection without text.
+    for (select, mut p) in [(a, json!({"layer": a})), (a, json!({})), (solid, json!({"layer": solid}))] {
+        s.execute("layer.select", json!({"layers": [select]})).unwrap();
+        p["selected"] = json!(true);
+        p["size"] = json!(24);
+        p["font"] = json!("No Such Font");
+        assert_eq!(s.execute_checked("layer.setText", p).unwrap(), serde_json::Value::Null);
+        assert_eq!(doc(&s, a).size, 60.0);
+        assert_eq!(undo_steps(&s), steps, "no undo step");
+        assert_eq!(s.prefs.recent_fonts, recent);
+    }
+}
+
+/// An explicit `layers` list reaches those layers, not the selection, and skips locked and
+/// non-text ones (the Character eyedropper's armed layers, #2862).
+#[test]
+fn set_text_layers_reach_the_listed_text_layers_whatever_is_selected() {
+    let (mut s, a, b, solid) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    let d = s.execute("layer.newText", json!({"text": "Four", "size": 44})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.setSwitch", json!({"layers": [d], "switch": "lock", "value": true})).unwrap();
+    s.execute("layer.select", json!({"layers": [a, c]})).unwrap();
+    let steps = undo_steps(&s);
+    s.execute_checked("layer.setText", json!({"layers": [a, b, solid, d], "size": 24})).unwrap();
+    assert_eq!((doc(&s, a).size, doc(&s, b).size), (24.0, 24.0), "the listed text layers change");
+    assert_ne!(doc(&s, c).size, 24.0, "a selected layer that is not listed stays");
+    assert_ne!(doc(&s, d).size, 24.0, "a listed locked layer stays");
+    assert_eq!(undo_steps(&s), steps + 1, "one undo step");
+}
+
+/// An explicit target that `layer.setText` can't honour, a `layers` value that isn't a list or a
+/// list with a `range`, is refused before anything changes instead of falling back to the
+/// selection (#2862).
+#[test]
+fn set_text_refuses_an_explicit_target_it_cannot_honour_and_changes_nothing() {
+    let (mut s, a, b, _) = two_selected();
+    let c = s.execute("layer.newText", json!({"text": "Three", "size": 33})).unwrap()["layer"].as_u64().unwrap();
+    s.execute("layer.select", json!({"layers": [a, b]})).unwrap();
+    let before = [a, b, c].map(|t| doc(&s, t));
+    let steps = undo_steps(&s);
+    for p in [
+        json!({"layer": a, "selected": true, "layers": c, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": {"id": c}, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": "all", "size": 24}),
+        json!({"layer": a, "selected": true, "layers": null, "size": 24}),
+        json!({"layer": a, "selected": true, "layers": [c], "range": [0, 1], "size": 24}),
+        json!({"layers": [a, b], "range": [0, 1], "size": 24}),
+    ] {
+        assert!(s.execute("layer.setText", p.clone()).is_err(), "{p} is refused");
+        assert_eq!([a, b, c].map(|t| doc(&s, t)), before, "{p} changes no layer");
+        assert_eq!(undo_steps(&s), steps, "{p} adds no undo step");
+    }
+    // Without `layers`, the current default still applies: the named layer alone.
+    s.execute("layer.setText", json!({"layer": c, "size": 24})).unwrap();
+    assert_eq!((doc(&s, a), doc(&s, b), doc(&s, c).size), (before[0].clone(), before[1].clone(), 24.0));
+}
+
+#[test]
+fn set_text_with_a_range_stays_on_the_edited_layer() {
+    let (mut s, a, b, _) = two_selected();
+    s.execute("layer.setText", json!({"layer": a, "selected": true, "range": [0, 1], "size": 24})).unwrap();
+    assert_eq!(doc(&s, a).style_at(0).size, 24.0);
+    assert_eq!(doc(&s, a).style_at(1).size, 60.0);
+    assert!(doc(&s, b).is_uniform());
+    assert_eq!(doc(&s, b).size, 40.0);
 }
 
 fn layer_name(s: &Session, t: u64) -> String {

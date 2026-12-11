@@ -1,6 +1,6 @@
 use super::limits::{Error, Result};
 use super::model::{Adjustment, ChannelInfo, ColorMode, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Rect, Section, SubPath, TextInfo, VectorMask};
-use super::{Psd, descriptor, engine_data, placed};
+use super::{Psd, descriptor, engine_data};
 use std::sync::Arc;
 
 /// Whether `bytes` start like a Photoshop document.
@@ -102,7 +102,7 @@ impl Psd {
             hidden: rec.flags.hidden(),
             protect_transparency: rec.flags.transparency_protected(),
             channels,
-            name: mac_roman_string(&rec.name),
+            name: crate::read::decode_mac_roman(&rec.name),
             ..Default::default()
         };
         if let craft_psd::MaskData::Mask(m) = &rec.mask {
@@ -225,12 +225,11 @@ impl Psd {
                 l.adjustment = Some(Adjustment::Other(String::from_utf8_lossy(key).into_owned()));
             }
             b"SoLd" | b"SoLE" => {
-                l.smart_object = Some(placed::from_craft_smart(
-                    craft_psd::smart::SmartObject::from_placed_layer_data_with_limits(b, crate::descriptor::PARSE_LIMITS).map_err(|e| error(&e))?,
-                ));
+                l.smart_object =
+                    Some(craft_psd::smart::SmartObject::from_placed_layer_data_with_limits(b, crate::descriptor::PARSE_LIMITS).map_err(|e| error(&e))?);
             }
             b"PlLd" if l.smart_object.is_none() => {
-                l.smart_object = Some(placed::from_craft_smart(craft_psd::smart::SmartObject::from_placed_layer(b).map_err(|e| error(&e))?));
+                l.smart_object = Some(craft_psd::smart::SmartObject::from_placed_layer(b).map_err(|e| error(&e))?);
             }
             b"vmsk" | b"vsms" => {
                 let block = craft_psd::path::VectorMaskBlock::from_bytes(b).map_err(|e| error(&e))?;
@@ -487,11 +486,6 @@ fn error(e: &craft_psd::PsdError) -> Error {
         craft_psd::PsdError::Unsupported(s) => Error::Unsupported(s.clone()),
         other => Error::Invalid(other.to_string()),
     }
-}
-
-/// A Pascal string's bytes in the system (Mac Roman) encoding; ASCII covers the common case.
-fn mac_roman_string(b: &[u8]) -> String {
-    b.iter().map(|&b| if b < 0x80 { b as char } else { super::read::mac_roman(b) }).collect()
 }
 
 /// App representation only; binary field framing belongs to craft-psd.
