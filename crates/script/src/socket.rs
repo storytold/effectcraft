@@ -145,15 +145,11 @@ mod imp {
         if utf8 { String::from_utf8_lossy(b).into_owned() } else { b.iter().map(|&c| c as char).collect() }
     }
 
-    /// Fill a stream's buffer until `done(buf)` or the timeout / end of stream. Fails only when
-    /// the read deadline can't be set.
+    /// Fill a stream's buffer until `done(buf)` the timeout, or end of stream.
     pub(super) fn fill(s: &mut TcpStream, buf: &mut Vec<u8>, eof: &mut bool, limit: Duration, mut done: impl FnMut(&[u8]) -> bool) -> std::io::Result<()> {
         let end = Instant::now() + limit;
         let mut chunk = [0u8; 4096];
         while !done(buf) && !*eof {
-            if buf.len() >= MAX_READ {
-                return Err(std::io::Error::other(format!("a socket read may hold at most {MAX_READ} bytes; close it or read in smaller pieces")));
-            }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
                 break;
@@ -162,10 +158,21 @@ mod imp {
             // Read no more than the limit allows and reserve first, so neither the limit nor a
             // failed allocation drops bytes already taken from the stream. A failed allocation is
             // an error, never an abort (#audit F3).
-            let room = chunk.len().min(MAX_READ - buf.len());
-            buf.try_reserve(room).map_err(|e| std::io::Error::other(e.to_string()))?;
-            match s.read(&mut chunk[..room]) {
+            let full = buf.len() >= MAX_READ;
+            let read = if full {
+                // A complete payload can be exactly MAX_READ bytes. Distinguish EOF from
+                // overflow without consuming a byte that the next read can retrieve.
+                s.peek(&mut chunk[..1])
+            } else {
+                let room = chunk.len().min(MAX_READ - buf.len());
+                buf.try_reserve(room).map_err(|e| std::io::Error::other(e.to_string()))?;
+                s.read(&mut chunk[..room])
+            };
+            match read {
                 Ok(0) => *eof = true,
+                Ok(_) if full => {
+                    return Err(std::io::Error::other(format!("a socket read may hold at most {MAX_READ} bytes; close it or read in smaller pieces")));
+                }
                 Ok(n) => buf.extend_from_slice(&chunk[..n]),
                 Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted) => {
                     if e.kind() != ErrorKind::Interrupted {
@@ -598,6 +605,22 @@ mod tests {
         let mut eof = false;
         let e = super::imp::fill(&mut stream, &mut buf, &mut eof, Duration::from_secs(1), |_| false).expect_err("the read limit is enforced");
         assert!(e.to_string().contains("at most"), "{e}");
+        run("close", id, &J::Null);
+    }
+
+    #[test]
+    fn read_to_eof_accepts_a_complete_payload_at_the_limit() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let id = open(&listener.local_addr().unwrap().to_string());
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.write_all(b"a").unwrap();
+        peer.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut stream = super::imp::test_stream(id);
+        let mut buf = vec![0u8; super::imp::MAX_READ - 1];
+        let mut eof = false;
+        super::imp::fill(&mut stream, &mut buf, &mut eof, Duration::from_secs(1), |_| false).unwrap();
+        assert!(eof);
+        assert_eq!((buf.len(), buf.last()), (super::imp::MAX_READ, Some(&b'a')));
         run("close", id, &J::Null);
     }
 
