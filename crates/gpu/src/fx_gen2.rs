@@ -195,9 +195,13 @@ fn raster_items(
     for (a, z, r, v) in segs {
         items.push(bounds(a, z, pad(r)), &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, r as f32, v, r as f32, 0.0]);
     }
+    // A ribbon's tiles are those its square-ended quad reaches (at each end the widest variant's
+    // brush), not a box padded by its radius both ways, which for the short pieces of a wide
+    // taper is mostly pixels the square ends reject.
+    let reach = |r: f64| variants.iter().map(|k| k.radius(r)).fold(f64::NEG_INFINITY, f64::max);
     for s in ribbons {
         let (a, z) = (s.a, s.b);
-        items.push(bounds(a, z, pad(s.ra.max(s.rb))), &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, s.ra as f32, 1.0, s.rb as f32, 1.0]);
+        items.push(s.bounds(reach(s.ra), reach(s.rb), 1.0), &[a[0] as f32, a[1] as f32, z[0] as f32, z[1] as f32, s.ra as f32, 1.0, s.rb as f32, 1.0]);
     }
     let (data, items_at, tx) = items.data()?;
     let buf = e.data(&data);

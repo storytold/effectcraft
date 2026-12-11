@@ -122,6 +122,12 @@ fn strokes() {
             ("brushHardness", n(50.0)),
         ],
     );
+    // A brush wider than the layer with a long taper: its pieces are short and wide ribbons,
+    // binned to the tiles their square-ended quads reach.
+    env_case(
+        "ec.generate.stroke",
+        &[("strokeTaper/startLength", n(60.0)), ("strokeTaper/endLength", n(40.0)), ("brushSize", n(90.0)), ("brushHardness", n(70.0))],
+    );
     env_case("ec.generate.scribble", &[]);
     env_case("ec.generate.scribble", &[("scribble", e(1)), ("fillType", e(2)), ("edgeOptions/endCap", e(2)), ("edgeOptions/join", e(1)), ("composite", e(0))]);
     env_case(

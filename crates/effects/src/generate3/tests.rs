@@ -248,6 +248,39 @@ fn stroke_taper_keeps_the_body_whole() {
     assert!(ribbons.iter().any(|s| (s.b[0] - s.a[0]).abs() > 1000.0 && s.ra.min(s.rb) >= 99.0));
 }
 
+/// A ribbon visits only the box its square-ended quad reaches, and still covers every pixel it
+/// did: a short piece of a wide taper (as a 200 px brush's taper is cut into), along either
+/// axis or slanted, rasterises the same as testing every pixel, from a box about as long as the
+/// piece instead of one a brush wide both ways.
+#[test]
+fn ribbons_cover_the_same_pixels_from_their_oriented_bounds() {
+    let (w, h) = (320, 320);
+    let pieces = [
+        Ribbon { a: [150.2, 160.5], b: [152.3, 160.5], ra: 99.0, rb: 100.0 },
+        Ribbon { a: [160.5, 150.0], b: [160.5, 152.6], ra: 100.0, rb: 99.2 },
+        Ribbon { a: [140.0, 140.0], b: [141.6, 141.9], ra: 80.0, rb: 82.0 },
+        Ribbon { a: [40.0, 60.0], b: [200.0, 230.0], ra: 0.0, rb: 12.0 },
+    ];
+    for hardness in [0.0, 0.5, 1.0] {
+        for s in pieces {
+            let mut got = Plane::new(w, h);
+            raster::raster_ribbons(&mut got, &[s], hardness);
+            let mut want = Plane::new(w, h);
+            for (i, o) in want.data.iter_mut().enumerate() {
+                *o = s.coverage((i % w) as f64 + 0.5, (i / w) as f64 + 0.5, hardness).unwrap_or(0.0);
+            }
+            assert!(want.data.iter().any(|v| *v > 0.0), "{s:?} covers something");
+            assert_eq!(got.data, want.data, "{s:?} at hardness {hardness}");
+        }
+    }
+    // The short wide pieces' boxes are a few pixels long across their length, not a brush wide.
+    for s in &pieces[..2] {
+        let bb = s.raster_bounds();
+        let (along, across) = if s.a[1] == s.b[1] { (bb[2] - bb[0], bb[3] - bb[1]) } else { (bb[3] - bb[1], bb[2] - bb[0]) };
+        assert!(along < 10.0 && across > 2.0 * s.ra.max(s.rb), "{s:?}: {bb:?}");
+    }
+}
+
 /// A taper shorter than the brush radius still comes to a point: the full-width part of the
 /// stroke does not end in a round cap reaching back over it.
 #[test]
