@@ -152,9 +152,7 @@ mod imp {
         let mut chunk = [0u8; 4096];
         while !done(buf) && !*eof {
             if buf.len() >= MAX_READ {
-                return Err(std::io::Error::other(format!(
-                    "a socket read may hold at most {MAX_READ} bytes; close it or read in smaller pieces"
-                )));
+                return Err(std::io::Error::other(format!("a socket read may hold at most {MAX_READ} bytes; close it or read in smaller pieces")));
             }
             let left = end.saturating_duration_since(Instant::now());
             if left.is_zero() {
