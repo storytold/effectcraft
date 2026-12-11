@@ -8,7 +8,7 @@ use rayon::prelude::*;
 
 use effectcraft_color::Label;
 use effectcraft_project::build;
-use effectcraft_project::{AlphaMode, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project};
+use effectcraft_project::{AlphaMode, BitDepth, Comp, Footage, FootageKind, ItemId, ItemKind, LayerSource, Project, Proxy};
 use effectcraft_time::{FrameRate, Tick};
 
 use crate::{FootageSource, Image, RenderOpts, Renderer};
@@ -361,7 +361,8 @@ fn footage_kept_as_8_bit_levels_renders_the_same_pixels() {
 /// #4782: at Half, Third and Quarter an 8 bpc render takes the 8-bit levels of the frame the
 /// source resampled itself, at the size it asks for, and renders the same pixels to the bit as
 /// from the float frame (laid out at the render's scale, as that frame is: footage 98 wide is
-/// 33 at Third, which is not a third of it). Levels that come back at another size are not used.
+/// 33 at Third, which is not a third of it). Levels that come back at another size are not used,
+/// and a proxy's are never asked for at a reduced size.
 #[test]
 fn reduced_renders_take_8_bit_levels_at_the_size_asked() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -410,6 +411,20 @@ fn reduced_renders_take_8_bit_levels_at_the_size_asked() {
             assert!(frame.data.iter().zip(&plain.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "{scale} sized levels {sized}");
             assert_eq!(src.floats.into_inner() == 0, sized, "8-bit levels used at {scale} (sized levels {sized})");
         }
+    }
+    // A proxy (64×36 here) is decoded at its own size and resampled by the renderer, so its
+    // levels are only ever asked at full size: levels of it at the original's reduced size
+    // would render other pixels.
+    let Some(ItemKind::Footage(f)) = p.item(item).map(|it| it.kind.clone()) else { panic!("footage item") };
+    let proxy = Footage { path: "proxy.mp4".into(), width: 64, height: 36, ..f };
+    if let Some(it) = p.item_mut(item) {
+        it.proxy = Some(Box::new(Proxy { footage: proxy, enabled: true }));
+    }
+    for scale in [0.5, 1.0 / 3.0, 0.25] {
+        let opts = RenderOpts { scale, ..Default::default() };
+        let plain = Renderer::new(&p, &Sized8 { levels: None, floats: Default::default() }, opts).comp_frame(cid, Tick::ZERO);
+        let frame = Renderer::new(&p, &Sized8 { levels: Some(true), floats: Default::default() }, opts).comp_frame(cid, Tick::ZERO);
+        assert!(frame.data.iter().zip(&plain.data).all(|(a, b)| a.map(f32::to_bits) == b.map(f32::to_bits)), "proxy at {scale}");
     }
 }
 
