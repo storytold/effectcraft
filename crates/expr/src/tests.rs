@@ -2104,6 +2104,7 @@ fn an_expression_cant_change_the_prelude_for_the_next() {
 
 mod ae_layer_order;
 mod property_group;
+mod source_time;
 
 /// Layer A with an old-format CC Ball Action: Scatter Motion saved as `instabilityState`
 /// ("Instability State"), opened through the migration (#3197). Scatter Motion is 37 and keyed

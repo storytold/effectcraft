@@ -1,0 +1,93 @@
+//! `Layer.sourceTime(t)`: the layer's source time at comp time `t`, through its start, stretch and
+//! Time Remap, as the layer is drawn. Rigs call it on another layer (Karton:
+//! `baseLayer.sourceRectAtTime(baseLayer.sourceTime(t))`); it was missing, so the call threw
+//! "not a callable function" inside their `try` and the rig fell back to stored values.
+
+use super::*;
+use effectcraft_project::Property;
+
+#[test]
+fn source_time_follows_start_stretch_and_time_remap() {
+    let mut f = fx();
+    let (a, b) = (f.a, f.b);
+    // A: starts at 2 s. B: stretched to 200 %.
+    f.layer_mut(a).start_time = secs(2.0);
+    f.layer_mut(b).stretch = 200.0;
+    assert_close!(f.num("thisComp.layer('Title').sourceTime(5)", 0.0), 5.0);
+    assert_close!(f.num("thisComp.layer('A').sourceTime(5)", 0.0), 3.0);
+    assert_close!(f.num("thisComp.layer('B').sourceTime(4)", 0.0), 2.0);
+    // The default time is the current time; a property's value counts as a time.
+    assert_close!(f.num("thisComp.layer('Title').sourceTime()", 1.5), 1.5);
+    assert_close!(f.num("thisComp.layer('Title').sourceTime(thisComp.layer('A').effect('Slider Control')('Slider'))", 0.0), 42.0);
+    // Time Remap: its value at that time (keys 0 s → 10 s and 1 s → 0 s, a reversed second). Its
+    // keys are in layer time, which B's 200 % stretch halves: comp 0.25 s is layer 0.125 s.
+    let uid = f.p.next_id;
+    f.p.next_id += 1;
+    let mut tr = Property::new(uid, "timeRemap", "Time Remap", Value::Scalar(0.0));
+    tr.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(10.0)), Keyframe::new(secs(1.0), Value::Scalar(0.0))];
+    f.layer_mut(b).props.children.insert(0, tr.into());
+    assert_close!(f.num("thisComp.layer('B').sourceTime(0.25)", 0.0), 8.75);
+}
+
+/// A comp reached through a precomp layer's `source` carries the time that layer maps the
+/// expression's time to, and `sourceTime()` without an argument starts from it (After Effects 26.3).
+/// Comp "Inner" (10 s) holds solid "Child" starting at 1 s; "Main" holds "Inner" as "Precomp" (start
+/// 0 s, 200 %), evaluated at 4 s.
+#[test]
+fn source_time_default_through_a_precomp_source_is_the_precomps_time() {
+    let mut f = fx();
+    let inner_comp = Comp::new(64, 32, FrameRate::FPS_24, secs(10.0));
+    let inner = f.p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner_comp.clone().into()));
+    let mut child = solid(&mut f.p, &inner_comp, "Child", [0.0, 1.0, 0.0], 64, 32);
+    child.start_time = secs(1.0);
+    f.p.comp_mut(inner).unwrap().layers.push(child);
+    let main = f.p.comp(f.cid).unwrap().clone();
+    let mut pre = build::layer(&mut f.p, &main, "Precomp", LayerSource::Comp { item: inner }, (64, 32), None);
+    pre.stretch = 200.0;
+    f.p.comp_mut(f.cid).unwrap().layers.push(pre);
+
+    // The precomp layer itself: outer 4 s is inner 2 s.
+    assert_close!(f.num("thisComp.layer('Precomp').sourceTime()", 4.0), 2.0);
+    // Through `source`: the precomp's 2 s, then Child's start: 2 - 1.
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Child').sourceTime()", 4.0), 1.0);
+    // An explicit time is used as given; a comp reached by name maps nothing.
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Child').sourceTime(time)", 4.0), 3.0);
+    assert_close!(f.num("comp('Inner').layer('Child').sourceTime()", 4.0), 3.0);
+
+    // Two levels: "Mid" holds "Inner" as "Deep" (200 %) and sits in Main as "Precomp2" (200 %), so
+    // outer 4 s is Mid 2 s, Inner 1 s, and Child 1 - 1.
+    let mid_comp = Comp::new(64, 32, FrameRate::FPS_24, secs(10.0));
+    let mid = f.p.add_item("Mid", Label::Sandstone, None, ItemKind::Comp(mid_comp.clone().into()));
+    let mut deep = build::layer(&mut f.p, &mid_comp, "Deep", LayerSource::Comp { item: inner }, (64, 32), None);
+    deep.stretch = 200.0;
+    f.p.comp_mut(mid).unwrap().layers.push(deep);
+    let mut pre2 = build::layer(&mut f.p, &main, "Precomp2", LayerSource::Comp { item: mid }, (64, 32), None);
+    pre2.stretch = 200.0;
+    f.p.comp_mut(f.cid).unwrap().layers.push(pre2);
+    assert_close!(f.num("thisComp.layer('Precomp2').source.layer('Deep').source.layer('Child').sourceTime()", 4.0), 0.0);
+}
+
+/// A parent reached through a precomp's `source` keeps the precomp's time too (After Effects 26.3).
+/// Comp "Inner" (10 s) holds solid "Boss" (start 0.5 s) and solid "Child" (start 1 s) parented to
+/// Boss; "Main" holds "Inner" as "Precomp" (start 0 s, 200 %), evaluated at 4 s.
+#[test]
+fn source_time_of_a_parent_through_a_precomp_source_is_the_precomps_time() {
+    let mut f = fx();
+    let inner_comp = Comp::new(64, 32, FrameRate::FPS_24, secs(10.0));
+    let inner = f.p.add_item("Inner", Label::Sandstone, None, ItemKind::Comp(inner_comp.clone().into()));
+    let mut boss = solid(&mut f.p, &inner_comp, "Boss", [1.0, 0.0, 0.0], 64, 32);
+    boss.start_time = secs(0.5);
+    let mut child = solid(&mut f.p, &inner_comp, "Child", [0.0, 1.0, 0.0], 64, 32);
+    child.start_time = secs(1.0);
+    child.parent = Some(boss.id);
+    f.p.comp_mut(inner).unwrap().layers.push(boss);
+    f.p.comp_mut(inner).unwrap().layers.push(child);
+    let main = f.p.comp(f.cid).unwrap().clone();
+    let mut pre = build::layer(&mut f.p, &main, "Precomp", LayerSource::Comp { item: inner }, (64, 32), None);
+    pre.stretch = 200.0;
+    f.p.comp_mut(f.cid).unwrap().layers.push(pre);
+
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Child').parent.sourceTime()", 4.0), 1.5);
+    assert_close!(f.num("thisComp.layer('Precomp').source.layer('Boss').sourceTime()", 4.0), 1.5);
+    assert_close!(f.num("comp('Inner').layer('Child').parent.sourceTime()", 4.0), 3.5);
+}
