@@ -29,11 +29,12 @@ mod pixels;
 use limits::{Budget, decode_pixels};
 pub use limits::{Error, Result};
 pub use model::{
-    Adjustment, ChannelInfo, ColorMode, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Pixels, Rect, Section, SmartObject, SubPath, TextInfo, VectorMask,
+    Adjustment, ChannelInfo, ColorMode, Layer, LayerMask, LinkedFile, MAX_GROUP_DEPTH, Node, Pixels, Rect, Section, SubPath, TextInfo, VectorMask,
 };
 pub use parse::is_psd;
 #[cfg(test)]
 use pixels::{lab_to_rgb, srgb_encode, unpack_bits};
+pub use placed::SmartObject;
 
 /// A parsed Photoshop document.
 #[derive(Clone, Debug)]

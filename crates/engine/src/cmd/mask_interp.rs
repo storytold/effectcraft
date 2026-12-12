@@ -64,7 +64,7 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-// ---------------------------------------------------------------- mask tracking
+// mask tracking
 
 /// The mask a command works on: `mask` (uid, 1-based index or name), else the selected mask
 /// (Timeline selection or selected vertices), else the layer's only mask.
@@ -206,7 +206,7 @@ fn track_mask(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-// ---------------------------------------------------------------- face measurements
+// face measurements
 
 fn face_points_layer(s: &Session, p: &Value) -> Option<(effectcraft_project::ItemId, LayerId)> {
     use effectcraft_effects::face_track::POINTS_ID;
@@ -312,8 +312,6 @@ fn extract_face(s: &mut Session, p: &Value) -> Result<Value> {
     s.bump();
     Ok(json!({"layer": lid.0, "effect": uid, "frames": rows.len(), "measurements": table, "clipboard": text}))
 }
-
-// ---------------------------------------------------------------- mask interpolation
 
 /// Mask Interpolation panel options (kept in the editor state, serde for agents).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

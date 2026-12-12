@@ -3,10 +3,19 @@
 // `fxk_` (the family files share one module).
 
 // Correct the approximate quotient before bitwise/threshold operations.
-fn fxk_div3(a: vec3<f32>, b: f32) -> vec3<f32> {
+fn fxk_corrected_div3(a: vec3<f32>, b: f32) -> vec3<f32> {
     let q = a / b;
     let r = fma(-q, vec3<f32>(b), a);
     return fma(r, vec3<f32>(1.0 / b), q);
+}
+
+fn fxk_div3(rgb: vec3<f32>, a: f32) -> vec3<f32> {
+    let scale = unpremul_scale_mask(rgb, a);
+    if (any(scale)) {
+        let ordinary = select(rgb, vec3<f32>(0.0), scale);
+        return restore_scaled_quotients(rgb, a, scale, fxk_corrected_div3(ordinary, a));
+    }
+    return fxk_corrected_div3(rgb, a);
 }
 
 // util::unpremul: (straight colour, alpha); colour 0 when alpha ≤ 1e-6.
@@ -291,7 +300,7 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 textureStore(out, p, px);
                 return;
             }
-            var s = px.xyz / px.w;
+            var s = unpremul_rgb(px.xyz, px.w);
             if (u0.y == 1u) {
                 let g = (s.x + s.y + s.z) / 3.0;
                 let dir = f0.xyz;
@@ -329,7 +338,7 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                     o2 = 2u;
                 }
             }
-            var s = px.xyz / px.w;
+            var s = unpremul_rgb(px.xyz, px.w);
             let amt = f0.x;
             let spill_range = f0.y;
             let luma = f0.z;
@@ -445,9 +454,9 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             if (px.w <= 1e-6) {
                 o = vec4<f32>(0.0);
             } else {
+                let straight_rgb = unpremul_rgb(px.xyz, px.w);
                 for (var i = 0; i < 3; i++) {
-                    let s = px[i] / px.w;
-                    var v = max(s - f0[i] * (1.0 - px.w), 0.0);
+                    var v = max(straight_rgb[i] - f0[i] * (1.0 - px.w), 0.0);
                     if (u0.y != 0u) {
                         v = min(v, px.w);
                     }
@@ -723,7 +732,7 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                     let ea = q.w;
                     if (ea > 1e-4) {
                         let t = f0.y * (1.0 - a0);
-                        cc = cc + (q.xyz / ea - cc) * t;
+                        cc = cc + (unpremul_rgb(q.xyz, ea) - cc) * t;
                     }
                 }
             }
@@ -806,7 +815,7 @@ fn fxk_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             } else if (P.u[3].y != 0u && strength > 0.0 && a0 > 1e-4) {
                 let q = fxk_rows(p);
                 if (q.w > 1e-4) {
-                    let cc = c + (q.xyz / q.w - c) * strength;
+                    let cc = c + (unpremul_rgb(q.xyz, q.w) - c) * strength;
                     o = fxk_premul(cc, a0);
                 }
             }

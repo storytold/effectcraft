@@ -48,6 +48,13 @@ pub fn param_shown(effect: &str, param: &str, value: &dyn Fn(&str) -> Option<eff
             }
             None => true,
         },
+        "ec.vr.converter" => match param {
+            "sourceHorizontalFov" => e("sourceProjection") != crate::vr::FULL_DOME,
+            "targetHorizontalFov" => e("targetProjection") != crate::vr::FULL_DOME,
+            "sourceFullDomeFov" => e("sourceProjection") == crate::vr::FULL_DOME,
+            "targetFullDomeFov" => e("targetProjection") == crate::vr::FULL_DOME,
+            _ => true,
+        },
         "ec.sim.carddance" | "ec.transition.cardwipe" => crate::card3d::shown(param, &e).unwrap_or(true),
         "ec.sim.shatter" => match param {
             "shape/customShatterMap" | "shape/whiteTilesFixed" => e("shape/pattern") == 5,
@@ -82,11 +89,35 @@ const CPU_ONLY_CONTROLS: &[(&str, &[&str])] = &[
             "sourceCrops/edgeColourAlpha",
         ],
     ),
-    ("ec.noise.addgrain", &["viewingMode", "preset", "color/redBalance", "color/greenBalance", "color/blueBalance", "previewRegion/"]),
+    (
+        "ec.noise.addgrain",
+        &[
+            "viewingMode",
+            "preset",
+            "color/redBalance",
+            "color/greenBalance",
+            "color/blueBalance",
+            "previewRegion/",
+            "application/channelBalance/",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.blur.cameralens", &["irisProperties/diffractionFringe", "blurMap/blurMapLayer"]),
-    ("ec.noise.removegrain", &["temporalFiltering/enabled"]),
+    (
+        "ec.noise.removegrain",
+        &[
+            "temporalFiltering/enabled",
+            "noiseReductionSettings/channelNoiseReduction/",
+            "fineTuning/chromaSuppression",
+            "fineTuning/noiseSizeBias",
+            "fineTuning/cleanSolidAreas",
+            "blendWithOriginal/",
+        ],
+    ),
     ("ec.distort.liquify", &["viewFreezeAreaMask", "viewMesh"]),
     ("ec.distort.ccpowerpin", &["unstretch"]),
+    // #4368: Two-Point Bend's Distort = Preserve Length.
+    ("ec.distort.ccbendit", &["distort"]),
     ("ec.matte.refinesoft", &["reduceChatter", "useMotionBlur", "invert"]),
     ("ec.matte.refinehard", &["reduceChatter", "useMotionBlur", "invert"]),
 ];

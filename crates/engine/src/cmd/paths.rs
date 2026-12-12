@@ -15,8 +15,6 @@ use crate::{EngineError, Result, Session, VertexRef, cmd};
 mod closed;
 pub(crate) use closed::selected_paths_closed;
 
-// ---------------------------------------------------------------- RotoBezier
-
 /// Automatic (RotoBezier) tangents: each vertex's tangents follow the line through its
 /// neighbours, a third of the way to them (Catmull-Rom); open ends get none.
 pub(crate) fn roto_smooth(sp: &mut ShapePath) {
@@ -425,7 +423,7 @@ fn convert_to_bezier(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"paths": made.len(), "of": n, "masks": sel_masks.len(), "skippedAnimated": skipped_animated}))
 }
 
-// ---------------------------------------------------------------- mask options
+// mask options
 
 fn mask_motion_blur(s: &mut Session, p: &Value) -> Result<Value> {
     let mode = match str_p(p, "mode").unwrap_or("") {
@@ -461,7 +459,7 @@ fn hide_locked(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!(s.state.hide_locked_masks))
 }
 
-// ---------------------------------------------------------------- vertices
+// vertices
 
 fn has_one_vertex(s: &Session) -> std::result::Result<(), String> {
     has_comp(s)?;
@@ -588,7 +586,7 @@ fn free_transform(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"vertices": n}))
 }
 
-// ---------------------------------------------------------------- shape groups
+// shape groups
 
 const SHAPE_ITEMS: &[&str] = &[
     "group", "rect", "ellipse", "star", "path", "fill", "stroke", "gfill", "gstroke", "trim", "repeater", "round", "offset", "pucker", "twist", "zigzag",

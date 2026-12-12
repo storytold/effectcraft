@@ -1,7 +1,7 @@
 use super::raster::over;
 use super::{Buf, EffectCtx, IndexedParallelIterator, ParallelIterator, ParallelSliceMut, Px, hsl_to_rgb};
 
-// ---------------------------------------------------------------- Fractal
+// Fractal
 
 #[derive(Clone, Copy)]
 struct FracSet {
