@@ -678,10 +678,10 @@ fn paste_keyframe_text(s: &mut Session, p: &Value) -> Result<Value> {
     if ids.is_empty() {
         return Err(EngineError::Other("select a layer to paste into".into()));
     }
-    let fps = fps.unwrap_or_else(|| s.active_comp().map_or(24.0, |cp| cp.frame_rate.as_f64()));
+    let fps = fps.filter(|f| f.is_finite() && *f > 0.0).unwrap_or_else(|| s.active_comp().map_or(24.0, |cp| cp.frame_rate.as_f64()));
     let now = s.time();
     let mut keys = 0usize;
-    let mut unmatched: Vec<String> = Vec::new();
+    let mut matched: Vec<String> = Vec::new();
     s.edit("Paste Keyframe Text", None, |proj, _| {
         let fd = proj.comp(cid).map(|c| c.frame_duration()).unwrap_or(Tick(1));
         for lid in &ids {
@@ -691,12 +691,10 @@ fn paste_keyframe_text(s: &mut Session, p: &Value) -> Result<Value> {
             }
             let targets = crate::interchange::keyframe_text::targets(l);
             for b in &blocks {
-                let Some(t) = targets.iter().find(|t| t.header == b.header) else {
-                    if !unmatched.contains(&b.header) {
-                        unmatched.push(b.header.clone());
-                    }
-                    continue;
-                };
+                let Some(t) = targets.iter().find(|t| t.header == b.header) else { continue };
+                if !matched.contains(&b.header) {
+                    matched.push(b.header.clone());
+                }
                 for (frame, nums) in &b.rows {
                     let comp_t = match frame {
                         // Keyframe text counts whole frames: land on the comp's frame grid.
@@ -717,6 +715,8 @@ fn paste_keyframe_text(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(())
     })?;
+    // A header is unmatched only when no selected layer had it.
+    let unmatched: Vec<String> = blocks.iter().filter(|b| !matched.contains(&b.header)).map(|b| b.header.clone()).collect();
     Ok(json!({"keys": keys, "unmatched": unmatched}))
 }
 

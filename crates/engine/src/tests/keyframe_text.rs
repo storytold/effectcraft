@@ -561,3 +561,46 @@ fn pasted_text_that_is_not_keyframe_data_is_refused() {
     s.state.selected_layers.clear();
     assert!(s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).is_err(), "no layer selected");
 }
+
+/// A broken row is dropped, never read as a static value or shifted a column.
+#[test]
+fn pasted_keyframe_text_drops_broken_rows() {
+    let (mut s, l) = session();
+    s.state.selected_layers = vec![l];
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\n\tUnits Per Second\t24\n\nLayer\n\
+                Transform\tPosition\n\tFrame\tX pixels\tY pixels\tZ pixels\t\n\
+                \t24f\t100\t200\t0\t\n\
+                \t24\t100\t\t0\t\n\
+                \t24\tNaN\t200\t0\t\n\
+                \t24\t10\t20\t0\t\n\nEnd of Keyframe Data\n";
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 1, "only the readable row is applied");
+    assert_eq!(s.active_comp().unwrap().layer(l).unwrap().props.prop("transform/position").unwrap().keys.len(), 1);
+}
+
+/// A frame rate the text writes badly falls back to the comp's.
+#[test]
+fn a_bad_frame_rate_in_the_text_falls_back_to_the_comp() {
+    let (mut s, l) = session();
+    s.state.selected_layers = vec![l];
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\n\tUnits Per Second\t0\n\nLayer\n\
+                Transform\tPosition\n\tFrame\tX pixels\tY pixels\tZ pixels\t\n\t1\t10\t20\t0\t\n\nEnd of Keyframe Data\n";
+    assert_eq!(s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap()["keys"], 1);
+    let p = s.active_comp().unwrap().layer(l).unwrap().props.prop("transform/position").unwrap();
+    assert_eq!(p.keys[0].time, frame(&s, 1));
+}
+
+/// A header one selected layer has and another lacks is not reported unmatched.
+#[test]
+fn a_header_matched_on_one_layer_is_not_reported_unmatched() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "Main", "width": 320, "height": 180, "frameRate": 30, "duration": 5})).unwrap();
+    let cam = s.execute("layer.newCamera", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let solid = s.execute("layer.newSolid", json!({"color": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    s.state.selected_layers = vec![LayerId(cam), LayerId(solid)];
+    let text = "Adobe After Effects 9.0 Keyframe Data\n\n\tUnits Per Second\t30\n\nLayer\n\
+                Transform\tOrientation\n\tFrame\tX degrees\t\n\t0\t15\t\n\nEnd of Keyframe Data\n";
+    let r = s.execute_checked("edit.pasteKeyframeText", json!({"text": text})).unwrap();
+    assert_eq!(r["keys"], 1);
+    assert_eq!(r["unmatched"], json!([]));
+}

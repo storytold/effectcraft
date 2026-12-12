@@ -306,10 +306,15 @@ pub fn invoke(app: &mut EffectcraftApp, ctx: &egui::Context, id: &str, params: V
         }
         // Keyframe text copied in another app, when EffectCraft's own clipboard holds nothing
         // richer (its own paste keeps easing and tangents).
-        if app.session.state.key_clipboard.is_empty()
-            && app.session.state.value_clipboard.is_empty()
-            && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t))
-        {
+        let st = &app.session.state;
+        let own_clip_empty = st.clipboard.is_empty()
+            && st.key_clipboard.is_empty()
+            && st.value_clipboard.is_empty()
+            && st.effect_clipboard.is_empty()
+            && st.contents_clipboard.is_empty()
+            && st.mask_clipboard.is_empty()
+            && st.link_clipboard.is_none();
+        if own_clip_empty && let Some(kf) = text.as_ref().filter(|t| effectcraft_engine::keyframe_text::is_keyframe_text(t)) {
             return run_engine(app, ctx, "edit.pasteKeyframeText", json!({"text": kf}));
         }
     }

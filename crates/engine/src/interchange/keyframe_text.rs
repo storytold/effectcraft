@@ -386,20 +386,29 @@ pub fn parse(text: &str) -> Option<(Option<f64>, Vec<Block>)> {
         if let Some(body) = line.strip_prefix('\t') {
             let Some(b) = current.as_mut() else { continue };
             let mut fields = body.split('\t');
-            let frame = fields.next().unwrap_or("").trim();
-            if frame == "Frame" {
+            let frame_cell = fields.next().unwrap_or("").trim();
+            if frame_cell == "Frame" {
                 continue;
             }
-            let frame = if frame.is_empty() { None } else { frame.parse::<f64>().ok() };
+            // A frame cell that isn't a number is a broken row, not a static value.
+            let frame = if frame_cell.is_empty() {
+                None
+            } else {
+                match frame_cell.parse::<f64>() {
+                    Ok(v) if v.is_finite() => Some(v),
+                    _ => continue,
+                }
+            };
+            // Empty cells are column padding only at the end; an empty cell between values
+            // would shift the rest a column left, so such a row is dropped.
+            let cells: Vec<&str> = fields.collect();
+            let last = cells.iter().rposition(|f| !f.trim().is_empty());
             let mut nums = Vec::new();
             let mut ok = true;
-            for f in fields {
-                if f.trim().is_empty() {
-                    continue;
-                }
+            for f in cells.iter().take(last.map_or(0, |i| i + 1)) {
                 match f.trim().parse::<f64>() {
-                    Ok(v) => nums.push(v),
-                    Err(_) => {
+                    Ok(v) if v.is_finite() => nums.push(v),
+                    _ => {
                         ok = false;
                         break;
                     }
@@ -441,6 +450,10 @@ impl Target {
 pub fn targets(layer: &Layer) -> Vec<Target> {
     let mut out = vec![];
     layer.props.walk("", &mut |_, pr| {
+        // Header-like values (a popup's mode, a mask's mode) can't be keyframed.
+        if pr.static_only {
+            return;
+        }
         if let Some(ch) = channel(layer, pr).filter(|ch| !ch.labels.is_empty()) {
             out.push(Target { header: ch.header, uid: pr.uid, values: ch.values });
         }
