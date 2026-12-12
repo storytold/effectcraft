@@ -21,8 +21,8 @@
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
 //!   Fallback: other codecs (`Mjpeg`, `Mpeg4Video`, `Theora`, `Apv`), other raw AVI layouts, or
-//!   declined audio. MPEG-TS/PS leave out `Opus` and `Mpeg4Video` streams, and refuse a file with
-//!   nothing else.
+//!   declined audio. MPEG-TS/PS leave out `Opus` and `Mpeg4Video` streams and tell the import
+//!   what was left out, and refuse a file with nothing else.
 //! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
 //!   (for example a frame above the shared media buffer limit).
 //! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
@@ -1671,6 +1671,27 @@ fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
     matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
 }
 
+/// The note for a transport stream that opens without streams nothing can play: it names the
+/// file and the codecs in plain words, so the user learns the clip came in incomplete. `None`
+/// when everything the file holds plays.
+fn mpeg_omission_note(name: &str, streams: &[mpegts::Stream]) -> Option<String> {
+    let left = |kind: mpegts::Kind, word: &str| {
+        let mut codecs: Vec<String> = Vec::new();
+        for s in streams.iter().filter(|s| s.kind() == kind && !s.units.is_empty() && unplayed_mpeg_stream(s)) {
+            let codec = s.codec.name();
+            if !codecs.contains(&codec) {
+                codecs.push(codec);
+            }
+        }
+        (!codecs.is_empty()).then(|| format!("its {} {word}", codecs.join(" and ")))
+    };
+    let clauses: Vec<String> = [left(mpegts::Kind::Video, "picture"), left(mpegts::Kind::Audio, "sound")].into_iter().flatten().collect();
+    if clauses.is_empty() {
+        return None;
+    }
+    Some(format!("{name}: {} can't be played, so {} left out", clauses.join(" and "), if clauses.len() == 1 { "it was" } else { "they were" }))
+}
+
 fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
@@ -1729,7 +1750,14 @@ fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Res
         (None, duration)
     };
 
-    finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates)
+    let omitted = mpeg_omission_note(name, &file.streams);
+    let opened = finish_container_source(name, fmt.name(), source, ContainerFile::Mpeg { file: Box::new(file), origin_pts }, video, duration, audio_candidates);
+    // The note belongs to a file this route takes: when it declines, FilmCraft's reader gets
+    // the whole file, so nothing was left out and nothing is noted.
+    if let Some(note) = omitted.filter(|_| matches!(opened, Some(Ok(_)))) {
+        crate::probe::note_left_out(note);
+    }
+    opened
 }
 struct CachedFrame {
     pts: i64,
@@ -5384,13 +5412,25 @@ mod tests {
         let opus = vec![vec![0xF8, 0xFF, 0xFE]; 8];
         let part2 = vec![vec![0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60]; 8];
 
-        for (name, streams, video, audio) in [
-            ("Opus sound", [(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])], true, false),
-            ("MPEG-4 Part 2 picture", [(Codec::Mpeg4Part2, &part2[..]), (Codec::AacAdts, &sound[..])], false, true),
+        for (name, streams, video, audio, left_out) in [
+            ("Opus sound", [(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])], true, false, "Opus"),
+            ("MPEG-4 Part 2 picture", [(Codec::Mpeg4Part2, &part2[..]), (Codec::AacAdts, &sound[..])], false, true, "MPEG-4 Part 2"),
         ] {
-            let footage = crate::probe::probe_bytes("mixed.ts", generated_ts(&streams).into()).unwrap();
+            let (footage, warning) = crate::probe::probe_bytes_noting("mixed.ts", generated_ts(&streams).into()).unwrap();
             assert_eq!((footage.has_video, footage.has_audio), (video, audio), "{name}");
+            // The import warns about the stream it left out, naming the file and the codec.
+            let warning = warning.unwrap_or_else(|| panic!("{name}: leaving a stream out must warn"));
+            assert!(warning.starts_with("mixed.ts: "), "{name}: {warning}");
+            assert!(warning.contains(left_out), "{name}: {warning}");
         }
+        // A file that plays whole leaves no note, nor does it take the one a source opened to play
+        // on the same thread left.
+        let to_play = generated_ts(&[(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])]);
+        let _ = crate::stream::open_bytes("x.ts", to_play.into()).unwrap();
+        let clean = generated_ts(&[(Codec::H264, &picture[..]), (Codec::AacAdts, &sound[..])]);
+        let (footage, warning) = crate::probe::probe_bytes_noting("clean.ts", clean.into()).unwrap();
+        assert!(footage.has_video && footage.has_audio, "both streams play");
+        assert_eq!(warning, None, "nothing left out");
         for (codec, frames, name) in [(Codec::Opus { channels: 2 }, &opus[..], "Opus"), (Codec::Mpeg4Part2, &part2[..], "MPEG-4 Part 2")] {
             let refused = crate::probe::probe_bytes("alone.ts", generated_ts(&[(codec, frames)]).into());
             assert!(matches!(&refused, Err(crate::MediaError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");
