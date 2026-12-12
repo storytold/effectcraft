@@ -45,6 +45,9 @@ exr = { workspace = true }
 
 [dev-dependencies]
 effectcraft-media = { workspace = true }
+# The transport-stream import test muxes its own fixture.
+craft-media = { workspace = true, features = ["mpegts"] }
+craft-video = { workspace = true, features = ["h264-encode"] }
 
 # Native file identity and SAM 2 inference; browsers keep the built-in engines.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
