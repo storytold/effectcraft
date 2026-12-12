@@ -1256,6 +1256,23 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"en"}}"#).general.language, "en", "a chosen language stays");
 }
 
+/// Hindi is stored as `hi` rather than a locale tag, and persists like every other catalog.
+#[test]
+fn hindi_interface_language_is_validated_and_persisted() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    assert!(crate::prefs::LANGUAGES.contains(&("हिन्दी", "hi")));
+    for value in ["hi-IN", "hi_IN", "HI"] {
+        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+    }
+    s.execute("prefs.set", json!({"key": "general.language", "value": "hi"})).unwrap();
+    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("hi"));
+    let mut hi = Session { config: Some(store), ..Default::default() };
+    hi.load_settings();
+    assert_eq!(hi.prefs.general.language, "hi");
+    assert_eq!(Prefs::from_json(r#"{"general":{"language":"hi"}}"#).general.language, "hi");
+}
+
 #[test]
 fn unicode_label_colors_fall_back_without_panicking() {
     use effectcraft_color::Label;
