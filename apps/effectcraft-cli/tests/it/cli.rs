@@ -905,6 +905,10 @@ fn mcp_autosave_is_opt_in_and_rejects_invalid_combinations() {
         assert_eq!(out.status.code(), Some(2));
         assert!(String::from_utf8_lossy(&out.stderr).contains("--autosave"));
     }
+    // Read roots alone leave the checkpoints nowhere to go inside the roots (#4364).
+    let out = bin().args(["mcp", "--autosave", "--automation-read-root"]).arg(&config).env("EFFECTCRAFT_CONFIG_DIR", &config).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--automation-write-root"));
     let blocked = config.join("file-not-directory");
     std::fs::write(&blocked, "file").unwrap();
     let out = bin().args(["mcp", "--autosave"]).env("EFFECTCRAFT_CONFIG_DIR", blocked).output().unwrap();

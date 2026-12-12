@@ -950,9 +950,14 @@ fn mcp_backend(args: &Args) -> Result<Backend, Failure> {
         let mut b = Backend::headless(session(args)?);
         {
             let mut read = read;
-            // `--autosave` sessions recover from their checkpoints (open_project latestPath), so
-            // they may read them.
-            if let (true, Some(root), Some(s)) = (args.flag("--autosave"), effectcraft_host::config_dir(), b.session()) {
+            // `--autosave` keeps its checkpoints in the write root when there is one (#4364),
+            // which the session may read already. Given only read roots it would have to write
+            // outside them, so that is refused. Without roots, it recovers from its checkpoints
+            // in the settings folder (open_project latestPath), so it may read them.
+            if args.flag("--autosave") && write.is_empty() && !read.is_empty() {
+                return usage_err("--autosave writes checkpoints: with --automation-read-root, give an --automation-write-root to keep them in");
+            }
+            if let (true, true, Some(root), Some(s)) = (args.flag("--autosave"), write.is_empty(), effectcraft_host::config_dir(), b.session()) {
                 let folder = effectcraft_automation::autosave_folder(&root, &s.prefs);
                 std::fs::create_dir_all(&folder).map_err(|e| Failure::Error(format!("MCP auto-save in {}: {e}", folder.display())))?;
                 read.push(folder);

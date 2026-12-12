@@ -33,11 +33,18 @@ impl McpServer {
     }
 
     /// Opt in to durable headless checkpoints in a separate folder per server.
-    /// `root` is the platform config directory; settings are read by the caller.
+    /// `root` is the platform config directory; settings are read by the caller. A session
+    /// confined to a write root keeps its checkpoints inside it instead, whatever the Auto-Save
+    /// preferences say, so it writes nothing outside its roots (#4364).
     pub fn with_autosave(mut self, root: &Path) -> crate::Result<Self> {
+        let write_root = self.backend.confinement().and_then(|c| c.write_roots().first().cloned());
         let s = self.backend.session().ok_or_else(|| crate::Error::BadArgs("--autosave is for headless MCP; the bridged app owns its auto-saves".into()))?;
         s.autosave.background = false;
-        let autosave = AutoSave::new(root, &s.prefs).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
+        let base = match write_root {
+            Some(write_root) => crate::autosave::confined_base_folder(&write_root),
+            None => crate::autosave::base_folder(root, &s.prefs),
+        };
+        let autosave = AutoSave::in_folder(&base).map_err(|e| crate::Error::Other(format!("MCP auto-save: {e}")))?;
         s.autosave_folder_override = Some(autosave.folder().to_path_buf());
         self.autosave = Some(autosave);
         Ok(self)
