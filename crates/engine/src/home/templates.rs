@@ -492,13 +492,40 @@ pub fn decode_thumb(text: &str) -> Option<Vec<u8>> {
     (0..t.len()).step_by(2).map(|i| u8::from_str_radix(t.get(i..i + 2)?, 16).ok()).collect()
 }
 
+/// A frame of comp `cid` for a thumbnail or poster: the one at `t`, or when that shows nothing but
+/// the comp's background colour (a template whose content animates in, saved with the playhead at
+/// 0) the first of the middle, the first quarter, the last quarter and the last frame of the comp
+/// that shows something.
+fn poster_frame(s: &Session, cid: ItemId, t: Tick, max_side: u32) -> Result<(u32, u32, Vec<u8>)> {
+    let first = s.render_rgba8(cid, t, max_side)?;
+    let Some(comp) = s.project.comp(cid) else { return Ok(first) };
+    let bg = comp.background.map(|c| (c.clamp(0.0, 1.0) * 255.0 + 0.5) as i16);
+    let empty = |f: &(u32, u32, Vec<u8>)| f.2.as_chunks::<4>().0.iter().all(|px| (0..3).all(|c| (px[c] as i16 - bg[c]).abs() <= 1));
+    if !empty(&first) {
+        return Ok(first);
+    }
+    // The last frame that starts before the end, also when the duration is off the frame grid (a
+    // frame-rate change keeps it), as the comp's own current time is held to.
+    let last = comp.frame_rate.snap(comp.duration - Tick(1)).max(Tick::ZERO);
+    for k in [0.5, 0.25, 0.75, 1.0] {
+        let at = Tick::from_seconds_f64(comp.duration.seconds() * k).min(last);
+        if at != t
+            && let Ok(f) = s.render_rgba8(cid, at, max_side)
+            && !empty(&f)
+        {
+            return Ok(f);
+        }
+    }
+    Ok(first)
+}
+
 /// Render a project's main comp at its poster time into a thumbnail.
 pub fn render_thumb(p: &Project) -> Option<String> {
     let cid = main_comp(p)?;
     let t = p.comp(cid)?.poster_time;
     let mut s = Session::default();
     s.replace_project(p.clone(), None);
-    let (w, h, rgba) = s.render_rgba8(cid, t, (THUMB_W * 2) as u32).ok()?;
+    let (w, h, rgba) = poster_frame(&s, cid, t, (THUMB_W * 2) as u32).ok()?;
     Some(encode_thumb(w, h, &rgba))
 }
 
@@ -899,7 +926,7 @@ fn save_as(s: &mut Session, p: &Value) -> Result<Value> {
     let mut entries: Vec<(String, Vec<u8>)> =
         vec![("manifest.json".into(), serde_json::to_vec_pretty(&manifest).unwrap_or_default()), ("project.ecproj".into(), proj.to_json().into_bytes())];
     entries.extend(media_entries);
-    if let Ok((w, h, rgba)) = s.render_rgba8(cid, t, 320) {
+    if let Ok((w, h, rgba)) = poster_frame(s, cid, t, 320) {
         if let Ok(png) = crate::commands::comp_more::encode_png(&rgba, w, h) {
             entries.push(("poster.png".into(), png));
         }
@@ -1059,6 +1086,40 @@ mod tests {
         assert_eq!(eg["controls"][0]["name"], "Title");
         assert!(s.execute("templates.create", json!({"id": "nope"})).is_err());
         assert!(s.execute("templates.create", json!({})).is_err());
+    }
+
+    /// A template whose content fades in has nothing to show at time 0, where the playhead
+    /// usually is when it is saved: its thumbnail was the bare background colour.
+    #[test]
+    fn thumbnail_of_a_template_that_fades_in_shows_its_content() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        comp(&mut s, "Fade", 320, 180, 2.0, "#000000").unwrap();
+        let id = solid(&mut s, "White", "#ffffff").unwrap();
+        s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 0.0, "value": 0.0})).unwrap();
+        s.execute("prop.addKey", json!({"layer": id.0, "path": "transform/opacity", "time": 1.0, "value": 100.0})).unwrap();
+        s.set_time(Tick::ZERO);
+        let r = s.execute("templates.saveAs", json!({"name": "Fade"})).unwrap();
+        let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
+        let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
+        assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
+    }
+
+    /// After a frame-rate change the duration can be off the frame grid: a 0.1 s comp at 25 fps
+    /// has frames at 0, 0.04 and 0.08 s. Content that starts at 0.078 s shows only on the last
+    /// one, which the thumbnail still finds.
+    #[test]
+    fn thumbnail_finds_the_last_frame_of_a_duration_off_the_frame_grid() {
+        let mut s = Session { config: Some(Arc::new(MemoryConfig::default())), ..Default::default() };
+        let cid = comp(&mut s, "Late", 320, 180, 0.1, "#000000").unwrap();
+        let id = solid(&mut s, "White", "#ffffff").unwrap();
+        let c = Arc::make_mut(&mut s.project).comp_mut(cid).unwrap();
+        c.frame_rate = effectcraft_time::FrameRate::new(25, 1);
+        c.layer_mut(id).unwrap().in_point = Tick::from_seconds_f64(0.078);
+        s.set_time(Tick::ZERO);
+        let r = s.execute("templates.saveAs", json!({"name": "Late"})).unwrap();
+        let th = decode_thumb(&thumbnail(&s, r["id"].as_str().unwrap()).unwrap()).unwrap();
+        let bright = th.as_chunks::<3>().0.iter().filter(|c| c[0] > 200).count();
+        assert!(bright > THUMB_W * THUMB_H / 2, "the thumbnail is the empty first frame: {bright} bright pixels");
     }
 
     fn user_roundtrip(mut s: Session) {
