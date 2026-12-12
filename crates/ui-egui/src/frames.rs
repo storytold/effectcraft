@@ -1531,6 +1531,12 @@ impl Frames {
         self.cache.lock().map(|c| c.budget).unwrap_or(0)
     }
 
+    /// Native frames are evicted at either limit. The GPU limit can shrink
+    /// after a failed allocation, even while a cache-first preview is running.
+    pub(crate) fn preview_budget(&self, native: bool) -> usize {
+        self.cache.lock().map(|c| if native { c.budget.min(c.gpu_budget) } else { c.budget }).unwrap_or(0)
+    }
+
     /// Drops every cached frame and purges the remote server, if there is one.
     pub fn clear(&self) {
         if let Some(r) = &self.remote {

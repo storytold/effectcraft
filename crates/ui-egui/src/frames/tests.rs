@@ -582,6 +582,20 @@ fn a_newer_viewer_frame_drops_the_ones_still_waiting() {
     assert_eq!(f.inflight(), 3, "dropped frames aren't in flight: the viewer can ask again");
 }
 
+#[test]
+fn native_preview_window_respects_both_eviction_limits() {
+    let frames = Frames::default();
+    frames.set_budget(3 << 30);
+    let plan_bytes = 150 * 1920 * 1080 * 4;
+    assert!(frames.preview_budget(false) > plan_bytes);
+    let native = frames.preview_budget(true);
+    assert!(native < plan_bytes);
+    frames.cache.lock().unwrap().gpu_out_of_memory();
+    assert!(frames.preview_budget(true) < native);
+    frames.set_budget(32 << 20);
+    assert_eq!(frames.preview_budget(true), frames.preview_budget(false));
+}
+
 /// One OOM burst halves once; separate episodes back off to a floor and healthy GPU work recovers.
 #[test]
 fn running_out_of_video_memory_halves_the_gpu_frame_budget() {

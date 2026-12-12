@@ -298,14 +298,15 @@ impl EffectcraftApp {
         self.playback.start_frame = cur;
         // `prefetch_playback` requests every uncached frame of offsets 0..window from here.
         let window = (ahead * 3).min(fit - 1);
-        let need = self.frames.get(&FrameKey { frame: cur, ..series }).map(|img| startup_frames(ahead, window, self.frames.budget(), img.bytes()));
+        let budget = self.preview_budget();
+        let need = self.frames.get(&FrameKey { frame: cur, ..series }).map(|img| startup_frames(ahead, window, budget, img.bytes()));
         if need.is_some() && self.playback.first_cached.is_none() {
             self.playback.first_cached = Some(now);
         }
         // Don't wait for frames the RAM preview can't hold (not even one frame fits), for the
         // frames ahead longer than STARTUP_WAIT once the first is in, nor longer than
         // STARTUP_LIMIT in all (a frame that never gets cached).
-        let give_up = (self.frames.budget() as f64) < self.frame_bytes(comp, scale)
+        let give_up = (budget as f64) < self.frame_bytes(comp, scale)
             || self.playback.first_cached.is_some_and(|t| now - t >= STARTUP_WAIT)
             || now - self.playback.starting_since >= STARTUP_LIMIT;
         if !give_up && !need.is_some_and(|n| self.cached_ahead(&p, &series, cur, n)) {
@@ -566,7 +567,8 @@ impl EffectcraftApp {
         let since = pb.adaptive.map_or(pb.starting_since, |(_, t)| t);
         let step = pb.plan.map_or(1, |p| p.step).max(1) as f64;
         let lower = scale * 0.5;
-        if (self.cpu_preview() && self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive)
+        if (self.ui.viewer.cpu_preview != craft_preview_policy::Mode::Adaptive
+            && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, scale)))
             || !self.session.prefs.previews.adaptive_playback
             || pb.res.is_some()
             || !self.viewer_res().is_auto()
@@ -661,7 +663,11 @@ impl EffectcraftApp {
     }
 
     fn frames_that_fit(&self, comp: &effectcraft_engine::project::Comp, scale: f64) -> i64 {
-        ((self.frames.budget() as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+        ((self.preview_budget() as f64 * 0.9 / self.frame_bytes(comp, scale)) as i64).max(1)
+    }
+
+    fn preview_budget(&self) -> usize {
+        self.frames.preview_budget(self.gpu.is_some() && self.session.project.settings.gpu_acceleration && self.gpu_display())
     }
 
     /// Bytes of one comp-sized viewer frame at `scale` (Extended Viewer frames are larger; 32 bpc

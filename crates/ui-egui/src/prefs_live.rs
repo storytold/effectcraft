@@ -224,12 +224,62 @@ pub fn video_preview_active(app: &EffectcraftApp, focused: bool) -> bool {
     v.enable_output && (focused || !v.disable_when_background)
 }
 
+pub(crate) fn release_native_video(app: &mut EffectcraftApp) {
+    if let Some((id, _, _)) = app.video_native.take()
+        && let Some(rs) = &app.wgpu
+    {
+        rs.renderer.write().free_texture(&id);
+    }
+}
+
+/// Keep a separate binding to the same texture. The viewer can rebind its own ID
+/// during playback without changing the last frame sent to the second screen.
+fn native_video(app: &mut EffectcraftApp, update: bool) -> Option<(egui::TextureId, [usize; 2])> {
+    if update {
+        let Some((_, key, frame)) = app.viewer_native.as_ref().filter(|(id, key, _)| app.viewer_shown == Some((Some(*id), *key))) else {
+            release_native_video(app);
+            return None;
+        };
+        if app.video_native.is_none_or(|(_, shown, _)| shown != *key) {
+            let rs = app.wgpu.as_ref()?;
+            let view = frame.texture.create_view(&Default::default());
+            let sampler = crate::panels::viewer::zoom_sampler(app.session.prefs.viewer_zoom_smooth());
+            let mut renderer = rs.renderer.write();
+            let id = match app.video_native {
+                Some((id, _, _)) => {
+                    renderer.update_egui_texture_from_wgpu_texture_with_sampler_options(&rs.device, &view, sampler, id);
+                    id
+                }
+                None => renderer.register_native_texture_with_sampler_options(&rs.device, &view, sampler),
+            };
+            app.video_native = Some((id, *key, [frame.width as usize, frame.height as usize]));
+        }
+    }
+    app.video_native.map(|(id, _, size)| (id, size))
+}
+
+#[test]
+fn frozen_native_video_holds_the_second_screen_frame_until_updates_resume() {
+    let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+    let last = FrameKey { revision: 1, content: 3, comp: 1, frame: 12, scale: 1000, view: 0, opts: 0 };
+    let held = egui::TextureId::User(3);
+    app.video_native = Some((held, last, [640, 360]));
+    app.viewer_shown = Some((Some(egui::TextureId::User(4)), FrameKey { frame: 13, ..last }));
+    assert_eq!(native_video(&mut app, false), Some((held, [640, 360])));
+    // Resuming on a CPU frame releases the frozen GPU binding.
+    assert!(native_video(&mut app, true).is_none());
+    assert!(app.video_native.is_none());
+}
+
 /// Video ▸ Enable Video Preview Output: a second native window with the current composition
 /// frame, letterboxed on black. Video Device "Full Screen" opens it full screen (move it to the
 /// external display first); Video Output During Playback off holds the last frame while playing.
 fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let focused = ctx.input(|i| i.focused);
     if !video_preview_active(app, focused) {
+        if !app.session.prefs.video.enable_output {
+            release_native_video(app);
+        }
         return;
     }
     let v = app.session.prefs.video.clone();
@@ -237,12 +287,7 @@ fn video_preview(app: &mut EffectcraftApp, ctx: &egui::Context) {
     let update = !app.playback.playing || v.output_during_playback;
     let key = app.viewer_shown.as_ref().map(|(_, k)| *k);
     let cur: Option<(FrameKey, egui::TextureHandle)> = ctx.data(|d| d.get_temp(tex_id));
-    // The native viewer texture already belongs to this egui renderer. It
-    // changes in place, so the freeze-on-play option still needs its own copy.
-    let native = app.viewer_native.as_ref().and_then(|(id, k, frame)| {
-        (v.output_during_playback && key == Some(*k) && app.viewer_shown == Some((Some(*id), *k)))
-            .then_some((*id, [frame.width as usize, frame.height as usize]))
-    });
+    let native = native_video(app, update);
     let tex = match (update, key, cur) {
         _ if native.is_some() => None,
         (true, Some(k), Some((ck, t))) if ck == k => Some(t),

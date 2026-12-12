@@ -100,7 +100,7 @@ impl EffectcraftApp {
         let full = res.scale(zoom, ppp);
         let viewer = &self.ui.viewer;
         let editing = viewer.interacting || viewer.property_interacting;
-        if self.cpu_preview() && res.is_auto() {
+        if res.is_auto() && self.session.active_comp_id().is_some_and(|comp| self.cpu_preview(comp, full)) {
             if viewer.cpu_preview == craft_preview_policy::Mode::Accuracy {
                 return full;
             }
@@ -134,6 +134,10 @@ impl EffectcraftApp {
     /// The key of frame 0 of `comp`'s viewer frames at `scale` (the content, view and render
     /// options are the same for every frame: loops compute this once).
     pub fn frame_series(&self, comp: ItemId, scale: f64) -> FrameKey {
+        self.series_with_opts(comp, scale, &self.frame_opts(comp, scale))
+    }
+
+    fn series_with_opts(&self, comp: ItemId, scale: f64, opts: &RenderOpts) -> FrameKey {
         FrameKey {
             revision: self.session.revision,
             content: self.frames.content_of(&self.session.project, self.session.revision, comp),
@@ -142,7 +146,7 @@ impl EffectcraftApp {
             scale: (scale * 1000.0).round() as u32,
             view: self.view_hash(comp),
             // Native textures cannot satisfy a later CPU-only request.
-            opts: frames::opts_hash(&self.frame_opts(comp, scale))
+            opts: frames::opts_hash(opts)
                 ^ self.roto_model_stamp()
                 ^ self.lut_stamp()
                 ^ self.purge_stamp()
@@ -197,6 +201,7 @@ impl EffectcraftApp {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         // The region of interest changes what is rendered too.
         let roi = self.viewer_region(comp);
+        let base = self.viewer_base_scale.filter(|(id, _)| *id == comp).map_or(scale, |(_, s)| s);
         if let Some(r) = roi {
             r.map(f64::to_bits).hash(&mut h);
         }
@@ -246,8 +251,8 @@ impl EffectcraftApp {
             guides: true,
             draft: self.ui.viewer.fast_preview
                 || draft
-                || (self.cpu_preview()
-                    && self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
+                || (self.ui.viewer.cpu_preview == craft_preview_policy::Mode::Performance
+                    && (self.cpu_preview(comp, scale) || (base != scale && self.cpu_preview(comp, base)))
                     && (self.playback.playing || self.ui.viewer.interacting || self.ui.viewer.property_interacting)),
             view: self.session.view_camera(comp),
             roi,
@@ -276,9 +281,11 @@ impl EffectcraftApp {
         request: fn(&frames::Frames, &frames::RenderSource, FrameKey, ItemId, Tick, RenderOpts),
     ) {
         let Some(c) = self.session.project.comp(comp) else { return };
-        let key = self.frame_key(comp, frame, scale);
         let t = c.frame_rate.tick_of(frame);
         let opts = self.frame_opts(comp, scale);
+        // A worker can finish an Auto measurement between calls. Hash the exact
+        // options queued below instead of independently querying the picker twice.
+        let key = FrameKey { frame, ..self.series_with_opts(comp, scale, &opts) };
         request(&self.frames, &self.render_source(), key, comp, t, opts);
     }
 }
