@@ -125,6 +125,29 @@ fn three_layers_of_one_footage_frame_upload_once() {
     check_cpu("shared picture with an effect input", &s, &src, opts(), t, &on);
 }
 
+#[test]
+fn converted_footage_uploads_once_and_reinterpreting_the_source_replaces_it() {
+    let Some(g) = gpu() else { return };
+    let src = Kept::default();
+    let (mut s, fid) = shared_scene(BitDepth::Bpc32, 3);
+    s.p.settings.working_space = Some(ColorSpace::Rec2020);
+    let t = Tick::from_seconds_f64(0.2);
+    let (first, copies, uploads, copied) = render_both(g, &s, &src, opts(), t);
+    assert_eq!((uploads, copied), (1, 3), "the three managed layers share one converted upload");
+    assert!(first.data == copies.data, "sharing changed the converted pixels");
+    check_cpu("shared managed picture", &s, &src, opts(), t, &first);
+
+    // Kept still returns the same decoded Arc. A different input profile needs a different
+    // conversion and must not hit the texture uploaded for the original profile.
+    let ItemKind::Footage(f) = &mut s.p.item_mut(fid).unwrap().kind else { panic!("footage") };
+    f.color_profile = Some(ColorSpace::DisplayP3);
+    let (retagged, copies, uploads, _) = render_both(g, &s, &src, opts(), t);
+    assert_eq!(uploads, 1, "the new conversion uploads once");
+    assert!(retagged.data != first.data, "an edited source profile must change the colours");
+    assert!(retagged.data == copies.data, "sharing reused stale colours");
+    check_cpu("shared picture after a profile change", &s, &src, opts(), t, &retagged);
+}
+
 /// The frame is bit-identical with shared pictures on and off wherever they apply or not: every
 /// bit depth, colour management and linear blending, half resolution, a track matte, Preserve
 /// Transparency, motion blur, masks, layer styles and a proxy.
@@ -187,8 +210,8 @@ fn picture_cache_drops_textures_of_dropped_pictures() {
     let before = g.ctx.picture_entries();
     for i in 0..6 {
         let img = Arc::new(pattern(i, 64, 64));
-        let up = g.ctx.upload_picture(&img).expect("upload");
-        let again = g.ctx.upload_picture(&img).expect("upload");
+        let up = g.ctx.upload_picture(&img, None).expect("upload");
+        let again = g.ctx.upload_picture(&img, None).expect("upload");
         assert!(up.texture == again.texture, "the same picture uploaded twice");
         drop((up, again, img));
     }
