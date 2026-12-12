@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
+use effectcraft_color::{ColorSpace, Conversion};
 use effectcraft_raster::Image;
 
 use crate::context::GpuImage;
@@ -28,23 +29,51 @@ struct Picture {
     last_use: u64,
 }
 
-/// Uploaded footage pictures by the identity of the decoded frame (its `Arc`): the footage
+/// The exact operations applied to the decoded pixels. Keep the float bits of the matrix and of
+/// the HLG tone map (its weights and exponent) so different conversions of the same frame have
+/// separate cache entries.
+#[derive(Clone, Copy, Eq, Hash, PartialEq)]
+struct PictureConversion {
+    decode: Option<ColorSpace>,
+    hlg_ootf: Option<([u32; 3], u32)>,
+    matrix: Option<[[u32; 3]; 3]>,
+    encode: Option<ColorSpace>,
+}
+
+impl From<Conversion> for PictureConversion {
+    fn from(Conversion { decode, hlg_ootf, matrix, encode }: Conversion) -> Self {
+        Self {
+            decode,
+            hlg_ootf: hlg_ootf.map(|o| (o.weights().map(f32::to_bits), o.exponent().to_bits())),
+            matrix: matrix.map(|m| m.map(|row| row.map(f32::to_bits))),
+            encode,
+        }
+    }
+}
+
+type PictureKey = (usize, Option<PictureConversion>);
+
+fn picture_key(img: &Arc<Image>, conversion: Option<Conversion>) -> PictureKey {
+    (Arc::as_ptr(img) as usize, conversion.map(PictureConversion::from))
+}
+
+/// Uploaded footage pictures by decoded frame identity (its `Arc`) and colour conversion. The
 /// source serves one `Arc` per (file, frame, size, colour curve) while it keeps the frame, and
 /// a new one when the file changed, so the same `Arc` means the same pixels. The `Weak` keeps
 /// the allocation, so a key cannot be reused by another picture while its entry exists.
 #[derive(Default)]
 pub(crate) struct Pictures {
-    map: HashMap<usize, Picture>,
+    map: HashMap<PictureKey, Picture>,
     bytes: usize,
     clock: u64,
 }
 
 impl Pictures {
-    /// The texture of `img` if it was uploaded and is still kept.
-    pub(crate) fn get(&mut self, img: &Arc<Image>) -> Option<GpuImage> {
+    /// The texture of `img` in the requested colour space if it is still kept.
+    pub(crate) fn get(&mut self, img: &Arc<Image>, conversion: Option<Conversion>) -> Option<GpuImage> {
         self.clock += 1;
         let now = self.clock;
-        let e = self.map.get_mut(&(Arc::as_ptr(img) as usize))?;
+        let e = self.map.get_mut(&picture_key(img, conversion))?;
         if !e.img.upgrade().is_some_and(|i| Arc::ptr_eq(&i, img)) {
             return None;
         }
@@ -52,12 +81,12 @@ impl Pictures {
         Some(e.tex.clone())
     }
 
-    /// Keep `tex`, the upload of `img`. Pictures the footage source no longer holds go at once
+    /// Keep `tex`, the upload of `img` after applying `conversion`. Freed source pictures go at once
     /// (nothing can ask for them again), then the least recently used over [`PICTURE_BUDGET`],
     /// never `img` itself. A dropped texture goes back to the pool once no open encoder can
     /// still read it.
-    pub(crate) fn insert(&mut self, img: &Arc<Image>, tex: GpuImage, budget: usize) {
-        let key = Arc::as_ptr(img) as usize;
+    pub(crate) fn insert(&mut self, img: &Arc<Image>, conversion: Option<Conversion>, tex: GpuImage, budget: usize) {
+        let key = picture_key(img, conversion);
         let bytes = img.data.len().saturating_mul(16);
         self.clock += 1;
         let entry = Picture { img: Arc::downgrade(img), tex, bytes, last_use: self.clock };
@@ -65,7 +94,7 @@ impl Pictures {
             self.bytes = self.bytes.saturating_sub(old.bytes);
         }
         self.bytes = self.bytes.saturating_add(bytes);
-        let dead: Vec<usize> = self.map.iter().filter(|(_, e)| e.img.strong_count() == 0).map(|(k, _)| *k).collect();
+        let dead: Vec<_> = self.map.iter().filter(|(_, e)| e.img.strong_count() == 0).map(|(k, _)| *k).collect();
         for k in dead {
             if let Some(e) = self.map.remove(&k) {
                 self.bytes = self.bytes.saturating_sub(e.bytes);
