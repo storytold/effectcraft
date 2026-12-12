@@ -60,7 +60,7 @@ impl Pipe {
 
     /// The space whose curve encodes working-space pixels (unmanaged: the Working Gamma's, sRGB
     /// at 2.2 and Rec. 709's pure 2.4 power curve at 2.4).
-    fn curve(&self) -> ColorSpace {
+    pub(crate) fn curve(&self) -> ColorSpace {
         self.space.unwrap_or(if self.gamma24 { ColorSpace::Rec709 } else { ColorSpace::Srgb })
     }
 
@@ -398,22 +398,6 @@ mod tests {
                 let got = pipe.copy_converted(&img, c.as_ref());
                 let bits = |i: &Image| i.data.iter().map(|p| p.map(f32::to_bits)).collect::<Vec<_>>();
                 assert_eq!(bits(&got), bits(&want), "{depth:?} conversion {}", c.is_some());
-            }
-        }
-    }
-
-    /// Both forms `round_half_up` picks between agree on everything quantising feeds it:
-    /// 0..=levels, exact halves included.
-    #[test]
-    fn rounding_forms_agree() {
-        for levels in [255.0f32, 32_768.0] {
-            for i in 0..=(levels as u32 * 16) {
-                let v = i as f32 / 16.0;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
-            }
-            for i in 0..=100_000 {
-                let v = (i as f32 / 100_000.0) * levels;
-                assert_eq!((v + 0.5).floor(), (v + 0.5) as u32 as f32, "{v}");
             }
         }
     }

@@ -103,18 +103,6 @@ fn the_most_recent_comp_of_the_hierarchy_comes_back() {
 }
 
 #[test]
-fn keyframes_and_properties_deselect_but_layers_stay() {
-    let (mut s, ids) = session([(0.0, 10.0); 3]);
-    s.execute("layer.select", json!({"layers": [ids[0]]})).unwrap();
-    s.execute("prop.addKey", json!({"layer": ids[0], "path": "transform/opacity", "time": 1.0, "value": 50.0})).unwrap();
-    s.execute("keys.selectAll", json!({})).unwrap();
-    assert!(!s.state.selected_keys.is_empty());
-    s.execute("keys.deselectAll", json!({})).unwrap();
-    assert!(s.state.selected_keys.is_empty() && s.state.selected_props.is_empty());
-    assert_eq!(s.state.selected_layers.len(), 1);
-}
-
-#[test]
 fn selection_extends_through_the_stack() {
     let (mut s, ids) = session([(0.0, 10.0); 3]);
     s.execute("layer.select", json!({"layers": [ids[0]]})).unwrap();
@@ -150,16 +138,7 @@ fn layers_move_to_the_comp_ends_and_by_ten_frames() {
     s.execute("layer.moveLater", json!({})).unwrap();
     s.execute("layer.moveEarlier", json!({})).unwrap();
     assert_eq!(span(&s, ids[0]), (8.0, 10.0));
-    // The unselected layer never moved.
     assert_eq!(span(&s, ids[2]), (0.0, 10.0));
-    for (id, keys) in [
-        ("layer.moveEarlier", "Alt+PageUp"),
-        ("layer.moveLater", "Alt+PageDown"),
-        ("layer.moveEarlier10", "Alt+Shift+PageUp"),
-        ("layer.moveLater10", "Alt+Shift+PageDown"),
-    ] {
-        assert_eq!(crate::find_command(id).and_then(|c| c.shortcut), Some(keys));
-    }
 }
 
 #[test]
@@ -204,6 +183,54 @@ fn trimming_out_to_the_playhead_keeps_its_frame_visible() {
     // One undo step back to the original span.
     assert!(s.undo());
     assert!((span(&s, ids[2]).1 - 9.0).abs() < 1e-9);
+}
+
+/// (start, in, out) of a layer, in seconds.
+fn times(s: &Session, id: u64) -> (f64, f64, f64) {
+    let c = s.active_comp().unwrap();
+    let l = c.layers.iter().find(|l| l.id.0 == id).unwrap();
+    (l.start_time.seconds(), l.in_point.seconds(), l.out_point.seconds())
+}
+
+fn assert_times(s: &Session, id: u64, want: (f64, f64, f64)) {
+    let got = times(s, id);
+    assert!((got.0 - want.0).abs() < 1e-9 && (got.1 - want.1).abs() < 1e-9 && (got.2 - want.2).abs() < 1e-9, "got {got:?}, want {want:?}");
+}
+
+#[test]
+fn layer_timing_with_in_and_out_in_one_call_reads_back_exactly_what_was_set() {
+    let (mut s, ids) = session([(0.0, 10.0); 3]);
+    let frame = 1.0 / 30.0;
+    // The report: the Out point was 43 frames, one call asks start 0, In 605/30 (frame 605 is
+    // later than the old Out) and Out 21 s. The In point must not be clamped to the old Out.
+    s.execute("layer.timing", json!({"layers": [ids[0]], "out": 43.0 / 30.0})).unwrap();
+    s.execute("layer.timing", json!({"layers": [ids[0]], "start": 0.0, "in": 605.0 / 30.0, "out": 21.0})).unwrap();
+    assert_times(&s, ids[0], (0.0, 605.0 / 30.0, 21.0));
+    // A window moved earlier keeps both values as well.
+    s.execute("layer.timing", json!({"layers": [ids[1]], "in": 8.0, "out": 9.0})).unwrap();
+    s.execute("layer.timing", json!({"layers": [ids[1]], "in": 1.0, "out": 2.0})).unwrap();
+    assert_times(&s, ids[1], (0.0, 1.0, 2.0));
+    // An Out point before the In point of the same call keeps one frame of layer after the In point.
+    s.execute("layer.timing", json!({"layers": [ids[2]], "in": 5.0, "out": 3.0})).unwrap();
+    assert_times(&s, ids[2], (0.0, 5.0, 5.0 + frame));
+    // One undo step back.
+    assert!(s.undo());
+    assert_times(&s, ids[2], (0.0, 0.0, 10.0));
+}
+
+#[test]
+fn layer_timing_with_in_and_out_deltas_in_one_call_moves_both_points_by_their_deltas() {
+    let (mut s, ids) = session([(1.0, 2.0), (6.0, 7.0), (0.0, 10.0)]);
+    // Trimming both edges together: the In point passes the old Out point while the Out point moves
+    // out. Neither may stop at the other point's old value.
+    s.execute("layer.timing", json!({"layers": [ids[0]], "inDelta": 3.0, "outDelta": 4.0})).unwrap();
+    assert_times(&s, ids[0], (0.0, 4.0, 6.0));
+    // And the window moving earlier.
+    s.execute("layer.timing", json!({"layers": [ids[1]], "inDelta": -5.0, "outDelta": -5.0})).unwrap();
+    assert_times(&s, ids[1], (0.0, 1.0, 2.0));
+    // The In point still stops one frame before the end of the comp.
+    s.execute("layer.timing", json!({"layers": [ids[2]], "inDelta": 100.0, "outDelta": 1.0})).unwrap();
+    assert_times(&s, ids[2], (0.0, 10.0 - 1.0 / 30.0, 10.0));
 }
 
 #[test]

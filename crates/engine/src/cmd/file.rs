@@ -35,7 +35,6 @@ fn demo(s: &mut Session, _: &Value) -> Result<Value> {
     s.replace_project(p, None);
     if let Some(id) = s.project.items.values().find(|i| i.name == crate::demo::MAIN_COMP).map(|i| i.id) {
         s.open_comp(id);
-        s.set_time(effectcraft_time::Tick::from_seconds_f64(2.5));
     }
     Ok(json!({"comp": s.state.active_comp.map(|c| c.0)}))
 }
@@ -150,7 +149,10 @@ fn increment_save(s: &mut Session, _: &Value) -> Result<Value> {
 
 fn revert(s: &mut Session, _: &Value) -> Result<Value> {
     let path = s.path.clone().ok_or_else(|| bad("file.revert", "not saved"))?;
-    open(s, &json!({"path": path}))
+    s.reverting = true;
+    let r = open(s, &json!({"path": path}));
+    s.reverting = false;
+    r
 }
 
 /// File ▸ Import; with `addToComp` (files dropped on the Timeline or the Composition viewer) they
@@ -653,8 +655,10 @@ fn add_footage(s: &mut Session, pending: PendingImport, probed: Vec<std::result:
 /// definition, OpenEXR premultiplied); TGA, TIFF and movies with alpha don't.
 fn alpha_is_labeled(path: &str, codec: &str) -> bool {
     let ext = std::path::Path::new(path).extension().map(|e| e.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
-    matches!(ext.as_str(), "png" | "gif" | "webp" | "psd" | "psb" | "pcraft" | "exr" | "svg" | "jpg" | "jpeg" | "ai" | "pdf" | "eps" | "vectorcraft")
-        || codec.eq_ignore_ascii_case("PSD")
+    matches!(
+        ext.as_str(),
+        "png" | "gif" | "webp" | "psd" | "psb" | "pcraft" | "exr" | "svg" | "jpg" | "jpeg" | "ai" | "pdf" | "eps" | "epsf" | "epsi" | "vectorcraft"
+    ) || codec.eq_ignore_ascii_case("PSD")
         || codec == "PhotoCraft"
 }
 

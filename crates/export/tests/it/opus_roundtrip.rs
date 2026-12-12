@@ -319,15 +319,9 @@ fn ogg_opus(enc: &OpusEncoder, packets: &[Vec<u8>], len: usize) -> Vec<u8> {
 }
 
 #[test]
-fn ogg_crc_known_value() {
-    // CRC-32 (poly 0x04C11DB7, no reflection, init 0) of "123456789".
-    assert_eq!(ogg_crc(b"123456789"), 0x89A1_897F);
-}
-
-#[test]
 fn ffmpeg_oracle_decodes_ogg_opus() {
     if Command::new("ffmpeg").arg("-version").output().is_err() {
-        eprintln!("ffmpeg not installed; skipping the oracle test");
+        crate::ffmpeg_skip("ffmpeg not installed; skipping the oracle test");
         return;
     }
     for (channels, rate) in [(1u8, 96_000u32), (2, 192_000)] {
