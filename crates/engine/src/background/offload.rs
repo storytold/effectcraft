@@ -720,6 +720,8 @@ pub struct OffloadedJob {
     /// The analysed group as the job started: its result is merged with what changed since
     /// ([`merge_group`]).
     base: Option<Box<PropGroup>>,
+    /// What a Roto Brush Freeze started from: its result is refused when that changed.
+    roto_started: Option<crate::roto::Started>,
 }
 
 /// A Render Queue job running in a worker (see [`crate::render_queue::RenderJob`]).
@@ -752,6 +754,13 @@ impl Session {
         let id = next_id();
         let inbox = Arc::new(Inbox::default());
         let base = self.project.comp(comp).and_then(|c| c.layer(layer)).and_then(|l| l.props.find_group(uid)).cloned().map(Box::new);
+        let roto_started = (kind == JobKind::RotoFreeze)
+            .then(|| {
+                let l = self.project.comp(comp)?.layer(layer)?;
+                let g = l.props.find_group(uid)?;
+                Some(crate::roto::Started::of(&self.project, comp, l, g))
+            })
+            .flatten();
         let req = WorkerRequest { id, project: self.project.to_json(), files: footage_files(&self.project), job };
         off.start(req, inbox.clone())?;
         self.offloaded.push(OffloadedJob {
@@ -765,6 +774,7 @@ impl Session {
             segs: 0,
             started: web_time::Instant::now(),
             base,
+            roto_started,
         });
         self.events.push(Event::ProjectChanged { revision: self.revision });
         Ok(())
@@ -827,6 +837,20 @@ impl Session {
         }
         for (id, kind, comp, layer, group, message, base) in results {
             let uid = group.uid;
+            // The merge takes a Freeze although its frames or strokes changed since: that edit
+            // left the frozen mattes as they were when the job started, empty.
+            let refused = self
+                .offloaded
+                .iter()
+                .find(|j| j.id == id)
+                .and_then(|j| j.roto_started.as_ref())
+                .and_then(|started| crate::roto::result_refused(&self.project, comp, layer, uid, started));
+            if let Some(what) = refused {
+                if let Some(job) = self.offloaded.iter_mut().find(|j| j.id == id) {
+                    job.progress.error = Some(format!("the {what} changed while freezing"));
+                }
+                continue;
+            }
             let r = self.edit(kind.label(), None, |p, _| {
                 let g = p
                     .comp_mut(comp)

@@ -20,7 +20,12 @@
 //! spaces whose white is not D65 (ACES) are adapted to D65 with the Bradford transform, so
 //! conversions between any two spaces are exact up to `f64` rounding. Transfer functions extend
 //! to over-range and negative values (32 bpc) by mirroring around zero.
+//!
+//! Rec. 2100 HLG converts to a standard-dynamic-range space either as scene light with the
+//! BT.2408 reference white at 1.0 ([`Conversion::new`]), or as an SDR display shows it, with the
+//! BT.2100 OOTF of `craft_color_transform::hlg` ([`Conversion::hlg_to_sdr`]).
 
+use craft_color_transform::hlg::Ootf;
 use serde::{Deserialize, Serialize};
 
 /// An RGB colour space.
@@ -315,40 +320,61 @@ pub fn mul_vec(m: &[[f64; 3]; 3], v: [f64; 3]) -> [f64; 3] {
 pub struct Conversion {
     /// Decode the input with this space's curve first.
     pub decode: Option<ColorSpace>,
+    /// Then this BT.2100 HLG OOTF, on the decoded HLG scene light in its BT.2020 primaries
+    /// ([`Conversion::hlg_to_sdr`]).
+    pub hlg_ootf: Option<Ootf>,
     /// Linear RGB matrix (None = identity primaries).
     pub matrix: Option<[[f32; 3]; 3]>,
     /// Encode the output with this space's curve last.
     pub encode: Option<ColorSpace>,
 }
 
+/// The linear RGB matrix from `from`'s primaries to `to`'s (`None` when they are the same).
+fn primaries_matrix(from: ColorSpace, to: ColorSpace) -> Option<[[f32; 3]; 3]> {
+    (from.primaries() != to.primaries()).then(|| {
+        let m = mul(&invert(&to.to_xyz()), &from.to_xyz());
+        m.map(|r| r.map(|v| v as f32))
+    })
+}
+
 impl Conversion {
     /// From `from` (linear when `from_linear`) to `to` (linear when `to_linear`). `None` when
     /// the conversion is the identity.
     pub fn new(from: ColorSpace, from_linear: bool, to: ColorSpace, to_linear: bool) -> Option<Conversion> {
-        let same_primaries = from.primaries() == to.primaries();
+        let matrix = primaries_matrix(from, to);
         let same_curve = from_linear == to_linear && (from_linear || from.curve() == to.curve());
-        if same_primaries && same_curve {
+        if matrix.is_none() && same_curve {
             return None;
         }
-        let matrix = (!same_primaries).then(|| {
-            let m = mul(&invert(&to.to_xyz()), &from.to_xyz());
-            m.map(|r| r.map(|v| v as f32))
-        });
         // Same primaries, both encoded with different curves (sRGB ↔ Rec. 709), or a matrix in
         // between: go through linear.
         let decode = (!from_linear).then_some(from);
         let encode = (!to_linear).then_some(to);
-        Some(Conversion { decode, matrix, encode })
+        Some(Conversion { decode, hlg_ootf: None, matrix, encode })
+    }
+
+    /// A Rec. 2100 HLG signal → standard-dynamic-range `to` (linear when `to_linear`), as an SDR
+    /// display shows it: the HLG inverse OETF, the BT.2100 OOTF on BT.2020 luminance with the
+    /// system gamma of a 100 cd/m² display ([`Ootf::sdr`]), so HLG 100% is SDR white, then
+    /// BT.2020 → `to`'s primaries and `to`'s curve. Over-range signals stay over range; light
+    /// whose BT.2020 luminance isn't above 0 is black, where the curves mirror negative values.
+    /// This is how Apple's players and SDR exports render HLG video (phone HDR recordings), to
+    /// within a few 8-bit codes. [`Conversion::new`] instead maps the BT.2408 reference white
+    /// (HLG 75%) to 1.0, for HDR work, and clips everything above it in an SDR space. `to` is
+    /// meant to be an SDR space.
+    pub fn hlg_to_sdr(to: ColorSpace, to_linear: bool) -> Conversion {
+        let from = ColorSpace::Rec2100Hlg;
+        Conversion { decode: Some(from), hlg_ootf: Some(Ootf::sdr()), matrix: primaries_matrix(from, to), encode: (!to_linear).then_some(to) }
     }
 
     /// Decode only (encoded → linear in the same space).
     pub fn linearize(space: ColorSpace) -> Conversion {
-        Conversion { decode: Some(space), matrix: None, encode: None }
+        Conversion { decode: Some(space), hlg_ootf: None, matrix: None, encode: None }
     }
 
     /// Encode only (linear → encoded in the same space).
     pub fn delinearize(space: ColorSpace) -> Conversion {
-        Conversion { decode: None, matrix: None, encode: Some(space) }
+        Conversion { decode: None, hlg_ootf: None, matrix: None, encode: Some(space) }
     }
 
     #[inline]
@@ -356,6 +382,12 @@ impl Conversion {
         let mut c = c;
         if let Some(s) = self.decode {
             c = c.map(|v| s.decode(v));
+        }
+        if let Some(ootf) = &self.hlg_ootf {
+            // `Curve::Hlg` decodes to scene light with the BT.2408 reference white at 1.0; the
+            // OOTF takes it with HLG 100% at 1.0. Over-range light is kept (32 bpc), so the
+            // decode is this crate's rather than `hlg::hlg_to_sdr`'s, which clamps the signal.
+            c = ootf.apply(c.map(|v| v * HLG_REFERENCE as f32));
         }
         if let Some(m) = &self.matrix {
             c = [0, 1, 2].map(|i| m[i][0] * c[0] + m[i][1] * c[1] + m[i][2] * c[2]);
@@ -473,6 +505,59 @@ mod tests {
         for cs in ColorSpace::ALL {
             assert_eq!(ColorSpace::parse(cs.id()), Some(cs));
             assert_eq!(ColorSpace::parse(cs.label()), Some(cs), "{}", cs.label());
+        }
+    }
+
+    /// HLG → SDR gives craft-libs' double-precision reference values (the patches of an
+    /// iPhone-style test clip and the BT.2020 primaries) in every SDR target: as they are in
+    /// BT.2020, and through the primaries matrix elsewhere, which runs after the OOTF (the OOTF
+    /// weighs light by its BT.2020 luminance). HLG 100% is SDR white in every target, encoded or
+    /// linear, and black stays black.
+    #[test]
+    fn hlg_to_sdr_gives_the_reference_values_in_every_target() {
+        use craft_color_transform::hlg::REFERENCES;
+        for to in ColorSpace::ALL.into_iter().filter(|c| !c.is_hdr()) {
+            let c = Conversion::hlg_to_sdr(to, true);
+            let from_bt2020 = Conversion::new(ColorSpace::Rec2020, true, to, true);
+            for r in REFERENCES {
+                let sdr = r.sdr.map(|v| v as f32);
+                let want = from_bt2020.map_or(sdr, |m| m.apply(sdr));
+                let got = c.apply(r.signal);
+                assert!((0..3).all(|i| (got[i] - want[i]).abs() < 1e-4), "{to:?}, {}: {got:?}, the reference gives {want:?}", r.name);
+            }
+            for linear in [true, false] {
+                let c = Conversion::hlg_to_sdr(to, linear);
+                assert!(c.apply([1.0; 3]).iter().all(|v| (v - 1.0).abs() < 1e-4), "{to:?} {linear}: {:?}", c.apply([1.0; 3]));
+                assert_eq!(c.apply([0.0; 3]), [0.0; 3], "{to:?} {linear}");
+            }
+        }
+        // Scene-referred conversions keep the BT.2408 reference white: HLG 75% is 1.0.
+        let scene = Conversion::new(ColorSpace::Rec2100Hlg, false, ColorSpace::Srgb, false).unwrap();
+        assert!(scene.hlg_ootf.is_none() && scene.apply([0.75; 3]).iter().all(|v| (v - 1.0).abs() < 1e-4), "{:?}", scene.apply([0.75; 3]));
+    }
+
+    /// Hostile signals give finite values: over-range signals stay over range (32 bpc keeps
+    /// them), light whose BT.2020 luminance isn't above 0 is black, NaN and infinities don't
+    /// panic, and a grey ramp stays grey and rises.
+    #[test]
+    fn hlg_to_sdr_takes_any_value() {
+        let c = Conversion::hlg_to_sdr(ColorSpace::Srgb, false);
+        assert!(c.apply([1.2; 3]).iter().all(|v| *v > 1.0 && v.is_finite()), "{:?}", c.apply([1.2; 3]));
+        for s in [[1.2f32, 1.1, 1.05], [4.0, 0.2, 0.0], [0.4, -0.1, 0.0], [0.001, 0.0, 0.0], [0.0, 0.0, 1e-20], [0.3, 0.9, -0.6]] {
+            let o = c.apply(s);
+            assert!(o.iter().all(|v| v.is_finite()) && o != [0.0; 3], "{s:?} → {o:?}");
+            // Every sign flipped: the luminance is negative.
+            assert_eq!(c.apply(s.map(|v| -v)), [0.0; 3], "{s:?}");
+        }
+        for s in [[f32::NAN, 0.5, f32::INFINITY], [f32::MAX, f32::MIN, f32::MIN_POSITIVE], [f32::NEG_INFINITY, f32::NAN, 1.0]] {
+            assert!(c.apply(s).iter().all(|v| v.is_finite()), "{s:?} → {:?}", c.apply(s));
+        }
+        let mut last = -1.0;
+        for i in 0..=100 {
+            let o = c.apply([i as f32 / 100.0; 3]);
+            assert!(o[0] > last || i == 0, "{i}: {o:?}");
+            assert!((o[0] - o[1]).abs() < 1e-5 && (o[1] - o[2]).abs() < 1e-5, "{i}: {o:?}");
+            last = o[0];
         }
     }
 }

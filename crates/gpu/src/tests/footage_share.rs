@@ -137,15 +137,23 @@ fn converted_footage_uploads_once_and_reinterpreting_the_source_replaces_it() {
     assert!(first.data == copies.data, "sharing changed the converted pixels");
     check_cpu("shared managed picture", &s, &src, opts(), t, &first);
 
-    // Kept still returns the same decoded Arc. A different input profile needs a different
-    // conversion and must not hit the texture uploaded for the original profile.
-    let ItemKind::Footage(f) = &mut s.p.item_mut(fid).unwrap().kind else { panic!("footage") };
-    f.color_profile = Some(ColorSpace::DisplayP3);
-    let (retagged, copies, uploads, _) = render_both(g, &s, &src, opts(), t);
-    assert_eq!(uploads, 1, "the new conversion uploads once");
-    assert!(retagged.data != first.data, "an edited source profile must change the colours");
-    assert!(retagged.data == copies.data, "sharing reused stale colours");
-    check_cpu("shared picture after a profile change", &s, &src, opts(), t, &retagged);
+    // Kept still returns the same decoded Arc. A different interpretation needs a different
+    // conversion and must not hit the texture uploaded for the one before: another profile, and
+    // HLG without and with the tone map, which differ in nothing but the tone map.
+    let mut before = first;
+    for (what, profile, tone_map) in
+        [("profile", ColorSpace::DisplayP3, false), ("HLG profile", ColorSpace::Rec2100Hlg, false), ("tone map", ColorSpace::Rec2100Hlg, true)]
+    {
+        let ItemKind::Footage(f) = &mut s.p.item_mut(fid).unwrap().kind else { panic!("footage") };
+        f.color_profile = Some(profile);
+        f.tone_map_hdr = tone_map;
+        let (now, copies, uploads, _) = render_both(g, &s, &src, opts(), t);
+        assert_eq!(uploads, 1, "{what}: the new conversion uploads once");
+        assert!(now.data != before.data, "{what}: the edit must change the colours");
+        assert!(now.data == copies.data, "{what}: sharing reused stale colours");
+        check_cpu(&format!("shared picture after a {what} change"), &s, &src, opts(), t, &now);
+        before = now;
+    }
 }
 
 /// The frame is bit-identical with shared pictures on and off wherever they apply or not: every
