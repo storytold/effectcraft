@@ -51,7 +51,7 @@ gif = { workspace = true }
 tempfile = { workspace = true }
 # (tests render comps that read layers through effects; already a dependency of effectcraft-render)
 effectcraft-effects = { workspace = true }
-# Pure-Rust AAC and FLAC fixture encoding.
-craft-audio = { workspace = true, features = ["aac-encode", "flac-encode"] }
+# Pure-Rust AAC, FLAC and Vorbis fixture encoding.
+craft-audio = { workspace = true, features = ["aac-encode", "flac-encode", "vorbis-encode"] }
 # APV import parity fixtures use the existing shared encoder.
 craft-video = { workspace = true, features = ["apv-encode"] }

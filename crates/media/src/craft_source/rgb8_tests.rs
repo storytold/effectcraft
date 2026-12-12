@@ -72,12 +72,33 @@ fn packed_rgb_keeps_stride_aperture_rotation_and_straight_alpha() -> TestResult 
     Ok(())
 }
 
+/// A 1x1 10-bit RGB frame as craft-video builds it when the stream states no range (DNx RGB).
+fn ten_bit_rgb(code: u16) -> std::result::Result<DecodedVideoFrame, Box<dyn std::error::Error>> {
+    let channel = Plane::packed(1, 1, 10, Samples::U16(vec![code]))?;
+    Ok(DecodedVideoFrame::new(1, 1, ColorFamily::Rgb, Subsampling::S444, vec![channel; 3], None)?)
+}
+
+/// A container whose colour says limited range, as a MOV `colr nclc` box (which has no range
+/// flag) is read.
+fn limited_container() -> FramePresentation {
+    FramePresentation { container_color: Some(ColorInfo { range: Range::Limited, ..ColorInfo::SRGB_FULL }), ..presentation() }
+}
+
 #[test]
-fn limited_range_high_depth_rgb_remains_unsupported() -> TestResult {
-    let channel = Plane::packed(1, 1, 10, Samples::U16(vec![900]))?;
-    let decoded = DecodedVideoFrame::new(1, 1, ColorFamily::Rgb, Subsampling::S444, vec![channel; 3], None)?;
-    let color = ColorInfo { range: Range::Limited, ..ColorInfo::SRGB_FULL };
-    let presentation = FramePresentation { container_color: Some(color), ..presentation() };
-    assert!(matches!(to_craft_frame(decoded, presentation, Tick::ZERO), Err(MediaError::Unsupported(_))));
+fn high_depth_rgb_with_no_stated_range_is_full_range_under_a_limited_container() -> TestResult {
+    // Code 64 is black only in limited range: full-range samples pass through unexpanded.
+    let frame = to_craft_frame(ten_bit_rgb(64)?, limited_container(), Tick::ZERO)?;
+    assert_eq!(frame.color.range, Range::Full);
+    let PixelData::RgbaF32(pixels) = &frame.data else { panic!("expected linear floating-point RGBA") };
+    assert!(pixels[..3].iter().all(|&v| v > 0.0), "code 64 must stay above black, got {:?}", &pixels[..3]);
+    Ok(())
+}
+
+#[test]
+fn high_depth_rgb_its_decoder_marks_limited_stays_unsupported() -> TestResult {
+    // This adapter does not expand limited-range RGB, and showing it unexpanded would lift black.
+    let mut decoded = ten_bit_rgb(900)?;
+    decoded.color.full_range = false;
+    assert!(matches!(to_craft_frame(decoded, limited_container(), Tick::ZERO), Err(MediaError::Unsupported(_))));
     Ok(())
 }
