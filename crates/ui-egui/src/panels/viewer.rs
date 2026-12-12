@@ -1445,6 +1445,17 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 let src = h.l2c.apply(gv2(h.vertex[0], h.vertex[1]));
                 Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
             }),
+            // A press on a mask's outline selects that mask's points and a drag moves them all, for every
+            // mask of the layer, not only through its points.
+            Tool::Selection if ov::mask_edge_at(&paths, &map, press, 6.0).is_some() => ov::mask_edge_at(&paths, &map, press, 6.0).map(|p| {
+                let all: Vec<serde_json::Value> = (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
+                let held = app.session.state.selected_vertices.iter().filter(|v| v.layer == p.layer && v.mask == p.uid).count();
+                if held != all.len() {
+                    let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift}));
+                }
+                let at = map.to_comp(press);
+                Gesture::Vertices { start: at, src: at, applied: [0.0; 2], inv: p.m.inverse().unwrap_or(Mat3::IDENTITY), layer: p.layer }
+            }),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
             Tool::Selection => {
@@ -2091,6 +2102,14 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                 if let Some(h) = vertex_at(pos, false) {
                     let me = json!({"layer": h.layer.0, "mask": h.mask, "index": h.index});
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
+                }
+            }
+            // A click on a mask's outline selects that mask (every one of the layer's masks).
+            Tool::Selection if ov::mask_edge_at(&paths, &map, pos, 6.0).is_some() => {
+                if let Some(p) = ov::mask_edge_at(&paths, &map, pos, 6.0) {
+                    let all: Vec<serde_json::Value> =
+                        (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
+                    let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift, "toggle": mods.shift}));
                 }
             }
             // The Roto Brush paints in the Layer panel only: select as usual and say so.

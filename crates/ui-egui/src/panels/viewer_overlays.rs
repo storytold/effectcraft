@@ -93,8 +93,20 @@ pub(crate) fn segment(sp: &ShapePath, i: usize) -> Option<[[f64; 2]; 4]> {
 
 /// The path segment under a screen point: (layer, path uid, segment, t).
 pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
+    segment_where(paths, map, pos, tol, |_| true)
+}
+
+/// The mask (not a shape path) whose outline passes within `tol` points of `pos`: a press there
+/// selects that mask and a drag moves it. Every mask of the layer counts,
+/// the nearest outline wins.
+pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<&'a PathInfo> {
+    let (layer, uid, _, _) = segment_where(paths, map, pos, tol, |p| p.is_mask)?;
+    paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)
+}
+
+fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep: impl Fn(&PathInfo) -> bool) -> Option<(LayerId, u64, usize, f64)> {
     let mut best: Option<(f32, (LayerId, u64, usize, f64))> = None;
-    for p in paths {
+    for p in paths.iter().filter(|p| keep(p)) {
         for i in 0..p.sp.vertices.len() {
             let Some(c) = segment(&p.sp, i) else { continue };
             for k in 1..48 {

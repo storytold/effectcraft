@@ -1227,6 +1227,50 @@ fn shift_drag_snaps_a_mask_vertex_along_its_axis_only() {
     assert!((v[1] - 143.0).abs() < 1e-6, "and stays on the axis: {v:?}");
 }
 
+/// A layer with two masks: a click on either mask's outline selects that mask's points and a drag
+/// from the outline moves the whole mask, so every mask of the layer can be taken, not only one
+/// drawn last or one whose points are easy to reach.
+#[test]
+fn a_mask_outline_selects_and_moves_that_mask() {
+    let mut h = harness();
+    let plate = layer_id(&h, "Plate");
+    let first = [[100.0, 60.0], [500.0, 60.0], [500.0, 300.0], [100.0, 300.0]];
+    let second = [[200.0, 120.0], [300.0, 120.0], [300.0, 200.0], [200.0, 200.0]];
+    let (m1, m2) = {
+        let s = &mut h.state_mut().session;
+        s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+        let a = s.execute("mask.new", json!({"layer": plate, "vertices": first, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+        let b = s.execute("mask.new", json!({"layer": plate, "vertices": second, "closed": true})).unwrap()["mask"].as_u64().unwrap();
+        s.execute("layer.select", json!({"layers": [plate]})).unwrap();
+        s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+        (a, b)
+    };
+    h.run_steps(2);
+    let verts = |h: &Harness<'_, EffectcraftApp>, uid: u64| {
+        let l = h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Plate").unwrap().clone();
+        l.masks().unwrap().groups().find(|g| g.uid == uid).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+    };
+    let selected = |h: &Harness<'_, EffectcraftApp>| {
+        let mut v: Vec<(u64, usize)> = h.state().session.state.selected_vertices.iter().map(|v| (v.mask, v.index)).collect();
+        v.sort();
+        v
+    };
+    // The middle of the top edge of each mask, away from every point.
+    for (uid, edge, name) in [(m1, [300.0, 60.0], "first"), (m2, [250.0, 120.0], "second")] {
+        h.state_mut().session.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+        h.run_steps(2);
+        let at = screen(&h, edge);
+        click(&mut h, at);
+        assert_eq!(selected(&h), (0..4).map(|i| (uid, i)).collect::<Vec<_>>(), "a click on the {name} mask's outline selects its four points");
+        let before = (verts(&h, m1), verts(&h, m2));
+        drag(&mut h, at, at + vec2(0.0, 12.0));
+        let after = (verts(&h, m1), verts(&h, m2));
+        let (moved, still) = if uid == m1 { ((&before.0, &after.0), (&before.1, &after.1)) } else { ((&before.1, &after.1), (&before.0, &after.0)) };
+        assert!(moved.0.iter().zip(moved.1).all(|(a, b)| a != b), "a drag from the {name} mask's outline moves all its points");
+        assert_eq!(still.0, still.1, "and the other mask stays");
+    }
+}
+
 /// #999: a mask vertex dragged against the edge of the Composition panel pans the view, and the
 /// vertex keeps moving while the pointer is held there, as in After Effects.
 #[test]
