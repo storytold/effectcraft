@@ -1233,7 +1233,14 @@ fn bench_weights<T>(
             let bytes = std::fs::read(path).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))?;
             build(&bytes).map(Some).map_err(|e| Failure::Error(format!("{flag} {path}: {e}")))
         }
-        None => Ok(installed.and_then(|p| std::fs::read(p).ok()).and_then(|bytes| build(&bytes).ok())),
+        None => Ok(installed.and_then(|p| match std::fs::read(&p) {
+            Ok(bytes) => build(&bytes).ok(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => {
+                note!("{}: {e}", p.display());
+                None
+            }
+        })),
     }
 }
 
