@@ -327,6 +327,23 @@ fn the_workspace_lock_survives_a_save_and_an_earlier_files_lock_carries_over() {
 }
 
 #[test]
+fn timeline_outline_width_survives_restart_and_can_reset_to_automatic() {
+    let config = MemoryConfig::default();
+    let mut ui = UiState::default();
+    let mut store = WorkspaceStore::load(Some(&config), &mut ui);
+
+    for width in [Some(630.0), None] {
+        ui.timeline.outline_width = width;
+        assert!(store.save(Some(&config), &ui).unwrap());
+        let mut restored = UiState::default();
+        let reloaded = WorkspaceStore::load(Some(&config), &mut restored);
+        assert_eq!(reloaded.error, None);
+        assert_eq!(restored.timeline.outline_width, width);
+        assert!(!reloaded.has_changes(&restored));
+    }
+}
+
+#[test]
 fn failed_write_keeps_previous_snapshot_and_retries() {
     struct Fails<'a>(&'a MemoryConfig);
     impl ConfigStore for Fails<'_> {

@@ -470,21 +470,28 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
     let (x0, y0) = (-ex[1] / 100.0 * lw, -ex[0] / 100.0 * lh);
     let (x1, y1) = (lw + ex[2] / 100.0 * lw, lh + ex[3] / 100.0 * lh);
     let corners = [ctx.params.v2("topLeft"), ctx.params.v2("topRight"), ctx.params.v2("bottomRight"), ctx.params.v2("bottomLeft")];
+    let domain = effectcraft_effects::power_pin_domain([x0, y0, x1, y1], [lw, lh]);
+    // Match the CPU's legacy handling of unextended source domains.
+    let guard_sheets = persp > 0.0 && domain != [0.0, 0.0, 1.0, 1.0];
     if !ctx.adjustment {
-        let mut need = 0.0f64;
-        for c in &corners {
-            let (px, py) = b.to_px(*c);
-            need = need.max(-px).max(-py).max(px - b.img.width as f64).max(py - b.img.height as f64);
-        }
-        if need > 0.0 {
-            b.pad(e, need.ceil().min(4096.0) as u32 + 1)?;
+        let q = corners.map(|c| {
+            let (x, y) = b.to_px(c);
+            [x, y]
+        });
+        let size = [b.img.width, b.img.height];
+        if let Some(sides) = effectcraft_effects::power_pin_partial_padding(q, domain, persp, size) {
+            b.pad_sides(e, sides)?;
+        } else {
+            let pad = effectcraft_effects::power_pin_pad(q, domain, persp, size);
+            b.pad(e, pad)?;
         }
     }
     let q = corners.map(|c| {
         let p = b.to_px(c);
         vec2(p.0, p.1)
     });
-    let Some(inv) = Mat3::square_to_quad(q).inverse() else { return Some(b) };
+    let fwd = Mat3::square_to_quad(q);
+    let Some(inv) = fwd.inverse() else { return Some(b) };
     let r = inv.0.map(|r| [r[0] as f32, r[1] as f32, r[2] as f32, 0.0]);
     let (sc, off) = (b.scale, b.offset);
     warp(
@@ -496,6 +503,8 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
             p.f[4] = r[2];
             p.f[5] = [x0 as f32, y0 as f32, (x1 - x0) as f32, (y1 - y0) as f32];
             p.f[6] = [sc as f32, off[0] as f32, off[1] as f32, 0.0];
+            p.f[10] = domain.map(|v| v as f32);
+            p.f[11] = [fwd.0[2][0] as f32, fwd.0[2][1] as f32, fwd.0[2][2] as f32, if guard_sheets { 1.0 } else { 0.0 }];
             if persp < 1.0 {
                 let rel = |i: usize| [(q[i].x - q[0].x) as f32, (q[i].y - q[0].y) as f32];
                 let (q1, q2, q3) = (rel(1), rel(2), rel(3));
@@ -503,6 +512,7 @@ fn power_pin(e: &mut Enc, ctx: &EffectCtx, mut b: GBuf) -> Option<GBuf> {
                 p.f[8] = [q1[0], q1[1], q2[0], q2[1]];
                 p.f[9] = [q3[0], q3[1], 0.0, 0.0];
             }
+            p.f[9][2] = effectcraft_effects::POWER_PIN_SHEET_EPSILON;
         },
         b,
         None,

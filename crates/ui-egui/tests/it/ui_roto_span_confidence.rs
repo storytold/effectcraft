@@ -10,6 +10,7 @@ use effectcraft_segment::{ClipFrame, MaskModel, ModelInfo, ObjectTracker, Prompt
 use effectcraft_ui_egui::EffectcraftApp;
 use effectcraft_ui_egui::dock::PanelKind;
 use egui_kittest::Harness;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 
 /// Follows a fixed disc; its confidence per frame is scripted.
@@ -60,6 +61,48 @@ impl ObjectTracker for Scripted {
 
 fn close(got: [u8; 4], want: [u8; 3]) -> bool {
     got.iter().zip(want).all(|(a, b)| a.abs_diff(b) <= 24)
+}
+
+#[test]
+fn effect_controls_offer_full_roto_span_only_when_saved_strokes_are_in_range() {
+    let mut session = Session::default();
+    session.prefs.general.language = "en".into();
+    session.execute("comp.new", json!({"name": "View", "frameRate": 30, "duration": 8})).unwrap();
+    let id = session.execute("layer.newSolid", json!({"name": "Box", "width": 80, "height": 80})).unwrap()["layer"].as_u64().unwrap();
+    // The stroke would otherwise queue automatic propagation, and while that job runs the button is
+    // disabled, so the click below would depend on how fast the runner finishes it.
+    session.execute("roto.options", json!({"autoPropagate": false})).unwrap();
+    let stroke = session.execute("roto.stroke", json!({"layer": id, "points": [[20.0, 40.0], [60.0, 40.0]], "radius": 6})).unwrap();
+    let effect = stroke["effect"].as_u64().unwrap();
+    session.execute("layer.select", json!({"layers": [id]})).unwrap();
+    let mut app = EffectcraftApp::new(session);
+    app.show_panel(PanelKind::EffectControls);
+    let mut h = Harness::builder()
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
+        .build_eframe(move |_| app);
+    h.run_steps(3);
+
+    h.get_by_label("Use Full Layer Range").click();
+    h.run_steps(3);
+
+    let session = &h.state().session;
+    let comp = session.active_comp().unwrap();
+    let layer = comp.layer(effectcraft_project::LayerId(id)).unwrap();
+    let group = layer.props.find_group(effect).unwrap();
+    let params = effectcraft_engine::effects::flatten_params(group, &mut |p| p.value.clone());
+    let span = effectcraft_engine::effects::roto::data(&params).span;
+    assert_eq!(span, effectcraft_engine::roto::frame_limits(comp, layer));
+    assert!(span[1] > stroke["span"][1].as_i64().unwrap());
+    let session = &mut h.state_mut().session;
+    assert!(session.undo());
+    session.execute("layer.timing", json!({"layer": id, "in": 1.0})).unwrap();
+    h.run_steps(3);
+    let button = h.get_by_label("Use Full Layer Range");
+    assert!(button.accesskit_node().is_disabled());
+    assert!(button.accesskit_node().description().is_some_and(|d| d.contains("strokes outside the layer range")));
+    let status = h.state_mut().session.execute("roto.status", json!({"layer": id, "effect": effect})).unwrap();
+    assert_eq!(status["strokeFrames"], json!([0]), "trimming preserves the excluded stroke");
 }
 
 #[test]

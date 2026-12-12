@@ -735,7 +735,8 @@ fn library_ui(app: &mut EffectcraftApp, ui: &mut egui::Ui, t: &Tokens, acts: &mu
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
     }
     if let Some(e) = info["error"].as_str() {
-        ui.label(RichText::new(e).color(t.danger));
+        let message = crate::i18n::catalog_unavailable_message(app, e).unwrap_or_else(|| tr(e).into());
+        ui.label(RichText::new(message).color(t.danger));
     }
     if let Some(f) = info["folder"].as_str() {
         ui.label(RichText::new(tr_args("Plug-ins folder: {}", &[&f])).color(t.text_faint));
@@ -1382,6 +1383,17 @@ pub fn recovery(app: &mut EffectcraftApp, ctx: &egui::Context, t: &Tokens) {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unavailable_catalog_guidance_uses_the_localized_effect_menu() {
+        let mut app = EffectcraftApp::new(effectcraft_engine::Session::default());
+        app.session.execute("prefs.set", json!({"key": "general.language", "value": "ja"})).unwrap();
+        let error = effectcraft_engine::library::COMMUNITY_CATALOG_UNAVAILABLE;
+        let message = crate::i18n::catalog_unavailable_message(&app, error).unwrap();
+        assert!(message.contains("エフェクト ▸ "));
+        assert_eq!(crate::i18n::catalog_unavailable_message(&app, &format!("Plug-in Library: {error}")), Some(message));
+        assert!(crate::i18n::catalog_unavailable_message(&app, "download failed").is_none());
+    }
 
     /// Install-only models must not offer a download that the command will reject.
     #[test]
