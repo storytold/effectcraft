@@ -38,7 +38,7 @@ use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
 use craft_frame::{Chroma, PixelData, Region, VideoFrame};
 use craft_media::avi::{self, AviFile};
 use craft_media::bitstream::unescape_rbsp;
-use craft_media::dolby_vision::{BaseLayer, DolbyVisionSummary};
+use craft_media::dolby_vision::DolbyVisionSummary;
 use craft_media::isobmff::{self, Mp4File};
 use craft_media::matroska::{self, MkvFile};
 use craft_media::mpegts;
@@ -3089,14 +3089,10 @@ fn color_from_isobmff(c: &isobmff::ColorInfo, fallback: ColorInfo) -> ColorInfo 
 /// base layer, which is the stream EffectCraft shows, so an HDR one is no more Rec. 709 than a tagged
 /// one is. It fills every field the container leaves unspecified and stands where the container tags
 /// no colour at all; what the stream itself states still wins over both. `None` leaves the Rec. 709 an
-/// untagged movie is read as.
+/// untagged movie is read as. The mapping is FilmCraft's, whose reader opens some of these movies.
 fn base_layer_color(dolby_vision: DolbyVisionSummary) -> Option<ColorInfo> {
-    let transfer = match dolby_vision.base_layer() {
-        BaseLayer::Hlg => Transfer::Hlg,
-        BaseLayer::Hdr10 | BaseLayer::UltraHdBlurayHdr => Transfer::Pq,
-        _ => return None,
-    };
-    Some(ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited })
+    let filmcraft_codecs::ColorCodes { primaries, transfer, matrix, full_range } = filmcraft_codecs::base_layer_color(dolby_vision)?;
+    Some(resolve_color(ColorTags { primaries, transfer, matrix, full_range: full_range == Some(true) }, None))
 }
 
 /// The colour a Matroska `Colour` element states, field by field, as `color_from_isobmff` does.

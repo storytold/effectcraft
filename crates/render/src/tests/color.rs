@@ -457,9 +457,10 @@ impl FootageSource for HlgSignals {
     }
 }
 
-/// Every footage path converts tone-mapped HLG footage: the 8 bpc 8-bit-levels path and the
-/// shared decoded picture (GPU) step aside for it, and the frame is the conversion of the
-/// signals at every depth. With the switch off, unmanaged footage takes both paths as before.
+/// Every footage path converts tone-mapped HLG footage: the 8 bpc 8-bit-levels path steps aside
+/// for it, the shared decoded picture takes it with the conversion in its key, and the frame is
+/// the conversion of the signals at every depth. With the switch off, unmanaged footage takes
+/// both paths as before.
 #[test]
 fn hlg_footage_converts_on_every_footage_path() {
     use effectcraft_color::Conversion;
@@ -478,7 +479,7 @@ fn hlg_footage_converts_on_every_footage_path() {
             let label = format!("{depth:?} {ws:?} tone map {tone_map}");
             let ctx = r.eval_ctx(cid, Tick::ZERO).unwrap();
             let picture = r.footage_picture(&ctx, &ctx.comp.layers[0]);
-            assert_eq!(picture.is_some(), depth == BitDepth::Bpc32 && !tone_map, "{label}: shared picture");
+            assert_eq!(picture.is_some(), depth == BitDepth::Bpc32, "{label}: shared picture");
             assert_eq!(src.asked8.load(Ordering::Relaxed) > 0, depth == BitDepth::Bpc8 && !tone_map, "{label}: 8-bit levels");
             let c = Conversion::hlg_to_sdr(ColorSpace::Srgb, false);
             for (k, signal) in HlgSignals::SIGNALS.into_iter().enumerate() {

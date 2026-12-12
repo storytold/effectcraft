@@ -28,27 +28,36 @@ const FRAMES: u16 = 4;
 /// brighter than the one before, so a frame shown out of order, twice or not at all shows.
 struct Stream {
     hvcc: Vec<u8>,
+    /// `hvcc` of the same frames with their colour left unspecified.
+    untagged_hvcc: Vec<u8>,
     frames: Vec<(Vec<u8>, bool)>,
 }
 
 fn stream() -> &'static Stream {
     static STREAM: OnceLock<Stream> = OnceLock::new();
     STREAM.get_or_init(|| {
-        use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile};
-        let mut cfg = EncoderConfig::new(W as u32, H as u32, FPS, 1);
-        cfg.profile = Profile::Main10;
-        (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = (9, 18, 9);
-        let mut enc = Encoder::new(cfg).expect("encoder");
-        let chroma = vec![512u16; W * H / 4];
-        let frames = (0..FRAMES)
-            .map(|i| {
-                let luma = vec![200 + 150 * i; W * H];
-                let p = enc.encode(&Frame { y: &luma, u: &chroma, v: &chroma, y_stride: W, uv_stride: W / 2 }).expect("frame");
-                (p.data, p.keyframe)
-            })
-            .collect();
-        Stream { hvcc: enc.hvcc(), frames }
+        let ((hvcc, frames), (untagged_hvcc, untagged)) = (encode((9, 18, 9)), encode((2, 2, 2)));
+        assert!(frames == untagged, "only the configuration states the colour");
+        Stream { hvcc, untagged_hvcc, frames }
     })
+}
+
+/// [`Stream`]'s configuration and frames, with the H.273 primaries, transfer and matrix `codes`.
+fn encode(codes: (u8, u8, u8)) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
+    use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile};
+    let mut cfg = EncoderConfig::new(W as u32, H as u32, FPS, 1);
+    cfg.profile = Profile::Main10;
+    (cfg.colour_primaries, cfg.transfer_characteristics, cfg.matrix_coeffs) = codes;
+    let mut enc = Encoder::new(cfg).expect("encoder");
+    let chroma = vec![512u16; W * H / 4];
+    let frames = (0..FRAMES)
+        .map(|i| {
+            let luma = vec![200 + 150 * i; W * H];
+            let p = enc.encode(&Frame { y: &luma, u: &chroma, v: &chroma, y_stride: W, uv_stride: W / 2 }).expect("frame");
+            (p.data, p.keyframe)
+        })
+        .collect();
+    (enc.hvcc(), frames)
 }
 
 const HLG: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 18, matrix: 9, full_range: false };
@@ -117,12 +126,13 @@ fn undecoded_sound() -> (TrackConfig, Vec<WriteSample<'static>>) {
 }
 
 /// The stream in a Matroska movie's video track, with configuration `dv` where Matroska keeps it:
-/// in a block addition mapping of the track. With `undecoded_sound`, a sound track beside it that
-/// sends the movie to FilmCraft's reader, as [`undecoded_sound`] does a MOV.
-fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool, color: Option<ColorInfo>) -> Vec<u8> {
+/// in a block addition mapping of the track, and its own configuration `hvcc`. With
+/// `undecoded_sound`, a sound track beside it that sends the movie to FilmCraft's reader, as
+/// [`undecoded_sound`] does a MOV.
+fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool, color: Option<ColorInfo>, hvcc: &[u8]) -> Vec<u8> {
     let frame_ns = 1_000_000_000 / i64::from(FPS);
     let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
-    video.codec_private = stream().hvcc.clone();
+    video.codec_private = hvcc.to_vec();
     video.video_size = Some((W as u32, H as u32));
     video.color = color.map(|c| match c {
         ColorInfo::Nclx { primaries, transfer, matrix, .. } => matroska::Color {
@@ -156,18 +166,20 @@ fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool, color: Option<
 /// The stream with configuration `dv` in every container, entry type and layout, each once as
 /// EffectCraft's own reader opens it and once as FilmCraft's does: file names and movies.
 fn movies(dv: fn() -> Option<DolbyVisionConfig>) -> Vec<(String, Vec<u8>)> {
-    movies_tagged(dv, Some(HLG))
+    movies_tagged(dv, Some(HLG), &stream().hvcc)
 }
 
-/// `movies` whose sample entries are tagged `color`, or which, when it is None, say their colour
-/// nowhere but in the HEVC stream itself.
-fn movies_tagged(dv: fn() -> Option<DolbyVisionConfig>, color: Option<ColorInfo>) -> Vec<(String, Vec<u8>)> {
+/// `movies` whose containers tag `color`, or nothing when it is None, around the HEVC stream with
+/// the configuration `hvcc`, which is all that can state a colour in the stream.
+fn movies_tagged(dv: fn() -> Option<DolbyVisionConfig>, color: Option<ColorInfo>, hvcc: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut movies = Vec::new();
     for (reader, filmcraft) in [("own", false), ("filmcraft", true)] {
-        movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft, color.clone())));
+        movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft, color.clone(), hvcc)));
         for format in [b"hvc1", b"dvh1", b"dvhe"] {
             for fragmented in [false, true] {
-                let mut tracks = vec![track(entry(format, color.clone(), dv()), true)];
+                let mut video = entry(format, color.clone(), dv());
+                video.codec = CodecConfig::Hevc(HevcConfig::parse(hvcc).expect("hvcC"));
+                let mut tracks = vec![track(video, true)];
                 if filmcraft {
                     tracks.push(undecoded_sound());
                 }
@@ -359,18 +371,24 @@ fn an_iphone_recording_names_its_hlg_base_layer_and_imports_tone_mapped() {
     }
 }
 
-/// A recording whose colour is said only in its HEVC stream, its container tagging nothing: the
-/// configuration names an HLG base layer, which is the very stream the footage shows, so either
-/// reader still reads the movie as HLG and tone maps it on import, as it reads the tagged one.
+/// A recording whose container tags no colour, so that only its HEVC stream states it, or nothing
+/// does. The configuration names an HLG base layer, which is the very stream the footage shows: either
+/// reader reads the movie as HLG, tone maps it on import, and shows the frames of the tagged one.
 #[test]
-fn an_iphone_recording_tagged_only_in_the_stream_is_read_as_hlg_too() {
+fn an_iphone_recording_its_container_does_not_tag_is_read_as_hlg_too() {
     let dir = folder();
-    for (name, bytes) in movies_tagged(iphone, None) {
-        let (s, r) = import(&dir, &name, &bytes);
-        let f = footage(&s, &r);
-        assert_eq!(f.dolby_vision, iphone().map(|c| c.summary()), "{name}");
-        assert_eq!(f.color_profile, Some(ColorSpace::Rec2100Hlg), "{name}");
-        assert!(f.tone_map_hdr_applies(), "{name}");
+    let (tagged, _) = import(&dir, "tagged.mov", &movie(b"hvc1", iphone(), false));
+    let shown = frames(&tagged);
+    for (stated, hvcc) in [("stream", &stream().hvcc), ("nowhere", &stream().untagged_hvcc)] {
+        for (name, bytes) in movies_tagged(iphone, None, hvcc) {
+            let name = format!("{stated}-{name}");
+            let (s, r) = import(&dir, &name, &bytes);
+            let f = footage(&s, &r);
+            assert_eq!(f.dolby_vision, iphone().map(|c| c.summary()), "{name}");
+            assert_eq!(f.color_profile, Some(ColorSpace::Rec2100Hlg), "{name}");
+            assert!(f.tone_map_hdr_applies(), "{name}");
+            assert!(frames(&s) == shown, "{name} shows other frames than the tagged movie");
+        }
     }
 }
 
