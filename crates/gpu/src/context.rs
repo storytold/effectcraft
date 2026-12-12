@@ -51,6 +51,7 @@ const MEDIAN_FAMILY: &str = "fx_noise";
 /// kernel kept Chrome's GPU process busy past its watchdog (#1590). Family 0 is the base module.
 const FAMILIES: &[(&str, &[&str], &[&str])] = &[
     ("kernels", &[], EFFECT_ENTRIES),
+    ("fx_gaussian", &[include_str!("shaders/fx_gaussian.wgsl")], &["gaussian_sampled"]),
     ("fx_color", &[include_str!("shaders/fx_lut.wgsl"), include_str!("shaders/fx_color.wgsl")], crate::fx_color::KERNELS),
     ("fx_distort", &[include_str!("shaders/fx_distort.wgsl")], crate::fx_distort::KERNELS),
     ("fx_generate", &[include_str!("shaders/fx_generate.wgsl")], crate::fx_generate::KERNELS),

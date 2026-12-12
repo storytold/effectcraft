@@ -812,9 +812,81 @@ pub(crate) fn c(r: f64, g: f64, b: f64) -> Value {
     Value::Color([r, g, b, 1.0])
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn small_blurs_fall_back_to_the_cpu() {
-    // #1939: small Gaussian sigmas and fractional box radii render on the CPU kernel.
+fn native_2d_roi_matches_cpu_and_full_crop() {
+    let Some(g) = gpu() else { return };
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc32] {
+        let mut s = Scene::new(depth);
+        let mut bg = s.solid([0.3, 0.1, 0.6], 97, 61);
+        set(&mut bg, "transform/opacity", n(55.0));
+        s.push(bg);
+        let mut layer = s.footage(62, 38);
+        set(&mut layer, "transform/position", v3(39.0, 28.0));
+        set(&mut layer, "transform/rotation", n(9.0));
+        s.effect(&mut layer, "ec.blur.gaussian", &[("blurriness", n(4.0))]);
+        s.push(layer);
+        for (scale, x, y, w, h) in [(1.0, 14, 8, 52, 34), (0.5, 7, 4, 26, 17)] {
+            let opts = RenderOpts { backend: Backend::Cpu, scale, motion_blur: false, ..Default::default() };
+            let full = Renderer::new(&s.p, &Pattern, opts).comp_frame_cpu(s.cid, Tick::ZERO);
+            let opts = RenderOpts { roi: Some([14.0, 8.0, 52.0, 34.0]), ..opts };
+            let cpu = Renderer::new(&s.p, &Pattern, opts).comp_frame_cpu(s.cid, Tick::ZERO);
+            let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts });
+            r.accel = Some(g);
+            let image = g.render(&r, s.cid, Tick::ZERO).expect("native GPU region");
+            assert_eq!((image.width, image.height), (w, h));
+            let mut crop = Image::new(w, h);
+            for row in 0..h {
+                for col in 0..w {
+                    crop.set(col, row, full.get(i64::from(x + col), i64::from(y + row)));
+                }
+            }
+            for expected in [cpu, crop] {
+                let mut d = diff(&expected, &image, tolerance(depth));
+                d.quantized = depth != BitDepth::Bpc32;
+                check("native 2D ROI", Some(d), 0.0);
+            }
+            assert!(g.render_display(&r, s.cid, Tick::ZERO).is_none());
+            assert!(effectcraft_render::Accelerator::comp_frame_yuv420(g, &r, s.cid, Tick::ZERO, [0.0; 3]).is_none());
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn native_2d_roi_declines_unsupported_frames_before_cpu_fallback() {
+    let Some(g) = gpu() else { return };
+    let fallback = |s: &Scene, rect| {
+        let opts = RenderOpts { backend: Backend::Gpu, roi: Some(rect), ..Default::default() };
+        let mut r = Renderer::new(&s.p, &Pattern, opts);
+        r.accel = Some(g);
+        assert!(g.render(&r, s.cid, Tick::ZERO).is_none());
+        let got = r.comp_frame_scoped(s.cid, Tick::ZERO, |a| Ok::<_, ()>(a.comp_frame(&r, s.cid, Tick::ZERO))).unwrap();
+        let cpu = r.with_accel(None).comp_frame_cpu(s.cid, Tick::ZERO);
+        assert_eq!(diff(&cpu, &got, 0.0).over, 0);
+    };
+    let mut s = Scene::new(BitDepth::Bpc8);
+    let layer = s.solid([0.5, 0.3, 0.1], 97, 61);
+    s.push(layer.clone());
+    fallback(&s, [-2.0, 0.0, 30.0, 20.0]);
+    fallback(&s, [70.0, 30.0, 30.0, 20.0]);
+    for change in [
+        (|l: &mut Layer| l.switches.adjustment = true) as fn(&mut Layer),
+        |l| l.switches.three_d = true,
+        |l| l.switches.quality = Quality::Wireframe,
+        |l| l.blend_mode = BlendMode::StencilAlpha,
+        |l| l.preserve_transparency = true,
+    ] {
+        let mut altered = layer.clone();
+        change(&mut altered);
+        s.p.comp_mut(s.cid).unwrap().layers[0] = altered;
+        fallback(&s, [14.0, 8.0, 52.0, 34.0]);
+    }
+}
+
+#[test]
+fn small_blurs_match_the_cpu() {
+    // #1939: the sampled Gaussian and the fractional box fallback both match the CPU.
     for (id, vals) in [("ec.blur.gaussian", [("blurriness", n(0.9))]), ("ec.blur.fastbox", [("radius", n(1.5))])] {
         let mut s = Scene::new(BitDepth::Bpc32);
         let bg = s.solid([0.15, 0.1, 0.2], 97, 61);
@@ -823,6 +895,26 @@ fn small_blurs_fall_back_to_the_cpu() {
         s.effect(&mut l, id, &vals);
         s.push(l);
         check(&format!("{id} {vals:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
+#[test]
+fn sampled_gaussian_runs_on_gpu_and_matches_cpu() {
+    // effect_case requires a successful GPU effects call at full and half scale,
+    // with and without adjustment. It also checks the 8 and 32 bpc composites.
+    for amount in [0.001, 0.9, 4.0, 5.999] {
+        effect_case("ec.blur.gaussian", &[("blurriness", n(amount))]);
+    }
+    // Exercise nontransparent edges with a translucent, premultiplied corner.
+    for dim in [0, 1, 2] {
+        for repeat in [false, true] {
+            let vals = [("blurriness", n(4.0)), ("dimensions", Value::Enum(dim)), ("repeatEdge", Value::Bool(repeat))];
+            effect_direct_on("ec.blur.gaussian", &vals, false, |w, h| {
+                let mut img = pattern(11, w, h);
+                img.set(0, 0, [0.5, 0.25, 0.0, 0.5]);
+                img
+            });
+        }
     }
 }
 
@@ -1807,6 +1899,91 @@ fn effect_stacks_render_resident() {
         check(&format!("effect stacks {depth:?}"), compare_at(&s, opts(), t), 0.0);
         check(&format!("effect stacks half {depth:?}"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, t), 0.0);
     }
+}
+
+/// Animated layers used to round-trip their GPU effect result through the CPU solely
+/// because a matte or Preserve Transparency required an isolated blend.
+#[test]
+fn isolated_effects_stay_resident() {
+    let Some(g) = gpu() else { return };
+    let pointwise = g.ctx.has_kernel("pointwise");
+    eprintln!("isolated effect pointwise kernel available: {pointwise}");
+    let mut verified = 0;
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+        for (matte, preserve) in [
+            (None, true),
+            (Some(MatteKind::Alpha), false),
+            (Some(MatteKind::AlphaInverted), true),
+            (Some(MatteKind::Luma), false),
+            (Some(MatteKind::LumaInverted), true),
+        ] {
+            let mut s = Scene::new(depth);
+            let bg = s.footage(97, 61);
+            s.push(bg);
+            let mut fill = s.footage(77, 41);
+            if let Some(kind) = matte {
+                let mut m = s.footage(60, 40);
+                m.switches.video = false;
+                set(&mut m, "transform/rotation", Value::Scalar(-12.0));
+                fill.track_matte = Some(TrackMatte { layer: s.push(m), kind });
+            }
+            fill.preserve_transparency = preserve;
+            fill.blend_mode = BlendMode::Screen;
+            set(&mut fill, "transform/opacity", Value::Scalar(65.0));
+            s.effect(&mut fill, "ec.channel.invert", &[]);
+            let fx = fill.props.sub_mut("effects").unwrap().children.last_mut().unwrap().as_group_mut().unwrap();
+            fx.prop_mut("blend").unwrap().keys = vec![Keyframe::new(Tick::ZERO, n(0.0)), Keyframe::new(Tick::from_seconds_f64(1.0), n(100.0))];
+            s.push(fill);
+            for scale in [1.0, 0.5] {
+                let cache = effectcraft_render::cache::LayerCache::new(8 << 20);
+                let mut renderer = Renderer::new(&s.p, &Pattern, RenderOpts { scale, backend: Backend::Gpu, ..opts() });
+                renderer.cache = Some(&cache);
+                renderer.accel = Some(g);
+                for frame in [6, 7] {
+                    let t = Tick::from_seconds_f64(frame as f64 / 30.0);
+                    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { scale, backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, t);
+                    let label = format!("{depth:?}, matte={matte:?}, preserve={preserve}, scale={scale}, frame={frame}");
+                    let before = g.ctx.transfer_stats();
+                    let draws = crate::walk::ISOLATED_DRAWS.with(|count| count.get());
+                    let mut e = crate::context::Enc::new(&g.ctx);
+                    let texture = crate::walk::render(&mut e, &renderer, s.cid, t).expect("GPU composite");
+                    let after = g.ctx.transfer_stats();
+                    if pointwise {
+                        let after_draws = crate::walk::ISOLATED_DRAWS.with(|count| count.get());
+                        assert_eq!(after_draws, draws + 1, "{label}: resident path not exercised");
+                        verified += 1;
+                        assert_eq!(after.readbacks, before.readbacks, "{label}: intermediate download");
+                        let inputs = if matte.is_some() { 3 } else { 2 };
+                        assert!(after.uploads - before.uploads <= inputs, "{label}: redundant upload");
+                    }
+                    let rendered = e.download(&texture).expect("read final pixels for parity");
+                    let mut d = diff(&cpu, &rendered, tolerance(depth));
+                    d.quantized = depth != BitDepth::Bpc32;
+                    check(&label, Some(d), 0.0);
+                }
+            }
+        }
+    }
+    eprintln!("verified {verified} isolated resident frames with no intermediate readback");
+    if pointwise {
+        assert_eq!(verified, 60);
+    }
+}
+
+#[test]
+fn isolated_effects_decline_cpu_steps_without_download() {
+    use effectcraft_render::FxTarget;
+    let Some(g) = gpu() else { return };
+    let mut e = crate::context::Enc::new(&g.ctx);
+    let src = e.zeros(32, 24);
+    let before = g.ctx.transfer_stats();
+    let mut fx = crate::effects::GpuFx::new(&mut e, src, [0.0; 2], 1.0, None);
+    fx.require_resident();
+    fx.cpu(&mut |_| panic!("CPU callback must be deferred to the ordinary layer path"));
+    assert!(fx.finish().is_none());
+    let after = g.ctx.transfer_stats();
+    assert_eq!(after.readbacks, before.readbacks);
+    assert_eq!(after.uploads, before.uploads);
 }
 
 /// A layer whose effects give the same result as last frame draws from the layer cache (its
