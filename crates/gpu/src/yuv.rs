@@ -69,15 +69,23 @@ pub(crate) fn planes_len(w: u32, h: u32) -> u64 {
     w as u64 * h as u64 + 2 * ((w / 2) as u64 * (h / 2) as u64)
 }
 
-/// Whether the [`planes_len`] storage and staging buffers for `w×h` fit within `limits`.
+fn dispatch_size(w: u32, h: u32) -> (u32, u32) {
+    ((w / 8).div_ceil(8), (h / 2).div_ceil(8))
+}
+
+/// Whether the packed buffers and conversion dispatch for `w×h` fit within `limits`.
 pub(crate) fn fits_limits(w: u32, h: u32, limits: &wgpu::Limits) -> bool {
+    let (x, y) = dispatch_size(w, h);
+    if x.max(y) > limits.max_compute_workgroups_per_dimension {
+        return false;
+    }
     let size = planes_len(w, h);
     size <= limits.max_storage_buffer_binding_size && size <= limits.max_buffer_size
 }
 
 /// Record the conversion of the cropped `img` over `bg` into a new `MAP_READ` buffer of
 /// [`planes_len`] bytes and submit it. `None`: the size is not [`supported`], exceeds the
-/// device's buffer limits, or buffer allocation failed.
+/// device's dispatch or buffer limits, or buffer allocation failed.
 fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], crop: Yuv420Crop) -> Option<wgpu::Buffer> {
     let (w, h) = (crop.width, crop.height);
     let g = e.g;
@@ -139,7 +147,8 @@ fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], crop: Yuv420C
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("yuv420"), timestamp_writes: None });
             pass.set_pipeline(&yp.pipe);
             pass.set_bind_group(0, &group, &[]);
-            pass.dispatch_workgroups((w / 8).div_ceil(8), (h / 2).div_ceil(8), 1);
+            let (x, y) = dispatch_size(w, h);
+            pass.dispatch_workgroups(x, y, 1);
         }
         enc.copy_buffer_to_buffer(&out, 0, &stg, 0, size);
     }
@@ -233,6 +242,14 @@ pub(crate) mod tests {
             assert!(!super::supported(w, h), "{w}x{h}");
         }
         assert_eq!(super::planes_len(8, 2), 16 + 2 * 4);
+    }
+
+    #[test]
+    fn sizes_exceeding_dispatch_limits_are_declined() {
+        let limits = wgpu::Limits { max_compute_workgroups_per_dimension: 1, ..Default::default() };
+        assert!(super::fits_limits(64, 16, &limits));
+        assert!(!super::fits_limits(72, 16, &limits));
+        assert!(!super::fits_limits(64, 18, &limits));
     }
 
     #[test]
