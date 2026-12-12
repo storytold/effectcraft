@@ -122,7 +122,7 @@ fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep:
 /// The screen distance from `pos` to the cubic `c` (path space, `m` takes it to the comp) and the
 /// Bezier parameter of the nearest point. An affine `m` keeps it a cubic on screen, so the nearest
 /// point is exact however big or magnified the curve is. A projective one (a 3D layer) is measured to
-/// the straight pieces between 48 points of the curve.
+/// straight pieces, split until none bulges more than a quarter point.
 fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) -> Option<(f32, f64)> {
     let screen = |q: [f64; 2]| {
         let cq = m.apply(gv2(q[0], q[1]));
@@ -143,20 +143,40 @@ fn nearest_on_segment(c: [[f64; 2]; 4], m: &Mat3, map: &ViewerMap, pos: Pos2) ->
         );
         return Some((n.distance_sq.sqrt() as f32, n.t));
     }
+    // Not a cubic on screen: split the 48 pieces further wherever a piece's middle lies more than a
+    // quarter point off its chord, so the distance is exact to about that much at any magnification.
     const PIECES: usize = 48;
-    let at = |k: usize| screen(cubic(c[0], c[1], c[2], c[3], k as f64 / PIECES as f64));
+    const MAX_DEPTH: u32 = 12;
+    let at = |t: f64| screen(cubic(c[0], c[1], c[2], c[3], t));
     let mut best: Option<(f32, f64)> = None;
-    let mut from = at(0);
-    for k in 0..PIECES {
-        let to = at(k + 1);
-        let piece = to - from;
-        let len2 = piece.length_sq();
-        let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
-        let d = (from + piece * s).distance(pos);
-        if best.is_none_or(|b| d < b.0) {
-            best = Some((d, (k as f64 + f64::from(s)) / PIECES as f64));
+    let mut work: Vec<(f64, Pos2, f64, Pos2, u32)> =
+        (0..PIECES).map(|k| (k as f64 / PIECES as f64, (k + 1) as f64 / PIECES as f64)).map(|(t0, t1)| (t0, at(t0), t1, at(t1), 0)).collect();
+    work.reverse();
+    while let Some((t0, p0, t1, p1, depth)) = work.pop() {
+        let tm = (t0 + t1) / 2.0;
+        let pm = at(tm);
+        let dev = pm.distance(p0.lerp(p1, 0.5));
+        if !(dev <= 0.25 || depth >= MAX_DEPTH) {
+            // Out of reach: the piece lies within its three points' box widened by its bulge.
+            let reach = 2.0 * dev + 0.5;
+            let bounds = Rect::from_min_max(p0.min(p1).min(pm), p0.max(p1).max(pm)).expand(reach);
+            let far = bounds.distance_to_pos(pos);
+            if far > best.map_or(f32::INFINITY, |b| b.0) {
+                continue;
+            }
+            work.push((tm, pm, t1, p1, depth + 1));
+            work.push((t0, p0, tm, pm, depth + 1));
+            continue;
         }
-        from = to;
+        for (from, to, ta, tb) in [(p0, pm, t0, tm), (pm, p1, tm, t1)] {
+            let piece = to - from;
+            let len2 = piece.length_sq();
+            let s = if len2 > 0.0 { ((pos - from).dot(piece) / len2).clamp(0.0, 1.0) } else { 0.0 };
+            let d = (from + piece * s).distance(pos);
+            if best.is_none_or(|b| d < b.0) {
+                best = Some((d, ta + (tb - ta) * f64::from(s)));
+            }
+        }
     }
     best
 }
@@ -1204,6 +1224,32 @@ mod tests {
         }
         let off_curve = map.to_screen([0.0, -radius]) + egui::vec2(0.0, -40.0);
         assert!(mask_edge_at(&paths, &map, off_curve, 6.0).is_none(), "a press far from the outline is not a hit");
+    }
+
+    /// The same on a 3D layer, whose path-to-comp transform is projective: the curve on screen is not a
+    /// cubic, and a press on it must still be a hit between the points the hit test starts from.
+    #[test]
+    fn a_magnified_curved_mask_outline_of_a_3d_layer_is_hit_everywhere_along_it() {
+        let radius = 1562.5_f64;
+        let k = radius * 0.552_284_749_830_793_6;
+        let sp = ShapePath {
+            vertices: vec![[0.0, -radius], [radius, 0.0]],
+            in_tangents: vec![[0.0, 0.0], [0.0, -k]],
+            out_tangents: vec![[k, 0.0], [0.0, 0.0]],
+            closed: false,
+            feather: vec![],
+        };
+        let m = Mat3([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0001, 0.0, 1.0]]);
+        assert!(!m.is_affine());
+        let paths = [PathInfo { layer: LayerId(1), uid: 1, m, sp: sp.clone(), is_mask: true, feather: vec![] }];
+        let map = ViewerMap { origin: Pos2::ZERO, zoom: 32.0, comp: [640.0, 400.0], area: Rect::EVERYTHING };
+        let c = segment(&sp, 0).unwrap();
+        for step in [0.5, 10.5, 20.5, 30.5, 40.5, 47.5] {
+            let q = cubic(c[0], c[1], c[2], c[3], step / 48.0);
+            let p = m.apply(gv2(q[0], q[1]));
+            let on_curve = map.to_screen([p.x, p.y]);
+            assert!(mask_edge_at(&paths, &map, on_curve, 6.0).is_some(), "a press on the curve {step} pieces along misses the outline");
+        }
     }
 
     #[test]
