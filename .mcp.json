@@ -2,11 +2,11 @@
   "mcpServers": {
     "effectcraft": {
       "command": "cargo",
-      "args": ["run", "--quiet", "--release", "-p", "effectcraft-cli", "--", "mcp", "--demo"]
+      "args": ["run", "--quiet", "--release", "-p", "effectcraft-cli", "--", "mcp", "--demo", "--automation-read-root", ".", "--automation-write-root", "target"]
     },
     "effectcraft-app": {
       "command": "cargo",
-      "args": ["run", "--quiet", "--release", "-p", "effectcraft-cli", "--", "mcp", "--bridge", "9877"]
+      "args": ["run", "--quiet", "--release", "-p", "effectcraft-cli", "--", "mcp", "--bridge", "9877", "--automation-read-root", ".", "--automation-write-root", "target"]
     }
   }
 }
