@@ -6070,6 +6070,9 @@ pub(crate) fn layer_menu(
         item(ui, "Reset", "layer.transform", json!({"layers": layers, "op": "reset"}));
         item(ui, "Center In View", "layer.transform", json!({"layers": layers, "op": "center"}));
         item(ui, "Fit to Comp", "layer.transform", json!({"layers": layers, "op": "fit"}));
+        // As in Layer ▸ Transform (#4784): scale uniformly to the comp's width or height.
+        item(ui, "Fit to Comp Width", "layer.transform", json!({"layers": layers, "op": "fitWidth"}));
+        item(ui, "Fit to Comp Height", "layer.transform", json!({"layers": layers, "op": "fitHeight"}));
         item(ui, "Flip Horizontal", "layer.transform", json!({"layers": layers, "op": "flipH"}));
         item(ui, "Flip Vertical", "layer.transform", json!({"layers": layers, "op": "flipV"}));
     });
