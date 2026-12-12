@@ -343,66 +343,69 @@ pub(crate) fn panel_menu_area(app: &mut EffectcraftApp, ui: &mut egui::Ui) {
             ui.set_min_width(200.0_f32.min(width));
             // only ever narrows what the area measured: the separator fills whatever width it is given
             ui.set_max_width(ui.max_rect().width().min(width));
-            if ui.button(tr("Close Panel")).clicked() {
-                let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::close(panel));
-                close = true;
-            }
-            let floating = crate::dock::WorkspaceExt::is_floating(&app.ui.dock, panel);
-            if !floating && ui.button(tr("Undock Panel")).clicked() {
-                let r = crate::dock_ui::default_float_rect(ui.ctx().content_rect());
-                let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::float(panel, r));
-                close = true;
-            }
-            // Multiple monitors: an OS window of its own, which can go on another screen. Where
-            // egui embeds viewports (the web), floating windows stay in the page.
-            if !ui.ctx().embed_viewports() {
-                let windowed = app.in_panel_window(panel);
-                if ui.button(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
-                    let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
+            // Justified: each entry spans the menu, so a press anywhere along it takes the entry.
+            ui.with_layout(egui::Layout::top_down_justified(egui::Align::LEFT), |ui| {
+                if ui.button(tr("Close Panel")).clicked() {
+                    let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::close(panel));
                     close = true;
                 }
-            }
-            if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
-                app.toggle_maximize(panel);
-                close = true;
-            }
-            ui.separator();
-            match panel {
-                PanelKind::Timeline => {
-                    for (label, id) in [
-                        ("Hide Shy Layers", "hideShy"),
-                        ("Enable Frame Blending", "frameBlending"),
-                        ("Enable Motion Blur", "motionBlur"),
-                        ("Draft 3D", "draft3d"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
-                            close = true;
-                        }
-                    }
-                    if ui.button(tr("Composition Settings…")).clicked() {
-                        let _ = dialogs::open_comp_settings(app);
+                let floating = crate::dock::WorkspaceExt::is_floating(&app.ui.dock, panel);
+                if !floating && ui.button(tr("Undock Panel")).clicked() {
+                    let r = crate::dock_ui::default_float_rect(ui.ctx().content_rect());
+                    let _ = app.dock_command(ui.ctx(), craft_behavior::dock::Action::float(panel, r));
+                    close = true;
+                }
+                // Multiple monitors: an OS window of its own, which can go on another screen. Where
+                // egui embeds viewports (the web), floating windows stay in the page.
+                if !ui.ctx().embed_viewports() {
+                    let windowed = app.in_panel_window(panel);
+                    if ui.button(if windowed { tr("Move Panel to Main Window") } else { tr("Move Panel to New Window") }).clicked() {
+                        let _ = crate::menus::invoke(app, &ui.ctx().clone(), "window.panelWindow", serde_json::json!({"panel": panel, "window": !windowed}));
                         close = true;
                     }
                 }
-                PanelKind::Composition | PanelKind::Viewer(_) => {
-                    for (label, cmd) in [
-                        ("New Viewer", "view.newViewer"),
-                        ("Composition Settings…", "app.compSettings"),
-                        ("View Options…", "view.layerControls"),
-                        ("Show Grid", "view.grid"),
-                        ("Title/Action Safe", "view.safeMargins"),
-                    ] {
-                        if ui.button(label).clicked() {
-                            let _ = crate::menus::invoke(app, &ui.ctx().clone(), cmd, serde_json::json!({}));
+                if !floating && ui.button(if app.ui.maximized == Some(panel) { tr("Restore Panel Size") } else { tr("Maximize Panel") }).clicked() {
+                    app.toggle_maximize(panel);
+                    close = true;
+                }
+                ui.separator();
+                match panel {
+                    PanelKind::Timeline => {
+                        for (label, id) in [
+                            ("Hide Shy Layers", "hideShy"),
+                            ("Enable Frame Blending", "frameBlending"),
+                            ("Enable Motion Blur", "motionBlur"),
+                            ("Draft 3D", "draft3d"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let _ = app.session.execute("comp.setSwitch", serde_json::json!({"switch": id}));
+                                close = true;
+                            }
+                        }
+                        if ui.button(tr("Composition Settings…")).clicked() {
+                            let _ = dialogs::open_comp_settings(app);
                             close = true;
                         }
                     }
+                    PanelKind::Composition | PanelKind::Viewer(_) => {
+                        for (label, cmd) in [
+                            ("New Viewer", "view.newViewer"),
+                            ("Composition Settings…", "app.compSettings"),
+                            ("View Options…", "view.layerControls"),
+                            ("Show Grid", "view.grid"),
+                            ("Title/Action Safe", "view.safeMargins"),
+                        ] {
+                            if ui.button(label).clicked() {
+                                let _ = crate::menus::invoke(app, &ui.ctx().clone(), cmd, serde_json::json!({}));
+                                close = true;
+                            }
+                        }
+                    }
+                    _ => {
+                        ui.label(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
+                    }
                 }
-                _ => {
-                    ui.label(egui::RichText::new(crate::i18n::label(app, "window.panel", panel.title())).weak());
-                }
-            }
+            });
         });
     });
     if close || crate::widgets::pressed_outside(ui.ctx(), &area.response) {
