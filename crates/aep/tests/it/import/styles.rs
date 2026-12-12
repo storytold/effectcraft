@@ -211,3 +211,29 @@ fn a_style_in_switch_state_3_arrives_on() {
     assert!(st.enabled);
     assert_eq!(v(st, "size"), s(6.0));
 }
+
+#[test]
+fn a_style_in_an_undocumented_switch_state_is_reported() {
+    // #4601 review: only states 0, 1, 2 and 3 are documented. Any other state stays a loss
+    // instead of guessing from its bits whether the style is drawn.
+    let mut bytes = fixture!("977-styles-all-params-changed.aep");
+    let (mut patched, mut at) = (0, 0);
+    let name = b"frameFX/enabled";
+    while let Some(i) = bytes[at..].windows(name.len()).position(|w| w == name).map(|i| at + i) {
+        let t = i + bytes[i..].windows(4).position(|w| w == b"tdsb").expect("tdsb");
+        if u32::from_be_bytes(bytes[t + 8..t + 12].try_into().unwrap()) == 1 {
+            bytes[t + 8..t + 12].copy_from_slice(&4u32.to_be_bytes());
+            patched += 1;
+        }
+        at = t + 12;
+    }
+    assert!(patched >= 1, "an applied Stroke switch group");
+    let mut p = Project::default();
+    let none = |_: &str| false;
+    let opts = effectcraft_aep::import::ImportOptions { allow_losses: true, ..effectcraft_aep::import::ImportOptions::new(&none) };
+    let r = effectcraft_aep::import::import(&mut p, &bytes, &opts).expect("import");
+    let (_, c) = comp(&p, &r, "C");
+    assert!(b(c).props.sub(GROUP).and_then(|g| g.sub("stroke")).is_none(), "no Stroke is invented");
+    let lost = r.report.losses.iter().filter(|l| l.category == effectcraft_aep::import::LossCategory::LayerStyles).flat_map(|l| l.details.iter());
+    assert!(lost.clone().any(|d| d.contains("switch state 4")), "{:?}", r.report.losses);
+}
