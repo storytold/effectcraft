@@ -300,6 +300,14 @@ mod tests {
         // (what the app's watcher does every two seconds)
         effectcraft_engine::lut_reload::check();
         settle(&mut harness, 255);
+        // The engine follows the LUT file for the whole process. Delete it and look now, under
+        // the lock, so no watcher sees it vanish (and moves the generation) in a later test.
+        // Frame jobs are detached: one still running could read the file and register it after
+        // this check, so wait for them first.
+        assert!(harness.state().frames.shutdown(std::time::Duration::from_secs(60)), "a frame job did not end");
+        drop(harness);
+        drop(dir);
+        effectcraft_engine::lut_reload::check();
     }
 
     /// #3539: a still re-saved at the same size and reloaded as changed on disk keeps the project
