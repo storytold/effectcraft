@@ -11,6 +11,9 @@ impl EffectcraftApp {
     /// Start the preview of a Preview panel shortcut (its range, play-from, rate, skip,
     /// resolution, loop, caching, full screen and include options).
     pub fn play_with(&mut self, now: f64, sc: effectcraft_engine::preview::PreviewShortcut) {
+        // A comp switch since the last tick (a control batch that opens it and plays) must be
+        // followed before this preview starts, or the next tick takes it for the old comp's.
+        self.sync_active_comp();
         let Some(c) = self.session.active_comp_arc() else { return };
         let preset = self.session.prefs.preview.get(sc).clone();
         let plan = effectcraft_engine::preview::plan(&preset, &c, self.session.time());
@@ -120,6 +123,13 @@ impl EffectcraftApp {
     }
 
     pub fn stop(&mut self) {
+        let active = self.session.active_comp_id();
+        self.stop_comp(active);
+    }
+
+    /// Stop the running preview and move `comp`'s current time according to its preset (`comp`
+    /// may already be inactive after a tab switch).
+    pub(super) fn stop_comp(&mut self, comp: Option<ItemId>) {
         let was = std::mem::replace(&mut self.playback.playing, false);
         self.audio = None;
         self.playback.caching = false;
@@ -130,15 +140,15 @@ impl EffectcraftApp {
         if let Some(m) = self.playback.restore_max.take() {
             self.ui.maximized = m;
         }
-        let Some(pl) = self.playback.plan else { return };
+        let (Some(pl), Some(cid)) = (self.playback.plan, comp) else { return };
         let move_time = self.session.prefs.preview.get(self.playback.shortcut).move_time_to_preview_time;
         if !move_time {
-            self.session.set_time(pl.origin);
+            self.session.set_time_of(cid, pl.origin);
         } else if let Some(f) = self.playback.audio_frame
-            && let Some(c) = self.session.active_comp()
+            && let Some(c) = self.session.project.comp(cid)
         {
             let t = c.frame_rate.tick_of(f);
-            self.session.set_time(t);
+            self.session.set_time_of(cid, t);
         }
     }
 

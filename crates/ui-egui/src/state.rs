@@ -825,6 +825,10 @@ pub struct UiState {
     pub align_to_selection: bool,
     /// Composition ▸ Preview ▸ Cache Frames When Idle.
     pub cache_when_idle: bool,
+    /// Settings ▸ Previews ▸ Only Cache Active Composition: non-urgent frames of inactive comps
+    /// are dropped and called off when switching tabs or playing; switching tabs keeps what is
+    /// already cached.
+    pub only_cache_active_comp: bool,
     /// Tracker panel ▸ Motion Source chosen without a tracker yet (layer id).
     #[serde(default)]
     pub tracker_source: Option<u64>,
@@ -907,6 +911,7 @@ impl Default for UiState {
             home_templates: false,
             align_to_selection: false,
             cache_when_idle: true,
+            only_cache_active_comp: true,
             tracker_source: None,
             layer_panel: None,
             layer_view: None,
