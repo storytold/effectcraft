@@ -114,6 +114,23 @@ impl Property {
         self.ui = ui;
         self
     }
+    /// The valid range of a percentage property After Effects caps (it stays a `Percent`, so it
+    /// keeps its % suffix): a Range Selector's Start and End 0–100 % and Offset ±100 % (only
+    /// with Units = Percentage: with Index they count characters, which the caller checks),
+    /// Line Anchor, a Repeater's Start / End Opacity, Wiggle Paths / Transform Correlation and
+    /// the camera, light and material percentages 0–100 %, Gradient Highlight Length ±100 %.
+    /// `None` for uncapped percentages (Scale, Roundness, Intensity, Blur Level…).
+    pub fn percent_range(&self) -> Option<(f64, f64)> {
+        if !matches!(self.ui, ParamUi::Percent) {
+            return None;
+        }
+        match self.match_id.as_str() {
+            "offset" | "highlightLength" => Some((-100.0, 100.0)),
+            "start" | "end" | "lineAnchor" | "startOpacity" | "endOpacity" | "correlation" | "irisRoundness" | "coneFeather" | "shadowDarkness"
+            | "lightTransmission" | "ambient" | "diffuse" | "specularIntensity" | "specularShininess" | "metal" => Some((0.0, 100.0)),
+            _ => None,
+        }
+    }
     pub fn spatial(mut self) -> Property {
         self.spatial = true;
         self
