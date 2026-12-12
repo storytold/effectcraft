@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use effectcraft_color::BlendMode;
 use effectcraft_effects::Buf;
-use effectcraft_project::{ItemId, Layer, Quality};
+use effectcraft_project::{ItemId, Layer, LayerSource, Quality};
 use effectcraft_raster::Image;
 use effectcraft_render::{EvalCtx, Renderer, styles};
 use effectcraft_time::Tick;
@@ -17,22 +17,59 @@ use effectcraft_time::Tick;
 use crate::context::{Enc, GpuImage};
 use crate::ops;
 
-/// The size [`render`] renders `comp_id` at, without rendering it.
+/// Full output dimensions for the YUV encoder, which only accepts whole frames.
 pub(crate) fn frame_size(r: &Renderer, comp_id: ItemId, t: Tick) -> Option<(u32, u32)> {
     let ctx = r.eval_ctx(comp_id, t)?;
     Some(effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale))
+}
+
+/// Only shrink the destination canvas. Renderer::placement already subtracts the
+/// ROI origin. Source effects, their sampling grids and layer cache keys stay intact.
+/// Decline scenes that require a full canvas, destination coordinates or a 3D camera.
+fn roi_size(r: &Renderer, ctx: &EvalCtx, full: (u32, u32)) -> Option<(u32, u32)> {
+    let [x, y, w, h] = r.opts.roi?;
+    if r.depth() != 0
+        || ![x, y, w, h, r.opts.scale].into_iter().all(f64::is_finite)
+        || r.opts.scale <= 0.0
+        || x < 0.0
+        || y < 0.0
+        || x + w > f64::from(ctx.comp.width)
+        || y + h > f64::from(ctx.comp.height)
+        || ctx.comp.has_3d()
+    {
+        return None;
+    }
+    let (left, top, width, height) = r.roi_offset()?;
+    // Independent rounding of origin and size can add a pixel at reduced scale.
+    if left + f64::from(width) > f64::from(full.0) || top + f64::from(height) > f64::from(full.1) {
+        return None;
+    }
+    for layer in r.visible_layers(ctx) {
+        if !matches!(layer.source, LayerSource::Footage { .. } | LayerSource::Solid { .. } | LayerSource::Text | LayerSource::Shape)
+            || layer.switches.adjustment
+            || (r.opts.motion_blur && ctx.comp.enable_motion_blur && layer.switches.motion_blur)
+            || layer.blend_mode != BlendMode::Normal
+            || layer.preserve_transparency
+            || layer.track_matte.is_some()
+            || r.quality(layer) == Quality::Wireframe
+            || styles::active(ctx, layer)
+        {
+            return None;
+        }
+    }
+    Some((width, height))
 }
 
 /// Render a comp frame into a GPU image (the canvas in the output space, as
 /// `Renderer::comp_frame_cpu` returns it). `None` when something cannot run here (the caller
 /// renders on the CPU instead).
 pub(crate) fn render<'g>(e: &mut Enc<'g>, r: &Renderer, comp_id: ItemId, t: Tick) -> Option<GpuImage> {
-    // Region-of-interest frames are cropped on the CPU path.
-    if r.opts.roi.is_some() {
+    if r.opts.roi.is_some() && (cfg!(target_arch = "wasm32") || e.g.deferred.is_some()) {
         return None;
     }
     let ctx = r.eval_ctx(comp_id, t)?;
-    let (w, h) = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
+    let full = effectcraft_render::frame_size(ctx.comp.width, ctx.comp.height, r.opts.scale);
+    let (w, h) = if r.opts.roi.is_some() { roi_size(r, &ctx, full)? } else { full };
     if r.depth() > 16 || !e.g.fits(w, h) {
         return None;
     }
@@ -301,12 +338,28 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     if !layer.switches.effects
         || layer.effects().is_none_or(|f| f.children.is_empty())
         || styles::active(ctx, layer)
-        || layer.preserve_transparency
-        || r.track_matte(ctx, layer).is_some()
         // Unchanged since the last frame: the cached result uploads once (the usual path).
         || r.layer_is_static(ctx, layer)
     {
         return None;
+    }
+    // Keep animated effects on the device through isolation, matte / Preserve Transparency
+    // and blend. Leave CPU stacks, profiling and unavailable accelerators on the old path.
+    let isolated = layer.preserve_transparency || r.track_matte(ctx, layer).is_some();
+    if isolated {
+        if r.profile.is_some() {
+            return None;
+        }
+        let accel = r.active_accel()?;
+        let mut enabled = layer.effects()?.groups().filter(|g| g.enabled).peekable();
+        enabled.peek()?;
+        for group in enabled {
+            let effectcraft_project::GroupKind::Effect { effect } = &group.kind else { return None };
+            let spec = effectcraft_effects::find(effect)?;
+            if !spec.gpu || !accel.supports_effect(spec.id) || spec.id == "ec.channel.cccomposite" {
+                return None;
+            }
+        }
     }
     // Share the footage picture with all layers that use the same frame and colour conversion.
     // For other inputs use the cached layer buffer.
@@ -330,8 +383,13 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     let pipe = r.pipe();
     // `layer_input` is in effect space: run the stack there, then back to layer space.
     let mut fx = crate::effects::GpuFx::new(e, src, offset, scale, pipe.levels);
+    if isolated {
+        fx.require_resident();
+    }
     let origin = r.run_layer_effects_on(ctx, layer, &mut fx);
-    let Some((mut img, mut offset, scale)) = fx.finish() else { return Some(None) };
+    let Some((mut img, mut offset, scale)) = fx.finish() else {
+        return if isolated && e.g.check_health().is_ok() { None } else { Some(None) };
+    };
     offset = [offset[0] - origin[0] * scale, offset[1] - origin[1] * scale];
     if img.width == 0 || img.height == 0 {
         return Some(Some(()));
@@ -341,7 +399,16 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
     }
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: img.width, height: img.height, data: Vec::new() }, offset, scale };
-    Some(place_src(e, r, ctx, layer, &shape, img, canvas, layer.blend_mode, opacity, pipe.levels).map(|c| *canvas = c))
+    #[cfg(test)]
+    if isolated {
+        ISOLATED_DRAWS.with(|count| count.set(count.get() + 1));
+    }
+    Some(composite_src(e, r, ctx, layer, &shape, img, canvas, opacity))
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static ISOLATED_DRAWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Shared footage pictures ([`picture`]); tests turn it off to compare.
