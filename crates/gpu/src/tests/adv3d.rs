@@ -296,6 +296,50 @@ fn gpu_matches_cpu_with_receivers_far_off_the_shadow_maps() {
 }
 
 #[test]
+fn gpu_masked_surfaces_cover_fully_where_they_pass_the_cutoff() {
+    // Every material in mask mode with alpha 0.6 at the default cutoff of 0.5: each sample is
+    // either fully covered or empty, as on the CPU.
+    let Some(g) = gpu() else { return };
+    let (p, cid) = scene_project();
+    let mut s = scene(&p, cid);
+    for m in &mut s.materials {
+        (m.alpha_mode, m.base[3], m.opacity, m.shadows_only) = (1, 0.6, 1.0, false);
+    }
+    let gt = g.raster_3d(&s).expect("gpu raster");
+    assert!(gt.color.iter().all(|c| c[3] < 1e-3 || c[3] > 0.999), "masked samples are opaque or empty");
+    assert!(gt.color.iter().filter(|c| c[3] > 0.999).count() > gt.color.len() / 10);
+    compare(&s, &g);
+    // At half layer opacity the cutoff still tests the material's alpha alone (0.6 passes
+    // 0.5, while 0.6 times 0.5 would not), so the same samples stay covered. The scene is
+    // built again so that the half-opacity triangles go to the sorted transparent pass.
+    let mut p = p;
+    for l in &mut p.comp_mut(cid).unwrap().layers {
+        if let Some(o) = l.props.prop_mut("transform/opacity") {
+            o.value = Value::Scalar(50.0);
+        }
+    }
+    let mut s = scene(&p, cid);
+    for m in &mut s.materials {
+        (m.alpha_mode, m.base[3], m.shadows_only) = (1, 0.6, false);
+    }
+    assert!(s.materials.iter().all(|m| (m.opacity - 0.5).abs() < 1e-6) && s.opaque_count == 0);
+    let half = g.raster_3d(&s).expect("gpu raster");
+    assert_eq!(
+        half.color.iter().filter(|c| c[3] > 0.25).count(),
+        gt.color.iter().filter(|c| c[3] > 0.999).count(),
+        "half layer opacity keeps every sample that passed the cutoff"
+    );
+    compare(&s, &g);
+    // Material alpha 0.4 fails the cutoff at half layer opacity too, so nothing draws.
+    for m in &mut s.materials {
+        m.base[3] = 0.4;
+    }
+    let below = g.raster_3d(&s).expect("gpu raster");
+    assert!(below.color.iter().all(|c| c[3] < 1e-3), "half layer opacity discards samples below the cutoff");
+    compare(&s, &g);
+}
+
+#[test]
 fn gpu_matches_cpu_wide_penumbrae() {
     // Both lights cast with wide Shadow Diffusion. Penumbrae cover much of the frame, so a
     // backend drift in the PCF (jitter hash, tap grid, receiver-plane compare) would hide
