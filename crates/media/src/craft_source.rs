@@ -5350,14 +5350,14 @@ mod tests {
             assert!(warning.starts_with("mixed.ts: "), "{name}: {warning}");
             assert!(warning.contains(left_out), "{name}: {warning}");
         }
-        // A stream with nothing left out has nothing to say, and opening a file to play it is
-        // not an import: it warns nothing, then or ever.
+        // A file that plays whole leaves no note, nor does it take the one a source opened to play
+        // on the same thread left.
         let to_play = generated_ts(&[(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])]);
         let _ = crate::stream::open_bytes("x.ts", to_play.into()).unwrap();
         let clean = generated_ts(&[(Codec::H264, &picture[..]), (Codec::AacAdts, &sound[..])]);
         let (footage, warning) = crate::probe::probe_bytes_noting("clean.ts", clean.into()).unwrap();
-        assert!((footage.has_video && footage.has_audio), "both streams play");
-        assert!(warning.is_none(), "nothing left out, nothing warned: {warning:?}");
+        assert!(footage.has_video && footage.has_audio, "both streams play");
+        assert_eq!(warning, None, "nothing left out");
         for (codec, frames, name) in [(Codec::Opus { channels: 2 }, &opus[..], "Opus"), (Codec::Mpeg4Part2, &part2[..], "MPEG-4 Part 2")] {
             let refused = crate::probe::probe_bytes("alone.ts", generated_ts(&[(codec, frames)]).into());
             assert!(matches!(&refused, Err(crate::MediaError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");

@@ -58,31 +58,23 @@ fn side_file_reader(model: &Path) -> impl Fn(&str) -> Option<Vec<u8>> + use<> {
 }
 
 thread_local! {
-    /// What the file a noting probe is reading left out of itself (see [`collect_left_out`]).
+    /// What the last file opened on this thread left out of itself (see [`note_left_out`]).
     static LEFT_OUT: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
-    /// Whether a noting probe is running on this thread and collects notes. Only it writes
-    /// [`LEFT_OUT`], so a note belongs to the file being probed: never to another file opened
-    /// on the same thread, never to opening a source to play it.
-    static COLLECTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Note that this import leaves something out of the file it is reading — a 3D model's textures
-/// over the limits, a movie's streams nothing can play — in plain words that name the file.
-/// A [`probe_noting`] or [`probe_bytes_noting`] running on this thread returns the note and the
-/// import shows it to the user; outside one, nothing collects it.
+/// Note what a file being read leaves out of itself (a 3D model's textures over the limits, a
+/// movie's streams nothing can play), in plain words that name the file. The [`probe_noting`] or
+/// [`probe_bytes_noting`] reading the file returns it, and the import shows it to the user.
 pub(crate) fn note_left_out(note: String) {
-    if COLLECTING.with(|on| on.get()) {
-        LEFT_OUT.with(|n| *n.borrow_mut() = Some(note));
-    }
+    LEFT_OUT.with(|n| *n.borrow_mut() = Some(note));
 }
 
-/// Run `probe`, and return the file's own note with its footage (see [`note_left_out`]).
-fn collect_left_out<T>(probe: impl FnOnce() -> Result<T>) -> Result<(T, Option<String>)> {
-    COLLECTING.with(|on| on.set(true));
-    let r = probe();
-    let note = LEFT_OUT.with(|n| n.borrow_mut().take());
-    COLLECTING.with(|on| on.set(false));
-    r.map(|t| (t, note))
+/// Run `probe` and return the note it leaves with its footage. A note left before it, by a source
+/// opened to play on this thread, is another file's and is dropped first.
+fn collect_left_out(probe: impl FnOnce() -> Result<Footage>) -> Result<(Footage, Option<String>)> {
+    LEFT_OUT.with(|n| n.borrow_mut().take());
+    let footage = probe()?;
+    Ok((footage, LEFT_OUT.with(|n| n.borrow_mut().take())))
 }
 
 /// [`probe`], and what the import left out of the file (a 3D model's textures over the limits,

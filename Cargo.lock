@@ -2630,8 +2630,6 @@ dependencies = [
  "chrono",
  "craft-doc",
  "craft-docpath",
- "craft-media",
- "craft-video",
  "effectcraft-aep",
  "effectcraft-color",
  "effectcraft-effects",

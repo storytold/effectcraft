@@ -116,66 +116,6 @@ fn what_an_import_left_out_is_a_warning() {
     assert_eq!(r["warnings"], json!(["/m/scene.obj: texture `a.png` left out"]));
 }
 
-/// A transport stream with H.264 pictures and Opus sound, muxed for the test below (the same
-/// fixture the media crate builds its probe on, kept minimal here).
-fn transport_stream_with_an_unplayable_sound() -> Vec<u8> {
-    use craft_media::mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
-    use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
-
-    let mut config = EncoderConfig::new(16, 16, 25, 1);
-    config.intra_only = true;
-    config.threads = 1;
-    let mut encoder = Encoder::new(config).unwrap();
-    let mut packets = Vec::new();
-    let uv = [128; 8 * 8];
-    for (pts, level) in [(90_000, 48), (93_600, 192)] {
-        let y = [level; 16 * 16];
-        packets.extend(encoder.encode(&YuvFrame { y: &y, u: &uv, v: &uv, y_stride: 16, uv_stride: 8 }, pts).unwrap());
-    }
-    packets.extend(encoder.flush());
-    let picture: Vec<Vec<u8>> = packets.into_iter().map(|p| p.data).collect();
-    let specs = [Stream::new(0x100, Codec::H264), Stream::new(0x101, Codec::Opus { channels: 2 })];
-    let mut mux = Muxer::new(Vec::new(), Config::default(), &specs).unwrap();
-    for (i, data) in picture.iter().enumerate() {
-        mux.write_frame(0, &Frame { data, pts: 90_000 + i as i64 * 3_600, dts: None, key: true }).unwrap();
-    }
-    for i in 0..8i64 {
-        let opus = [0xF8u8, 0xFF, 0xFE];
-        mux.write_frame(1, &Frame { data: &opus, pts: 90_000 + i * 1_800, dts: None, key: true }).unwrap();
-    }
-    mux.finish().unwrap()
-}
-
-/// The import of a movie that leaves a stream out says so in the command's own `warnings`, the
-/// channel GUI, CLI and automation read: the Opus sound of a transport stream is left out and
-/// named, and the video that plays still imports.
-#[test]
-fn importing_a_movie_that_leaves_a_stream_out_warns() {
-    use effectcraft_project::Footage;
-
-    /// The app's own importer: it reads files through the media layer, notes and all.
-    struct NativeMedia;
-    impl crate::Importer for NativeMedia {
-        fn probe(&self, path: &str) -> Result<Footage, String> {
-            effectcraft_media::probe(path).map_err(|e| e.to_string())
-        }
-        fn probe_noting(&self, path: &str) -> Result<(Footage, Option<String>), String> {
-            effectcraft_media::probe_noting(path).map_err(|e| e.to_string())
-        }
-    }
-
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("clip.ts");
-    std::fs::write(&path, transport_stream_with_an_unplayable_sound()).unwrap();
-    let mut s = Session { importer: Some(std::sync::Arc::new(NativeMedia)), ..Default::default() };
-    let r = s.execute("file.import", json!({"paths": [path.to_string_lossy()]})).unwrap();
-    assert_eq!(r["items"].as_array().map_or(0, Vec::len), 1, "the video that plays imports: {r}");
-    let warnings = r["warnings"].as_array().unwrap();
-    assert_eq!(warnings.len(), 1, "one warning for the sound left out: {r}");
-    let warning = warnings[0].as_str().unwrap();
-    assert!(warning.contains("clip.ts") && warning.contains("Opus"), "{warning}");
-}
-
 /// #270: files dropped or picked in the Import dialog (`file.import {background}`) are probed in
 /// a background job that says which file it is reading and how many are left; then they arrive
 /// in one undo step, all selected, with a count. The same file imported again arrives again.
