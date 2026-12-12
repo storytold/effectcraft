@@ -1115,9 +1115,21 @@ impl<'a> Cx<'a> {
                 s.push_str(&format!("  Frame {} ({:.3} s): rendered in {:.1} ms\n", f0 + i as i64, t.seconds(), secs * 1000.0));
             }
         }
-        let mut f = self.create(&path).ok()?;
-        std::io::Write::write_all(&mut f, s.as_bytes()).ok()?;
-        f.finish().ok()?;
+        let mut f = match self.create(&path) {
+            Ok(f) => f,
+            Err(e) => {
+                log::warn!(target: "effectcraft_export", "render log {}: create failed: {e}", path);
+                return None;
+            }
+        };
+        if let Err(e) = std::io::Write::write_all(&mut f, s.as_bytes()) {
+            log::warn!(target: "effectcraft_export", "render log {}: write failed: {e}", path);
+            return None;
+        }
+        if let Err(e) = f.finish() {
+            log::warn!(target: "effectcraft_export", "render log {}: finish failed: {e}", path);
+            return None;
+        }
         Some(path)
     }
 }
