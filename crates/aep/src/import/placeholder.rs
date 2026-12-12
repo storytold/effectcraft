@@ -12,8 +12,9 @@
 //! arbitrary data are not kept (reported when they hold something).
 //!
 //! A kept third-party effect is reported as a loss, once per match name. A pseudo effect (the
-//! expression controls a rig defines) renders nothing in After Effects either, so keeping it
-//! loses nothing and it is not reported.
+//! expression controls a rig defines) renders nothing in After Effects either, so keeping it is
+//! no loss while its controls stay addressable; one that cannot be addressed as After Effects
+//! addressed it (a twirl-down group's index, a match name) is a control-reference fidelity loss.
 //!
 //! The parameters placeholders walk, kept or not, and their popup items (by name length) are
 //! bounded per import ([`MAX_COST`]): definitions can be shared by many instances, so a small file
