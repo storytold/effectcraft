@@ -157,6 +157,39 @@ fn spi_files_parse() {
 }
 
 #[test]
+fn combined_cube_uses_the_last_input_range_for_both_stages() {
+    // EffectCraft has one input domain. With the wider range last, the identity
+    // shaper halves the input and the red/blue swap halves it again.
+    let curve = "LUT_1D_INPUT_RANGE 0 1";
+    let grid = "LUT_3D_INPUT_RANGE 0 2";
+    for (first, last, expected) in [(curve, grid, [0.25, 0.125, 0.0625]), (grid, curve, [1.0, 0.5, 0.25])] {
+        let mut text = format!("LUT_1D_SIZE 2\nLUT_3D_SIZE 2\n{first}\n{last}\n0 0 0\n1 1 1\n");
+        for [r, g, b] in identity_lattice(2, |c| c) {
+            text += &format!("{b} {g} {r}\n");
+        }
+        let file = parse_file(&text, "cube").unwrap();
+        assert_eq!(file.apply([0.25, 0.5, 1.0], 1, false, ""), expected, "{last}");
+    }
+}
+
+#[test]
+fn three_dl_declared_depth_overrides_the_node_peak() {
+    // The same 10-bit peak means white without a header and about a quarter
+    // of full scale in a 12-bit file. Blue changes fastest on disk.
+    let mut rows = String::new();
+    for r in [0, 512, 1023] {
+        for g in [0, 512, 1023] {
+            for b in [0, 512, 1023] {
+                rows += &format!("{r} {g} {b}\n");
+            }
+        }
+    }
+    let sample = |text: &str| parse_file(text, "3dl").unwrap().apply([0.0, 0.5, 1.0], 1, false, "");
+    assert_eq!(sample(&rows), [0.0, 512.0 / 1023.0, 1.0]);
+    assert_eq!(sample(&format!("Mesh 1 12\n{rows}")), [0.0, 512.0 / 4095.0, 1023.0 / 4095.0]);
+}
+
+#[test]
 fn lut_files_parse_and_interpolate() {
     // .cube with a non-linear lattice: trilinear between lattice points.
     let f = |c: [f32; 3]| [c[0] * c[0], c[1], 1.0 - c[2]];
