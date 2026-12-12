@@ -13,11 +13,11 @@ use std::cell::Cell;
 
 use effectcraft_engine::Session;
 use effectcraft_engine::config::ConfigStore;
-use effectcraft_engine::project::Project;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
 
 use crate::files::STORE;
+use crate::session_restore;
 use crate::store::{SNAPSHOT, SNAPSHOT_META, SnapshotMeta, WebConfig};
 
 #[wasm_bindgen(module = "/js/host.js")]
@@ -207,26 +207,18 @@ pub fn snapshot(s: &Session, now: f64, min_secs: f64) {
 
 /// Reopen the last visit's project and editor state. Returns whether there was one.
 pub fn restore(s: &mut Session) -> bool {
-    let c = config();
-    let (Some(json), Some(meta)) = (c.read(SNAPSHOT), c.read(SNAPSHOT_META)) else { return false };
-    let meta: SnapshotMeta = serde_json::from_str(&meta).unwrap_or_default();
-    let p = match Project::from_json(&json) {
-        Ok(p) => p,
+    // The frame loop has not set the language yet: translate into the one Settings selects.
+    let translate = effectcraft_ui_egui::i18n::notice_translator(s);
+    let restored = match session_restore::restore(s, &config(), &translate) {
+        Ok(Some(restored)) => restored,
+        Ok(None) => return false,
         Err(e) => {
             log::warn!("restoring the last session: {e}");
             return false;
         }
     };
-    s.replace_project(p, meta.path.clone());
-    if let Some(st) = meta.state.and_then(|v| serde_json::from_value(v).ok()) {
-        s.state = st;
-    }
-    if meta.dirty {
-        // Unsaved changes stay unsaved.
-        s.mark_unsaved();
-    }
-    SNAP.with(|c| c.set((s.revision, 0.0)));
-    log::info!("restored the last session ({})", meta.path.as_deref().unwrap_or("untitled"));
+    SNAP.with(|c| c.set((restored.stored_revision(s.revision), 0.0)));
+    log::info!("restored the last session ({})", s.path.as_deref().unwrap_or("untitled"));
     true
 }
 

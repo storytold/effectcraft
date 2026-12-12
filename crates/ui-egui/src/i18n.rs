@@ -43,7 +43,12 @@ const CATALOG_CODES: [&str; 14] = ["cs", "de", "es", "fr", "pl", "pt-br", "sv", 
 /// The active interface language: the stored preference when it names a catalog, otherwise `en`
 /// (English is the source of every label and needs no lookup).
 pub(crate) fn language(app: &EffectcraftApp) -> &'static str {
-    match app.session.prefs.general.language.as_str() {
+    stored_language(&app.session.prefs.general.language)
+}
+
+/// [`language`] for the stored preference itself.
+fn stored_language(stored: &str) -> &'static str {
+    match stored {
         "system" => system_language(),
         stored => code(stored),
     }
@@ -58,6 +63,16 @@ pub(crate) fn resolve_language(stored: &str, is_web: bool) -> &'static str {
         return "en";
     }
     CATALOG_CODES.iter().copied().find(|c| *c == stored).unwrap_or("en")
+}
+
+/// A translator for notices a session queues before the app exists (the browser's session restore
+/// runs before the first frame, when the frame loop has not set the language yet). It translates
+/// into the language Settings selects in `session`, so the notice reads like the window that
+/// shows it. `text` is the English source with a `{}` for each value; the values are inserted
+/// unchanged.
+pub fn notice_translator(session: &effectcraft_engine::Session) -> impl Fn(&str, &[&dyn std::fmt::Display]) -> String + use<> {
+    let language = stored_language(&session.prefs.general.language);
+    move |text, args| ui::tr_args_in(language, text, args)
 }
 
 /// `stored` as the language to show: a catalog's code, otherwise `en`.
@@ -8995,6 +9010,21 @@ mod tests {
         app.session.execute("prefs.set", json!({"key":"general.language", "value":"en"})).unwrap();
         assert_eq!(label(&app, "", "Composition"), "Composition");
     }
+
+    /// A notice queued before the first frame (the browser's session restore) is translated into
+    /// the language the session's Settings select, not the frame loop's still-unset one, and the
+    /// value it carries is inserted unchanged.
+    #[test]
+    fn a_notice_before_the_first_frame_follows_the_session_language() {
+        let mut session = effectcraft_engine::Session::default();
+        session.execute("prefs.set", json!({"key": "general.language", "value": "fr"})).unwrap();
+        assert_eq!(ui::current(), "en");
+        let translate = notice_translator(&session);
+        assert_eq!(translate("3:2 Pulldown: {}", &[&"Edit ▸ A layer"]), "Pulldown 3:2\u{a0}: Edit ▸ A layer");
+        session.execute("prefs.set", json!({"key": "general.language", "value": "en"})).unwrap();
+        assert_eq!(notice_translator(&session)("3:2 Pulldown: {}", &[&"Edit ▸ A layer"]), "3:2 Pulldown: Edit ▸ A layer");
+    }
+
     /// Every catalog names the platform's file manager: the engine substitutes it for "Finder"
     /// before the label reaches the catalog, so the macOS row alone leaves Windows and Linux in
     /// English (#1450).
