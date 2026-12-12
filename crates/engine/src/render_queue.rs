@@ -208,6 +208,9 @@ pub struct JobShared {
     pub cancel: AtomicBool,
     pub state: Mutex<JobState>,
     pub updates: Mutex<Vec<ItemUpdate>>,
+    /// The expression failures each item hit while rendering (queue item id, failures; only items
+    /// with some). `poll_render` hands them to [`Session::render_expression_errors`].
+    expr_errors: Mutex<Vec<(u64, Vec<crate::cmd::expr_tools::ExprError>)>>,
     /// A waiting control request retains its own items across requeue/removal/project edits.
     reply: Mutex<Option<RenderReply>>,
 }
@@ -460,6 +463,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
         // first module's file is the item's output.
         let mut r: Result<ExportResult, String> = Err("no output module".into());
         let renderer = Mutex::new(None);
+        // A failing expression renders as its property's value, so the render itself can't say
+        // it failed: the host notes each failure on the way (#3459).
+        let recorder = w.expr.as_deref().map(crate::cmd::expr_tools::ExprRecorder::new);
         for (mi, (mitem, path)) in modules.iter().enumerate() {
             let output_start = web_time::Instant::now();
             let name = w.project.item(mitem.comp).map(|i| i.name.clone()).unwrap_or_default();
@@ -480,7 +486,7 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
             let job = ExportJob {
                 project: &w.project,
                 footage: w.footage.as_ref(),
-                expr: w.expr.as_deref(),
+                expr: recorder.as_ref().map(|r| r as &dyn ExprHost),
                 accel: w.accel.as_deref(),
                 item: mitem,
                 path,
@@ -518,6 +524,9 @@ async fn run_work(w: Work, shared: &JobShared, notify: &mut dyn FnMut(&JobShared
                     break;
                 }
             }
+        }
+        if let Some(found) = recorder.map(|r| r.take()).filter(|f| !f.is_empty()) {
+            lock(&shared.expr_errors).push((item.id, found));
         }
         let seconds = t1.elapsed().as_secs_f64();
         let up = match r {
@@ -642,6 +651,14 @@ impl Session {
         self.render_job.as_ref().is_some_and(|j| !j.is_finished())
     }
 
+    /// The failing expressions each item of the last finished render hit on any frame it
+    /// rendered, in any comp it rendered (queue item id, failures; items with none are left out).
+    /// Each property is listed once, and the render still succeeds: a failing expression falls
+    /// back to the property's value (#3459).
+    pub fn render_expression_errors(&self) -> &[(u64, Vec<crate::cmd::expr_tools::ExprError>)] {
+        &self.render_expr_errors
+    }
+
     /// Live job progress.
     pub fn render_progress(&self) -> Option<JobState> {
         self.render_job.as_ref().map(|j| j.shared.snapshot())
@@ -708,6 +725,7 @@ impl Session {
         if self.is_rendering() {
             return Err("a render is already in progress".into());
         }
+        self.render_expr_errors.clear();
         self.poll_render();
         let exporter = self.exporter.clone().ok_or("export is not available in this build")?;
         let formats = exporter.formats();
@@ -924,6 +942,7 @@ impl Session {
                 self.events.push(Event::Frontend { command: "renderQueue.notify".into(), params: serde_json::json!({"message": msg, "error": failed > 0}) });
             }
             self.events.push(Event::Toast { message: msg, error: failed > 0 });
+            self.render_expr_errors = std::mem::take(&mut *lock(&job.shared.expr_errors));
             completed = Some(job.shared);
         }
         for (id, path) in post {
