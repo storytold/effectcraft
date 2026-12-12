@@ -687,7 +687,7 @@ fn paste_svg(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn split(s: &mut Session, p: &Value) -> Result<Value> {
     let (cid, ids) = layers_p(s, p)?;
-    let t = s.time();
+    let t = s.time_of(cid);
     // Settings ▸ General ▸ Create Split Layers Above Original Layer.
     let above = s.prefs.general.create_split_layers_above;
     let new = s.edit("Split Layer", None, |proj, st| {

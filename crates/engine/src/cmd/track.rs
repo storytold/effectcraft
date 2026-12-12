@@ -384,7 +384,7 @@ fn set_point(s: &mut Session, p: &V) -> Result<V> {
     let n = p.get("point").and_then(V::as_u64).unwrap_or(1).max(1) as usize;
     let comp = s.project.comp(cid).ok_or(EngineError::NoComp)?;
     let layer = comp.layer(lid).ok_or(EngineError::NoComp)?;
-    let t = f_p(p, "time").map(Tick::from_seconds_f64).map(|t| comp.frame_rate.snap_nearest(t)).unwrap_or_else(|| s.time());
+    let t = f_p(p, "time").map(Tick::from_seconds_f64).map(|t| comp.frame_rate.snap_nearest(t)).unwrap_or_else(|| s.time_of(cid));
     let lt = layer.layer_time(t);
     let merge = super::merge_p(p).map(str::to_string);
     s.edit("Move Track Point", merge.as_deref(), |proj, _| {
