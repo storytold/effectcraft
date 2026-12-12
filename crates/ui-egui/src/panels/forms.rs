@@ -1028,7 +1028,13 @@ fn form_grid(ui: &mut egui::Ui, f: &mut Form, regs: &mut Vec<(String, egui::Rect
                     .inner
                     .rect
                 }
-                FieldKind::Bool(b) => crate::widgets::labelled_checkbox(ui, b, "").rect,
+                FieldKind::Bool(b) => {
+                    // the label is drawn in the left column, so a screen reader finds no name on
+                    // the box itself
+                    let r = crate::widgets::labelled_checkbox(ui, b, "");
+                    crate::a11y::check_box(&r, tr(&fl.label), *b, true);
+                    r.rect
+                }
                 FieldKind::Choice { options, sel } => {
                     let cur = options.get(*sel).map(|o| o.0.clone()).unwrap_or_default();
                     // The column keeps its width: a long choice (a GPU adapter's name) ends in an
@@ -1746,6 +1752,17 @@ mod tests {
         let drawn: Vec<&str> = app.auto.elements.iter().map(|e| e.id.as_str()).collect();
         let prof = drawn.iter().position(|id| *id == "form.field.colorProfile").unwrap();
         assert_eq!(drawn.get(prof + 1).copied(), Some("form.field.toneMapHdr"), "the checkbox is not right after Assign Profile: {drawn:?}");
+        // A screen reader gets the label as the checkbox's name.
+        ctx.enable_accesskit();
+        let out = ctx.run_ui(Default::default(), |ui| {
+            app.auto.begin_frame();
+            crate::panels::dialogs::show(&mut app, ui.ctx());
+        });
+        let tree = out.platform_output.accesskit_update.expect("a frame drawn with the accessibility tree on");
+        let want = crate::i18n::tr("Tone Map HDR to SDR");
+        let names: Vec<&str> =
+            tree.nodes.iter().filter(|(_, n)| n.role() == egui::accesskit::Role::CheckBox).map(|(_, n)| n.label().unwrap_or_default()).collect();
+        assert!(names.contains(&want), "the form checkbox is not named by its label: {names:?}");
 
         // Moving the selection away hides it and back restores the value edited in the dialog.
         let at = app.dialog_state.form.fields.iter().position(|f| f.key == "toneMapHdr").unwrap();
