@@ -1256,6 +1256,23 @@ fn interface_language_is_validated_persisted_and_backward_compatible() {
     assert_eq!(Prefs::from_json(r#"{"general":{"language":"en"}}"#).general.language, "en", "a chosen language stays");
 }
 
+/// Hebrew is stored as `he` rather than a locale or legacy tag, and persists like every other catalog.
+#[test]
+fn hebrew_interface_language_is_validated_and_persisted() {
+    let store = Arc::new(MemoryConfig::default());
+    let mut s = Session { config: Some(store.clone()), ..Default::default() };
+    assert!(crate::prefs::LANGUAGES.contains(&("עברית", "he")));
+    for value in ["he-IL", "he_IL", "HE", "iw"] {
+        assert!(s.execute("prefs.set", json!({"key": "general.language", "value": value})).is_err(), "{value}");
+    }
+    s.execute("prefs.set", json!({"key": "general.language", "value": "he"})).unwrap();
+    assert_eq!(s.execute("prefs.get", json!({"key": "general.language"})).unwrap(), json!("he"));
+    let mut he = Session { config: Some(store), ..Default::default() };
+    he.load_settings();
+    assert_eq!(he.prefs.general.language, "he");
+    assert_eq!(Prefs::from_json(r#"{"general":{"language":"he"}}"#).general.language, "he");
+}
+
 #[test]
 fn unicode_label_colors_fall_back_without_panicking() {
     use effectcraft_color::Label;
