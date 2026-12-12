@@ -1400,15 +1400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "craft-cms"
-version = "0.1.0"
-source = "git+https://github.com/storytold/craft-libs?rev=842aedc3b7fdd1500d095ba4fd62a7b60e8b04da#842aedc3b7fdd1500d095ba4fd62a7b60e8b04da"
-dependencies = [
- "md-5",
- "rayon",
-]
-
-[[package]]
 name = "craft-codepage"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=842aedc3b7fdd1500d095ba4fd62a7b60e8b04da#842aedc3b7fdd1500d095ba4fd62a7b60e8b04da"
@@ -1426,7 +1417,7 @@ name = "craft-color-transform"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=51ae85bca957f42456c7759bb5f61da2787aabb4#51ae85bca957f42456c7759bb5f61da2787aabb4"
 dependencies = [
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=51ae85bca957f42456c7759bb5f61da2787aabb4)",
+ "craft-cms",
  "craft-color",
  "serde",
 ]
@@ -2554,7 +2545,7 @@ name = "effectcraft-aep"
 version = "0.26.0"
 dependencies = [
  "craft-aep",
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=842aedc3b7fdd1500d095ba4fd62a7b60e8b04da)",
+ "craft-cms",
  "craft-mime",
  "effectcraft-color",
  "effectcraft-effects",
@@ -2618,7 +2609,7 @@ name = "effectcraft-effects"
 version = "0.26.0"
 dependencies = [
  "chrono",
- "craft-cms 0.1.0 (git+https://github.com/storytold/craft-libs?rev=842aedc3b7fdd1500d095ba4fd62a7b60e8b04da)",
+ "craft-cms",
  "effectcraft-color",
  "effectcraft-geom",
  "effectcraft-keyframe",
