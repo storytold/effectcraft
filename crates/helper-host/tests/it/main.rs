@@ -6,7 +6,7 @@
 mod video;
 
 use std::io::Write;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginImage, PluginManifest, PluginParam, PluginParamKind, PluginParams, plugin};
@@ -198,9 +198,12 @@ fn run_checks() -> bool {
         Ok(e) => e,
         Err(e) => return check("current exe", false, e),
     };
+    // Run with a fresh logger: the video protocol's timeout check installs its own logger.
+    let warning = std::process::Command::new(&exe).arg(WARN_CHECK_ARG).status();
+    let warning_ok = check("helper stderr appears with the CLI's default warn filter", warning.as_ref().is_ok_and(|s| s.success()), &warning);
     let state = std::env::temp_dir().join(format!("ec-fake-helper-state-{}", std::process::id()));
     effectcraft_helper_host::blocklist::set_state_dir(state.clone());
-    let mut all = true;
+    let mut all = warning_ok;
 
     // Discovery + describe.
     let r = effectcraft_helper_host::scan_paths(std::slice::from_ref(&exe), false);
@@ -310,6 +313,43 @@ fn run_checks() -> bool {
     all
 }
 
+const WARN_CHECK_ARG: &str = "--helper-stderr-warning-test";
+const STARTUP_WARNING: &str = "fake helper diagnostic on stderr";
+static SEEN_WARNING: OnceLock<mpsc::Sender<()>> = OnceLock::new();
+
+struct WarningLogger;
+
+impl log::Log for WarningLogger {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.level() <= log::Level::Warn
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata())
+            && record.args().to_string().contains(STARTUP_WARNING)
+            && let Some(tx) = SEEN_WARNING.get()
+        {
+            let _ = tx.send(());
+        }
+    }
+
+    fn flush(&self) {}
+}
+
+fn helper_warning_visible() -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
+    let (tx, rx) = mpsc::channel();
+    if SEEN_WARNING.set(tx).is_err() || log::set_logger(&WarningLogger).is_err() {
+        return false;
+    }
+    log::set_max_level(log::LevelFilter::Warn);
+    let listed = effectcraft_helper_host::scan_paths(&[exe], false);
+    let running = listed["loaded"].as_array().is_some_and(|effects| !effects.is_empty());
+    let seen = rx.recv_timeout(Duration::from_secs(3)).is_ok();
+    effectcraft_helper_host::stop_all();
+    running && seen
+}
+
 /// The one test this binary reports to test runners.
 const TEST_NAME: &str = "helper_protocol";
 
@@ -323,8 +363,15 @@ fn main() {
             }
             return;
         }
+        eprintln!("{STARTUP_WARNING}");
         if let Err(e) = serve(&mut FakeProvider) {
             eprintln!("fake helper: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.iter().any(|a| a == WARN_CHECK_ARG) {
+        if !helper_warning_visible() {
             std::process::exit(1);
         }
         return;
