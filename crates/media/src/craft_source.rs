@@ -1814,10 +1814,9 @@ struct PacketVideoState {
     /// changed the mode returned early (cancelled or failed).
     draft_change: Option<(usize, bool)>,
     flushed: bool,
-    /// A picture was fed to the decoder but refused when it was converted for showing. The
-    /// decoder has given it up and will not return it again, so the next request restarts the
-    /// decoder at a sync sample instead of answering a repeat of the failed request with a
-    /// different picture.
+    /// The decoder gave up a picture whose conversion then failed, and will not give it again.
+    /// The next request restarts at a sync sample, so that asking for that picture again fails
+    /// again instead of returning a different one.
     restart_after_failure: bool,
     decoded: Vec<CachedFrame>,
     /// Decoded bytes held in `decoded`, kept beside the vector so the eviction loop updates
@@ -2067,8 +2066,6 @@ impl MediaSource for CraftMediaSource {
         // failed) and left those draft pictures in flight. A draft request accepts them.
         let mode_changed_in_flight =
             !want_draft && target_idx < state.next_decode_idx && state.draft_change.is_some_and(|(from, draft)| !draft && target_idx < from);
-        // A refused picture is gone from the decoder's reach: restart so a repeat of the failed
-        // request meets it again and fails the same way, or shows it if it can be shown.
         if state.restart_after_failure || mode_changed_in_flight || target_passed || before_gop || jump_ahead {
             stats::seek();
             stats::evicted(state.decoded.len() as u64);
@@ -2569,8 +2566,6 @@ fn push_decoded(
         let picture_draft = vf.draft;
         let pts = vf.pts.unwrap_or(0);
         let pts_tick = file.pts_to_tick(track_idx, pts);
-        // Mark the refusal where it happens: a picture lost here is one the decoder already
-        // handed over, so every path that feeds it owes the next request a fresh start.
         let frame = Arc::new(to_craft_frame(vf, presentation, pts_tick).inspect_err(|_| {
             state.restart_after_failure = true;
         })?);
@@ -4070,10 +4065,8 @@ mod tests {
         }
     }
 
-    /// A Matroska sample whose every picture is refused when it is converted for showing.
-    /// FFV1 codes chroma subsampling up to 8:1, and a picture outside 4:4:4, 4:2:2 and 4:2:0
-    /// cannot be shown. The one sample keeps a refused request from answering itself out of a
-    /// later picture decoded after the refusal.
+    /// A Matroska movie of one FFV1 picture that decodes but can't be shown: its chroma is 4:1:0.
+    /// With a second one, the request after the refusal would fail on that one, not on this.
     fn refused_ffv1_sample() -> Arc<[u8]> {
         use craft_video::ffv1::{Colorspace, Encoder, EncoderConfig, Frame};
         let frame = Frame {
@@ -4103,9 +4096,6 @@ mod tests {
         };
         let refused = source.video_frame(FrameRequest::full(Tick::ZERO)).expect_err("the 4:1:0 picture cannot be shown");
         assert!(matches!(&refused, MediaError::Unsupported(_)), "{refused}");
-        // Asking again for the same time must not decode on past the refused picture: it must
-        // fail again in the same way, and never answer with a different picture or a different
-        // fault once the refused sample is behind the decoder.
         let again = source.video_frame(FrameRequest::full(Tick::ZERO)).expect_err("a refused picture cannot be shown by asking again");
         assert_eq!(again.to_string(), refused.to_string(), "asking again must not change how the request fails");
     }
