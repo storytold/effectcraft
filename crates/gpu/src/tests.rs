@@ -812,6 +812,27 @@ pub(crate) fn c(r: f64, g: f64, b: f64) -> Value {
     Value::Color([r, g, b, 1.0])
 }
 
+/// Allow HDR Results renders as Clip below 32 bpc on the CPU; the pointwise GPU kernel must clip
+/// each noise sample too, before Blend With Original mixes it with the layer.
+#[test]
+fn fractal_noise_allow_hdr_clips_on_the_gpu_below_float() {
+    let vals = [
+        ("fractalType", Value::Enum(0)),
+        ("noiseType", Value::Enum(2)),
+        ("blendingMode", Value::Enum(0)),
+        ("overflow", Value::Enum(3)),
+        ("contrast", n(400.0)),
+        ("blend", n(50.0)),
+    ];
+    for depth in [BitDepth::Bpc8, BitDepth::Bpc16] {
+        let mut s = Scene::new(depth);
+        let mut l = s.solid([0.5, 0.5, 0.5], 70, 44);
+        s.effect(&mut l, "ec.noise.fractal", &vals);
+        s.push(l);
+        check(&format!("fractal noise HDR over grey {depth:?}"), compare_at(&s, opts(), Tick::ZERO), 0.0);
+    }
+}
+
 #[test]
 fn small_blurs_fall_back_to_the_cpu() {
     // #1939: small Gaussian sigmas and fractional box radii render on the CPU kernel.
@@ -1016,6 +1037,7 @@ fn gpu_effects_match_cpu() {
         ],
     );
     effect_case("ec.noise.fractal", &[("overflow", Value::Enum(2)), ("contrast", n(300.0)), ("blendingMode", Value::Enum(0)), ("opacity", n(50.0))]);
+    effect_case("ec.noise.fractal", &[("overflow", Value::Enum(3)), ("contrast", n(400.0)), ("blendingMode", Value::Enum(0)), ("blend", n(50.0))]);
     effect_case("ec.perspective.dropshadow", &[("distance", n(6.0)), ("softness", n(8.0)), ("opacity", n(80.0))]);
     effect_case("ec.perspective.dropshadow", &[("shadowOnly", Value::Bool(true)), ("color", c(0.0, 0.2, 0.6))]);
     effect_case("ec.color.brightnesscontrast", &[("brightness", n(20.0)), ("contrast", n(35.0))]);
