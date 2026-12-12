@@ -4332,8 +4332,10 @@ mod tests {
 
         let nclc = color_from_isobmff(&isobmff::ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 }, ColorInfo::REC709);
         assert_eq!(nclc, ColorInfo::REC709);
-        let icc = color_from_isobmff(&isobmff::ColorInfo::Icc { kind: isobmff::FourCc(*b"prof"), profile: Vec::new() }, ColorInfo::REC709);
-        assert_eq!(icc, ColorInfo::REC709);
+        let icc = isobmff::ColorInfo::Icc { kind: isobmff::FourCc(*b"prof"), profile: Vec::new() };
+        for fallback in [ColorInfo::REC709, ColorInfo { transfer: Transfer::Hlg, ..ColorInfo::REC709 }] {
+            assert_eq!(color_from_isobmff(&icc, fallback), fallback);
+        }
 
         let v = matroska::VideoInfo { display_width: Some(1280), display_height: Some(720), display_unit: 0, ..Default::default() };
         assert_eq!(matroska_par(Some(&v), 640, 720), (1280 * 720, 720 * 640));
