@@ -1303,6 +1303,26 @@ mod tests {
         assert!(note.is_some_and(|n| n.contains("/studio/config.ocio") && n.contains("environment variable")));
     }
 
+    /// An `OCIO` variable set to blanks is unset: the form shows the config row, and submitting it
+    /// as displayed, then cleared, is accepted.
+    #[test]
+    fn a_blank_environment_variable_leaves_the_ocio_config_row_editable() {
+        crate::i18n::set_current("en");
+        let mut s = effectcraft_engine::Session { ocio_env: Some("   ".into()), ..Default::default() };
+        let st = &mut std::sync::Arc::make_mut(&mut s.project).settings;
+        st.ocio_config = Some("/studio/a.ocio".into());
+        st.color_engine = effectcraft_engine::project::ColorEngine::Ocio;
+        let (title, fields) = project_settings_form(&s);
+        assert!(fields.iter().any(|f| f.key == "ocioConfig"), "the row is shown");
+        let form = Form { title, command: "file.projectSettings".into(), base: json!({}), fields };
+        let mut p = form.params();
+        assert_eq!(p["ocioConfig"], "/studio/a.ocio");
+        s.execute("file.projectSettings", p.clone()).expect("the displayed form is accepted");
+        p["ocioConfig"] = json!("");
+        s.execute("file.projectSettings", p).expect("clearing the displayed field is accepted");
+        assert!(s.project.settings.ocio_config.is_none());
+    }
+
     /// The Clear button is reached with Tab and pressed with Space, like the other buttons.
     #[test]
     fn a_clearable_path_clears_from_the_keyboard() {

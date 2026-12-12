@@ -818,8 +818,10 @@ fn ocio_config_setting(
             _ => return Err(bad(cmd, "ocioConfig: a path to an .ocio file, or null to use the built-in config")),
         };
         if new != proj.settings.ocio_config {
-            // A blank value is unset, as everywhere the active config is chosen.
-            if let Some(e) = ocio_project::some_path(env) {
+            // The same source decision the status and the settings form show (a blank value is unset).
+            let active = ocio_project::active(env, &proj.settings, None);
+            if active.source == ocio_project::Source::Env {
+                let e = active.path.unwrap_or_default();
                 return Err(bad(cmd, format!("the OCIO environment variable is set ({e}) and overrides the project's OCIO config; unset it to choose one")));
             }
             // Choosing a config chooses the OCIO engine (the HDR default as for colorEngine).
