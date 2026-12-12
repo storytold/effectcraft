@@ -251,10 +251,11 @@ pub(crate) fn visible_p(p: &Value) -> Option<Vec<(LayerId, effectcraft_project::
 
 /// `time` (seconds) or `frame` param, else the CTI.
 pub(crate) fn time_p(s: &Session, p: &Value, comp: Option<&Comp>) -> Result<Tick> {
+    let frame = int_p(p, "frame")?;
     if let Some(t) = f_p(p, "time") {
         return Ok(Tick::from_seconds_f64(t));
     }
-    if let (Some(f), Some(c)) = (int_p(p, "frame")?, comp) {
+    if let (Some(f), Some(c)) = (frame, comp) {
         return Ok(c.frame_rate.tick_of(f));
     }
     Ok(s.time())

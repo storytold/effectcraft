@@ -87,7 +87,8 @@ fn id_of(v: &Value, key: &str) -> Result<u64> {
 /// Edit ▸ History: `{steps: n}` undoes the last n steps (the entry n−1 of the list), `{redo: n}`
 /// redoes n; without either, lists the steps (newest first).
 fn history(s: &mut Session, p: &Value) -> Result<Value> {
-    if let Some(n) = uint_p(p, "steps")? {
+    let (steps, redo) = (uint_p(p, "steps")?, uint_p(p, "redo")?);
+    if let Some(n) = steps {
         if n > s.history.undo.len() as u64 {
             return Err(bad("edit.history", format!("only {} undo steps", s.history.undo.len())));
         }
@@ -96,7 +97,7 @@ fn history(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
         }
-    } else if let Some(n) = uint_p(p, "redo")? {
+    } else if let Some(n) = redo {
         if n > s.history.redo.len() as u64 {
             return Err(bad("edit.history", format!("only {} redo steps", s.history.redo.len())));
         }

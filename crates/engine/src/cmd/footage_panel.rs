@@ -64,10 +64,11 @@ pub fn frame(s: &Session, item: ItemId, f: &effectcraft_project::Footage, t: Tic
 
 fn source_time(s: &Session, p: &Value, item: ItemId) -> Result<Option<Tick>> {
     let (_, fr) = source_timing(s, item);
+    let frame = int_p(p, "frame")?;
     if let Some(t) = f_p(p, "time") {
         return Ok(Some(fr.snap_nearest(Tick::from_seconds_f64(t.max(0.0)))));
     }
-    Ok(int_p(p, "frame")?.map(|f| fr.tick_of(f.max(0))))
+    Ok(frame.map(|f| fr.tick_of(f.max(0))))
 }
 
 fn open(s: &mut Session, p: &Value) -> Result<Value> {

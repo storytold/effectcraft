@@ -674,12 +674,12 @@ fn set_override(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// Controls of an instance to act on: `control` or every overridden one.
-fn targets(s: &Session, cid: ItemId, lid: LayerId, p: &Value) -> Vec<(u64, Uid)> {
+fn targets(s: &Session, cid: ItemId, lid: LayerId, control: Option<u64>) -> Vec<(u64, Uid)> {
     let Some(l) = s.project.comp(cid).and_then(|c| c.layer(lid)) else { return vec![] };
     let over = essential::overridden(l);
     let Some(g) = essential::group(l) else { return vec![] };
     // A control, its master and the master's mirrors share one value: act on all of them.
-    let want: Option<Vec<u64>> = p.get("control").and_then(Value::as_u64).map(|w| {
+    let want: Option<Vec<u64>> = control.map(|w| {
         let src = match l.source {
             LayerSource::Comp { item } => s.project.comp(item).and_then(|c| c.essential.as_ref()),
             _ => None,
@@ -704,7 +704,7 @@ fn targets(s: &Session, cid: ItemId, lid: LayerId, p: &Value) -> Vec<(u64, Uid)>
 fn revert(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.revert";
     let (cid, lid, _) = instance(s, p, C)?;
-    let ts = targets(s, cid, lid, p);
+    let ts = targets(s, cid, lid, uint_p(p, "control")?);
     if ts.is_empty() {
         return Ok(json!({"reverted": []}));
     }
@@ -733,7 +733,7 @@ fn revert(s: &mut Session, p: &Value) -> Result<Value> {
 fn push_to_comp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "essential.pushToComp";
     let (cid, lid, src) = instance(s, p, C)?;
-    let ts = targets(s, cid, lid, p);
+    let ts = targets(s, cid, lid, uint_p(p, "control")?);
     let eg = s.project.comp(src).and_then(|c| c.essential.clone()).unwrap_or_default();
     let l = s.project.comp(cid).and_then(|c| c.layer(lid)).cloned().ok_or(EngineError::NoComp)?;
     let mut writes = vec![];

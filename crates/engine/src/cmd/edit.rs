@@ -1080,6 +1080,7 @@ fn history_list(s: &mut Session, _: &Value) -> Result<Value> {
 /// `steps` along the working line (negative = back, like Undo).
 fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "edit.history.goto";
+    let index = uint_p(p, "index")?;
     if let Some(n) = int_p(p, "steps")? {
         for _ in 0..n.unsigned_abs() {
             let moved = if n < 0 { s.undo() } else { s.redo() };
@@ -1089,7 +1090,7 @@ fn history_goto(s: &mut Session, p: &Value) -> Result<Value> {
         }
     } else {
         let nodes = s.history_tree();
-        let id = match (p.get("id").and_then(Value::as_str), uint_p(p, "index")?) {
+        let id = match (p.get("id").and_then(Value::as_str), index) {
             (Some(id), _) => id.to_string(),
             (None, Some(i)) => nodes
                 .get(usize::try_from(i).unwrap_or(usize::MAX))

@@ -76,6 +76,34 @@ fn history_steps_written_as_a_double_undo_that_many_steps() {
     }
 }
 
+#[test]
+fn malformed_secondary_history_arguments_are_refused_before_moving_history() {
+    let (mut s, _) = project();
+    let before = undo_steps(&s);
+    refused(&mut s, "edit.history", json!({"steps": 1, "redo": 2.5}), "redo");
+    refused(&mut s, "edit.history.goto", json!({"steps": -1, "index": 2.5}), "index");
+    assert_eq!(undo_steps(&s), before);
+}
+
+#[test]
+fn invalid_frame_is_refused_when_time_is_given() {
+    let (mut s, _) = project();
+    refused(&mut s, "comp.addMarker", json!({"time": 1.0, "frame": 2.5}), "frame");
+    assert!(s.active_comp().unwrap().markers.is_empty());
+    s.execute_checked("comp.addMarker", json!({"time": 1.0, "frame": 2.0})).unwrap();
+    assert_eq!(s.active_comp().unwrap().markers[0].time.seconds(), 1.0);
+}
+
+#[test]
+fn a_large_positive_frame_step_cannot_send_the_playhead_backwards() {
+    let (mut s, _) = project();
+    s.execute_checked("comp.settings", json!({"duration": 120})).unwrap();
+    s.execute_checked("time.set", json!({"frame": 1800})).unwrap();
+    let before = s.time();
+    s.execute_checked("time.step", json!({"frames": 9_223_372_036_854_774_784.0_f64})).unwrap();
+    assert!(s.time() > before);
+}
+
 /// A count far past the history (and past `usize` on 32-bit targets) is refused at once instead of
 /// being narrowed or looped over; nothing changes.
 #[test]

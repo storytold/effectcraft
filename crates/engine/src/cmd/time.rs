@@ -111,7 +111,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
 fn step(s: &mut Session, p: &Value) -> Result<Value> {
     let n = int_p(p, "frames")?.unwrap_or(1);
     let comp = s.active_comp().ok_or(EngineError::NoComp)?;
-    let f = comp.frame_rate.frame_at(s.time()) + n;
+    let f = comp.frame_rate.frame_at(s.time()).saturating_add(n);
     let t = comp.frame_rate.tick_of(f);
     s.set_time(t);
     Ok(report(s))
@@ -123,6 +123,7 @@ fn go(s: &mut Session, p: &Value) -> Result<Value> {
     let to = str_p(p, "to").unwrap_or("start");
     let sel_layer = s.state.selected_layers.first().and_then(|id| comp.layer(*id));
     let visible = super::visible_p(p);
+    let only = uint_p(p, "prop")?;
     let target = match to {
         "start" => Tick::ZERO,
         "end" => comp.duration - comp.frame_duration(),
@@ -164,7 +165,6 @@ fn go(s: &mut Session, p: &Value) -> Result<Value> {
                 comp.layers.iter().filter(|l| s.state.selected_layers.contains(&l.id)).collect()
             };
             // `prop` (uid) narrows the search to one property: the Properties panel's ◀ ▶ arrows.
-            let only = uint_p(p, "prop")?;
             if only.is_some() {
                 times.clear();
             } else {
