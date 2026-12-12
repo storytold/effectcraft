@@ -361,14 +361,14 @@ fn draw_resident_fx(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, can
             }
         }
     }
-    // The decoded footage picture itself when it is the layer's input (uploaded once per frame
-    // and shared with every layer that shows it), else the cached input buffer.
+    // Share the footage picture with all layers that use the same frame and colour conversion.
+    // For other inputs use the cached layer buffer.
     let (src, offset, scale) = match picture(r, ctx, layer) {
         Some(p) => {
             if p.img.is_empty() {
                 return Some(Some(()));
             }
-            let Some(src) = e.g.upload_picture(&p.img) else { return Some(None) };
+            let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
             (src, p.effect_offset, p.scale)
         }
         None => {
@@ -414,7 +414,7 @@ thread_local! {
 /// Shared footage pictures ([`picture`]); tests turn it off to compare.
 pub(crate) static SHARED_PICTURES: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-/// The layer's source as the decoded footage picture (`Renderer::footage_picture`), unless
+/// The layer's source as a shareable footage picture (`Renderer::footage_picture`), unless
 /// sharing is off or per-layer timings are being recorded (those time the layer-cache path).
 fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_render::FootagePicture> {
     if !SHARED_PICTURES.load(std::sync::atomic::Ordering::Relaxed) || r.profile.is_some() {
@@ -423,12 +423,10 @@ fn picture(r: &Renderer, ctx: &EvalCtx, layer: &Layer) -> Option<effectcraft_ren
     r.footage_picture(ctx, layer)
 }
 
-/// A footage layer without effects or layer styles whose source is the decoded picture as it
-/// is (`Renderer::footage_picture`) and needs no conversion to the blending space: placed
-/// straight from the picture's texture, uploaded once per frame and shared by every layer that
-/// shows the same frame, instead of from a copy per layer in the layer cache, uploaded per
-/// layer. The pixels are the same: the layer-cache buffer is that picture, copied. `None`: not
-/// this kind of layer; `Some(None)`: the GPU failed.
+/// A plain footage layer with a shareable picture (`Renderer::footage_picture`) and no
+/// conversion to the blending space. Place it using the texture shared by all layers with
+/// the same input frame and working-space conversion. `None` lets other paths handle the
+/// layer. `Some(None)` reports a GPU failure.
 fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas: &mut GpuImage, opacity: f32) -> Option<Option<()>> {
     if (layer.switches.effects && layer.effects().is_some_and(|f| !f.children.is_empty())) || styles::active(ctx, layer) || r.pipe().to_blend().is_some() {
         return None;
@@ -437,7 +435,7 @@ fn draw_picture(e: &mut Enc, r: &Renderer, ctx: &EvalCtx, layer: &Layer, canvas:
     if p.img.is_empty() {
         return Some(Some(()));
     }
-    let Some(src) = e.g.upload_picture(&p.img) else { return Some(None) };
+    let Some(src) = e.g.upload_picture(&p.img, p.conversion) else { return Some(None) };
     // The placement only reads the buffer's size, offset and scale.
     let shape = Buf { img: Image { width: p.img.width, height: p.img.height, data: Vec::new() }, offset: [0.0; 2], scale: p.scale };
     Some(composite_src(e, r, ctx, layer, &shape, src, canvas, opacity))
