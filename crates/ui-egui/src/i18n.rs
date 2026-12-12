@@ -426,16 +426,6 @@ const ASSIGN_SHORTCUT: &[(&str, &str, &str)] = &[
 ];
 
 /// Shortcut-assignment labels for the “Assign Shortcut to …” submenus.
-fn assign_shortcut(language: &str, source: &str, shown: &str) -> Option<String> {
-    let named = shown.strip_prefix("Assign Shortcut to “")?;
-    let (workspace, view) = ASSIGN_SHORTCUT.iter().find(|(lang, ..)| *lang == language).map(|(_, w, v)| (*w, *v))?;
-    match source {
-        "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| workspace.replace("{name}", name)),
-        "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| view.replace("{name}", name)),
-        _ => None,
-    }
-];
-
 fn assign_shortcut(lang: &str, source: &str, shown: &str) -> Option<String> {
     let (_, workspace, view) = ASSIGN_SHORTCUT.iter().find(|(l, ..)| *l == lang)?;
     let named = shown.strip_prefix("Assign Shortcut to “")?;
@@ -8824,7 +8814,7 @@ const BOSNIAN: &[(&str, &str, &str)] = &[
     ("", "Import", "Uvoz"),
     ("file.import", "File...", "Datoteka..."),
     ("file.importMultiple", "Multiple Files...", "Više datoteka..."),
-    ("file.importTimeline", "Adobe Premiere Pro Project...", "Projekt Adobe Premiere Pro..."),
+    ("file.importTimeline", "Timeline Interchange File...", "Datoteka za razmjenu vremenske linije..."),
     ("file.importAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.exportAep", "Adobe After Effects Project...", "Projekt Adobe After Effects..."),
     ("file.importProject", "EffectCraft Project...", "Projekat EffectCraft..."),
