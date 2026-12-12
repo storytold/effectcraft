@@ -1825,11 +1825,28 @@ impl GpuContext {
         self.fx_results.lock().map(|r| r.hits).unwrap_or_default()
     }
 
-    /// Keep an effect result under `key`, within a quarter of the upload budget.
+    /// Keep an effect result under `key`, within [`Self::fx_result_budget`].
     pub(crate) fn keep_fx_result(&self, key: u64, result: crate::upload::FxHit) {
         if let Ok(mut r) = self.fx_results.lock() {
-            r.insert(key, result, self.upload_budget() / 4);
+            r.insert(key, result, self.fx_result_budget());
         }
+    }
+
+    /// Bytes of effect results kept between frames: a quarter of the upload budget.
+    fn fx_result_budget(&self) -> usize {
+        self.upload_budget() / 4
+    }
+
+    /// Whether a `w`×`h` effect result fits the kept results at all (a larger one is drawn and
+    /// not kept, see [`crate::upload::FxResults::insert`]).
+    pub(crate) fn fx_result_fits(&self, w: u32, h: u32) -> bool {
+        (w as usize).saturating_mul(h as usize).saturating_mul(16) <= self.fx_result_budget()
+    }
+
+    /// Effect results kept now (tests).
+    #[cfg(test)]
+    pub(crate) fn fx_result_entries(&self) -> usize {
+        self.fx_results.lock().map(|r| r.len()).unwrap_or_default()
     }
 
     /// Entries in the footage picture cache.

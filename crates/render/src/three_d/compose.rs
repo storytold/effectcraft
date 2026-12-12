@@ -860,13 +860,18 @@ pub struct Plane3d {
     pub mode: BlendMode,
 }
 
+/// Whether [`gpu_run`] can prepare `run` at all: not empty, no adjustment, wireframe or
+/// environment background layers, not Advanced 3D.
+pub(crate) fn gpu_run_possible(r: &Renderer, ctx: &EvalCtx, run: &[&Layer]) -> bool {
+    !run.is_empty()
+        && !run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe)
+        && !super::adv::active(r, ctx)
+}
+
 /// Prepare a run of 3D layers for an accelerator. `None` when the run must be drawn on the CPU
 /// (adjustment, wireframe or environment background layers, Advanced 3D).
 pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u32)) -> Option<Run3d> {
-    if run.is_empty() || run.iter().any(|l| l.switches.adjustment || l.environment_background || r.quality(l) == effectcraft_project::Quality::Wireframe) {
-        return None;
-    }
-    if super::adv::active(r, ctx) {
+    if !gpu_run_possible(r, ctx, run) {
         return None;
     }
     // Depth of field is left to the accelerator (its blur runs where the planes are drawn).

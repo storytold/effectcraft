@@ -326,4 +326,9 @@ impl FxResults {
         self.map.clear();
         self.bytes = 0;
     }
+
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
 }

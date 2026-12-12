@@ -327,6 +327,13 @@ impl<'a> Renderer<'a> {
         three_d::compose::gpu_run(self, ctx, run, out)
     }
 
+    /// Whether [`Self::prepare_3d_run`] can prepare `run` (no adjustment, wireframe or environment
+    /// background layers, not Advanced 3D): work for its planes is wasted otherwise, as the run
+    /// draws on the CPU.
+    pub fn can_prepare_3d_run(&self, ctx: &EvalCtx<'a>, run: &[&Layer]) -> bool {
+        three_d::compose::gpu_run_possible(self, ctx, run)
+    }
+
     /// [`Self::prepare_3d_run`] with the layers of `shapes` already processed on the
     /// accelerator: their planes take the shape's geometry (size, offset, scale) and carry no
     /// pixels ([`three_d::Plane3d::buf`] is empty), so the accelerator draws them from the

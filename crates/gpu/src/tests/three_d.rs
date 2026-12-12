@@ -477,6 +477,29 @@ fn resident_three_d_results_keep_their_files() {
     assert!(files.get("pattern.png").is_some(), "the frame lists the file its kept results were made of");
 }
 
+/// A Classic 3D run with a Wireframe layer draws on the CPU: its planes' effect stacks are not
+/// run resident first (nothing is kept for them), and the frame matches the CPU.
+#[test]
+fn runs_drawn_on_the_cpu_skip_resident_effects() {
+    let Some(g) = gpu() else { return };
+    if !g.context().has_kernel("classic3d") {
+        return;
+    }
+    let mut s = blurred_crossing(BitDepth::Bpc32);
+    let mut wire = three_d(s.solid([0.3, 0.9, 0.3], 40, 30), [60.0, 40.0, 10.0], 15.0);
+    wire.switches.quality = effectcraft_project::Quality::Wireframe;
+    s.push(wire);
+    let cache = effectcraft_render::LayerCache::default();
+    g.context().trim_uploads();
+    let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+    r.accel = Some(g);
+    r.cache = Some(&cache);
+    let img = g.render(&r, s.cid, Tick::ZERO).expect("the GPU renders the frame");
+    assert_eq!(g.ctx.fx_result_entries(), 0, "no resident results for a run the CPU draws");
+    let cpu = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Cpu, ..opts() }).comp_frame_cpu(s.cid, Tick::ZERO);
+    check("run with a wireframe layer", Some(diff(&cpu, &img, tolerance(BitDepth::Bpc32))), 0.005);
+}
+
 /// 3D planes with effect stacks: the stacks run resident on the GPU and their results go into
 /// the Classic 3D atlas without a readback (as many readbacks as without the effects), and the
 /// frame matches the CPU, also with an effect that grows the layer (Gaussian Blur), shadows,

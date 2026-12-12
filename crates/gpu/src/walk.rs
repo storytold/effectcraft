@@ -144,8 +144,8 @@ fn draw_3d<'a>(e: &mut Enc, r: &Renderer<'a>, ctx: &EvalCtx<'a>, run: &[&'a Laye
         return Some(());
     }
     let out = (canvas.width, canvas.height);
-    // (without the kernel the run draws on the CPU, which makes the planes' pixels itself)
-    let resident = if e.g.has_kernel("classic3d") { resident_planes(e, r, ctx, run) } else { None };
+    // (without the kernel, or for a run only the CPU draws, the CPU makes the planes' pixels itself)
+    let resident = if e.g.has_kernel("classic3d") && r.can_prepare_3d_run(ctx, run) { resident_planes(e, r, ctx, run) } else { None };
     let drawn = match resident {
         Some((shapes, textures)) if !shapes.is_empty() => {
             r.prepare_3d_run_with(ctx, run, out, &shapes).and_then(|prep| crate::classic3d::draw_run_with(e, &prep, canvas, &textures))
@@ -236,6 +236,8 @@ fn resident_planes(
             })
         })
         .collect();
+    // Results to keep, published once their commands are submitted (one submission for the run).
+    let mut staged = Vec::new();
     for ((layer, k), (input, input_files)) in todo.into_iter().zip(inputs) {
         let (src, offset, scale) = match input {
             Some(Input::Picture(p)) if !p.img.is_empty() => (e.g.upload_picture(&p.img)?, p.effect_offset, p.scale),
@@ -253,16 +255,21 @@ fn resident_planes(
             img = ops::convert(e, &img, &c);
         }
         // (reads called off may have come back empty: draw the result, but don't keep it, as the
-        // CPU path keeps nothing in the layer cache then)
-        if let Some(k) = k.filter(|_| !r.footage.called_off()) {
+        // CPU path keeps nothing in the layer cache then; nor one larger than the cache)
+        if let Some(k) = k.filter(|_| !r.footage.called_off() && e.g.fx_result_fits(img.width, img.height)) {
             let mut files = (*input_files).clone();
             files.extend(&fx_files);
-            // Another worker can take the texture as soon as it is kept: its commands are
-            // submitted first, so a copy recorded later runs after them.
-            e.submit();
-            e.g.keep_fx_result(k, (img.clone(), offset, scale, Arc::new(files)));
+            staged.push((k, (img.clone(), offset, scale, Arc::new(files))));
         }
         keep(layer, img, offset, scale);
+    }
+    // Another worker can take a texture as soon as it is kept: the commands that make it are
+    // submitted first, so a copy recorded later runs after them.
+    if !staged.is_empty() {
+        e.submit();
+        for (k, result) in staged {
+            e.g.keep_fx_result(k, result);
+        }
     }
     Some((shapes, textures))
 }
