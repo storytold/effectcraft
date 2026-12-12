@@ -28,11 +28,13 @@ pub struct SequenceOptions {
     pub folders: bool,
     /// Force Alphabetical Order.
     pub alphabetical: bool,
+    /// Keep numbered runs separate even when their frames play in alphabetical order.
+    pub preserve_runs: bool,
 }
 
 impl Default for SequenceOptions {
     fn default() -> Self {
-        SequenceOptions { sequence: true, folders: true, alphabetical: false }
+        SequenceOptions { sequence: true, folders: true, alphabetical: false, preserve_runs: false }
     }
 }
 
@@ -41,7 +43,7 @@ impl SequenceOptions {
     pub fn from_params(p: &serde_json::Value) -> SequenceOptions {
         let flag = |k: &str| p.get(k).and_then(serde_json::Value::as_bool);
         let sequence = flag("sequence").unwrap_or(true);
-        SequenceOptions { sequence, folders: sequence, alphabetical: flag("alphabetical").unwrap_or(false) }
+        SequenceOptions { sequence, folders: sequence, alphabetical: flag("alphabetical").unwrap_or(false), preserve_runs: false }
     }
 
     /// `file.import`'s options. Dropped files (`drag: true`) import as stills, as in After
@@ -53,7 +55,12 @@ impl SequenceOptions {
         let flag = |k: &str| p.get(k).and_then(serde_json::Value::as_bool);
         let (sequence, alphabetical) = (flag("sequence"), flag("alphabetical").unwrap_or(false));
         // Force Alphabetical Order is part of the Sequence option.
-        SequenceOptions { sequence: sequence.unwrap_or(alphabetical), folders: sequence.unwrap_or(true), alphabetical }
+        SequenceOptions {
+            sequence: sequence.unwrap_or(alphabetical),
+            folders: sequence.unwrap_or(true),
+            alphabetical,
+            preserve_runs: flag("preserveSequenceRuns").unwrap_or(false),
+        }
     }
 }
 
@@ -98,19 +105,19 @@ fn extension(path: &str) -> String {
 }
 
 /// Stills that can form a sequence (not layered or vector documents, which import as comps).
-fn sequenceable(path: &str) -> bool {
+pub fn sequenceable(path: &str) -> bool {
     crate::media_browser::kind_of(path) == Some("image")
         && !matches!(extension(path).as_str(), "svg" | "psd" | "psb" | "pcraft" | "pdf" | "ai" | "eps" | "epsf" | "epsi" | "vectorcraft")
 }
 
-/// The run a still belongs to: (folder, name prefix, extension); alphabetical runs ignore the
+/// The run a still belongs to: (folder, name prefix, extension). Grouping by type ignores the
 /// name. `None` for files that can't be part of one.
-fn run_key(path: &str, alphabetical: bool) -> Option<(String, String, String)> {
+fn run_key(path: &str, by_type: bool) -> Option<(String, String, String)> {
     if !sequenceable(path) {
         return None;
     }
     let ext = extension(path);
-    if alphabetical {
+    if by_type {
         return Some((folder(path).to_string(), String::new(), ext));
     }
     let name = file_name(path);
@@ -131,28 +138,26 @@ fn sort_run(files: &mut Vec<String>, alphabetical: bool) {
 
 type RunKey = (String, String, String);
 
-/// The files of the run `path` belongs to, from its folder. `folders` keeps each folder's files
-/// by run, listed once for all the files picked from it.
-fn run_files(services: &dyn Services, path: &str, alphabetical: bool, folders: &mut HashMap<String, HashMap<RunKey, Vec<String>>>) -> Vec<String> {
-    let Some(key) = run_key(path, alphabetical) else { return vec![] };
+/// The files of the run identified by `key`. `folders` lists each folder once and keeps its files
+/// by run.
+fn run_files(services: &dyn Services, key: &RunKey, by_type: bool, folders: &mut HashMap<String, HashMap<RunKey, Vec<String>>>) -> Vec<String> {
     let runs = folders.entry(key.0.clone()).or_insert_with(|| {
         let mut runs: HashMap<RunKey, Vec<String>> = HashMap::new();
         for p in services.list_dir(&key.0) {
-            if let Some(k) = run_key(&p, alphabetical) {
+            if let Some(k) = run_key(&p, by_type) {
                 runs.entry(k).or_default().push(p);
             }
         }
         runs
     });
-    let mut files = runs.get(&key).cloned().unwrap_or_default();
-    sort_run(&mut files, alphabetical);
-    files
+    runs.get(key).cloned().unwrap_or_default()
 }
 
 /// What importing `paths` makes, in the order picked: folders become their importable files,
 /// and (with the Sequence option, or [`SequenceOptions::folders`] for a folder's files) numbered
 /// stills of one run one [`Source::Sequence`].
 pub fn group(services: &dyn Services, paths: &[String], opts: SequenceOptions) -> Vec<Source> {
+    let by_type = opts.alphabetical && !opts.preserve_runs;
     // Each folder's runs, listed once for everything that needs them (a picked folder's listing
     // is kept for the run lookup of its lone files).
     let mut folders: HashMap<String, HashMap<RunKey, Vec<String>>> = HashMap::new();
@@ -163,7 +168,7 @@ pub fn group(services: &dyn Services, paths: &[String], opts: SequenceOptions) -
             let listing = services.list_dir(p);
             let mut runs: HashMap<RunKey, Vec<String>> = HashMap::new();
             for f in &listing {
-                if let Some(k) = run_key(f, opts.alphabetical) {
+                if let Some(k) = run_key(f, by_type) {
                     runs.entry(k).or_default().push(f.clone());
                 }
             }
@@ -183,7 +188,7 @@ pub fn group(services: &dyn Services, paths: &[String], opts: SequenceOptions) -
     let mut out: Vec<Option<Source>> = vec![];
     let mut slot: Vec<usize> = vec![];
     for (f, joins) in files {
-        match run_key(&f, opts.alphabetical).filter(|_| joins) {
+        match run_key(&f, by_type).filter(|_| joins) {
             Some(key) => match run_of.get(&key) {
                 Some(&i) => runs[i].1.push(f),
                 None => {
@@ -196,13 +201,12 @@ pub fn group(services: &dyn Services, paths: &[String], opts: SequenceOptions) -
             None => out.push(Some(Source::File(f))),
         }
     }
-    for ((_, mut picked), at) in runs.into_iter().zip(slot) {
+    for ((key, mut picked), at) in runs.into_iter().zip(slot) {
         sort_run(&mut picked, opts.alphabetical);
         // One picked file: its whole run from the folder.
-        if let [one] = picked.as_slice()
-            && opts.sequence
-        {
-            let all = run_files(services, one, opts.alphabetical, &mut folders);
+        if picked.len() == 1 && opts.sequence {
+            let mut all = run_files(services, &key, by_type, &mut folders);
+            sort_run(&mut all, opts.alphabetical);
             if all.len() >= 2 {
                 picked = all;
             }
@@ -221,13 +225,40 @@ pub fn group(services: &dyn Services, paths: &[String], opts: SequenceOptions) -
 
 /// The image sequences importing `paths` would make (the Import dialog asks about them).
 pub fn sequences(services: &dyn Services, paths: &[String], alphabetical: bool) -> Vec<Vec<String>> {
-    group(services, paths, SequenceOptions { sequence: true, folders: true, alphabetical })
+    group(services, paths, SequenceOptions { alphabetical, ..Default::default() })
         .into_iter()
         .filter_map(|s| match s {
             Source::Sequence { files, .. } => Some(files),
             Source::File(_) => None,
         })
         .collect()
+}
+
+/// A folder listing with each run of numbered stills (two files or more) as one entry, at the
+/// place of its first listed file, and every other path as an entry of its own. A run's files are
+/// in frame order. The import file browser's Collapse Sequences view and
+/// `mediaBrowser.list {collapseSequences}`.
+pub fn collapse_runs(paths: &[String]) -> Vec<Vec<String>> {
+    let mut out: Vec<Vec<String>> = vec![];
+    let mut run_of: HashMap<RunKey, usize> = HashMap::new();
+    for p in paths {
+        let Some(key) = run_key(p, false) else {
+            out.push(vec![p.clone()]);
+            continue;
+        };
+        if let Some(&i) = run_of.get(&key)
+            && let Some(run) = out.get_mut(i)
+        {
+            run.push(p.clone());
+        } else {
+            run_of.insert(key, out.len());
+            out.push(vec![p.clone()]);
+        }
+    }
+    for files in out.iter_mut().filter(|f| f.len() > 1) {
+        sort_run(files, false);
+    }
+    out
 }
 
 /// Probe what a [`Source`] makes. A sequence is its first file's footage with every file, at
@@ -328,7 +359,7 @@ mod tests {
         );
         // Sequence off: every file on its own.
         assert_eq!(
-            group(&t, &strs(&["/s/a_0001.png"]), SequenceOptions { sequence: false, folders: false, alphabetical: false }),
+            group(&t, &strs(&["/s/a_0001.png"]), SequenceOptions { sequence: false, folders: false, ..Default::default() }),
             [Source::File("/s/a_0001.png".into())]
         );
         // A folder: its media files, runs as sequences.
@@ -338,7 +369,7 @@ mod tests {
         assert_eq!(g[0].name(), "a_[0001-0010].png");
         assert!(!g.iter().any(|s| s.path().ends_with(".txt")));
         // Force Alphabetical Order: every PNG in the folder, by name.
-        let a = group(&t, &strs(&["/s/c.png"]), SequenceOptions { sequence: true, folders: true, alphabetical: true });
+        let a = group(&t, &strs(&["/s/c.png"]), SequenceOptions { alphabetical: true, ..Default::default() });
         assert_eq!(a, [Source::Sequence { files: strs(&["/s/a_0001.png", "/s/a_0002.png", "/s/a_0010.png", "/s/b_1.png", "/s/c.png"]), alphabetical: true }]);
         assert_eq!(a[0].name(), "a_0001.png");
         assert_eq!(sequences(&t, &strs(&["/s/a_0001.png", "/s/c.png"]), false).len(), 1);
@@ -364,7 +395,7 @@ mod tests {
         ]);
         let file = |p: &str| Source::File(p.into());
         for alphabetical in [false, true] {
-            let opts = SequenceOptions { sequence: true, folders: true, alphabetical };
+            let opts = SequenceOptions { alphabetical, ..Default::default() };
             let want = [
                 file("/v/art_0001.ai"),
                 file("/v/art_0002.ai"),
@@ -422,6 +453,24 @@ mod tests {
         assert_eq!(t.1.load(std::sync::atomic::Ordering::Relaxed), 1);
     }
 
+    /// Collapse Sequences: a run is one entry where its first file is listed, in frame order;
+    /// lone numbered stills, other kinds and unnumbered files stay on their own.
+    #[test]
+    fn collapse_runs_lists_each_run_once() {
+        let listed = strs(&["/s/a_0010.png", "/s/a_0002.png", "/s/b_1.png", "/s/c.png", "/s/notes.txt", "/s/a_0001.png", "/s/a_0003.jpg"]);
+        let entries = collapse_runs(&listed);
+        assert_eq!(
+            entries,
+            [
+                strs(&["/s/a_0001.png", "/s/a_0002.png", "/s/a_0010.png"]),
+                strs(&["/s/b_1.png"]),
+                strs(&["/s/c.png"]),
+                strs(&["/s/notes.txt"]),
+                strs(&["/s/a_0003.jpg"]),
+            ]
+        );
+    }
+
     /// A picked folder's listing serves the run lookup of its lone files: one listing in all.
     #[test]
     fn a_picked_folder_is_listed_once() {
@@ -442,7 +491,7 @@ mod tests {
             }
         }
         let t = Counting(Table(vec!["/s/a_0001.png", "/s/b_0001.png", "/s/b_0002.png"]), Default::default());
-        let g = group(&t, &strs(&["/s"]), SequenceOptions { sequence: true, folders: true, alphabetical: false });
+        let g = group(&t, &strs(&["/s"]), SequenceOptions::default());
         assert_eq!(g.len(), 2, "{g:?}");
         assert_eq!(t.1.load(std::sync::atomic::Ordering::Relaxed), 1);
     }

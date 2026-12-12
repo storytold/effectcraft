@@ -42,6 +42,9 @@ fn browser_list(s: &mut Session, p: &Value) -> Result<Value> {
     let dir = browser_dir(s, b.as_ref(), p);
     let only = b_p(p, "importableOnly").unwrap_or(s.state.media_browser.importable_only);
     let entries = b.list(&dir, only).map_err(EngineError::Other)?;
+    // Collapse Sequences: each run of numbered stills as one entry with its frame range.
+    let entries: Value =
+        if b_p(p, "collapseSequences").unwrap_or(false) { Value::Array(mb::collapse(entries).iter().map(mb::Row::to_json).collect()) } else { json!(entries) };
     let places: Vec<Value> = b.places().into_iter().map(|(name, path)| json!({"name": name, "path": path})).collect();
     let actions: Vec<Value> = b.actions().into_iter().map(|(id, label)| json!({"id": id, "label": label})).collect();
     Ok(json!({
@@ -230,7 +233,7 @@ pub fn specs() -> Vec<CommandSpec> {
         query!("jobs.list", "Background Jobs", "{}", jobs_list),
         cmd!("jobs.cancel", "Cancel Job", [], None, "{job?: render|track|maskTrack|warp|camera|roto|task:<n>|all}", always, jobs_cancel),
         query!("jobs.wait", "Wait for Background Jobs", "{}", jobs_wait),
-        query!("mediaBrowser.list", "List Folder", "{path?, importableOnly?}", browser_list),
+        query!("mediaBrowser.list", "List Folder", "{path?, importableOnly?, collapseSequences?: each image sequence as one entry}", browser_list),
         cmd!("mediaBrowser.go", "Go to Folder", [], None, "{path?: folder | \"..\", importableOnly?}", browser_enabled, browser_go),
         cmd!("mediaBrowser.addFavorite", "Add to Favorites", [], None, "{path?}", browser_enabled, |s, p| browser_favorite(s, p, true)),
         cmd!("mediaBrowser.removeFavorite", "Remove from Favorites", [], None, "{path?}", browser_enabled, |s, p| browser_favorite(s, p, false)),

@@ -44,6 +44,10 @@ pub trait Browser: Send + Sync {
     fn places(&self) -> Vec<(String, String)> {
         vec![("Home".into(), self.home())]
     }
+    /// Ask before reading the places to schedule a repaint if they can change in the background.
+    fn places_refresh_interval(&self) -> Option<std::time::Duration> {
+        None
+    }
     /// A folder's entries: folders first, then files, by name.
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String>;
     /// The folder above `dir`.
@@ -73,8 +77,77 @@ impl Browser for FsBrowser {
     fn home(&self) -> String {
         home()
     }
+    /// Home, then on Windows each drive that is there (`C:\`, `D:\`…), so the folders of
+    /// another drive are a click away.
+    fn places(&self) -> Vec<(String, String)> {
+        let home = std::iter::once(("Home".to_string(), home()));
+        #[cfg(windows)]
+        let home = home.chain(windows_drives::cached());
+        home.collect()
+    }
+    #[cfg(windows)]
+    fn places_refresh_interval(&self) -> Option<std::time::Duration> {
+        Some(windows_drives::refresh_interval())
+    }
     fn list(&self, dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         list(dir, importable_only)
+    }
+}
+
+/// A disconnected drive can block a probe. Keep the last list available to the UI during refresh.
+#[cfg(windows)]
+mod windows_drives {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    struct DriveCache {
+        places: Vec<(String, String)>,
+        checked_at: Option<Instant>,
+        refreshing: bool,
+    }
+
+    const INTERVAL: Duration = Duration::from_secs(10);
+    static CACHE: Mutex<DriveCache> = Mutex::new(DriveCache { places: Vec::new(), checked_at: None, refreshing: false });
+
+    pub(super) fn cached() -> Vec<(String, String)> {
+        let Ok(mut cache) = CACHE.lock() else { return vec![] };
+        let places = cache.places.clone();
+        if cache.refreshing || cache.checked_at.is_some_and(|at| at.elapsed() < INTERVAL) {
+            return places;
+        }
+        cache.refreshing = true;
+        drop(cache);
+        if std::thread::Builder::new().name("media-browser-drives".into()).spawn(refresh).is_err()
+            && let Ok(mut cache) = CACHE.lock()
+        {
+            // Throttle retries if the worker could not start.
+            cache.checked_at = Some(Instant::now());
+            cache.refreshing = false;
+        }
+        places
+    }
+
+    pub(super) fn refresh_interval() -> Duration {
+        let Ok(cache) = CACHE.lock() else { return INTERVAL };
+        if cache.refreshing || cache.checked_at.is_none() {
+            Duration::from_millis(250)
+        } else {
+            cache.checked_at.map_or(INTERVAL, |at| INTERVAL.saturating_sub(at.elapsed()))
+        }
+    }
+
+    fn refresh() {
+        let places = ('C'..='Z')
+            .filter_map(|letter| {
+                let root = format!("{letter}:\\");
+                std::path::Path::new(&root).is_dir().then(|| (format!("{letter}:"), root))
+            })
+            .collect();
+        if let Ok(mut cache) = CACHE.lock() {
+            cache.places = places;
+            cache.checked_at = Some(Instant::now());
+            cache.refreshing = false;
+        }
     }
 }
 
@@ -280,6 +353,64 @@ pub fn list(dir: &str, importable_only: bool) -> Result<Vec<Entry>, String> {
         .collect();
     sort_entries(&mut out);
     Ok(out)
+}
+
+/// One row of a folder listing with Collapse Sequences on: an [`Entry`], or a run of numbered
+/// stills shown as one entry (`files` holds them in frame order; a lone file or a folder has
+/// just its own path).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Row {
+    pub entry: Entry,
+    pub files: Vec<String>,
+}
+
+impl Row {
+    /// Whether the row stands for an image sequence (two files or more).
+    pub fn is_sequence(&self) -> bool {
+        self.files.len() > 1
+    }
+
+    /// The row for the agents' listing: the entry, plus for a sequence its file count, first and
+    /// last frame number and the frame numbers missing from it (`[from, to]` ranges).
+    pub fn to_json(&self) -> Value {
+        let mut v = serde_json::to_value(&self.entry).unwrap_or(Value::Null);
+        if self.is_sequence() {
+            use effectcraft_project::sequence::{frame_number, missing_frame_ranges};
+            let frame = |p: Option<&String>| p.and_then(|p| frame_number(p));
+            let missing: Vec<[i64; 2]> = missing_frame_ranges(&self.files).into_iter().map(|(a, b)| [a, b]).collect();
+            v["sequence"] = json!({
+                "files": self.files.len(),
+                "firstFrame": frame(self.files.first()),
+                "lastFrame": frame(self.files.last()),
+                "missingFrames": missing,
+                "paths": self.files,
+            });
+        }
+        v
+    }
+}
+
+/// A listing with each run of numbered stills folded into one row named like the Project panel
+/// names its sequence (`shot_[0500-0650].exr`), its size the run's total and its date the
+/// newest; folders and other files stay rows of their own, in the listing's order.
+pub fn collapse(entries: Vec<Entry>) -> Vec<Row> {
+    let paths: Vec<String> = entries.iter().filter(|e| !e.is_dir).map(|e| e.path.clone()).collect();
+    let mut by_path: std::collections::HashMap<String, Entry> = entries.iter().filter(|e| !e.is_dir).map(|e| (e.path.clone(), e.clone())).collect();
+    let mut rows: Vec<Row> = entries.into_iter().filter(|e| e.is_dir).map(|e| Row { files: vec![e.path.clone()], entry: e }).collect();
+    for files in crate::sequence::collapse_runs(&paths) {
+        let Some(first) = files.first().and_then(|f| by_path.get(f)).cloned() else { continue };
+        let entry = if files.len() > 1 {
+            let mut e = first;
+            e.name = effectcraft_project::sequence::sequence_name(&files).unwrap_or(e.name);
+            e.size = files.iter().filter_map(|f| by_path.get(f)).map(|f| f.size).fold(0, u64::saturating_add);
+            e.modified = files.iter().filter_map(|f| by_path.get(f)?.modified).max();
+            e
+        } else {
+            by_path.remove(&first.path).unwrap_or(first)
+        };
+        rows.push(Row { entry, files });
+    }
+    rows
 }
 
 /// The parent folder of `dir`.

@@ -19,13 +19,15 @@ You can also drop files or folders on the window. Files dropped on the Compositi
 
 ## Import an image sequence
 
-1. Choose **File ▸ Import ▸ File...** and pick any one numbered file of the run.
-2. In the **Import Image Sequence** dialog, check the run it found. It also lists missing frames.
-3. Tick the sequence option, which is named after the file type, for example **PNG Sequence**. When it is off, the files import as separate stills. It is off by default.
+1. Choose **File ▸ Import ▸ File...** and open the folder of the sequence.
+2. Tick **Collapse sequences** under the list (it stays as you leave it). Each numbered run then shows as one entry with its frame range and number of files, for example `shot_[0001-0250].png`. Select one or add more with Ctrl-click (Cmd-click on macOS) or Shift-click. Each imports as its own sequence. With **Collapse sequences** off, pick any one numbered file of the run.
+3. Tick the sequence option under the list, for example **PNG Sequence**. Picking a collapsed run ticks it automatically, even if you had unticked it by hand; the tick belongs to that pick, so with **Collapse sequences** off, tick it yourself after picking a frame. When it is off, the files import as separate stills. The run it found and its missing frames show next to it.
 4. Set **Frame rate (fps)**. The default comes from **Sequence Footage** on the Import page of the preferences (**Edit ▸ Preferences ▸ Import...**; on macOS: **EffectCraft ▸ Settings... ▸ Import...**), which is 30 fps.
-5. Confirm. The run arrives as one footage item named like `shot_[0001-0250].png`.
+5. Click **Import**. The run arrives as one footage item named like `shot_[0001-0250].png`.
 
-**Force alphabetical order** imports every image of that type in the folder in name order, whatever the numbering. Use it for files that are not numbered consistently.
+In the file list, the arrow keys move, Shift+arrow extends the selection, Enter opens a folder or imports, and Backspace goes up a folder. **System Dialog…** opens your system's file dialog instead. To use it every time, turn on **Use System File Dialog for Import** on the Import page of the preferences. An **Import Image Sequence** dialog then asks how to import the numbered files you pick.
+
+**Force alphabetical order** plays frames in name order. Selected collapsed runs stay separate. With **Collapse sequences** off, select one image to bring in every image of that type in the folder. Use this for files whose numbering does not give the right order.
 
 Stills in PNG, JPEG, TIFF, OpenEXR, BMP, WebP, Targa (`.tga`), Radiance HDR (`.hdr`), DPX and Cineon (`.cin`) can form a sequence. PSD, SVG and PDF files import one by one.
 

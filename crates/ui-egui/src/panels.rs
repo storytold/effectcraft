@@ -25,6 +25,7 @@ pub mod gradient_handles;
 pub mod graph;
 pub mod graph_tools;
 pub mod home;
+pub mod import_dialog;
 pub mod info;
 pub mod key_dialogs;
 pub mod layer_panel;

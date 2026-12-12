@@ -177,6 +177,13 @@ page!(Import {
     unlabeled_alpha: String = "ask".into(),
     /// Default drag import as: `footage`, `comp`, `compLayerSizes`.
     drag_import_as: String = "footage".into(),
+    /// File ▸ Import ▸ File… and Multiple Files… open the system's file dialog (the sequence
+    /// options then ask after the pick) instead of EffectCraft's import file browser, which has
+    /// them below the file list. The web app always uses the browser's own picker.
+    system_file_dialog: bool = false,
+    /// The import file browser's Collapse Sequences option: each run of numbered stills lists as
+    /// one entry with its frame range.
+    collapse_sequences: bool = false,
 });
 
 page!(Export {

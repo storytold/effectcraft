@@ -237,36 +237,48 @@ pub fn pages() -> Vec<Page> {
         Page {
             id: "import",
             title: "Import",
-            items: vec![
-                s("import.stillFootage", "Still Footage", Kind::Choice(&[("Length of Composition", "compLength"), ("Duration (Seconds)", "seconds")]), true),
-                s("import.stillSeconds", "Still Duration", Kind::Float(0.04, 86_400.0, "s"), true),
-                s("import.sequenceFps", "Sequence Footage", Kind::Float(1.0, 999.0, "frames per second"), true),
-                s("import.reportMissingFrames", "Report Missing Frames", B, true),
-                s(
-                    "import.autoReloadFootage",
-                    "Automatically Reload Footage",
-                    Kind::Choice(&[("Off", "off"), ("Non-Sequence Footage", "nonSequence"), ("All Footage", "all")]),
-                    true,
-                ),
-                s(
-                    "import.unlabeledAlpha",
-                    "Interpret Unlabeled Alpha As",
-                    Kind::Choice(&[
-                        ("Ask User", "ask"),
-                        ("Guess", "guess"),
-                        ("Ignore", "ignore"),
-                        ("Straight", "straight"),
-                        ("Premultiplied", "premultiplied"),
-                    ]),
-                    true,
-                ),
-                s(
-                    "import.dragImportAs",
-                    "Default Drag Import As",
-                    Kind::Choice(&[("Footage", "footage"), ("Composition", "comp"), ("Composition - Retain Layer Sizes", "compLayerSizes")]),
-                    true,
-                ),
-            ],
+            items: {
+                let mut items = vec![
+                    s(
+                        "import.stillFootage",
+                        "Still Footage",
+                        Kind::Choice(&[("Length of Composition", "compLength"), ("Duration (Seconds)", "seconds")]),
+                        true,
+                    ),
+                    s("import.stillSeconds", "Still Duration", Kind::Float(0.04, 86_400.0, "s"), true),
+                    s("import.sequenceFps", "Sequence Footage", Kind::Float(1.0, 999.0, "frames per second"), true),
+                    s("import.reportMissingFrames", "Report Missing Frames", B, true),
+                    s(
+                        "import.autoReloadFootage",
+                        "Automatically Reload Footage",
+                        Kind::Choice(&[("Off", "off"), ("Non-Sequence Footage", "nonSequence"), ("All Footage", "all")]),
+                        true,
+                    ),
+                    s(
+                        "import.unlabeledAlpha",
+                        "Interpret Unlabeled Alpha As",
+                        Kind::Choice(&[
+                            ("Ask User", "ask"),
+                            ("Guess", "guess"),
+                            ("Ignore", "ignore"),
+                            ("Straight", "straight"),
+                            ("Premultiplied", "premultiplied"),
+                        ]),
+                        true,
+                    ),
+                    s(
+                        "import.dragImportAs",
+                        "Default Drag Import As",
+                        Kind::Choice(&[("Footage", "footage"), ("Composition", "comp"), ("Composition - Retain Layer Sizes", "compLayerSizes")]),
+                        true,
+                    ),
+                ];
+                // The desktop app's import file browser; the web app always uses the browser's own picker.
+                if !cfg!(target_arch = "wasm32") {
+                    items.push(s("import.systemFileDialog", "Use System File Dialog for Import", B, true));
+                }
+                items
+            },
         },
         Page {
             id: "export",

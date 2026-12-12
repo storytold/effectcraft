@@ -137,6 +137,32 @@ fn force_alphabetical_order_takes_every_image_of_the_type() {
 }
 
 #[test]
+fn alphabetical_import_can_keep_collapsed_runs_separate() {
+    let names = ["left_2.png", "left_10.png", "right_2.png", "right_10.png"];
+    let dir = folder(&names);
+    let paths: Vec<_> = names.iter().map(|name| at(&dir, name)).collect();
+    let mut s = session();
+    let result = s
+        .execute(
+            "file.import",
+            json!({
+                "paths": paths,
+                "sequence": true,
+                "alphabetical": true,
+                "preserveSequenceRuns": true,
+            }),
+        )
+        .unwrap();
+    let items = result["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2, "{result}");
+    for (item, expected) in items.iter().zip([["left_10.png", "left_2.png"], ["right_10.png", "right_2.png"]]) {
+        let (_, footage) = footage(&s, item);
+        assert!(footage.alphabetical);
+        assert_eq!(footage.sequence.iter().map(|p| crate::sequence::file_name(p)).collect::<Vec<_>>(), expected);
+    }
+}
+
+#[test]
 fn interpret_footage_start_timecode_relabels_source_time() {
     let dir = folder(&RUN);
     let mut s = session();
