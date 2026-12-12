@@ -46,6 +46,16 @@
     import init, * as ec from "./effectcraft_web.js";
     const t0 = performance.now();
     window.effectcraftLoad = {};
+    // A `File`/`Blob` or a URL to fetch, as [name, bytes]; `unnamed` names a plain Blob (which
+    // has no name) when no `name` is given, and without it such a Blob is refused.
+    const fileBytes = async (fileOrUrl, name, unnamed) => {
+      const url = typeof fileOrUrl === "string";
+      const n = name || (url ? fileOrUrl.split("/").pop() : fileOrUrl.name) || unnamed;
+      if (!n) throw new TypeError("a Blob has no name: pass one as the second argument");
+      const body = url ? await fetch(fileOrUrl) : fileOrUrl;
+      if (url && !body.ok) throw new Error(`${fileOrUrl}: HTTP ${body.status}`);
+      return [n, new Uint8Array(await body.arrayBuffer())];
+    };
     // The agent / test API: the desktop control channel as promises (docs/web.md).
     window.effectcraft = {
       request: (method, params) => ec.request(method, params ?? {}),
@@ -56,17 +66,10 @@
       renderFrame: (params) => ec.request("render.frame", { base64: true, ...(params ?? {}) }),
       files: () => ec.files(),
       readFile: (path) => ec.readFile(path),
-      addFile: async (fileOrUrl, name) => {
-        let bytes;
-        if (typeof fileOrUrl === "string") {
-          bytes = new Uint8Array(await (await fetch(fileOrUrl)).arrayBuffer());
-          name = name ?? fileOrUrl.split("/").pop();
-        } else {
-          bytes = new Uint8Array(await fileOrUrl.arrayBuffer());
-          name = name ?? fileOrUrl.name;
-        }
-        return ec.addFile(name, bytes);
-      },
+      addFile: async (fileOrUrl, name) => ec.addFile(...(await fileBytes(fileOrUrl, name))),
+      // A font file (TrueType / OpenType) for this session, on the page and in the render workers.
+      // (the name only labels its errors, so a plain Blob needs none)
+      addFont: async (fileOrUrl, name) => ec.addFont(...(await fileBytes(fileOrUrl, name, "untitled"))),
       info: () => ({
         ...ec.info(),
         crossOriginIsolated: self.crossOriginIsolated,
