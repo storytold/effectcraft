@@ -1802,15 +1802,20 @@ impl GpuContext {
         Some(g)
     }
 
-    /// Upload a decoded footage picture once while the footage source keeps it: every layer
-    /// and effect input showing the same frame shares the texture (`Renderer::footage_picture`).
-    pub(crate) fn upload_picture(&self, img: &Arc<Image>) -> Option<GpuImage> {
-        if let Some(t) = self.pictures.lock().ok().and_then(|mut p| p.get(img)) {
+    /// Share a footage texture for the decoded picture and its conversion. Convert only on a
+    /// miss, with the CPU layer's pixel math. The upload retains no converted CPU pixels.
+    pub(crate) fn upload_picture(&self, img: &Arc<Image>, conversion: Option<effectcraft_color::Conversion>) -> Option<GpuImage> {
+        if let Some(t) = self.pictures.lock().ok().and_then(|mut p| p.get(img, conversion)) {
             return Some(t);
         }
-        let tex = self.upload_image(img)?;
+        let converted = conversion.map(|c| {
+            let mut converted = img.as_ref().clone();
+            effectcraft_render::color::convert(&mut converted, &c);
+            converted
+        });
+        let tex = self.upload_image(converted.as_ref().unwrap_or(img))?;
         if let Ok(mut p) = self.pictures.lock() {
-            p.insert(img, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
+            p.insert(img, conversion, tex.clone(), crate::upload::PICTURE_BUDGET.min(self.upload_budget() / 4));
         }
         Some(tex)
     }
