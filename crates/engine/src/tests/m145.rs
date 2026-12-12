@@ -520,7 +520,7 @@ fn recent_footage_and_presets_are_remembered() {
     let mut s = session();
     let a = solid(&mut s, "#ff0000");
     // Imports are remembered even when the build has no decoder (the error comes after).
-    let _ = s.execute("file.import", json!({"paths": ["/x/clip.mov", "/x/still.png"]}));
+    s.execute("file.import", json!({"paths": ["/x/clip.mov", "/x/still.png"]})).unwrap();
     assert_eq!(s.prefs.recent_footage, ["/x/still.png", "/x/clip.mov"]);
     let (e, _) = crate::menus::dynamic(&s, "recentFootage", &Default::default());
     assert_eq!(e.iter().map(|e| e.label.as_str()).collect::<Vec<_>>(), ["still.png", "clip.mov"]);

@@ -519,7 +519,7 @@ fn default_spatial_interpolation_linear() {
     let mut s = session_with_comp();
     s.execute("layer.newNull", json!({})).unwrap();
     s.execute("prop.set", json!({"path": "transform/position", "value": [0, 0], "time": 0})).unwrap();
-    s.execute("prop.toggleAnimation", json!({"path": "transform/position", "value": true})).ok();
+    s.execute("prop.toggleAnimation", json!({"path": "transform/position", "value": true})).unwrap();
     s.execute("prop.addKey", json!({"path": "transform/position", "time": 0})).unwrap();
     let auto =
         |s: &Session| s.active_comp().unwrap().layers[0].props.prop("transform/position").unwrap().keys.iter().map(|k| k.spatial_auto).collect::<Vec<_>>();

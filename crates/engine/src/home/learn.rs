@@ -516,7 +516,7 @@ mod tests {
         // A matching command with the wrong parameters doesn't complete a `when` step.
         s.execute("learn.start", json!({"id": "3d-scene"})).unwrap();
         s.execute("learn.step", json!({"action": "goto", "index": 2})).unwrap();
-        s.execute("layer.setSwitch", json!({"switch": "shy", "value": true})).ok();
+        s.execute("layer.setSwitch", json!({"switch": "shy", "value": true})).unwrap();
         assert_eq!(s.learn.as_ref().unwrap().step, 2);
         s.execute("learn.stop", json!({})).unwrap();
         assert!(s.learn.is_none());

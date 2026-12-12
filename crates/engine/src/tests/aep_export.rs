@@ -43,9 +43,9 @@ fn export_aep_writes_a_file_that_imports_back() {
 #[test]
 fn losses_are_refused_unless_allowed_and_a_dry_run_only_reports() {
     let mut s = session();
-    s.execute("layer.newText", json!({})).ok();
+    s.execute("layer.newText", json!({})).unwrap();
     // A parallel light is not written (no sampled case).
-    s.execute("layer.newLight", json!({"kind": "Parallel"})).ok();
+    s.execute("layer.newLight", json!({"kind": "Parallel"})).unwrap();
     let (_dir, path) = tmp("lossy.aep");
     let _ = std::fs::remove_file(&path);
     let err = s.execute_checked("file.exportAep", json!({"path": path})).unwrap_err().to_string();
