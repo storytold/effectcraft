@@ -52,6 +52,7 @@ fn stream() -> &'static Stream {
 }
 
 const HLG: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 18, matrix: 9, full_range: false };
+const PQ: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false };
 const SDR: ColorInfo = ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false };
 
 /// The stream's sample entry, of type `format`, tagged `color`, with Dolby Vision configuration `dv`.
@@ -204,44 +205,49 @@ fn set_word(bytes: &mut [u8], at: usize, f: &dyn Fn(u32) -> u32) {
     bytes[at..at + 4].copy_from_slice(&value.to_be_bytes());
 }
 
-/// `first`, a movie with frames, with the one sample description of `second`'s track listed
-/// first when `added_first` or last otherwise, and every frame of `first` pointing at
-/// description 2: the added description and the frames' own each in turn is the one that is
-/// listed first and the one the frames use. The writer puts `moov` after `mdat`, so the added
-/// bytes move no chunk offset.
-fn add_a_description(mut first: Vec<u8>, second: &[u8], added_first: bool) -> Vec<u8> {
-    const STBL: [&[u8; 4]; 5] = [b"moov", b"trak", b"mdia", b"minf", b"stbl"];
-    let stsd = [&STBL[..], &[b"stsd"]].concat();
-    let (from, to) = box_path(second, &stsd)[5];
+/// The box on the path `names` with the payload `new` makes of its own. The boxes around it grow
+/// with it; the writer puts `moov` after `mdat`, so no chunk offset moves.
+fn rewrite_box(bytes: &mut Vec<u8>, names: &[&[u8; 4]], new: impl FnOnce(&[u8]) -> Vec<u8>) {
+    let path = box_path(bytes, names);
+    let &(start, end) = path.last().expect("a box");
+    let payload = new(&bytes[start + 8..end]);
+    let old = (end - start - 8) as u32;
+    for &(outer, _) in &path {
+        set_word(bytes, outer, &|size| size + payload.len() as u32 - old);
+    }
+    bytes.splice(start + 8..end, payload);
+}
+
+/// `movie`, a MOV of the stream, with the one sample description of `other`'s track listed beside
+/// its own, before it if `first`, and each frame using the description `uses` gives it, counted
+/// from 1.
+fn with_a_description(mut movie: Vec<u8>, other: &[u8], first: bool, uses: [u32; FRAMES as usize]) -> Vec<u8> {
+    let table = |name| [b"moov", b"trak", b"mdia", b"minf", b"stbl", name];
+    let words = |words: &[u32]| words.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    let &(from, to) = box_path(other, &table(b"stsd")).last().expect("stsd");
     // The description itself, after `stsd`'s header, version, flags and count.
-    let added = &second[from + 16..to];
-    let path = box_path(&first, &stsd);
-    for &(start, _) in &path {
-        set_word(&mut first, start, &|size| size + added.len() as u32);
-    }
-    let (start, end) = path[5];
-    set_word(&mut first, start + 12, &|count| count + 1);
-    let insert_at = if added_first { start + 16 } else { end };
-    first.splice(insert_at..insert_at, added.iter().copied());
-    // `stsc` runs of chunks: first chunk, samples per chunk, and the description they use.
-    let (stsc, _) = box_path(&first, &[&STBL[..], &[b"stsc"]].concat())[5];
-    let runs = u32::from_be_bytes(first[stsc + 12..stsc + 16].try_into().expect("runs")) as usize;
-    for run in 0..runs {
-        set_word(&mut first, stsc + 16 + run * 12 + 8, &|_| 2);
-    }
-    first
-}
-
-/// `first` with the sample description of `second`, a movie of the same frames, listed after its
-/// own, and every frame pointed at it: a movie whose first description no frame uses.
-fn frames_on_a_second_description(first: Vec<u8>, second: &[u8]) -> Vec<u8> {
-    add_a_description(first, second, false)
-}
-
-/// A movie of `frames` with the description of `decoy`, a movie of another stream, listed before
-/// its own and used by no frame: a first description of its own the frames never name.
-fn an_unused_description_before_its_own(frames: Vec<u8>, decoy: &[u8]) -> Vec<u8> {
-    add_a_description(frames, decoy, true)
+    let added = &other[from + 16..to];
+    rewrite_box(&mut movie, &table(b"stsd"), |stsd| {
+        let own = &stsd[8..];
+        [&stsd[..4], &words(&[2]), if first { added } else { own }, if first { own } else { added }].concat()
+    });
+    // A chunk's frames share a description, so each frame gets a chunk of its own: the offset it
+    // has in the one chunk the writer makes of them.
+    let count = uses.len() as u32;
+    rewrite_box(&mut movie, &table(b"stco"), |stco| {
+        assert_eq!(stco[4..8], words(&[1]), "one chunk");
+        let start = u32::from_be_bytes(stco[8..12].try_into().expect("offset"));
+        let offsets = stream().frames.iter().scan(start, |next, (data, _)| {
+            let at = *next;
+            *next += data.len() as u32;
+            Some(at)
+        });
+        [words(&[0, count]), words(&offsets.collect::<Vec<_>>())].concat()
+    });
+    // `stsc`'s runs of chunks: the first chunk, its samples, and the description they use.
+    let runs: Vec<u32> = (1..).zip(uses).flat_map(|(chunk, description)| [chunk, 1, description]).collect();
+    rewrite_box(&mut movie, &table(b"stsc"), |_| [words(&[0, count]), words(&runs)].concat());
+    movie
 }
 
 /// A movie whose one track carries an APV sample description and no frames: only the
@@ -378,14 +384,55 @@ fn a_fragmented_movie_is_read_from_the_track_that_plays() {
 #[test]
 fn a_movie_is_read_from_the_sample_description_its_frames_use() {
     let dir = folder();
-    let unused = frames_on_a_second_description(movie(b"dvh1", profile_5(), false), &movie(b"hvc1", iphone(), false));
+    let unused = with_a_description(movie(b"dvh1", profile_5(), false), &movie(b"hvc1", iphone(), false), false, [2; FRAMES as usize]);
     let (s, r) = import(&dir, "unused-profile-5.mov", &unused);
     assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
     assert_eq!(footage(&s, &r).dolby_vision, iphone().map(|c| c.summary()));
-    let used = frames_on_a_second_description(movie(b"hvc1", iphone(), false), &movie(b"dvh1", profile_5(), false));
+    let used = with_a_description(movie(b"hvc1", iphone(), false), &movie(b"dvh1", profile_5(), false), false, [2; FRAMES as usize]);
     let (_, r) = import(&dir, "used-profile-5.mov", &used);
     assert_eq!(r["items"], json!([]), "{r}");
     assert!(r["errors"].to_string().contains("Dolby Vision profile 5"), "{r}");
+}
+
+/// One decoder and one colour profile serve a whole clip, so nothing read from a movie whose frames
+/// change Dolby Vision configuration partway is right for all of them: File ▸ Import makes nothing
+/// and says why, whatever the other configuration is and whichever comes first. The browser's
+/// import refuses it too.
+#[test]
+fn a_movie_that_changes_configuration_partway_is_refused_saying_so() {
+    let hdr10 = DolbyVisionConfig::new(8, 4, true, false, true, 1).ok();
+    let dir = folder();
+    for (name, other) in [("profile-5", entry(b"dvh1", HLG, profile_5())), ("hdr10", entry(b"hvc1", PQ, hdr10)), ("none", entry(b"hvc1", HLG, None))] {
+        for (order, uses) in [("then", [1, 1, 2, 2]), ("after", [2, 2, 1, 1])] {
+            let name = format!("8.4-{order}-{name}.mov");
+            let other = movie_of(vec![track(other.clone(), true)], false);
+            let bytes = with_a_description(movie(b"hvc1", iphone(), false), &other, false, uses);
+            let (_, r) = import(&dir, &name, &bytes);
+            assert_eq!(r["items"], json!([]), "{name}: {r}");
+            let errors = r["errors"].to_string();
+            assert!(errors.contains(&name) && errors.contains("Dolby Vision configuration changes"), "{name}: {r}");
+            let e = effectcraft_media::probe_bytes(&name, bytes.into()).err().unwrap_or_else(|| panic!("{name} probed from memory"));
+            assert!(e.to_string().contains("Dolby Vision configuration changes"), "{name}: {e}");
+        }
+    }
+}
+
+/// Frames that use two sample descriptions of one kind of Dolby Vision, as two iPhone recordings
+/// joined without encoding again can, show as the movie without any does. The level, which says
+/// how much there is to decode and nothing of how it shows, may differ.
+#[test]
+fn a_movie_whose_descriptions_agree_on_dolby_vision_shows_every_frame() {
+    let dir = folder();
+    let (plain, _) = import(&dir, "plain.mov", &movie(b"hvc1", None, false));
+    let shown = frames(&plain);
+    for level in [4, 9] {
+        let other = movie(b"hvc1", DolbyVisionConfig::new(8, level, true, false, true, 4).ok(), false);
+        let name = format!("level-{level}.mov");
+        let (s, r) = import(&dir, &name, &with_a_description(movie(b"hvc1", iphone(), false), &other, false, [1, 1, 2, 2]));
+        assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{name}: {r}");
+        assert_eq!(footage(&s, &r).dolby_vision, iphone().map(|c| c.summary()), "{name}");
+        assert!(frames(&s) == shown, "{name} shows other frames than the plain movie");
+    }
 }
 
 /// The frames' own description decides not just what is read of the movie but how its samples are
@@ -397,7 +444,7 @@ fn frames_are_played_when_only_the_unused_description_is_apv() {
     let dir = folder();
     let (plain, _) = import(&dir, "plain.mov", &movie(b"hvc1", None, false));
     let shown = frames(&plain);
-    let with = an_unused_description_before_its_own(movie(b"hvc1", None, false), &apv_description_movie());
+    let with = with_a_description(movie(b"hvc1", None, false), &apv_description_movie(), true, [2; FRAMES as usize]);
     let (s, r) = import(&dir, "unused-apv-first.mov", &with);
     assert_eq!((&r["errors"], &r["warnings"]), (&json!([]), &json!([])), "{r}");
     assert_eq!(frames(&s), shown, "{r}: frames differ from the plain HEVC movie's");

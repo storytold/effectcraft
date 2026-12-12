@@ -174,6 +174,11 @@ without the metadata, and File ▸ Import refuses it with a message naming the p
 read is the video track that plays: a track a fragmented movie declares but never fills is
 passed over.
 
+One colour profile serves a whole clip, so a movie whose frames change Dolby Vision profile or
+kind of base layer partway, or stop or start being Dolby Vision (clips joined without encoding
+them again), is refused as well, with a message saying the configuration changes. Frames that
+differ only in the Dolby Vision level play as one clip.
+
 Agents: `item.metadata` and `mediaBrowser.fileInfo` report it as `dolbyVision`, and the saved
 footage keeps `dolby_vision` (left out when a movie has none, so older projects open and save
 unchanged). `file.import` lists a refused file in `errors`.

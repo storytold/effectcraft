@@ -12,7 +12,8 @@
 //! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); `Vorbis`, or a
 //! track it declines, sends the whole file to `filmcraft-codecs`.
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
-//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
+//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, or frames whose sample
+//!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]).
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
 //!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, or declined
@@ -1001,6 +1002,18 @@ fn open_isobmff(name: &str, source: SharedBytes) -> Option<Result<SharedSource>>
     open_isobmff_with_workers(name, source, worker_cap()).map(|result| result.map(|source| source as SharedSource))
 }
 
+/// Whether `track`'s frames use more than one sample description and those it lists don't all state
+/// the same Dolby Vision configuration. FilmCraft's reader says whether that changes how the frames
+/// show (`VideoStreamInfo::dolby_vision_switches`, which the shared stream information lacks), so
+/// it gets such a movie: the question has one answer, for EffectCraft and FilmCraft alike.
+fn mixes_dolby_vision(track: &isobmff::Track) -> bool {
+    track.has_mixed_descriptions() && {
+        let configuration = |e: &isobmff::SampleEntry| e.video.as_ref().and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let mut configurations = track.entries.iter().map(configuration);
+        configurations.next().is_some_and(|first| configurations.any(|c| c != first))
+    }
+}
+
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
@@ -1020,6 +1033,9 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
 
     let (video_info, video_state, presentation, duration) = if let Some(v_idx) = video_idx {
         let video_track = &file.tracks[v_idx];
+        if mixes_dolby_vision(video_track) {
+            return None;
+        }
         let video_params = video_track.codec_params();
         // What the footage says of its picture is read from the sample description the decoder is
         // handed, which is the one the frames name and not always the first the track lists.

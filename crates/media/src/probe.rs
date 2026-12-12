@@ -199,12 +199,19 @@ fn turn_footage(f: &mut Footage, turn: Orientation) {
 /// doesn't show without the Dolby Vision metadata (profile 5) is refused, with the profile named:
 /// EffectCraft shows only the base layer and doesn't apply the metadata, so its colours would be
 /// wrong. Which configuration that is, and whether its base layer shows, is the source's report
-/// of the track it decodes.
+/// of the track it decodes. A movie whose frames change configuration partway is refused too: one
+/// decoder and one colour profile, its first frame's, serve the whole clip, so the frames after an
+/// HLG part that are HDR10 or profile 5 would show in wrong colours with nothing to say so.
 pub(crate) fn footage_from_source(path: &str, src: &crate::stream::MediaSource) -> Result<Footage> {
     let f = match src {
         crate::stream::MediaSource::Craft(s) => footage_from_craft_info(path, s.info()),
         crate::stream::MediaSource::Film(s) => footage_from_info(path, s.info()),
     };
+    if let crate::stream::MediaSource::Film(s) = src
+        && s.info().video.as_ref().is_some_and(|v| v.dolby_vision_switches)
+    {
+        return Err(MediaError::Unsupported("Dolby Vision configuration changes partway through the video, so EffectCraft can't show it".into()));
+    }
     match f.dolby_vision {
         Some(dv) if !dv.base_layer_compatible() => {
             Err(MediaError::Unsupported(format!("Dolby Vision profile {} has no HDR10, SDR or HLG base layer, so EffectCraft can't show it", dv.profile)))
