@@ -174,14 +174,17 @@ pub(crate) fn video_track(codec: &str, private: Option<&[u8]>, rate: FrameRate, 
     v
 }
 
-pub(crate) fn webm_head(duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
+/// The EBML header, the Segment size placeholder, Info and Tracks, for a Matroska-family file:
+/// `doc_type` is `"webm"` for WebM or `"matroska"` for MKV. Returns the head, the Segment size
+/// offset and the start of the Segment body.
+pub(crate) fn webm_head(doc_type: &str, duration_ms: f64, video: &[u8], audio: &OpusTrack) -> (Vec<u8>, u64, u64) {
     let mut head = vec![];
     let mut eb = vec![];
     el_uint(&mut eb, 0x4286, 1);
     el_uint(&mut eb, 0x42F7, 1);
     el_uint(&mut eb, 0x42F2, 4);
     el_uint(&mut eb, 0x42F3, 8);
-    el_str(&mut eb, 0x4282, "webm");
+    el_str(&mut eb, 0x4282, doc_type);
     el_uint(&mut eb, 0x4287, 4);
     el_uint(&mut eb, 0x4285, 2);
     el(&mut head, EBML, &eb);
@@ -303,7 +306,7 @@ pub(crate) async fn webm(job: &Cx<'_>, comp: &Comp, w: u32, h: u32, st: &mut Sta
     // Each write is timed before its error is passed on: a failed export's line keeps the time.
     let mut file = job.timed(Stage::Write, || job.create(&path))?;
     let v = video_track("V_VP9", None, rate, w, h, alpha);
-    let (head, size_pos, seg_start) = webm_head(duration_ms, &v, &audio);
+    let (head, size_pos, seg_start) = webm_head("webm", duration_ms, &v, &audio);
     job.timed(Stage::Write, || file.write_all(&head).map_err(io))?;
     let mut seg_len = head.len() as u64 - seg_start;
 

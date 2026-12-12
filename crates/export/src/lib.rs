@@ -320,6 +320,7 @@ async fn export_with(cx: &Cx<'_>, progress: &mut dyn FnMut(&Progress) -> bool, t
         }
         OutputFormat::Gif => gif_export(cx, comp, w, h, &mut st).await?,
         OutputFormat::WebM => webm::webm(cx, comp, w, h, &mut st).await?,
+        OutputFormat::Mkv => webm_av1::mkv_av1(cx, comp, w, h, &mut st).await?,
         OutputFormat::Wav => webm::audio_file(cx, comp, false, &mut st)?,
         OutputFormat::Aiff => webm::audio_file(cx, comp, true, &mut st)?,
         f if f.is_sequence() => sequence(cx, comp, w, h, &mut st).await?,

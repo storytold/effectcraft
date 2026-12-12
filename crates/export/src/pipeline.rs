@@ -1133,7 +1133,7 @@ pub(crate) fn describe_encoder(om: &OutputModule) -> String {
     let mut label = om.format.label().to_string();
     let settings = match om.format {
         OutputFormat::H264 => format!(", {} kbps", om.bitrate_kbps),
-        OutputFormat::Hevc | OutputFormat::Av1 => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
+        OutputFormat::Hevc | OutputFormat::Av1 | OutputFormat::Mkv => format!(", profile {}, {}", om.codec.profile.label(), rate(om)),
         // (alpha needs a 4444 flavour: the encoder promotes the profile, so the log names that one)
         OutputFormat::ProRes => {
             let profile = if om.channels == Channels::Rgba && !om.prores_profile.is_4444() { ProResProfile::P4444 } else { om.prores_profile };
