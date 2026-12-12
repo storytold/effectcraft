@@ -558,8 +558,9 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let target = at.unwrap_or(lt);
         // After Effects: editing the value with the CTI on one of several selected keys moves all
         // the selected keys by the same change, measured from the stored key (even a muted one); between keys, or at an explicit
-        // other time, it only edits that key.
-        if selected.len() > 1 && target == lt && selected.contains(&target) && key_at(&pr.keys, target).is_some() && nv.interpolates() {
+        // other time, it only edits that key.  Opt-in: a plain value edit must not silently
+        // overwrite other selected keys (a stale or marquee selection is easy to miss).
+        if b_p(p, "editAllSelected").unwrap_or(false) && selected.len() > 1 && target == lt && selected.contains(&target) && key_at(&pr.keys, target).is_some() && nv.interpolates() {
             let stored = key_at(&pr.keys, target).and_then(|i| pr.keys.get(i)).map(|k| k.value.components()).unwrap_or_default();
             let delta: Vec<f64> = nv.components().iter().zip(&stored).map(|(n, o)| n - o).collect();
             let range = if let effectcraft_project::ParamUi::Slider { min, max, .. } = pr.ui { Some((min, max)) } else { None };
@@ -1561,7 +1562,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Property Value",
             [],
             None,
-            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
+            "{layer?, path|prop, value, time? (layer s by default), timeBase?: layer|comp, merge?, selected? (also the other selected layers), offset? (them by the same change), editAllSelected? (with the CTI on a selected key: offset the other selected keys too), proportional? (with offset: Proportional Scrubbing, each layer by its share in selection order, the first none, the last all), dims? (with selected, a typed value: the components edited, e.g. [2] for Z; the other layers keep the rest of their own value), follow? (with dims: components that move on each other layer by the change its first typed component takes), factor? (with selected, a typed `*` or `/`: the other layers take their own value times it, in the dims components of a vector), addend? (the same for a typed `+`: their own value plus it)}",
             has_layers,
             set_selected
         ),
