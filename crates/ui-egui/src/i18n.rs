@@ -115,10 +115,6 @@ pub(crate) fn swedish(app: &EffectcraftApp) -> bool {
     language(app) == "sv"
 }
 
-pub(crate) fn bosnian(app: &EffectcraftApp) -> bool {
-    language(app) == "bs"
-}
-
 /// The UI is in Arabic.
 pub(crate) fn arabic(app: &EffectcraftApp) -> bool {
     language(app) == "ar"
@@ -405,134 +401,72 @@ pub(crate) fn effect_category(children: &[MenuNode], source: &str) -> Option<Str
     (!children.is_empty() && children.iter().all(|c| matches!(c, MenuNode::Item(e) if e.command == "effect.apply"))).then(|| effects::category(source))
 }
 
-/// Polish names for the Assign Shortcut submenus that carry a workspace's or 3D view's name.
-fn polish_assign_shortcut(source: &str, shown: &str) -> Option<String> {
+/// Shortcut-assignment labels for the “Assign Shortcut to …” submenus, one branch per language.
+fn assign_shortcut(language: &str, source: &str, shown: &str) -> Option<String> {
     let named = shown.strip_prefix("Assign Shortcut to “")?;
-    match source {
-        "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Przypisz skrót do obszaru roboczego „{name}”")),
-        "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Przypisz skrót do widoku 3D „{name}”")),
+    match language {
+        "pl" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Przypisz skrót do obszaru roboczego „{name}”")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Przypisz skrót do widoku 3D „{name}”")),
+            _ => None,
+        },
+        "cs" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Přiřadit zkratku pracovnímu prostoru „{name}“")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Přiřadit zkratku 3D zobrazení „{name}“")),
+            _ => None,
+        },
+        "uk" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Призначити скорочення для робочого простору «{name}»")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Призначити скорочення для вигляду 3D «{name}»")),
+            _ => None,
+        },
+        "ja" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("ワークスペース「{name}」にショートカットを割り当て")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("「{name}」にショートカットを割り当て")),
+            _ => None,
+        },
+        "zh-hans" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("为工作区“{name}”指定快捷键")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("为 3D 视图“{name}”指定快捷键")),
+            _ => None,
+        },
+        "zh-hant" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("為工作區“{name}”指定快速鍵")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("為 3D 檢視“{name}”指定快速鍵")),
+            _ => None,
+        },
+        "es" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Asignar método abreviado al espacio de trabajo “{name}”")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Asignar método abreviado a la vista 3D “{name}”")),
+            _ => None,
+        },
+        "pt-br" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Atribuir atalho à área de trabalho “{name}”")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Atribuir atalho à visualização 3D “{name}”")),
+            _ => None,
+        },
+        "ka" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("მალსახმობის მინიჭება 3D ხედისთვის „{name}“")),
+            _ => None,
+        },
+        "sv" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Tilldela kortkommando till arbetslayouten ”{name}”")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Tilldela kortkommando till 3D-vyn ”{name}”")),
+            _ => None,
+        },
+        "bs" => match source {
+            "Assign Shortcut to Workspace" => named.strip_suffix("” Workspace").map(|name| format!("Dodijeli prečac za radni prostor „{name}“")),
+            "Assign Shortcut to 3D View" => named.strip_suffix('”').map(|name| format!("Dodijeli prečac za 3D pogled „{name}“")),
+            _ => None,
+        },
         _ => None,
     }
 }
 
 pub(crate) fn submenu(app: &EffectcraftApp, source: &str, shown: String) -> String {
-    match language(app) {
-        "pl" => {
-            if let Some(label) = polish_assign_shortcut(source, &shown) {
-                return label;
-            }
-        }
-        "cs" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Přiřadit zkratku pracovnímu prostoru „{name}“");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Přiřadit zkratku 3D zobrazení „{name}“");
-            }
-        }
-        "uk" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Призначити скорочення для робочого простору «{name}»");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Призначити скорочення для вигляду 3D «{name}»");
-            }
-        }
-        "ja" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("ワークスペース「{name}」にショートカットを割り当て");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("「{name}」にショートカットを割り当て");
-            }
-        }
-        "zh-hans" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("为工作区“{name}”指定快捷键");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("为 3D 视图“{name}”指定快捷键");
-            }
-        }
-        "zh-hant" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("為工作區“{name}”指定快速鍵");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("為 3D 檢視“{name}”指定快速鍵");
-            }
-        }
-        "es" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Asignar método abreviado al espacio de trabajo “{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Asignar método abreviado a la vista 3D “{name}”");
-            }
-        }
-        "pt-br" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Atribuir atalho à área de trabalho “{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Atribuir atalho à visualização 3D “{name}”");
-            }
-        }
-        "ka" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("მალსახმობის მინიჭება სამუშაო სივრცისთვის „{name}“");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("მალსახმობის მინიჭება 3D ხედისთვის „{name}“");
-            }
-        }
-        "sv" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Tilldela kortkommando till arbetslayouten ”{name}”");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Tilldela kortkommando till 3D-vyn ”{name}”");
-            }
-        }
-        "bs" => {
-            if source == "Assign Shortcut to Workspace" {
-                if let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix("” Workspace")) {
-                    return format!("Dodijeli prečac za radni prostor „{name}“");
-                }
-            } else if source == "Assign Shortcut to 3D View"
-                && let Some(name) = shown.strip_prefix("Assign Shortcut to “").and_then(|s| s.strip_suffix('”'))
-            {
-                return format!("Dodijeli prečac za 3D pogled „{name}“");
-            }
-        }
-        _ => {}
+    if let Some(label) = assign_shortcut(language(app), source, &shown) {
+        return label;
     }
     label(app, "", &shown).into()
 }
