@@ -1948,6 +1948,9 @@ pub(crate) struct Enc<'g> {
     pending: usize,
     /// A dispatch named a kernel the device doesn't have (see [`Enc::take_missing`]).
     missing: bool,
+    /// A speculative effect must decline instead of downloading pixels that a
+    /// fallback may need to download again.
+    resident_only: bool,
     /// This `Enc`'s id in the texture pool (textures it may reuse at once).
     owner: u64,
     /// `owner` is lent ([`Enc::lent`]) and outlives this `Enc`.
@@ -1983,7 +1986,7 @@ impl<'g> Enc<'g> {
 
     pub fn new(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.register()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: false }
+        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: false }
     }
 
     /// An `Enc` for self-contained work (an effect chain): once it is dropped, its working
@@ -1995,7 +1998,7 @@ impl<'g> Enc<'g> {
     /// effect's intermediates stayed allocated until the frame ended.
     pub(crate) fn lent(g: &'g GpuContext) -> Enc<'g> {
         let owner = g.pool.lock().map(|mut p| p.lend()).unwrap_or(0);
-        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, owner, lent: true }
+        Enc { g, enc: None, last_submit: None, pending: 0, missing: false, resident_only: false, owner, lent: true }
     }
 
     /// `img` is used by this `Enc`: if another `Enc` made it, that one must not reuse it at once
@@ -2262,6 +2265,9 @@ impl<'g> Enc<'g> {
 
     /// Read an image back to the CPU (submits and waits). `None` where readback is impossible.
     pub fn download(&mut self, img: &GpuImage) -> Option<Image> {
+        if self.resident_only {
+            return None;
+        }
         self.uses(img);
         let layout = crate::readback::Layout::new(img.width, img.height, 16, self.g.device.limits().max_buffer_size)
             .map_err(|e| log::error!("gpu image readback: {e}"))
@@ -2273,6 +2279,13 @@ impl<'g> Enc<'g> {
             return None;
         }
         Some(Image { width: img.width, height: img.height, data })
+    }
+
+    pub fn without_downloads<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
+        let previous = std::mem::replace(&mut self.resident_only, true);
+        let result = f(self);
+        self.resident_only = previous;
+        result
     }
 
     /// Tightly packed texel bytes of a texture (`bpp` bytes per pixel).

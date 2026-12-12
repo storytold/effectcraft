@@ -1971,6 +1971,44 @@ fn isolated_effects_stay_resident() {
 }
 
 #[test]
+fn isolated_histogram_fallback_reads_input_only_once() {
+    let Some(g) = gpu() else { return };
+    let mut scene = Scene::new(BitDepth::Bpc32);
+    let bg = scene.footage(97, 61);
+    scene.push(bg);
+    let mut layer = scene.footage(70, 44);
+    layer.preserve_transparency = true;
+    scene.effect(&mut layer, "ec.color.autolevels", &[]);
+    scene.effect(&mut layer, "ec.blur.fastbox", &[("radius", n(1.5))]);
+    scene.push(layer);
+    let before = g.ctx.transfer_stats();
+    check("isolated histogram fallback", compare_at(&scene, opts(), Tick::ZERO), 0.0);
+    // At most the ordinary histogram measurement and the final parity read.
+    assert!(g.ctx.transfer_stats().readbacks - before.readbacks <= 2);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn resident_effects_decline_incomplete_coverage() {
+    use effectcraft_render::FxTarget;
+    hold_gpu_lock();
+    let Some(mut ctx) = require_gpu("coverage limit", pollster::block_on(crate::context::GpuContext::request())) else { return };
+    ctx.max_dim = 64;
+    let mut e = crate::context::Enc::new(&ctx);
+    for isolated in [false, true] {
+        for width in [64, 65] {
+            let src = e.zeros(16, 16);
+            let mut fx = crate::effects::GpuFx::new(&mut e, src, [0.0; 2], 1.0, None);
+            if isolated {
+                fx.require_resident();
+            }
+            fx.cover([f64::from(width), 16.0]);
+            assert_eq!(fx.finish().map(|(img, _, _)| img.width), (width <= 64).then_some(width));
+        }
+    }
+}
+
+#[test]
 fn isolated_effects_decline_cpu_steps_without_download() {
     use effectcraft_render::FxTarget;
     let Some(g) = gpu() else { return };

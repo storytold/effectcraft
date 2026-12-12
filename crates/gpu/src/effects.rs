@@ -192,7 +192,9 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         let mut cur = GBuf { img: b.img.clone(), offset: b.offset, scale: b.scale };
         self.e.take_missing();
         for step in steps {
-            let Some(next) = apply(self.e, step.spec.id, &step.ctx, cur) else { return false };
+            let run = |e: &mut Enc| apply(e, step.spec.id, &step.ctx, cur);
+            let next = if self.require_resident { self.e.without_downloads(run) } else { run(self.e) };
+            let Some(next) = next else { return false };
             self.e.mem_gate();
             // A kernel the device couldn't build: the effects render on the CPU (#613).
             if self.e.take_missing() {
@@ -219,18 +221,16 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
     }
 
     /// GBuf::cover, like `pad`: a bigger texture with the old one copied into place, no
-    /// readback. A region the device can't allocate leaves the buffer as it is.
+    /// readback. Decline the stack if the device cannot cover all required pixels.
     fn cover(&mut self, size: [f64; 2]) {
         let Some(mut b) = self.b.take() else { return };
-        let keep = (b.img.clone(), b.offset);
-        if b.cover(self.e, size).is_none() {
-            (b.img, b.offset) = keep;
+        if b.cover(self.e, size).is_some() {
+            self.b = Some(b);
         }
-        self.b = Some(b);
     }
 
     /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
-    /// copied in. A size the device can't allocate leaves the buffer as it is.
+    /// copied in. Decline when the device cannot maintain the required phase.
     fn align(&mut self, size: [f64; 2]) {
         let Some(b) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
@@ -239,7 +239,8 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
                 self.e.copy_into(&b.img, &img, l, t);
                 GBuf { img, offset: [b.offset[0] + l as f64, b.offset[1] + t as f64], scale: b.scale }
             }
-            _ => b,
+            Some(_) => return,
+            None => b,
         };
         self.b = Some(out);
     }
