@@ -114,7 +114,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
             return None;
         }
         let n = effects.min(self.index);
-        let t = self.layer.comp_time(Tick::from_seconds_f64(layer_time));
+        let t = comp_tick_for(self.layer, Tick::from_seconds_f64(layer_time));
         let sub = self.r.nested();
         sub.layer_input(&self.ctx.at(t), self.layer, n).map(|b| (*b).clone())
     }
@@ -125,7 +125,7 @@ impl EffectHost for FxHost<'_, '_, '_> {
 
     fn params_at(&self, layer_time: f64) -> Option<Params> {
         let g = self.layer.effects()?.groups().nth(self.index)?;
-        let ctx = self.ctx.at(self.layer.comp_time(Tick::from_seconds_f64(layer_time)));
+        let ctx = self.ctx.at(comp_tick_for(self.layer, Tick::from_seconds_f64(layer_time)));
         Some(effectcraft_effects::flatten_params(g, &mut |pr| ctx.value(self.layer, pr)))
     }
 
@@ -194,6 +194,21 @@ impl EffectHost for FxHost<'_, '_, '_> {
         // Source and masks without effects, as `layer_masks`: a self-reference can't recurse.
         Some(self.pixels(other, (*sub.layer_input(&ctx, other, 0)?).clone(), false))
     }
+}
+
+/// The comp tick at which `layer` is at layer time `lt`, for what reads the layer at a layer time
+/// through the comp's time (its source, masks and keys). Under a fractional stretch
+/// [`Layer::comp_time`] and [`Layer::layer_time`] both truncate, so the plain round trip can come
+/// back a tick early and read the frame or Hold key before `lt` (#3396). Of the comp ticks next to
+/// it, this takes the one that comes back as `lt`, or else (a stretch under 100 %, where comp ticks
+/// are more than a layer tick apart) the first that comes back after it, never before.
+fn comp_tick_for(layer: &Layer, lt: Tick) -> Tick {
+    let c = layer.comp_time(lt);
+    (-1..=2)
+        .map(|d| Tick(c.0.saturating_add(d)))
+        .filter_map(|t| layer.layer_time(t).0.checked_sub(lt.0).filter(|e| *e >= 0).map(|e| (e, t)))
+        .min()
+        .map_or(c, |(_, t)| t)
 }
 
 /// Parameter `id` (a flattened id: match ids joined by `/`) of effect `effect_index` in
