@@ -374,6 +374,13 @@ pub fn correspond(a: &ShapePath, b: &ShapePath, o: &InterpOpts) -> (ShapePath, S
     if a.is_empty() || b.is_empty() {
         return (a.clone(), b.clone());
     }
+    // A loaded path can have fewer handles than vertices: a missing one is a corner (#4296).
+    let fitted = |p: &ShapePath| {
+        let mut p = p.clone();
+        p.fit_tangents();
+        p
+    };
+    let (a, b) = (&fitted(a), &fitted(b));
     let closed = a.closed && b.closed;
     let curves = match o.matching {
         Matching::Curve => true,
@@ -602,6 +609,27 @@ mod tests {
         let lin = interpolate(&a, &b, 0.5, &InterpOpts { linear: true, ..Default::default() });
         let l2 = (lin.vertices[1][0] - lin.vertices[0][0]).hypot(lin.vertices[1][1] - lin.vertices[0][1]);
         assert!(l2 < 80.0);
+    }
+
+    #[test]
+    fn missing_handles_are_corners() {
+        let mut corner = ShapePath::polygon(&[[0.0, 0.0], [80.0, 0.0], [40.0, 60.0]], true);
+        corner.in_tangents.clear();
+        corner.out_tangents.clear();
+        let mut curve = ShapePath::polygon(&corner.vertices, true);
+        curve.out_tangents[0] = [20.0, -20.0];
+        curve.in_tangents[1] = [-20.0, -20.0];
+        for linear in [true, false] {
+            let o = InterpOpts { linear, one_to_one: true, first_vertices_match: true, ..Default::default() };
+            for (first, last) in [(&corner, &curve), (&curve, &corner)] {
+                let (a, b) = correspond(first, last, &o);
+                let mid = interpolate(&a, &b, 0.5, &o);
+                assert_eq!((mid.in_tangents.len(), mid.out_tangents.len()), (3, 3), "linear: {linear}");
+                // Half of the curve's handle, whichever key has it.
+                let h = mid.out_tangents[0];
+                assert!((h[0] - 10.0).abs() < 1e-9 && (h[1] + 10.0).abs() < 1e-9, "linear: {linear}, {h:?}");
+            }
+        }
     }
 
     /// A shape with tens of thousands of vertices is matched without the quadratic shape contexts
