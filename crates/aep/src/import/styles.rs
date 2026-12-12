@@ -97,13 +97,12 @@ pub(crate) fn import_layer_styles(layer: &AepLayer<'_, '_>, l: &mut Layer, gl: &
         let Some(prefix) = e.match_name.strip_suffix("/enabled") else { continue };
         let flags = g.flags();
         // Bit 0 is the eye (as on shape items): 1 applied, 0 applied but switched off (988).
-        // 2 is not applied; 3 is applied with the eye on (#4601: bit 1 set too, the group
-        // holds written parameter records), so it is imported like 1. Any other state is
-        // undocumented: report it rather than guess whether the style is drawn.
+        // 2 (FLAGS_UNUSED) is not applied; 3 is applied with the eye on (#4601: bit 1 set too,
+        // the group holds written parameter records), so it is imported like 1. Any other
+        // state is undocumented: report it rather than guess whether the style is drawn.
         let on = match flags {
             Some(sm::FLAGS_UNUSED) => continue,
             Some(0) => false,
-            Some(2) => continue,
             Some(1 | 3) => true,
             Some(f) => {
                 col.lose_with(LossCategory::LayerStyles, || format!("{what}: style {prefix} has switch state {f}, not imported"));
