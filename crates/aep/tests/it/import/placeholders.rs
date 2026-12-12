@@ -99,7 +99,12 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
     let (g, r) = placeholder_of(&fx);
     assert_eq!(g.prop("param1").map(|p| (p.name.as_str(), p.value.clone())), Some(("Speed", Value::Scalar(4.0))));
     assert_eq!(g.prop("param2").map(|p| (p.name.as_str(), p.value.clone())), Some(("Mode", Value::Enum(1))));
-    assert_eq!(losses(&r, LossCategory::Effects, "Pseudo/0.25").len(), 1);
+    // Its match names (`Pseudo/0.25-0001`) are no path segment, so match-name references can
+    // fail: a control-reference fidelity loss (not a missing plug-in), so a normal import asks.
+    let found = losses(&r, LossCategory::Effects, "Pseudo/0.25");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("kept flat"), "{found:?}");
+    assert_eq!(r.report.imported.placeholder_effects, 1, "still kept and counted");
     // The effect id stays the match name (Find Missing Effects, expressions); the group's match id
     // is one path segment, so a match path (keyframe paste, pick whip) finds its parameters again.
     assert_eq!(g.kind, GroupKind::Effect { effect: "Pseudo/0.25".into() });
@@ -107,6 +112,32 @@ fn a_pseudo_effect_is_kept_with_its_parameter_names() {
     let layer = PropGroup::new(0, "layer", "Layer").with(PropGroup::new(0, "effects", "Effects").with(g));
     let path = speed.and_then(|u| layer.match_path_of(u));
     assert_eq!(path.as_deref().and_then(|p| layer.prop(p)).map(|p| p.name.as_str()), Some("Speed"), "{path:?}");
+}
+
+/// A pseudo effect whose controls all stay addressable is no loss, so a normal import keeps it.
+#[test]
+fn a_fully_addressable_pseudo_effect_is_not_a_loss() {
+    let fx = Fx { match_name: "Pseudo/0.25", name: "Settings", defs: vec![], values: vec![], data: vec![], keys: vec![] };
+    let (_, r) = placeholder_of(&fx);
+    assert!(losses(&r, LossCategory::Effects, "Pseudo/0.25").is_empty(), "{:?}", r.report.losses);
+}
+
+/// A pseudo effect with a twirl-down group is a control-reference loss: the flat placeholder
+/// drops the group boundary, so After Effects' numeric indices can read another control.
+#[test]
+fn a_pseudo_effect_with_a_group_is_a_control_reference_loss() {
+    let fx = Fx {
+        match_name: "Pseudo/0.25",
+        name: "Settings",
+        defs: vec![other(K::GroupStart, "Group", Default::None), slider(K::FloatSlider, "Speed", 1.0, (0.0, 100.0)), other(K::GroupEnd, "", Default::None)],
+        values: vec![],
+        data: vec![],
+        keys: vec![],
+    };
+    let (_, r) = placeholder_of(&fx);
+    let found = losses(&r, LossCategory::Effects, "Pseudo/0.25");
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert!(found[0].contains("kept flat"), "{found:?}");
 }
 
 /// A float slider keeps its valid range and slider range, so Effect Controls drags and clamps it

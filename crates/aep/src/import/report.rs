@@ -371,12 +371,13 @@ impl Collector {
             });
             loss.details.splice(0..0, lines);
         }
+        let limitations: Vec<String> = LIMITATIONS.iter().map(|s| (*s).to_string()).collect();
         ImportReport {
             imported: self.imported,
             losses: self.losses.into_values().collect(),
             missing_footage: self.missing_footage,
             missing_fonts: self.missing_fonts,
-            limitations: LIMITATIONS.iter().map(|s| (*s).to_string()).collect(),
+            limitations,
             ae_version: AeVersionInfo::default(),
         }
     }

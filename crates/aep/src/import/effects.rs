@@ -122,7 +122,25 @@ pub(crate) fn import_effects<'f, 'a>(
             // No counterpart: kept as a placeholder that renders nothing, for expressions (#3087).
             let mut group = crate::import::placeholder::placeholder(&fx, &params, cx, &shown, ids, refs, col);
             set_enabled(&fx, &mut group, cx, &shown, col);
-            col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            // A pseudo effect renders nothing in After Effects either: its controls are all it
+            // holds, so keeping them is no loss when they stay addressable, and it is not a
+            // plug-in to find. One that cannot answer every reference the original did (a
+            // twirl-down group's index, or a match name an expression uses) is a control-reference
+            // fidelity loss, so importing it takes the usual opt-in.
+            if crate::import::placeholder::is_pseudo(fx.match_name()) {
+                if !crate::import::placeholder::fully_addressable(&params) {
+                    col.lose_with(LossCategory::Effects, || {
+                        format!(
+                            "{}: '{}' pseudo effect '{shown}' ({}) kept flat: an expression addressing its controls by match name, or by a numeric index that counts twirl-down groups, can resolve differently",
+                            cx.comp,
+                            cx.layer,
+                            fx.match_name()
+                        )
+                    });
+                }
+            } else {
+                col.lose_unmapped_effect(fx.match_name(), || format!("{}, kept without rendering", lost()));
+            }
             col.imported.placeholder_effects = col.imported.placeholder_effects.saturating_add(1);
             target.children.push(Node::Group(group));
             continue;
