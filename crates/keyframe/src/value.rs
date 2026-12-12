@@ -136,7 +136,7 @@ impl ShapePath {
             vertices: self.vertices.iter().zip(&o.vertices).map(|(&p, &q)| interpolate(p, q)).collect(),
             in_tangents: handles(&self.in_tangents, &o.in_tangents),
             out_tangents: handles(&self.out_tangents, &o.out_tangents),
-            closed: self.closed,
+            closed: if t < 1.0 { self.closed } else { o.closed },
             // Feather points interpolate when both keys have the same points.
             feather: if self.feather.len() == o.feather.len() {
                 self.feather

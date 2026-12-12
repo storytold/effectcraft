@@ -824,3 +824,17 @@ fn text_and_layer_values_reject_tagged_values_of_another_kind() {
     assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
     assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
 }
+
+#[test]
+fn path_lerp_uses_destination_closure_at_endpoint() {
+    let points = [[0.0, 0.0], [10.0, 0.0], [10.0, 10.0]];
+    let open = Value::Path(ShapePath::polygon(&points, false));
+    let closed = Value::Path(ShapePath::polygon(&points, true));
+
+    for (from, to, start_segments, end_segments) in [(&open, &closed, 2, 3), (&closed, &open, 3, 2)] {
+        let mid = from.lerp(to, 0.5);
+        assert_eq!(mid.as_path().unwrap().segment_count(), start_segments);
+        let end = from.lerp(to, 1.0);
+        assert_eq!(end.as_path().unwrap().segment_count(), end_segments);
+    }
+}
