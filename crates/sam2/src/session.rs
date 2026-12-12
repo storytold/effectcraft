@@ -112,7 +112,9 @@ pub struct VideoModel {
     pub image: ImageModel,
     memory_encoder: MemoryEncoder,
     memory_attention: MemoryAttention,
-    temporal_pos: Vec<f32>,
+    /// `[4096, 64]` memory position encoding plus the temporal row of a memory `off` frames away (`off` 0: a
+    /// conditioning frame), built once: they are the same for every memory and every step.
+    memory_pos: Vec<Tensor>,
     no_object_pointer: Tensor,
     pointer_proj: FeedForward,
     pointer_time_proj: Linear,
@@ -149,12 +151,22 @@ impl VideoModel {
                 }
             },
         };
+        let memory_encoder = MemoryEncoder::load(w)?;
+        let temporal_pos = w.get("memory_temporal_positional_encoding", &[MEMORY_FRAMES, 1, 1, 64])?.flatten_all()?.to_vec1::<f32>()?;
+        let memory_pos = (0..MEMORY_FRAMES)
+            .map(|off| {
+                // The reference indexes with `offset - 1`, so the conditioning frames (offset 0) use the last row.
+                let row = if off == 0 { MEMORY_FRAMES - 1 } else { off - 1 };
+                let v = temporal_pos.get(row * 64..(row + 1) * 64).ok_or_else(|| Error::Weights("temporal position table".into()))?;
+                Ok(memory_encoder.position().broadcast_add(&Tensor::from_slice(v, (1, 64), &candle_core::Device::Cpu)?)?)
+            })
+            .collect::<Result<Vec<_>>>()?;
         Ok(VideoModel {
             gpu,
             image,
-            memory_encoder: MemoryEncoder::load(w)?,
+            memory_encoder,
             memory_attention: MemoryAttention::load(w)?,
-            temporal_pos: w.get("memory_temporal_positional_encoding", &[MEMORY_FRAMES, 1, 1, 64])?.flatten_all()?.to_vec1::<f32>()?,
+            memory_pos,
             no_object_pointer: w.get("no_object_pointer", &[1, 256])?,
             pointer_proj: FeedForward::load(w, "object_pointer_proj", 256, 256, 256, 3, false)?,
             pointer_time_proj: linear(w, "temporal_positional_encoding_projection_layer", 256, 64)?,
@@ -278,8 +290,8 @@ impl Default for Budget {
     }
 }
 
-/// Bytes of one stored frame: memory features and position encoding `[4096, 64]`, the pointer.
-const FRAME_BYTES: usize = 2 * GRID * GRID * 64 * 4 + 256 * 4;
+/// Bytes of one stored frame: memory features `[4096, 64]` and the pointer (the position encoding is shared).
+const FRAME_BYTES: usize = GRID * GRID * 64 * 4 + 256 * 4;
 /// Bytes of a conditioning frame's kept result (`256 x 256` logits).
 const RESULT_BYTES: usize = 4 * GRID * 4 * GRID * 4;
 /// Bytes of one frame's cached neck features (lowest level and position, two skip levels).
@@ -375,21 +387,17 @@ impl<'a> VideoTracker<'a> {
     /// encodings, plus how many trailing tokens are pointers.
     fn memory_bank(&self, obj: &ObjectState, frame: usize, reverse: bool) -> Result<(Tensor, Tensor, usize)> {
         let (mut feats, mut poss) = (vec![], vec![]);
-        let temporal = |off: usize| -> Result<Tensor> {
-            // The reference indexes with `offset - 1`, so the conditioning frames (offset 0) use the last row.
-            let row = if off == 0 { MEMORY_FRAMES - 1 } else { off - 1 };
-            let v = self.model.temporal_pos.get(row * 64..(row + 1) * 64).ok_or_else(|| Error::Weights("temporal position table".into()))?;
-            Ok(Tensor::from_slice(v, (1, 64), &candle_core::Device::Cpu)?)
-        };
+        let positions =
+            |off: usize| -> Result<Tensor> { self.model.memory_pos.get(off).cloned().ok_or_else(|| Error::Weights("temporal position table".into())) };
         for out in obj.cond.values() {
             feats.push(out.memory.features.clone());
-            poss.push(out.memory.pos.broadcast_add(&temporal(0)?)?);
+            poss.push(positions(0)?);
         }
         for off in (1..MEMORY_FRAMES).rev() {
             let prev = if reverse { frame.checked_add(off) } else { frame.checked_sub(off) };
             if let Some(out) = prev.and_then(|p| obj.non_cond.get(&p)) {
                 feats.push(out.memory.features.clone());
-                poss.push(out.memory.pos.broadcast_add(&temporal(off)?)?);
+                poss.push(positions(off)?);
             }
         }
         // Object pointers: conditioning frames on the already-tracked side, then recent frames.
