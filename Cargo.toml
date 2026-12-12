@@ -102,8 +102,9 @@ tempfile = "3.27"
 
 # codecs + containers shared by the Craft apps (crates/media, crates/export); keep all in sync, with
 # filmcraft-media's craft-libs rev: their types cross between the two.
-# Temporary: the rev is an unmerged commit of storytold/craft-libs#7220, the one
-# storytold/filmcraft#5750 pins. It moves to a merged one once both PRs merge.
+# Temporary: the rev is a merged commit of storytold/craft-libs (storytold/craft-libs#7220),
+# which storytold/filmcraft#5750 pins too, so both apps build one copy of each shared crate.
+# It moves when the FilmCraft rev below does, once #5750 merges.
 craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "493a96313caee67a00fbef208ce0667883e03c00", default-features = false, features = ["isobmff", "matroska"] }
 craft-media-source = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "493a96313caee67a00fbef208ce0667883e03c00" }
 craft-frame = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "493a96313caee67a00fbef208ce0667883e03c00" }
@@ -119,7 +120,8 @@ craft-psd = { version = "0.1.0", git = "https://github.com/storytold/craft-libs"
 # footage decoding: FilmCraft's pure-Rust crates, pinned to a revision (plan/adr/0001).
 # Only `crates/media`, `crates/export` and `crates/interchange` may depend on these.
 # Temporary: the rev is unmerged, the head of storytold/filmcraft#5750, whose stream information says
-# what Dolby Vision a movie carries. It moves to a merged one together with the craft-libs rev above.
+# what Dolby Vision a movie carries. It moves to a merged one once #5750 merges, taking the
+# craft-libs rev above with it if FilmCraft's pin has moved.
 filmcraft-codecs = { git = "https://github.com/storytold/filmcraft", rev = "8dff27e047a47029a14805766af5bea82b1e2550" }
 filmcraft-media = { git = "https://github.com/storytold/filmcraft", rev = "8dff27e047a47029a14805766af5bea82b1e2550" }
 filmcraft-frame = { git = "https://github.com/storytold/filmcraft", rev = "8dff27e047a47029a14805766af5bea82b1e2550" }
