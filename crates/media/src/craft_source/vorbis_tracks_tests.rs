@@ -15,9 +15,10 @@ fn tone(i: usize) -> f32 {
     (i as f32 * 0.05).sin() * 0.5
 }
 
-/// `tone` in both channels as Vorbis in Matroska, whose millisecond clock can't state where a
-/// packet of 21.33 ms starts.
-fn vorbis_matroska() -> Arc<[u8]> {
+/// `tone` in both channels as a Vorbis track of a Matroska file, and its packets, each with the
+/// nanosecond it starts at. The file's millisecond clock can't state where a packet of 21.33 ms
+/// starts.
+pub(super) fn vorbis_track() -> (matroska::TrackSpec, Vec<(i64, Vec<u8>)>) {
     let mut encoder = Encoder::new(EncoderConfig::new(RATE, 2, 5.0)).unwrap();
     let samples: Vec<f32> = (0..FRAMES).map(tone).collect();
     let mut packets = encoder.encode(&[&samples, &samples]).unwrap();
@@ -31,9 +32,15 @@ fn vorbis_matroska() -> Arc<[u8]> {
     let ns = |samples: i64| samples * 1_000_000_000 / i64::from(RATE);
     // the first packet decodes to nothing: it sits one packet before the sound, as the codec delay
     track.codec_delay_ns = ns(PACKET) as u64;
+    (track, (-1i64..).zip(packets).map(|(k, (packet, _))| (ns(k * PACKET), packet)).collect())
+}
+
+/// A Matroska file of the [`vorbis_track`] alone.
+fn vorbis_matroska() -> Arc<[u8]> {
+    let (track, packets) = vorbis_track();
     let mut writer = matroska::MkvWriter::new(Cursor::new(Vec::new()), vec![track], matroska::MuxOptions::default()).unwrap();
-    for (k, (packet, _)) in (-1i64..).zip(&packets) {
-        writer.write_frame(0, ns(k * PACKET), true, packet, None).unwrap();
+    for (start, packet) in &packets {
+        writer.write_frame(0, *start, true, packet, None).unwrap();
     }
     writer.finish().unwrap().into_inner().into()
 }

@@ -170,7 +170,8 @@ fn movies(dv: fn() -> Option<DolbyVisionConfig>) -> Vec<(String, Vec<u8>)> {
 }
 
 /// `movies` whose containers tag `color`, or nothing when it is None, around the HEVC stream with
-/// the configuration `hvcc`, which is all that can state a colour in the stream.
+/// the configuration `hvcc`, which is all that can state a colour in the stream. FilmCraft's reader
+/// opens every movie tagged nothing.
 fn movies_tagged(dv: fn() -> Option<DolbyVisionConfig>, color: Option<ColorInfo>, hvcc: &[u8]) -> Vec<(String, Vec<u8>)> {
     let mut movies = Vec::new();
     for (reader, filmcraft) in [("own", false), ("filmcraft", true)] {
@@ -372,8 +373,8 @@ fn an_iphone_recording_names_its_hlg_base_layer_and_imports_tone_mapped() {
 }
 
 /// A recording whose container tags no colour, so that only its HEVC stream states it, or nothing
-/// does. The configuration names an HLG base layer, which is the very stream the footage shows: either
-/// reader reads the movie as HLG, tone maps it on import, and shows the frames of the tagged one.
+/// does. The configuration names an HLG base layer, which is the very stream the footage shows: the
+/// movie is read as HLG, tone mapped on import, and shows the frames of the tagged one.
 #[test]
 fn an_iphone_recording_its_container_does_not_tag_is_read_as_hlg_too() {
     let dir = folder();

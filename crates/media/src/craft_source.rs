@@ -12,12 +12,14 @@
 //! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); `Vorbis`, or a
 //! track it declines, sends the whole file to `filmcraft-codecs`.
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
-//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, or frames whose sample
-//!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]).
+//!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, declined audio, frames whose sample
+//!   descriptions state different Dolby Vision configurations ([`mixes_dolby_vision`]), or a
+//!   Dolby Vision HDR base layer whose colour the container leaves out
+//!   ([`leaves_color_to_dolby_vision`]).
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, or declined
-//!   audio.
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, declined audio,
+//!   or a Dolby Vision colour left out as in MP4.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
@@ -51,6 +53,7 @@ use craft_media_source::{
 use craft_time::{FrameRate, Tick};
 use craft_video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame as DecodedVideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
+use filmcraft_codecs::ColorCodes;
 
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -1015,6 +1018,15 @@ fn mixes_dolby_vision(track: &isobmff::Track) -> bool {
     }
 }
 
+/// Whether a Dolby Vision `record` names an HDR base layer whose colour the container's `codes` don't
+/// state in full. FilmCraft's reader gets such a movie: it ranks what the container, the stream and
+/// the record say, for the import and for the frames, so that too has one answer.
+fn leaves_color_to_dolby_vision(record: Option<DolbyVisionSummary>, codes: Option<ColorCodes>) -> bool {
+    let stated =
+        codes.is_some_and(|c| Matrix::from_code(c.matrix).is_some() && Transfer::from_code(c.transfer).is_some() && primaries_from_code(c.primaries).is_some());
+    !stated && record.and_then(filmcraft_codecs::base_layer_color).is_some()
+}
+
 /// [`open_isobmff`] with an explicit decoder worker cap. Tests select worker counts
 /// for threaded playback or deterministic reordering; production passes [`worker_cap`].
 fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) -> Option<Result<Arc<CraftMediaSource>>> {
@@ -1053,10 +1065,17 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         // The configuration of the track decoded, never of another the file lists: a fragmented
         // movie can declare video tracks whose samples never come.
         let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
-        // The base layer's colour fills what the container's colour element leaves unstated, and
-        // stands whole where it states no colour at all; what the element states still wins.
-        let base_color = dolby_vision.and_then(base_layer_color);
-        let mut container_color = video.and_then(|v| v.color.as_ref()).map(|c| color_from_isobmff(c, base_color.unwrap_or(ColorInfo::REC709))).or(base_color);
+        let colr = video.and_then(|v| v.color.as_ref());
+        let codes = colr.and_then(|c| match *c {
+            isobmff::ColorInfo::Nclx { primaries, transfer, matrix, .. } | isobmff::ColorInfo::Nclc { primaries, transfer, matrix } => {
+                Some(ColorCodes::from_wide(primaries.into(), transfer.into(), matrix.into(), None))
+            }
+            isobmff::ColorInfo::Icc { .. } => None,
+        });
+        if leaves_color_to_dolby_vision(dolby_vision, codes) {
+            return None;
+        }
+        let mut container_color = colr.map(color_from_isobmff);
         // As in FilmCraft's reader, which plays the APV files this route does not take: a stream
         // that says full range beats a `colr` box that says limited.
         if let Some(isobmff::CodecConfig::Apv(cfg)) = entry.map(|e| &e.codec)
@@ -1196,10 +1215,16 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
         if v_meta.is_some_and(|v| v.alpha_mode == 1) {
             return None;
         }
-        // As in MP4: the base layer's colour fills what the container's colour element leaves
-        // unstated, and stands whole where it states no colour at all.
-        let base_color = video_track.dolby_vision.and_then(base_layer_color);
-        let container_color = v_meta.and_then(|v| v.color.as_ref()).map(|c| color_from_matroska(c, base_color.unwrap_or(ColorInfo::REC709))).or(base_color);
+        let element = v_meta.and_then(|v| v.color.as_ref());
+        let codes = element.map(|c| {
+            // H.273's 2 is "unspecified", as is an element left out
+            let [primaries, transfer, matrix] = [c.primaries, c.transfer_characteristics, c.matrix_coefficients].map(|code| code.unwrap_or(2));
+            ColorCodes::from_wide(primaries, transfer, matrix, None)
+        });
+        if leaves_color_to_dolby_vision(video_track.dolby_vision, codes) {
+            return None;
+        }
+        let container_color = element.map(color_from_matroska);
         let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = v_meta.map_or((0, 0), |v| (v.pixel_width, v.pixel_height));
         let mut par = matroska_par(v_meta, width, height);
@@ -3061,53 +3086,30 @@ fn color_from_mxf(picture: &mxf::PictureInfo) -> Option<ColorInfo> {
     Some(resolve_color(ColorTags { primaries: primaries.unwrap_or(2), transfer: transfer.unwrap_or(2), matrix: matrix.unwrap_or(2), full_range: false }, None))
 }
 
-/// The colour a container's `colr` box states, field by field: a code it states that EffectCraft can
-/// name wins, and one it leaves unspecified or cannot name takes `fallback` — the colour a Dolby
-/// Vision record gives the base layer, or Rec. 709 where no record answers.
-fn color_from_isobmff(c: &isobmff::ColorInfo, fallback: ColorInfo) -> ColorInfo {
+fn color_from_isobmff(c: &isobmff::ColorInfo) -> ColorInfo {
     match c {
         isobmff::ColorInfo::Nclx { primaries, transfer, matrix, full_range } => ColorInfo {
-            matrix: u8::try_from(*matrix).ok().and_then(Matrix::from_code).unwrap_or(fallback.matrix),
-            transfer: u8::try_from(*transfer).ok().and_then(Transfer::from_code).unwrap_or(fallback.transfer),
-            primaries: u8::try_from(*primaries).ok().and_then(primaries_from_code).unwrap_or(fallback.primaries),
-            // The flag always states a range: limited (0) is as stated as full (1).
+            matrix: u8::try_from(*matrix).ok().and_then(Matrix::from_code).unwrap_or(Matrix::Bt709),
+            transfer: u8::try_from(*transfer).ok().and_then(Transfer::from_code).unwrap_or(Transfer::Bt709),
+            primaries: u8::try_from(*primaries).ok().and_then(primaries_from_code).unwrap_or(Primaries::Bt709),
             range: if *full_range { Range::Full } else { Range::Limited },
         },
         isobmff::ColorInfo::Nclc { primaries, transfer, matrix } => ColorInfo {
-            matrix: u8::try_from(*matrix).ok().and_then(Matrix::from_code).unwrap_or(fallback.matrix),
-            transfer: u8::try_from(*transfer).ok().and_then(Transfer::from_code).unwrap_or(fallback.transfer),
-            primaries: u8::try_from(*primaries).ok().and_then(primaries_from_code).unwrap_or(fallback.primaries),
-            // A `nclc` box has no range of its own, so the fallback's stands.
-            range: fallback.range,
+            matrix: u8::try_from(*matrix).ok().and_then(Matrix::from_code).unwrap_or(Matrix::Bt709),
+            transfer: u8::try_from(*transfer).ok().and_then(Transfer::from_code).unwrap_or(Transfer::Bt709),
+            primaries: u8::try_from(*primaries).ok().and_then(primaries_from_code).unwrap_or(Primaries::Bt709),
+            range: Range::Limited,
         },
-        // An ICC profile states none of these fields in codes EffectCraft reads, so all fall back.
-        isobmff::ColorInfo::Icc { .. } => fallback,
+        isobmff::ColorInfo::Icc { .. } => ColorInfo::REC709,
     }
 }
 
-/// The colour a Dolby Vision record gives a stream whose container states less. The record names the
-/// base layer, which is the stream EffectCraft shows, so an HDR one is no more Rec. 709 than a tagged
-/// one is. It fills every field the container leaves unspecified and stands where the container tags
-/// no colour at all; what the stream itself states still wins over both. `None` leaves the Rec. 709 an
-/// untagged movie is read as. The mapping is FilmCraft's, whose reader opens some of these movies.
-fn base_layer_color(dolby_vision: DolbyVisionSummary) -> Option<ColorInfo> {
-    let filmcraft_codecs::ColorCodes { primaries, transfer, matrix, full_range } = filmcraft_codecs::base_layer_color(dolby_vision)?;
-    Some(resolve_color(ColorTags { primaries, transfer, matrix, full_range: full_range == Some(true) }, None))
-}
-
-/// The colour a Matroska `Colour` element states, field by field, as `color_from_isobmff` does.
-fn color_from_matroska(c: &matroska::Color, fallback: ColorInfo) -> ColorInfo {
+fn color_from_matroska(c: &matroska::Color) -> ColorInfo {
     ColorInfo {
-        matrix: c.matrix_coefficients.and_then(|m| u8::try_from(m).ok()).and_then(Matrix::from_code).unwrap_or(fallback.matrix),
-        transfer: c.transfer_characteristics.and_then(|t| u8::try_from(t).ok()).and_then(Transfer::from_code).unwrap_or(fallback.transfer),
-        primaries: c.primaries.and_then(|p| u8::try_from(p).ok()).and_then(primaries_from_code).unwrap_or(fallback.primaries),
-        // `Range` states a range only at 1 (limited) and 2 (full): 0 says the range is unspecified
-        // and 3 defers to the other fields, so both leave it to the fallback, as no element would.
-        range: match c.range {
-            Some(1) => Range::Limited,
-            Some(2) => Range::Full,
-            _ => fallback.range,
-        },
+        matrix: c.matrix_coefficients.and_then(|m| u8::try_from(m).ok()).and_then(Matrix::from_code).unwrap_or(Matrix::Bt709),
+        transfer: c.transfer_characteristics.and_then(|t| u8::try_from(t).ok()).and_then(Transfer::from_code).unwrap_or(Transfer::Bt709),
+        primaries: c.primaries.and_then(|p| u8::try_from(p).ok()).and_then(primaries_from_code).unwrap_or(Primaries::Bt709),
+        range: if c.full_range() { Range::Full } else { Range::Limited },
     }
 }
 
@@ -3225,6 +3227,8 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
     FrameRate::FPS_30
 }
 
+#[cfg(test)]
+mod dolby_vision_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]
@@ -3988,7 +3992,7 @@ mod tests {
 
     #[test]
     fn vui_overrides_container_color_and_falls_back_when_unspecified() {
-        let container = color_from_isobmff(&isobmff::ColorInfo::Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false }, ColorInfo::REC709);
+        let container = color_from_isobmff(&isobmff::ColorInfo::Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false });
         assert_eq!(container.primaries, Primaries::Bt2020);
         assert_eq!(container.transfer, Transfer::Pq);
         assert_eq!(container.matrix, Matrix::Bt2020Ncl);
@@ -4015,116 +4019,11 @@ mod tests {
 
         let mkv_hdr =
             matroska::Color { matrix_coefficients: Some(9), transfer_characteristics: Some(16), primaries: Some(9), range: Some(1), ..Default::default() };
-        let c = color_from_matroska(&mkv_hdr, ColorInfo::REC709);
+        let c = color_from_matroska(&mkv_hdr);
         assert_eq!(c.primaries, Primaries::Bt2020);
         assert_eq!(c.transfer, Transfer::Pq);
         assert_eq!(c.matrix, Matrix::Bt2020Ncl);
         assert_eq!(c.range, Range::Limited);
-    }
-
-    /// A Dolby Vision movie reads its colour field by field: what the container states wins, and what
-    /// it leaves unspecified — or states in codes EffectCraft cannot name — comes from the Dolby Vision
-    /// record, which names the base layer shown, Rec. 709 where no record answers. An element that
-    /// states nothing, or some fields only, changes nothing about this: a movie whose container tags
-    /// no colour at all reads the same as one whose element leaves everything to the record. The
-    /// decoded frames are read as that colour too, not only the import. A colour the stream states
-    /// still wins in the frames, and an SDR base layer stays Rec. 709.
-    #[test]
-    fn a_dolby_vision_movie_fills_unstated_colour_from_its_base_layer() {
-        use craft_video::hevc::{Encoder, EncoderConfig, Frame, Profile};
-        use isobmff::{Brand, DolbyVisionConfig, HevcConfig, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-        use matroska::{BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
-
-        const W: usize = 64;
-        const H: usize = 48;
-        // H.273's code for a property the stream does not state.
-        const UNSPECIFIED: u8 = 2;
-        // A colour element alongside the record: none; one stating nothing, an MP4 `nclx` of
-        // unspecified codes or a Matroska `Colour` whose only element says the range is unspecified;
-        // one stating a PQ transfer and nothing else; and one stating a full range only.
-        #[derive(Debug, Clone, Copy)]
-        enum Tag {
-            None,
-            Unstated,
-            TransferPq,
-            FullRange,
-        }
-        let stream = |transfer: u8| {
-            let mut config = EncoderConfig::new(W as u32, H as u32, 25, 1);
-            config.profile = Profile::Main10;
-            (config.colour_primaries, config.transfer_characteristics, config.matrix_coeffs) =
-                if transfer == UNSPECIFIED { (UNSPECIFIED, UNSPECIFIED, UNSPECIFIED) } else { (9, transfer, 9) };
-            let mut encoder = Encoder::new(config).expect("encoder");
-            let (y, uv) = (vec![400u16; W * H], vec![512u16; W * H / 4]);
-            let packet = encoder.encode(&Frame { y: &y, u: &uv, v: &uv, y_stride: W, uv_stride: W / 2 }).expect("frame");
-            (encoder.hvcc(), packet.data)
-        };
-        let mp4 = |(hvcc, data): &(Vec<u8>, Vec<u8>), record: DolbyVisionConfig, tag: Tag| -> Arc<[u8]> {
-            let mut entry = SampleEntry::hevc(HevcConfig::parse(hvcc).expect("hvcC"), W as u16, H as u16);
-            let video = entry.video.as_mut().expect("a picture entry");
-            let nclx = |primaries, transfer, matrix, full_range| Some(isobmff::ColorInfo::Nclx { primaries, transfer, matrix, full_range });
-            video.color = match tag {
-                Tag::None => None,
-                Tag::Unstated => nclx(2, 2, 2, false),
-                Tag::TransferPq => nclx(2, 16, 2, false),
-                Tag::FullRange => nclx(2, 2, 2, true),
-            };
-            video.dolby_vision = Some(record);
-            let mut writer = Mp4Writer::new(std::io::Cursor::new(Vec::new()), WriterOptions::new(Brand::Mp4)).expect("writer");
-            let track = writer.add_track(TrackConfig::new(entry, 25)).expect("track");
-            writer.write_sample(track, WriteSample { data, duration: 1, composition_offset: 0, is_sync: true }).expect("sample");
-            writer.finish().expect("finish").into_inner().into()
-        };
-        let mkv = |(hvcc, data): &(Vec<u8>, Vec<u8>), record: DolbyVisionConfig, tag: Tag| -> Arc<[u8]> {
-            let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
-            video.codec_private = hvcc.clone();
-            video.video_size = Some((W as u32, H as u32));
-            video.default_duration_ns = Some(40_000_000);
-            video.block_addition_mappings = vec![BlockAdditionMapping::dolby_vision(&record)];
-            video.color = match tag {
-                Tag::None => None,
-                Tag::Unstated => Some(matroska::Color { range: Some(0), ..Default::default() }),
-                Tag::TransferPq => Some(matroska::Color { transfer_characteristics: Some(16), ..Default::default() }),
-                Tag::FullRange => Some(matroska::Color { range: Some(2), ..Default::default() }),
-            };
-            let mut writer = MkvWriter::new(std::io::Cursor::new(Vec::new()), vec![video], MuxOptions::default()).expect("writer");
-            writer.write_frame(0, 0, true, data, None).expect("frame");
-            writer.finish().expect("finish").into_inner().into()
-        };
-        let hdr = |transfer| ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited };
-        // Each base layer compatibility ID, and the colour its movie is read as.
-        for (compatibility, color) in [(4, hdr(Transfer::Hlg)), (1, hdr(Transfer::Pq)), (6, hdr(Transfer::Pq)), (2, ColorInfo::REC709)] {
-            let record = || DolbyVisionConfig::new(8, 4, true, false, true, compatibility).expect("fits");
-            // What each element leaves the movie to: its own stated fields over the base layer's,
-            // which is why an SDR base layer, whose record says nothing, stays Rec. 709 throughout.
-            for (tag, expect) in [
-                (Tag::None, color),
-                (Tag::Unstated, color),
-                (Tag::TransferPq, ColorInfo { transfer: Transfer::Pq, ..color }),
-                (Tag::FullRange, ColorInfo { range: Range::Full, ..color }),
-            ] {
-                // The stream states nothing, so the frames read as the import does.
-                let stream = stream(UNSPECIFIED);
-                for (name, bytes) in [("tagged.mp4", mp4(&stream, record(), tag)), ("tagged.mkv", mkv(&stream, record(), tag))] {
-                    let source = open_bytes(name, bytes).expect("shared route").expect("opens");
-                    let what = format!("{name}, compatibility ID {compatibility}, {tag:?}");
-                    assert_eq!(source.info().video.as_ref().expect("a picture").color, expect, "{what}");
-                    assert_eq!(source.video_frame(FrameRequest::full(Tick::ZERO)).expect("frame").color, expect, "{what}");
-                }
-            }
-            // The stream states a transfer that none of the records names: it still wins in the frames.
-            let stream = stream(14);
-            for (name, bytes) in [("stated.mp4", mp4(&stream, record(), Tag::None)), ("stated.mkv", mkv(&stream, record(), Tag::None))] {
-                let source = open_bytes(name, bytes).expect("shared route").expect("opens");
-                let what = format!("{name}, compatibility ID {compatibility}, stream transfer 14");
-                assert_eq!(source.info().video.as_ref().expect("a picture").color, color, "{what}");
-                assert_eq!(
-                    source.video_frame(FrameRequest::full(Tick::ZERO)).expect("frame").color,
-                    hdr(Transfer::from_code(14).expect("BT.2020 10-bit")),
-                    "{what}"
-                );
-            }
-        }
     }
 
     #[test]
@@ -4369,12 +4268,10 @@ mod tests {
             assert_eq!(plane_u16(p8_as_16, None).ok().as_deref(), Some(&[7, 8][..]));
         }
 
-        let nclc = color_from_isobmff(&isobmff::ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 }, ColorInfo::REC709);
+        let nclc = color_from_isobmff(&isobmff::ColorInfo::Nclc { primaries: 1, transfer: 1, matrix: 1 });
         assert_eq!(nclc, ColorInfo::REC709);
-        let icc = isobmff::ColorInfo::Icc { kind: isobmff::FourCc(*b"prof"), profile: Vec::new() };
-        for fallback in [ColorInfo::REC709, ColorInfo { transfer: Transfer::Hlg, ..ColorInfo::REC709 }] {
-            assert_eq!(color_from_isobmff(&icc, fallback), fallback);
-        }
+        let icc = color_from_isobmff(&isobmff::ColorInfo::Icc { kind: isobmff::FourCc(*b"prof"), profile: Vec::new() });
+        assert_eq!(icc, ColorInfo::REC709);
 
         let v = matroska::VideoInfo { display_width: Some(1280), display_height: Some(720), display_unit: 0, ..Default::default() };
         assert_eq!(matroska_par(Some(&v), 640, 720), (1280 * 720, 720 * 640));
