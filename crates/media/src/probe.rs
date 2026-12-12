@@ -228,6 +228,7 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
+    let color_profile = v.and_then(|v| profile_of_craft(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -245,11 +246,19 @@ pub(crate) fn footage_from_craft_info(path: &str, info: &craft_media_source::Med
         codec,
         missing: false,
         sequence: Vec::new(),
-        color_profile: v.and_then(|v| profile_of_craft(&v.color)),
+        color_profile,
+        tone_map_hdr: tone_map_hdr_on_import(color_profile),
         file_timecode: v.and(info.start_timecode),
         dolby_vision: v.and_then(|v| v.dolby_vision),
         ..Default::default()
     }
+}
+
+/// Interpret Footage ▸ Tone Map HDR to SDR as footage with the colour profile `profile` imports:
+/// on for Rec. 2100 HLG video (phone HDR recordings), which SDR projects then show as an SDR
+/// display does.
+fn tone_map_hdr_on_import(profile: Option<effectcraft_project::ColorSpace>) -> bool {
+    profile == Some(effectcraft_project::ColorSpace::Rec2100Hlg)
 }
 
 pub(crate) fn profile_of_craft(c: &craft_color::ColorInfo) -> Option<effectcraft_project::ColorSpace> {
@@ -278,6 +287,7 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         (None, Some(a)) => a.codec.clone(),
         _ => String::new(),
     };
+    let color_profile = v.and_then(|v| profile_of(&v.color));
     Footage {
         path: path.to_string(),
         kind,
@@ -295,7 +305,8 @@ pub(crate) fn footage_from_info(path: &str, info: &filmcraft_media::MediaInfo) -
         codec,
         missing: false,
         sequence: Vec::new(),
-        color_profile: v.and_then(|v| profile_of(&v.color)),
+        color_profile,
+        tone_map_hdr: tone_map_hdr_on_import(color_profile),
         // counted in video frames, so only with a video stream
         file_timecode: v.and(info.start_timecode),
         dolby_vision: v.and_then(|v| v.dolby_vision),
@@ -518,6 +529,79 @@ mod tests {
         for (primaries, transfer, want) in rows {
             let c = filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 };
             assert_eq!(profile_of(&c), want, "{primaries:?} + {transfer:?}");
+        }
+    }
+
+    /// HLG video imports with Interpret Footage ▸ Tone Map HDR to SDR on, through craft-libs'
+    /// movie source (MP4 and MOV) and FilmCraft's alike; other video (PQ too) with it off.
+    #[test]
+    fn hlg_video_imports_tone_mapped() {
+        let craft = |(primaries, transfer)| {
+            let video = craft_media_source::VideoStreamInfo {
+                width: 16,
+                height: 9,
+                frame_rate: Default::default(),
+                par: (1, 1),
+                codec: "HEVC".into(),
+                pixel_format: String::new(),
+                color: craft_color::ColorInfo { primaries, transfer, ..craft_color::ColorInfo::REC709 },
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                dolby_vision: None,
+            };
+            let info = craft_media_source::MediaInfo {
+                name: "clip.mov".into(),
+                kind: craft_media_source::MediaKind::Movie,
+                duration: craft_time::Tick::ZERO,
+                video: Some(video),
+                audio_streams: Vec::new(),
+                container: "mov".into(),
+                start_timecode: None,
+                file_size: None,
+            };
+            footage_from_craft_info("/m/clip.mov", &info)
+        };
+        let film = |(primaries, transfer)| {
+            let video = filmcraft_media::VideoStreamInfo {
+                width: 16,
+                height: 9,
+                frame_rate: Default::default(),
+                par: (1, 1),
+                codec: "HEVC".into(),
+                pixel_format: String::new(),
+                color: filmcraft_color::ColorInfo { primaries, transfer, ..filmcraft_color::ColorInfo::REC709 },
+                has_alpha: false,
+                bitrate: None,
+                hdr: None,
+                color_assumed: None,
+                dolby_vision: None,
+                dolby_vision_switches: false,
+            };
+            let info = filmcraft_media::MediaInfo {
+                name: "clip.mov".into(),
+                kind: filmcraft_media::MediaKind::Movie,
+                duration: filmcraft_time::Tick::ZERO,
+                video: Some(video),
+                audio_streams: Vec::new(),
+                container: "mov".into(),
+                start_timecode: None,
+                drop_frame_timecode: false,
+                file_size: None,
+            };
+            footage_from_info("/m/clip.mov", &info)
+        };
+        use craft_color::{Primaries as P, Transfer as T};
+        use filmcraft_color::{Primaries as FP, Transfer as FT};
+        for (in_craft, in_film, hlg) in [
+            ((P::Bt2020, T::Hlg), (FP::Bt2020, FT::Hlg), true),
+            ((P::Bt2020, T::Pq), (FP::Bt2020, FT::Pq), false),
+            ((P::Bt2020, T::Bt709), (FP::Bt2020, FT::Bt709), false),
+            ((P::Bt709, T::Bt709), (FP::Bt709, FT::Bt709), false),
+        ] {
+            for (source, f) in [("craft-libs", craft(in_craft)), ("FilmCraft", film(in_film))] {
+                assert_eq!((f.tone_map_hdr, f.tone_map_hdr_applies()), (hlg, hlg), "{source}: {:?}", f.color_profile);
+            }
         }
     }
 

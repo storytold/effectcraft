@@ -339,6 +339,7 @@ pub fn footage_metadata(f: &Footage) -> Value {
         "dolbyVision": f.dolby_vision.map(|dv| effectcraft_project::dolby_vision::captioned(&dv, String::from)),
         "linearLight": f.linear_light,
         "preserveRgb": f.preserve_rgb,
+        "toneMapHdr": f.tone_map_hdr,
         "fields": format!("{:?}", f.fields),
         "sequenceFiles": f.sequence.len(),
         "dataRows": f.data.as_ref().map(|d| d.lines().count().saturating_sub(1)),

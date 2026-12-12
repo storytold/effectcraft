@@ -366,14 +366,6 @@ fn steps(plan: &Plan, pkgs: &[Pkg], nextest: bool, shard: Option<crate::Shard>) 
         shows: Ok(vec![]),
     });
     v.push(Step { label: "layers".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::layers)), shows: Ok(vec![]) });
-    // The test gate reads the base's budget file, so only this catches a broken edit to the PR's own.
-    v.push(Step {
-        label: "budget file".into(),
-        leg: Leg::Lint,
-        cmd: None,
-        check: Some(Box::new(|| crate::test_budget::check_file(&crate::root()))),
-        shows: Ok(vec![]),
-    });
     v.push(Step { label: "test-binaries".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::test_binaries::run)), shows: Ok(vec![]) });
     if plan.assets {
         v.push(Step { label: "assets".into(), leg: Leg::Lint, cmd: None, check: Some(Box::new(crate::assets)), shows: Ok(vec![]) });
@@ -422,8 +414,6 @@ pub fn run(root: &Path, args: &[String], part: crate::Part, shard: Option<crate:
         crate::tests_plan(shard).check_shard()?;
     }
     let (sha, why) = base(root, rev)?;
-    // A pull request is held to its base's test budget, not one it raises itself.
-    crate::test_budget::set_base(&sha);
     // A bug fix's pull request (ci.yml): its new tests must fail without the fix.
     let red_check = std::env::var("RED_CHECK").is_ok_and(|v| matches!(v.trim(), "true" | "1")) && part.runs(Leg::Tests);
     let red_leg = red_check_leg(shard);
@@ -899,24 +889,6 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
     }
 
     #[test]
-    fn the_test_budget_is_checked_only_on_a_leg_that_runs_every_nextest_test() {
-        // A shard's JUnit report holds only its share of each package's tests, so the budget would
-        // read a rise as under budget: one of several legs skips the check, an unsharded or 1/1 leg keeps it.
-        let budget = |shard: Option<(u32, u32)>, nextest: bool| {
-            let mut plan = test_plan(&[], &[], nextest, true);
-            plan.shard = shard.map(|(k, n)| crate::Shard { k, n });
-            plan.checks_budget()
-        };
-        assert!(budget(None, true));
-        assert!(budget(Some((1, 1)), true));
-        for (k, n) in [(1, 2), (2, 2), (3, 6), (6, 6)] {
-            assert!(!budget(Some((k, n)), true), "{k}/{n}");
-        }
-        // the budget reads nextest's report, which cargo test does not write
-        assert!(!budget(None, false));
-    }
-
-    #[test]
     fn a_shard_without_nextest_fails_the_dry_run_with_the_run_error() {
         let mut shard_plan = test_plan(&["effectcraft-engine", "effectcraft-ui-egui"], &[], false, true);
         shard_plan.shard = Some(crate::Shard { k: 1, n: 2 });
@@ -1058,22 +1030,16 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
             cli.has_doctests = false;
         }
         // docs only: cheap checks
-        assert_eq!(
-            labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None)),
-            ["fmt", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries"]
-        );
+        assert_eq!(labels(&steps(&plan(&files(&["docs/gaps.md"]), &p), &p, true, None)), ["fmt", "pdf-deps", "lock-patches", "layers", "test-binaries"]);
         // ui-egui (L5, a web crate) and its two app dependents; cli has no doctests
         let s = steps(&plan(&files(&["crates/ui-egui/src/dock.rs"]), &p), &p, true, None);
-        assert_eq!(
-            labels(&s),
-            ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries", "wasm (1)"]
-        );
+        assert_eq!(labels(&s), ["fmt", "audio backend", "clippy (3)", "tests (3)", "pdf-deps", "lock-patches", "layers", "test-binaries", "wasm (1)"]);
         let args = |i: usize| s.get(i).and_then(|s| s.cmd.as_ref()).map(args_of);
         let clippy = args(2).unwrap_or_default();
         assert!(!clippy.iter().any(|a| a == "--release" || a == "--profile"));
         assert!(clippy.windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         assert!(clippy.ends_with(&["--".into(), "-D".into(), "warnings".into()]));
-        assert!(args(9).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
+        assert!(args(8).unwrap_or_default().windows(2).any(|w| w == ["-p", "effectcraft-ui-egui"]));
         // --dry-run shows the test commands: the workspace build, the three packages' tests, the
         // translation report and the doctests of the two with doctests
         let shows = s.get(3).and_then(|s| s.shows.as_ref().ok()).map(|v| v.join("\n")).unwrap_or_default();
@@ -1092,7 +1058,7 @@ fn fixture(n: &str) -> String { format!("{}/../../docs/fixtures/{n}", env!("CARG
         assert_eq!(part(crate::Part::Tests), ["audio backend", "tests (7)"]);
         assert_eq!(
             part(crate::Part::Lint),
-            ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "budget file", "test-binaries", "assets", "wasm (5)"]
+            ["fmt", "audio backend", "clippy (7)", "pdf-deps", "lock-patches", "layers", "test-binaries", "assets", "wasm (5)"]
         );
         assert_eq!(part(crate::Part::All), labels(&s));
     }

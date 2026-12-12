@@ -617,7 +617,7 @@ pub(super) fn unprecompose(s: &mut Session, p: &Value) -> Result<Value> {
             if l.parent.is_none()
                 && let Some(tr) = l.transform_mut()
             {
-                super::offset_position(tr, dx, dy);
+                super::offset_position(tr, [dx, dy, 0.0]);
             }
         }
         proj.next_id = next;

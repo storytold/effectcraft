@@ -5,7 +5,7 @@ use effectcraft_effects::camera_tracker::{TRACKS, TRACKS_KEY};
 use effectcraft_effects::roto::{FROZEN, INPUT_KEY};
 use effectcraft_effects::warp_stab::{ANALYSIS, ANALYSIS_KEY};
 use effectcraft_keyframe::Value;
-use effectcraft_project::{GroupKind, ItemId, LayerId, Node, ParamUi, Project, PropGroup};
+use effectcraft_project::{ColorSpace, Footage, GroupKind, ItemId, ItemKind, LayerId, Node, ParamUi, Project, PropGroup};
 use serde_json::json;
 
 use super::{COMP, open};
@@ -220,34 +220,38 @@ fn signature_text_is_pinned() {
     assert_eq!(crate::analysis::frames_key::signature_text(&s.project, COMP, layer), key);
 }
 
+/// Analysing the clip again, as far as the keys go: today's keys, with stand-ins for the
+/// analyses, written one effect at a time from the top as the analyses run (each one's key covers
+/// the effects above it). Returns the layer's frames signature and the Roto Brush's Input Key.
+fn analyse_again(s: &mut Session) -> (String, String) {
+    let layer = s.project.comp(COMP).unwrap().layer(CLIP).unwrap();
+    let signature = crate::analysis::frames_key::signature(&s.project, COMP, layer);
+    let write = |s: &mut Session, uid: u64, values: [(&str, &str); 2]| {
+        s.edit("analyse", None, |p, _| {
+            let g = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap().props.find_group_mut(uid).unwrap();
+            for (id, value) in values {
+                g.get_mut(id).unwrap().value = Value::Str(value.into());
+            }
+            Ok(())
+        })
+        .unwrap();
+    };
+    write(s, WARP, [(ANALYSIS, "saved analysis"), (ANALYSIS_KEY, &signature)]);
+    write(s, TRACKER, [(TRACKS, "saved tracks"), (TRACKS_KEY, &signature)]);
+    // The Roto Brush's key covers the effects above it: the analyses above changed it.
+    let layer = s.project.comp(COMP).unwrap().layer(CLIP).unwrap();
+    let input = crate::roto::input_key(&s.project, COMP, layer, ROTO);
+    write(s, ROTO, [(INPUT_KEY, &input), (FROZEN, "saved frozen")]);
+    (signature, input)
+}
+
 /// Keys made today (after analysing again) match through edits, undo and save/reopen too, and
 /// renaming or relabelling never drops them.
 #[test]
 fn todays_keys_survive_edits_that_keep_their_frames() {
     let mut s = open(ANALYSED_0_24);
-    // Analysing again writes today's keys.
-    let layer = s.project.comp(COMP).unwrap().layer(CLIP).unwrap();
-    let signature = crate::analysis::frames_key::signature(&s.project, COMP, layer);
-    let input = crate::roto::input_key(&s.project, COMP, layer, ROTO);
+    let (signature, input) = analyse_again(&mut s);
     assert_ne!(signature, SIGNATURE_0_24);
-    s.edit("analyse", None, |p, _| {
-        let l = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap();
-        for (uid, id, key) in [(WARP, ANALYSIS_KEY, &signature), (TRACKER, TRACKS_KEY, &signature), (ROTO, INPUT_KEY, &input)] {
-            l.props.find_group_mut(uid).unwrap().get_mut(id).unwrap().value = Value::Str(key.clone());
-        }
-        Ok(())
-    })
-    .unwrap();
-    // The Roto Brush's key covers the effects above it: the Warp Stabilizer's new key changed it.
-    let layer = s.project.comp(COMP).unwrap().layer(CLIP).unwrap();
-    let input = crate::roto::input_key(&s.project, COMP, layer, ROTO);
-    s.edit("roto key", None, |p, _| {
-        let g = p.comp_mut(COMP).unwrap().layer_mut(CLIP).unwrap().props.find_group_mut(ROTO).unwrap();
-        g.get_mut(INPUT_KEY).unwrap().value = Value::Str(input.clone());
-        g.get_mut(FROZEN).unwrap().value = Value::Str("saved frozen".into());
-        Ok(())
-    })
-    .unwrap();
     let before = saved(&s);
     assert_eq!(before[0].1, signature);
     assert_eq!(before[2], ("saved frozen".into(), input));
@@ -428,4 +432,89 @@ fn nested_values_are_written_as_fixed_words() {
         }
     }
     assert_eq!(keys.len(), MaskMode::ALL.len() * 3);
+}
+
+/// [`ANALYSED_0_24`] with its clip as Rec. 2100 HLG footage that Tone Map HDR to SDR is on for,
+/// as HLG imports, in a project with an sRGB working space.
+fn hlg_0_24() -> String {
+    let json = ANALYSED_0_24.replacen(r#""color_profile":"Rec709""#, r#""color_profile":"Rec2100Hlg","tone_map_hdr":true"#, 1).replacen(
+        r#""working_space":null"#,
+        r#""working_space":"Srgb""#,
+        1,
+    );
+    assert!(json.contains(r#""tone_map_hdr":true"#) && json.contains(r#""working_space":"Srgb""#));
+    json
+}
+
+fn clip_footage(p: &mut Project) -> &mut Footage {
+    match p.item_mut(ItemId(1)).map(|i| &mut i.kind) {
+        Some(ItemKind::Footage(f)) => f,
+        _ => panic!("the clip is footage"),
+    }
+}
+
+/// Interpret Footage ▸ Tone Map HDR to SDR is keyed as the conversion it makes, and only while it
+/// makes one. Footage it makes none for (an HDR output, Preserve RGB, another profile) has the key
+/// it has with the switch off, as every project from before the switch has: 0.24's keys are kept
+/// for it, and dropped while it converts (those releases converted as with it off).
+#[test]
+fn tone_map_hdr_is_keyed_as_the_conversion_it_makes() {
+    use crate::analysis::frames_key::{legacy, signature_text};
+    let keys = |p: &Project| {
+        let layer = p.comp(COMP).unwrap().layer(CLIP).unwrap();
+        (signature_text(p, COMP, layer), legacy::signatures(p, COMP, layer))
+    };
+    let hlg = open(&hlg_0_24()).project.as_ref().clone();
+    let with = |edit: fn(&mut Project)| {
+        let mut p = hlg.clone();
+        edit(&mut p);
+        p
+    };
+    // It converts: with an SDR working space and output, and unmanaged.
+    for p in [hlg.clone(), with(|p| p.settings.working_space = None)] {
+        let (text, legacy) = keys(&p);
+        assert!(text.contains(";preserveRgb=false;toneMapHdr{"), "{text}");
+        assert!(legacy.is_empty(), "{legacy:?}");
+    }
+    // Into another working space: another conversion.
+    assert_ne!(keys(&hlg).0, keys(&with(|p| p.settings.working_space = Some(ColorSpace::Rec709))).0);
+    let no_conversion: [fn(&mut Project); 4] = [
+        |p| p.settings.output_space = Some(ColorSpace::Rec2100Hlg),
+        |p| p.settings.output_space = Some(ColorSpace::Rec2100Pq),
+        |p| clip_footage(p).preserve_rgb = true,
+        |p| clip_footage(p).color_profile = Some(ColorSpace::Rec709),
+    ];
+    for edit in no_conversion {
+        let on = with(edit);
+        let mut off = on.clone();
+        clip_footage(&mut off).tone_map_hdr = false;
+        let (text, legacy) = keys(&on);
+        assert!(!text.contains("toneMapHdr") && !legacy.is_empty(), "{text}");
+        assert_eq!(keys(&on), keys(&off));
+    }
+}
+
+/// Analysed with an SDR output, tone-mapped HLG footage gives the effects other frames when only
+/// the output space changes to Rec. 2100 HLG (the footage converts as scene light then): the
+/// analyses are cleared, and undo brings them back. Another SDR output keeps them, and so does
+/// an HDR output for footage the switch is off for, whose conversion doesn't depend on it.
+#[test]
+fn an_hdr_output_space_clears_analyses_of_tone_mapped_footage() {
+    let mut s = open(&hlg_0_24());
+    analyse_again(&mut s);
+    let before = saved(&s);
+    assert!(before.iter().all(|(data, key)| !data.is_empty() && !key.is_empty()), "{before:?}");
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec709"})).unwrap();
+    assert_eq!(saved(&s), before);
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec2100hlg"})).unwrap();
+    assert!(saved(&s).iter().all(|(data, _)| data.is_empty()), "{:?}", saved(&s));
+    s.execute_checked("edit.undo", json!({})).unwrap();
+    assert_eq!(saved(&s), before);
+
+    s.execute_checked("file.interpretFootage", json!({"items": [1], "toneMapHdr": false})).unwrap();
+    analyse_again(&mut s);
+    let before = saved(&s);
+    assert!(before.iter().all(|(data, _)| !data.is_empty()), "{before:?}");
+    s.execute_checked("file.projectSettings", json!({"outputSpace": "rec2100hlg"})).unwrap();
+    assert_eq!(saved(&s), before);
 }

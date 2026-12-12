@@ -10,7 +10,7 @@ fn fp2_inside(p: vec2<i32>) -> bool {
 // util::unpremul (colour 0 below alpha 1e-6).
 fn fp2_unpremul(p: vec4<f32>) -> vec3<f32> {
     if (p.w > 1e-6) {
-        return p.xyz / p.w;
+        return unpremul_rgb(p.xyz, p.w);
     }
     return vec3<f32>(0.0);
 }
@@ -364,7 +364,7 @@ fn fp2_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         // f[0], f[1], f[2]: see fp2_cineon; u[0].y = conversion type, z = version 2.
         case 0u: {
             if (px.w > 0.0) {
-                let c = px.xyz / px.w;
+                let c = unpremul_rgb(px.xyz, px.w);
                 o = vec4<f32>(vec3<f32>(fp2_cineon(c.x), fp2_cineon(c.y), fp2_cineon(c.z)) * px.w, px.w);
             }
         }
@@ -386,7 +386,7 @@ fn fp2_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         // utility::hdr_compress_pixel; f[0].x = blend t (Amount / 100).
         case 2u: {
             if (px.w > 0.0) {
-                let c = px.xyz / px.w;
+                let c = unpremul_rgb(px.xyz, px.w);
                 let t = P.f[0].x;
                 let y = max(0.30 * c.x + 0.59 * c.y + 0.11 * c.z, 0.0);
                 let comp = min(c * (1.0 / (1.0 + y)), vec3<f32>(1.0));
@@ -771,8 +771,8 @@ fn fp2_io_est(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let fs = textureLoad(src, p, 0);
     let bs = textureLoad(aux, p, 0);
-    let fc = fs.xyz / max(fs.w, 1e-6);
-    let bc = bs.xyz / max(bs.w, 1e-6);
+    let fc = unpremul_rgb(fs.xyz, max(fs.w, 1e-6));
+    let bc = unpremul_rgb(bs.xyz, max(bs.w, 1e-6));
     let d = fc - bc;
     let dd = d.x * d.x + d.y * d.y + d.z * d.z;
     if (dd < 1e-6) {

@@ -741,6 +741,7 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             bitrate: None,
             hdr: None,
             dolby_vision: None,
+            dolby_vision_switches: false,
         }),
         audio_streams: audio
             .then(|| AudioStreamInfo { sample_rate: 48_000, channels: 2, codec: "pcm".into(), bits_per_sample: Some(16) })
@@ -748,12 +749,25 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             .collect(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     }
 }
 
 fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
-    fp::MediaClip { media, info, interpret: Default::default(), mark_in: None, mark_out: None, markers: vec![], offline: false, proxy: None, identity: None }
+    fp::MediaClip {
+        media,
+        info,
+        interpret: Default::default(),
+        mark_in: None,
+        mark_out: None,
+        markers: vec![],
+        offline: false,
+        proxy: None,
+        proxy_made_from: None,
+        identity: None,
+        last_read: None,
+    }
 }
 
 #[cfg(test)]

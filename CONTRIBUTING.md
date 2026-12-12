@@ -29,6 +29,14 @@ cargo test --workspace
 cargo xtask ci                           # the full check (dev-profile checks and tests); `--affected` scopes it to the crates you changed
 ```
 
+`cargo xtask ci` runs the tests with `cargo nextest` when it is installed: version 0.9.150 or newer
+(`cargo install cargo-nextest --locked --version 0.9.150`). Without it the tests run with `cargo test`:
+no `gpu` group, no retry profile, and `--shard` errors.
+
+A pull request titled `fix(`, `fix:` or `fix!:`, or labelled `bug`, runs red-check in CI: "not proven"
+fails the gate, and a maintainer can add `red-check-exempt`
+([docs/testing.md](docs/testing.md#a-bug-fixs-test-fails-without-the-fix)).
+
 The default `dev` profile keeps debug info to line tables: builds are fast and panics/backtraces
 still name the file and line, but a debugger cannot show local variables. For an interactive
 debugger session use the `dev-full` profile, which is the same build with full debug info:

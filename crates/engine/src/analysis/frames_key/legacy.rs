@@ -4,6 +4,7 @@
 
 use effectcraft_keyframe::Value;
 use effectcraft_project::{Footage, GroupKind, ItemId, ItemKind, Layer, LayerSource, Node, ParamUi, Project, PropGroup, Property, Uid};
+use effectcraft_render::color::Pipe;
 
 use super::fnv;
 
@@ -13,6 +14,9 @@ use super::fnv;
 pub(crate) fn signatures(p: &Project, comp: ItemId, layer: &Layer) -> Vec<String> {
     let src = match &layer.source {
         LayerSource::Footage { item } | LayerSource::Solid { item } | LayerSource::Comp { item } => match p.item(*item).map(|i| &i.kind) {
+            // Those releases had no Tone Map HDR to SDR. While it converts HLG footage for SDR,
+            // the frames are other than theirs, so none of their keys is kept.
+            Some(ItemKind::Footage(f)) if Pipe::of(&p.settings).hlg_to_sdr(f).is_some() => return Vec::new(),
             Some(ItemKind::Footage(f)) => {
                 let mut out = Vec::with_capacity(4);
                 for missing in [false, true] {
@@ -58,6 +62,9 @@ pub(crate) fn input_key_of(mut s: String, layer: &Layer, uid: Uid, layer_size: [
 #[rustfmt::skip]
 const SLIDERS_0_24: &[(&str, &str, [f64; 4], u8)] = &[
     ("ec.blur.gaussian", "blurriness", [0.0, 3000.0, 0.0, 50.0], 1),
+    // #4604 widened these for imported Remove Grain settings; saved Roto Brush keys used these hints.
+    ("ec.noise.removegrain", "noiseReductionSettings/noiseReduction", [0.0, 5.0, 0.0, 5.0], 2),
+    ("ec.noise.removegrain", "sampling/sampleSize", [3.0, 64.0, 3.0, 32.0], 0),
 ];
 
 /// Popup options as 0.22–0.24 gave them, for popups that have gained options since, as (effect,
@@ -387,6 +394,9 @@ impl std::fmt::Debug for FootageText<'_> {
             invert_alpha,
             linear_light,
             preserve_rgb,
+            // Those releases had no Tone Map HDR to SDR (`signatures` makes no footage
+            // signature while it converts the footage).
+            tone_map_hdr: _,
             cineon,
             data,
             page,

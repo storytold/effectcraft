@@ -6,7 +6,7 @@ use effectcraft_project::BitDepth;
 use effectcraft_render::RenderOpts;
 use effectcraft_time::Tick;
 
-use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, effect_case, n, opts, set};
+use crate::tests::{Scene, allow_llvmpipe_boundary_flips, c, check, compare_at, diff, effect_case, gpu, n, opts, set};
 
 fn e(v: u32) -> Value {
     Value::Enum(v)
@@ -200,6 +200,77 @@ fn twirl_legacy_ripple_pulse_power_pin() {
 }
 
 #[test]
+fn power_pin_negative_expansion_matches_cpu() {
+    for side in ["expandTop", "expandLeft", "expandRight", "expandBottom"] {
+        for perspective in [0.0, 40.0, 100.0] {
+            effect_case("ec.distort.ccpowerpin", &[(side, n(-25.0)), ("perspective", n(perspective))]);
+            effect_case(
+                "ec.distort.ccpowerpin",
+                &[
+                    ("topLeft", pt(16.0, 12.0)),
+                    ("topRight", pt(48.0, 8.0)),
+                    ("bottomRight", pt(50.0, 32.0)),
+                    ("bottomLeft", pt(12.0, 36.0)),
+                    (side, n(-25.0)),
+                    ("perspective", n(perspective)),
+                ],
+            );
+        }
+    }
+}
+
+#[test]
+fn power_pin_projective_pole_is_transparent_on_both_backends() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    for perspective in [100.0, 90.0, 40.0, 0.0] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        // The projective horizon is at y = 10.5: an exact pixel centre at full resolution.
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(-60.0)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        for scale in [1.0, 0.5] {
+            let mut buf = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            buf.pad(16);
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: true, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &buf, None).expect("GPU pin kernel");
+            let pixel = |x: f64, y: f64| out.img.get((x * scale + out.offset[0]).floor() as i64, (y * scale + out.offset[1]).floor() as i64);
+            assert!(pixel(32.0, 4.0)[3] > 0.99, "front-facing quad: perspective {perspective}, scale {scale}");
+            if perspective >= 90.0 {
+                assert_eq!(pixel(32.0, 35.0), [0.0; 4], "back projective branch: perspective {perspective}, scale {scale}");
+            }
+            if perspective == 100.0 && scale == 1.0 {
+                assert_eq!(pixel(32.0, 10.0), [0.0; 4], "a zero inverse denominator cannot sample the layer");
+            }
+            if perspective == 40.0 {
+                assert_eq!(pixel(32.0, -5.0), [0.0; 4], "back-facing blended source, scale {scale}");
+                assert!(pixel(32.0, -1.0)[3] > 0.99, "front-facing expansion remains visible");
+            }
+            if perspective == 0.0 {
+                assert!(pixel(32.0, -3.0)[3] > 0.99, "bilinear expansion has no projective pole");
+            }
+            let cpu = (spec.render)(&ctx(), buf.clone());
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "perspective {perspective}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
+        }
+    }
+}
+
+#[test]
 fn flo_motion() {
     effect_case("ec.distort.ccflomotion", &[]);
     effect_case("ec.distort.ccflomotion", &[("antialiasing", e(2)), ("tileEdges", on()), ("amount1", n(-150.0)), ("falloff", n(0.7))]);
@@ -334,6 +405,105 @@ fn layer_motion_tile_output_then_transform() {
             let label = format!("layer Motion Tile {out_w}×{out_h} % then Scale {scale} % {depth:?}");
             check(&label, compare_at(&s, opts(), Tick::ZERO), 0.0);
             check(&format!("{label} half"), compare_at(&s, RenderOpts { scale: 0.5, ..opts() }, Tick::ZERO), 0.0);
+        }
+    }
+}
+
+#[test]
+fn power_pin_partial_pole_ordinary_buffer_matches_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let q = [[0.0, 2.5], [64.0, 2.5], [48.0, 6.5], [16.0, 6.5]];
+    for (pins, side, expansion) in [
+        (q, "expandTop", -60.0),
+        (q, "expandTop", -49.9),
+        (q, "expandTop", -50.0),
+        (q, "expandTop", -50.1),
+        (q.map(|[x, y]| [x, y + x / 8.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [64.0 - x, y]), "expandTop", -60.0),
+        (q.map(|[x, y]| [x + 20.0, y + 15.0]), "expandTop", -60.0),
+        (q.map(|[x, y]| [y, 64.0 - x]), "expandTop", -60.0),
+        ([q[0], q[3], q[2], q[1]], "expandLeft", -60.0),
+        ([[16.0, 2.5], [48.0, 2.5], [64.0, 6.5], [0.0, 6.5]], "expandBottom", -60.0),
+    ] {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, point) in ["topLeft", "topRight", "bottomRight", "bottomLeft"].into_iter().zip(pins) {
+            params.values.insert(id.to_string(), pt(point[0], point[1]));
+        }
+        params.values.insert(side.to_string(), n(expansion));
+        params.values.insert("perspective".to_string(), n(40.0));
+        for scale in [1.0, 0.5] {
+            let input = effectcraft_effects::Buf {
+                img: effectcraft_raster::Image::filled((size[0] * scale) as u32, (size[1] * scale) as u32, [0.8, 0.2, 0.1, 1.0]),
+                offset: [0.0; 2],
+                scale,
+            };
+            let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment: false, env: Default::default() };
+            let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+            assert!(u64::from(out.img.width) * u64::from(out.img.height) < 20_000);
+            let cpu = (spec.render)(&ctx(), input);
+            assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+            assert_eq!((out.img.width, out.img.height), (cpu.img.width, cpu.img.height));
+            let difference = diff(&cpu.img, &out.img, 1e-3);
+            assert_eq!(difference.over, 0, "pins {pins:?}, scale {scale}: max {} at {:?}", difference.max, difference.worst);
+        }
+    }
+}
+
+#[test]
+fn power_pin_unextended_and_source_boundary_cases_match_cpu() {
+    let Some(g) = gpu() else { return };
+    let spec = effectcraft_effects::find("ec.distort.ccpowerpin").unwrap();
+    let size = [64.0, 40.0];
+    let pivot = 2.0_f64 / 3.0;
+    let cases = [
+        (0.0, 0.0, 60.0, false, 18_i64, true),
+        (10.0, 0.0, 60.0, false, 18, true),
+        (-100.0, -100.0, 60.0, false, 18, true),
+        (-60.0, 0.0, (pivot - 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-9) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-7) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot - 1e-4) * 100.0, true, -6, false),
+        (-60.0, 0.0, (pivot + 1e-4) * 100.0, true, -6, true),
+    ];
+    for (top, bottom, perspective, adjustment, y, opaque) in cases {
+        let mut params =
+            effectcraft_effects::Params { values: spec.params.iter().map(|ps| (ps.id.to_string(), effectcraft_effects::default_value(ps, size))).collect() };
+        for (id, value) in [
+            ("topLeft", pt(0.0, 2.5)),
+            ("topRight", pt(64.0, 2.5)),
+            ("bottomRight", pt(48.0, 6.5)),
+            ("bottomLeft", pt(16.0, 6.5)),
+            ("expandTop", n(top)),
+            ("expandBottom", n(bottom)),
+            ("perspective", n(perspective)),
+        ] {
+            params.values.insert(id.to_string(), value);
+        }
+        let mut input = effectcraft_effects::Buf { img: effectcraft_raster::Image::filled(64, 40, [0.8, 0.2, 0.1, 1.0]), offset: [0.0; 2], scale: 1.0 };
+        if adjustment {
+            input.pad(16);
+        }
+        let ctx = || effectcraft_effects::EffectCtx { params: &params, time: 0.0, layer_size: size, seed: 1, adjustment, env: Default::default() };
+        let out = effectcraft_render::Accelerator::effects(g, &[effectcraft_render::FxStep { spec, ctx: ctx() }], &input, None).expect("GPU pin kernel");
+        let cpu = (spec.render)(&ctx(), input);
+        assert_eq!((out.offset, out.scale), (cpu.offset, cpu.scale));
+        assert_eq!((out.img.width, out.img.height), (cpu.img.width, cpu.img.height));
+        let pixel = out.img.get(32 + out.offset[0] as i64, y + out.offset[1] as i64);
+        let reference = cpu.img.get(32 + cpu.offset[0] as i64, y + cpu.offset[1] as i64);
+        let alpha = pixel[3];
+        if opaque {
+            assert!(alpha > 0.99, "top {top}, bottom {bottom}, perspective {perspective}: {alpha}");
+        } else {
+            assert_eq!(alpha, 0.0, "top {top}, perspective {perspective}");
+        }
+        // The regression is this source-sheet decision; ordinary pin fixtures above
+        // retain the full-frame comparison without adding unrelated f32 edge cases here.
+        for channel in 0..4 {
+            assert!((pixel[channel] - reference[channel]).abs() <= 1e-3, "top {top}, bottom {bottom}, perspective {perspective}: {pixel:?} vs {reference:?}");
         }
     }
 }
