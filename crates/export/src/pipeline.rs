@@ -9,7 +9,7 @@ use effectcraft_project::render_queue::{
 };
 use effectcraft_project::{BitDepth, Comp, Project};
 use effectcraft_raster::Image;
-use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer};
+use effectcraft_render::{Backend, LayerCache, RenderOpts, Renderer, Yuv420Crop};
 use effectcraft_time::Tick;
 use web_time::Instant;
 
@@ -883,9 +883,8 @@ impl<'a> Cx<'a> {
     }
 
     /// Output frame `i` as the H.264 export's 4:2:0 planes at `w`×`h`, rendered and converted
-    /// by the accelerator ([`effectcraft_render::Accelerator::comp_frame_yuv420`]). Only for
-    /// frames that need nothing done after the render (progressive, at the project's depth, no
-    /// crop or resize, rendered at exactly `w`×`h`). `None`: render it with [`Cx::frame`].
+    /// by the accelerator, with crop or padding applied before packing. Only for progressive
+    /// 8 bpc frames with no resize or codec rounding. `None`: render it with [`Cx::frame_on`].
     fn yuv420_frame(&self, comp: &Comp, i: u64, w: u32, h: u32, on: crate::JobRenderer) -> Option<Vec<u8>> {
         if self.deferred() {
             return None;
@@ -899,14 +898,17 @@ impl<'a> Cx<'a> {
         }
         let om = self.job.output;
         let scale = self.job.settings.effective_scale(comp);
-        let size = |n: u32| ((n as f64 * scale).round() as u32).max(1);
-        if om.resize.enabled || (size(comp.width), size(comp.height)) != (w, h) || om.crop.edges(w, h, scale) != (0, 0, 0, 0) {
+        let (rw, rh) = self.job.settings.output_size(comp);
+        if om.resize.enabled || om.frame_size(rw, rh, scale) != (w, h) {
             return None;
         }
         let t0 = Instant::now();
         let r = self.renderer_on(on);
         let a = r.active_accel()?;
-        let planes = a.comp_frame_yuv420(&r, self.job.comp, t, comp.background)?;
+        let planes = match om.crop.edges(rw, rh, scale) {
+            (0, 0, 0, 0) => a.comp_frame_yuv420(&r, self.job.comp, t, comp.background),
+            (y, x, _, _) => a.comp_frame_yuv420_cropped(&r, self.job.comp, t, comp.background, Yuv420Crop { x, y, width: w, height: h }),
+        }?;
         let (cw, ch) = (w.div_ceil(2) as usize, h.div_ceil(2) as usize);
         if planes.len() != w as usize * h as usize + 2 * cw * ch {
             return None;

@@ -2,6 +2,7 @@
 //! range 4:2:0, see `shaders/yuv.wgsl`): a 4K frame reads back 12 MB of planes instead of
 //! 133 MB of RGBA f32, and the CPU skips `to_rgba8_over` + `rgba_to_yuv420`.
 
+use effectcraft_render::Yuv420Crop;
 use wgpu::util::DeviceExt;
 
 use crate::context::{Enc, GpuImage};
@@ -74,24 +75,27 @@ pub(crate) fn fits_limits(w: u32, h: u32, limits: &wgpu::Limits) -> bool {
     size <= limits.max_storage_buffer_binding_size && size <= limits.max_buffer_size
 }
 
-/// Record the conversion of `img` over `bg` into a new `MAP_READ` buffer of
+/// Record the conversion of the cropped `img` over `bg` into a new `MAP_READ` buffer of
 /// [`planes_len`] bytes and submit it. `None`: the size is not [`supported`], exceeds the
 /// device's buffer limits, or buffer allocation failed.
-pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) -> Option<wgpu::Buffer> {
-    let (w, h) = (img.width, img.height);
+fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], crop: Yuv420Crop) -> Option<wgpu::Buffer> {
+    let (w, h) = (crop.width, crop.height);
     let g = e.g;
     if !supported(w, h) || !fits_limits(w, h, &g.device.limits()) {
         return None;
     }
     let cw = w / 2;
     let size = planes_len(w, h);
-    let mut params = [0u8; 32];
-    // w * h fits in u32: both are at most the texture limit (16384).
-    for (i, v) in [w, h, cw, w * h / 4].into_iter().enumerate() {
+    let mut params = [0u8; 48];
+    let y_words = u32::try_from(u64::from(w) * u64::from(h) / 4).ok()?;
+    for (i, v) in [w, h, cw, y_words].into_iter().enumerate() {
         params[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     for (i, v) in [bg[0], bg[1], bg[2], 1.0].into_iter().enumerate() {
         params[16 + i * 4..16 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    }
+    for (i, v) in [crop.x, crop.y, i32::try_from(img.width).ok()?, i32::try_from(img.height).ok()?].into_iter().enumerate() {
+        params[32 + i * 4..32 + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
     }
     let (out, stg, ub) = match crate::context::init_resource(&g.device, "yuv420 buffers", || {
         let out = g.device.create_buffer(&wgpu::BufferDescriptor {
@@ -143,15 +147,16 @@ pub(crate) fn record(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) ->
     Some(stg)
 }
 
-/// Convert `img` over `bg` and read the planes back, waiting for the device.
-pub(crate) fn convert(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3]) -> Option<Vec<u8>> {
-    let stg = record(e, yp, img, bg)?;
-    let n = planes_len(img.width, img.height) as usize;
+/// Crop and convert `img` over `bg`, then read the packed planes back.
+pub(crate) fn convert(e: &mut Enc, yp: &YuvPipe, img: &GpuImage, bg: [f32; 3], crop: Yuv420Crop) -> Option<Vec<u8>> {
+    let stg = record(e, yp, img, bg, crop)?;
+    let n = planes_len(crop.width, crop.height) as usize;
     e.g.read_buffer_after(&stg, e.last_submission(), n, n, 1).map_err(|err| log::error!(target: "effectcraft_gpu", "yuv420 readback: {err}")).ok()
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::Yuv420Crop;
     use effectcraft_raster::Image;
 
     /// The export's conversion (`to_rgba8_over` + `rgba_to_yuv420`), the reference the kernel
@@ -215,7 +220,8 @@ pub(crate) mod tests {
         for (w, h, bg) in [(264u32, 150u32, [0.05, 0.1, 0.2]), (8, 2, [1.0, 1.0, 1.0]), (1928, 6, [0.0, 0.0, 0.0])] {
             let img = noise(w, h, w ^ (h << 16));
             let src = g.ctx.upload_image(&img).expect("upload");
-            let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, bg).expect("readback");
+            let crop = Yuv420Crop { x: 0, y: 0, width: w, height: h };
+            let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, bg, crop).expect("readback");
             assert_parity(g, &got, &cpu(&img, bg), 0.00005, &format!("noise {w}x{h}"));
         }
     }
@@ -249,7 +255,8 @@ pub(crate) mod tests {
         let g = crate::Gpu::new(&adapter, device, queue).expect("limited Gpu");
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
         let src = g.ctx.upload_image(&noise(64, 64, 1)).expect("upload");
-        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).is_none());
+        let crop = Yuv420Crop { x: 0, y: 0, width: src.width, height: src.height };
+        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3], crop).is_none());
         assert!(g.ctx.check_health().is_ok());
     }
 
@@ -258,7 +265,8 @@ pub(crate) mod tests {
         let Some(g) = crate::tests::gpu() else { return };
         let yp = super::YuvPipe::new(&g.ctx.device).expect("yuv420 pipe");
         let src = g.ctx.upload_image(&noise(12, 4, 3)).expect("upload");
-        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).is_none());
+        let crop = Yuv420Crop { x: 0, y: 0, width: src.width, height: src.height };
+        assert!(super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3], crop).is_none());
     }
 }
 
@@ -266,7 +274,7 @@ pub(crate) mod tests {
 mod accel_tests {
     use effectcraft_color::Label;
     use effectcraft_project::{BitDepth, Comp, ItemKind};
-    use effectcraft_render::{Accelerator, Backend, RenderOpts, Renderer};
+    use effectcraft_render::{Accelerator, Backend, RenderOpts, Renderer, Yuv420Crop};
     use effectcraft_time::{FrameRate, Tick};
 
     use crate::tests::{Pattern, Scene, opts};
@@ -298,6 +306,22 @@ mod accel_tests {
     }
 
     #[test]
+    fn cropped_yuv420_packs_the_cropped_and_padded_frame() {
+        let Some(g) = crate::tests::gpu() else { return };
+        // The source itself cannot be packed at 97×61. The crop makes it eligible.
+        let s = scene(97, 61);
+        let mut r = Renderer::new(&s.p, &Pattern, RenderOpts { backend: Backend::Gpu, ..opts() });
+        r.accel = Some(g);
+        let bg = [0.2, 0.3, 0.4];
+        let rgba = g.comp_frame(&r, s.cid, Tick::ZERO).expect("rgba frame");
+        for crop in [Yuv420Crop { x: 3, y: 5, width: 88, height: 52 }, Yuv420Crop { x: -3, y: -1, width: 104, height: 64 }] {
+            let pixels = rgba.crop(i64::from(crop.x), i64::from(crop.y), crop.width, crop.height);
+            let got = g.comp_frame_yuv420_cropped(&r, s.cid, Tick::ZERO, bg, crop).expect("cropped planes");
+            super::tests::assert_parity(g, &got, &super::tests::cpu(&pixels, bg), 0.006, "cropped comp frame");
+        }
+    }
+
+    #[test]
     fn odd_sized_comps_fall_back_to_the_cpu() {
         let Some(g) = crate::tests::gpu() else { return };
         let s = scene(97, 61);
@@ -321,6 +345,7 @@ mod accel_tests {
 
 #[cfg(test)]
 mod tie_tests {
+    use super::Yuv420Crop;
     use effectcraft_raster::Image;
 
     fn lum(r: u8, g: u8, b: u8) -> f32 {
@@ -382,7 +407,8 @@ mod tie_tests {
             *p = px(ties[i % ties.len()]);
         }
         let src = g.ctx.upload_image(&img).expect("upload");
-        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).expect("readback");
+        let crop = Yuv420Crop { x: 0, y: 0, width: src.width, height: src.height };
+        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3], crop).expect("readback");
         super::tests::assert_parity(g, &got, &super::tests::cpu(&img, [0.0; 3]), 0.02, "Y ties");
         let cw = 512usize;
         let rows = blocks.len().div_ceil(cw);
@@ -397,7 +423,8 @@ mod tie_tests {
             }
         }
         let src = g.ctx.upload_image(&img).expect("upload");
-        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3]).expect("readback");
+        let crop = Yuv420Crop { x: 0, y: 0, width: src.width, height: src.height };
+        let got = super::convert(&mut crate::context::Enc::new(&g.ctx), &yp, &src, [0.0; 3], crop).expect("readback");
         super::tests::assert_parity(g, &got, &super::tests::cpu(&img, [0.0; 3]), 0.06, "chroma ties");
     }
 }

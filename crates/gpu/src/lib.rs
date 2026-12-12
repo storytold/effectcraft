@@ -97,7 +97,7 @@ pub use diagnostics::{ScopedError, ScopedErrorObserver};
 use effectcraft_effects::Buf;
 use effectcraft_project::ItemId;
 use effectcraft_raster::Image;
-use effectcraft_render::{Accelerator, FxStep, Renderer};
+use effectcraft_render::{Accelerator, FxStep, Renderer, Yuv420Crop};
 use effectcraft_time::Tick;
 pub use wgpu;
 
@@ -379,6 +379,26 @@ impl Gpu {
     pub fn wait(&self) {
         let _ = self.ctx.poll_readbacks(wgpu::PollType::Wait { submission_index: None, timeout: Some(crate::readback::TIMEOUT) });
     }
+
+    fn render_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Option<Yuv420Crop>) -> Option<Vec<u8>> {
+        self.ctx.check_health().ok()?;
+        if !self.ctx.can_readback() || self.ctx.deferred.is_some() {
+            return None;
+        }
+        let (w, h) = walk::frame_size(r, comp, t)?;
+        let crop = crop.unwrap_or(Yuv420Crop { x: 0, y: 0, width: w, height: h });
+        // Check the packer's output size before recording compositor work.
+        if !yuv::supported(crop.width, crop.height) || !yuv::fits_limits(crop.width, crop.height, &self.ctx.device.limits()) {
+            return None;
+        }
+        let yp = self.ctx.yuv_pipe()?;
+        let mut e = Enc::new(&self.ctx);
+        let img = walk::render(&mut e, r, comp, t)?;
+        let planes = yuv::convert(&mut e, yp, &img, bg, crop)?;
+        // A device fault seen while the frame recorded makes the planes untrustworthy.
+        self.ctx.check_health().ok()?;
+        Some(planes)
+    }
 }
 
 impl Accelerator for Gpu {
@@ -409,22 +429,11 @@ impl Accelerator for Gpu {
     }
 
     fn comp_frame_yuv420(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3]) -> Option<Vec<u8>> {
-        self.ctx.check_health().ok()?;
-        if !self.ctx.can_readback() || self.ctx.deferred.is_some() {
-            return None;
-        }
-        // Sizes the kernel can't take fall back before any GPU work, not after a render.
-        let (w, h) = walk::frame_size(r, comp, t)?;
-        if !yuv::supported(w, h) || !yuv::fits_limits(w, h, &self.ctx.device.limits()) {
-            return None;
-        }
-        let yp = self.ctx.yuv_pipe()?;
-        let mut e = Enc::new(&self.ctx);
-        let img = walk::render(&mut e, r, comp, t)?;
-        let planes = yuv::convert(&mut e, yp, &img, bg)?;
-        // A device fault seen while the frame recorded makes the planes untrustworthy.
-        self.ctx.check_health().ok()?;
-        Some(planes)
+        self.render_yuv420(r, comp, t, bg, None)
+    }
+
+    fn comp_frame_yuv420_cropped(&self, r: &Renderer, comp: ItemId, t: Tick, bg: [f32; 3], crop: Yuv420Crop) -> Option<Vec<u8>> {
+        self.render_yuv420(r, comp, t, bg, Some(crop))
     }
 
     fn supports_effect(&self, id: &str) -> bool {
