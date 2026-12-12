@@ -69,9 +69,9 @@ impl Outcome {
 pub(crate) struct Active {
     pub(crate) session: crate::ui::SessionParcel,
     pub(crate) output: Vec<String>,
-    /// Open groups: name, project snapshot, original bounded history and saved-project
-    /// identity. The history snapshot preserves earlier steps if long groups hit the limit.
-    pub(crate) groups: Vec<(String, Arc<Project>, History, Arc<Project>)>,
+    /// Open groups: name, project snapshot, original bounded history and save generation.
+    /// The history snapshot preserves earlier steps if long groups hit the limit.
+    pub(crate) groups: Vec<(String, Arc<Project>, History, u64)>,
     pub(crate) name: String,
     /// The script context running (its `app.scheduleTask` tasks are kept under this id, see
     /// [`crate::tasks`]).
@@ -100,7 +100,7 @@ impl Drop for Active {
         if self.session.recoverable()
             && let Some((name, snap, prior, saved)) = self.groups.first()
         {
-            collapse(&mut self.session, name, snap, prior, saved);
+            collapse(&mut self.session, name, snap, prior, *saved);
         }
     }
 }
@@ -287,13 +287,13 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
                     if name.is_empty() || name == "undefined" { "Script".into() } else { name },
                     snap,
                     a.session.history.clone(),
-                    a.session.saved_project.clone(),
+                    a.session.saved_baseline_generation,
                 ));
             }
             _ => {
                 if a.groups.len() == 1 {
                     if let Some((name, snap, prior, saved)) = a.groups.pop() {
-                        collapse(&mut a.session, &name, &snap, &prior, &saved);
+                        collapse(&mut a.session, &name, &snap, &prior, saved);
                     }
                 } else {
                     a.groups.pop();
@@ -308,19 +308,19 @@ fn native_undo(_: &JsValue, args: &[JsValue], ctx: &mut Context) -> JsResult<JsV
 
 /// Fold every command in a group into a single bounded-history entry, even if the
 /// oldest intermediate undo state was trimmed before the group ended.
-pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved: &Arc<Project>) {
+pub(crate) fn collapse(s: &mut Session, name: &str, snap: &Arc<Project>, prior: &History, saved_generation: u64) {
     let h = &mut s.history;
-    if let Some(start) = h.undo.iter().rposition(|(_, p)| Arc::ptr_eq(p, snap)) {
+    if let Some(start) = h.undo.iter().rposition(|(_, p)| h.same_state(p, snap)) {
         // The group is short enough that its opening snapshot is still in history.
         let first = h.undo[start].1.clone();
         h.undo.truncate(start);
         h.undo.push((name.to_string(), first));
         h.merge_key = None;
-    } else if !Arc::ptr_eq(&s.project, snap) && Arc::ptr_eq(&s.saved_project, saved) && !h.undo.is_empty() {
+    } else if !h.same_state(&s.project, snap) && s.saved_baseline_generation == saved_generation && !h.undo.is_empty() {
         // The group exceeded Levels of Undo. Restore the pre-group history (including
         // older steps and redo branches) and record one step for the *whole* group.
-        // A New / Open Project changes saved_project; never resurrect the old history.
-        *h = prior.clone();
+        // A New / Open Project changes the save generation; never resurrect the old history.
+        h.restore_before_group(prior);
         h.record(name, snap.clone(), s.prefs.general.undo_levels.max(1) as usize);
     }
 }
@@ -727,7 +727,7 @@ impl Drop for Restore<'_> {
 pub(crate) fn settle() -> Vec<String> {
     with_active(|a| {
         if let Some((name, snap, prior, saved)) = a.groups.first().cloned() {
-            collapse(&mut a.session, &name, &snap, &prior, &saved);
+            collapse(&mut a.session, &name, &snap, &prior, saved);
             a.groups.clear();
         }
         a.session.sanitize_state();

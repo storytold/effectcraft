@@ -119,7 +119,7 @@ impl Session {
         // A Cryptomatte probe is keyed by the revision: an older one never answers again.
         self.drop_crypto_probe();
         // Back at the saved state (undo, redo, a history jump or a rolled-back batch).
-        if Arc::ptr_eq(&self.project, &self.saved_project) {
+        if self.history.same_state(&self.project, &self.saved_project) {
             self.saved_revision = self.revision;
         }
         self.refresh_aux_footage();
@@ -175,6 +175,7 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.redo.push((label, cur));
+        self.plugin_instances_stale();
         true
     }
 
@@ -196,7 +197,36 @@ impl Session {
         self.bump();
         commands::keep_crypto_probe(self, probe, &cur);
         self.history.undo.push((label, cur));
+        self.plugin_instances_stale();
         true
+    }
+
+    /// Bring the open project's instances of plug-in effects up to date with their plug-ins when
+    /// effects were registered since the last time ([`upgrade_plugin_effects`]). A project opened
+    /// before its helper or plug-in loaded keeps the shape it was saved in, so a parameter the
+    /// plug-in gained since is missing from it. As when the project opened, this is no undo step
+    /// and leaves a saved project saved.
+    pub(crate) fn upgrade_new_plugin_effects(&mut self) {
+        let n = crate::effects::plugin::plugin_count();
+        if n == self.plugins_seen || self.script_ui.render_host.is_some() {
+            return;
+        }
+        self.plugins_seen = n;
+        let Some(p) = upgrade_plugin_effects(&self.project) else { return };
+        let was_saved = !self.is_dirty();
+        let old = std::mem::replace(&mut self.project, Arc::new(p));
+        self.history.preserve_upgraded_state(&old, &self.project);
+        if was_saved {
+            self.saved_project = self.project.clone();
+        }
+        self.bump();
+    }
+
+    /// The project was replaced by an older state (undo, redo, a history jump, a rolled-back
+    /// batch): it may hold plug-in instances in the shape they had before the last upgrade, so the
+    /// next command upgrades them again.
+    pub(crate) fn plugin_instances_stale(&mut self) {
+        self.plugins_seen = usize::MAX;
     }
 
     pub fn is_dirty(&self) -> bool {
@@ -207,12 +237,14 @@ impl Session {
     pub fn mark_saved(&mut self) {
         self.saved_project = self.project.clone();
         self.saved_revision = self.revision;
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
     }
 
     /// The project has changes its file doesn't (a session restored with unsaved changes): it
     /// stays modified until it is saved, whatever is undone.
     pub fn mark_unsaved(&mut self) {
         self.saved_project = Arc::new(Project::default());
+        self.saved_baseline_generation = self.saved_baseline_generation.wrapping_add(1);
         self.bump();
     }
 
@@ -376,4 +408,53 @@ pub fn upgrade_effects(p: &mut Project) -> Vec<String> {
     p.next_id = next;
     p.schema = effectcraft_project::SCHEMA_VERSION;
     lost
+}
+
+/// Whether `g` is an instance of a registered plug-in effect (an id that doesn't start with `ec.`).
+fn is_plugin_effect(g: &effectcraft_project::PropGroup) -> bool {
+    matches!(&g.kind, effectcraft_project::GroupKind::Effect { effect } if !effect.starts_with("ec.") && effectcraft_effects::find(effect).is_some())
+}
+
+/// [`upgrade_effects`] for the instances of plug-in effects only (ids that don't start with
+/// `ec.`): parameters their plug-in gained since the project was saved are added with their
+/// defaults, and ones it dropped are hidden ([`effectcraft_effects::migrate::upgrade_instance`]).
+/// Returns the upgraded project, or `None` when nothing changed.
+pub fn upgrade_plugin_effects(project: &Project) -> Option<Project> {
+    let p = project;
+    // Effect bounds of the layers that have such an instance: they size the added point defaults.
+    let mut bounds = std::collections::HashMap::new();
+    for (cid, c) in p.comps() {
+        for l in &c.layers {
+            if l.effects().is_some_and(|fx| fx.groups().any(is_plugin_effect)) {
+                bounds.insert((*cid, l.id), effectcraft_render::effect_bounds(p, c, l).0);
+            }
+        }
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let mut p = p.clone();
+    let mut changed = false;
+    let mut next = p.next_id;
+    for (cid, it) in p.items.iter_mut() {
+        let effectcraft_project::ItemKind::Comp(c) = &mut it.kind else { continue };
+        if !c.layers.iter().any(|l| bounds.contains_key(&(*cid, l.id))) {
+            continue;
+        }
+        for l in &mut std::sync::Arc::make_mut(c).layers {
+            let Some(size) = bounds.get(&(*cid, l.id)).copied() else { continue };
+            let Some(fx) = l.props.sub_mut("effects") else { continue };
+            for n in &mut fx.children {
+                let effectcraft_project::Node::Group(g) = n else { continue };
+                let effectcraft_project::GroupKind::Effect { effect } = &g.kind else { continue };
+                if !effect.starts_with("ec.")
+                    && let Some(spec) = effectcraft_effects::find(effect)
+                {
+                    changed |= effectcraft_effects::migrate::upgrade_instance(spec, g, &mut effectcraft_project::build::Ids(&mut next), size);
+                }
+            }
+        }
+    }
+    p.next_id = next;
+    changed.then_some(p)
 }

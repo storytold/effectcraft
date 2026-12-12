@@ -1560,3 +1560,235 @@ fn scripts_start_effect_helpers_only_with_file_access() {
     s.execute("prefs.set", json!({"key": "scripting.allowScriptsWriteFiles", "value": true})).unwrap();
     assert!(s.execute_for_script("effect.helpers.scan", json!({})).is_ok());
 }
+
+/// A helper plug-in in its newer version: Gain stays, Origin and Mode are new, Retired is gone.
+fn register_helper_plugin(id: &str) {
+    use effectcraft_effects::plugin::{EffectPlugin, PluginFrame, PluginManifest, PluginParams, register_plugin};
+    struct Helper(PluginManifest);
+    impl EffectPlugin for Helper {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _: &mut PluginFrame, _: &PluginParams, _: f64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+    let params = json!([
+        {"id": "gain", "name": "Gain", "type": "slider", "default": 7.0, "min": 0.0, "max": 10.0},
+        {"id": "origin", "name": "Origin", "type": "point", "default": [0.5, 0.5]},
+        {"id": "mode", "name": "Mode", "type": "popup", "options": ["A", "B"], "default": 1}
+    ]);
+    let m = PluginManifest {
+        api: 2,
+        id: id.into(),
+        name: "Helper Fx".into(),
+        category: "Test Plug-ins".into(),
+        version: "2".into(),
+        author: String::new(),
+        description: String::new(),
+        params: serde_json::from_value(params).unwrap(),
+    };
+    register_plugin(std::sync::Arc::new(Helper(m))).unwrap();
+}
+
+/// Puts an instance of the helper effect `id` on layer `a` as the older helper version saved it:
+/// Gain (changed to 3) and Retired (9), nothing else. Returns the instance's uid.
+fn add_saved_helper_instance(s: &mut Session, a: u64, id: &str) -> u64 {
+    use effectcraft_project::build::Ids;
+    use effectcraft_project::{GroupKind, ParamUi};
+    let cid = s.active_comp_id().unwrap();
+    let p = std::sync::Arc::make_mut(&mut s.project);
+    let mut next = p.next_id;
+    let mut g = Ids(&mut next).group(id, "Helper Fx");
+    g.kind = GroupKind::Effect { effect: id.to_string() };
+    let slider = |ids: &mut Ids, id: &str, v: f64| ids.prop(id, id, KV::Scalar(v)).with_ui(ParamUi::Number);
+    g.children.push(slider(&mut Ids(&mut next), "gain", 3.0).into());
+    g.children.push(slider(&mut Ids(&mut next), "retired", 9.0).into());
+    let uid = g.uid;
+    p.next_id = next;
+    p.comp_mut(cid).unwrap().layer_mut(LayerId(a)).unwrap().props.sub_mut("effects").unwrap().children.push(g.into());
+    uid
+}
+
+/// The hooks of a helper that registers `$id` when scanned.
+macro_rules! scanning_helper {
+    ($id:expr) => {
+        crate::HelperHooks {
+            scan: |_| {
+                register_helper_plugin($id);
+                json!({"paths": [], "helpers": [], "loaded": [$id], "errors": []})
+            },
+            load: |_| Ok(json!({"loaded": [], "errors": []})),
+            list: || json!({"helpers": [], "blocked": []}),
+        }
+    };
+}
+
+/// #4210: effect helpers register their effects after the project is open (Scan for Effect
+/// Helpers). An instance the project saved before the helper gained parameters then gets them at
+/// their defaults, keeps the values it has, and hides the one the helper dropped, without making
+/// the saved project modified or adding an undo step.
+#[test]
+fn a_helper_started_after_opening_adds_its_new_parameters_to_saved_instances() {
+    use effectcraft_project::ParamUi;
+
+    const ID: &str = "org.test.engine.helper-new-params-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    let uid = add_saved_helper_instance(&mut s, a, ID);
+    // (an edit made before the helper started: its undo step holds the old shape)
+    s.execute("prop.set", json!({"layer": a, "path": "effects/#1/gain", "value": 4.0})).unwrap();
+    s.mark_saved();
+    let undo_steps = s.history.undo.len();
+    assert!(effect_group(&s, a, uid).get("origin").is_none(), "the helper is not running yet");
+
+    s.execute("effect.helpers.scan", json!({})).unwrap();
+
+    let g = effect_group(&s, a, uid);
+    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(4.0), "a saved value stays");
+    assert_eq!(g.get("origin").unwrap().value, KV::Vec2([100.0, 50.0]), "a new point starts at its default on the layer");
+    assert_eq!(g.get("mode").unwrap().value, KV::Enum(1));
+    assert!(matches!(g.get("mode").unwrap().ui, ParamUi::Popup { .. }));
+    let retired = g.get("retired").unwrap();
+    assert_eq!((&retired.value, &retired.ui), (&KV::Scalar(9.0), &ParamUi::Hidden), "a dropped parameter keeps its value but is hidden");
+    assert!(!s.is_dirty(), "the saved project stays saved");
+    assert_eq!(s.history.undo.len(), undo_steps, "no undo step");
+    let revision = s.revision;
+    s.execute("effect.helpers.list", json!({})).unwrap();
+    assert_eq!(s.revision, revision, "nothing more to upgrade");
+    // Undo goes back to the step from before the helper started; the instance still has the
+    // new parameters.
+    s.execute("edit.undo", json!({})).unwrap();
+    let g = effect_group(&s, a, uid);
+    assert_eq!(g.get("gain").unwrap().value, KV::Scalar(3.0));
+    assert_eq!(g.get("origin").unwrap().value, KV::Vec2([100.0, 50.0]), "undo does not bring the old shape back");
+    assert!(g.get("mode").is_some());
+}
+
+/// A state listed before registration remains reachable when a helper adds parameters to it.
+#[test]
+fn history_ids_survive_helper_upgrades_during_navigation() {
+    const ID: &str = "org.test.engine.helper-history-ids-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    let uid = add_saved_helper_instance(&mut s, a, ID);
+    let current_id = |s: &Session| s.history_tree().into_iter().find(|state| state.current).unwrap().id;
+    let before = current_id(&s);
+    s.execute("layer.rename", json!({"layer": a, "name": "Renamed"})).unwrap();
+    let after = current_id(&s);
+
+    s.execute("effect.helpers.scan", json!({})).unwrap();
+    assert_eq!(current_id(&s), after);
+    assert!(s.goto_history(&before));
+    s.execute("effect.helpers.list", json!({})).unwrap();
+    assert_eq!(current_id(&s), before);
+    assert!(effect_group(&s, a, uid).get("origin").is_some());
+    s.execute("edit.redo", json!({})).unwrap();
+    assert_eq!(current_id(&s), after);
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(current_id(&s), before);
+    assert!(s.goto_history(&after));
+}
+
+/// #4210: a batch that starts the helper before its first edit is still one undo step.
+#[test]
+fn a_batch_that_starts_a_helper_before_its_first_edit_is_one_undo_step() {
+    const ID: &str = "org.test.engine.helper-batch-fold-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    add_saved_helper_instance(&mut s, a, ID);
+    let undo_steps = s.history.undo.len();
+    s.execute_checked(
+        "engine.batch",
+        json!({"label": "Scan and edit", "steps": [
+            {"command": "effect.helpers.scan", "params": {}},
+            {"command": "layer.rename", "params": {"layer": a, "name": "One"}},
+            {"command": "prop.set", "params": {"layer": a, "path": "transform/opacity", "value": 40}},
+        ]}),
+    )
+    .unwrap();
+    assert_eq!(s.history.undo.len(), undo_steps + 1, "the batch folds into one step");
+    assert_eq!(s.history.undo.last().unwrap().0, "Scan and edit");
+}
+
+/// #4210: a batch that starts the helper and then fails is rolled back; the project that was
+/// saved before it is still saved, and a project that was modified stays modified.
+#[test]
+fn a_rolled_back_batch_that_started_a_helper_keeps_the_saved_state() {
+    const SAVED: &str = "org.test.engine.helper-rollback-saved-4210";
+    const MODIFIED: &str = "org.test.engine.helper-rollback-modified-4210";
+    let failing = |a: u64| {
+        json!({"steps": [
+            {"command": "effect.helpers.scan", "params": {}},
+            {"command": "layer.rename", "params": {"layer": a, "name": "One"}},
+            {"command": "no.suchCommand", "params": {}},
+        ]})
+    };
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(SAVED));
+    add_saved_helper_instance(&mut s, a, SAVED);
+    s.mark_saved();
+    assert!(s.execute_checked("engine.batch", failing(a)).is_err());
+    assert!(!s.is_dirty(), "a rolled-back batch leaves a saved project saved");
+
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(MODIFIED));
+    add_saved_helper_instance(&mut s, a, MODIFIED);
+    assert!(s.is_dirty());
+    assert!(s.execute_checked("engine.batch", failing(a)).is_err());
+    assert!(s.is_dirty(), "a modified project stays modified");
+}
+
+/// A save inside a failed batch survives on disk, even when a helper was loaded after the save.
+#[test]
+fn a_rolled_back_batch_preserves_a_file_saved_before_a_helper_upgrade() {
+    const ID: &str = "org.test.engine.helper-rollback-real-save-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    let uid = add_saved_helper_instance(&mut s, a, ID);
+    s.mark_saved();
+    let cid = s.active_comp_id().unwrap();
+    let layer = LayerId(a);
+    let initial_name = s.active_comp().unwrap().layer(layer).unwrap().name.clone();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("batch.ecproj");
+
+    let result = s.execute_checked(
+        "engine.batch",
+        json!({"steps": [
+            {"command": "layer.rename", "params": {"layer": a, "name": "Saved in batch"}},
+            {"command": "file.save", "params": {"path": path}},
+            {"command": "effect.helpers.scan", "params": {}},
+            {"command": "no.suchCommand", "params": {}},
+        ]}),
+    );
+    assert!(result.unwrap_err().to_string().contains("step 4 (no.suchCommand)"));
+    assert_eq!(s.active_comp().unwrap().layer(layer).unwrap().name, initial_name);
+    assert!(effect_group(&s, a, uid).get("origin").is_some(), "the loaded helper still upgrades the rolled-back instance");
+    assert!(s.is_dirty(), "the restored layer differs from the saved file");
+
+    let written = crate::Project::from_json(&std::fs::read_to_string(path).unwrap()).unwrap();
+    let saved_name = &written.comp(cid).unwrap().layer(layer).unwrap().name;
+    assert_eq!(saved_name, "Saved in batch");
+    assert_eq!(&s.saved_project.comp(cid).unwrap().layer(layer).unwrap().name, saved_name);
+}
+
+/// #4210: undone steps kept as a branch survive the helper's upgrade of the state they grow from.
+#[test]
+fn a_helper_started_while_a_branch_grows_from_the_current_state_keeps_the_branch() {
+    const ID: &str = "org.test.engine.helper-branch-4210";
+    let (mut s, a, _) = comp_with_two_solids();
+    s.helpers = Some(scanning_helper!(ID));
+    add_saved_helper_instance(&mut s, a, ID);
+    // Edit, undo, edit again, undo: the first edit's state is a branch growing from the current
+    // state.
+    s.execute("layer.rename", json!({"layer": a, "name": "One"})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    s.execute("layer.rename", json!({"layer": a, "name": "Two"})).unwrap();
+    s.execute("edit.undo", json!({})).unwrap();
+    assert_eq!(s.history.branches.len(), 1);
+    s.execute("effect.helpers.scan", json!({})).unwrap();
+    // The next edit abandons the redo line and prunes branches that don't grow from a known state.
+    s.execute("layer.rename", json!({"layer": a, "name": "Three"})).unwrap();
+    assert_eq!(s.history.branches.len(), 2, "both undone steps are still reachable in the history");
+}

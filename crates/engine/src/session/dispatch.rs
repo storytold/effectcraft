@@ -32,7 +32,14 @@ impl Session {
         // Last-resort guard: a panicking command reports an error instead of crashing the app.
         let nesting = crate::replay::Nesting::enter(spec.journal);
         let caught = guard::caught();
-        let r = guard::guarded(&format!("command `{id}`"), || (spec.run)(self, &params));
+        let r = guard::guarded(&format!("command `{id}`"), || {
+            let r = (spec.run)(self, &params);
+            // Helpers and plug-ins register their effects after a project opened (Scan for Effect
+            // Helpers, Load Effect Plug-in): the instances the project already has get their
+            // parameters.
+            self.upgrade_new_plugin_effects();
+            r
+        });
         let r = crate::replay::after_command(self, id, &params, &nesting, caught, r)?;
         self.learn_observe(id, &params);
         if spec.journal && !nesting.inside_journaled() {
