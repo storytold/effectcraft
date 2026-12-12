@@ -11031,7 +11031,7 @@ const BOSNIAN_PANELS: &[(&str, &str)] = &[
     ("Template Project", "Projekat šablona"),
     ("Auto-Save", "Automatsko čuvanje"),
     ("Automatically Save Projects", "Automatski čuvaj projekte"),
-    ("Save Every", "Sačuvaj svakih,"),
+    ("Save Every", "Sačuvaj svakih"),
     ("Minutes", "minuta"),
     ("Maximum Project Versions", "Maksimalan broj verzija projekta"),
     ("Auto-Save Location", "Lokacija automatskog čuvanja"),
