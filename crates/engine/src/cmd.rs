@@ -68,7 +68,7 @@ mod settings;
 pub mod shape_stroke;
 pub mod shape_tool;
 mod styles;
-mod text_anim;
+pub mod text_anim;
 pub mod text_edit;
 mod three_d;
 pub mod time;
