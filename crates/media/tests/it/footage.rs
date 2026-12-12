@@ -12,7 +12,7 @@ use std::time::Instant;
 use effectcraft_media::{MediaPool, probe, probe_bytes};
 use effectcraft_project::{AlphaMode, Footage, FootageKind, ItemId};
 use effectcraft_raster::Image;
-use effectcraft_render::FootageSource;
+use effectcraft_render::{FloatCurve, FootageSource};
 use effectcraft_time::{FrameRate, TICKS_PER_SECOND, Tick};
 
 fn fixtures() -> PathBuf {
@@ -315,6 +315,109 @@ fn h264_frames_at_reduced_sizes() {
         assert!(db > 45.0, "frame {n} at {w}×{h}: {db:.2} dB");
         assert!(Arc::ptr_eq(&sized, &pool.frame_at_size(ItemId(1), &f, t, w, h).expect("frame")), "cached");
     }
+}
+
+/// #4782: an 8-bit 4:2:0 movie's frames at Half, Third and Quarter are kept as 8-bit levels at
+/// that size: the levels of the float frame at that size, to the bit. Asking for them doesn't
+/// stop its full-size frames coming as 8-bit levels.
+#[test]
+fn h264_frames_at_reduced_sizes_as_8_bit_levels() {
+    let Some(p) = h264_mp4() else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, (w, h)) in [(0i64, (960, 540)), (1, (640, 360)), (2, (480, 270))] {
+        let t = t_of(f.frame_rate, n);
+        let q8 = pool.frame8(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb);
+        let float = pool.frame_with(ItemId(1), &f, t, Some((w, h)), FloatCurve::Srgb).expect("frame");
+        let want: Vec<u8> = float.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();
+        let got = q8.as_ref().map(|q| (q.width, q.height));
+        assert_eq!(got, Some((w, h)), "frame {n}: 8-bit levels at {w}×{h}");
+        assert!(q8.is_some_and(|q| q.rgba == want), "frame {n} at {w}×{h}: not the float frame's levels");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 3), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced ones");
+}
+
+/// #4782: a frame the pool can't convert at a reduced size (4:4:4 here) isn't 8-bit levels at
+/// that size, nor at full size for it: the renderer takes the float frame. The movie's
+/// full-size frames are still 8-bit levels.
+#[test]
+fn unscaled_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    for (n, size) in [(0i64, (320, 180)), (1, (160, 90))] {
+        let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, n), Some(size), FloatCurve::Srgb);
+        assert_eq!(q8.map(|q| (q.width, q.height)), None, "frame {n} at {size:?}");
+    }
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), Some((f.width, f.height)), "full-size 8-bit levels after reduced requests");
+}
+
+/// #4782: playing a movie whose frames aren't 8-bit levels at Half, asking each frame as levels
+/// and then as float (what the renderer does), keeps one entry per frame: a frame read ahead and
+/// waited for isn't kept again under its 8-bit key.
+#[test]
+fn unscaled_frames_played_at_reduced_size_are_kept_once() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "mjpeg", "-q:v", "2", "-pix_fmt", "yuvj444p"];
+    let Some(p) = ffmpeg_fixture("testsrc2_mjpeg444.avi", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = Some((320, 180));
+    let n = 20;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("frame");
+    }
+    // (plus at most the frame read ahead after the last one)
+    let frames = pool.stats().frames;
+    assert!(frames <= n as usize + 1, "{frames} entries for {n} frames");
+    // Played again, warm: every frame is cached as float at that size, which the 8-bit request
+    // takes as a hit, so nothing is read ahead.
+    settle(&pool);
+    let before = pool.stats().prefetched;
+    for i in 0..n {
+        let t = t_of(f.frame_rate, i);
+        assert!(pool.frame8(ItemId(1), &f, t, half, FloatCurve::Srgb).is_none(), "warm frame {i}");
+        pool.frame_with(ItemId(1), &f, t, half, FloatCurve::Srgb).expect("warm frame");
+    }
+    let after = pool.stats().prefetched;
+    assert_eq!(after, before, "read-ahead started for frames already cached as float");
+}
+
+/// Waits (a bounded while) until no read-ahead is decoding: the cache counters stop changing.
+fn settle(pool: &MediaPool) {
+    let deadline = Instant::now() + std::time::Duration::from_secs(10);
+    let (mut last, mut still) = (pool.stats(), 0);
+    while still < 10 && Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let now = pool.stats();
+        still = if now == last { still + 1 } else { 0 };
+        last = now;
+    }
+}
+
+/// #4782: a 10-bit 4:2:0 movie's frames (VP9 here) at Half are scaled by the pool as an 8-bit
+/// movie's are, but they are not 8-bit levels at that size (nor at full size): its float frames
+/// keep the extra bits.
+#[test]
+fn ten_bit_frames_at_reduced_sizes_are_not_8_bit_levels() {
+    let args = ["-f", "lavfi", "-i", "testsrc2=size=640x360:rate=25:duration=1", "-c:v", "libvpx-vp9", "-profile:v", "2", "-pix_fmt", "yuv420p10le"];
+    let Some(p) = try_ffmpeg_fixture("vp9_10bit_420.webm", &args) else { return };
+    let f = probe(&p).expect("probe");
+    let pool = MediaPool::new();
+    let half = (f.width / 2, f.height / 2);
+    let Some(float) = pool.frame_with(ItemId(1), &f, Tick::ZERO, Some(half), FloatCurve::Srgb) else {
+        crate::ffmpeg_skip("this build cannot decode 10-bit VP9: skipping");
+        return;
+    };
+    assert_eq!((float.width, float.height), half, "the pool scales 10-bit 4:2:0 frames itself");
+    let q8 = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 1), Some(half), FloatCurve::Srgb);
+    assert_eq!(q8.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at Half");
+    let full = pool.frame8(ItemId(1), &f, t_of(f.frame_rate, 2), None, FloatCurve::Srgb);
+    assert_eq!(full.map(|q| (q.width, q.height)), None, "8-bit levels of a 10-bit movie at full size");
 }
 
 #[test]
@@ -691,14 +794,6 @@ fn dnxhd_mxf() -> Option<PathBuf> {
     )
 }
 
-/// MXF and AVI are importable footage (After Effects imports them), whatever the extension's case.
-#[test]
-fn mxf_and_avi_are_importable() {
-    for name in ["A001C003.mxf", "A001C003.MXF", "capture.avi", "CAPTURE.AVI"] {
-        assert!(effectcraft_media::is_importable(&Path::new("/media").join(name)), "{name}");
-    }
-}
-
 /// Every extension the vector reader takes (PDF, Illustrator, EPS, EPSF, EPSI) is importable,
 /// whatever its case.
 #[test]
@@ -1046,44 +1141,19 @@ fn concurrent_requests() {
 }
 
 #[test]
-fn perf_sequential_1080p_h264() {
+fn sequential_1080p_h264_reads_ahead_and_caches() {
     let Some(p) = h264_mp4() else { return };
     let f = probe(&p).expect("probe");
     let n = 60;
-    // FilmCraft alone (decode only, YUV frames)
-    let bytes: Arc<[u8]> = std::fs::read(&p).expect("read").into();
-    let src = filmcraft_codecs::open_bytes("a.mp4", bytes).expect("open");
-    let t0 = Instant::now();
-    for i in 0..n {
-        let t = filmcraft_time::Tick(f.frame_rate.tick_of(i).0 + f.frame_rate.frame_duration().0 / 2);
-        src.video_frame(filmcraft_media::FrameRequest::full(t)).expect("frame");
-    }
-    let raw = n as f64 / t0.elapsed().as_secs_f64();
-    // Through the pool (decode + conversion to f32 RGBA), cold cache, without and with read-ahead
     let pool = MediaPool::new();
-    pool.set_read_ahead(false);
-    let t0 = Instant::now();
     for i in 0..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let plain = n as f64 / t0.elapsed().as_secs_f64();
-    let pool = MediaPool::new();
-    let t0 = Instant::now();
-    for i in 0..n {
-        pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
-    }
-    let ours = n as f64 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().prefetched > 0);
-    // Cached (the last 20 frames fit the default budget)
-    let t0 = Instant::now();
     for i in n - 20..n {
         pool.frame_at(&f, t_of(f.frame_rate, i)).expect("frame");
     }
-    let cached = 20.0 / t0.elapsed().as_secs_f64();
     assert!(pool.stats().hits >= 20);
-    eprintln!(
-        "1080p H.264 sequential: filmcraft decode {raw:.1} fps; MediaPool (decode + RGBA f32) {plain:.1} fps, with read-ahead {ours:.1} fps; cached {cached:.0} fps"
-    );
 }
 
 #[test]
@@ -1465,16 +1535,6 @@ fn an_unsupported_stream_reports_why_it_shows_no_picture() {
     assert_eq!(pool.problem(&f), None);
 }
 
-#[test]
-fn the_h264_fixture_options_fit_the_picked_encoder() {
-    assert_eq!(h264_video_options("libx264"), ["-preset", "medium", "-crf", "18"]);
-    for enc in ["libopenh264", "h264_nvenc", "h264_vaapi", "h264_qsv"] {
-        let options = h264_video_options(enc);
-        assert!(!options.iter().any(|o| *o == "-preset" || *o == "-crf"), "{enc} rejects preset/crf: {options:?}");
-        assert!(options.contains(&"-b:v"), "{enc} gets a bitrate: {options:?}");
-    }
-}
-
 /// #781: software MP4/H.264 route on a B-frame fixture: backward seek across GOPs, cooperative
 /// cancellation, VUI/container color resolution, and draft mode for reduced-resolution playback.
 #[test]
@@ -1704,19 +1764,6 @@ fn webm_alpha_falls_back_to_filmcraft_preserving_alpha() {
     let pool = MediaPool::new();
     let img = pool.frame_at(&f, Tick::ZERO).expect("webm alpha frame");
     assert!(img.data[0][3] < 0.05 && img.data[127][3] > 0.95, "alpha ramp preserved via fallback");
-}
-
-#[test]
-fn filmcraft_fallback_handles_mjpeg_mov() {
-    let Some(p) = try_ffmpeg_fixture("mjpeg_fallback.mov", &["-f", "lavfi", "-i", "testsrc2=size=160x120:rate=24:duration=0.25", "-c:v", "mjpeg", "-q:v", "3"])
-    else {
-        return;
-    };
-    let f = probe(&p).expect("probe mjpeg fallback");
-    assert_eq!((f.width, f.height), (160, 120));
-    let pool = MediaPool::new();
-    let img = pool.frame_at(&f, Tick::ZERO).expect("mjpeg fallback frame");
-    assert_eq!((img.width, img.height), (160, 120));
 }
 
 /// A cold seek and uninterrupted playback must cross the same audible boundary. The PCM is

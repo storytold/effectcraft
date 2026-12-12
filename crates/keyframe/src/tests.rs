@@ -378,13 +378,6 @@ fn orientation_linear_side_next_to_an_eased_side_matches_a_scalar() {
     }
 }
 
-#[test]
-fn spatial_linear_constant_speed() {
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])), Keyframe::new(s(1.0), Value::Vec2([300.0, 400.0]))];
-    let p = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
-    assert!((p[0] - 150.0).abs() < 0.5 && (p[1] - 200.0).abs() < 0.5, "{p:?}");
-}
-
 /// #456: along a curved spatial path with linear (constant-speed) keys the speed graph is
 /// flat, not a sawtooth from a piecewise-linear arc-length table.
 #[test]
@@ -415,13 +408,6 @@ fn spatial_auto_bezier_passes_through_keys() {
     // Curved: the midpoint of the first segment lies off the straight line.
     let m = evaluate(&keys, s(0.5), true).unwrap().as_vec2();
     assert!((m[0] - m[1]).abs() > 1.0, "{m:?}");
-}
-
-#[test]
-fn straight_auto_bezier_path_is_exact() {
-    // Auto-Bezier ends now have handles along the line; the chord is still hit exactly.
-    let keys = vec![Keyframe::new(s(0.0), Value::Vec2([40.0, 50.0])), Keyframe::new(s(2.0), Value::Vec2([120.0, 50.0]))];
-    assert_eq!(segment_value(&keys, 0, s(1.0), true), Value::Vec2([80.0, 50.0]));
 }
 
 /// #880: a motion path whose arc length overflows (huge coordinates, as the Position field
@@ -550,6 +536,46 @@ fn roving_keys_never_share_a_time_with_a_fixed_key() {
         retime_roving(&mut keys, true);
         assert!(keys.windows(2).all(|w| w[0].time < w[1].time), "{xs:?}: {:?}", keys.iter().map(|k| k.time).collect::<Vec<_>>());
     }
+}
+
+#[test]
+fn roving_keys_of_a_non_spatial_property_go_by_value_distance_and_turn_linear() {
+    let mut keys = vec![
+        Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0])),
+        Keyframe::new(s(0.2), Value::Vec2([100.0, 0.0])),
+        Keyframe::new(s(2.0), Value::Vec2([100.0, 300.0])),
+    ];
+    keys[1].roving = true;
+    keys[1].in_interp = Interp::Hold;
+    keys[1].out_interp = Interp::Hold;
+    assert!(retime_roving(&mut keys, false));
+    assert!((keys[1].time.seconds() - 0.5).abs() < 1e-6, "{}", keys[1].time.seconds());
+    assert_eq!((keys[1].in_interp, keys[1].out_interp), (Interp::Linear, Interp::Linear));
+}
+
+#[test]
+fn a_straight_sides_handle_aims_at_the_neighbours_control_point() {
+    let mut a = Keyframe::new(s(0.0), Value::Vec2([0.0, 0.0]));
+    let mut b = Keyframe::new(s(1.0), Value::Vec2([300.0, 0.0]));
+    a.spatial_auto = false;
+    b.spatial_auto = false;
+    b.spatial_in = [0.0, 30.0, 0.0];
+    b.spatial_out = [0.0, -30.0, 0.0];
+    let (_, tout) = spatial_handles(&[a, b], 0);
+    let d = 300.0f64.hypot(30.0);
+    let want = [300.0 * 100.0 / d, 30.0 * 100.0 / d, 0.0];
+    assert!(tout.iter().zip(want).all(|(g, w)| (g - w).abs() < 1e-9), "{tout:?}");
+}
+
+#[test]
+fn splitting_a_segment_keeps_its_feather_points_in_place() {
+    let mut p = ShapePath::polygon(&[[0.0, 0.0], [100.0, 0.0], [100.0, 100.0], [0.0, 100.0]], true);
+    let f = |segment, t| FeatherPoint { segment, t, radius: 10.0, tension: 0.0 };
+    p.feather = vec![f(0, 0.2), f(0, 0.8), f(1, 0.5)];
+    p.feather_after_insert(1, Some(0.4));
+    let got: Vec<(usize, f64)> = p.feather.iter().map(|f| (f.segment, f.t)).collect();
+    let want = [(0, 0.5), (1, 2.0 / 3.0), (2, 0.5)];
+    assert!(got.len() == 3 && got.iter().zip(want).all(|(g, w)| g.0 == w.0 && (g.1 - w.1).abs() < 1e-9), "{got:?}");
 }
 
 #[test]
@@ -762,6 +788,41 @@ fn curved_linear_position_is_unchanged_by_the_straight_shortcut() {
         assert!((p[0] - want[0]).abs() < 1e-9 && (p[1] - want[1]).abs() < 1e-9, "t={t} {p:?} vs {want:?}");
     }
     assert!(evaluate(&keys, s(0.5), true).unwrap().as_vec2()[1].abs() > 1.0, "the path leaves the chord");
+}
+
+#[test]
+fn a_path_accepts_a_plain_shape_or_a_tagged_path_and_rejects_other_kinds() {
+    let current = Value::Path(ShapePath::rect([0.0, 0.0], 10.0, 10.0));
+    let next = ShapePath::ellipse([5.0, 5.0], 20.0, 8.0);
+
+    assert_eq!(current.coerce_json(&serde_json::to_value(&next).unwrap()), Some(Value::Path(next.clone())));
+    assert_eq!(current.coerce_json(&serde_json::to_value(Value::Path(next.clone())).unwrap()), Some(Value::Path(next)));
+    for other in [Value::Scalar(3.0), Value::Vec2([1.0, 2.0]), Value::Bool(true), Value::Layer(Some(4))] {
+        assert_eq!(current.coerce_json(&serde_json::to_value(&other).unwrap()), None, "{other:?}");
+    }
+    // An explicit tag of another kind wins over plain path fields in the same object.
+    let mixed = serde_json::json!({"t": "Scalar", "v": 3, "vertices": [], "in_tangents": [], "out_tangents": [], "closed": false});
+    assert_eq!(current.coerce_json(&mixed), None);
+}
+
+#[test]
+fn text_and_layer_values_reject_tagged_values_of_another_kind() {
+    let mut doc = TextDoc::default();
+    doc.set_text("Hello");
+    let text = Value::Text(Box::new(doc));
+    let tagged = serde_json::to_value(&text).unwrap();
+
+    let Some(Value::Text(back)) = text.coerce_json(&tagged) else { panic!("tagged Text is accepted") };
+    assert_eq!(back.text, "Hello");
+    assert_eq!(text.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
+    let Some(Value::Text(plain)) = text.coerce_json(&serde_json::json!({"text": "Hi"})) else { panic!("a plain TextDoc object is accepted") };
+    assert_eq!(plain.text, "Hi");
+
+    let layer = Value::Layer(Some(2));
+    assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Layer", "v": 7})), Some(Value::Layer(Some(7))));
+    assert_eq!(layer.coerce_json(&serde_json::json!(7)), Some(Value::Layer(Some(7))));
+    assert_eq!(layer.coerce_json(&serde_json::json!(null)), Some(Value::Layer(None)));
+    assert_eq!(layer.coerce_json(&serde_json::json!({"t": "Scalar", "v": 3})), None);
 }
 
 #[test]

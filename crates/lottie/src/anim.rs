@@ -149,8 +149,6 @@ fn segment_ease(keys: &[Keyframe], i: usize, spatial: bool) -> Vec<Tangents> {
         .collect()
 }
 
-// ---------------------------------------------------------------- import
-
 /// Import a Lottie animatable property into `p` (value, keys, expression). `conv` turns a Lottie
 /// value (as found in `k` or a key's `s`, possibly wrapped in a one-element array) into a value of
 /// the property's type.
@@ -252,7 +250,7 @@ pub(crate) fn import_animated(im: &Im, a: Option<&Animated>, p: &mut Property, c
     }
 }
 
-// ---------------------------------------------------------------- value converters
+// value converters
 
 pub(crate) fn num(v: &Value) -> Json {
     json!(r6(v.as_f64()))

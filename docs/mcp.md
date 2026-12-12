@@ -32,7 +32,8 @@ in a batch, and the bridge's UI-driving tools (`ui_click`, `ui_key`, `ui_type`, 
 `ui_set`, `script_ui`, `control`) are refused while confined. Only the deprecated `--bridge`
 without roots leaves file access to the app it drives.
 
-The server provides the same core conventions as FilmCraft #28:
+These core tools follow the same conventions as FilmCraft #28. Call `tools/list` for
+the full catalog exposed by your current session, including any bridge-only tools:
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
@@ -44,9 +45,9 @@ The server provides the same core conventions as FilmCraft #28:
 
 `command_batch` stops at the first error by default; false continues. Each edit has its
 own undo step. The existing `batch` tool retains its atomic undo grouping and result references.
-Existing tools, including `list_commands`, `execute_command`, and `batch`, remain listed
-because existing workflows use them; there are no hidden aliases. See [agents.md](agents.md)
-for the full catalog. Each tool has a title and read-only, destructive, idempotent and
+`list_commands`, `execute_command`, and `batch` remain available to existing workflows.
+See [agents.md](agents.md) for usage examples and the tool reference.
+Each tool has a title and read-only, destructive, idempotent and
 open-world hints. Tools with an optional output path are conservatively annotated as file writers.
 
 Unknown top-level tool argument keys return JSON-RPC `-32602` naming the key and accepted
@@ -78,6 +79,24 @@ renders still report collisions. Preflight checks every configured overflow dest
 space can change during a render. A new item's default output name is numbered (`Main.mp4`,
 `Main_1.mp4`) when another item of the queue writes it.
 
+## Footage that cannot be read
+
+A render of a composition whose footage is missing, or that the session may not read (outside
+`--automation-read-root`), would otherwise write a file without that footage and report success.
+`renderQueue.render` over MCP and the CLI (`exec`, `run`, `render`) therefore fails such an item
+before anything is written, naming the files, and renders the rest of the queue. It checks the
+footage the item's composition uses, nested compositions included, as the render reads it (a
+proxy where Proxy Use selects it, the original for the sound of an output with audio, an
+instance's replacement media in place of the footage it replaces, every frame of an image
+sequence). A file that is there but cannot be opened or decoded is not refused. `allowMissing`
+must be true or false when given; MCP and the CLI treat a missing or `null` value as false, and a
+batch step must write its `renderQueue.render` params out rather than take them from a `$N`
+reference. `allowMissing: true` (`--allow-missing` for `render`) renders
+the item anyway. A failed item stays failed: queue it again with `renderQueue.setRender
+{"item": id, "render": true}`. The app's own Render button and scripts keep rendering with a
+placeholder, as After Effects does. `render_frame` and `render_preview` still return the frame
+with that footage left out.
+
 ## Progress and cancellation
 
 Headless `command_run` / `execute_command` calls to `renderQueue.render` (unless `wait: false`)
@@ -107,6 +126,8 @@ contract. A failed queue item gives `isError: true`.
 
 Bridge calls, `wait: false`, batch tools and single-frame tools retain synchronous/polling
 behaviour and do not report MCP progress or cancellation. `renderQueue.render {"wait": false}`
-returns the ids being rendered at once; poll `renderQueue.list` for status and stop it with
-`renderQueue.stop`. Use a direct blocking command call
+returns the ids being rendered at once. Poll `renderQueue.progress {}` for the current
+output module's frame counts, percentage, frames per second and estimated seconds remaining
+without fetching the full queue. Once the job finishes, the same command returns the latest item's
+status and time in `lastItem`. Use `renderQueue.stop` to stop it. Use a direct blocking command call
 for an MCP-cancellable render.

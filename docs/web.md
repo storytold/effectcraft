@@ -26,9 +26,10 @@ cargo xtask web --serve 8765    # build, then serve dist on http://127.0.0.1:876
 `audio-worklet.js`, `sw.js` (its precache list and version filled in by the build),
 `manifest.webmanifest`, `favicon.svg` and `icon-256.png` / `icon-512.png` (copied from
 `assets/app-icon`). `--serve` is a tiny localhost-only static server that sends
-`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy`, so the page is cross-origin
-isolated like a production deployment should be. Any static server works
-(`python3 -m http.server -d target/web/dist 8765`); it must serve `.wasm` as `application/wasm`.
+`Cross-Origin-Opener-Policy` / `Cross-Origin-Embedder-Policy` for cross-origin isolation
+during development. These headers are optional for the shipped build, which uses
+independent workers. Any static server works (`python3 -m http.server -d target/web/dist 8765`);
+serve `.wasm` as `application/wasm`. See [hosting requirements](../packaging/web/README.md).
 Service workers need a secure context: `https://`, or `http://localhost` / `127.0.0.1`.
 
 The release `.wasm` is about 58 MB before `wasm-opt` (v0.3.1; code: the effects, codecs, the
@@ -221,10 +222,9 @@ with their own memory: job workers (renders, analyses), frame workers (viewer fr
 its own GPU device) and the page. What crosses between them is explicit: project diffs, footage
 bytes, frames, Roto Brush segmentations, cache keys. The cost is memory per worker (a project
 replica, the footage it reads, a layer cache) and serial loops inside one frame (rayon's pool
-falls back to the calling thread). The page is still cross-origin isolated (`--serve` and the
-service worker send COOP / COEP), so a threaded build (`build-std` with `+atomics,+bulk-memory`,
-`wasm-bindgen-rayon`) could be added later without changing the deployment; it would parallelise
-the loops inside a frame, not replace the workers.
+falls back to the calling thread). A future shared-memory build could parallelise the loops
+inside a frame using `build-std` with `+atomics,+bulk-memory` and `wasm-bindgen-rayon`. It
+would require cross-origin isolation on every deployment that serves it.
 
 ### Media Browser
 
@@ -397,8 +397,8 @@ and `.clear.<what>`.
 
 `manifest.webmanifest` (name, icons, standalone display) makes the app installable; `sw.js`
 precaches every file of the build into a cache named after the build's hash, serves them
-cache-first (the cached responses keep the server's COOP/COEP headers, so the page stays
-cross-origin isolated offline), and drops older caches when a new build activates. After the
+cache-first, and drops older caches when a new build activates. Cached responses preserve
+any isolation headers the server supplied. After the
 first visit the app loads without a network.
 
 ## `window.effectcraft`: the agent / test API

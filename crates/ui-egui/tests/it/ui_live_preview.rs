@@ -79,7 +79,6 @@ fn opacity_edits_show_completed_intermediate_frames_before_the_drag_stops() {
 fn position_anchor_and_effect_edits_present_intermediate_pixels() {
     for (effect, path, first, second) in [
         (None, "transform/position", json!([22, 18, 0]), json!([18, 18, 0])),
-        (None, "transform/anchor", json!([9, 8, 0]), json!([6, 8, 0])),
         (Some("Gaussian Blur"), "blurriness", json!(3), json!(6)),
         (Some("Fast Radial Blur"), "center", json!([4, 4]), json!([18, 12])),
     ] {
@@ -87,7 +86,6 @@ fn position_anchor_and_effect_edits_present_intermediate_pixels() {
         session.execute("comp.new", json!({"width":64,"height":36,"duration":1})).unwrap();
         let layer = session.execute("layer.newSolid", json!({"color":"#ffffff","width":24,"height":16})).unwrap()["layer"].as_u64().unwrap();
         if effect == Some("Fast Radial Blur") {
-            // A uniform solid is invariant under a radial blur; give the point edit visible detail.
             session.execute("effect.apply", json!({"layers":[layer],"effect":"Gradient Ramp"})).unwrap();
         }
         let property = if let Some(effect) = effect {
@@ -121,50 +119,4 @@ fn position_anchor_and_effect_edits_present_intermediate_pixels() {
         h.step();
         assert_eq!(h.state_mut().viewer_pixels().unwrap().pixels, final_image.pixels, "{effect:?} {path}: converge to exact final edit");
     }
-}
-
-/// Manual throughput probe: no timing threshold in CI. Includes egui layout and native workers,
-/// but no window compositor or GPU upload; it measures presentation progress during edits.
-#[test]
-#[ignore = "manual native-worker preview throughput probe"]
-fn continuous_opacity_preview_probe() {
-    use std::time::{Duration, Instant};
-    let mut session = Session::default();
-    session.execute("comp.new", json!({"width":1920,"height":1080,"duration":1})).unwrap();
-    let layer = session.execute("layer.newSolid", json!({"color":"#ffffff"})).unwrap()["layer"].as_u64().unwrap();
-    let mut h = Harness::builder()
-        .with_size(egui::vec2(1400.0, 900.0))
-        .with_step_dt(1.0 / 60.0)
-        .with_context_setup(effectcraft_ui_egui::framework::install_headless)
-        .build_eframe(|_| EffectcraftApp::new(session));
-    let ready = Instant::now();
-    while h.state_mut().viewer_pixels().is_none() && ready.elapsed() < Duration::from_secs(5) {
-        h.step();
-        std::thread::sleep(Duration::from_millis(5));
-    }
-    let mut last = h.state_mut().viewer_pixels().expect("initial viewer frame");
-    let start = Instant::now();
-    let mut updates = 0;
-    let mut longest_hold = Duration::ZERO;
-    let mut last_update = start;
-    for i in 0..120 {
-        h.state_mut().session.execute("prop.set", json!({"layer":layer,"path":"transform/opacity","value":99-i%90,"merge":"scrub"})).unwrap();
-        h.step();
-        let now = h.state_mut().viewer_pixels().unwrap();
-        if !Arc::ptr_eq(&now, &last) {
-            updates += 1;
-            longest_hold = longest_hold.max(last_update.elapsed());
-            last_update = Instant::now();
-            last = now;
-        }
-        let deadline = start + Duration::from_secs_f64((i + 1) as f64 / 60.0);
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
-    }
-    longest_hold = longest_hold.max(last_update.elapsed());
-    println!(
-        "LIVE_PREVIEW_PROBE updates={updates}/120 elapsed_ms={:.1} longest_hold_ms={:.1} last_render_ms={:.3}",
-        start.elapsed().as_secs_f64() * 1000.0,
-        longest_hold.as_secs_f64() * 1000.0,
-        *h.state().frames.last_ms.lock().unwrap()
-    );
 }

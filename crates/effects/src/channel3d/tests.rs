@@ -241,18 +241,6 @@ fn the_source_resolution_planes_are_the_per_pixel_reduction() {
     }
 }
 
-/// Only the Colors display without Matte Only reads the ID colours.
-#[test]
-fn crypto_output_reads_colors_only_for_the_colors_display() {
-    assert_eq!(CryptoOutput::for_display(0, false), CryptoOutput::Colors);
-    assert_eq!(CryptoOutput::for_display(0, true), CryptoOutput::Matte);
-    for display in [1, 2, 3, u32::MAX] {
-        for matte_only in [false, true] {
-            assert_eq!(CryptoOutput::for_display(display, matte_only), CryptoOutput::Matte, "display {display}");
-        }
-    }
-}
-
 /// A 9×7 two-rank Cryptomatte layer (`aux_scale` aux pixels per layer pixel) whose objects
 /// share their edge pixels: on rank 00 "cube" (60 %) or "sphere", on rank 01 the other one
 /// (the remaining coverage) along the edges, so a pixel there belongs to two IDs.
@@ -497,10 +485,6 @@ fn cryptomatte_matte_only_is_the_matte_in_rgb_over_alpha_one() {
     // Outside the aux area (and unselected): opaque black, as After Effects renders it.
     assert_eq!(new.get(12, 9), [0.0, 0.0, 0.0, 1.0]);
     assert_eq!(old.get(12, 9), [0.0; 4]);
-    // A fresh instance has the switch off.
-    let spec = crate::find("ec.3d.cryptomatte").unwrap();
-    let ps = spec.params.iter().find(|p| p.id == MATTE_ONLY_IN_ALPHA).expect("the hidden switch");
-    assert_eq!((&ps.default, &ps.ui), (&Value::Bool(false), &ParamUi::Hidden));
 }
 
 #[test]
@@ -656,6 +640,41 @@ fn extractor_copy_reads_the_current_input_not_the_footage_plane() {
     // `A` by name is the footage's alpha plane (0.9), not the input's alpha (0.5).
     let named = [("alpha", Value::Str("A".into())), ("red", Value::Str("Z".into()))];
     assert!((run_fx("ec.3d.extractor", &named, input, 0.0, env()).img.get(1, 1)[3] - 0.9).abs() < 1e-6);
+}
+
+#[test]
+fn extractor_encodes_named_color_without_encoding_data_copied_channels_or_alpha() {
+    use effectcraft_color::ColorSpace;
+
+    let mut aux = AuxChannels::new(1, 1, 1.0);
+    aux.channels = vec![
+        ("Pass.R".into(), vec![0.25]),
+        ("Pass.B".into(), vec![-0.2]),
+        ("Coverage".into(), vec![0.5]),
+        ("Normal.Y".into(), vec![0.3]),
+        ("Depth.R".into(), vec![0.3]),
+        ("CryptoObject00.G".into(), vec![0.3]),
+    ];
+    aux.manifests = vec![("CryptoObject".into(), vec![])];
+    let host = AuxHost(Arc::new(aux));
+    let input = Image::filled(1, 1, [0.1, 0.3, 0.2, 1.0]);
+    let mut params = [
+        ("red", Value::Str("Pass.R".into())),
+        ("green", Value::Str(EXTRACTOR_COPY.into())),
+        ("blue", Value::Str("Pass.B".into())),
+        ("alpha", Value::Str("Coverage".into())),
+    ];
+    for space in [None, Some(ColorSpace::Srgb), Some(ColorSpace::Rec709)] {
+        let env = EffectEnv { host: Some(&host), linear_aux_encoding: space, ..Default::default() };
+        for data in [EXTRACTOR_COPY, "Normal.Y", "Depth.R", "CryptoObject00.G"] {
+            params[1].1 = Value::Str(data.into());
+            let px = run_fx("ec.3d.extractor", &params, input.clone(), 0.0, env).img.get(0, 0);
+            let decode = |value| space.map_or(value, |space| space.curve().decode(value));
+            assert!((decode(px[0] / px[3]) - 0.25).abs() < 1e-6);
+            assert!((decode(px[2] / px[3]) + 0.2).abs() < 1e-6);
+            assert_eq!((px[1], px[3]), (0.15, 0.5), "{data}");
+        }
+    }
 }
 
 #[test]

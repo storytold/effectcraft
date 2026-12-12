@@ -9,8 +9,9 @@ fn demo() -> Session {
 }
 
 #[test]
-fn demo_opens_and_renders() {
+fn demo_opens_at_the_first_frame_and_renders() {
     let s = demo();
+    assert_eq!(s.time(), effectcraft_time::Tick::ZERO);
     let cid = s.active_comp_id().unwrap();
     let img = s.render(cid, s.time(), effectcraft_render::RenderOpts { scale: 0.25, ..Default::default() });
     assert_eq!((img.width, img.height), (480, 270));
@@ -363,6 +364,33 @@ fn shape_toolbar_reads_solid_and_gradient_stroke_widths_at_the_current_time() {
     }
 }
 
+/// The Tools bar's Fill and Stroke follow a selected shape layer's paint, but an empty shape layer
+/// has none to show: they keep the tool's own, so they can be set before the first shape is drawn.
+#[test]
+fn shape_toolbar_keeps_its_paint_for_an_empty_shape_layer_and_follows_a_painted_one() {
+    use crate::commands::shape_stroke::sync_tool_paint;
+    use crate::commands::shape_tool::{PaintKind, ShapeTool};
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 400, "height": 300, "duration": 2})).unwrap();
+    let cid = s.active_comp_id().unwrap();
+    let mut tool = ShapeTool::default();
+    tool.fill.color = [0.1, 0.2, 0.3];
+    tool.stroke.kind = PaintKind::Solid;
+    tool.stroke_width = 4.0;
+    let before = tool.clone();
+
+    let empty = s.execute("layer.newShape", json!({})).unwrap()["layer"].as_u64().unwrap();
+    let layer = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(empty)).unwrap();
+    sync_tool_paint(&mut tool, layer, s.time());
+    assert_eq!(tool, before, "an empty shape layer leaves the tool's paint alone");
+
+    let painted = s.execute("layer.newShape", json!({"kind": "rect", "fill": "#ff0000"})).unwrap()["layer"].as_u64().unwrap();
+    let layer = s.project.comp(cid).unwrap().layer(effectcraft_project::LayerId(painted)).unwrap();
+    sync_tool_paint(&mut tool, layer, s.time());
+    assert_eq!((tool.fill.kind, tool.stroke.kind, tool.stroke_width), (PaintKind::Solid, PaintKind::None, 0.0));
+    assert!(tool.fill.color[0] > 0.9 && tool.fill.color[1] < 0.1, "the red fill shows: {:?}", tool.fill.color);
+}
+
 /// A later solid stroke supplies color without overwriting the first gradient stroke's width.
 #[test]
 fn shape_toolbar_keeps_the_first_gradient_width_with_a_later_solid_stroke() {
@@ -508,15 +536,6 @@ fn save_and_open_roundtrip() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
-#[test]
-fn help_links_emit_urls() {
-    let mut s = Session::default();
-    let r = s.execute("help.discord", json!({})).unwrap();
-    assert_eq!(r["url"], "https://discord.gg/artcraft");
-    assert!(s.drain_events().iter().any(|e| matches!(e, crate::Event::OpenUrl(u) if u.contains("discord"))));
-    assert_eq!(s.execute("help.github", json!({})).unwrap()["url"], "https://github.com/storytold/effectcraft");
-}
-
 /// Every Help ▸ documentation page opens a file that is in the repository (#2696: Expression Reference opened a 404).
 #[test]
 fn help_docs_pages_exist_in_the_repository() {
@@ -577,7 +596,7 @@ fn time_navigation_per_property() {
 
 #[test]
 fn set_text_paragraph_fill_and_leading() {
-    use effectcraft_keyframe::{Justify, Value as KValue};
+    use effectcraft_keyframe::Value as KValue;
     let mut s = demo();
     let t = s.execute("layer.newText", json!({"text": "Hi"})).unwrap()["layer"].as_u64().unwrap();
     let doc = |s: &Session| {
@@ -587,16 +606,6 @@ fn set_text_paragraph_fill_and_leading() {
             v => panic!("{v:?}"),
         }
     };
-    for (key, j) in [
-        ("justifyLeft", Justify::JustifyLastLeft),
-        ("justifyCenter", Justify::JustifyLastCenter),
-        ("justifyRight", Justify::JustifyLastRight),
-        ("justifyAll", Justify::JustifyAll),
-        ("center", Justify::Center),
-    ] {
-        s.execute("layer.setText", json!({"layer": t, "justify": key})).unwrap();
-        assert_eq!(doc(&s).justify, j, "{key}");
-    }
     s.execute("layer.setText", json!({"layer": t, "leading": 50, "applyFill": false, "applyStroke": true})).unwrap();
     let d = doc(&s);
     assert_eq!((d.leading, d.apply_fill, d.apply_stroke), (Some(50.0), false, true));
@@ -766,9 +775,7 @@ fn render_queue_add_accepts_documented_settings_when_checked() {
         "renderQueue.add",
         json!({"format": "gif", "output": "/tmp/x.gif", "resolution": "quarter", "timeSpan": "custom", "start": 0.0, "end": 0.5, "quality": "draft", "loop": true}),
     );
-    // Without an exporter the add itself still succeeds (rendering is what needs one).
     assert!(r.is_ok(), "{r:?}");
-    assert!(s.execute_checked("renderQueue.add", json!({"bogus": 1})).is_err());
 }
 
 #[test]

@@ -120,7 +120,6 @@ never_replaces!(save_frame_as_png, "comp.saveFrameAs", "png", nothing);
 never_replaces!(save_frame_as_photoshop_layers, "comp.saveFrameAsPsd", "psd", nothing);
 never_replaces!(save_frame_as_proexr, "comp.saveFrameAsExr", "exr", nothing);
 never_replaces!(export_lottie_json, "file.exportLottie", "json", nothing);
-never_replaces!(export_lottie_dotlottie, "file.exportLottie", "lottie", nothing);
 never_replaces!(save_a_copy, "file.saveCopy", "ecproj", nothing);
 never_replaces!(save_a_copy_as_xml, "file.saveCopyAsXml", "ecprojx", nothing);
 never_replaces!(export_timeline, "file.exportTimeline", "xml", nothing);

@@ -74,7 +74,7 @@ are grouped by area; the issue tracker has the rest.
 | 15 | **Hardware video decode and encode** | No VideoToolbox, NVENC, Quick Sync or VA-API; #498 asks for it (answered: CUDA / NVENC need Nvidia's proprietary SDK through FFI, which the no-`unsafe` rule forbids); open PR #819 adds hardware decoding via `filmcraft-platform`; FilmCraft has VideoToolbox / NVENC / VA-API paths to borrow | 4K playback and export speed | 25–45 h | G5/G6 · [hardware-parity.md](hardware-parity.md) |
 | 16 | **Localization depth** | Menus in 11 languages (ja, zh-hans, zh-hant, uk, es, pt-br, ru, fr, de, cs, ka: 630 rows each, 629 in Georgian); panels in 7 (ja 996 rows, zh-hans 998, zh-hant 951, uk 524, pt-br 695, cs 518, ka 885); effect names translated in Simplified Chinese (308), Traditional Chinese (308, plus 21 categories), Japanese (297) and Georgian (308, plus the generated Effect menu), their ~1,650 parameter names untranslated; Korean and Italian (After Effects ships them) absent; Hangul probe added (#599 closed) | After Effects is used heavily in Japan, China, Korea, Brazil, Europe | 60–110 h + native review | G9 · [localization-parity.md](localization-parity.md) |
 | 17 | **Media Browser lists files import refuses** | The Media Browser, the import and proxy dialogs and `media::is_importable` share one movie list since #1701, AVI included (Targa and Radiance HDR import since #745; DPX and Cineon since #756, log shown as stored unless Interpret Footage ▸ Cineon Settings converts it; MXF OP1a / OP-Atom since #767; AVI since #1701, without DV, MPEG-4 Part 2 or other legacy codecs yet); #431 and #324 closed | Confusing failures on common VFX formats | 15–30 h | G6 · [file-format-parity.md](file-format-parity.md) |
-| 18 | **Relative paths and relinking** | Projects store absolute footage paths; no relink when a project moves | Moving or sharing a project breaks it | 6–12 h | G4 · [file-format-parity.md](file-format-parity.md) |
+| 18 | **Portable footage paths** | Existing relative paths resolve beside the project, and moved footage can be recovered on open or relinked explicitly. Imported footage is not routinely stored as a project-relative path | Sharing a project can still require relinking footage outside its folder | 6–12 h | G4 · [file-format-parity.md](file-format-parity.md) |
 | 19 | **Plug-in ecosystem** | No After Effects SDK hosting (#600, #327 OpenFX, #334); our WebAssembly API has no third-party plug-ins yet. The Plug-in Library (#376) installs community WebAssembly effects from one reviewed catalog, which is still empty | Many pro projects depend on Trapcode, Element, Saber… | 40–80 h for API growth; SDK hosting needs an owner decision | G8 · [scripting-parity.md](scripting-parity.md) |
 | 20 | **Multi-monitor and video output** | #486: on Windows, macOS and X11 every floating panel is an OS window of its own (Undock Panel, a drag out of the main window, panel menu ▸ Move Panel to New Window, `window.panelWindow`) and so can go onto another screen (on Wayland, the web and in embedded viewports floating panels stay in the app window, since Wayland reports no window positions); tabs and groups drag between windows, shortcuts work in them, and the current and named workspaces restore their places; still missing: Mercury Transmit to video hardware (we have a second preview window only) | Two-screen setups are standard for professionals | 10–20 h | G2 · [hardware-parity.md](hardware-parity.md) |
 | 21 | **Small 26.x features** | Proportional Scrubbing (26.2), pasting Illustrator's own clipboard data as shapes (26.3; SVG markup on the clipboard pastes as a shape layer, #738), variable-font filter (26.3), the rebuilt Effect Controls (26.5). Percentage guides (View ▸ Add Percentage Guide, Convert Guides to Percentage / Pixels) and effect colour labels (Effect Controls header bar and right-click Label menu, `effect.setLabel`) are in (#1095), built from the release notes' one-line descriptions and never compared with After Effects: the Timeline's effect rows wear the label as a colour bar on the left edge (#1509), but After Effects' exact UI there is unknown | Users of the current version expect them | 10–20 h left | — · [ui-parity.md](ui-parity.md) |
@@ -140,7 +140,7 @@ The most important missing piece: it turns every other estimate here into a meas
   30 s work area), and a tone lasting only the first 100 ms reaches the output. Video off still
   starts at once, no device plays the picture, and Stop while preparing leaves nothing playing.
 - Regression evidence for [#612](https://github.com/storytold/effectcraft/issues/612): the
-  `ui_gradient_value` and `ui_gradient_editor` input tests, checked headlessly on Windows, open
+  `ui_gradient_editor` input tests, checked headlessly on Windows, open
   the Gradient Editor from the Timeline's "Edit Gradient…" on a shape layer's Gradient Fill. They
   check that OK sets the edited stops (added, dragged, recoloured in the picker, down to a single
   colour stop) in one undo step, at the composition time the editor opened (also on offset and
@@ -219,12 +219,10 @@ The most important missing piece: it turns every other estimate here into a meas
   `dragging_over_layer_switches_sets_them_all`.
 - Regression evidence for the shape layer items of
   [#227](https://github.com/storytold/effectcraft/issues/227), checked headlessly on Windows:
-  `shape_tools_draw_into_the_selected_shape_layer` and `ui_viewer`
-  `shape_tool_draws_into_the_selected_shape_layer` (a shape tool adds a group to the selected
+  `shape_tools_draw_into_the_selected_shape_layer` (a shape tool adds a group to the selected
   shape layer), `shape_contents_copy_cut_and_paste_between_shape_layers` and
   `ctrl_c_and_ctrl_v_copy_a_shape_group_into_another_shape_layer` (Copy, Cut and Paste of shape
-  items), `duplicate_with_shape_items_selected_duplicates_them_in_place` and
-  `ctrl_d_duplicates_the_selected_shape_group_in_its_layer` (Duplicate), and
+  items), `duplicate_with_shape_items_selected_duplicates_them_in_place` (Duplicate), and
   `shape_tool_options_paint_new_shapes`, `masks_of_every_shape_tool_kind`,
   `tool_creates_mask_draws_a_mask_on_the_selected_shape_layer` and
   `fill_options_paint_the_next_shape` (Tool Creates Shape / Mask, Fill and Stroke Options).
@@ -265,7 +263,7 @@ Issues #41–#47 (all from the Linux AppImage 0.1.1, 5 October): panning the vie
   `.ecproj`, the way ffmpeg is used only from outside), or its format knowledge could be ported.
   The second means reading another implementation of the format, which AGENTS.md rules out
   unless the clean-room scope allows it.
-- Also in this area: relative footage paths and relinking when a project moves (gap 18).
+- Also in this area: storing imported footage with project-relative paths (gap 18).
 - Placed PDF / Illustrator footage of an `.aep` is framed as After Effects places it (the ArtBox
   clipped to the crop box, `/Rotate` ignored) and drawn to fill the size After Effects stored
   (#3099), measured with hand-written PDFs named `.ai`. Not yet measured: files saved by

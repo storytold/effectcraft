@@ -7,37 +7,22 @@ gpu = { max-threads = 1 }
 
 # Tests that make a wgpu device share one slot: nextest runs each test in its own process, so the
 # in-process GPU locks cannot keep software adapters from competing and timing out on readback.
-# In ui-egui that is the display-pass and GPU-worker unit tests and the `it` modules that use
-# `gpu_test` (`.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`); plain harnesses stay on the CPU.
-# Modules that are mostly plain harnesses name only their device-making tests, counting those that
-# render only when a snapshot variable is set or that are #[ignore]d.
-# `gpu_test::lock` fails a test that takes it outside this group, so for the tests that take it
-# (the device tests do), a missed one fails at once.
+# The group is chosen by package and module, never by test name, so renaming a test cannot move it
+# out: effectcraft-gpu and effectcraft-sam2; the CLI's `cli::gpu_adapter` module; in ui-egui's library the
+# display-pass and frame-cache modules; in its `it` binary every module with a test that makes a
+# device (`gpu_test`: `.wgpu()`, `wgpu_setup`, `Gpu::headless`, `render_serialized`), counting tests
+# that render only when a snapshot variable is set or that are #[ignore]d. Their plain-harness tests
+# run one at a time too, which costs about 300 s of serial time beside the ~650 s gate.
+# The one exception is ui_crypto_pick: its 39 other tests take ~350 s, so only its GPU test is named.
+# `gpu_test::lock` fails a test that takes it outside this group, so for the tests that take it (the
+# ui-egui device tests do), one added to another module, or that one test renamed, fails at once: add
+# its module here. A device test that takes no `gpu_test::lock` gets no such check.
 [[profile.default.overrides]]
 filter = '''
-package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter_name_/))
-| (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu::tests::|frames::tests::(the_accountant_trims_only_frames_in_ram|gpu_worker_routes_admit_display_readback_and_auto_effects)$)/))
-| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_gpu|ui_graph_theme|ui_guide_layers|ui_marker_names|ui_media_browser_cache|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_visual_review|ui_web_job_gpu)::/))
-| (binary_id(=effectcraft-ui-egui::it) & (
-    test(/^ui_3d::snapshot$/)
-  | test(/^ui_blank_context_menus::(project_blank_menu_creates_a_folder_and_undo_restores_the_project|timeline_blank_outline_and_time_graph_|timeline_parametric_shape_path_menu_converts_to_bezier|context_menu_rows_leave_no_gap_between_them|layer_context_menu_adds_a_layer_marker)/)
-  | test(/^ui_camera_tracker::(blender_export_button_opens_python_dialog_and_writes_scene|snapshot_showcase_track)/)
-  | test(/^ui_crypto_pick::picks_on_the_gpu_viewer/)
-  | test(/^ui_font_search::font_search_(in_the_character_panel_)?filters_selects_and_undoes/)
-  | test(/^ui_layer_source_picker::snapshot_source_dropdown_open_and_chosen/)
-  | test(/^ui_media_browser_copy_path::file_folder_and_virtual_paths_copy_from_the_context_menu_without_document_changes/)
-  | test(/^ui_menus::relink_is_reachable_through_the_dependencies_menu/)
-  | test(/^ui_panels::panels_snapshot/)
-  | test(/^ui_script_console::script_console_snapshot/)
-  | test(/^ui_scriptui::on_draw_concave_fills_and_images_render/)
-  | test(/^ui_tabs::tab_drag_snapshot/)
-  | test(/^ui_theme_favorites::star_controls_save_and_favorite_menu_selects_the_family/)
-  | test(/^ui_viewer::(shape_drag_ghost_|a_layer_drag_moves_the_picture_while_the_button_is_down)/)
-  | test(/^ui_viewers::viewers_snapshot/)
-  | test(/^ui_web_gpu_storage::gpu_worker_renders_effect_frames_and_the_disk_cache_survives_a_reload/)
-  | test(/^ui_workflow_selection::(viewer_right_click_targets_hit_and_duplicate_preserves_group|workflow_snapshot)/)
-  | test(/^viewer_geometry::viewer_theme_and_width_visual_matrix/)
-))
+package(effectcraft-gpu) | package(effectcraft-sam2) | (package(effectcraft-cli) & test(/^cli::gpu_adapter::/))
+| (binary_id(=effectcraft-ui-egui) & test(/^(display_gpu|frames)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^(render_queue_snapshot|ui_3d|ui_blank_context_menus|ui_camera_tracker|ui_character_eyedropper|ui_character_stroke_order|ui_checkbox_drag|ui_env_light_gpu|ui_font_search|ui_gpu|ui_graph_theme|ui_guide_layers|ui_layer_source_picker|ui_marker_names|ui_media_browser_cache|ui_media_browser_copy_path|ui_menus|ui_panels|ui_presets_folder|ui_roto_objects|ui_roto_span_confidence|ui_script_console|ui_scriptui|ui_tabs|ui_theme_favorites|ui_viewer|ui_viewers|ui_visual_review|ui_web_gpu_storage|ui_web_job_gpu|ui_workflow_selection|viewer_geometry)::/))
+| (binary_id(=effectcraft-ui-egui::it) & test(/^ui_crypto_pick::picks_on_the_gpu_viewer/))
 '''
 test-group = 'gpu'
 
@@ -47,3 +32,14 @@ test-group = 'gpu'
 filter = 'binary_id(=effectcraft-export::it) & test(=roundtrip::prores_mov_roundtrip)'
 slow-timeout = { period = "60s", terminate-after = 2, on-timeout = "fail" }
 failure-output = "immediate"
+
+# For the pull-request and merge-train gates (`NEXTEST_PROFILE=ci-retry`): a failed
+# test reruns once, and a pass on the rerun is reported as flaky in the JUnit file
+# (target/nextest/ci-retry/junit.xml, the only profile that writes one) so it can be recorded,
+# not hidden. Pushes to main and the nightly keep the default profile, with no retries and no
+# JUnit file: main is where a flake shows up.
+[profile.ci-retry]
+retries = 1
+
+[profile.ci-retry.junit]
+path = "junit.xml"
