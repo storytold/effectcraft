@@ -323,26 +323,32 @@ pub fn handle_tab_shortcut(app: &mut EffectcraftApp, ctx: &egui::Context) {
     }
 }
 
-/// The temp-data id of the X, Y and Z presses the frame's pass held back for
-/// [`handle_waiting_axis_keys`].
+/// The temp-data id of the keys the frame's pass held back for [`handle_waiting_axis_keys`]: an X,
+/// Y or Z press and every key after it.
 fn waiting_axis_keys_id() -> egui::Id {
     egui::Id::unique("shortcut-waiting-axis-keys")
 }
 
-/// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]): after the
-/// panels, the viewer has started the layer drag this frame's pointer move may start, so a key
-/// that keeps that drag on an axis runs no shortcut and any other runs its shortcut now.
+/// X, Y and Z held back by the frame's pass ([`crate::panels::viewer::axis_key_waits`]), with the keys
+/// that came after them: after the panels, the viewer has started the layer drag this frame's
+/// pointer move may start, so a key that keeps that drag on an axis runs no shortcut and any other
+/// runs its shortcut now, in the order they came.
 pub fn handle_waiting_axis_keys(app: &mut EffectcraftApp, ctx: &egui::Context) {
     if let Some(keys) = ctx.data_mut(|d| d.remove_temp::<Vec<KeyEvent>>(waiting_axis_keys_id())) {
-        handle_shortcuts_impl(app, ctx, Pass::AxisKeys(keys));
+        handle_shortcuts_impl(app, ctx, Pass::Waiting(keys));
     }
 }
 
 /// X, Y and Z pressed during a layer drag in a comp with 3D layers keep the drag on that axis: they
 /// run no shortcut then (true). In the frame's pass, a press that may come with the pointer move
-/// that starts the drag is held back until the viewer has started it (also true).
-fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, frame_pass: bool) -> bool {
+/// that starts the drag is held back in `waiting` until the viewer has started it, and so is every
+/// key after it, or it would run before it (also true).
+fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, frame_pass: bool, waiting: &mut Vec<KeyEvent>) -> bool {
     let (key, mods, ..) = event;
+    if !waiting.is_empty() {
+        waiting.push(event);
+        return true;
+    }
     if !crate::panels::viewer::AXIS_KEYS.contains(&key) || !crate::panels::viewer::axis_key_mods(mods) {
         return false;
     }
@@ -350,7 +356,7 @@ fn axis_key_taken(app: &EffectcraftApp, ctx: &egui::Context, event: KeyEvent, fr
         return true;
     }
     if frame_pass && crate::panels::viewer::axis_key_waits(app, ctx) {
-        ctx.data_mut(|d| d.get_temp_mut_or_default::<Vec<KeyEvent>>(waiting_axis_keys_id()).push(event));
+        waiting.push(event);
         return true;
     }
     false
@@ -362,8 +368,8 @@ enum Pass {
     Frame,
     /// Tab, after the panels ([`handle_tab_shortcut`]).
     Tab,
-    /// These X, Y and Z presses, after the panels ([`handle_waiting_axis_keys`]).
-    AxisKeys(Vec<KeyEvent>),
+    /// These keys of the frame's pass, after the panels ([`handle_waiting_axis_keys`]).
+    Waiting(Vec<KeyEvent>),
 }
 
 /// Escape with a dialog open: close the popup/picker first, else cancel the dialog.
@@ -531,7 +537,7 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
     let pasted =
         if clipboard { ctx.input(|i| i.events.iter().rev().find_map(|e| if let egui::Event::Paste(t) = e { Some(t.clone()) } else { None })) } else { None };
     let events = match pass {
-        Pass::AxisKeys(keys) => keys,
+        Pass::Waiting(keys) => keys,
         _ => {
             let mut events = collect_key_events(ctx, start, clipboard, project, &queued);
             events.retain(|(key, _, _, _)| (*key == egui::Key::Tab) == matches!(pass, Pass::Tab));
@@ -545,7 +551,11 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
         return;
     }
     let binds = bindings(&app.session);
+    let mut waiting: Vec<KeyEvent> = Vec::new();
     for (key, mods, pressed, physical_key) in events {
+        if axis_key_taken(app, ctx, (key, mods, pressed, physical_key), frame_pass, &mut waiting) {
+            continue;
+        }
         // (Per event: a shortcut can change the tool, the selection or the focused panel.)
         let (focused, contexts) = (app.ui.focused.shortcut_scope(), active_contexts(app));
         // Plain Spacebar runs its shortcut (Play Current Preview) on the release: held, it is
@@ -560,9 +570,6 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
             if !ctx.data_mut(|d| d.remove_temp::<bool>(space_tap_id())).unwrap_or(false) {
                 continue;
             }
-        }
-        if axis_key_taken(app, ctx, (key, mods, pressed, physical_key), frame_pass) {
-            continue;
         }
         if key == egui::Key::Escape && app.dialog.is_some() {
             cancel_dialog(app, ctx);
@@ -631,5 +638,8 @@ fn handle_shortcuts_impl(app: &mut EffectcraftApp, ctx: &egui::Context, pass: Pa
             }
             ctx.data_mut(|d| d.remove_temp::<String>(system_paste_id()));
         }
+    }
+    if !waiting.is_empty() {
+        ctx.data_mut(|d| d.insert_temp(waiting_axis_keys_id(), waiting));
     }
 }
