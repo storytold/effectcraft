@@ -28,38 +28,89 @@ fn fxn_median_huang(@builtin(global_invocation_id) gid: vec3<u32>, @builtin(loca
             median_hist[lane][1536u + v.w] += 1u;
         }
     }
-    // Per channel: the median level and the count of values below it.
-    var med = vec4<u32>(0u);
-    var lt = vec4<u32>(0u);
+    // Per channel: the median level and the count of values below it. Scalars, not a vec4:
+    // FXC cannot index a vector by a loop counter without unrolling the enclosing loop, and
+    // fails to unroll it (X3511, #613).
+    var m0 = 0u;
+    var m1 = 0u;
+    var m2 = 0u;
+    var m3 = 0u;
+    var t0 = 0u;
+    var t1 = 0u;
+    var t2 = 0u;
+    var t3 = 0u;
     for (var x = x0; x < x1; x++) {
         if (x > x0) {
             for (var dy = -r; dy <= r; dy++) {
                 let o = vec4<u32>(tex_get_clamped(src, x - 1 - r, y + dy));
                 let n = vec4<u32>(tex_get_clamped(src, x + r, y + dy));
-                for (var c = 0u; c < 4u; c++) {
-                    median_hist[lane][c * 512u + o[c]] -= 1u;
-                    if (o[c] < med[c]) {
-                        lt[c] -= 1u;
-                    }
-                    median_hist[lane][c * 512u + n[c]] += 1u;
-                    if (n[c] < med[c]) {
-                        lt[c] += 1u;
-                    }
+                median_hist[lane][o.x] -= 1u;
+                if (o.x < m0) {
+                    t0 -= 1u;
+                }
+                median_hist[lane][512u + o.y] -= 1u;
+                if (o.y < m1) {
+                    t1 -= 1u;
+                }
+                median_hist[lane][1024u + o.z] -= 1u;
+                if (o.z < m2) {
+                    t2 -= 1u;
+                }
+                median_hist[lane][1536u + o.w] -= 1u;
+                if (o.w < m3) {
+                    t3 -= 1u;
+                }
+                median_hist[lane][n.x] += 1u;
+                if (n.x < m0) {
+                    t0 += 1u;
+                }
+                median_hist[lane][512u + n.y] += 1u;
+                if (n.y < m1) {
+                    t1 += 1u;
+                }
+                median_hist[lane][1024u + n.z] += 1u;
+                if (n.z < m2) {
+                    t2 += 1u;
+                }
+                median_hist[lane][1536u + n.w] += 1u;
+                if (n.w < m3) {
+                    t3 += 1u;
                 }
             }
         }
-        for (var c = 0u; c < 4u; c++) {
-            let base = c * 512u;
-            while (lt[c] > half) {
-                med[c] -= 1u;
-                lt[c] -= median_hist[lane][base + med[c]];
-            }
-            while (lt[c] + median_hist[lane][base + med[c]] <= half) {
-                lt[c] += median_hist[lane][base + med[c]];
-                med[c] += 1u;
-            }
+        while (t0 > half) {
+            m0 -= 1u;
+            t0 -= median_hist[lane][m0];
         }
-        textureStore(out, vec2<i32>(x, y), vec4<f32>(data[med.x], data[med.y], data[med.z], data[med.w]));
+        while (t0 + median_hist[lane][m0] <= half) {
+            t0 += median_hist[lane][m0];
+            m0 += 1u;
+        }
+        while (t1 > half) {
+            m1 -= 1u;
+            t1 -= median_hist[lane][512u + m1];
+        }
+        while (t1 + median_hist[lane][512u + m1] <= half) {
+            t1 += median_hist[lane][512u + m1];
+            m1 += 1u;
+        }
+        while (t2 > half) {
+            m2 -= 1u;
+            t2 -= median_hist[lane][1024u + m2];
+        }
+        while (t2 + median_hist[lane][1024u + m2] <= half) {
+            t2 += median_hist[lane][1024u + m2];
+            m2 += 1u;
+        }
+        while (t3 > half) {
+            m3 -= 1u;
+            t3 -= median_hist[lane][1536u + m3];
+        }
+        while (t3 + median_hist[lane][1536u + m3] <= half) {
+            t3 += median_hist[lane][1536u + m3];
+            m3 += 1u;
+        }
+        textureStore(out, vec2<i32>(x, y), vec4<f32>(data[m0], data[m1], data[m2], data[m3]));
     }
 }
 

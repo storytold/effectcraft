@@ -77,24 +77,50 @@ fn fxc_sc_weights(c0: vec3<f32>) -> array<f32, 9> {
     let c = clamp(c0, vec3<f32>(0.0), vec3<f32>(1.0));
     // Stable descending sort of the channel indices. Use an array because llvmpipe does not
     // preserve dynamically indexed writes to vector components here.
-    var idx = array<u32, 3>(0u, 1u, 2u);
-    for (var i = 1u; i < 3u; i++) {
-        var j = i;
-        while (j > 0u && c[idx[j]] > c[idx[j - 1u]]) {
-            let t = idx[j];
-            idx[j] = idx[j - 1u];
-            idx[j - 1u] = t;
-            j--;
-        }
+    // A three-element sort written out: FXC cannot use a dynamically indexed array as an
+    // l-value (X3500, #613).
+    var i0 = 0u;
+    var i1 = 1u;
+    var i2 = 2u;
+    if (c[i1] > c[i0]) {
+        let t = i0;
+        i0 = i1;
+        i1 = t;
     }
-    let mx = c[idx[0]];
-    let md = c[idx[1]];
-    let mn = c[idx[2]];
+    if (c[i2] > c[i1]) {
+        let t = i1;
+        i1 = i2;
+        i2 = t;
+    }
+    if (c[i1] > c[i0]) {
+        let t = i0;
+        i0 = i1;
+        i1 = t;
+    }
+    let mx = c[i0];
+    let md = c[i1];
+    let mn = c[i2];
     var w = array<f32, 9>(0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0);
     var prim = array<u32, 3>(0u, 2u, 4u);
     var sec = array<u32, 3>(3u, 5u, 1u);
-    w[prim[idx[0]]] = mx - md;
-    w[sec[idx[2]]] = md - mn;
+    let p0 = prim[i0];
+    let s2 = sec[i2];
+    // Written out instead of `w[prim[idx[0]]] = …`: FXC cannot use a doubly indexed
+    // array reference as an l-value (X3500, #613).
+    if (p0 == 0u) {
+        w[0] = mx - md;
+    } else if (p0 == 2u) {
+        w[2] = mx - md;
+    } else {
+        w[4] = mx - md;
+    }
+    if (s2 == 3u) {
+        w[3] = md - mn;
+    } else if (s2 == 5u) {
+        w[5] = md - mn;
+    } else {
+        w[1] = md - mn;
+    }
     w[6] = max((mn - 0.5) * 2.0, 0.0);
     w[8] = max((0.5 - mx) * 2.0, 0.0);
     w[7] = clamp(1.0 - (abs(mx - 0.5) + abs(mn - 0.5)), 0.0, 1.0);
@@ -219,15 +245,16 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 6u: {
             if (a > 0.0) {
                 let c = unpremul_rgb(px.xyz, a);
-                var o: vec3<f32>;
+                var o = array<f32, 3>(0.0, 0.0, 0.0);
                 for (var i = 0; i < 3; i++) {
                     let r = P.f[i];
                     o[i] = max(c.x * r.x + c.y * r.y + c.z * r.z + r.w, 0.0);
                 }
+                var oo = vec3<f32>(o[0], o[1], o[2]);
                 if (P.u[0].y != 0u) {
-                    o = vec3<f32>(o.x);
+                    oo = vec3<f32>(oo.x);
                 }
-                px = vec4<f32>(o * a, a);
+                px = vec4<f32>(oo * a, a);
             }
         }
         case 7u: {
@@ -238,7 +265,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let c = fxc_unpremul(px);
             var w = fxc_sc_weights(c);
-            var o = c;
+            var o = array<f32, 3>(c.x, c.y, c.z);
             let relative = P.u[0].y != 0u;
             for (var r = 0u; r < 9u; r++) {
                 let wr = w[r];
@@ -256,7 +283,7 @@ fn fxc_point(@builtin(global_invocation_id) gid: vec3<u32>) {
                 }
             }
             let na = clamp(max(a, 0.0), 0.0, 1.0);
-            px = vec4<f32>(max(o, vec3<f32>(0.0)) * na, na);
+            px = vec4<f32>(max(vec3<f32>(o[0], o[1], o[2]), vec3<f32>(0.0)) * na, na);
         }
         case 8u: {
             let c = fxc_unpremul(px);
@@ -461,13 +488,15 @@ fn fxc_lumetri(@builtin(global_invocation_id) gid: vec3<u32>) {
         d = d + 0.5 * (st * wsh + ht * whi);
         c = c + (d - c) * intensity;
     }
+    var ca = array<f32, 3>(c.x, c.y, c.z);
     for (var i = 0u; i < 3u; i++) {
-        c[i] = fxc_tone_curve(c[i], data[20], data[21], data[22]);
+        ca[i] = fxc_tone_curve(ca[i], data[20], data[21], data[22]);
     }
     for (var i = 0u; i < 3u; i++) {
         let b = 23u + i * 3u;
-        c[i] = fxc_tone_curve(c[i], data[b], data[b + 1u], data[b + 2u]);
+        ca[i] = fxc_tone_curve(ca[i], data[b], data[b + 1u], data[b + 2u]);
     }
+    c = vec3<f32>(ca[0], ca[1], ca[2]);
     let ws = fxc_d3(32u);
     let wm = fxc_d3(35u);
     let wh3 = fxc_d3(38u);
@@ -564,7 +593,7 @@ fn fxc_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
         lo = min(lo, v);
         hi = max(hi, v);
     }
-    var o = centre;
+    var o = array<f32, 4>(centre.x, centre.y, centre.z, centre.w);
     for (var i = 0; i < 4; i++) {
         if (modes[i] == 0u) {
             o[i] = lo[i];
@@ -572,7 +601,7 @@ fn fxc_morph(@builtin(global_invocation_id) gid: vec3<u32>) {
             o[i] = hi[i];
         }
     }
-    textureStore(out, p, o);
+    textureStore(out, p, vec4<f32>(o[0], o[1], o[2], o[3]));
 }
 
 // `src` + (`aux` − `src`) × f[0].x (Plane::zip_map lerp).
@@ -727,7 +756,16 @@ fn fxc_kl_final(@builtin(global_invocation_id) gid: vec3<u32>) {
     let ar = max(raw, 1e-4);
     var fg = max((c - (1.0 - ar) * screen) / ar, vec3<f32>(0.0));
     let spill = max(fxc_screen_diff(fxc_neutralise(fg, dbias), ix, bal), 0.0);
-    fg[ix.x] -= spill / P.f[1].w;
+    let spillv = fg[ix.x] - spill / P.f[1].w;
+    // Written out instead of `fg[ix.x] -= …`: FXC cannot use a vector component
+    // addressed by a runtime index as an l-value (X3500, #613).
+    if (ix.x == 0u) {
+        fg.x = spillv;
+    } else if (ix.x == 1u) {
+        fg.y = spillv;
+    } else {
+        fg.z = spillv;
+    }
     let intermediate = fg;
     fg = fxc_kl_replace(fg, c, P.u[1].x, P.f[2].xyz, max(sm - raw, 0.0));
     if (fg_cc) {
@@ -743,7 +781,15 @@ fn fxc_kl_final(@builtin(global_invocation_id) gid: vec3<u32>) {
         case 2u: {
             var cs = fxc_neutralise(c, dbias);
             let s2 = max(fxc_screen_diff(cs, ix, bal), 0.0);
-            cs[ix.x] -= s2;
+            let csv = cs[ix.x] - s2;
+            // Written out instead of `cs[ix.x] -= …` (#613, FXC).
+            if (ix.x == 0u) {
+                cs.x = csv;
+            } else if (ix.x == 1u) {
+                cs.y = csv;
+            } else {
+                cs.z = csv;
+            }
             if (fg_cc) {
                 cs = fxc_correct(cs, P.f[3].x, P.f[3].y, P.f[3].z);
             }
