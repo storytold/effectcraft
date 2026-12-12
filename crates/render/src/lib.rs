@@ -48,6 +48,7 @@ mod opts;
 mod pipeline;
 
 pub use accel::{Accelerator, Backend, FrameMemory, FxStep, FxTarget};
+pub use effectcraft_effects::RenderPurpose;
 pub use footage::{
     CancellableFootage, FloatCurve, FootageSource, LocalizeConfig, LocalizeReport, NoFootage, is_vector_footage, missing_item_problem, vector_fit,
 };

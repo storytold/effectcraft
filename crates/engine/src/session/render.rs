@@ -96,6 +96,7 @@ impl Session {
                     scale,
                     nested_switches: self.prefs.general.switches_affect_nested_comps,
                     draft_shadows: self.prefs.three_d.realtime_shadows,
+                    purpose: effectcraft_render::RenderPurpose::Thumbnail,
                     ..Default::default()
                 };
                 let bg = c.background;

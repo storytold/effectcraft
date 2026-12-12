@@ -236,6 +236,7 @@ impl EffectcraftApp {
             // the viewer's exposure (#2797).
             skip_hdr_step: frames::f16_frames(&self.session.project.settings),
             proxy: Default::default(),
+            purpose: effectcraft_engine::render::RenderPurpose::Viewer,
         }
     }
 

@@ -892,6 +892,8 @@ impl<'a> Renderer<'a> {
         }
         let host = FxHost { r: self, ctx, layer, origin, index: 0, original: original.as_ref() };
         let env = EffectEnv {
+            purpose: self.opts.purpose,
+            draft: self.opts.draft,
             masks: &mask_shapes,
             host: Some(&host),
             comp_time: ctx.time.seconds(),
@@ -1234,8 +1236,8 @@ impl<'a> Renderer<'a> {
         }
         if let Some(cache) = self.cache {
             let (scale, draft, blur) = (self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer));
-            let content = self.content_key(ctx, layer, cache::layer_key(ctx, layer, scale, draft, blur));
-            let input = self.content_key(ctx, layer, cache::input_key(ctx, layer, scale, draft, blur, 0));
+            let content = self.content_key(ctx, layer, self.for_purpose(cache::layer_key(ctx, layer, scale, draft, blur)));
+            let input = self.content_key(ctx, layer, self.for_purpose(cache::input_key(ctx, layer, scale, draft, blur, 0)));
             if [content, input].into_iter().flatten().any(|k| cache.holds(k)) {
                 return None;
             }
@@ -1649,7 +1651,8 @@ impl<'a> Renderer<'a> {
         layer: &Layer,
         mut timing: Option<&mut LayerTiming>,
     ) -> Option<(Arc<Buf>, Option<u64>, Arc<ReadFiles>)> {
-        let key = self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer)));
+        let key =
+            self.for_purpose(self.cache.and_then(|_| cache::layer_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer))));
         let key = self.content_key(ctx, layer, self.clipped_key(ctx, layer, key));
         if let Some((b, files)) = self.cached(key) {
             if let Some(t) = timing.as_deref_mut() {
@@ -1698,8 +1701,20 @@ impl<'a> Renderer<'a> {
     /// had already fallen behind this one (the part-read footage filter of #3271 and the content
     /// key were added here only — today neither changes the answer, since `whole_raster` turns
     /// the footage filter off and the content key keeps every key `input_key` gives).
+    /// `key` kept apart per render purpose: an effect may render differently for an export than
+    /// for the viewer (#4203), so their results never stand in for each other. Viewer keys are as
+    /// before.
+    pub(crate) fn for_purpose(&self, key: Option<u64>) -> Option<u64> {
+        match self.opts.purpose {
+            crate::RenderPurpose::Viewer => key,
+            p => key.map(|k| cache::derive(k, 0x7075_7270_0000 + p as u64)),
+        }
+    }
+
     fn whole_layer_input_key(&self, ctx: &EvalCtx, layer: &Layer, effects: usize) -> Option<u64> {
-        let key = self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects));
+        let key = self.for_purpose(
+            self.cache.and_then(|_| cache::input_key(ctx, layer, self.raster_scale(ctx, layer), self.opts.draft, self.mb_on(ctx, layer), effects)),
+        );
         // (a footage layer read in part is never kept under a whole layer's key, #3271)
         let key = key.filter(|_| !self.reads_footage_rows(ctx, layer));
         self.content_key(ctx, layer, self.clipped_key(ctx, layer, key))
