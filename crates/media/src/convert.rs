@@ -567,7 +567,7 @@ mod tests {
     use super::*;
     use craft_color::ColorInfo;
     use craft_frame::{Chroma, PixelData, VideoFrame};
-    use craft_time::Tick;
+    use effectcraft_time::Tick;
     use std::sync::Arc;
 
     fn yuv_frame(y: u8, u: u8, v: u8, color: ColorInfo) -> VideoFrame {

@@ -836,7 +836,7 @@ impl StartTimecode {
     }
 
     fn read(t: &str, rate: FrameRate) -> Option<i64> {
-        effectcraft_time::parse_timecode(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
+        effectcraft_time::parse_timecode_relative(t, rate, false, 0).ok().filter(|n| (0..=Self::MAX).contains(n))
     }
 }
 

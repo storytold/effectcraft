@@ -45,9 +45,9 @@ use craft_media_source::cancel::cancelled;
 use craft_media_source::{
     AudioStreamInfo, FrameRequest, MAX_AUDIO_STREAMS, MediaError, MediaInfo, MediaKind, MediaSource, Result, SharedBytes, SharedSource, VideoStreamInfo,
 };
-use craft_time::{FrameRate, Tick};
 use craft_video::frame::{ColorFamily, ColorTags, Plane, Samples, Subsampling, VideoFrame as DecodedVideoFrame};
 use craft_video::{TrackDecoder, TrackDecoderOptions, VideoError, prores};
+use effectcraft_time::{FrameRate, Tick};
 
 mod raw_avi;
 use raw_avi::RawAvi;
@@ -1632,7 +1632,7 @@ fn regular_ts_picture_end(units: &[mpegts::Unit], origin_pts: i64, rate: FrameRa
         last = pts;
     }
     let end = last.checked_add(step)?.checked_sub(origin_pts)?;
-    let ticks = i128::from(end) * i128::from(craft_time::TICKS_PER_SECOND) / 90_000;
+    let ticks = i128::from(end) * i128::from(effectcraft_time::TICKS_PER_SECOND) / 90_000;
     Some(Tick(i64::try_from(ticks).ok()?))
 }
 
@@ -3004,18 +3004,18 @@ fn matroska_duration(file: &MkvFile, track: &matroska::Track) -> Tick {
 }
 
 fn tick_to_units(t: Tick, timescale: u32) -> i64 {
-    let v = (i128::from(t.0) * i128::from(timescale)) / i128::from(craft_time::TICKS_PER_SECOND);
+    let v = (i128::from(t.0) * i128::from(timescale)) / i128::from(effectcraft_time::TICKS_PER_SECOND);
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn tick_to_matroska_units(t: Tick, timebase: (u64, u64)) -> i64 {
-    let denom = i128::from(craft_time::TICKS_PER_SECOND) * i128::from(timebase.0.max(1));
+    let denom = i128::from(effectcraft_time::TICKS_PER_SECOND) * i128::from(timebase.0.max(1));
     let v = (i128::from(t.0) * i128::from(timebase.1)) / denom;
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
 
 fn tick_to_rational_units(t: Tick, num: i64, den: i64) -> i64 {
-    let denom = i128::from(craft_time::TICKS_PER_SECOND) * i128::from(den.max(1));
+    let denom = i128::from(effectcraft_time::TICKS_PER_SECOND) * i128::from(den.max(1));
     let v = (i128::from(t.0) * i128::from(num.max(1))) / denom;
     i64::try_from(v).unwrap_or(if v < 0 { i64::MIN } else { i64::MAX })
 }
@@ -3315,7 +3315,7 @@ mod tests {
     fn assert_apv_seek_parity(shared: &crate::stream::MediaSource, film: &crate::stream::MediaSource, step: i64, y: &[Vec<u16>], alpha: &[Option<Vec<u16>>]) {
         use crate::stream::DecodedFrame;
 
-        let boundary = step - craft_time::TICKS_PER_SECOND / 50_000;
+        let boundary = step - effectcraft_time::TICKS_PER_SECOND / 50_000;
         for (at, i) in [(step, 1), (0, 0), (boundary - 1, 0), (boundary, 1), (step - 1, 1), (0, 0)] {
             let time = effectcraft_time::Tick(at);
             let DecodedFrame::Craft(new) = shared.video_frame(time, 1.0).unwrap() else { panic!("shared frame") };
@@ -3382,7 +3382,7 @@ mod tests {
             }
         }
 
-        let step = craft_time::TICKS_PER_SECOND / 25;
+        let step = effectcraft_time::TICKS_PER_SECOND / 25;
         for (colour, bits, plane_count, chroma_len) in
             [("420jpeg", 8, 3, 2), ("444alpha", 8, 4, 8), ("mono", 8, 1, 0), ("420p10", 10, 3, 2), ("422p12", 12, 3, 4)]
         {
@@ -3421,7 +3421,7 @@ mod tests {
         use crate::stream::MediaSource as Opened;
         use effectcraft_project::{AlphaMode, ColorSpace};
 
-        let step = craft_time::TICKS_PER_SECOND / 25;
+        let step = effectcraft_time::TICKS_PER_SECOND / 25;
         for coded_alpha in [false, true] {
             let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true);
             let path = "paired-apv.mp4";
@@ -3900,7 +3900,7 @@ mod tests {
         let opened = crate::stream::open_source(&configured_path).expect("open in place").0.expect("open configured FFV1");
         assert!(matches!(&opened, Opened::Craft(_)));
         let zero = effectcraft_time::Tick::ZERO;
-        let later = effectcraft_time::Tick(craft_time::TICKS_PER_SECOND / 25);
+        let later = effectcraft_time::Tick(effectcraft_time::TICKS_PER_SECOND / 25);
         for (pts, luma) in [(zero, 48), (later, 192), (zero, 48)] {
             let frame = match opened.video_frame(pts, 1.0).expect("decode configured FFV1") {
                 DecodedFrame::Craft(frame) => Some(frame),
@@ -4055,8 +4055,8 @@ mod tests {
         assert_eq!(matroska_par(None, 640, 360), (1, 1));
         assert_eq!(snap_common_fps(23.976), Some(FrameRate::FPS_23_976));
         assert_eq!(snap_common_fps(f64::NAN), None);
-        assert_eq!(tick_to_matroska_units(Tick(craft_time::TICKS_PER_SECOND), (1, 1000)), 1000);
-        assert_eq!(tick_to_units(Tick(craft_time::TICKS_PER_SECOND), 90000), 90000);
+        assert_eq!(tick_to_matroska_units(Tick(effectcraft_time::TICKS_PER_SECOND), (1, 1000)), 1000);
+        assert_eq!(tick_to_units(Tick(effectcraft_time::TICKS_PER_SECOND), 90000), 90000);
     }
 
     fn prores_matroska(packets: &[&[u8]]) -> Arc<[u8]> {
@@ -4534,8 +4534,8 @@ mod tests {
 
     #[test]
     fn mxf_rational_units() {
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 25, 1), 25);
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 30000, 1001), 29);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 25, 1), 25);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 30000, 1001), 29);
     }
 
     #[test]
@@ -4900,7 +4900,7 @@ mod tests {
 
     #[test]
     fn avi_and_mpeg_helpers_and_in_memory_route() {
-        assert_eq!(tick_to_rational_units(Tick(craft_time::TICKS_PER_SECOND), 24, 1), 24);
+        assert_eq!(tick_to_rational_units(Tick(effectcraft_time::TICKS_PER_SECOND), 24, 1), 24);
         assert_eq!(tick_to_rational_units(Tick(-1), 24, 1), 0);
         assert_eq!(estimate_mpeg_frame_rate_pts([0, 3000, 6000]), FrameRate::FPS_30);
         assert_eq!(estimate_mpeg_frame_rate(&[]), FrameRate::FPS_30);
@@ -5278,12 +5278,12 @@ mod tests {
             let parsed = mpegts::open(bytes.as_slice()).unwrap();
             assert_eq!(parsed.warnings.iter().any(|warning| warning.contains("transport error indicator")), warned);
             assert_eq!(parsed.streams[0].units.len(), 2);
-            assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(craft_time::TICKS_PER_SECOND * 2 / 25)));
+            assert_eq!(regular_ts_picture_end(&parsed.streams[0].units, 90_000, FrameRate::FPS_25), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 2 / 25)));
             assert!(!clean_ts_packet_index(&parsed, bytes.as_slice()));
             // The same shared route still opens and retains its prior duration.
             let source = crate::stream::open_bytes("damaged-tail.ts", bytes.into()).unwrap();
             let crate::stream::MediaSource::Craft(source) = source else { panic!("existing shared route") };
-            assert_eq!(source.info().duration, Tick(craft_time::TICKS_PER_SECOND / 25));
+            assert_eq!(source.info().duration, Tick(effectcraft_time::TICKS_PER_SECOND / 25));
         }
     }
 
@@ -5293,7 +5293,7 @@ mod tests {
         let parsed = mpegts::open(bytes.as_slice()).unwrap();
         let units = &parsed.streams[0].units;
         let rate = FrameRate::FPS_25;
-        assert_eq!(regular_ts_picture_end(units, 90_000, rate), Some(Tick(craft_time::TICKS_PER_SECOND * 2 / 25)));
+        assert_eq!(regular_ts_picture_end(units, 90_000, rate), Some(Tick(effectcraft_time::TICKS_PER_SECOND * 2 / 25)));
         assert_eq!(regular_ts_picture_end(&units[..1], 90_000, rate), None);
         assert_eq!(regular_ts_picture_end(units, 89_999, rate), None);
         assert_eq!(regular_ts_picture_end(units, 90_000, FrameRate::FPS_30), None);
@@ -5687,7 +5687,7 @@ mod tests {
         assert!(!shared.info().video.as_ref().unwrap().has_alpha);
         assert_eq!(crate::probe_bytes(path, bytes).unwrap().alpha, AlphaMode::Ignore);
 
-        let later = effectcraft_time::Tick(craft_time::TICKS_PER_SECOND / 24);
+        let later = effectcraft_time::Tick(effectcraft_time::TICKS_PER_SECOND / 24);
         let DecodedFrame::Craft(frame) = opened.video_frame(later, 1.0).expect("indexed second keyframe remains playable") else {
             panic!("expected a shared frame");
         };
@@ -5726,7 +5726,7 @@ mod tests {
 
     #[test]
     fn indexless_avi_prores_seeks_independent_pictures_past_a_bad_first_chunk() {
-        const SLOT: i64 = craft_time::TICKS_PER_SECOND / 24;
+        const SLOT: i64 = effectcraft_time::TICKS_PER_SECOND / 24;
         let mut bytes = generated_avi_prores_pictures(true, true, &[512, 768]);
         let indexed = crate::stream::open_bytes("indexed-prores.avi", Arc::from(bytes.clone())).expect("open indexed control");
         let first = effectcraft_time::Tick(SLOT);

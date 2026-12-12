@@ -752,6 +752,20 @@ fn time_set_round_trips_negative_displayed_timecode() {
     assert_eq!(s.execute("time.set", json!({"timecode": "-0:00:00:02"})).unwrap()["frame"], 10, "relative when the comp starts at 0");
 }
 
+/// Typed drop-frame timecode follows craft-time: overflowing fields carry before the drop-frame
+/// count, so `0;00;90;00` is the label `0;01;30;00` (EffectCraft's own copy counted 90 s of 30
+/// frames, 2700, which shows as `0;01;30;02`).
+#[test]
+fn time_set_carries_overflowing_drop_frame_fields() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"name": "DF", "width": 64, "height": 64, "frameRate": 29.97, "duration": 600})).unwrap();
+    let mut frame = |tc: &str| s.execute("time.set", json!({"timecode": tc})).unwrap()["frame"].as_i64().unwrap();
+    assert_eq!(frame("0;01;30;00"), 2698);
+    assert_eq!(frame("0;00;90;00"), 2698, "90 s carries to 0;01;30;00");
+    assert_eq!(frame("0;00;59;45"), 1813, "45 frames carry to 0;01;00;15");
+    assert_eq!(frame("0:00:90:00"), 2700, "colon fields stay non-drop");
+}
+
 /// Frames display style: typed digits are a frame count, so 00100 is frame 100, not 1 s (#530).
 #[test]
 fn time_set_reads_frames_style_digits_as_a_frame_count() {
@@ -1725,15 +1739,23 @@ fn convert_expression_to_keyframes_refuses_a_layer_of_millions_of_frames() {
 }
 
 #[test]
-fn convert_expression_to_keyframes_refuses_a_zero_frame_duration() {
+fn convert_expression_to_keyframes_refuses_a_frame_rate_that_is_not_positive() {
     let (mut s, l) = setup();
     s.execute("prop.setExpression", json!({"layer": l, "path": "transform/rotation", "expression": "value"})).unwrap();
-    // A saved frame rate of 0/1 s has a frame duration of 0: the sampling loop never advanced.
+    // A denominator of 0 makes a frame duration of 0: the sampling loop never advanced.
     let cid = s.active_comp_id().unwrap();
-    std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate.den = 0;
-    let e = s.execute("prop.convertExpressionToKeyframes", json!({"layer": l, "path": "transform/rotation"})).unwrap_err().to_string();
-    assert!(e.contains("frame duration"), "{e}");
-    assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    let num = {
+        let rate = &mut std::sync::Arc::make_mut(&mut s.project).comp_mut(cid).unwrap().frame_rate;
+        rate.den = 0;
+        rate.num
+    };
+    // the named property, then the selected ones
+    s.execute("prop.select", json!({"layer": l, "path": "transform/rotation"})).unwrap();
+    for params in [json!({"layer": l, "path": "transform/rotation"}), json!({})] {
+        let e = s.execute("prop.convertExpressionToKeyframes", params).unwrap_err().to_string();
+        assert!(e.contains(&format!("frame rate, {num}/0,")), "{e}");
+        assert!(prop(&s, l, "transform/rotation").keys.is_empty());
+    }
 }
 
 /// Source Text of text layer `t`, its static value set to `doc` (no keyframes touched).

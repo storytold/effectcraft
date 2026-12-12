@@ -48,9 +48,7 @@ pub(crate) enum MediaSource {
 impl MediaSource {
     pub(crate) fn video_frame(&self, time: Tick, scale: f32) -> Result<DecodedFrame> {
         match self {
-            MediaSource::Craft(s) => {
-                s.video_frame(craft_media_source::FrameRequest { time: craft_time::Tick(time.0), scale }).map(DecodedFrame::Craft).map_err(MediaError::from)
-            }
+            MediaSource::Craft(s) => s.video_frame(craft_media_source::FrameRequest { time, scale }).map(DecodedFrame::Craft).map_err(MediaError::from),
             MediaSource::Film(s) => {
                 s.video_frame(filmcraft_media::FrameRequest { time: filmcraft_time::Tick(time.0), scale }).map(DecodedFrame::Film).map_err(MediaError::from)
             }
