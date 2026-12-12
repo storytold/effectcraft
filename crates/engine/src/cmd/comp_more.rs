@@ -281,7 +281,13 @@ fn save_frame(s: &mut Session, p: &Value) -> Result<Value> {
     let t = f_p(p, "time").map(Tick::from_seconds_f64).unwrap_or(s.time());
     let scale = f_p(p, "scale").unwrap_or(1.0).clamp(0.01, 4.0);
     let bg = comp.background;
-    let img = s.render(cid, t, effectcraft_render::RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
+    let opts = effectcraft_render::RenderOpts {
+        scale,
+        backend: effectcraft_render::Backend::Auto,
+        purpose: effectcraft_render::RenderPurpose::Export,
+        ..Default::default()
+    };
+    let img = s.render(cid, t, opts);
     let rgba = if b_p(p, "transparent") == Some(false) { img.to_rgba8_over(bg) } else { img.to_rgba8() };
     let png = encode_png(&rgba, img.width, img.height).map_err(|e| EngineError::Other(format!("PNG encoding failed: {e}")))?;
     s.write_output(&path, &png)?;

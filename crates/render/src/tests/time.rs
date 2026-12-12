@@ -309,3 +309,76 @@ fn plugins_see_the_render_purpose_and_draft() {
     }
     assert_eq!(*probe.seen.lock().unwrap(), [(RenderPurpose::Viewer, false), (RenderPurpose::Export, false), (RenderPurpose::Thumbnail, true)]);
 }
+
+/// With one shared layer cache, a viewer result is never served for an export (an effect may
+/// render differently per purpose), while renders for the same purpose still reuse it.
+#[test]
+fn a_shared_cache_keeps_render_purposes_apart() {
+    use std::sync::Mutex;
+
+    use effectcraft_effects::plugin::PluginHost;
+
+    use crate::RenderPurpose;
+
+    /// Paints the layer red for an export and black otherwise; counts its renders.
+    struct ByPurpose {
+        m: PluginManifest,
+        calls: Mutex<Vec<RenderPurpose>>,
+    }
+
+    impl EffectPlugin for ByPurpose {
+        fn manifest(&self) -> &PluginManifest {
+            &self.m
+        }
+
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn render_v2(&self, frame: &mut PluginFrame, _params: &PluginParams, _time: f64, host: &dyn PluginHost) -> Result<(), String> {
+            self.calls.lock().map_err(|e| e.to_string())?.push(host.purpose());
+            let red = if host.purpose() == RenderPurpose::Export { 1.0 } else { 0.0 };
+            frame.pixels.iter_mut().for_each(|px| *px = [red, 0.0, 0.0, 1.0]);
+            Ok(())
+        }
+    }
+
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.render.purpose.cache".into(),
+        name: "Purpose cache".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    };
+    let fx = Arc::new(ByPurpose { m, calls: Mutex::new(vec![]) });
+    let mut p = Project::default();
+    let comp = Comp::new(20, 10, FrameRate::FPS_30, Tick::from_seconds_f64(1.0));
+    let cid = p.add_item("Comp", Label::Sandstone, None, ItemKind::Comp(comp.clone().into()));
+    let sid = p.add_item("Solid", Label::Red, None, ItemKind::Solid(Solid { color: [1.0, 1.0, 1.0], width: 20, height: 10, pixel_aspect: 1.0 }));
+    let mut l = build::layer(&mut p, &comp, "Solid", LayerSource::Solid { item: sid }, (20, 10), None);
+    let spec = register_plugin(fx.clone()).unwrap();
+    let mut next = p.next_id;
+    let g = effectcraft_effects::instantiate(spec, &mut Ids(&mut next), spec.name, [20.0, 10.0]);
+    p.next_id = next;
+    l.props.sub_mut("effects").unwrap().children.push(g.into());
+    p.comp_mut(cid).unwrap().layers.push(l);
+
+    let cache = crate::LayerCache::default();
+    let frame = |purpose| {
+        let mut r = crate::Renderer::new(&p, &crate::NoFootage, crate::RenderOpts { purpose, ..Default::default() });
+        r.cache = Some(&cache);
+        r.comp_frame(cid, Tick::ZERO)
+    };
+    let viewer = frame(RenderPurpose::Viewer);
+    let export = frame(RenderPurpose::Export);
+    let viewer_again = frame(RenderPurpose::Viewer);
+    let export_again = frame(RenderPurpose::Export);
+    assert_ne!(viewer.data, export.data, "the export must not reuse the viewer's cached result");
+    assert_eq!(viewer.data, viewer_again.data);
+    assert_eq!(export.data, export_again.data);
+    // Each purpose renders the effect once; the repeats come from the cache.
+    assert_eq!(*fx.calls.lock().unwrap(), [RenderPurpose::Viewer, RenderPurpose::Export]);
+}
