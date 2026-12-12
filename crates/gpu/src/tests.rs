@@ -979,6 +979,49 @@ fn backend_selection_and_display_frames() {
     }
 }
 
+/// A frame drawn straight to a display texture works an expression-driven camera out once too,
+/// however many 3D layers ask for it and however often the motion blur samples them, as a frame
+/// that is read back does (#4179).
+#[test]
+fn a_display_frame_runs_the_cameras_expressions_once_per_sample() {
+    use effectcraft_render::{EvalCtx, ExprHost};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    /// Counts the expressions run on camera layers.
+    struct Counting(AtomicUsize);
+    impl ExprHost for Counting {
+        fn eval(&self, _: &EvalCtx, layer: &Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            self.0.fetch_add(usize::from(layer.is_camera()), Relaxed);
+            Ok(value.clone())
+        }
+    }
+    let Some(g) = gpu() else { return };
+    let mut s = Scene::new(BitDepth::Bpc8);
+    for i in 0..5 {
+        let mut l = s.solid([0.2 * i as f32, 0.5, 0.5], 20, 20);
+        l.switches.three_d = true;
+        s.push(l);
+    }
+    let mut cam = build::layer(&mut s.p, &s.comp, "Camera", LayerSource::Camera, (s.comp.width, s.comp.height), None);
+    cam.props.prop_mut("transform/position").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+    s.push(cam);
+    let host = Counting(AtomicUsize::new(0));
+    let runs = |blurred: bool, draw: &dyn Fn(&Renderer)| {
+        let mut p = s.p.clone();
+        let c = p.comp_mut(s.cid).unwrap();
+        c.enable_motion_blur = blurred;
+        c.layers.iter_mut().for_each(|l| l.switches.motion_blur = blurred);
+        let mut r = Renderer::new(&p, &Pattern, opts());
+        r.accel = Some(g);
+        r.expr = Some(&host);
+        draw(&r);
+        host.0.swap(0, Relaxed)
+    };
+    let display = |r: &Renderer| drop(g.render_display(r, s.cid, Tick::ZERO).expect("display frame"));
+    let read_back = |r: &Renderer| drop(r.comp_frame(s.cid, Tick::ZERO));
+    assert_eq!(runs(false, &display), 1, "one camera for five layers");
+    assert_eq!(runs(true, &display), runs(true, &read_back), "the cameras of the motion blur's samples, as in a frame that is read back");
+}
+
 /// The display texture carries a full mip chain, each level the 2 × 2 mean of the one above, so the
 /// viewer minifies a frame without aliasing (#417).
 #[test]

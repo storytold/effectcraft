@@ -911,6 +911,39 @@ fn a_frame_memo_runs_a_layers_expression_once() {
     assert_eq!(count(), 1, "outside the scope it runs every time");
 }
 
+/// Finding out that a layer is the comp's own looks through the comp, so doing it for each read
+/// of each expression-driven layer costs the square of the number of layers. Outside a scope it
+/// is never asked, and inside one once per property, whatever the number of reads and times.
+#[test]
+fn a_memo_looks_for_a_layer_in_its_comp_once_per_scope_and_never_without_one() {
+    struct Same;
+    impl crate::ExprHost for Same {
+        fn eval(&self, _: &EvalCtx, _: &Layer, _: &effectcraft_project::Property, value: &Value) -> Result<Value, String> {
+            Ok(value.clone())
+        }
+    }
+    const LAYERS: usize = 20;
+    let (mut p, cid, comp) = setup();
+    for i in 0..LAYERS {
+        let mut l = solid3(&mut p, &comp, [1.0, 0.0, 0.0], 40, 20, [i as f64, 30.0, 0.0]);
+        l.props.prop_mut("transform/position").unwrap().expr = Some(effectcraft_project::Expression { text: "value".into(), enabled: true });
+        push(&mut p, cid, l);
+    }
+    let c = p.comp(cid).unwrap();
+    let read_all = || {
+        for (_, i) in (0..2).flat_map(|again| (0..3).map(move |i| (again, i))) {
+            let ctx = EvalCtx { expr: Some(&Same), ..EvalCtx::new(&p, cid, c, Tick::from_seconds_f64(0.1 * i as f64)) };
+            for l in &c.layers {
+                ctx.world_matrix(l);
+            }
+        }
+        super::camera::memo::SCANS.with(|n| n.replace(0))
+    };
+    assert_eq!(read_all(), 0, "no scope is open: nothing to look for");
+    let _memo = EvalMemo::scope(&p);
+    assert_eq!(read_all(), LAYERS, "once per property for two reads at each of three times");
+}
+
 /// A value worked out while another expression runs can be a stand-in (a circular reference
 /// gets the keyframed value): it is used but never remembered, so a later read at the top
 /// works the real value out.

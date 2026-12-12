@@ -489,7 +489,7 @@ pub(crate) mod memo {
     use super::{CameraState, EvalCtx, Layer, Vec3};
     use effectcraft_project::Property;
     use effectcraft_time::Tick;
-    use std::collections::HashMap;
+    use std::collections::{HashMap, HashSet};
     use std::sync::{Mutex, MutexGuard, PoisonError};
 
     /// Values kept per project: every expression-driven property of the frames being drawn and
@@ -534,7 +534,13 @@ pub(crate) mod memo {
         scopes: usize,
         /// Each value, and whether it is the property's own whoever asks ([`Mark::clean`]).
         entries: HashMap<Key, (Value, bool)>,
+        /// What was found to be the project's own ([`key`]). It stays that for the whole scope.
+        own: HashSet<Own>,
     }
+
+    /// A comp (its id and address), a layer of it and a property of that layer (their addresses,
+    /// 0 for none).
+    type Own = (effectcraft_project::ItemId, usize, usize, usize);
 
     static MEMO: Mutex<Vec<Memo>> = Mutex::new(Vec::new());
 
@@ -550,7 +556,7 @@ pub(crate) mod memo {
         let mut m = memos();
         match m.iter_mut().find(|m| m.project == project) {
             Some(m) => m.scopes = m.scopes.saturating_add(1),
-            None => m.push(Memo { project, scopes: 1, entries: HashMap::new() }),
+            None => m.push(Memo { project, scopes: 1, entries: HashMap::new(), own: HashSet::new() }),
         }
     }
 
@@ -566,58 +572,67 @@ pub(crate) mod memo {
         }
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// Looks through a comp for a layer on this thread ([`held`]).
+        pub(crate) static SCANS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
     /// `layer` is the one the context's comp holds (an edited copy, such as a drag's preview,
     /// shares its id but not its values).
     fn held(ctx: &EvalCtx, layer: &Layer) -> bool {
+        #[cfg(test)]
+        SCANS.with(|n| n.set(n.get() + 1));
         ctx.comp.layer(layer.id).is_some_and(|c| std::ptr::eq(c, layer))
     }
 
     /// The memo key of the active camera of `ctx`.
     pub(crate) fn camera(ctx: &EvalCtx) -> Option<(usize, Key)> {
-        key(ctx, What::Camera)
+        key(ctx, What::Camera, || true)
     }
 
     /// The memo key of `layer`'s frame (a camera or light).
     pub(crate) fn frame(ctx: &EvalCtx, layer: &Layer) -> Option<(usize, Key)> {
-        if !held(ctx, layer) {
-            return None;
-        }
-        key(ctx, What::Frame(addr(layer)))
+        key(ctx, What::Frame(addr(layer)), || held(ctx, layer))
     }
 
     /// The memo key of `prop`'s value on `layer` at layer time `lt`: only a property of the
     /// comp's own layer (an expression being edited is evaluated on a copy of its property).
     pub(crate) fn prop(ctx: &EvalCtx, layer: &Layer, prop: &Property, lt: Tick) -> Option<(usize, Key)> {
-        if !held(ctx, layer) || !layer.props.find(prop.uid).is_some_and(|p| std::ptr::eq(p, prop)) {
-            return None;
-        }
-        key(ctx, What::Prop(addr(layer), addr(prop), lt))
+        let own = || held(ctx, layer) && layer.props.find(prop.uid).is_some_and(|p| std::ptr::eq(p, prop));
+        key(ctx, What::Prop(addr(layer), addr(prop), lt), own)
     }
 
     /// The key of `what` in `ctx`, or `None` when no scope is open for its project, or when
     /// Essential Property overrides apply: those live in short-lived lists, whose address a
     /// later list with other values can take. Only a comp the pinned project holds keeps its
     /// address for the whole scope; a comp made for the moment could be freed and its address
-    /// taken by another.
-    fn key(ctx: &EvalCtx, what: What) -> Option<(usize, Key)> {
+    /// taken by another. `own` says whether what `what` names is that comp's own, which takes a
+    /// look through its layers and their properties: it is asked only with a scope open, and once
+    /// in it for each thing that is.
+    fn key(ctx: &EvalCtx, what: What, own: impl FnOnce() -> bool) -> Option<(usize, Key)> {
         if !ctx.property_overrides.is_empty() || !ctx.media_overrides.is_empty() {
             return None;
         }
-        if !ctx.project.comp(ctx.comp_id).is_some_and(|c| std::ptr::eq(c, ctx.comp)) {
-            return None;
-        }
         let project = addr(ctx.project);
-        memos().iter().any(|m| m.project == project).then(|| {
-            let key = Key {
-                what,
-                comp: addr(ctx.comp),
-                time: ctx.time,
-                expr: ctx.expr.map_or(0, addr),
-                footage: ctx.footage.map_or(0, addr),
-                logged: ctx.reads.is_some(),
-            };
-            (project, key)
-        })
+        let comp = addr(ctx.comp);
+        let (layer, prop) = match what {
+            What::Camera => (0, 0),
+            What::Frame(layer) => (layer, 0),
+            What::Prop(layer, prop, _) => (layer, prop),
+        };
+        let thing = (ctx.comp_id, comp, layer, prop);
+        let known = memos().iter().find(|m| m.project == project)?.own.contains(&thing);
+        if !known {
+            if !ctx.project.comp(ctx.comp_id).is_some_and(|c| std::ptr::eq(c, ctx.comp)) || !own() {
+                return None;
+            }
+            if let Some(m) = memos().iter_mut().find(|m| m.project == project) {
+                m.own.insert(thing);
+            }
+        }
+        let key = Key { what, comp, time: ctx.time, expr: ctx.expr.map_or(0, addr), footage: ctx.footage.map_or(0, addr), logged: ctx.reads.is_some() };
+        Some((project, key))
     }
 
     /// Work a value out with `work` and say whether it may be kept for `ctx`'s readers.
