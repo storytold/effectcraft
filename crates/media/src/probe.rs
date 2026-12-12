@@ -570,6 +570,7 @@ mod tests {
                 audio_streams: Vec::new(),
                 container: "mov".into(),
                 start_timecode: None,
+                drop_frame_timecode: false,
                 file_size: None,
             };
             footage_from_info("/m/clip.mov", &info)

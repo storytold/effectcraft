@@ -449,7 +449,7 @@ impl FootageSource for HlgSignals {
         }
         Some(Arc::new(img))
     }
-    fn frame8(&self, item: ItemId, f: &Footage, t: Tick, _: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
+    fn frame8(&self, item: ItemId, f: &Footage, t: Tick, _: Option<(u32, u32)>, _: FloatCurve) -> Option<Arc<crate::disk_cache::Frame8>> {
         self.asked8.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let img = self.frame(item, f, t)?;
         let rgba = img.data.iter().flat_map(|p| effectcraft_raster::quantize_px_u8(*p)).collect();

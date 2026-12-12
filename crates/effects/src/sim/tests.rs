@@ -632,6 +632,71 @@ fn pw_ctx<'a>(p: &'a crate::Params, t: f64, host: Option<&'a Rate>, index: usize
     EffectCtx { params: p, time: t, layer_size: [100.0, 100.0], seed: 1, adjustment: false, env }
 }
 
+#[test]
+fn particle_world_zero_rotation_speed_stops_spin_without_changing_motion() {
+    let emitter = "ec.sim.ccparticleworld";
+    let mut params = pw_params(2.0, 1.0);
+    params.values.insert("particle/particleType".into(), Value::Enum(4));
+    let buf = Buf { img: Image::new(100, 100), offset: [0.0; 2], scale: 1.0 };
+    let plan = |p: &crate::Params, time| sprite_plan(emitter, &pw_ctx(p, time, None, 0), &buf).unwrap();
+    let default = plan(&params, 0.5);
+
+    for (id, value) in [("initial", 90.0), ("speed", 0.0), ("initialVariation", 0.0), ("speedVariation", 100.0)] {
+        params.values.insert(format!("particle/rotation/{id}"), num(value));
+    }
+    let stopped = plan(&params, 0.5);
+    assert!(!stopped.sprites.is_empty());
+    assert_eq!(stopped.sprites.len(), default.sprites.len());
+    assert!(stopped.sprites.iter().zip(&default.sprites).all(|(a, b)| (a.x, a.y) == (b.x, b.y)));
+    assert!(default.sprites.iter().any(|s| s.rot != std::f32::consts::FRAC_PI_2));
+    for sprites in [stopped.sprites, plan(&params, 0.75).sprites] {
+        assert!(sprites.iter().all(|s| s.rot == std::f32::consts::FRAC_PI_2));
+    }
+}
+
+#[test]
+fn particle_world_keeps_its_angle_when_an_animated_speed_stops() {
+    struct StopSpin;
+    impl crate::EffectHost for StopSpin {
+        fn layer(&self, _: u64, _: bool) -> Option<crate::LayerPixels> {
+            None
+        }
+        fn audio(&self, _: u64, _: f64, _: usize, _: u32) -> Option<Vec<f32>> {
+            None
+        }
+        fn param_at(&self, _: usize, id: &str, time: f64) -> Option<Value> {
+            match id {
+                "particle/rotation/speed" => Some(num(if time < 0.75 { 3600.0 } else { 0.0 })),
+                "birthRate" => Some(num(if time < 0.625 { 2.0 / PW_RATE } else { 0.0 })),
+                _ => None,
+            }
+        }
+        fn param_is_static(&self, _: usize, id: &str) -> bool {
+            !matches!(id, "particle/rotation/speed" | "birthRate")
+        }
+    }
+
+    let mut params = pw_params(2.0, 2.0 / PW_RATE);
+    params.values.insert("particle/particleType".into(), Value::Enum(4));
+    let buf = Buf { img: Image::new(100, 100), offset: [0.0; 2], scale: 1.0 };
+    for (id, value) in [("particle/rotation/speed", 3600.0), ("longevity", 150.0), ("physics/velocity", 0.0), ("physics/gravity", 0.0)] {
+        params.values.insert(id.into(), num(value));
+    }
+    let animated = EffectEnv { host: Some(&StopSpin), ..Default::default() };
+    let rot = |time, env| {
+        let ctx = EffectCtx { params: &params, time, layer_size: [100.0; 2], seed: 1, adjustment: false, env };
+        let plan = sprite_plan("ec.sim.ccparticleworld", &ctx, &buf).unwrap();
+        assert_eq!(plan.sprites.len(), 1);
+        plan.sprites[0].rot
+    };
+    let before = rot(0.625, animated);
+    assert!((before - rot(0.625, EffectEnv::default())).abs() < 1e-5);
+    let stop = rot(0.75, animated);
+    assert!((stop - before).abs() > 0.1);
+    assert!((stop - rot(0.875, animated)).abs() < 1e-5);
+    assert!((stop - rot(90.0, animated)).abs() < 1e-5, "a long-lived particle keeps its angle after speed reaches zero");
+}
+
 /// The live particles at layer time `t` with Birth Rate `now` there and `host`'s history.
 fn pw_at(seed: f64, now: f64, t: f64, host: Option<&Rate>) -> Vec<crate::psim::SimParticle> {
     let p = pw_params(seed, now);

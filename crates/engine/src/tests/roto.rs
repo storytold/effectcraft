@@ -56,6 +56,29 @@ fn roto_span_rejects_strokes_after_trimmed_out_point() {
     span_after_trimming_strokes(json!({"out": 0.5}), json!({"end": 24}), [0, 24]);
 }
 
+#[test]
+fn changing_the_roto_span_does_not_queue_propagation() {
+    let mut s = Session::default();
+    s.execute("comp.new", json!({"width": 64, "height": 64, "frameRate": 30, "duration": 3})).unwrap();
+    let layer = s.execute("layer.newSolid", json!({"width": 64, "height": 64})).unwrap()["layer"].as_u64().unwrap();
+    let stroke = |s: &mut Session| s.execute("roto.stroke", json!({"layer": layer, "frame": 0, "points": [[32, 32]], "radius": 4})).unwrap();
+    let first = stroke(&mut s);
+    let effect = first["effect"].as_u64().unwrap();
+    let status = |s: &mut Session| s.execute("roto.status", json!({"layer": layer, "effect": effect})).unwrap();
+    assert_eq!(status(&mut s)["pending"], true, "the first stroke queues automatic propagation");
+    s.roto_pending.clear();
+    assert!(s.state.roto.auto_propagate);
+
+    let span = s.execute("roto.span", json!({"layer": layer, "effect": effect, "end": 80})).unwrap()["span"].clone();
+    assert_ne!(span, first["span"]);
+    assert_eq!(status(&mut s)["pending"], false, "range selection must not enqueue new work");
+    assert!(s.undo());
+    assert_eq!(status(&mut s)["span"], first["span"]);
+
+    stroke(&mut s);
+    assert_eq!(status(&mut s)["pending"], true, "painting another stroke still queues propagation");
+}
+
 fn noise(x: f64, y: f64, seed: u32) -> f64 {
     fn h(i: i64, j: i64, s: u32) -> f64 {
         let mut v = (i.wrapping_mul(73856093) ^ j.wrapping_mul(19349663) ^ (s as i64).wrapping_mul(83492791)) as u64;

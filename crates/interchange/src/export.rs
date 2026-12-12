@@ -747,12 +747,25 @@ fn media_info(name: &str, kind: MediaKind, duration: Tick, video: Option<VideoSp
             .collect(),
         container: String::new(),
         start_timecode: None,
+        drop_frame_timecode: false,
         file_size: None,
     }
 }
 
 fn media_clip(media: fp::MediaRef, info: MediaInfo) -> fp::MediaClip {
-    fp::MediaClip { media, info, interpret: Default::default(), mark_in: None, mark_out: None, markers: vec![], offline: false, proxy: None, identity: None }
+    fp::MediaClip {
+        media,
+        info,
+        interpret: Default::default(),
+        mark_in: None,
+        mark_out: None,
+        markers: vec![],
+        offline: false,
+        proxy: None,
+        proxy_made_from: None,
+        identity: None,
+        last_read: None,
+    }
 }
 
 #[cfg(test)]

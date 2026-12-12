@@ -98,6 +98,12 @@ fn draw_widget(app: &mut EffectcraftApp, ui: &mut egui::Ui, origin: egui::Pos2, 
     // onDraw: the script paints the control. Without drawOSControl() its paint replaces the
     // default look (buttons and toggles still respond to clicks); with it, it goes on top.
     let custom = w.handlers.iter().any(|h| h == "onDraw");
+    if custom && w.enabled && w.mouse.iter().any(|event| matches!(event.as_str(), "mousedown" | "mouseup" | "mousemove")) {
+        // The script dispatches its mouse events separately. Claim the drag here so a
+        // dock's ScrollArea does not pan the control away before those events reach it.
+        // Native children are registered later and keep priority over this surface.
+        ui.interact(rect, id.with("script-drag"), Sense::DRAG);
+    }
     let os = w.draw.iter().any(|d| matches!(d, DrawOp::Os));
     if custom && !os {
         if w.kind.is_container() {

@@ -9,24 +9,25 @@
 //! ## Route Matrix (`crates/media`)
 //! Video codecs admitted by [`supports_video_codec`] in every container: `H264`, `Hevc`, `Av1`,
 //! `Vp9`, `Vp8`, `ProRes`, `Dnxhd`, `Mpeg2Video` and `Ffv1`. Audio goes through
-//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); a track it declines
-//! sends the whole file to `filmcraft-codecs`.
+//! `craft_audio::TrackDecoder` whenever it accepts the track (including `Pcm`); `Vorbis`, or a
+//! track it declines, sends the whole file to `filmcraft-codecs`.
 //! - **ISO-BMFF (`MP4`/`MOV`/`M4A`)**: shared, plus strictly admitted video-only `Apv` MP4.
 //!   Fallback: `Mjpeg`, `Mpeg4Video`, other `Apv`, or declined audio.
 //! - **Matroska / WebM (`MKV`/`MKA`/`WebM`)**: shared, with `CodecDelay` + `SeekPreRoll` timing.
 //!   Fallback: `alpha_mode == 1` (`BlockAdditional` alpha), unreadable or compressed frame
-//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, or declined audio
-//!   (for example `Vorbis`).
+//!   encodings, `V_FFV1` without `CodecPrivate`, `Mjpeg`/`Theora`/`Apv`, `Vorbis`, or declined
+//!   audio.
 //! - **MXF (OP1a/OP-Atom)**: shared, with sound `Pcm` and `Aes3` (D-10) read by
 //!   `MxfFile::read_pcm`. Fallback: compressed sound, video that needs reordering, or other codecs.
 //! - **AVI / MPEG-TS / MPEG-PS**: shared; AVI also accepts complete 24/32-bit `BI_RGB` streams.
 //!   Fallback: other codecs (`Mjpeg`, `Mpeg4Video`, `Theora`, `Apv`), other raw AVI layouts, or
-//!   declined audio.
+//!   declined audio. MPEG-TS/PS leave out `Opus` and `Mpeg4Video` streams, and refuse a file with
+//!   nothing else.
 //! - **YUV4MPEG2 (`Y4M`)**: `craft_media_source::y4m`. Fallback: files it reports as unsupported
 //!   (for example a frame above the shared media buffer limit).
 //! - **Standalone audio**: `craft_audio::Decoder` with `decode-native` for `WAV`, `AIFF`,
-//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus`); bounded FLAC uses the shared
-//!   native FLAC decoder. Fallback: `Ogg Vorbis`, `CAF`, or FLAC and WAV/AIFF input the shared
+//!   `MP3`/`MP2`/`MP1`, `AAC` (ADTS), `AC-3` and `Ogg` (`Opus` and `Vorbis`); bounded FLAC uses
+//!   the shared native FLAC decoder. Fallback: `CAF`, or FLAC and WAV/AIFF input the shared
 //!   readers decline.
 
 use std::sync::{Arc, Mutex, OnceLock};
@@ -749,6 +750,12 @@ where
         if audio_tracks.len() >= MAX_AUDIO_STREAMS {
             break;
         }
+        // A Vorbis packet's length depends on the block size of the packet before it, which
+        // `AudioStarts` doesn't know. At their rounded container timestamps the packets overlap or
+        // leave holes, a click at most joins; FilmCraft's reader places them back to back.
+        if params.codec == CodecId::Vorbis {
+            return None;
+        }
         let n = AUDIO_LOOKAHEAD.min(sample_count);
         let mut lookahead = Vec::with_capacity(n);
         for s_idx in 0..n {
@@ -1022,7 +1029,16 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             }
             None
         };
-        let container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        let mut container_color = video_track.video().and_then(|v| v.color.as_ref()).map(color_from_isobmff);
+        // As in FilmCraft's reader, which plays the APV files this route does not take: a stream
+        // that says full range beats a `colr` box that says limited.
+        if let Some(isobmff::CodecConfig::Apv(cfg)) = video_track.codec()
+            && cfg.color_description_present
+            && cfg.full_range
+            && let Some(color) = container_color.as_mut()
+        {
+            color.range = Range::Full;
+        }
         let color = container_color.unwrap_or(ColorInfo::REC709);
         let (mut width, mut height) = video_track
             .video()
@@ -1648,20 +1664,25 @@ fn clean_ts_packet_index<S: ByteSource + ?Sized>(file: &mpegts::File, source: &S
     source.read_at(0, prefix).is_ok() && (0..5).all(|i| prefix.get(i * packet_size + sync_offset) == Some(&0x47))
 }
 
+/// Whether the demuxer names a stream that neither this route nor FilmCraft's reader plays. Nothing
+/// decodes MPEG-4 Part 2. Opus puts several packets under one timestamp and carries its own start
+/// and end trims, which the audio timeline doesn't read: most of the sound would be lost.
+fn unplayed_mpeg_stream(stream: &mpegts::Stream) -> bool {
+    matches!(stream.codec, mpegts::Codec::Opus | mpegts::Codec::Mpeg4Part2)
+}
+
 fn open_mpeg(name: &str, fmt: mpegts::Format, source: SharedBytes) -> Option<Result<SharedSource>> {
     let file = mpegts::open(&*source).ok()?;
     let origin_pts = file.streams.iter().filter_map(|s| s.pts_range().map(|(lo, _)| lo)).min().unwrap_or(0);
-    let video_idx = file.streams.iter().position(|s| s.kind() == mpegts::Kind::Video && !s.units.is_empty());
-    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> = file
-        .streams
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.kind() == mpegts::Kind::Audio && !s.units.is_empty())
-        .map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0))
-        .collect();
+    let plays = |s: &mpegts::Stream, kind| s.kind() == kind && !s.units.is_empty() && !unplayed_mpeg_stream(s);
+    let video_idx = file.streams.iter().position(|s| plays(s, mpegts::Kind::Video));
+    let audio_candidates: Vec<(usize, usize, CodecParams, u64)> =
+        file.streams.iter().enumerate().filter(|(_, s)| plays(s, mpegts::Kind::Audio)).map(|(idx, s)| (idx, s.units.len(), s.codec_params(), 0)).collect();
 
     if video_idx.is_none() && audio_candidates.is_empty() {
-        return None;
+        // FilmCraft's reader would open such a file as a picture of no size or as silence.
+        let unplayed = file.streams.iter().find(|s| unplayed_mpeg_stream(s))?;
+        return Some(Err(MediaError::Unsupported(format!("{} in {}", unplayed.codec.name(), fmt.name()))));
     }
 
     let (video, duration) = if let Some(v_idx) = video_idx {
@@ -1943,8 +1964,8 @@ impl CraftMediaSource {
             }
             let decoded = DecodedVideoFrame::try_from(decoded).map_err(|e| MediaError::Decode(e.to_string()))?;
             let mut frame = to_craft_frame(decoded, self.presentation, Tick::ZERO)?;
-            // Film's explicit nclx wins for APV YUV, even when the AU says full range.
-            // The shared converter preserves both coded and per-AU auxiliary alpha.
+            // Film takes APV YUV's colour from the file's `colr` and `apvC` boxes, whatever the AU
+            // says. The shared converter preserves both coded and per-AU auxiliary alpha.
             if let Some(color) = self.presentation.container_color {
                 frame.color = color;
             }
@@ -2647,6 +2668,11 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let (Some(y), Some(cb), Some(cr)) = (iter.next(), iter.next(), iter.next()) else {
                 return Err(MediaError::Decode("missing YUV planes".into()));
             };
+            // H.264 and HEVC code luma and chroma depths apart, but a frame here has one depth for
+            // all its planes: reading chroma at the luma depth would show the wrong colours.
+            if [&cb, &cr].iter().any(|p| p.bit_depth() != bit_depth) {
+                return Err(MediaError::Unsupported("different luma and chroma bit depths".into()));
+            }
             let (luma, chroma_region) = aperture
                 .and_then(|clap| clean_aperture_region(clap, (width, height)))
                 .and_then(|r| aligned_aperture(r, width as usize, height as usize, chroma))
@@ -2884,6 +2910,9 @@ fn plane_u16(p: Plane, aperture: Option<Region>) -> Result<Vec<u16>> {
     }
 }
 
+/// The frame's tags where they say something, else the container's. A set full-range flag wins:
+/// craft-video sets it on an RGB frame whose stream states no range, so a container's limited
+/// tag then does not apply.
 fn resolve_color(vui: ColorTags, container: Option<ColorInfo>) -> ColorInfo {
     let base = container.unwrap_or(ColorInfo::REC709);
     let matrix = Matrix::from_code(vui.matrix).unwrap_or(base.matrix);
@@ -3080,6 +3109,8 @@ fn estimate_matroska_frame_rate(track: &matroska::Track) -> FrameRate {
 mod flac_tracks_tests;
 #[cfg(all(test, any(unix, windows)))]
 mod raw_avi_tests;
+#[cfg(test)]
+mod vorbis_tracks_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3251,7 +3282,14 @@ mod tests {
         alpha: Vec<Option<Vec<u16>>>,
     }
 
-    fn generated_apv_mp4(brand: isobmff::Brand, coded_alpha: bool, incomplete_config: bool, coarse_timebase: bool, rec709: bool) -> ApvFixture {
+    fn generated_apv_mp4(
+        brand: isobmff::Brand,
+        coded_alpha: bool,
+        incomplete_config: bool,
+        coarse_timebase: bool,
+        rec709: bool,
+        full_range: bool,
+    ) -> ApvFixture {
         use std::io::Cursor;
 
         use craft_video::apv::{Encoder, EncoderConfig, Frame, Profile, decode_frame};
@@ -3260,12 +3298,12 @@ mod tests {
         let profile = if coded_alpha { Profile::P4444_10 } else { Profile::P422_10 };
         let mut config = EncoderConfig::new(profile, 16, 16);
         config.qp = Some(16);
-        // The APV header and apvC both disagree with the authoritative explicit nclx.
+        // The APV header and apvC name another colour than the nclx, which wins in all but a full range.
         config.color_description_present = true;
         config.color.primaries = 9;
         config.color.transfer = 16;
         config.color.matrix = 9;
-        config.color.full_range = true;
+        config.color.full_range = full_range;
         let mut encoder = Encoder::with_config(config).unwrap();
         let mut record = encoder.decoder_config_record();
         if incomplete_config {
@@ -3312,16 +3350,25 @@ mod tests {
         ApvFixture { bytes: writer.finish().unwrap().into_inner().into(), y: expected_y, alpha: expected_alpha }
     }
 
-    fn assert_apv_seek_parity(shared: &crate::stream::MediaSource, film: &crate::stream::MediaSource, step: i64, y: &[Vec<u16>], alpha: &[Option<Vec<u16>>]) {
+    fn assert_apv_seek_parity(
+        shared: &crate::stream::MediaSource,
+        film: &crate::stream::MediaSource,
+        step: i64,
+        full_range: bool,
+        y: &[Vec<u16>],
+        alpha: &[Option<Vec<u16>>],
+    ) {
         use crate::stream::DecodedFrame;
+
+        let (range, film_range) = if full_range { (Range::Full, filmcraft_color::Range::Full) } else { (Range::Limited, filmcraft_color::Range::Limited) };
 
         let boundary = step - craft_time::TICKS_PER_SECOND / 50_000;
         for (at, i) in [(step, 1), (0, 0), (boundary - 1, 0), (boundary, 1), (step - 1, 1), (0, 0)] {
             let time = effectcraft_time::Tick(at);
             let DecodedFrame::Craft(new) = shared.video_frame(time, 1.0).unwrap() else { panic!("shared frame") };
             let DecodedFrame::Film(old) = film.video_frame(time, 1.0).unwrap() else { panic!("legacy frame") };
-            assert_eq!(new.color, ColorInfo::REC709);
-            assert_eq!(old.color, filmcraft_color::ColorInfo::REC709);
+            assert_eq!(new.color, ColorInfo { range, ..ColorInfo::REC709 });
+            assert_eq!(old.color, filmcraft_color::ColorInfo { range: film_range, ..filmcraft_color::ColorInfo::REC709 });
             // Film carries the presentation position in its cache key, not its APV pixel payload.
             assert_eq!(old.pts.0, 0);
             assert_eq!(new.pts.0, old.pts.0);
@@ -3422,8 +3469,8 @@ mod tests {
         use effectcraft_project::{AlphaMode, ColorSpace};
 
         let step = craft_time::TICKS_PER_SECOND / 25;
-        for coded_alpha in [false, true] {
-            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true);
+        for (coded_alpha, full_range) in [(false, false), (false, true), (true, false), (true, true)] {
+            let ApvFixture { bytes, y, alpha } = generated_apv_mp4(isobmff::Brand::Mp4, coded_alpha, false, false, true, full_range);
             let path = "paired-apv.mp4";
             assert_ne!(y[0], y[1], "regression requires visibly different frames");
             assert_eq!(alpha[0].is_some(), coded_alpha);
@@ -3452,7 +3499,7 @@ mod tests {
             assert_eq!(shared_video.bitrate, film_video.bitrate);
 
             let film = Opened::Film(direct_film);
-            assert_apv_seek_parity(&shared, &film, step, &y, &alpha);
+            assert_apv_seek_parity(&shared, &film, step, full_range, &y, &alpha);
         }
     }
 
@@ -3460,7 +3507,7 @@ mod tests {
     fn apv_mov_incomplete_apvc_and_coarse_timebase_keep_the_playable_film_route() {
         use crate::stream::MediaSource as Opened;
         for (brand, incomplete, coarse) in [(isobmff::Brand::Mov, false, false), (isobmff::Brand::Mp4, true, false), (isobmff::Brand::Mp4, false, true)] {
-            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true).bytes;
+            let bytes = generated_apv_mp4(brand, false, incomplete, coarse, true, true).bytes;
             let parsed = isobmff::open(bytes.as_ref()).unwrap();
             assert_eq!(parsed.is_quicktime, brand == isobmff::Brand::Mov);
             // Byte routing, independent of the apparent extension.
@@ -3476,7 +3523,7 @@ mod tests {
         use effectcraft_project::ColorSpace;
 
         // Same fine-timebase isom encode as the admitted test, differing only in nclx.
-        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false).bytes;
+        let bytes = generated_apv_mp4(isobmff::Brand::Mp4, false, false, false, false, true).bytes;
         let parsed = isobmff::open(bytes.as_ref()).unwrap();
         assert_eq!(parsed.major_brand.0, *b"isom");
         assert_eq!(parsed.tracks[0].timescale, 25_000);
@@ -3962,6 +4009,23 @@ mod tests {
         assert_eq!((rot360.width, rot360.height), (4, 2));
         if let PixelData::Yuv8 { planes: [y, ..], .. } = &rot360.data {
             assert_eq!(&**y, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+
+    #[test]
+    fn a_picture_with_different_luma_and_chroma_depths_is_refused() {
+        let grey = |bits: u8| Plane::packed(2, 2, bits, Samples::U16(vec![1 << (bits - 1); 4])).expect("plane");
+        let picture = |luma: u8, chroma: u8| {
+            let planes = vec![grey(luma), grey(chroma), grey(chroma)];
+            DecodedVideoFrame::new(2, 2, ColorFamily::YCbCr, Subsampling::S444, planes, None).expect("frame")
+        };
+        let show = |frame| to_craft_frame(frame, FramePresentation { container_color: None, par: (1, 1), rotation: 0, aperture: None }, Tick::ZERO);
+        for depth in [8, 10] {
+            assert!(show(picture(depth, depth)).is_ok(), "{depth}-bit luma and chroma");
+        }
+        for (luma, chroma) in [(8, 10), (10, 8)] {
+            let shown = show(picture(luma, chroma));
+            assert!(matches!(shown, Err(MediaError::Unsupported(_))), "{luma}-bit luma with {chroma}-bit chroma");
         }
     }
 
@@ -5196,9 +5260,24 @@ mod tests {
         assert!(after.misses > before.misses, "the first shared read is a miss");
     }
 
-    fn generated_two_frame_ts() -> Vec<u8> {
+    /// A transport stream whose frame `i` of every stream starts 40 ms after frame `i - 1`.
+    fn generated_ts(streams: &[(mpegts::mux::Codec, &[Vec<u8>])]) -> Vec<u8> {
+        use mpegts::mux::{Config, Frame, Muxer, Stream};
+
+        let specs: Vec<Stream> = (0x100..).zip(streams).map(|(pid, (codec, _))| Stream::new(pid, *codec)).collect();
+        let mut mux = Muxer::new(Vec::new(), Config::default(), &specs).unwrap();
+        for i in 0..streams.iter().map(|(_, frames)| frames.len()).max().unwrap_or(0) {
+            for (stream, (_, frames)) in streams.iter().enumerate() {
+                if let Some(data) = frames.get(i) {
+                    mux.write_frame(stream, &Frame { data, pts: 90_000 + i as i64 * 3_600, dts: None, key: true }).unwrap();
+                }
+            }
+        }
+        mux.finish().unwrap()
+    }
+
+    fn two_h264_frames() -> Vec<Vec<u8>> {
         use craft_video::h264::{Encoder, EncoderConfig, YuvFrame};
-        use mpegts::mux::{Codec, Config, Frame, Muxer, Stream};
 
         let mut config = EncoderConfig::new(16, 16, 25, 1);
         config.intra_only = true;
@@ -5212,12 +5291,37 @@ mod tests {
         }
         packets.extend(encoder.flush());
         assert_eq!(packets.len(), 2);
-        let mut mux = Muxer::new(Vec::new(), Config::default(), &[Stream::new(0x100, Codec::H264)]).unwrap();
-        for packet in packets {
-            assert!(packet.keyframe);
-            mux.write_frame(0, &Frame { data: &packet.data, pts: packet.pts, dts: Some(packet.dts), key: true }).unwrap();
+        assert!(packets.iter().all(|p| p.keyframe && p.dts == p.pts));
+        packets.into_iter().map(|p| p.data).collect()
+    }
+
+    fn generated_two_frame_ts() -> Vec<u8> {
+        generated_ts(&[(mpegts::mux::Codec::H264, &two_h264_frames())])
+    }
+
+    #[test]
+    fn mpeg_streams_nothing_plays_are_left_out_and_alone_refused() {
+        use craft_audio::aac::{Encoder, EncoderConfig};
+        use mpegts::mux::Codec;
+
+        let picture = two_h264_frames();
+        let tone: Vec<f32> = (0..4096).map(|i| (f64::from(i) * 0.13).sin() as f32 * 0.4).collect();
+        let sound = Encoder::new(EncoderConfig::cbr(48_000, 1, 96_000).with_adts(true)).unwrap().encode(&[&tone]);
+        // An Opus packet of one 20 ms frame, and an MPEG-4 Part 2 visual object sequence and picture.
+        let opus = vec![vec![0xF8, 0xFF, 0xFE]; 8];
+        let part2 = vec![vec![0, 0, 1, 0xB0, 1, 0, 0, 1, 0xB6, 0x10, 0x60]; 8];
+
+        for (name, streams, video, audio) in [
+            ("Opus sound", [(Codec::H264, &picture[..]), (Codec::Opus { channels: 2 }, &opus[..])], true, false),
+            ("MPEG-4 Part 2 picture", [(Codec::Mpeg4Part2, &part2[..]), (Codec::AacAdts, &sound[..])], false, true),
+        ] {
+            let footage = crate::probe::probe_bytes("mixed.ts", generated_ts(&streams).into()).unwrap();
+            assert_eq!((footage.has_video, footage.has_audio), (video, audio), "{name}");
         }
-        mux.finish().unwrap()
+        for (codec, frames, name) in [(Codec::Opus { channels: 2 }, &opus[..], "Opus"), (Codec::Mpeg4Part2, &part2[..], "MPEG-4 Part 2")] {
+            let refused = crate::probe::probe_bytes("alone.ts", generated_ts(&[(codec, frames)]).into());
+            assert!(matches!(&refused, Err(crate::MediaError::Unsupported(why)) if why.contains(name)), "{name}: {refused:?}");
+        }
     }
 
     #[test]
