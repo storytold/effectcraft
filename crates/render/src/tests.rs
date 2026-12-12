@@ -16,6 +16,7 @@ mod fill_cover;
 mod footage_size;
 mod frame_blend;
 mod guides;
+mod idle_cover;
 mod mask_blur;
 mod mask_expansion;
 mod mask_feather;

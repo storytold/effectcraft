@@ -218,13 +218,13 @@ impl effectcraft_render::FxTarget for GpuFx<'_, '_> {
         self.b = Some(b);
     }
 
-    /// [`effectcraft_effects::Buf::align`] on the device: a texture grown left/top, the old one
+    /// [`effectcraft_effects::Buf::align`] on the device: a texture grown on each side, the old one
     /// copied in. A size the device can't allocate leaves the buffer as it is.
     fn align(&mut self, size: [f64; 2]) {
         let Some(b) = self.b.take() else { return };
         let out = match effectcraft_effects::align_plan(b.offset, b.scale, size, b.img.width, b.img.height) {
-            Some((l, t)) if self.e.g.fits(b.img.width + l, b.img.height + t) => {
-                let img = self.e.image(b.img.width + l, b.img.height + t);
+            Some([l, t, r, bt]) if self.e.g.fits(b.img.width + l + r, b.img.height + t + bt) => {
+                let img = self.e.image(b.img.width + l + r, b.img.height + t + bt);
                 self.e.copy_into(&b.img, &img, l, t);
                 GBuf { img, offset: [b.offset[0] + l as f64, b.offset[1] + t as f64], scale: b.scale }
             }
