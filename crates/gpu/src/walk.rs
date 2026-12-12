@@ -511,7 +511,8 @@ fn composite_iso_with(
     if layer.preserve_transparency {
         iso = ops::preserve(e, &iso, canvas);
     }
-    *canvas = ops::blend_full(e, canvas, &iso, layer.blend_mode, opacity, layer.id.0 as u32, levels);
+    let fill = r.content_fill(ctx, layer);
+    *canvas = ops::blend_full_fill(e, canvas, &iso, ops::FullBlendOptions { mode: layer.blend_mode, opacity, seed: layer.id.0 as u32, levels, fill });
     Some(())
 }
 
@@ -571,13 +572,14 @@ fn place_src(
     levels: Option<f32>,
 ) -> Option<GpuImage> {
     let pl = r.placement(ctx, layer, buf);
+    let fill = (mode == layer.blend_mode).then(|| r.content_fill(ctx, layer)).flatten();
     if let [m] = pl.matrices.as_slice() {
-        return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed }, None, levels));
+        return Some(ops::warp_q(e, target, &src, m, ops::WarpOptions { sampling: pl.sampling, mode, opacity, seed: pl.seed, fill }, None, levels));
     }
     let mut acc = e.zeros(target.width, target.height);
     let k = 1.0 / pl.matrices.len() as f32;
     for m in &pl.matrices {
-        acc = ops::warp(e, &acc, &src, m, ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0 }, Some(k));
+        acc = ops::warp(e, &acc, &src, m, ops::WarpOptions { sampling: pl.sampling, mode: BlendMode::Normal, opacity: 1.0, seed: 0, fill: None }, Some(k));
     }
-    Some(ops::blend_full(e, target, &acc, mode, opacity, pl.seed, levels))
+    Some(ops::blend_full_fill(e, target, &acc, ops::FullBlendOptions { mode, opacity, seed: pl.seed, levels, fill }))
 }

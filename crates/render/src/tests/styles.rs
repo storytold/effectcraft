@@ -538,3 +538,264 @@ fn a_cached_styled_layer_lists_the_files_of_its_cached_buffers() {
     assert!(std::sync::Arc::ptr_eq(&hit.body, &first.body), "the cached body");
     assert!(!hit.files.is_complete(), "{:?}", hit.files);
 }
+
+#[test]
+fn zero_fill_keeps_stroke_and_shadow_while_layer_opacity_fades_both() {
+    let sample = |opacity: f64| {
+        let (p, cid) = scene([0.7, 0.2, 0.6], None, |p, c, l| {
+            add(p, c, l, "stroke");
+            add(p, c, l, "dropShadow");
+            set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(0.0));
+            set(l, "dropShadow/size", Value::Scalar(0.0));
+            set(l, "dropShadow/distance", Value::Scalar(10.0));
+            set(l, "dropShadow/opacity", Value::Scalar(100.0));
+            set(l, "dropShadow/blendMode", Value::Enum(NORMAL));
+            l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        });
+        render(&p, cid)
+    };
+    let full = sample(100.0);
+    let half = sample(50.0);
+    assert!(full.get(100, 50)[3] < 0.01, "the content disappears");
+    for (x, y) in [(122, 50), (123, 75)] {
+        assert!(full.get(x, y)[3] > 0.98, "style remains at {x},{y}: {:?}", full.get(x, y));
+        assert!(near(half.get(x, y)[3], 0.5, 0.02), "layer opacity fades style at {x},{y}: {:?}", half.get(x, y));
+    }
+}
+
+#[test]
+fn fill_changes_the_hard_mix_result_before_layer_opacity() {
+    let sample = |fill: f64, opacity: f64, three_d: bool| {
+        let (p, cid) = scene([0.7, 0.2, 0.6], Some([0.6, 0.7, 0.4]), |p, c, l| {
+            let mut next = p.next_id;
+            st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+            p.next_id = next;
+            l.blend_mode = effectcraft_color::BlendMode::HardMix;
+            l.switches.three_d = three_d;
+            set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(fill));
+            l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+        });
+        render(&p, cid).get(100, 50)
+    };
+    let mut failures = vec![];
+    for three_d in [false, true] {
+        let opacity = sample(100.0, 50.0, three_d);
+        assert!(opacity.iter().zip([0.8, 0.35, 0.7, 1.0]).all(|(&a, b)| near(a, b, 0.02)), "3D={three_d}, opacity: {opacity:?}");
+        let fill = sample(50.0, 100.0, three_d);
+        // At half Fill, Hard Mix gives clamp(2 * backdrop + source - 1), rather than fading its binary result.
+        if !fill.iter().zip([0.9, 0.6, 0.4, 1.0]).all(|(&a, b)| near(a, b, 0.02)) {
+            failures.push(format!("3D={three_d}, fill: {fill:?}; opacity: {opacity:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn special_fill_modes_follow_the_fill_transfer_on_the_compositor() {
+    use effectcraft_color::BlendMode;
+    // Original synthetic solids. At 50% Fill, Burn pulls the source toward white, Light toward grey, and
+    // Dodge/Add/Difference toward black; Hard Mix has its continuous threshold transfer.
+    let cases = [
+        (BlendMode::ColorBurn, [0.5789474, 0.4545455, 0.3333333]),
+        (BlendMode::LinearBurn, [0.55, 0.25, 0.3]),
+        (BlendMode::ColorDodge, [1.0, 0.7368421, 0.6666667]),
+        (BlendMode::Add, [1.0, 0.75, 0.8]),
+        (BlendMode::LinearDodge, [1.0, 0.75, 0.8]),
+        (BlendMode::VividLight, [1.0, 0.5, 0.5714286]),
+        (BlendMode::LinearLight, [1.0, 0.3, 0.7]),
+        (BlendMode::HardMix, [1.0, 0.5, 0.6]),
+        (BlendMode::Difference, [0.15, 0.65, 0.0]),
+    ];
+    let mut failures = vec![];
+    for renderer in [None, Some(effectcraft_project::Renderer::Classic3D), Some(effectcraft_project::Renderer::Advanced3D)] {
+        for (mode, expected) in cases {
+            for opacity in [50.0, 100.0] {
+                let (mut p, cid) = scene([0.9, 0.1, 0.8], Some([0.6, 0.7, 0.4]), |p, c, l| {
+                    let mut next = p.next_id;
+                    st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+                    p.next_id = next;
+                    l.blend_mode = mode;
+                    l.switches.three_d = renderer.is_some();
+                    set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(50.0));
+                    l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(opacity);
+                });
+                if let Some(renderer) = renderer {
+                    p.comp_mut(cid).unwrap().renderer = renderer;
+                }
+                let expected: [f32; 3] = std::array::from_fn(|i| [0.6, 0.7, 0.4][i] + (expected[i] - [0.6, 0.7, 0.4][i]) * opacity as f32 / 100.0);
+                let actual = render(&p, cid).get(100, 50);
+                if !(0..3).all(|i| near(actual[i], expected[i], 0.01)) {
+                    failures.push(format!("{mode:?} opacity {opacity}: {actual:?}, expected {expected:?}"));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// Preserve existing style order and saved endpoints while adding content-only Fill transfer.
+#[test]
+fn enabled_style_paint_keeps_its_existing_fill_order() {
+    // Original synthetic Color Burn content with a half-red Normal overlay. These are the
+    // legacy flattened-style results, distinct from painting the overlay after Color Burn.
+    for (fill, expected) in [(0.0, [0.3765, 0.3156, 0.14095]), (50.0, [0.3270314, 0.1578, 0.070475]), (100.0, [0.2720374, 0.0, 0.0])] {
+        let (mut p, cid) = scene([0.713, 0.193, 0.571], Some([0.3765, 0.6312, 0.2819]), |p, c, l| {
+            add(p, c, l, "colorOverlay");
+            l.blend_mode = effectcraft_color::BlendMode::ColorBurn;
+            set(l, "colorOverlay/opacity", Value::Scalar(50.0));
+            set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(fill));
+        });
+        p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+        let actual = render(&p, cid).get(100, 50);
+        assert!((0..3).all(|i| near(actual[i], expected[i], 0.0001)), "Fill {fill}: {actual:?} != {expected:?}");
+    }
+}
+
+#[test]
+fn content_fill_preserves_saved_zero_and_full_outputs() {
+    use effectcraft_color::BlendMode;
+    for renderer in [None, Some(effectcraft_project::Renderer::Classic3D), Some(effectcraft_project::Renderer::Advanced3D)] {
+        for mode in BlendMode::ALL.into_iter().filter(|m| {
+            matches!(
+                m,
+                BlendMode::ColorBurn
+                    | BlendMode::LinearBurn
+                    | BlendMode::ColorDodge
+                    | BlendMode::Add
+                    | BlendMode::LinearDodge
+                    | BlendMode::VividLight
+                    | BlendMode::LinearLight
+                    | BlendMode::HardMix
+                    | BlendMode::Difference
+            )
+        }) {
+            for fill in [0.0, 100.0] {
+                let (mut p, cid) = scene([0.713, 0.193, 0.571], Some([0.3765, 0.6312, 0.2819]), |p, c, l| {
+                    let mut next = p.next_id;
+                    st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+                    p.next_id = next;
+                    l.blend_mode = mode;
+                    l.switches.three_d = renderer.is_some();
+                    set(l, "blendingOptions/advancedBlending/fillOpacity", Value::Scalar(fill));
+                });
+                p.settings.bit_depth = effectcraft_project::BitDepth::Bpc32;
+                if let Some(renderer) = renderer {
+                    p.comp_mut(cid).unwrap().renderer = renderer;
+                }
+                let mut legacy = p.clone();
+                if fill == 0.0 {
+                    legacy.comp_mut(cid).unwrap().layers.remove(0);
+                } else {
+                    legacy.comp_mut(cid).unwrap().layers[0].props.children.retain(|n| !matches!(n, effectcraft_project::Node::Group(g) if g.match_id == GROUP));
+                }
+                let (actual, expected) = (render(&p, cid), render(&legacy, cid));
+                assert!(
+                    actual.data.iter().zip(&expected.data).all(|(a, b)| (0..4).all(|c| near(a[c], b[c], 0.00001))),
+                    "{renderer:?} {mode:?}, saved Fill {fill} output changed"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn animated_add_fill_keeps_integer_clipping_at_the_full_endpoint() {
+    use effectcraft_color::BlendMode;
+    use effectcraft_project::BitDepth;
+    for renderer in [None, Some(effectcraft_project::Renderer::Classic3D), Some(effectcraft_project::Renderer::Advanced3D)] {
+        for mode in [BlendMode::Add, BlendMode::LinearDodge] {
+            for depth in [BitDepth::Bpc8, BitDepth::Bpc16, BitDepth::Bpc32] {
+                let (mut p, cid) = scene([0.8; 3], Some([0.8; 3]), |p, c, l| {
+                    let mut next = p.next_id;
+                    st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+                    p.next_id = next;
+                    l.blend_mode = mode;
+                    l.switches.three_d = renderer.is_some();
+                    l.props.prop_mut("transform/opacity").unwrap().value = Value::Scalar(50.0);
+                    l.props.prop_mut(&format!("{GROUP}/blendingOptions/advancedBlending/fillOpacity")).unwrap().keys =
+                        vec![Keyframe::new(Tick::ZERO, Value::Scalar(99.99)), Keyframe::new(Tick::from_seconds_f64(1.0), Value::Scalar(100.0))];
+                });
+                p.settings.bit_depth = depth;
+                if let Some(renderer) = renderer {
+                    p.comp_mut(cid).unwrap().renderer = renderer;
+                }
+                let before = render(&p, cid).get(100, 50);
+                let full = render_frame(&p, cid, Tick::from_seconds_f64(1.0), 1.0).get(100, 50);
+                let expected = if depth == BitDepth::Bpc32 { 1.2 } else { 0.9 };
+                assert!((full[0] - expected).abs() < 0.006, "{renderer:?}/{mode:?}/{depth:?}: {full:?}");
+                assert!((full[0] - before[0]).abs() < 0.006, "no final-key jump: {before:?} -> {full:?}");
+                // A static default keeps the saved legacy output rather than opting into animated Fill.
+                let mut legacy = p.clone();
+                let prop = legacy.comp_mut(cid).unwrap().layers[0].props.prop_mut(&format!("{GROUP}/blendingOptions/advancedBlending/fillOpacity")).unwrap();
+                prop.keys.clear();
+                prop.value = Value::Scalar(100.0);
+                let old = render(&legacy, cid).get(100, 50);
+                let old_expected = if depth == BitDepth::Bpc32 { 1.2 } else { 1.0 };
+                assert!((old[0] - old_expected).abs() < 0.006, "legacy default: {old:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn full_add_fill_transfer_requires_animation_or_an_enabled_expression() {
+    use effectcraft_color::BlendMode;
+    for mode in [BlendMode::Add, BlendMode::LinearDodge, BlendMode::HardMix] {
+        for (keys, expression) in [(false, None), (true, None), (false, Some(false)), (false, Some(true))] {
+            let (p, cid) = scene([0.8; 3], Some([0.8; 3]), |p, c, l| {
+                let mut next = p.next_id;
+                st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+                p.next_id = next;
+                l.blend_mode = mode;
+                let prop = l.props.prop_mut(&format!("{GROUP}/blendingOptions/advancedBlending/fillOpacity")).unwrap();
+                if keys {
+                    prop.keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0))];
+                }
+                prop.expr = expression.map(|enabled| effectcraft_project::Expression { text: "100".into(), enabled });
+            });
+            let comp = p.comp(cid).unwrap();
+            let ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+            let expected = (mode != BlendMode::HardMix && (keys || expression == Some(true))).then_some(1.0);
+            assert_eq!(crate::styles::content_fill(&ctx, &comp.layers[0]), expected, "{mode:?}, keys={keys}, expression={expression:?}");
+        }
+    }
+}
+
+#[test]
+fn full_add_fill_uses_effective_animation_and_keeps_enabled_style_paint_legacy() {
+    let (p, cid) = scene([0.8; 3], None, |p, c, l| {
+        let mut next = p.next_id;
+        st::add_blending_options(l, &mut Ids(&mut next), &c.global_light).unwrap();
+        p.next_id = next;
+        l.blend_mode = effectcraft_color::BlendMode::Add;
+    });
+    let path = format!("{GROUP}/blendingOptions/advancedBlending/fillOpacity");
+    let comp = p.comp(cid).unwrap();
+    let layer = &comp.layers[0];
+    let prop = layer.props.prop(&path).unwrap();
+    let overrides = [crate::PropertyOverride {
+        layer: layer.id,
+        prop: prop.uid,
+        value: Value::Scalar(100.0),
+        keys: vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0))],
+        font: false,
+    }];
+    let mut ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    ctx.property_overrides = &overrides;
+    assert_eq!(crate::styles::content_fill(&ctx, layer), Some(1.0), "the instance's keys retain the transfer");
+    let mut p = p.clone();
+    let layer = &mut p.comp_mut(cid).unwrap().layers[0];
+    layer.props.prop_mut(&path).unwrap().keys = vec![Keyframe::new(Tick::ZERO, Value::Scalar(100.0))];
+    let overrides = [crate::PropertyOverride { keys: vec![], ..overrides[0].clone() }];
+    let comp = p.comp(cid).unwrap();
+    let mut ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    ctx.property_overrides = &overrides;
+    assert_eq!(crate::styles::content_fill(&ctx, &comp.layers[0]), None, "the instance replaces the base keys with a static value");
+    let light = p.comp(cid).unwrap().global_light.clone();
+    let mut next = p.next_id;
+    st::add_style(&mut p.comp_mut(cid).unwrap().layers[0], &mut Ids(&mut next), "colorOverlay", &light, true).unwrap();
+    p.next_id = next;
+    let comp = p.comp(cid).unwrap();
+    let ctx = crate::eval::EvalCtx::new(&p, cid, comp, Tick::ZERO);
+    assert_eq!(crate::styles::content_fill(&ctx, &comp.layers[0]), None, "enabled style paint keeps its ordering");
+}

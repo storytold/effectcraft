@@ -15,7 +15,7 @@
 
 use std::sync::Arc;
 
-use effectcraft_color::{BlendMode, blend_pixel};
+use effectcraft_color::{BlendMode, FillBlend, blend_pixel};
 use effectcraft_effects::Buf;
 use effectcraft_geom::{Mat3, Mat4, Vec3, vec3};
 use effectcraft_project::{Layer, LightKind, MatteKind, limits};
@@ -53,6 +53,7 @@ pub(crate) struct Item<'a> {
     geos: Vec<Geo>,
     mat: Material,
     opacity: f32,
+    fill: Option<FillBlend>,
     /// Drawn (false for "Casts Shadows: Only" and shadow-only casters outside the run).
     draw: bool,
     /// Screen-space track matte factor (output size).
@@ -323,6 +324,7 @@ fn prepare_with<'a>(r: &Renderer, ctx: &EvalCtx<'_>, layer: &'a Layer, order: us
         buf,
         geos,
         opacity: ctx.opacity(layer) as f32 * r.opacity_mul(),
+        fill: r.content_fill(ctx, layer),
         draw: in_run && mat.casts_shadows != 2,
         mat,
         matte: None,
@@ -706,7 +708,7 @@ fn composite(canvas: &mut Image, items: &[Item], lights: &[LightState], casters:
                         } else {
                             0.5
                         };
-                        d = blend_pixel(mode, d, s, n);
+                        d = it.fill.map_or_else(|| blend_pixel(mode, d, s, n), |fill| fill.prescaled_pixel(mode, d, s, n));
                     }
                     *pixel = d;
                 }
@@ -872,6 +874,8 @@ pub struct Plane3d {
     pub geos: Vec<Geo>,
     pub mat: Material,
     pub opacity: f32,
+    /// Separate Fill for content; its buffer retains the legacy Fill-scaled pixels.
+    pub fill: Option<FillBlend>,
     pub draw: bool,
     /// Screen-space track matte factor (output size, row-major).
     pub matte: Option<Arc<Vec<f32>>>,
@@ -912,6 +916,7 @@ pub(crate) fn gpu_run(r: &Renderer, ctx: &EvalCtx, run: &[&Layer], out: (u32, u3
             geos: it.geos,
             mat: it.mat,
             opacity: it.opacity,
+            fill: it.fill,
             draw: it.draw,
             matte: it.matte,
             preserve: it.preserve,

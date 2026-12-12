@@ -4,6 +4,32 @@ use serde::{Deserialize, Serialize};
 
 use crate::luminance;
 
+/// A separate Fill transfer, with integer-depth clipping kept apart from 32-bpc HDR.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct FillBlend {
+    pub amount: f32,
+    pub hdr: bool,
+}
+
+impl FillBlend {
+    pub fn pixel(self, mode: BlendMode, dst: [f32; 4], src: [f32; 4], noise: f32) -> [f32; 4] {
+        blend_pixel_fill(mode, dst, src, self.amount, noise, self.hdr)
+    }
+
+    /// Blend a sampled content buffer whose premultiplied pixels already contain Fill.
+    /// Keeping that buffer unchanged preserves layer references, mattes and shadow coverage.
+    pub fn prescaled_pixel(self, mode: BlendMode, dst: [f32; 4], src: [f32; 4], noise: f32) -> [f32; 4] {
+        let amount = self.amount.clamp(0.0, 1.0);
+        if amount <= 0.0 {
+            return dst;
+        }
+        // Bicubic ringing can put sampled alpha above Fill. Bound recovered
+        // coverage to one, scaling every channel together to preserve straight HDR RGB.
+        let scale = amount.max(src[3]);
+        self.pixel(mode, dst, src.map(|v| v / scale), noise)
+    }
+}
+
 /// The blend modes of the Layer ▸ Blending Mode menu, in menu order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BlendMode {
@@ -49,6 +75,22 @@ pub enum BlendMode {
 }
 
 impl BlendMode {
+    /// Blend families whose Fill changes the transfer function, including the Add alias.
+    pub fn has_special_fill(self) -> bool {
+        matches!(
+            self,
+            Self::ColorBurn
+                | Self::LinearBurn
+                | Self::ColorDodge
+                | Self::Add
+                | Self::LinearDodge
+                | Self::VividLight
+                | Self::LinearLight
+                | Self::HardMix
+                | Self::Difference
+        )
+    }
+
     pub const ALL: [BlendMode; 38] = [
         BlendMode::Normal,
         BlendMode::Dissolve,
@@ -433,12 +475,140 @@ pub fn blend_pixel(mode: BlendMode, dst: [f32; 4], src: [f32; 4], noise: f32) ->
     o
 }
 
+/// Composite premultiplied pixels with Fill separate from source coverage/opacity. Below full Fill, the special
+/// families change their transfer over existing pixels; over transparency Fill still controls coverage. `hdr` keeps
+/// Add/Linear Dodge over-range in 32 bpc. Full Fill uses the original blend path except for integer Add clipping.
+pub fn blend_pixel_fill(mode: BlendMode, dst: [f32; 4], src: [f32; 4], fill: f32, noise: f32, hdr: bool) -> [f32; 4] {
+    let f = fill.clamp(0.0, 1.0);
+    // A retained animated Fill transfer must clip integer Add before layer opacity even at its final key.
+    if f >= 1.0 && (hdr || !matches!(mode, BlendMode::Add | BlendMode::LinearDodge)) {
+        return blend_pixel(mode, dst, src, noise);
+    }
+    if !mode.has_special_fill() {
+        return blend_pixel(mode, dst, src.map(|v| v * f), noise);
+    }
+    let (sa, da) = (src[3], dst[3]);
+    if f <= 0.0 || sa <= 0.0 {
+        return dst;
+    }
+    if da <= 0.0 {
+        return src.map(|v| v * f);
+    }
+    let mut cs = [src[0] / sa, src[1] / sa, src[2] / sa];
+    let mut cb = [dst[0] / da, dst[1] / da, dst[2] / da];
+    if !mode.supports_hdr() {
+        cs = cs.map(|v| v.clamp(0.0, 1.0));
+        cb = cb.map(|v| v.clamp(0.0, 1.0));
+    }
+    let blend = if mode == BlendMode::HardMix {
+        // Subtract one from the larger operand first: near the threshold this
+        // subtraction is exact, preserving cb + cs - 1 even when 1 - cs rounds to cb.
+        std::array::from_fn(|i| {
+            let offset = 1.0 - cs[i];
+            let residual = if cb[i] >= cs[i] { (cb[i] - 1.0) + cs[i] } else { (cs[i] - 1.0) + cb[i] };
+            (residual / (1.0 - f) + offset).clamp(0.0, 1.0)
+        })
+    } else {
+        let neutral = match mode {
+            BlendMode::ColorBurn | BlendMode::LinearBurn => 1.0,
+            BlendMode::VividLight | BlendMode::LinearLight => 0.5,
+            _ => 0.0,
+        };
+        let b = non_separable(mode, cb, cs.map(|v| neutral + (v - neutral) * f));
+        if !hdr && matches!(mode, BlendMode::Add | BlendMode::LinearDodge) { b.map(|v| v.clamp(0.0, 1.0)) } else { b }
+    };
+    let mut out = [0.0; 4];
+    for i in 0..3 {
+        out[i] = (1.0 - sa) * dst[i] + sa * da * blend[i] + (1.0 - da) * src[i] * f;
+    }
+    out[3] = da + (1.0 - da) * sa * f;
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn opaque(v: f32) -> [f32; 4] {
         [v, v, v, 1.0]
+    }
+
+    #[test]
+    fn integer_add_at_full_fill_keeps_pre_opacity_clipping() {
+        for mode in [BlendMode::Add, BlendMode::LinearDodge] {
+            let dst = [0.8, 0.8, 0.8, 1.0];
+            let src = [0.4, 0.4, 0.4, 0.5];
+            let before = blend_pixel_fill(mode, dst, src, 0.9999, 0.5, false);
+            let full = blend_pixel_fill(mode, dst, src, 1.0, 0.5, false);
+            assert!((full[0] - 0.9).abs() < 1e-6, "{mode:?}: {full:?}");
+            assert_eq!(full, before, "integer Add has no endpoint jump");
+            assert!((blend_pixel_fill(mode, dst, src, 1.0, 0.5, true)[0] - 1.2).abs() < 1e-6, "HDR remains over-range");
+            assert!((blend_pixel(mode, dst, src, 0.5)[0] - 1.2).abs() < 1e-6, "the legacy transfer stays unchanged");
+        }
+    }
+
+    #[test]
+    fn hard_mix_near_full_fill_keeps_the_transfer_precision() {
+        // Evaluate the transfer in f64 from the actual f32 inputs, independently of
+        // the production arithmetic, to catch cancellation near full Fill.
+        let near_full = f32::from_bits(1.0_f32.to_bits() - 1);
+        for (bottom, top, fill) in [(0.4_f32, 0.6_f32, 0.9999_f32), (0.8, 0.2, near_full), (0.2, 0.8, near_full), (0.6, 0.4, near_full), (0.9, 0.1, near_full)]
+        {
+            let expected = ((f64::from(bottom) - f64::from(fill) * (1.0 - f64::from(top))) / (1.0 - f64::from(fill))).clamp(0.0, 1.0) as f32;
+            let actual = blend_pixel_fill(BlendMode::HardMix, opaque(bottom), opaque(top), fill, 0.5, false);
+            assert!((actual[0] - expected).abs() < 1e-6, "{bottom}/{top}/{fill}: {actual:?}, expected {expected}");
+        }
+    }
+
+    #[test]
+    fn sampled_fill_bounds_coverage_without_clipping_straight_hdr_color() {
+        let fill = FillBlend { amount: 0.5, hdr: true };
+        let dst = opaque(0.4);
+        // A bicubic overshoot of a Fill-scaled opaque pixel: 9/16 / 1/2 = 9/8.
+        let black = fill.prescaled_pixel(BlendMode::HardMix, dst, [0.0, 0.0, 0.0, 9.0 / 16.0], 0.5);
+        assert_eq!(black, [0.0, 0.0, 0.0, 1.0]);
+        let hdr = [2.0, 0.25, 0.5, 1.0];
+        let expected = fill.pixel(BlendMode::Add, dst, hdr, 0.5);
+        let ringing = fill.prescaled_pixel(BlendMode::Add, dst, hdr.map(|v| v * (9.0 / 16.0)), 0.5);
+        assert!((0..4).all(|i| (ringing[i] - expected[i]).abs() < 1e-6), "{ringing:?} != {expected:?}");
+        let nearest = fill.prescaled_pixel(BlendMode::Add, dst, hdr.map(|v| v * fill.amount), 0.5);
+        assert_eq!(nearest, expected);
+    }
+
+    #[test]
+    fn fill_preserves_full_fill_and_zero_fill_with_transparent_coverage() {
+        let d = [0.3, 0.35, 0.2, 0.5];
+        let s = [0.35, 0.1, 0.3, 0.5];
+        for mode in BlendMode::ALL {
+            assert_eq!(blend_pixel_fill(mode, d, s, 1.0, 0.3, true), blend_pixel(mode, d, s, 0.3), "{mode:?}");
+            if mode.has_special_fill() {
+                assert_eq!(blend_pixel_fill(mode, d, s, 0.0, 0.3, true), d, "{mode:?}");
+                assert_eq!(blend_pixel_fill(mode, [0.0; 4], s, 0.5, 0.3, true), s.map(|v| v * 0.5), "{mode:?}");
+            }
+        }
+        let actual = blend_pixel_fill(BlendMode::HardMix, d, s, 0.5, 0.3, true);
+        assert!(actual.iter().zip([0.4625, 0.35, 0.275, 0.625]).all(|(&a, b)| (a - b).abs() < 1e-6), "{actual:?}");
+    }
+
+    #[test]
+    fn fill_changes_the_special_transfer_and_clips_add_only_at_integer_depth() {
+        let d = [0.6, 0.7, 0.4, 1.0];
+        let s = [0.9, 0.1, 0.8, 1.0];
+        for (mode, expected) in [
+            (BlendMode::ColorBurn, [0.5789474, 0.4545455, 0.3333333]),
+            (BlendMode::LinearBurn, [0.55, 0.25, 0.3]),
+            (BlendMode::ColorDodge, [1.0, 0.7368421, 0.6666667]),
+            (BlendMode::Add, [1.0, 0.75, 0.8]),
+            (BlendMode::LinearDodge, [1.0, 0.75, 0.8]),
+            (BlendMode::VividLight, [1.0, 0.5, 0.5714286]),
+            (BlendMode::LinearLight, [1.0, 0.3, 0.7]),
+            (BlendMode::HardMix, [1.0, 0.5, 0.6]),
+            (BlendMode::Difference, [0.15, 0.65, 0.0]),
+        ] {
+            let actual = blend_pixel_fill(mode, d, s, 0.5, 0.5, false);
+            assert!((0..3).all(|i| (actual[i] - expected[i]).abs() < 1e-6), "{mode:?}: {actual:?}");
+        }
+        assert!((blend_pixel_fill(BlendMode::Add, d, s, 0.5, 0.5, true)[0] - 1.05).abs() < 1e-6);
     }
 
     #[test]

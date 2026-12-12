@@ -31,6 +31,7 @@ mod adv3d;
 mod command_budget;
 mod deferred;
 mod deferred_jobs;
+mod fill_opacity;
 mod footage_share;
 mod fx_color;
 mod fx_depth;
@@ -73,6 +74,16 @@ fn math_probe(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (P.u[0].x == 2u) {
         textureStore(out, p, vec4<f32>(round_away(v), 0.0, 0.0, 1.0));
+        return;
+    }
+    if (P.u[0].x == 3u) {
+        let i = gid.y * u32(out_dims().x) + gid.x;
+        textureStore(out, p, blend_pixel_fill(P.u[0].y, textureLoad(aux, p, 0), textureLoad(src, p, 0), data[i], 0.5, P.u[0].z != 0u));
+        return;
+    }
+    if (P.u[0].x == 4u) {
+        let i = gid.y * u32(out_dims().x) + gid.x;
+        textureStore(out, p, blend_prescaled_fill(P.u[0].y, textureLoad(aux, p, 0), textureLoad(src, p, 0), data[i], 0.5, P.u[0].z != 0u));
         return;
     }
     textureStore(out, p, vec4<f32>(sin_p(v), cos_p(v), 0.0, 1.0));
