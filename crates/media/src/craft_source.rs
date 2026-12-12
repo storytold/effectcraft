@@ -2647,6 +2647,11 @@ fn to_craft_frame(vf: DecodedVideoFrame, presentation: FramePresentation, pts: T
             let (Some(y), Some(cb), Some(cr)) = (iter.next(), iter.next(), iter.next()) else {
                 return Err(MediaError::Decode("missing YUV planes".into()));
             };
+            // H.264 and HEVC code luma and chroma depths apart, but a frame here has one depth for
+            // all its planes: reading chroma at the luma depth would show the wrong colours.
+            if [&cb, &cr].iter().any(|p| p.bit_depth() != bit_depth) {
+                return Err(MediaError::Unsupported("different luma and chroma bit depths".into()));
+            }
             let (luma, chroma_region) = aperture
                 .and_then(|clap| clean_aperture_region(clap, (width, height)))
                 .and_then(|r| aligned_aperture(r, width as usize, height as usize, chroma))
@@ -3965,6 +3970,23 @@ mod tests {
         assert_eq!((rot360.width, rot360.height), (4, 2));
         if let PixelData::Yuv8 { planes: [y, ..], .. } = &rot360.data {
             assert_eq!(&**y, &[1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+
+    #[test]
+    fn a_picture_with_different_luma_and_chroma_depths_is_refused() {
+        let grey = |bits: u8| Plane::packed(2, 2, bits, Samples::U16(vec![1 << (bits - 1); 4])).expect("plane");
+        let picture = |luma: u8, chroma: u8| {
+            let planes = vec![grey(luma), grey(chroma), grey(chroma)];
+            DecodedVideoFrame::new(2, 2, ColorFamily::YCbCr, Subsampling::S444, planes, None).expect("frame")
+        };
+        let show = |frame| to_craft_frame(frame, FramePresentation { container_color: None, par: (1, 1), rotation: 0, aperture: None }, Tick::ZERO);
+        for depth in [8, 10] {
+            assert!(show(picture(depth, depth)).is_ok(), "{depth}-bit luma and chroma");
+        }
+        for (luma, chroma) in [(8, 10), (10, 8)] {
+            let shown = show(picture(luma, chroma));
+            assert!(matches!(shown, Err(MediaError::Unsupported(_))), "{luma}-bit luma with {chroma}-bit chroma");
         }
     }
 
