@@ -38,6 +38,7 @@ use craft_color::{ColorInfo, Matrix, Primaries, Range, Transfer};
 use craft_frame::{Chroma, PixelData, Region, VideoFrame};
 use craft_media::avi::{self, AviFile};
 use craft_media::bitstream::unescape_rbsp;
+use craft_media::dolby_vision::{BaseLayer, DolbyVisionSummary};
 use craft_media::isobmff::{self, Mp4File};
 use craft_media::matroska::{self, MkvFile};
 use craft_media::mpegts;
@@ -1059,7 +1060,10 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
         {
             color.range = Range::Full;
         }
-        let color = container_color.unwrap_or(ColorInfo::REC709);
+        // The configuration of the track decoded, never of another the file lists: a fragmented
+        // movie can declare video tracks whose samples never come.
+        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
+        let color = video_color(container_color, dolby_vision);
         let (mut width, mut height) =
             video.map(|v| (u32::from(v.width), u32::from(v.height))).filter(|&(w, h)| w > 0 && h > 0).unwrap_or((video_track.width, video_track.height));
         // Probe needs dimensions before decoding. Retain the original rational aperture separately
@@ -1101,9 +1105,6 @@ fn open_isobmff_with_workers(name: &str, source: SharedBytes, workers: usize) ->
             Ok(d) => d,
             Err(e) => return Some(Err(MediaError::Decode(e.to_string()))),
         };
-        // The configuration of the track decoded, never of another the file lists: a fragmented
-        // movie can declare video tracks whose samples never come.
-        let dolby_vision = video.and_then(|v| v.dolby_vision.as_ref()).map(isobmff::DolbyVisionConfig::summary);
         let v_info = VideoStreamInfo { width, height, frame_rate, par, codec: codec_name, pixel_format, color, has_alpha, bitrate, hdr: None, dolby_vision };
         let v_state = VideoState::packet(video_decoder);
         (Some(v_info), Some(v_state), FramePresentation { container_color, par, rotation, aperture }, duration)
@@ -1193,7 +1194,7 @@ fn open_matroska(name: &str, source: SharedBytes) -> Option<Result<SharedSource>
             return None;
         }
         let container_color = v_meta.and_then(|v| v.color.as_ref()).map(color_from_matroska);
-        let color = container_color.unwrap_or(ColorInfo::REC709);
+        let color = video_color(container_color, video_track.dolby_vision);
         let (mut width, mut height) = v_meta.map_or((0, 0), |v| (v.pixel_width, v.pixel_height));
         let mut par = matroska_par(v_meta, width, height);
         let rotation = v_meta.and_then(|v| v.display_rotation()).unwrap_or(0) % 4;
@@ -3033,6 +3034,20 @@ fn color_from_isobmff(c: &isobmff::ColorInfo) -> ColorInfo {
             range: Range::Limited,
         },
         isobmff::ColorInfo::Icc { .. } => ColorInfo::REC709,
+    }
+}
+
+/// The colour a video stream is read as: the container's, when it states one; otherwise what a
+/// Dolby Vision record says of its base layer — a record naming an HLG base layer describes the
+/// very stream EffectCraft shows, so such a movie is HLG with no tag of its own — and otherwise
+/// the Rec. 709 a silent container has always been read as.
+fn video_color(container: Option<ColorInfo>, dolby_vision: Option<DolbyVisionSummary>) -> ColorInfo {
+    match container {
+        Some(color) => color,
+        None if dolby_vision.is_some_and(|dv| dv.base_layer() == BaseLayer::Hlg) => {
+            ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Hlg, primaries: Primaries::Bt2020, range: Range::Limited }
+        }
+        None => ColorInfo::REC709,
     }
 }
 

@@ -14,7 +14,7 @@ use craft_media::isobmff::{
 use craft_media::matroska::{self, BlockAdditionMapping, MkvWriter, MuxOptions, TrackKind, TrackSpec};
 use effectcraft_engine::Session;
 use effectcraft_engine::render::RenderOpts;
-use effectcraft_project::{Footage, ItemId, ItemKind};
+use effectcraft_project::{ColorSpace, Footage, ItemId, ItemKind};
 use effectcraft_time::Tick;
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -55,12 +55,13 @@ const HLG: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 18, matrix: 9, 
 const PQ: ColorInfo = ColorInfo::Nclx { primaries: 9, transfer: 16, matrix: 9, full_range: false };
 const SDR: ColorInfo = ColorInfo::Nclx { primaries: 1, transfer: 1, matrix: 1, full_range: false };
 
-/// The stream's sample entry, of type `format`, tagged `color`, with Dolby Vision configuration `dv`.
-fn entry(format: &[u8; 4], color: ColorInfo, dv: Option<DolbyVisionConfig>) -> SampleEntry {
+/// The stream's sample entry, of type `format`, tagged `color` or, when None, with no colour of
+/// its own, with Dolby Vision configuration `dv`.
+fn entry(format: &[u8; 4], color: Option<ColorInfo>, dv: Option<DolbyVisionConfig>) -> SampleEntry {
     let mut e = SampleEntry::hevc(HevcConfig::parse(&stream().hvcc).expect("hvcC"), W as u16, H as u16);
     e.format = FourCc(*format);
     if let Some(v) = e.video.as_mut() {
-        v.color = Some(color);
+        v.color = color;
         v.dolby_vision = dv;
     }
     e
@@ -100,7 +101,7 @@ fn movie_of(tracks: Vec<(TrackConfig, Vec<WriteSample<'static>>)>, fragmented: b
 
 /// The stream in one track of type `format` with configuration `dv`.
 fn movie(format: &[u8; 4], dv: Option<DolbyVisionConfig>, fragmented: bool) -> Vec<u8> {
-    movie_of(vec![track(entry(format, HLG, dv), true)], fragmented)
+    movie_of(vec![track(entry(format, Some(HLG), dv), true)], fragmented)
 }
 
 /// A sound track in a codec EffectCraft doesn't decode, as the spatial audio a phone records. It
@@ -118,13 +119,22 @@ fn undecoded_sound() -> (TrackConfig, Vec<WriteSample<'static>>) {
 /// The stream in a Matroska movie's video track, with configuration `dv` where Matroska keeps it:
 /// in a block addition mapping of the track. With `undecoded_sound`, a sound track beside it that
 /// sends the movie to FilmCraft's reader, as [`undecoded_sound`] does a MOV.
-fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool) -> Vec<u8> {
+fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool, color: Option<ColorInfo>) -> Vec<u8> {
     let frame_ns = 1_000_000_000 / i64::from(FPS);
     let mut video = TrackSpec::new(TrackKind::Video, "V_MPEGH/ISO/HEVC");
     video.codec_private = stream().hvcc.clone();
     video.video_size = Some((W as u32, H as u32));
-    video.color =
-        Some(matroska::Color { primaries: Some(9), transfer_characteristics: Some(18), matrix_coefficients: Some(9), range: Some(1), ..Default::default() });
+    video.color = color.map(|c| match c {
+        ColorInfo::Nclx { primaries, transfer, matrix, .. } => matroska::Color {
+            primaries: Some(primaries.into()),
+            transfer_characteristics: Some(transfer.into()),
+            matrix_coefficients: Some(matrix.into()),
+            range: Some(1),
+            ..Default::default()
+        },
+        // The fixtures tag colour with H.273 codes only.
+        other => unimplemented!("no Matroska tag for {other:?}"),
+    });
     video.default_duration_ns = Some(frame_ns as u64);
     video.block_addition_mappings = dv.iter().map(BlockAdditionMapping::dolby_vision).collect();
     let mut tracks = vec![video];
@@ -146,12 +156,18 @@ fn matroska(dv: Option<DolbyVisionConfig>, undecoded_sound: bool) -> Vec<u8> {
 /// The stream with configuration `dv` in every container, entry type and layout, each once as
 /// EffectCraft's own reader opens it and once as FilmCraft's does: file names and movies.
 fn movies(dv: fn() -> Option<DolbyVisionConfig>) -> Vec<(String, Vec<u8>)> {
+    movies_tagged(dv, Some(HLG))
+}
+
+/// `movies` whose sample entries are tagged `color`, or which, when it is None, say their colour
+/// nowhere but in the HEVC stream itself.
+fn movies_tagged(dv: fn() -> Option<DolbyVisionConfig>, color: Option<ColorInfo>) -> Vec<(String, Vec<u8>)> {
     let mut movies = Vec::new();
     for (reader, filmcraft) in [("own", false), ("filmcraft", true)] {
-        movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft)));
+        movies.push((format!("{reader}.mkv"), matroska(dv(), filmcraft, color.clone())));
         for format in [b"hvc1", b"dvh1", b"dvhe"] {
             for fragmented in [false, true] {
-                let mut tracks = vec![track(entry(format, HLG, dv()), true)];
+                let mut tracks = vec![track(entry(format, color.clone(), dv()), true)];
                 if filmcraft {
                     tracks.push(undecoded_sound());
                 }
@@ -343,6 +359,21 @@ fn an_iphone_recording_names_its_hlg_base_layer_and_imports_tone_mapped() {
     }
 }
 
+/// A recording whose colour is said only in its HEVC stream, its container tagging nothing: the
+/// configuration names an HLG base layer, which is the very stream the footage shows, so either
+/// reader still reads the movie as HLG and tone maps it on import, as it reads the tagged one.
+#[test]
+fn an_iphone_recording_tagged_only_in_the_stream_is_read_as_hlg_too() {
+    let dir = folder();
+    for (name, bytes) in movies_tagged(iphone, None) {
+        let (s, r) = import(&dir, &name, &bytes);
+        let f = footage(&s, &r);
+        assert_eq!(f.dolby_vision, iphone().map(|c| c.summary()), "{name}");
+        assert_eq!(f.color_profile, Some(ColorSpace::Rec2100Hlg), "{name}");
+        assert!(f.tone_map_hdr_applies(), "{name}");
+    }
+}
+
 /// Profile 5 has no base layer that shows without the Dolby Vision metadata: File ▸ Import makes
 /// nothing and says so, naming the profile, whatever container and entry type hold it, however the
 /// movie is laid out and whichever reader opens it. The browser's import (from memory) refuses it
@@ -366,7 +397,7 @@ fn profile_5_fails_to_import_naming_the_profile() {
 /// refused, and the second, without Dolby Vision, plays.
 #[test]
 fn a_fragmented_movie_is_read_from_the_track_that_plays() {
-    let bytes = movie_of(vec![track(entry(b"dvh1", HLG, profile_5()), false), track(entry(b"hvc1", SDR, None), true)], true);
+    let bytes = movie_of(vec![track(entry(b"dvh1", Some(HLG), profile_5()), false), track(entry(b"hvc1", Some(SDR), None), true)], true);
     let dir = folder();
     let (s, r) = import(&dir, "two-tracks.mp4", &bytes);
     assert_eq!(r["errors"], json!([]), "{r}");
@@ -402,7 +433,9 @@ fn a_movie_is_read_from_the_sample_description_its_frames_use() {
 fn a_movie_that_changes_configuration_partway_is_refused_saying_so() {
     let hdr10 = DolbyVisionConfig::new(8, 4, true, false, true, 1).ok();
     let dir = folder();
-    for (name, other) in [("profile-5", entry(b"dvh1", HLG, profile_5())), ("hdr10", entry(b"hvc1", PQ, hdr10)), ("none", entry(b"hvc1", HLG, None))] {
+    for (name, other) in
+        [("profile-5", entry(b"dvh1", Some(HLG), profile_5())), ("hdr10", entry(b"hvc1", Some(PQ), hdr10)), ("none", entry(b"hvc1", Some(HLG), None))]
+    {
         for (order, uses) in [("then", [1, 1, 2, 2]), ("after", [2, 2, 1, 1])] {
             let name = format!("8.4-{order}-{name}.mov");
             let other = movie_of(vec![track(other.clone(), true)], false);
