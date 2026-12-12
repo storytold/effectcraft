@@ -28,6 +28,28 @@ fn harness() -> Harness<'static, EffectcraftApp> {
         )
 }
 
+fn rect(h: &Harness<'_, EffectcraftApp>, id: &str) -> egui::Rect {
+    let e = h.state().auto.find(id).unwrap_or_else(|| panic!("no {id}"));
+    egui::Rect::from_min_size(egui::pos2(e.rect[0], e.rect[1]), egui::vec2(e.rect[2], e.rect[3]))
+}
+
+/// The chip is inside the visible viewer even when the comp is zoomed far past it, and it is
+/// painted after the frame (so the retained previous frame cannot cover it).
+#[test]
+fn the_indicator_stays_inside_the_viewer_at_high_zoom() {
+    let mut h = harness();
+    // 4x: the 640-pixel comp is far wider than the viewer.
+    h.state_mut().ui.viewer.zoom = Some(4.0);
+    h.state_mut().session.execute("time.set", json!({"time": 1.0})).unwrap();
+    assert!(h.state().frames.shutdown(std::time::Duration::from_secs(10)), "the frame workers stop");
+    h.run_steps(1);
+    let area = rect(&h, "viewer.area");
+    let chip = rect(&h, "viewer.rendering");
+    assert!(area.contains_rect(chip), "chip {chip:?} inside the viewer {area:?}");
+    let index = |id: &str| h.state().auto.elements.iter().position(|e| e.id == id).unwrap_or_else(|| panic!("no {id}"));
+    assert!(index("viewer.rendering") > index("viewer.comp"), "the chip is added after the frame");
+}
+
 #[test]
 fn a_frame_still_rendering_says_so() {
     let mut h = harness();
