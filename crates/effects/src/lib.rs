@@ -936,15 +936,7 @@ pub fn default_value(ps: &ParamSpec, layer_size: [f64; 2]) -> Value {
     }
 }
 
-/// Options of a layer parameter's source popup (After Effects shows it next to the layer
-/// popup): what of the chosen layer the effect sees.
-pub const LAYER_SOURCE_OPTIONS: [&str; 3] = ["Source", "Masks", "Effects & Masks"];
-
-/// Id of the hidden companion parameter holding layer parameter `id`'s source choice (an index
-/// into [`LAYER_SOURCE_OPTIONS`]).
-pub fn layer_source_id(id: &str) -> String {
-    format!("{id}Source")
-}
+pub use effectcraft_project::{LAYER_SOURCE_OPTIONS, layer_source_id};
 
 /// Build the property group for a new instance of an effect.
 pub fn instantiate(spec: &EffectSpec, ids: &mut Ids, instance_name: &str, layer_size: [f64; 2]) -> PropGroup {
