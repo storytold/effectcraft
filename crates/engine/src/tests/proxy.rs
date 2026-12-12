@@ -518,6 +518,37 @@ fn guess_alpha_invert_and_linear_light() {
     assert!(foot(&s, w).preserve_rgb);
 }
 
+/// An ACES profile assigned by hand in Interpret Footage, with Interpret As Linear Light, in a
+/// project with no working space keeps converting the footage, and renders the same after the
+/// project is saved and opened again (as a project saved before profiles were detected, its
+/// file does not mark the profile as one read from the footage).
+#[test]
+fn an_assigned_aces_profile_renders_the_same_after_reopening() {
+    let mut s = session();
+    let item = import(&mut s, "/m/matte_white.png");
+    s.execute("comp.new", json!({"name": "C", "width": 4, "height": 4, "frameRate": 10, "duration": 1})).unwrap();
+    let c = s.active_comp_id().unwrap();
+    s.execute("layer.addItem", json!({"item": item.0})).unwrap();
+    s.execute("file.interpretFootage", json!({"item": item.0, "linearLight": true})).unwrap();
+    let untagged = px(&s, c, 0.0, RenderOpts::default(), 1, 1);
+    s.execute("file.interpretFootage", json!({"item": item.0, "colorProfile": "acescg", "linearLight": true})).unwrap();
+    let assigned = px(&s, c, 0.0, RenderOpts::default(), 1, 1);
+    let apart = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).map(|(x, y)| (x - y).abs()).fold(0.0, f32::max);
+    assert!(apart(assigned, untagged) > 0.05, "the profile converts the footage: {assigned:?} vs {untagged:?}");
+    let dir = std::env::temp_dir().join(format!("ec-assigned-aces-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("assigned.ecproj");
+    s.execute("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(!saved.contains("colorProfileDetected"), "saved as an older project would be");
+    let mut o = session();
+    o.execute("file.open", json!({"path": path.to_string_lossy()})).unwrap();
+    let c = o.active_comp_id().unwrap();
+    let reopened = px(&o, c, 0.0, RenderOpts::default(), 1, 1);
+    assert!(apart(reopened, assigned) < 1e-4, "{reopened:?} vs {assigned:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Color ▸ Cineon Settings: Logarithmic Conversion turns a DPX file's log code values into the
 /// Current Gamma between the converted points (off, they show as stored); the converted points
 /// are read and reported in the chosen Units; out-of-range values and footage that is not DPX
