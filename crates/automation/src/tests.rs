@@ -2216,3 +2216,48 @@ fn the_missing_footage_default_holds_for_reference_params_and_null() {
     assert!(!out.exists());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A frame the CLI saves to a file (`render-frame --out`) renders for export; a frame only
+/// returned stays a preview (#4203).
+#[test]
+fn a_frame_saved_to_a_file_renders_for_export() {
+    use effectcraft_engine::effects::plugin::{EffectPlugin, PluginFrame, PluginHost, PluginManifest, PluginParams, register_plugin};
+    use effectcraft_engine::render::RenderPurpose;
+    use std::sync::Arc;
+
+    struct RedOnExport(PluginManifest);
+    impl EffectPlugin for RedOnExport {
+        fn manifest(&self) -> &PluginManifest {
+            &self.0
+        }
+        fn render(&self, _frame: &mut PluginFrame, _params: &PluginParams, _time: f64) -> Result<(), String> {
+            Ok(())
+        }
+        fn render_v2(&self, frame: &mut PluginFrame, _params: &PluginParams, _time: f64, host: &dyn PluginHost) -> Result<(), String> {
+            let red = if host.purpose() == RenderPurpose::Export { 1.0 } else { 0.0 };
+            frame.pixels.iter_mut().for_each(|px| *px = [red, 0.0, 0.0, 1.0]);
+            Ok(())
+        }
+    }
+    let m = PluginManifest {
+        api: 2,
+        id: "org.test.cli.purpose".into(),
+        name: "CLI Purpose".into(),
+        category: "Test Plug-ins".into(),
+        version: "1".into(),
+        author: String::new(),
+        description: String::new(),
+        params: vec![],
+    };
+    register_plugin(Arc::new(RedOnExport(m))).unwrap();
+    let mut b = Backend::headless(Session::default());
+    b.exec("comp.new", json!({"name": "P", "width": 16, "height": 16})).unwrap();
+    b.exec("layer.newSolid", json!({"name": "S"})).unwrap();
+    b.exec("effect.apply", json!({"effect": "CLI Purpose", "layers": ["S"]})).unwrap();
+    let red = |png: &[u8]| image::load_from_memory(png).unwrap().to_rgba8().get_pixel(8, 8)[0];
+    let out = std::env::temp_dir().join(format!("ec-cli-purpose-{}.png", std::process::id()));
+    let saved = b.render_to_file(None, Some(0.0), 0, false, out.to_str().unwrap()).unwrap();
+    let preview = b.render_with(None, Some(0.0), 0, false).unwrap();
+    let _ = std::fs::remove_file(&out);
+    assert_eq!((red(&saved.png), red(&preview.png)), (255, 0), "saved = export, returned = viewer");
+}

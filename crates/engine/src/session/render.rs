@@ -185,17 +185,22 @@ impl Session {
         Some(h.finish())
     }
 
-    /// [`Session::render_rgba8`], or with `transparent` the frame's own straight alpha (what a
-    /// render with RGB + Alpha channels writes) instead of compositing over the background.
-    pub fn render_rgba8_alpha(&self, comp: ItemId, t: Tick, max_side: u32, transparent: bool) -> Result<(u32, u32, Vec<u8>)> {
-        if !transparent {
-            return self.render_rgba8(comp, t, max_side);
-        }
+    /// [`Session::render_rgba8`] for `purpose` (`Export` when the frame is saved to a file), or with
+    /// `transparent` the frame's own straight alpha (what a render with RGB + Alpha channels
+    /// writes) instead of compositing over the background.
+    pub fn render_rgba8_alpha(
+        &self,
+        comp: ItemId,
+        t: Tick,
+        max_side: u32,
+        transparent: bool,
+        purpose: effectcraft_render::RenderPurpose,
+    ) -> Result<(u32, u32, Vec<u8>)> {
         let c = self.project.comp(comp).ok_or(EngineError::NoComp)?;
         let long = c.width.max(c.height).max(1) as f64;
         let scale = if max_side == 0 { 1.0 } else { (max_side as f64 / long).min(1.0) };
-        let img = self.render(comp, t, RenderOpts { scale, backend: effectcraft_render::Backend::Auto, ..Default::default() });
-        Ok((img.width, img.height, img.to_rgba8()))
+        let img = self.render(comp, t, RenderOpts { scale, backend: effectcraft_render::Backend::Auto, purpose, ..Default::default() });
+        Ok((img.width, img.height, if transparent { img.to_rgba8() } else { img.to_rgba8_over(c.background) }))
     }
 
     /// Make the media layer and the layer cache let go of what they decoded from `footage`'s
