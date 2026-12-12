@@ -1307,6 +1307,78 @@ fn a_mask_outline_is_hit_between_its_sample_points() {
     assert_eq!(picked, [0, 1, 2, 3], "a click between two samples of the outline selects the mask's points");
 }
 
+/// The box handle in the middle of a layer's top edge is taken before a mask outline that runs under it, as the
+/// resize cursor there says.
+#[test]
+fn a_box_handle_over_a_mask_outline_scales_the_layer() {
+    let mut h = harness();
+    let box_id = layer_id(&h, "Box");
+    let uid = {
+        let s = &mut h.state_mut().session;
+        s.execute("layer.select", json!({"layers": [box_id]})).unwrap();
+        // The Box is 80×80: the mask's top edge is the layer's.
+        let uid =
+            s.execute("mask.new", json!({"layer": box_id, "vertices": [[0.0, 0.0], [80.0, 0.0], [80.0, 60.0], [0.0, 60.0]], "closed": true})).unwrap()["mask"]
+                .as_u64()
+                .unwrap();
+        s.execute("mask.selectVertices", json!({"vertices": []})).unwrap();
+        uid
+    };
+    h.run_steps(2);
+    let layer = |h: &Harness<'_, EffectcraftApp>| h.state().session.active_comp().unwrap().layers.iter().find(|l| l.name == "Box").unwrap().clone();
+    let points = |h: &Harness<'_, EffectcraftApp>| {
+        layer(h).masks().unwrap().groups().find(|g| g.uid == uid).unwrap().get("path").unwrap().value.as_path().unwrap().vertices.clone()
+    };
+    let scale = |h: &Harness<'_, EffectcraftApp>| layer(h).transform().unwrap().get("scale").unwrap().value.as_vec3();
+    let (points_before, scale_before) = (points(&h), scale(&h));
+    let handle = screen(&h, [320.0, 140.0]);
+    h.input_mut().events.push(Event::PointerMoved(handle));
+    h.run_steps(2);
+    assert_eq!(h.output().platform_output.cursor_icon, egui::CursorIcon::ResizeVertical, "premise: the resize cursor shows");
+    drag(&mut h, handle, handle - vec2(0.0, 20.0));
+    assert_eq!(points(&h), points_before, "the mask's points stay");
+    assert_ne!(scale(&h), scale_before, "the layer is scaled");
+}
+
+/// Add Vertex puts the new point where the edge was clicked, also near the end of a long edge on a magnified view.
+#[test]
+fn add_vertex_lands_where_the_edge_was_clicked() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    h.state_mut().ui.viewer.zoom = Some(8.0);
+    // the edge's left end in the middle of the view
+    h.state_mut().ui.viewer.pan = [300.0 * 8.0, 80.0 * 8.0];
+    h.state_mut().ui.tool = Tool::PenAdd;
+    h.run_steps(3);
+    let end = screen(&h, [20.0, 100.0]);
+    assert!(rect(&h, "viewer.area").contains(end), "premise: the end is in view");
+    click(&mut h, end + vec2(3.0, 0.0));
+    assert_eq!(mask_points(&h, uid).len(), 4, "a click on the point itself adds none");
+    click(&mut h, end + vec2(12.0, 0.0));
+    let points = mask_points(&h, uid);
+    assert_eq!(points.len(), 5);
+    assert!((points[1][0] - 21.5).abs() < 0.05 && (points[1][1] - 100.0).abs() < 0.05, "12 points from the end at 800 %: {:?}", points[1]);
+}
+
+/// With snapping on, it is the outline that lines up with a guide, not the pointer that took it a few points beside.
+#[test]
+fn a_mask_outline_taken_beside_it_snaps_itself_to_a_guide() {
+    let mut h = harness();
+    let uid = long_edge_mask(&mut h);
+    {
+        let s = &mut h.state_mut().session;
+        s.execute("view.snapping", json!({"value": false})).unwrap();
+        s.execute("view.snapToGuides", json!({"value": true})).unwrap();
+        s.execute("view.addGuide", json!({"orientation": "horizontal", "position": 120.0})).unwrap();
+    }
+    h.run_steps(2);
+    let press = screen(&h, [250.0, 100.0]) - vec2(0.0, 5.0);
+    let to = press + (screen(&h, [250.0, 119.0]) - screen(&h, [250.0, 100.0]));
+    drag(&mut h, press, to);
+    let points = mask_points(&h, uid);
+    assert!((points[0][1] - 120.0).abs() < 0.01, "the top edge is on the guide: {points:?}");
+}
+
 /// A layer scaled to nothing across has no inverse: a press on its collapsed outline moves nothing.
 #[test]
 fn a_mask_outline_of_a_collapsed_layer_is_not_dragged() {

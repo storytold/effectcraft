@@ -91,17 +91,35 @@ pub(crate) fn segment(sp: &ShapePath, i: usize) -> Option<[[f64; 2]; 4]> {
     Some([a, [a[0] + to[0], a[1] + to[1]], [d[0] + ti[0], d[1] + ti[1]], d])
 }
 
-/// The path segment under a screen point: (layer, path uid, segment, t).
+/// The path segment under a screen point: (layer, path uid, segment, t), `t` being the point of the
+/// segment nearest `pos`, from 0 to 1.
 pub(crate) fn segment_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(LayerId, u64, usize, f64)> {
     segment_where(paths, map, pos, tol, |_| true)
 }
 
-/// The mask (not a shape path) whose outline passes within `tol` points of `pos`: a press there
-/// selects that mask and a drag moves it. Every mask of the layer counts,
-/// the nearest outline wins.
-pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<&'a PathInfo> {
-    let (layer, uid, _, _) = segment_where(paths, map, pos, tol, |p| p.is_mask)?;
-    paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)
+/// Where a vertex can be added to a path at `pos`: [`segment_at`], but not within `reach` points of
+/// either end of the segment, where the press is on the vertex that is there.
+pub(crate) fn insert_at(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, reach: f32) -> Option<(LayerId, u64, usize, f64)> {
+    let hit = segment_at(paths, map, pos, tol)?;
+    let p = paths.iter().find(|p| p.layer == hit.0 && p.uid == hit.1)?;
+    let c = segment(&p.sp, hit.2)?;
+    let on_vertex = [c[0], c[3]].into_iter().any(|v| {
+        let q = p.m.apply(gv2(v[0], v[1]));
+        map.to_screen([q.x, q.y]).distance(pos) < reach
+    });
+    (!on_vertex).then_some(hit)
+}
+
+/// The mask (not a shape path) whose outline passes within `tol` points of `pos`, and the comp point
+/// of the outline nearest `pos`: a press there selects that mask and a drag moves it. Every mask of
+/// the layer counts, the nearest outline wins.
+pub(crate) fn mask_edge_at<'a>(paths: &'a [PathInfo], map: &ViewerMap, pos: Pos2, tol: f32) -> Option<(&'a PathInfo, [f64; 2])> {
+    let (layer, uid, i, t) = segment_where(paths, map, pos, tol, |p| p.is_mask)?;
+    let p = paths.iter().find(|p| p.is_mask && p.layer == layer && p.uid == uid)?;
+    let c = segment(&p.sp, i)?;
+    let q = cubic(c[0], c[1], c[2], c[3], t);
+    let at = p.m.apply(gv2(q[0], q[1]));
+    Some((p, [at.x, at.y]))
 }
 
 fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep: impl Fn(&PathInfo) -> bool) -> Option<(LayerId, u64, usize, f64)> {
@@ -111,8 +129,7 @@ fn segment_where(paths: &[PathInfo], map: &ViewerMap, pos: Pos2, tol: f32, keep:
             let Some(c) = segment(&p.sp, i) else { continue };
             let Some((d, t)) = nearest_on_segment(c, &p.m, map, pos) else { continue };
             if d < tol && best.as_ref().is_none_or(|b| d < b.0) {
-                // Not at the vertices themselves: they are taken as points.
-                best = Some((d, (p.layer, p.uid, i, t.clamp(1.0 / 48.0, 47.0 / 48.0))));
+                best = Some((d, (p.layer, p.uid, i, t)));
             }
         }
     }

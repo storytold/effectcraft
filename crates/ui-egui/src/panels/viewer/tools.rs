@@ -1,5 +1,5 @@
 use super::geometry::{cam_state, l2c, parent_inverse};
-use super::gesture::{Gesture, pen_id};
+use super::gesture::{Gesture, HANDLE, VERTEX_GRAB, pen_id};
 use super::{CameraState, Color32, EffectcraftApp, EvalCtx, Layer, LayerId, Mat3, Pos2, Rect, Stroke, Tool, ViewerMap, gv2, json, ov, three_d, vec2, vt};
 
 /// The position change per comp pixel of drag (x, y) that moves a layer by `dir` when the
@@ -17,6 +17,21 @@ pub(super) fn axis_at(hits: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])], p: Pos2
         p.distance(a + ab * t)
     };
     hits.iter().filter(|h| dist(h.1) < 6.0).min_by(|a, b| dist(a.1).total_cmp(&dist(b.1))).copied()
+}
+
+/// The mask outline a press at `p` takes, with the comp point of it nearest `p`: none where a gizmo arrow (`axes`) or
+/// a box handle (`handles`) is drawn over it, as those take the press.
+pub(super) fn outline_at<'a>(
+    paths: &'a [ov::PathInfo],
+    map: &ViewerMap,
+    axes: &[(LayerId, [Pos2; 2], [f64; 3], [f64; 3])],
+    mut handles: impl Iterator<Item = Pos2>,
+    p: Pos2,
+) -> Option<(&'a ov::PathInfo, [f64; 2])> {
+    if axis_at(axes, p).is_some() || handles.any(|h| h.distance(p) < HANDLE + 2.0) {
+        return None;
+    }
+    ov::mask_edge_at(paths, map, p, 6.0)
 }
 
 /// World to parent space for a 3D layer (identity without a parent).
@@ -299,7 +314,7 @@ pub(super) fn pen_press(
         add_motion_key(app, f);
         return;
     }
-    if let Some((l, m, seg, t)) = ov::segment_at(paths, map, pos, 5.0) {
+    if let Some((l, m, seg, t)) = ov::insert_at(paths, map, pos, 5.0, VERTEX_GRAB) {
         let _ = app.session.execute("mask.insertVertex", json!({"layer": l.0, "mask": m, "segment": seg, "t": t}));
         return;
     }

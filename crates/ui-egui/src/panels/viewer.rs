@@ -1075,7 +1075,10 @@ fn phase_hover(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, resp
                 pen_cursor(
                     &ctx,
                     hp,
-                    pen_cursor_icon(t, ov::segment_at(&paths, &map, hp, 5.0).is_some() || ov::motion_frame_at(&motion_frames, &key_hits, hp).is_some()),
+                    pen_cursor_icon(
+                        t,
+                        ov::insert_at(&paths, &map, hp, 5.0, VERTEX_GRAB).is_some() || ov::motion_frame_at(&motion_frames, &key_hits, hp).is_some(),
+                    ),
                 );
                 egui::CursorIcon::None
             }
@@ -1279,6 +1282,7 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -1446,8 +1450,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 Some(Gesture::Vertices { start: map.to_comp(press), src: [src.x, src.y], applied: [0.0; 2], inv, layer: h.layer })
             }),
             // A press on a mask's outline selects that mask's points and a drag moves them all, for every
-            // mask of the layer, not only through its points.
-            Tool::Selection if ov::mask_edge_at(&paths, &map, press, 6.0).is_some() => ov::mask_edge_at(&paths, &map, press, 6.0).and_then(|p| {
+            // mask of the layer, not only through its points. The arrows and box handles drawn over it go first.
+            Tool::Selection if outline_at(press).is_some() => outline_at(press).and_then(|(p, edge)| {
                 // As the point branch: a layer with no inverse (scaled to nothing) is not dragged.
                 let inv = p.m.inverse()?;
                 let all: Vec<serde_json::Value> = (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
@@ -1455,8 +1459,8 @@ fn phase_dragstart(app: &mut EffectcraftApp, ui: &mut egui::Ui, ectx: &EvalCtx, 
                 if held != all.len() {
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift}));
                 }
-                let at = map.to_comp(press);
-                Some(Gesture::Vertices { start: at, src: at, applied: [0.0; 2], inv, layer: p.layer })
+                // What snaps is the outline where it was taken, not the pointer a few points beside it.
+                Some(Gesture::Vertices { start: map.to_comp(press), src: edge, applied: [0.0; 2], inv, layer: p.layer })
             }),
             // Everything starts where the button went down: by the time the pointer has moved
             // far enough to count as a drag it may have left a small handle.
@@ -2019,6 +2023,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
         let reach = vertex_grab_radius(pos, handle_hits.iter().map(|(_, _, h, _)| *h));
         vertex_hits.iter().rev().filter(|h| h.tangent.is_some() == tangents).find(|h| h.pos.distance(pos) < reach).copied()
     };
+    let outline_at = |pos: Pos2| tools::outline_at(&paths, &map, &v.axis_hits, handle_hits.iter().map(|(_, _, h, _)| *h), pos);
     let puppet_layer = |app: &mut EffectcraftApp, cpt: [f64; 2]| -> Option<LayerId> {
         if puppet_layers.is_empty() {
             return pick(app, ectx, cpt, false);
@@ -2051,7 +2056,7 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
             // Delete Vertex removes the keyframe, Convert Vertex switches it between Linear and
             // Auto Bezier spatial interpolation.
             Tool::PenAdd => {
-                if let Some((l, m, seg, tt)) = ov::segment_at(&paths, &map, pos, 6.0) {
+                if let Some((l, m, seg, tt)) = ov::insert_at(&paths, &map, pos, 6.0, VERTEX_GRAB) {
                     let _ = app.session.execute("mask.insertVertex", json!({"layer": l.0, "mask": m, "segment": seg, "t": tt}));
                 } else if let Some(f) = ov::motion_frame_at(&motion_frames, &key_hits, pos) {
                     add_motion_key(app, f);
@@ -2106,9 +2111,10 @@ fn phase_clicked(app: &mut EffectcraftApp, ectx: &EvalCtx, resp: &egui::Response
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": [me], "add": mods.shift, "toggle": mods.shift}));
                 }
             }
-            // A click on a mask's outline selects that mask (every one of the layer's masks).
-            Tool::Selection if ov::mask_edge_at(&paths, &map, pos, 6.0).is_some() => {
-                if let Some(p) = ov::mask_edge_at(&paths, &map, pos, 6.0) {
+            // A click on a mask's outline selects that mask (every one of the layer's masks), but not
+            // through an arrow or box handle drawn over it, as for a drag.
+            Tool::Selection if outline_at(pos).is_some() => {
+                if let Some((p, _)) = outline_at(pos) {
                     let all: Vec<serde_json::Value> =
                         (0..p.sp.vertices.len()).map(|index| json!({"layer": p.layer.0, "mask": p.uid, "index": index})).collect();
                     let _ = app.session.execute("mask.selectVertices", json!({"vertices": all, "add": mods.shift, "toggle": mods.shift}));
@@ -2322,7 +2328,7 @@ use geometry::{
 #[cfg(test)]
 use geometry::{box_corners, project_clipped};
 pub(crate) use geometry::{from_effect_space, fx2c, l2c, layer_outline, layer_quad, path_vertex_delta};
-use gesture::{Gesture, HANDLE, ROTO_HINT, pen_id, roi_drag, roi_handles, vertex_grab_radius};
+use gesture::{Gesture, HANDLE, ROTO_HINT, VERTEX_GRAB, pen_id, roi_drag, roi_handles, vertex_grab_radius};
 pub(crate) use shapes::{click_pick, layer_at, layer_at_including_locked, layer_hit, layers_at, pick, selectable_layers};
 use shapes::{create_shape, draw_shape_ghost, shape_drag};
 #[cfg(test)]
