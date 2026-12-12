@@ -1815,7 +1815,7 @@ AVItem.prototype.setProxy = function (f) { __call("file.setProxy", { item: this.
 AVItem.prototype.setProxyWithSequence = function (f) { __call("file.setProxy", { item: this.__id, path: __str(f) }); };
 AVItem.prototype.setProxyToNone = function () { __call("file.setProxyNone", { item: this.__id }); };
 FootageItem.prototype.replaceWithSolid = function (color, name, w, h) {
-  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: w === undefined ? w : Math.round(w), height: h === undefined ? h : Math.round(h) });
+  __call("file.replaceWithSolid", { item: this.__id, color: [color[0], color[1], color[2]], width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h });
   if (name !== undefined) this.name = name;
 };
 FootageItem.prototype.openInViewer = function () { return null; };
@@ -2055,7 +2055,7 @@ Project.prototype = {
   },
   importFileWithDialog: function () { return null; },
   importPlaceholder: function (name, w, h, rate, dur) {
-    var r = __call("file.importPlaceholder", { name: String(name), width: w === undefined ? w : Math.round(w), height: h === undefined ? h : Math.round(h), frameRate: rate, duration: dur });
+    var r = __call("file.importPlaceholder", { name: String(name), width: typeof w === "number" ? Math.round(w) : w, height: typeof h === "number" ? Math.round(h) : h, frameRate: rate, duration: dur });
     var id = r && typeof r === "object" ? (r.item || r.id) : r;
     return __item(id);
   },

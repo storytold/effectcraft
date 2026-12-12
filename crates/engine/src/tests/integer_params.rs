@@ -146,7 +146,7 @@ fn merge_must_be_text() {
     assert_eq!(undo_steps(&s), before + 2, "null reads as no merge");
 }
 
-/// Every command here reads the key as a whole number: `2.0` is not refused for it, `2.5` is.
+/// Every command here produces the same result and state for `2` and `2.0`, and refuses `2.5`.
 #[test]
 fn integer_keys_of_many_commands_take_doubles_and_refuse_fractions() {
     type Params = fn(u64, Value) -> Value;
@@ -163,13 +163,69 @@ fn integer_keys_of_many_commands_take_doubles_and_refuse_fractions() {
         ("comp.addMarker", "frame", |_, v| json!({"frame": v})),
     ];
     for (id, key, params) in &table {
-        let (mut s, layer) = project();
-        if let Err(EngineError::BadParams { msg, .. }) = s.execute_checked(id, params(layer, json!(2.0))) {
-            assert!(!msg.contains("whole number"), "{id} `{key}` 2.0 is a whole number: {msg}");
-        }
+        let run = |value| {
+            let (mut s, _) = project();
+            let layer = s.active_comp().unwrap().layers[0].id.0;
+            if *key == "redo" {
+                s.execute_checked("edit.history", json!({"steps": 2})).unwrap();
+            }
+            let result = s.execute_checked(id, params(layer, value)).unwrap_or_else(|e| panic!("{id} {key}: {e}"));
+            (s.project.clone(), s.time(), undo_steps(&s), result)
+        };
+        assert_eq!(run(json!(2)), run(json!(2.0)), "{id} accepts both spellings of `{key}`");
         let (mut s, layer) = project();
         refused(&mut s, id, params(layer, json!(2.5)), key);
     }
+}
+
+#[test]
+fn malformed_resize_anchor_is_refused_even_without_a_size_change() {
+    let (mut s, _) = project();
+    let before = s.project.clone();
+    refused(&mut s, "comp.settings", json!({"name": "Would rename", "anchor": 2.5}), "anchor");
+    refused(&mut s, "comp.new", json!({"anchor": 2.5}), "anchor");
+    assert_eq!(s.project, before);
+}
+
+#[test]
+fn nested_crop_accepts_signed_decimal_integers_and_refuses_fractions() {
+    let (mut s, _) = project();
+    s.execute_checked("renderQueue.add", json!({})).unwrap();
+    let before = s.project.clone();
+    refused(&mut s, "renderQueue.setOutputModule", json!({"crop": {"top": 2.5}}), "top");
+    assert_eq!(s.project, before);
+    s.execute_checked("renderQueue.setOutputModule", json!({"crop": {"top": -2.0}})).unwrap();
+    let crop = &s.project.render_queue[0].output.crop;
+    assert!(crop.enabled);
+    assert_eq!(crop.top, -2);
+}
+
+#[test]
+fn a_refused_puppet_mesh_input_keeps_tool_defaults() {
+    let (mut s, _) = project();
+    s.state.selected_layers.clear();
+    s.state.puppet.show_mesh = false;
+    let before = s.state.puppet.clone();
+    refused(&mut s, "puppet.mesh", json!({"showMesh": true, "density": 2, "mesh": 1.5}), "mesh");
+    let err = s.execute("puppet.mesh", json!({"showMesh": true, "frame": 1.5})).unwrap_err();
+    assert!(matches!(err, EngineError::BadParams { msg, .. } if msg.contains("`frame` is a whole number")));
+    assert_eq!(s.state.puppet, before);
+}
+
+#[test]
+fn a_refused_key_transform_does_not_replace_the_active_gesture() {
+    let (mut s, layer) = project();
+    s.execute_checked("comp.settings", json!({"frameRate": 30})).unwrap();
+    let path = "transform/opacity";
+    s.execute_checked("prop.addKey", json!({"layer": layer, "path": path, "time": 0.0, "value": 50})).unwrap();
+    s.execute_checked("keys.selectAll", json!({"layers": [layer]})).unwrap();
+    s.execute_checked("keys.transform", json!({"fromStart": true, "merge": "move", "timeOffset": 1.0})).unwrap();
+    refused(&mut s, "keys.transform", json!({"fromStart": true, "merge": "rejected", "dim": 1.5}), "dim");
+    refused(&mut s, "keys.transform", json!({"fromStart": true, "merge": "rejected", "dims": "0"}), "dims");
+    s.execute_checked("keys.transform", json!({"fromStart": true, "merge": "move", "timeOffset": 2.0, "valueOffset": 5.0, "dims": [0.0]})).unwrap();
+    let prop = s.active_comp().unwrap().layer(effectcraft_project::LayerId(layer)).unwrap().props.prop(path).unwrap();
+    assert_eq!(prop.keys[0].time.seconds(), 2.0);
+    assert_eq!(prop.keys[0].value.as_f64(), 55.0);
 }
 
 #[test]

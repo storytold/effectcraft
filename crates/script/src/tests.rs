@@ -1284,6 +1284,24 @@ fn camera_or_point_of_interest_orients_a_3d_layer_towards_the_camera() {
     assert_eq!(o.result, json!([["TowardsCamera", true], ["TowardsPointOfInterest", true], "Off", true]), "{:?}", o.result);
 }
 
+#[test]
+fn footage_dimensions_round_numbers_but_refuse_strings_and_booleans() {
+    let mut s = session();
+    let o = ok(
+        &mut s,
+        r#"
+        var placeholder = app.project.importPlaceholder("Placeholder", 40.5, 50.5, 30, 2);
+        var rejected = [];
+        try { app.project.importPlaceholder("Invalid", "90", 50, 30, 2); }
+        catch (e) { rejected.push(String(e).includes("width")); }
+        try { placeholder.replaceWithSolid([0, 0, 0], "Invalid", 40, true); }
+        catch (e) { rejected.push(String(e).includes("height")); }
+        [placeholder.width, placeholder.height, placeholder.name, rejected]
+        "#,
+    );
+    assert_eq!(o.result, json!([41, 51, "Placeholder", [true, true]]));
+}
+
 /// #813: `AVLayer.replaceSource` changes the source item and keeps the layer's name, timing and
 /// properties; a folder is not a source.
 #[test]

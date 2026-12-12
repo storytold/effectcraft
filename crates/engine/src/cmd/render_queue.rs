@@ -16,7 +16,7 @@ use effectcraft_project::render_templates::{RenderTemplates, TemplateKind, Templ
 use effectcraft_time::{FrameRate, Tick};
 use serde_json::{Value, json};
 
-use super::{CommandSpec, always, b_p, bad, comp_id, f_p, fit, has_comp, str_p, uint_fit, uint_of, uint_p};
+use super::{CommandSpec, always, b_p, bad, comp_id, f_p, fit, has_comp, int_p, str_p, uint_fit, uint_of, uint_p};
 use crate::{EngineError, Result, Session, cmd, query};
 
 fn can_add(s: &Session) -> std::result::Result<(), String> {
@@ -278,10 +278,10 @@ fn apply_channels_and_alpha(om: &mut OutputModule, p: &Value, cmd: &str) -> Resu
 fn apply_crop(om: &mut OutputModule, roi: Option<[f64; 4]>, p: &Value, cmd: &str) -> Result<()> {
     match p.get("crop") {
         Some(Value::Bool(b)) => om.crop.enabled = *b,
-        Some(Value::Object(c)) => {
+        Some(c @ Value::Object(_)) => {
             om.crop.enabled = c.get("enabled").and_then(Value::as_bool).unwrap_or(true);
             for (k, v) in [("top", &mut om.crop.top), ("left", &mut om.crop.left), ("bottom", &mut om.crop.bottom), ("right", &mut om.crop.right)] {
-                if let Some(n) = c.get(k).and_then(Value::as_i64) {
+                if let Some(n) = int_p(c, k)? {
                     *v = n.clamp(-20_000, 20_000) as i32;
                 }
             }

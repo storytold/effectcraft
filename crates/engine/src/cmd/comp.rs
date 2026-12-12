@@ -21,6 +21,7 @@ fn check_rate(p: &Value, cmd: &str) -> Result<()> {
 }
 
 fn apply_settings(c: &mut Comp, p: &Value) -> Result<()> {
+    let anchor = uint_p(p, "anchor")?.unwrap_or(4).min(8);
     let (ow, oh) = (c.width, c.height);
     if let Some(w) = uint_p(p, "width")? {
         c.width = limits::size(w).max(4);
@@ -31,9 +32,8 @@ fn apply_settings(c: &mut Comp, p: &Value) -> Result<()> {
     // Advanced › Anchor: where the old frame sits in the resized one (0 = top left … 4 = center …
     // 8 = bottom right). Unparented layers (and all their position keys) move by that offset.
     if (c.width, c.height) != (ow, oh) {
-        let a = uint_p(p, "anchor")?.unwrap_or(4).min(8);
-        let dx = (c.width as f64 - ow as f64) * (a % 3) as f64 / 2.0;
-        let dy = (c.height as f64 - oh as f64) * (a / 3) as f64 / 2.0;
+        let dx = (c.width as f64 - ow as f64) * (anchor % 3) as f64 / 2.0;
+        let dy = (c.height as f64 - oh as f64) * (anchor / 3) as f64 / 2.0;
         if dx != 0.0 || dy != 0.0 {
             for l in c.layers.iter_mut_where(|l| l.parent.is_none()) {
                 if let Some(tr) = l.transform_mut() {

@@ -333,7 +333,7 @@ fn move_to(s: &mut Session, p: &Value) -> Result<Value> {
     let c = "prop.moveGroup";
     let (cid, lid, uid) = group_ref(s, p, c, true)?;
     let to = uint_fit::<usize>(p, "index")?.ok_or_else(|| bad(c, "missing `index` (1-based)"))?;
-    let destination = p.get("parent").map(|v| v.as_u64().ok_or_else(|| bad(c, "`parent` must be a Contents group uid"))).transpose()?;
+    let destination = uint_p(p, "parent")?;
     s.edit("Reorder", None, |proj, _| {
         let l = layer_mut(proj, cid, lid)?;
         let source_parent = l.props.parent_of(uid).ok_or_else(|| bad(c, "group vanished"))?.uid;
