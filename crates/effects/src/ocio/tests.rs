@@ -10,6 +10,29 @@ fn close(a: M3, b: M3, tol: f64) {
 }
 
 #[test]
+fn built_in_spaces_match_project_rgb_to_xyz() {
+    // The same gamut can have several transfer curves. Compare in linear light,
+    // both at the native white and at the D65 reference used for conversions.
+    for (name, project) in [
+        ("sRGB", ColorSpace::Srgb),
+        ("Linear Rec.709 (sRGB)", ColorSpace::Rec709),
+        ("Gamma 2.4 Rec.709", ColorSpace::Rec709),
+        ("Linear Rec.2020", ColorSpace::Rec2020),
+        ("Gamma 2.4 Rec.2020", ColorSpace::Rec2020),
+        ("Linear P3-D65", ColorSpace::DisplayP3),
+        ("Display P3", ColorSpace::DisplayP3),
+        ("ACEScg", ColorSpace::AcesCg),
+        ("ACEScct", ColorSpace::AcesCg),
+        ("ACES2065-1", ColorSpace::Aces2065),
+    ] {
+        let ocio = space_by_name(name).expect(name);
+        let native = rgb_to_xyz(project.primaries(), project.white());
+        close(ocio.to_ref(false), native, 1e-9);
+        close(ocio.to_ref(true), project.to_xyz(), 1e-9);
+    }
+}
+
+#[test]
 fn aces_matrices_match_published_values() {
     let ap0 = space_by_name("ACES2065-1").unwrap();
     let ap1 = space_by_name("ACEScg").unwrap();
