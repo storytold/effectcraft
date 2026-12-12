@@ -20,6 +20,7 @@ use effectcraft_time::Tick;
 use crate::import::ImportOptions;
 use crate::import::camera::{import_camera_options, import_light_options};
 use crate::import::effects::{LayerCtx, PendingLayerRef, import_effects, resolve_layer_refs};
+use crate::import::legacy::legacy_alias;
 use crate::import::markers::{import_markers, import_time_remap, insert_time_remap};
 use crate::import::masks::{MaskLayer, import_masks};
 use crate::import::props::{AnchorUnit, import_transform};
@@ -216,12 +217,18 @@ fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_
         return;
     };
     let aep_id = item.id();
+    // The older binary alias (`Pin /Alas/alas`) carries what the typed view reads from `Als2`
+    // (#4503): the path, whether the item is a sequence, and its naming.
+    let legacy = legacy_alias(item);
+    let path = f.path.clone().or_else(|| legacy.as_ref().map(|l| l.path.clone()));
+    let sequence_info = item.sequence_info().or_else(|| legacy.as_ref().and_then(|l| l.sequence_info()));
+    let is_sequence = f.is_sequence || legacy.as_ref().is_some_and(|l| l.is_sequence);
     // An item without a stored name shows its file's name, a sequence `shot_[0101-0103].exr`
     // (126, 603-607).
     // One layer of a Photoshop file is `<layer>/<file>`, as EffectCraft's own Photoshop import
     // names it (#3087).
     let name = if name.is_empty() {
-        let file = default_footage_name(item, &f).unwrap_or_else(|| "Footage".to_string());
+        let file = default_footage_name(sequence_info.as_ref(), path.as_deref()).unwrap_or_else(|| "Footage".to_string());
         match &f.psd_layer {
             Some(l) if !l.name.is_empty() => format!("{}/{file}", l.name),
             _ => file,
@@ -252,13 +259,15 @@ fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_
         }
         return;
     }
-    let mut path = f.path.clone().unwrap_or_default();
+    let mut path = path.unwrap_or_default();
     // An image sequence's alias is its folder; its files are named by the stored numbering
     // (353, 603), or listed one by one when imported with Force alphabetical order. The first
     // file stands for the sequence, as in EffectCraft.
     let mut sequence = Vec::new();
-    if let Some(seq) = item.sequence_info().filter(|s| !path.is_empty() && s.frame_count() > 0) {
+    if let Some(seq) = sequence_info.as_ref().filter(|s| !path.is_empty() && s.frame_count() > 0) {
         let frames = seq.frame_count();
+        // The path comes from Windows or macOS whatever the host is: its own separator decides,
+        // not the host's path grammar.
         let sep = if path.contains('\\') { '\\' } else { '/' };
         let folder = path.trim_end_matches(['\\', '/']).to_string();
         // One name is the folder, a separator and the file name. A numbered name is as wide as the
@@ -286,7 +295,7 @@ fn import_footage(project: &mut Project, cx: &mut Ctx<'_>, item: &AepItem<'_, '_
         if let Some(first) = sequence.first() {
             path = first.clone();
         }
-    } else if f.is_sequence && !path.is_empty() {
+    } else if is_sequence && !path.is_empty() {
         // The alias is a folder, but the file names could not be read: the item links the folder.
         cx.col.lose_with(LossCategory::DamagedData, || format!("footage '{name}': image sequence naming not read, linked to its folder"));
     }
@@ -384,8 +393,8 @@ fn source_layer(f: &crate::Footage, name: &str, col: &mut Collector) -> Option<S
 
 /// The name After Effects shows for a footage item that stores none: the file's name, or for a
 /// sequence the name with the frame range (`shot_[0101-0103].exr`).
-fn default_footage_name(item: &AepItem<'_, '_>, f: &crate::Footage) -> Option<String> {
-    if let Some(s) = item.sequence_info() {
+fn default_footage_name(sequence_info: Option<&crate::SequenceInfo>, path: Option<&str>) -> Option<String> {
+    if let Some(s) = sequence_info {
         // A listed sequence (Force alphabetical order) has no numbering: its first file names it.
         // Assumption: what After Effects shows for such an item without a stored name was not sampled.
         if let Some(first) = s.files.first() {
@@ -394,8 +403,7 @@ fn default_footage_name(item: &AepItem<'_, '_>, f: &crate::Footage) -> Option<St
         let w = usize::try_from(s.digits.min(16)).unwrap_or(0);
         return Some(format!("{}[{:0w$}-{:0w$}]{}", s.prefix, s.start, s.end, s.suffix));
     }
-    let path = f.path.as_deref()?;
-    path.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).map(str::to_string)
+    path?.rsplit(['\\', '/']).next().filter(|n| !n.is_empty()).map(str::to_string)
 }
 
 /// The longest image sequence that is imported as a list of files.
